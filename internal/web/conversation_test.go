@@ -231,14 +231,21 @@ func TestConvoStatesAreBounded(t *testing.T) {
 
 func TestConvoKeysCommandQuotes(t *testing.T) {
 	cmd := convoSendCommand("tmux", "a'b", "%3", "", 7, 9, sidA, 0, convoKeys["send_now"].tmux, 0)
-	if !strings.HasSuffix(cmd, ` corral 'tmux' 'a'\''b' '%3' 7 9 keys '' '`+sidA+`' 0 '' 'C-x' 'C-s'`) {
-		t.Fatalf("arguments not quoted: %s", cmd[len(cmd)-90:])
+	if !strings.HasSuffix(cmd, ` corral 'tmux' 'a'\''b' '%3' 7 9 keys '' '`+sidA+`' 0 '' '' '' 'C-x' 'C-s'`) {
+		t.Fatalf("arguments not quoted: %s", cmd[len(cmd)-110:])
+	}
+	cmdInst := convoGatedWithTmuxAndInstance("reply:abc", "tmux", "s1", "%3", "", 7, 9, sidA, "keys", []string{"1"}, 0, tmuxTargetID{SessionID: "$1"}, claudeHostInstance{
+		ID:      "toolu_123",
+		LogPath: "/tmp/a'b/log.jsonl",
+	})
+	if !strings.HasSuffix(cmdInst, ` 'reply:abc' 'toolu_123' '/tmp/a'\''b/log.jsonl' '1'`) {
+		t.Fatalf("instance arguments not individually quoted: %s", cmdInst[len(cmdInst)-120:])
 	}
 }
 
 func TestConvoImmediateCommand(t *testing.T) {
 	cmd := convoGatedImmediateCommand("afree:abc", "herdr", "", "w1:p2", "/run/herdr.sock", 7, 9, sidA, 12, 60)
-	if !strings.HasSuffix(cmd, ` corral 'herdr' '' 'w1:p2' 7 9 12! '/run/herdr.sock' '`+sidA+`' 60 'afree:abc'`) {
+	if !strings.HasSuffix(cmd, ` corral 'herdr' '' 'w1:p2' 7 9 12! '/run/herdr.sock' '`+sidA+`' 60 'afree:abc' '' ''`) {
 		t.Fatalf("unexpected immediate command args: %s", cmd[len(cmd)-120:])
 	}
 	if !strings.Contains(cmd, "herdr pane send-keys \"$p\" alt+m") || !strings.Contains(cmd, "tcmd send-keys -t \"$p\" M-m") {

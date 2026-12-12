@@ -88,6 +88,26 @@ type seenRounds struct {
 	suppressed    map[string]int64
 	suppressUntil map[string]suppressArm
 	interrupted   map[string]bool
+	// sameSession reports whether two session IDs for pane belong to the same
+	// live process (across /branch or /clear) so seen/recheck/wait state is
+	// preserved instead of being reset as a new occupant.
+	sameSession func(pane, a, b string) bool
+}
+
+func (r *seenRounds) setSameSession(f func(pane, a, b string) bool) {
+	r.mu.Lock()
+	r.sameSession = f
+	r.mu.Unlock()
+}
+
+func (r *seenRounds) sameSessionLocked(pane, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	return r.sameSession != nil && r.sameSession(pane, a, b)
 }
 
 type suppressArm struct {
@@ -146,7 +166,14 @@ func (r *seenRounds) changed(pane, to, session string) {
 	if session == "" {
 		session = was.session
 	}
-	if !ok || was.status != to || was.session != session {
+	if ok && was.status == to && r.sameSessionLocked(pane, was.session, session) {
+		if session != "" && was.session != session {
+			was.session = session
+			r.at[pane] = was
+		}
+		return
+	}
+	if !ok || was.status != to || !r.sameSessionLocked(pane, was.session, session) {
 		r.next(pane, to, session, "")
 	}
 }
@@ -161,7 +188,7 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	if had && was.status == herdr.StatusDone && status != herdr.StatusDone {
 		setMs(&r.left, pane, now)
 	}
-	if !had || was.session != session {
+	if !had || !r.sameSessionLocked(pane, was.session, session) {
 		setMs(&r.turnAt, pane, now)
 	} else if status == herdr.StatusWorking && was.status != herdr.StatusWorking && was.status != herdr.StatusBlocked {
 		setMs(&r.turnAt, pane, now)
@@ -169,7 +196,7 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 		setMs(&r.turnAt, pane, now)
 	}
 	waitRound := was.waitRound
-	sessionSwitched := was.session != "" && session != "" && was.session != session
+	sessionSwitched := was.session != "" && session != "" && !r.sameSessionLocked(pane, was.session, session)
 	markChanged := was.mark != "" && mark != "" && was.mark != mark
 	if !had || waitRound == 0 || was.status != status || sessionSwitched || markChanged {
 		r.waitN++
@@ -210,8 +237,8 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 		// for whether it is the one looked at. See recheck.)
 		left, away := r.left[pane]
 		k, kept := r.prior[pane]
-		sameMark := kept && k.Session == session && sameTerminal(k.Mark, mark) && k.Mark == mark
-		if l, ok := r.last[pane]; ok && l.Session == session && (had && away && now-left <= seenAwayMax.Milliseconds() || !had && kept && !sameMark) {
+		sameMark := kept && r.sameSessionLocked(pane, k.Session, session) && sameTerminal(k.Mark, mark) && k.Mark == mark
+		if l, ok := r.last[pane]; ok && r.sameSessionLocked(pane, l.Session, session) && (had && away && now-left <= seenAwayMax.Milliseconds() || !had && kept && !sameMark) {
 			setMs(&r.pending, pane, x.n)
 		}
 		delete(r.left, pane)
@@ -386,7 +413,7 @@ func (r *seenRounds) checked(pane string, c seenCheck, lo, hi, gen int64) {
 		delete(r.pending, pane)
 	}
 	l, looked := r.last[pane]
-	if !ok || x.n != c.n || x.status != herdr.StatusDone || !looked || l.Session != x.session || lo <= 0 || hi < lo {
+	if !ok || x.n != c.n || x.status != herdr.StatusDone || !looked || !r.sameSessionLocked(pane, l.Session, x.session) || lo <= 0 || hi < lo {
 		r.mu.Unlock()
 		return
 	}
@@ -395,7 +422,7 @@ func (r *seenRounds) checked(pane string, c seenCheck, lo, hi, gen int64) {
 		// from before and told by an older read of its log, is of before —
 		// unless herdr's own terminal+seq mark is still the exact one looked
 		// at, e.g. when an idle agent touches its log file without a new turn.)
-		if k, hasPrior := r.prior[pane]; hasPrior && k.Session == x.session && sameTerminal(k.Mark, x.mark) && k.Mark == x.mark {
+		if k, hasPrior := r.prior[pane]; hasPrior && r.sameSessionLocked(pane, k.Session, x.session) && sameTerminal(k.Mark, x.mark) && k.Mark == x.mark {
 			r.mu.Unlock()
 			return
 		}
@@ -441,7 +468,12 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 				delete(r.prior, a.PaneID)
 			}
 			x, ok := r.at[a.PaneID]
-			if !ok || x.status != a.Status || x.session != a.Session {
+			if ok && x.status == a.Status && x.session != a.Session && r.sameSessionLocked(a.PaneID, x.session, a.Session) {
+				if !old {
+					x.session = a.Session
+					r.at[a.PaneID] = x
+				}
+			} else if !ok || x.status != a.Status || x.session != a.Session {
 				if old {
 					continue
 				}
@@ -456,7 +488,7 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 				}
 				r.at[a.PaneID] = x
 				if was == "" {
-					if k, kept := r.prior[a.PaneID]; kept && k.Session == x.session && sameTerminal(k.Mark, a.Mark) && k.Mark == a.Mark {
+					if k, kept := r.prior[a.PaneID]; kept && r.sameSessionLocked(a.PaneID, k.Session, x.session) && sameTerminal(k.Mark, a.Mark) && k.Mark == a.Mark {
 						delete(r.pending, a.PaneID)
 					}
 				}
@@ -466,7 +498,7 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 				// says written since; read again. See recheck.)
 				q, quiet := r.quiet[a.PaneID]
 				l, looked := r.last[a.PaneID]
-				if quiet && q.mark != a.Mark || was != "" && x.status == herdr.StatusDone && looked && l.Session == x.session {
+				if quiet && q.mark != a.Mark || was != "" && x.status == herdr.StatusDone && looked && r.sameSessionLocked(a.PaneID, l.Session, x.session) {
 					delete(r.quiet, a.PaneID)
 					setMs(&r.pending, a.PaneID, x.n)
 				}
@@ -502,11 +534,11 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 func (r *seenRounds) markSeen(pane string, round int64, session string) (bool, error) {
 	r.mu.Lock()
 	x, ok := r.at[pane]
-	if !ok || x.status != herdr.StatusDone || x.n != round || x.session != session {
+	if !ok || x.status != herdr.StatusDone || x.n != round || !r.sameSessionLocked(pane, x.session, session) {
 		r.mu.Unlock()
 		return false, nil
 	}
-	k := store.AgentSeen{Session: session, At: time.Now().UnixMilli(), Mark: x.mark}
+	k := store.AgentSeen{Session: x.session, At: time.Now().UnixMilli(), Mark: x.mark}
 	keep, gen := r.keep, r.gen
 	r.mu.Unlock()
 	if keep != nil {
@@ -672,11 +704,11 @@ func (r *seenRounds) withSeen(sum herdrSummary) herdrSummary {
 			if a.Status != herdr.StatusDone {
 				continue
 			}
-			if x, ok := r.seen[a.PaneID]; ok && x.n == a.Round && x.session == a.Session {
+			if x, ok := r.seen[a.PaneID]; ok && x.n == a.Round && r.sameSessionLocked(a.PaneID, x.session, a.Session) {
 				w.Agents[j].Status = herdr.StatusIdle
 			} else if sup, ok := r.suppressed[a.PaneID]; ok && sup == a.Round && a.Round != 0 {
 				w.Agents[j].Status = herdr.StatusIdle // (interrupted turn or startup/no-user-turn screen: never "done")
-			} else if k, ok := r.prior[a.PaneID]; ok && k.Session == a.Session && r.lookedBefore(k, a) {
+			} else if k, ok := r.prior[a.PaneID]; ok && r.sameSessionLocked(a.PaneID, k.Session, a.Session) && r.lookedBefore(k, a) {
 				w.Agents[j].Status = herdr.StatusIdle // (looked at before this watcher: see seenRounds)
 			} else if q, ok := r.quiet[a.PaneID]; ok && q.n == a.Round && q.mark == a.Mark && a.Round != 0 {
 				w.Agents[j].Status = herdr.StatusIdle // (its log not written since it was looked at: see recheck)

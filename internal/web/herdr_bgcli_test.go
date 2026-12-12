@@ -1364,7 +1364,10 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 		}
 	}
 
-	// 4. Exceeding subCandPerSession with finished noise files -> whole=false, budgetCut=true.
+	// 4. Exceeding subCandPerSession with finished noise files: newest-first
+	//    per-session truncation keeps the batch healthy (whole=true,
+	//    budgetCut=false) so one noisy Claude session never blocks other
+	//    sessions or Codex/agy commands in the same scan batch from refreshing.
 	for i := 0; i < subCandPerSession+5; i++ {
 		id := fmt.Sprintf("subdone%04d", i)
 		if err := os.WriteFile(filepath.Join(capSubDir, "agent-"+id+".jsonl"), []byte(`{"version":"2.1.331"}`+"\n"), 0o644); err != nil {
@@ -1374,10 +1377,28 @@ func TestCmdScanSubagentBudgetAndCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	capOut := runScan(cmdScanCommand("s:"+capSess), scanEnv)
+	const peerSess = "99999999-1111-4222-8333-444444444466"
+	peerSubDir := filepath.Join(home, ".claude", "projects", "-home-u-proj", peerSess, "subagents")
+	if err := os.MkdirAll(peerSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(peerSubDir), "..", peerSess+".jsonl"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(peerSubDir, "agent-peer01.jsonl"), []byte(`{"version":"2.1.331"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(peerSubDir, "agent-peer01.meta.json"), []byte(`{"requestShape":"background","description":"Peer task"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capOut := runScan(cmdScanCommand("s:"+capSess, "s:"+peerSess), scanEnv)
 	_, capWhole, capCut := parseCmdScanDetail(string(capOut))
-	if capWhole || !capCut {
-		t.Fatalf("exceeding subCandPerSession (%d) must report whole=false, budgetCut=true; got whole=%v cut=%v\n%s", subCandPerSession, capWhole, capCut, capOut)
+	if !capWhole || capCut {
+		t.Fatalf("exceeding subCandPerSession (%d) on one session must truncate per-session without global budget cut; got whole=%v cut=%v\n%s", subCandPerSession, capWhole, capCut, capOut)
+	}
+	peerSubs := parseBgSubScan(string(capOut))[peerSess]
+	if len(peerSubs) != 1 || peerSubs[0].ID != "peer01" {
+		t.Fatalf("noisy session exceeding subCandPerSession must not starve peer session subagents, got %+v\n%s", peerSubs, capOut)
 	}
 
 	// 5. Round 5 #4: BusyBox-style find without -printf support:

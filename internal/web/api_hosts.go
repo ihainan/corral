@@ -762,6 +762,7 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 			s.corrald.DetachHost(h.ID)
 		}
 		s.corraldHints.forgetHost(u.ID, h.ID)
+		s.permHooks.invalidateHostBackend(u.ID, h.ID)
 	}
 	if connChanged {
 		// Nothing open through the old settings carries on, here or on the
@@ -769,6 +770,7 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		s.closeHostForwards(u.ID, h.ID)
 		s.forgetHostCode(u.ID, h.ID)
 		s.forgetHostHerdrInstall(u.ID, h.ID)
+		s.permHooks.invalidateHostBackend(u.ID, h.ID)
 		s.forgetThrough(bg, u.ID, h.ID)
 		s.picks.dropHost(u.ID, h.ID)
 		s.retryReconnectNow(u.ID, h.ID)

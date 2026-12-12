@@ -545,7 +545,21 @@ func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
 		t.Fatalf("expected masked password in body, got %q", got[0].Body)
 	}
 
-	// Case 3: Normal short command -> HAS buttons.
+	// Case 3: Normal short command with verified log instance -> HAS buttons.
+	const npmSID = "aaaaaaaa-1111-4111-8111-111111111155"
+	const npmLog = "/home/user/.claude/projects/-work/" + npmSID + ".jsonl"
+	s.herdrSocks.setLocatedProc(sessID, "w1:p1", 100, 200, "claude", npmSID, npmLog, "", time.Now())
+	notifyTimingMu.Lock()
+	prevLogHook := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		return []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_npm","name":"Bash","input":{"command":"npm test"}}]}}` + "\n"), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = prevLogHook
+		notifyTimingMu.Unlock()
+	})
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
@@ -613,7 +627,22 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 		t.Fatalf("expected live screen buttons Production/Test, got %+v", n.Actions)
 	}
 
-	// Case 2: Live screen shows Bash command approval -> uses screen approval, ignores cached log question.
+	// Case 2: Live screen shows Bash command approval with verified pending
+	// instance -> uses screen approval, ignores cached log question.
+	const bashSID = "bbbbbbbb-2222-4222-8222-222222222255"
+	const bashLog = "/home/user/.claude/projects/-work/" + bashSID + ".jsonl"
+	s.herdrSocks.setLocatedProc(sessID, "w1:p1", 100, 200, "claude", bashSID, bashLog, "", time.Now())
+	notifyTimingMu.Lock()
+	prevBashHook := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		return []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_rm_build","name":"Bash","input":{"command":"rm -rf build"}}]}}` + "\n"), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = prevBashHook
+		notifyTimingMu.Unlock()
+	})
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Acme-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil

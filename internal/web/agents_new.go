@@ -448,7 +448,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		if p, ok := s.herdrSocks.paneOf(sess.ID, how.parentPane); ok {
 			hasParent = true
 			parentTerm = sanitizeTermID(p.TerminalID)
-			parentSess = agentSession(p)
+			parentSess = s.paneClaudeSession(sess, p).Current
+			if parentSess == "" {
+				parentSess = agentSession(p)
+			}
 			spawnEnv = map[string]string{"CORRAL_PARENT_PANE": how.parentPane}
 			if parentTerm != "" {
 				spawnEnv["CORRAL_PARENT_TERM"] = parentTerm

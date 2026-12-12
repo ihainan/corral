@@ -1168,10 +1168,12 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 				s.corrald.DetachHost(h.ID)
 			}
 			s.corraldHints.forgetHost(u.ID, h.ID)
+			s.permHooks.invalidateHostBackend(u.ID, h.ID)
 		}
 		if connChanged {
 			s.closeHostForwards(u.ID, h.ID)
 			s.forgetHostCode(u.ID, h.ID)
+			s.permHooks.invalidateHostBackend(u.ID, h.ID)
 			s.forgetThrough(bg, u.ID, h.ID)
 			s.picks.dropHost(u.ID, h.ID)
 		}

@@ -196,6 +196,9 @@ type bgProber struct {
 	// onCompact: invoked after a live probe confirms a compaction-only round,
 	// routing through the server's whitelist gate (maySuppressDone).
 	onCompact func(pane string, round int64, ev doneDecisionEvidence)
+	// sameSession reports whether two session IDs for pane belong to the same
+	// live process (across /branch or /clear).
+	sameSession func(pane, a, b string) bool
 }
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
@@ -435,19 +438,32 @@ func (p *bgProber) setOnCompact(f func(pane string, round int64, ev doneDecision
 	p.mu.Unlock()
 }
 
+func (p *bgProber) setSameSession(f func(pane, a, b string) bool) {
+	p.mu.Lock()
+	p.sameSession = f
+	p.mu.Unlock()
+}
+
 // decorate tells sum's agents what they left running. It NEVER mutates
 // StatusDone to StatusIdle directly: interrupt suppression flows strictly
 // through the whitelist gate (mayMarkRoundInterrupted → seenRounds.withSeen).
 func (p *bgProber) decorate(sum *herdrSummary) {
 	p.mu.Lock()
+	same := p.sameSession
 	defer p.mu.Unlock()
+	matchSess := func(pane, a, b string) bool {
+		if strings.EqualFold(a, b) {
+			return true
+		}
+		return same != nil && same(pane, a, b)
+	}
 	for i := range sum.Workspaces {
 		for j := range sum.Workspaces[i].Agents {
 			a := &sum.Workspaces[i].Agents[j]
-			if m, ok := p.models[a.PaneID]; ok && a.Session != "" && strings.EqualFold(m.session, a.Session) {
+			if m, ok := p.models[a.PaneID]; ok && a.Session != "" && matchSess(a.PaneID, m.session, a.Session) {
 				a.Model = m.model
 			}
-			if b := p.panes[a.PaneID]; b != nil && (a.Session == "" || strings.EqualFold(b.session, a.Session)) {
+			if b := p.panes[a.PaneID]; b != nil && (a.Session == "" || matchSess(a.PaneID, b.session, a.Session)) {
 				a.Bg, a.BgN, a.BgSince = b.state, b.n, b.since
 				if b.state == bgNone {
 					a.Failed = b.failed // (with subagents out, its turn is not over: not failed yet)
@@ -803,55 +819,26 @@ func (p *bgProber) once(ctx context.Context) {
 	}
 }
 
-// bgSession: the agent session of a pane, as herdr says (its integration
-// does, in some versions), else as this gateway found it reading the
-// pane's conversation, through this terminal session or another of the
-// owner's to the same herdr server (the same host and socket).
+// bgSession: the agent session of a pane, preferring what this gateway located
+// from the host process (sessions/<pid>.json matched by procStart for Claude
+// Code; presence/<uuid>.lock for agy) over herdr's agent_session, which can
+// lag behind /branch or /clear. Falls back to said only when no located
+// session exists.
 func (s *Server) bgSession(sess *term.Session, pane, said string) string {
-	if said != "" {
-		return said
-	}
-	if sid := s.herdrSocks.locatedOf(sess.ID, pane); sid != "" {
-		return sid
-	}
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" || s.terms == nil {
-		return ""
-	}
-	for _, o := range s.terms.Running(sess.OwnerID, sess.HostID) {
-		if o.ID != sess.ID && socket != "" && s.herdrSocks.get(o.ID) == socket {
-			if sid := s.herdrSocks.locatedOf(o.ID, pane); sid != "" {
-				return sid
+	if s != nil && sess != nil && pane != "" {
+		if loc, ok := s.locatedProcAcross(sess, sess.ID, pane); ok && loc.sid != "" {
+			if hp, hasPane := s.herdrSocks.paneOf(sess.ID, pane); !hasPane || hp.TerminalID == "" || loc.termID == "" || sanitizeTermID(hp.TerminalID) == loc.termID {
+				return loc.sid
 			}
 		}
 	}
-	return ""
+	return said
 }
 
 // locatedEverywhere notes what a herdr pane runs (sid; "" none) for each
 // of the owner's connections to that herdr server: the pane is one.
 func (s *Server) locatedEverywhere(sess *term.Session, pane, sid string, at time.Time) {
-	note := func(id string) {
-		s.herdrSocks.setLocated(id, pane, sid, at)
-		if sid == "" {
-			return
-		}
-		if cmds := s.herdrSocks.cmdsOf(id); cmds != nil {
-			if p, ok := s.herdrSocks.paneOf(id, pane); ok {
-				cmds.consider(pane, p.Agent, p.AgentStatus, sid)
-			}
-		}
-	}
-	note(sess.ID)
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" || s.terms == nil {
-		return
-	}
-	for _, o := range s.terms.Running(sess.OwnerID, sess.HostID) {
-		if o.ID != sess.ID && s.herdrSocks.get(o.ID) == socket {
-			note(o.ID)
-		}
-	}
+	s.locatedProcEverywhere(sess, pane, 0, 0, "", sid, "", "", at)
 }
 
 // bgTailCommand prints, for each validated Claude Code session id given,

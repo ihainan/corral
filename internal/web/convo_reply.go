@@ -193,19 +193,29 @@ func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Ses
 }
 
 func (s *Server) readClaudeInstanceLogTail(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool) {
+	return s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, claudeInstanceTailBytes)
+}
+
+func (s *Server) readClaudeInstanceLogTailBytes(ctx context.Context, sess *term.Session, logPath string, tailBytes int) ([]byte, bool) {
 	if strings.TrimSpace(logPath) == "" || sess == nil || sess.Client() == nil {
 		return nil, false
 	}
-	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if tailBytes <= 0 {
+		tailBytes = claudeInstanceTailBytes
+	}
+	if tailBytes > claudeInstanceMaxTailBytes {
+		tailBytes = claudeInstanceMaxTailBytes
+	}
+	tctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 	// (The same window corrald checks the instance in before each key: a
 	// question with previews can be one log line far longer than the 16 KiB
 	// the conversation's tails read.)
-	raw, err := sshx.Output(tctx, sess.Client(), claudeInstanceTailCommand(logPath), claudeInstanceTailBytes+64)
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+	res, err := sshx.Exec(tctx, sess.Client(), claudeInstanceTailBytesCommand(logPath, tailBytes), tailBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil || len(bytes.TrimSpace(res.Out)) == 0 {
 		return nil, false
 	}
-	return raw, true
+	return res.Out, true
 }
 
 func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
@@ -346,10 +356,19 @@ func validReplyKeys(keys []string) bool {
 	if len(keys) == 0 || len(keys) > 9 {
 		return false
 	}
+	hasDigit := false
 	for _, k := range keys {
 		if !replyKeys[k] {
 			return false
 		}
+		if len(k) == 1 && k[0] >= '0' && k[0] <= '9' {
+			hasDigit = true
+		}
+	}
+	// Digit keys must be sent alone so they always pass single-digit menu
+	// option verification (never combined with arrows or Enter like ["down","2"]).
+	if hasDigit {
+		return len(keys) == 1
 	}
 	if len(keys) <= 4 {
 		return true
@@ -374,6 +393,15 @@ func validReplyKeys(keys []string) bool {
 func keysHasEnter(keys []string) bool {
 	for _, k := range keys {
 		if k == "enter" || k == "Enter" {
+			return true
+		}
+	}
+	return false
+}
+
+func keysHasSpace(keys []string) bool {
+	for _, k := range keys {
+		if k == "space" || k == "Space" {
 			return true
 		}
 	}
@@ -419,10 +447,10 @@ func stripReplyGateTarget(gate string) string {
 
 // replyMenuTargetForScreen validates that rawScreen still matches wantDigest
 // and resolves the exact menu target (label + scope when present) that keys
-// will confirm. Fail-closed for every Enter reply across all agents: if the
-// cursor option or target option cannot be read, or if wantChoice from the
-// frontend disagrees with the backend target, refuses with 409 menu_unreadable
-// without sending any keys.
+// will confirm. Fail-closed for every Enter reply and single-digit reply
+// ("1"-"9") across all agents: if the cursor option or target option cannot be
+// read, or if wantChoice from the frontend disagrees with the backend target,
+// refuses with 409 menu_unreadable without sending any keys.
 func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
 	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, nil)
 }
@@ -451,18 +479,45 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 		}
 		return target, "", "", true
 	}
+	rawClean := strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen))
+	plain := panelSGR.ReplaceAllString(rawClean, "")
 	_, curDigest, _ := screenOf(rawScreen)
 	if curDigest != wantDigest {
-		if agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now()) {
+		matchedPlain := false
+		if agent == "opencode" && strings.Contains(rawClean, "\x1b[") {
+			plainTrimmed := strings.TrimRight(plain, " \t\n")
+			_, plainDigest, _ := screenOf([]byte(plainTrimmed))
+			matchedPlain = plainDigest == wantDigest
+		}
+		if !matchedPlain && (agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now())) {
 			return "", "screen_changed", "the screen changed; look again before answering", false
 		}
 	}
-	if len(keys) == 0 || !keysHasEnter(keys) {
+	if len(keys) == 0 {
 		return "", "", "", true
 	}
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
-	target, err := convo.ResolveMenuEnterTarget(agent, plain, keys, wantChoice)
+	if convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
+		return "", "bad_request", "digit keys must be sent alone", false
+	}
+	if convo.IsMenuDigitKeys(keys) {
+		target, err := convo.ResolveMenuDigitTarget(agent, plain, keys, wantChoice)
+		if err != nil || target == "" {
+			return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+		}
+		return target, "", "", true
+	}
+	if !keysHasEnter(keys) {
+		return "", "", "", true
+	}
+	enterScreen := plain
+	if agent == "opencode" || agent == "" {
+		enterScreen = rawClean
+	}
+	target, err := convo.ResolveMenuEnterTarget(agent, enterScreen, keys, wantChoice)
 	if err != nil || target == "" {
+		if errors.Is(err, convo.ErrMenuChanged) {
+			return "", "menu_changed", convo.ErrMenuChanged.Error(), false
+		}
 		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
 	}
 	return target, "", "", true
@@ -472,10 +527,13 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 // (semLogTailBytes): a pending call found here is one it can verify.
 const claudeInstanceTailBytes = 512 << 10
 
-// claudeInstanceTailCommand reads the end of one Claude Code session log,
-// given as an argument (never in the script).
-func claudeInstanceTailCommand(logPath string) string {
-	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && tail -c `+strconv.Itoa(claudeInstanceTailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
+// claudeInstanceTailBytesCommand reads the last tailBytes of one Claude Code
+// session log, given as an argument (never in the script), refusing symlinks.
+func claudeInstanceTailBytesCommand(logPath string, tailBytes int) string {
+	if tailBytes <= 0 {
+		tailBytes = claudeInstanceTailBytes
+	}
+	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && tail -c `+strconv.Itoa(tailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
 }
 
 // semScreenKey: what a screen read is cached under. Two panes can show the
@@ -483,3 +541,167 @@ func claudeInstanceTailCommand(logPath string) string {
 func semScreenKey(sessionID, pane, digest string) string {
 	return sessionID + "\x00" + pane + "\x00" + digest
 }
+
+// replyDigitCheckPipe verifies on the remote host right before pressing a
+// single digit key (1-9) on reply:/replycd: that the freshly re-read screen
+// still renders a readable numbered choice menu with exactly one cursor row
+// (not on Submit/Next or a free-text input row) and a unique printed option
+// matching $_rd_digit. Mirrors corrald's pre-digit fail-closed check.
+const replyDigitCheckPipe = `tr -d '\000\r' | LC_ALL=C awk -v want="$_rd_digit" '
+function strip_ansi(s) {
+  gsub(/\033\[[0-9;:]*m/, "", s)
+  return s
+}
+function trim(s) {
+  sub(/^[ \t]+/, "", s)
+  sub(/[ \t]+$/, "", s)
+  return s
+}
+function strip_edge(s) {
+  sub(/^[ \t]*(\||│)[ \t]*/, "", s)
+  sub(/[ \t]*(\||│)[ \t]*$/, "", s)
+  return s
+}
+function has_cursor(s) {
+  return (s ~ /^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)/)
+}
+function is_submit_row(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*/, "", t)
+  sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
+  t = tolower(t)
+  return (t == "submit" || t == "next")
+}
+function get_num_row(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*/, "", t)
+  if (t ~ /^[1-9][.)][ \t]+[^ \t]/) {
+    return substr(t, 1, 1) + 0
+  }
+  return 0
+}
+function row_label(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*[1-9][.)][ \t]+/, "", t)
+  sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
+  sub(/^\[[ xX✔✓]\][ \t]+/, "", t)
+  return tolower(trim(t))
+}
+function is_chat_row(s) {
+  return (row_label(s) == "chat about this")
+}
+function is_own_input(s,   t) {
+  t = row_label(s)
+  return (t ~ /^(type something|type your own|enter your own|tell (claude|codex|agy|devin|it) what to do differently|something else)/)
+}
+function is_footer_or_decor(s,   t, tl) {
+  t = trim(s)
+  if (t == "") return 1
+  if (t ~ /^(\||│|╭|╮|╰|╯|─|━|┌|┐|└|┘|├|┤|═|-)+$/) return 1
+  tl = tolower(t)
+  if (tl ~ /(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend|enter|tab|space to toggle|arrow|notes|ctrl\+|shift\+tab|more line|more option|shortcuts|bypass permissions|accept-edits|accept edits|auto mode|plan mode)/) return 1
+  if (t ~ /^(↑|↓|⏵|⏸)/) return 1
+  return 0
+}
+{
+  lines[NR] = strip_ansi($0)
+}
+END {
+  n = NR
+  while (n > 0 && trim(lines[n]) == "") n--
+  if (n <= 0) exit 1
+
+  end = n
+  skipped = 0
+  while (end > 0 && skipped < 24) {
+    l = lines[end]
+    if (get_num_row(l) > 0 || is_submit_row(l)) break
+    if (is_footer_or_decor(l)) {
+      end--
+      skipped++
+      continue
+    }
+    # Allow up to 3 wrapped continuation lines directly below the last numbered option
+    found_prev_num = 0
+    for (j = end - 1; j >= 1 && end - j <= 3; j--) {
+      if (get_num_row(lines[j]) >= 2) {
+        found_prev_num = 1
+        break
+      }
+      if (trim(lines[j]) == "" || is_footer_or_decor(lines[j])) break
+    }
+    if (found_prev_num && skipped > 0) {
+      end--
+      skipped++
+      continue
+    }
+    if (found_prev_num && l !~ /^[ \t]/ && lines[end - 1] ~ /[\/-][^ \t]*$/) {
+      end--
+      skipped++
+      continue
+    }
+    break
+  }
+  if (end <= 0) exit 1
+  if (get_num_row(lines[end]) <= 0 && !is_submit_row(lines[end])) exit 1
+
+  rc = 0
+  marked = 0
+  cont = 0
+  first_num = 0
+  have_chat_last = 0
+  for (i = end; i >= 1; i--) {
+    l = lines[i]
+    if (is_submit_row(l)) {
+      if (rc == 0 || (rc == 1 && have_chat_last)) {
+        rc++
+        r_num[rc] = 0
+        r_sub[rc] = 1
+        r_sel[rc] = has_cursor(l)
+        r_own[rc] = 0
+        if (r_sel[rc]) marked++
+        cont = 0
+        continue
+      }
+      break
+    }
+    num = get_num_row(l)
+    if (num > 0) {
+      if (first_num > 0 && num != first_num - 1) {
+        if (!(rc == 1 && have_chat_last && num < first_num)) break
+      }
+      first_num = num
+      rc++
+      r_num[rc] = num
+      r_sub[rc] = 0
+      r_sel[rc] = has_cursor(l)
+      r_own[rc] = is_own_input(l)
+      if (rc == 1 && is_chat_row(l)) have_chat_last = 1
+      if (r_sel[rc]) marked++
+      cont = 0
+      continue
+    }
+    if (trim(l) == "" || trim(l) ~ /^(─|━|-|═)+$/) {
+      cont++
+      if (cont > 3) break
+      continue
+    }
+    if (l ~ /\?[ \t]*$/ || l ~ /？[ \t]*$/) break
+    cont++
+    if (cont > 12) break
+  }
+  if (rc < 2 || marked != 1) exit 1
+
+  want_ok = 0
+  for (k = 1; k <= rc; k++) {
+    if (r_sel[k] && (r_sub[k] || r_own[k])) exit 1
+    if (!r_sub[k]) {
+      num = r_num[k]
+      if (seen[num]) exit 1
+      seen[num] = 1
+      if (num == want + 0) want_ok = 1
+    }
+  }
+  if (!want_ok) exit 1
+  exit 0
+}'`

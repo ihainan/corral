@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 // codexIdleInput: Codex at rest, its input empty: nothing says it works
@@ -175,6 +177,53 @@ func codexTypedFoot(foot string) bool {
 
 var codexEmptyHints = regexp.MustCompile(`^(?:← for agents · )?\? for shortcuts\b`)
 
+func codexMenuContLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || trimmed == "Implement this plan?" {
+		return false
+	}
+	if codexMenuChoice.MatchString(line) || codexMenuNext.MatchString(line) || codexMenuKeys.MatchString(line) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "• ") || strings.HasPrefix(trimmed, "◦ ") {
+		return false
+	}
+	if convo.IsRuleLine(line) || convo.IsBoxLine(line) || convo.IsScrollHint(line) {
+		return false
+	}
+	return true
+}
+
+// codexPrevMenuOption returns the index of the preceding unhighlighted numbered
+// Codex option above idx, stepping over wrapped description/label continuation
+// lines between options. Returns -1 if none is found within 8 lines.
+func codexPrevMenuOption(lines []string, idx int) int {
+	for k := idx - 1; k >= 0 && idx-k <= 8; k-- {
+		if codexMenuNext.MatchString(lines[k]) {
+			return k
+		}
+		if !codexMenuContLine(lines[k]) {
+			return -1
+		}
+	}
+	return -1
+}
+
+// codexNextMenuOption returns the index of the following unhighlighted numbered
+// Codex option below idx, stepping over wrapped description/label continuation
+// lines of option idx. Returns -1 if none is found within 8 lines.
+func codexNextMenuOption(lines []string, idx, end int) int {
+	for k := idx + 1; k < end && k-idx <= 8; k++ {
+		if codexMenuNext.MatchString(lines[k]) {
+			return k
+		}
+		if !codexMenuContLine(lines[k]) {
+			return -1
+		}
+	}
+	return -1
+}
+
 // codexMenu: lines[at] is a menu's marked choice, not the input: "› 1.
 // Yes, proceed", another choice beside it, and Codex's keys for its menus
 // under them ("Press enter to confirm or esc to cancel", "enter select · esc
@@ -185,8 +234,9 @@ func codexMenu(lines []string, at, end int) bool {
 		return false
 	}
 	// (Another choice beside it: under it, or above — the marked one the
-	// last, its cursor moved there: review p4-2.)
-	if !(at+1 < end && codexMenuNext.MatchString(lines[at+1])) && !(at > 0 && codexMenuNext.MatchString(lines[at-1])) {
+	// last, its cursor moved there: review p4-2; stepping over wrapped
+	// description continuation lines.)
+	if codexNextMenuOption(lines, at, end) < 0 && codexPrevMenuOption(lines, at) < 0 {
 		return false
 	}
 	for _, l := range lines[at+1 : end] {

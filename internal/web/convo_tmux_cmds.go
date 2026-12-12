@@ -64,6 +64,6 @@ func (s *Server) tmuxCmdsTell(sess *term.Session, st *convoState) ([]bgCmd, []bg
 	if st.agent == "codex" || st.agent == "agy" {
 		session = strings.ToLower(session) // (a Codex's/agy's commands are found by its thread/conversation, as the scan prints it)
 	}
-	p.consider(st.bind.Pane, st.agent, status, session)
+	p.considerProc(st.bind.Pane, st.agent, status, session, nil, st.bind.PID, st.bind.Start)
 	return splitBgCmds(p.of(st.bind.Pane, session))
 }

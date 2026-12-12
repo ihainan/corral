@@ -25,13 +25,14 @@ const (
 
 // ClaudeInstanceMatch is returned by FindPendingClaudeToolUse.
 type ClaudeInstanceMatch struct {
-	Status     InstanceStatus  `json:"status"`
-	ID         string          `json:"id,omitempty"`
-	ToolName   string          `json:"tool_name,omitempty"`
-	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
-	CWD        string          `json:"cwd,omitempty"`
-	Version    string          `json:"version,omitempty"` // Claude Code version that made the call
-	Candidates []string        `json:"candidates,omitempty"`
+	Status             InstanceStatus  `json:"status"`
+	ID                 string          `json:"id,omitempty"`
+	ToolName           string          `json:"tool_name,omitempty"`
+	ToolInput          json.RawMessage `json:"tool_input,omitempty"`
+	CWD                string          `json:"cwd,omitempty"`
+	Version            string          `json:"version,omitempty"` // Claude Code version that made the call
+	Candidates         []string        `json:"candidates,omitempty"`
+	AllCandidatesMatch bool            `json:"all_candidates_match,omitempty"`
 }
 
 // ClaudeInstanceCheck is returned by VerifyClaudeToolUsePending.
@@ -303,10 +304,21 @@ func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (Claude
 			return m, false
 		default:
 			ids := make([]string, len(matches))
+			allMatch := true
+			anyMatch := false
 			for i, item := range matches {
 				ids[i] = item.id
+				if ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, sem) {
+					anyMatch = true
+				} else {
+					allMatch = false
+				}
 			}
-			return ClaudeInstanceMatch{Status: InstanceAmbiguous, Candidates: ids}, false
+			return ClaudeInstanceMatch{
+				Status:             InstanceAmbiguous,
+				Candidates:         ids,
+				AllCandidatesMatch: allMatch,
+			}, !anyMatch
 		}
 	}
 }
@@ -1960,7 +1972,11 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 					continue
 				}
 			}
-			if askQuestionShown(sem, q.Question) && askOptionsShown(sem, q.Options) {
+			qOK := askQuestionShown(sem, q.Question)
+			if !qOK && sem.Scrolled && strings.TrimSpace(sem.Question) == "" && len(sem.QuestionLines) == 0 && len(askAgentOptions(sem.Options)) >= 2 {
+				qOK = true
+			}
+			if qOK && askOptionsShown(sem, q.Options) {
 				return true
 			}
 		}
@@ -2156,11 +2172,24 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 		return true
 	}
 	got := askAgentOptions(sem.Options)
+	wantSlice := want
 	if len(got) != len(want) {
-		return false
+		if !sem.Scrolled || len(got) == 0 || len(got) > len(want) {
+			return false
+		}
+		startNum := got[0].Number
+		if startNum < 1 || startNum-1+len(got) > len(want) {
+			return false
+		}
+		for i, o := range got {
+			if o.Number != startNum+i {
+				return false
+			}
+		}
+		wantSlice = want[startNum-1 : startNum-1+len(got)]
 	}
-	for i := range want {
-		if !askOptionMatches(got[i], want[i], sem.ScreenCols) {
+	for i := range wantSlice {
+		if !askOptionMatches(got[i], wantSlice[i], sem.ScreenCols) {
 			return false
 		}
 	}

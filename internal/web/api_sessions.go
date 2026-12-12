@@ -851,6 +851,7 @@ func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64
 	_ = s.store.BumpConnVersion(ctx, ownerID, hostID)
 	s.closeHostForwards(ownerID, hostID)
 	s.forgetHostCode(ownerID, hostID)
+	s.permHooks.invalidateHostBackend(ownerID, hostID)
 	s.forgetThrough(ctx, ownerID, hostID)
 }
 

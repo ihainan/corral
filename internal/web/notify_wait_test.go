@@ -5,10 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
 )
 
@@ -405,7 +409,7 @@ func TestAlertAnswer(t *testing.T) {
 	tag := waitTagPrefix(id) + "w1-p1"
 	alert := func(token string) {
 		w := h.srv.waitAlerts.begin(tag)
-		if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: token, keys: map[string]bool{"1": true, "2": true}}, sent(true)) {
+		if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: token, keys: map[string]bool{"1": true, "2": true}, choices: map[string]string{"1": "Yes", "2": "No"}}, sent(true)) {
 			t.Fatal("alert not kept")
 		}
 	}
@@ -448,6 +452,34 @@ func TestAlertAnswer(t *testing.T) {
 	mustStatus(t, answer(admin, "t3", "2"), 409, "changed screen")
 	if len(hd.typed()) != 1 {
 		t.Fatal("typed into a changed screen")
+	}
+
+	// Alert token missing stored choice label (or mismatched choice label) must refuse fail-closed (Item 5).
+	hd.setScreen("Confirm this step?\n❯ 1. Yes\n  2. No")
+	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	wNoChoice := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: tag, wait: wNoChoice, user: me, session: id, pane: "w1:p1",
+		digest: digest, token: "t-no-choice", keys: map[string]bool{"1": true},
+	}, sent(true))
+	rNoChoice := answer(admin, "t-no-choice", "1")
+	mustStatus(t, rNoChoice, 409, "alert without choice label")
+	if rNoChoice.code() != "menu_unreadable" {
+		t.Fatalf("alert without choice code = %q, want menu_unreadable", rNoChoice.code())
+	}
+	wWrongChoice := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: tag, wait: wWrongChoice, user: me, session: id, pane: "w1:p1",
+		digest: digest, token: "t-wrong-choice", keys: map[string]bool{"1": true},
+		choices: map[string]string{"1": "No"},
+	}, sent(true))
+	rWrong := answer(admin, "t-wrong-choice", "1")
+	mustStatus(t, rWrong, 409, "alert with mismatched choice label")
+	if rWrong.code() != "menu_unreadable" {
+		t.Fatalf("alert with mismatched choice code = %q, want menu_unreadable", rWrong.code())
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("missing/mismatched alert choices must not send keys, got %v", hd.typed())
 	}
 }
 
@@ -604,5 +636,91 @@ func TestWaitQuestionMultilineCommandPreservesNewlinesAndDisablesQuickApprove(t 
 	ws := waitQuestionFor("claude", singleDashScreen)
 	if ws.kind != waitKindApprove || ws.command != "echo single-only" || !ws.complete {
 		t.Fatalf("single-line dashed command = (kind=%q cmd=%q complete=%v), want approve/echo single-only/true", ws.kind, ws.command, ws.complete)
+	}
+}
+
+func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
+	// Review3 #7: Narrow pane wraps "Yes, run command" onto two indented lines.
+	narrowAgy := strings.Join([]string{
+		"──────────────────────────────",
+		"Run this command?",
+		"  pwd",
+		"❯ 1. Yes, run",
+		"     command",
+		"  2. Always allow",
+		"     for pwd",
+		"  3. No, cancel",
+		"esc to cancel",
+	}, "\n")
+	w := waitQuestionFor("agy", narrowAgy)
+	if w.kind != waitKindApprove || !w.complete || len(w.menu) != 3 {
+		t.Fatalf("narrow agy waitQuestion = %+v", w)
+	}
+	if w.menu[0].label != "Yes, run command" {
+		t.Fatalf("narrow agy option 1 label = %q, want %q", w.menu[0].label, "Yes, run command")
+	}
+	if w.menu[1].label != "Always allow for pwd" {
+		t.Fatalf("narrow agy option 2 label = %q, want %q", w.menu[1].label, "Always allow for pwd")
+	}
+	if w.menu[2].label != "No, cancel" {
+		t.Fatalf("narrow agy option 3 label = %q, want %q", w.menu[2].label, "No, cancel")
+	}
+	if got, err := convo.ResolveMenuDigitTarget("agy", narrowAgy, []string{"1"}, w.menu[0].label); err != nil || got != "1. Yes, run command" {
+		t.Fatalf("ResolveMenuDigitTarget on narrow agy button 1 = (%q, %v)", got, err)
+	}
+
+	// End-to-end alert generation: wrapped full label produces valid button;
+	// truncated label that cannot be assembled into a complete choice suppresses that button.
+	var curScr string
+	var scrMu sync.Mutex
+	setScr := func(scr string) {
+		scrMu.Lock()
+		curScr = scr
+		scrMu.Unlock()
+	}
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		scrMu.Lock()
+		defer scrMu.Unlock()
+		return curScr, "dig-agy-wrap", true
+	})
+	sessID := "abcd1234ef567890"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "agy", AgentStatus: herdr.StatusBlocked, Label: "worker"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Demo"}}, Panes: []herdr.Pane{pane}}
+	s, sess, host := newTestNotifyServer(sessID, snap, nil)
+
+	// 1. Wrapped complete label -> button carries full "Yes, run command".
+	setScr(narrowAgy)
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got := waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
+	if len(got) != 1 || len(got[0].Actions) != 2 {
+		t.Fatalf("wrapped agy alert actions = %+v", got)
+	}
+	if got[0].Actions[0].Title != "Yes, run command" || got[0].Actions[1].Title != "No, cancel" {
+		t.Fatalf("wrapped agy button titles = %+v, want Yes, run command / No, cancel", got[0].Actions)
+	}
+
+	// 2. Truncated label ending with ellipsis ("Yes, run…") -> button 1 MUST NOT be generated.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+	truncatedAgy := strings.Join([]string{
+		"──────────────────────────────",
+		"Run this command?",
+		"  pwd",
+		"❯ 1. Yes, run…",
+		"  2. No, cancel",
+		"esc to cancel",
+	}, "\n")
+	setScr(truncatedAgy)
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("truncated agy alert count = %d, want 1", len(got))
+	}
+	for _, act := range got[0].Actions {
+		if act.Action == "1" {
+			t.Fatalf("truncated option 1 MUST NOT generate a button, got %+v", got[0].Actions)
+		}
 	}
 }

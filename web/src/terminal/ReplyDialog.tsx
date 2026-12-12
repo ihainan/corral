@@ -34,6 +34,7 @@ interface Screen {
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
+  focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
 // folds: the screen may go behind a button, its choices all there is to
@@ -358,8 +359,23 @@ export function useReply(
                   ? 'state'
                   : 'changed'
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
-        if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
-        else void load().then(() => live.current && setChanged(nextChanged))
+        const extraInst = typeof e.extra.instance_id === 'string' ? e.extra.instance_id : undefined
+        const extraFocused = typeof e.extra.focused_choice === 'string' ? e.extra.focused_choice : undefined
+        const needsInst = targetRef.current.agent === 'claude' || !targetRef.current.agent
+        const needsFocused = targetRef.current.agent === 'opencode'
+        if (typeof e.extra.digest === 'string' && (extraInst || !needsInst) && (extraFocused || !needsFocused)) {
+          setScreen(
+            keepShown({
+              text: String(e.extra.text ?? ''),
+              digest: e.extra.digest,
+              cut: e.extra.cut === true,
+              ...(extraInst ? { instance_id: extraInst } : {}),
+              ...(extraFocused ? { focused_choice: extraFocused } : {}),
+            }),
+          )
+        } else {
+          void load().then(() => live.current && setChanged(nextChanged))
+        }
         setChanged(nextChanged)
       } else if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
         setRefusalCode(e.code)
@@ -674,14 +690,14 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
 // another choice, asked anew. Enter takes the choice marked on the screen,
 // so it asks as that one does.)
 function useConfirm(
-  screen: { text: string; digest: string } | null,
+  screen: { text: string; digest: string; instance_id?: string; focused_choice?: string } | null,
   opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[],
   send: (keys: string[], choice?: string) => void,
   onStart?: () => void,
   canAct?: () => boolean,
 ) {
   const [asked, setAsked] = useState<{ key: string; digest: string } | null>(null)
-  const digest = screen?.digest ?? ''
+  const digest = screen ? screen.digest + '\0' + (screen.instance_id ?? '') + '\0' + (screen.focused_choice ?? '') : ''
   useEffect(() => {
     if (!asked) return
     const tm = window.setTimeout(() => setAsked(null), 6000)
@@ -694,17 +710,26 @@ function useConfirm(
     const keys = given ?? o?.keys ?? [key] // (a row chosen by the arrows: its own keys — cursorMenu)
     if (o && lasting(o.label) && !(asked?.key === key && asked.digest === digest)) return setAsked({ key, digest })
     setAsked(null)
-    send(keys, keys.includes('enter') ? (o?.rawLabel ?? o?.label) : undefined)
+    const isDigit = keys.length === 1 && /^[1-9]$/.test(keys[0])
+    send(keys, keys.includes('enter') || isDigit ? (o?.rawLabel ?? o?.label) : undefined)
   }
   // Enter: the choice marked ("❯ 2."), the last marked on the screen (the
-  // menu is at its end; one before it is of earlier output). None told,
-  // where a choice lasts, Enter asks for its second too.
+  // menu is at its end; one before it is of earlier output), or the
+  // backend-recorded ANSI focused option (e.g. OpenCode horizontal bar). None
+  // told, where a choice lasts, Enter asks for its second too.
   const enter = () => {
     if (canAct && !canAct()) return
     onStart?.()
     const marks = screen ? [...screen.text.matchAll(/^[\s│┃|]*❯\s*(\d)[.)]/gm)] : []
     const m = marks.length ? marks[marks.length - 1][1] : null
     if (m && opts.some((o) => o.key === m)) return choose(m, ['enter'])
+    const focused = screen?.focused_choice?.trim()
+    if (focused) {
+      if (lasting(focused) && !(asked?.key === 'enter' && asked.digest === digest)) return setAsked({ key: 'enter', digest })
+      setAsked(null)
+      send(['enter'], focused)
+      return
+    }
     if (opts.some((o) => lasting(o.label)) && !(asked?.key === 'enter' && asked.digest === digest)) return setAsked({ key: 'enter', digest })
     setAsked(null)
     send(['enter'])

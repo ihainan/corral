@@ -1014,26 +1014,27 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 		cx.setScreen("› \n", "codex | proj")
 	}, "cfree", cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "2+3~", nil, 0, "ab123", 0)
 
-	cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "[ . ] Action Required | proj")
+	cxAsk := "Approve tool?\n› 1. Yes\n  2. No\nPress enter to confirm or esc to cancel\n"
+	cx.setScreen(cxAsk, "[ . ] Action Required | proj")
 	_, cxDig, _ := screenOf(cx.capture(false))
 	cx.assertParity("codex_creply_match_0", func() {
-		cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "[ . ] Action Required | proj")
+		cx.setScreen(cxAsk, "[ . ] Action Required | proj")
 	}, "creply:"+cxDig, cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "keys", []string{"1"}, 0, "", 0)
 
 	cx.assertParity("codex_creply_not_waiting_9", func() {
-		cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "codex | proj")
+		cx.setScreen(cxAsk, "codex | proj")
 	}, "creply:"+cxDig, cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "keys", []string{"1"}, 0, "", 9)
 
 	cx.assertParity("codex_preply_match_0", func() {
-		cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "codex | proj")
+		cx.setScreen(cxAsk, "codex | proj")
 	}, "preply:"+cxDig, cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "keys", []string{"1"}, 0, "", 0)
 
 	cx.assertParity("codex_cscreen_match_0", func() {
-		cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "codex | proj")
+		cx.setScreen(cxAsk, "codex | proj")
 	}, "cscreen:"+cxDig, cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "keys", []string{"Escape"}, 0, "", 0)
 
 	cx.assertParity("codex_cscreen_changed_10", func() {
-		cx.setScreen("Approve tool?\n1. Yes\n2. No\n", "codex | proj")
+		cx.setScreen(cxAsk, "codex | proj")
 	}, "cscreen:"+strings.Repeat("1", 64), cx.session, cx.paneID, cx.agentPID, cx.agentStart, codexSID, "keys", []string{"Escape"}, 0, "", 10)
 
 	// 2. OpenCode: ofree:<digest> (match -> 0, draft -> 17, missing box -> 9).
@@ -1072,7 +1073,7 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 	agyRule := strings.Repeat("─", 40)
 	agyEmpty := agyRule + "\n> Ask anything...\n" + agyRule + "\n  auto · Gemini\n"
 	agyDraft := agyRule + "\n> unsent text\n" + agyRule + "\n  auto · Gemini\n"
-	agyAsk := "Allow command?\n1. Allow\n2. Deny\n"
+	agyAsk := "Allow command?\n› 1. Allow\n  2. Deny\nEsc to cancel\n"
 
 	ag.setScreen(agyEmpty, "")
 	agyDig, ok := agyBoxDigest(ag.capture(false))

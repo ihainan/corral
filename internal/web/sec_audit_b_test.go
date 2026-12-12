@@ -1248,7 +1248,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wA := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wA, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-9a", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-9a", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rA := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-9a", "key": "1"})
@@ -1266,7 +1266,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wB := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wB, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-9b", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-9b", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rB := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-9b", "key": "1"})
@@ -1278,6 +1278,29 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	// Case C (#10): Late AgentSession metadata backfill bumps seenRounds.n
 	// (initRound -> initRound+1) while status=blocked, terminal_id=tid-1, state_change_seq=10
 	// stay identical. Valid push token MUST succeed (200 OK)!
+	const backfillSID = "cccccccc-3333-4333-8333-333333333355"
+	const backfillLog = "/home/user/.claude/projects/-work/" + backfillSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevBackfillProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: backfillSID, log: backfillLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_echo_ok","name":"Bash","input":{"command":"echo ok"}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevBackfillProbe
+		notifyTimingMu.Unlock()
+	})
 	rounds.number(&herdrSummary{
 		Workspaces: []herdrWorkspace{{
 			Agents: []herdrAgent{{
@@ -1298,7 +1321,7 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	wC := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wC, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "tok-10c", keys: map[string]bool{"1": true},
+		digest: digest, token: "tok-10c", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
 	rC := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-10c", "key": "1"})

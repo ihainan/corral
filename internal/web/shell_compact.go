@@ -1,0 +1,38 @@
+package web
+
+import (
+	"regexp"
+	"strings"
+)
+
+var shellHeredocStartRe = regexp.MustCompile(`<<-?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$`)
+
+// stripShellCommentLines drops lines that hold only a comment (first
+// non-blank character '#') from a host script before it is sent. The gated
+// reply script carries long explanatory comments; with them it comes close
+// to Linux's per-argument limit (MAX_ARG_STRLEN, 128 KiB) for `sh -c`.
+// A whole-line comment is a comment in sh, awk and sed alike, and every
+// quote-escape on such a line ('\”) is balanced within the line, so removing
+// it changes nothing that runs. Heredoc bodies are copied as they are.
+func stripShellCommentLines(script string) string {
+	lines := strings.Split(script, "\n")
+	out := lines[:0]
+	heredocEnd := ""
+	for _, l := range lines {
+		if heredocEnd != "" {
+			out = append(out, l)
+			if l == heredocEnd {
+				heredocEnd = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.TrimLeft(l, " \t"), "#") {
+			continue
+		}
+		if m := shellHeredocStartRe.FindStringSubmatch(l); m != nil {
+			heredocEnd = m[1]
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
+}

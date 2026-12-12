@@ -17,7 +17,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/term"
 )
 
 // fakeHerdr is a herdr server on a Unix socket: it answers snapshots and
@@ -36,6 +38,7 @@ type fakeHerdr struct {
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
 	onSend   string
+	onRead   func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
 	onKeys   func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
 	tabs     []any                                  // the snapshot's tabs
 	panes    []any                                  // the snapshot's panes
@@ -86,9 +89,15 @@ func (f *fakeHerdr) serve(c net.Conn) {
 		case "session.snapshot":
 			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": f.panes, "agents": f.agents, "tabs": f.tabs}}
 		case "pane.read":
+			src, _ := req.Params["source"].(string)
 			text := f.screen
-			if src, _ := req.Params["source"].(string); src == "recent" || src == "recent_unwrapped" {
+			if src == "recent" || src == "recent_unwrapped" {
 				text = f.recent
+			}
+			if f.onRead != nil {
+				if override := f.onRead(src); override != "" {
+					text = override
+				}
 			}
 			result = map[string]any{"read": map[string]any{"text": text}}
 		case "pane.process_info":
@@ -180,6 +189,13 @@ func herdrReplyEnv(t *testing.T, h *harness, admin *client, hd *fakeHerdr) (base
 		if cmd == herdr.KeysCommand {
 			return noHerdrConfig // (none: herdr's default keys)
 		}
+		if strings.Contains(cmd, "CORRAL_REPLY_PROBE=1") {
+			return func(ch ssh.Channel) {
+				ch.Write([]byte("CORRAL_REPLY_PROBE=1\x00bootid=11111111-1111-4111-8111-111111111111\x00btime=1700000000\x00hz=100\x00otherfg=codex\x00otherowns=0\x00totalclaude=0\x00"))
+				ch.CloseWrite()
+				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
 		if cmd != herdr.DiscoverCommand {
 			return nil
 		}
@@ -236,14 +252,14 @@ func TestHerdrReply(t *testing.T) {
 	mustStatus(t, admin.do("GET", "/api/sessions/"+id+"/herdr/panes/w1:p1%2F..%2Fx/screen", nil), 400, "bad pane id")
 
 	// The screen the user saw: the key is pressed in that pane.
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}}), 200, "reply with a key")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}, "choice": "No"}), 200, "reply with a key")
 	if s := hd.typed(); len(s) != 1 || s[0]["method"] != "pane.send_keys" || s[0]["pane_id"] != "w1:p1" || len(s[0]["keys"].([]any)) != 1 || s[0]["keys"].([]any)[0] != "2" {
 		t.Fatalf("typed: %v", s)
 	}
 
 	// The same screen again at once (a double tap, a program that has not
 	// redrawn yet): not typed twice.
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}, "choice": "No"})
 	mustStatus(t, r, 409, "same screen answered twice")
 	if r.code() != "already_answered" || len(hd.typed()) != 1 {
 		t.Fatalf("repeated answer: %s, typed %d", r.Body, len(hd.typed()))
@@ -376,7 +392,7 @@ func TestHerdrReplyRacesAndOutcomes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			statuses <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}}).Status
+			statuses <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}, "choice": "Yes"}).Status
 		}()
 	}
 	wg.Wait()
@@ -421,18 +437,18 @@ func TestHerdrReplyRacesAndOutcomes(t *testing.T) {
 	hd.setScreen("❯ 1. Yes\n  2. No\n  3. Later")
 	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	setSend("refuse")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}}), 422, "refused")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 422, "refused")
 	if o := outcome(); o != "refused" {
 		t.Fatalf("outcome %q, want refused", o)
 	}
 	setSend("drop")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}}), 502, "acknowledgement lost")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 502, "acknowledgement lost")
 	if o := outcome(); o != "unknown" {
 		t.Fatalf("outcome %q, want unknown", o)
 	}
 	// It may have been typed: the same screen is not answered again at once.
 	setSend("")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}}), 409, "after a lost acknowledgement")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 409, "after a lost acknowledgement")
 }
 
 // An answer waiting for its turn when its login ends is not typed.
@@ -455,7 +471,7 @@ func TestHerdrReplyEndsWithTheLogin(t *testing.T) {
 	}
 	done := make(chan resp, 1)
 	go func() {
-		done <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}})
+		done <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}, "choice": "Yes"})
 	}()
 	eventually(t, "answer never started waiting", func() bool {
 		h.srv.replies.mu.Lock()
@@ -845,15 +861,736 @@ func TestHerdrUnboundRejectsClippedClaudeApproval(t *testing.T) {
 		t.Fatalf("expected 0 keys typed on clipped refusal, got %v", hd.typed())
 	}
 
-	// 2. Complete (unclipped) prompt on unbound herdr endpoint keeps working.
+	// 2. Complete (unclipped) Claude prompt without a verified foreground
+	//    process/log instance MUST also fail closed (Item 2), and succeeds once
+	//    verified against the current session log.
 	fullScreen := makeClaudeBashPromptScreen("echo full-visible-ok")
 	hd.setScreen(fullScreen)
 	rFullScr := admin.do("GET", base+"screen", nil)
 	mustStatus(t, rFullScr, 200, "get full herdr screen")
 	digFull, _ := rFullScr.json()["digest"].(string)
-	rFull := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "keys": []string{"enter"}})
-	mustStatus(t, rFull, 200, "full visible prompt on unbound herdr entry")
+	rUnverified := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "keys": []string{"enter"}})
+	mustStatus(t, rUnverified, 409, "unverified claude prompt must fail closed")
+	if rUnverified.code() != "cannot_verify" {
+		t.Fatalf("unverified claude reply code = %q, want cannot_verify (%s)", rUnverified.code(), rUnverified.Body)
+	}
+	const fullSID = "aaaaaaaa-1111-4111-8111-111111111111"
+	const fullLog = "/home/user/.claude/projects/-work/" + fullSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: fullSID, log: fullLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_full_ok","name":"Bash","input":{"command":"echo full-visible-ok"}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
+	scrFull := admin.do("GET", base+"screen", nil).json()
+	digFull, _ = scrFull["digest"].(string)
+	instFull, _ := scrFull["instance_id"].(string)
+	rFull := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "instance_id": instFull, "keys": []string{"enter"}})
+	mustStatus(t, rFull, 200, "full visible prompt with verified instance")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
-		t.Fatalf("expected enter typed for full visible prompt, got %v", got)
+		t.Fatalf("expected enter typed for verified full visible prompt, got %v", got)
+	}
+}
+
+func TestHerdrDigitReplyReverifiesScreenBeforeSend(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	screenA := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	screenB := "Do you want to proceed?\n❯ 1. Yes\n  2. Always allow /work/demo\n\nEsc to cancel\n"
+	goneScreen := "Done.\n$ \n"
+	hd.setScreen(screenA)
+	base, _ := herdrReplyEnv(t, h, admin, hd)
+
+	// 1. Race: screen changes to a different menu between the initial read in
+	// replyToPaneWithCheck and the pre-key re-read right before SendKeys.
+	rScr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, rScr, 200, "get initial screen")
+	digA, _ := rScr.json()["digest"].(string)
+
+	var reads atomic.Int32
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return screenA
+		}
+		return screenB
+	}
+	hd.mu.Unlock()
+
+	rChanged := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rChanged, 409, "herdr digit race menu changed")
+	if rChanged.code() != "menu_changed" {
+		t.Fatalf("herdr digit race code = %q, want menu_changed (%s)", rChanged.code(), rChanged.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit race must not send keys, got %v", hd.typed())
+	}
+	if reads.Load() < 2 {
+		t.Fatalf("expected at least 2 screen reads (initial + pre-key re-read), got %d", reads.Load())
+	}
+
+	// 2. Race: menu disappears before the pre-key re-read -> 409 menu_unreadable, 0 keys sent.
+	reads.Store(0)
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return screenA
+		}
+		return goneScreen
+	}
+	hd.mu.Unlock()
+
+	rGone := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rGone, 409, "herdr digit race menu unreadable")
+	if rGone.code() != "menu_unreadable" {
+		t.Fatalf("herdr digit gone code = %q, want menu_unreadable (%s)", rGone.code(), rGone.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit gone must not send keys, got %v", hd.typed())
+	}
+
+	// 3. Steady screen: re-read matches menuWant -> 200 OK and sends digit "2".
+	reads.Store(0)
+	hd.mu.Lock()
+	hd.onRead = nil
+	hd.screen = screenA
+	hd.mu.Unlock()
+
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"2"}, "choice": "No"})
+	mustStatus(t, rOK, 200, "herdr digit steady screen")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "2" {
+		t.Fatalf("herdr digit steady typed = %v, want single key 2", got)
+	}
+}
+
+func TestHerdrDigitAndEnterRejectChangedPromptSubjectOrCursor(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	cmdA := "Allow running command:\n  echo task-alpha\n\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	cmdB := "Allow running command:\n  echo task-beta\n\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	hd.setScreen(cmdA)
+	base, _ := herdrReplyEnv(t, h, admin, hd)
+
+	rScr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, rScr, 200, "get cmdA screen")
+	digA, _ := rScr.json()["digest"].(string)
+
+	// 1. Digit reply: Read 1 shows cmdA + "1. Yes", Read 2 swaps to cmdB + "1. Yes" -> 409 menu_changed, 0 keys.
+	var reads atomic.Int32
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return cmdA
+		}
+		return cmdB
+	}
+	hd.mu.Unlock()
+
+	rDigit := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rDigit, 409, "herdr digit cmdA->cmdB")
+	if rDigit.code() != "menu_changed" {
+		t.Fatalf("herdr digit cmdA->cmdB code = %q, want menu_changed (%s)", rDigit.code(), rDigit.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit cmdA->cmdB must not send keys, got %v", hd.typed())
+	}
+
+	// 2. Enter reply: Read 1 shows cmdA + "❯ 1. Yes", Read 2 swaps to cmdB + "❯ 1. Yes" -> 409 menu_changed, 0 keys.
+	reads.Store(0)
+	rEnter := admin.do("POST", base+"reply", map[string]any{"digest": digA, "keys": []string{"enter"}, "choice": "Yes"})
+	mustStatus(t, rEnter, 409, "herdr enter cmdA->cmdB")
+	if rEnter.code() != "menu_changed" {
+		t.Fatalf("herdr enter cmdA->cmdB code = %q, want menu_changed (%s)", rEnter.code(), rEnter.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr enter cmdA->cmdB must not send keys, got %v", hd.typed())
+	}
+
+	// 3. Digit reply: Read 2 moves cursor onto "Type something." -> 409 menu_changed, 0 keys.
+	askOpt1 := "☐ Pick\nWhich option?\n\n❯ 1. Alpha\n  2. Beta\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+	askOnOwn := strings.Replace(strings.Replace(askOpt1, "❯ 1. Alpha", "  1. Alpha", 1), "  3. Type something.", "❯ 3. Type something.", 1)
+	const askSID = "dddddddd-4444-4444-8444-444444444455"
+	const askLog = "/home/user/.claude/projects/-work/" + askSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevAskProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: askSID, log: askLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_pick","name":"AskUserQuestion","input":{"questions":[{"header":"Pick","question":"Which option?","options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevAskProbe
+		notifyTimingMu.Unlock()
+	})
+	hd.mu.Lock()
+	hd.onRead = nil
+	hd.screen = askOpt1
+	hd.mu.Unlock()
+	scrAsk := admin.do("GET", base+"screen", nil).json()
+	digAsk, _ := scrAsk["digest"].(string)
+	instAsk, _ := scrAsk["instance_id"].(string)
+
+	reads.Store(0)
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return askOpt1
+		}
+		return askOnOwn
+	}
+	hd.mu.Unlock()
+	rOwn := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "keys": []string{"1"}, "choice": "Alpha"})
+	mustStatus(t, rOwn, 409, "herdr digit cursor moved to Type something")
+	if rOwn.code() != "menu_changed" {
+		t.Fatalf("herdr digit cursor on Type something code = %q, want menu_changed (%s)", rOwn.code(), rOwn.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("herdr digit cursor on Type something must not send keys, got %v", hd.typed())
+	}
+}
+
+func TestHerdrReplyRejectsDigitCombosZeroAndMissingChoice(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setScreen("plain shell output\n$ ")
+	base, _ := herdrReplyEnv(t, h, admin, hd)
+	digShell, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+
+	// Item 2: multi-key digit arrays and standalone "0" are refused with 400 on plain shell screen.
+	for name, keys := range map[string][]string{
+		"down+digit":  {"down", "2"},
+		"digit+enter": {"1", "enter"},
+		"zero":        {"0"},
+	} {
+		r := admin.do("POST", base+"reply", map[string]any{"digest": digShell, "keys": keys})
+		mustStatus(t, r, 400, name)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("rejected digit combos/zero must not send keys, got %v", hd.typed())
+	}
+
+	// Item 5: single digit without choice is refused with 409 menu_unreadable.
+	hd.setScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n")
+	digMenu, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rNoChoice := admin.do("POST", base+"reply", map[string]any{"digest": digMenu, "keys": []string{"1"}})
+	mustStatus(t, rNoChoice, 409, "digit reply without choice")
+	if rNoChoice.code() != "menu_unreadable" {
+		t.Fatalf("digit without choice code = %q, want menu_unreadable (%s)", rNoChoice.code(), rNoChoice.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("digit without choice must not send keys, got %v", hd.typed())
+	}
+}
+
+func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-direct",
+		"ory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	wide := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-directory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	hd.setScreen(narrow)
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	// Mark pane as agy so herdr runs agy screen parsing.
+	h.srv.herdrSocks.setServer(id, "k-agy-reflow", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
+	}, nil)
+
+	digNarrow, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	var reads atomic.Int32
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return narrow
+		}
+		return wide
+	}
+	hd.mu.Unlock()
+
+	r := admin.do("POST", base+"reply", map[string]any{
+		"digest": digNarrow,
+		"keys":   []string{"2"},
+		"choice": "Always allow /work/long-directory/bin/tool",
+	})
+	mustStatus(t, r, 200, "agy pane widened reflow between reads")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "2" {
+		t.Fatalf("agy reflow typed = %v, want single key 2", got)
+	}
+}
+
+func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
+	// Review3 #8: Widening an agy pane causes herdr's 60-line capture to expose
+	// an extra line of earlier output above the prompt header; both single-digit
+	// and Enter replies MUST still succeed.
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-direct",
+		"ory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+	wideWithOld := strings.Join([]string{
+		"Built 14 targets in 2.3s.",
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-directory/bin/tool",
+		"  3. Deny",
+		"",
+		"1-3 to select · Esc to cancel",
+	}, "\n")
+
+	for _, tc := range []struct {
+		name   string
+		keys   []string
+		choice string
+	}{
+		{"digit", []string{"2"}, "Always allow /work/long-directory/bin/tool"},
+		{"enter", []string{"enter"}, "Allow once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			hd := newFakeHerdr(t)
+			hd.setScreen(narrow)
+			hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+			base, id := herdrReplyEnv(t, h, admin, hd)
+			h.srv.herdrSocks.setServer(id, "k-agy-oldout-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
+				return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
+			}, nil)
+
+			digNarrow, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+			var reads atomic.Int32
+			hd.mu.Lock()
+			hd.onRead = func(string) string {
+				if reads.Add(1) == 1 {
+					return narrow
+				}
+				return wideWithOld
+			}
+			hd.mu.Unlock()
+
+			r := admin.do("POST", base+"reply", map[string]any{
+				"digest": digNarrow,
+				"keys":   tc.keys,
+				"choice": tc.choice,
+			})
+			mustStatus(t, r, 200, "agy pane widened exposing old output above prompt")
+			if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != tc.keys[0] {
+				t.Fatalf("agy %s typed = %v, want key %s", tc.name, got, tc.keys[0])
+			}
+		})
+	}
+}
+
+func TestHerdrAlertQuickReplyRefusesSwappedIdenticalInstanceOnFinalRead(t *testing.T) {
+	// Review3 #1: First `pwd` approval (toolu_pwd_1) passes the initial still()
+	// check; before the final pre-key re-read it is answered in the terminal and
+	// replaced by an identical-looking second `pwd` approval (toolu_pwd_2).
+	// The final pre-key check MUST re-verify the bound instance ID and refuse 410.
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────",
+		"Bash command",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	hd.setScreen(pwdScreen)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	h.srv.herdrSocks.setServer(id, "k-pwd-inst", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked}}}, time.Now()
+	}, nil)
+
+	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	tag := waitTagPrefix(id) + "w1-p1"
+
+	var logMu sync.Mutex
+	curLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_pwd_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	var logReads atomic.Int32
+	notifyTimingMu.Lock()
+	prevLogHook := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		n := logReads.Add(1)
+		logMu.Lock()
+		defer logMu.Unlock()
+		// After the initial still() check (call 1), simulate terminal answering
+		// toolu_pwd_1 and Claude showing an identical second `pwd` approval toolu_pwd_2.
+		if n == 2 {
+			curLog += `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_pwd_1","content":"/work"}]}}` + "\n" +
+				`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_pwd_2","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		}
+		return []byte(curLog), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = prevLogHook
+		notifyTimingMu.Unlock()
+	})
+
+	w1 := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag:        tag,
+		wait:       w1,
+		user:       me,
+		session:    id,
+		pane:       "w1:p1",
+		agent:      "claude",
+		digest:     dig,
+		token:      "tok-pwd-final-swap",
+		keys:       map[string]bool{"1": true, "2": true},
+		choices:    map[string]string{"1": "Yes", "2": "No"},
+		instanceID: "toolu_pwd_1",
+		promptKind: string(convo.PromptKindClaudePermission),
+		promptTool: "Bash command",
+		logPath:    "/tmp/claude-pwd.jsonl",
+	}, func() bool { return true })
+
+	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-pwd-final-swap", "key": "1"})
+	mustStatus(t, r, 410, "swapped identical pwd instance on final read must return 410 alert_gone")
+	if got := hd.typed(); len(got) != 0 {
+		t.Fatalf("swapped identical pwd instance must not type keys, got %v", got)
+	}
+	if logReads.Load() < 2 {
+		t.Fatalf("expected at least 2 instance log checks (initial + final), got %d", logReads.Load())
+	}
+}
+
+func TestHerdrDialogRefusesStaleIdenticalClaudeInstanceAndMissingInstanceID(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	pwdScreen := "────────────────────────────────────────\nBash command\n  pwd\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	hd.setScreen(pwdScreen)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	pane := herdr.Pane{ID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked}
+	h.srv.herdrSocks.setServer(id, "review4-claude", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+	}, nil)
+	st := h.srv.convos.get(id + "\x00w1:p1")
+	st.mu.Lock()
+	st.log = "/tmp/review4-claude.jsonl"
+	st.mu.Unlock()
+
+	var next atomic.Bool
+	log1 := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_review4_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	log2 := log1 +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_review4_1","content":"/work"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_review4_2","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	notifyTimingMu.Lock()
+	saved := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		if next.Load() {
+			return []byte(log2), true
+		}
+		return []byte(log1), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = saved
+		notifyTimingMu.Unlock()
+	})
+
+	// 1. Opening dialog binds instance_id = toolu_review4_1.
+	shown := admin.do("GET", base+"screen", nil).json()
+	dig, _ := shown["digest"].(string)
+	inst1, _ := shown["instance_id"].(string)
+	if inst1 != "toolu_review4_1" {
+		t.Fatalf("GET screen instance_id = %q, want toolu_review4_1 (body=%v)", inst1, shown)
+	}
+
+	// 2. Legacy client omitting instance_id on a Claude tool approval MUST be refused 409 cannot_verify.
+	rLegacy := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rLegacy, 409, "legacy reply without instance_id")
+	if rLegacy.code() != "cannot_verify" {
+		t.Fatalf("legacy reply code = %q, want cannot_verify (%s)", rLegacy.code(), rLegacy.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("legacy reply must send 0 keys, got %v", hd.typed())
+	}
+
+	// 3. Terminal answers toolu_review4_1 and Claude displays an identical pwd prompt (toolu_review4_2).
+	//    Clicking the stale dialog button (carrying toolu_review4_1) MUST be refused 409 cannot_verify.
+	next.Store(true)
+	rStale := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": inst1, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rStale, 409, "stale dialog button on identical new Claude instance")
+	if rStale.code() != "cannot_verify" {
+		t.Fatalf("stale dialog code = %q, want cannot_verify (%s)", rStale.code(), rStale.Body)
+	}
+	extra, _ := rStale.json()["extra"].(map[string]any)
+	if extra["detail"] != "instance_changed" || extra["message_zh"] == "" {
+		t.Fatalf("stale dialog expected instance_changed + message_zh, got %s", rStale.Body)
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("stale dialog must send 0 keys, got %v", hd.typed())
+	}
+
+	// 4. Fresh dialog read binds toolu_review4_2 and succeeds.
+	shown2 := admin.do("GET", base+"screen", nil).json()
+	inst2, _ := shown2["instance_id"].(string)
+	if inst2 != "toolu_review4_2" {
+		t.Fatalf("second GET screen instance_id = %q, want toolu_review4_2", inst2)
+	}
+	rFresh := admin.do("POST", base+"reply", map[string]any{"digest": shown2["digest"], "instance_id": inst2, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rFresh, 200, "fresh dialog button with matching instance_id")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "1" {
+		t.Fatalf("fresh dialog typed = %v, want [1]", got)
+	}
+
+	// 5. Duplicate submit of the SAME instance (toolu_review4_2) within 10s -> 409 already_answered.
+	rDup := admin.do("POST", base+"reply", map[string]any{"digest": shown2["digest"], "instance_id": inst2, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rDup, 409, "duplicate submit of same instance within 10s")
+	if rDup.code() != "already_answered" || len(hd.typed()) != 1 {
+		t.Fatalf("duplicate same-instance submit = (%q, typed=%v), want already_answered and 1 key total", rDup.code(), hd.typed())
+	}
+
+	// 6. A NEW identical-screen approval (toolu_review4_3) arrives within 10s after
+	//    answering toolu_review4_2 through Corral: submitting with the new instance_id
+	//    MUST succeed and NOT be blocked as already_answered.
+	log3 := log2 +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_review4_2","content":"/work"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_review4_3","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	notifyTimingMu.Lock()
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		return []byte(log3), true
+	}
+	notifyTimingMu.Unlock()
+	shown3 := admin.do("GET", base+"screen", nil).json()
+	inst3, _ := shown3["instance_id"].(string)
+	if inst3 != "toolu_review4_3" || shown3["digest"] != shown2["digest"] {
+		t.Fatalf("third GET screen = (inst=%q, dig=%v), want toolu_review4_3 with identical digest", inst3, shown3["digest"])
+	}
+	rNext := admin.do("POST", base+"reply", map[string]any{"digest": shown3["digest"], "instance_id": inst3, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rNext, 200, "new identical-screen instance within 10s must not be blocked as already_answered")
+	if got := hd.typed(); len(got) != 2 || got[1]["keys"].([]any)[0] != "1" {
+		t.Fatalf("new identical-screen instance typed = %v, want 2 keys", got)
+	}
+}
+
+func TestHerdrAgyNotificationQuickReplyMatchesRecentScrollback(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	visible := strings.Join([]string{
+		"──────────────────────────────",
+		"Run this command?",
+		"  pwd",
+		"❯ 1. Yes, run",
+		"     command",
+		"  2. No, cancel",
+		"esc to cancel",
+	}, "\n")
+	hd.setScreen(visible)
+	hd.setRecent("Previous turn completed.\n" + visible)
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+	_, id := herdrReplyEnv(t, h, admin, hd)
+	pane := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusBlocked}
+	h.srv.herdrSocks.setServer(id, "review4-agy-notify", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+	}, nil)
+
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sess, err := h.srv.terms.Get(me, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, dig, raw := h.srv.readWaitAskScreen(sess, pane)
+	if !w.complete || len(w.menu) != 2 || w.menu[0].label != "Yes, run command" {
+		t.Fatalf("expected complete agy notification: %+v / %q", w, raw)
+	}
+	tag := waitTagPrefix(id) + "w1-p1"
+	wait := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag:     tag,
+		wait:    wait,
+		user:    me,
+		session: id,
+		pane:    pane.ID,
+		agent:   "agy",
+		digest:  dig,
+		token:   "agy-review4-ok",
+		keys:    map[string]bool{"1": true},
+		choices: map[string]string{"1": w.menu[0].label},
+	}, func() bool { return true })
+
+	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "agy-review4-ok", "key": "1"})
+	mustStatus(t, r, 200, "unchanged agy quick reply with scrollback in recent")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "1" {
+		t.Fatalf("agy quick reply typed = %v, want [1]", got)
+	}
+
+	// If the prompt command changes in recent before click -> 409 screen_changed, 0 keys.
+	hd.setRecent("Previous turn completed.\n" + strings.Replace(visible, "  pwd", "  rm -rf /tmp/x", 1))
+	wait2 := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag:     tag,
+		wait:    wait2,
+		user:    me,
+		session: id,
+		pane:    pane.ID,
+		agent:   "agy",
+		digest:  dig,
+		token:   "agy-review4-changed",
+		keys:    map[string]bool{"1": true},
+		choices: map[string]string{"1": w.menu[0].label},
+	}, func() bool { return true })
+	rChanged := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "agy-review4-changed", "key": "1"})
+	mustStatus(t, rChanged, 409, "changed agy quick reply")
+	if rChanged.code() != "screen_changed" || len(hd.typed()) != 1 {
+		t.Fatalf("changed agy quick reply = (%q, typed=%v)", rChanged.code(), hd.typed())
+	}
+}
+
+func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
+	origPause := convo.MenuEnterRepaintPause
+	convo.MenuEnterRepaintPause = 0
+	defer func() { convo.MenuEnterRepaintPause = origPause }()
+
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	ocPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ocAllowOnceAnsi := strings.Replace(ocPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+	ocAlwaysAnsi := strings.Replace(ocPlain, "Always allow", "\x1b[7mAlways allow\x1b[0m", 1)
+	ocRejectAnsi := strings.Replace(ocPlain, "Reject", "\x1b[7mReject\x1b[0m", 1)
+
+	hd.setScreen(ocPlain)
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
+	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	pane := herdr.Pane{ID: "w1:p1", Agent: "opencode", AgentStatus: herdr.StatusBlocked}
+	h.srv.herdrSocks.setServer(id, "review4-opencode", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+	}, nil)
+
+	// 1. Plain screen with NO ANSI highlight -> GET screen omits focused_choice and POST Enter refuses 409 menu_unreadable, 0 keys.
+	shownPlain := admin.do("GET", base+"screen", nil).json()
+	digPlain, _ := shownPlain["digest"].(string)
+	if fc, _ := shownPlain["focused_choice"].(string); fc != "" {
+		t.Fatalf("plain OpenCode screen must not report focused_choice, got %q", fc)
+	}
+	rPlain := admin.do("POST", base+"reply", map[string]any{"digest": digPlain, "keys": []string{"enter"}})
+	mustStatus(t, rPlain, 409, "OpenCode plain screen without highlight must refuse")
+	if rPlain.code() != "menu_unreadable" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode plain Enter = (%q, typed=%v), want menu_unreadable and 0 keys", rPlain.code(), hd.typed())
+	}
+
+	// 2. Dialog opens when ANSI highlights "Allow once" -> GET screen records focused_choice="Allow once".
+	hd.setScreen(ocAllowOnceAnsi)
+	shown := admin.do("GET", base+"screen", nil).json()
+	dig, _ := shown["digest"].(string)
+	focused, _ := shown["focused_choice"].(string)
+	if focused != "Allow once" {
+		t.Fatalf("GET screen focused_choice = %q, want Allow once (body=%v)", focused, shown)
+	}
+
+	// 3. Bare Enter without choice is refused fail-closed even when ANSI highlight is readable.
+	rNoChoice := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	mustStatus(t, rNoChoice, 409, "OpenCode targetless Enter must refuse")
+	if rNoChoice.code() != "menu_unreadable" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode targetless Enter = (%q, typed=%v), want menu_unreadable and 0 keys", rNoChoice.code(), hd.typed())
+	}
+
+	// 4. User switches focus in terminal from "Allow once" -> "Always allow" AFTER dialog opened
+	//    and BEFORE clicking Enter (plain text & digest stay identical!). Submitting with the
+	//    dialog's recorded target ("Allow once") MUST be refused 409 menu_changed, 0 keys.
+	hd.setScreen(ocAlwaysAnsi)
+	rSwitchedBeforeClick := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
+	mustStatus(t, rSwitchedBeforeClick, 409, "OpenCode focus switched after open and before click")
+	if rSwitchedBeforeClick.code() != "menu_changed" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode focus switched before click = (%q, typed=%v), want menu_changed and 0 keys", rSwitchedBeforeClick.code(), hd.typed())
+	}
+
+	// 5. Highlight shifts between POST's first read and final read ("Allow once" -> "Reject") -> 409 menu_changed, 0 keys.
+	var reads atomic.Int32
+	hd.mu.Lock()
+	hd.onRead = func(string) string {
+		if reads.Add(1) == 1 {
+			return ocAllowOnceAnsi
+		}
+		return ocRejectAnsi
+	}
+	hd.mu.Unlock()
+	rShift := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
+	mustStatus(t, rShift, 409, "OpenCode highlight moved before Enter")
+	if rShift.code() != "menu_changed" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode shifted highlight = (%q, typed=%v), want menu_changed and 0 keys", rShift.code(), hd.typed())
+	}
+
+	// 6. Steady ANSI-highlighted OpenCode horizontal permission menu with matching choice -> 200 OK and sends Enter.
+	hd.mu.Lock()
+	hd.onRead = nil
+	hd.screen = ocAllowOnceAnsi
+	hd.mu.Unlock()
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
+	mustStatus(t, rOK, 200, "OpenCode horizontal permission Enter")
+	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
+		t.Fatalf("OpenCode horizontal typed = %v, want [enter]", got)
 	}
 }

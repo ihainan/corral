@@ -322,7 +322,7 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 		tmuxTarget = b.Pane
 	}
 	socket := s.herdrSocks.get(sess.ID)
-	wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
+	wantSID := s.herdrWantSID(sess, b.Pane)
 	var fastPlan herdrFastPlan
 	if sess.CurrentPersistence() == "herdr" && b.Pane != "" && socket != "" {
 		hp, hasHP := s.herdrSocks.paneOf(sess.ID, b.Pane)

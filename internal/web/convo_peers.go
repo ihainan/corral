@@ -448,7 +448,7 @@ func (idx *herdrSnapIndex) lookup(paneID string) (herdr.Pane, string, bool) {
 }
 
 func (s *Server) buildHerdrPaneSlot(rs *term.Session, sock, pane string, procs []convoProc, snapIdx *herdrSnapIndex, sameWsParents map[string]bool) *livePaneSlot {
-	p := pickConvoProc(procs, "herdr", pane, sock, "", "", s.herdrSocks.sid(rs.ID, pane))
+	p := pickConvoProc(procs, "herdr", pane, sock, "", "", s.herdrWantSID(rs, pane))
 	if p == nil || p.pid <= 0 || p.start <= 0 {
 		return nil
 	}
@@ -459,8 +459,19 @@ func (s *Server) buildHerdrPaneSlot(rs *term.Session, sock, pane string, procs [
 	if hp.Agent != "" && !samePeerProgram(p.agent, hp.Agent) {
 		return nil
 	}
-	if p.sid != "" && agentSession(hp) != "" && agentSession(hp) != p.sid {
-		return nil
+	if p.sid != "" {
+		if herdrSID := agentSession(hp); herdrSID != "" && !strings.EqualFold(herdrSID, p.sid) {
+			allowLag := false
+			if isTrackedProcAgent(p.agent) {
+				info := s.paneClaudeSession(rs, hp)
+				if info.HasLocated && info.PID == p.pid && info.Start == p.start && info.has(herdrSID) {
+					allowLag = true
+				}
+			}
+			if !allowLag {
+				return nil
+			}
+		}
 	}
 	title := peerTitleFromHerdr(wsLabel, hp.Label, hp.Title, hp.Name, p.cwd, p.agent, sameWsParents[pane])
 	if title == "" {
@@ -667,11 +678,25 @@ func (s *Server) resolveConvoPeers(sess *term.Session, st *convoState) map[strin
 					if entry.termID != "" && hp.TerminalID != entry.termID {
 						continue
 					}
-					if entry.agentSID != "" && agentSession(hp) != "" && agentSession(hp) != entry.agentSID {
-						continue
+					if entry.agentSID != "" {
+						if herdrSID := agentSession(hp); herdrSID != "" && !strings.EqualFold(herdrSID, entry.agentSID) {
+							allowLag := false
+							if isTrackedProcAgent(entry.program) {
+								info := s.paneClaudeSession(rs, hp)
+								if info.HasLocated && info.PID == slot.id.pid && info.Start == slot.id.start && info.has(herdrSID) && info.has(entry.agentSID) {
+									allowLag = true
+								}
+							}
+							if !allowLag {
+								continue
+							}
+						}
 					}
-					if locatedSID, locatedAt := s.herdrSocks.locatedAtOf(rs.ID, pi.Pane); entry.agentSID != "" && locatedSID != "" && !locatedAt.Before(slot.scanAt) && locatedSID != entry.agentSID {
-						continue
+					if loc, ok := s.locatedProcAcross(rs, rs.ID, pi.Pane); entry.agentSID != "" && ok && loc.sid != "" && !loc.at.Before(slot.scanAt) && !strings.EqualFold(loc.sid, entry.agentSID) {
+						sameProc := loc.pid > 0 && loc.start > 0 && loc.pid == slot.id.pid && loc.start == slot.id.start
+						if !sameProc {
+							continue
+						}
 					}
 					if t := peerTitleFromHerdr(wsLabel, hp.Label, hp.Title, hp.Name, entry.cwd, entry.program, sameWsBySess[rs.ID][pi.Pane]); t != "" {
 						pi.Title = t

@@ -232,11 +232,73 @@ function goesBetween(lines: string[], i: number, nextKey: number): boolean {
   return false
 }
 
+// Whether line i is a column-0 wrapped continuation of the LAST numbered option
+// (when no subsequent numbered option exists below it, e.g. Antigravity CLI
+// narrow pane wrapping a long path on option 2 of 2).
+function goesAfterLast(lines: string[], i: number, hasFooterCue: boolean): boolean {
+  if (i <= 0) return false
+  const raw = lines[i]
+  if (!raw || raw[0] === ' ' || raw[0] === '\t') return false
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    keyHint.test(raw) ||
+    isAskKeyHintLine(trimmed) ||
+    between.test(raw) ||
+    isDecorativeLine(raw) ||
+    isStatusFooterLine(raw) ||
+    isScrollHint(raw) ||
+    submitRowRe.test(raw) ||
+    menuLine.test(raw) ||
+    /^(?:●|⏺|⎿|❯|›)\s/.test(raw) ||
+    /[?？]$/.test(trimmed)
+  ) {
+    return false
+  }
+  const prevRaw = lines[i - 1]
+  if (!prevRaw || prevRaw.endsWith(' ') || prevRaw.endsWith('\t')) return false
+  const prevTrimmed = prevRaw.trim()
+  if (!prevTrimmed || /[?？]$/.test(prevTrimmed)) return false
+  const pathWrap = isSoftWrappedPathJoin(prevTrimmed, trimmed)
+  if (!pathWrap) {
+    if (!hasFooterCue || hintLine.test(raw) || prevTrimmed.length < 16 || /[.!]$/.test(prevTrimmed)) {
+      return false
+    }
+  }
+  for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
+    const m = menuLine.exec(lines[j])
+    if (m) return Number(m[2]) >= 2
+    const t = lines[j].trim()
+    if (!t || keyHint.test(lines[j]) || between.test(lines[j]) || isDecorativeLine(lines[j]) || /[?？]$/.test(t)) return false
+    if (j > 0 && !moreLine.test(lines[j]) && (lines[j][0] === ' ' || lines[j][0] === '\t' || lines[j - 1].endsWith(' ') || lines[j - 1].endsWith('\t'))) {
+      return false
+    }
+  }
+  return false
+}
+
 // A choice of Codex's wrapped: rejoined with the space the line broke at,
 // unless it broke after a hyphen within a word, as Codex wraps ("made-by-"
 // "codex.txt": a file's name). (A break at a space before "-C" is a space.
 // Not Claude Code's, which breaks at spaces only: "foo-" "bar" is "foo- bar".)
 const joinWrapped = (a: string, b: string) => (/[A-Za-z0-9]-$/.test(a) ? a + b : a + ' ' + b)
+
+const pathTokenCharRe = /^[A-Za-z0-9_.\-/]$/
+const commonFollowWords = new Set(['in', 'for', 'from', 'with', 'and', 'or', 'to', 'on', 'at', 'by', 'of', 'the', 'this', 'that', 'permanently'])
+
+function isSoftWrappedPathJoin(prev: string, next: string): boolean {
+  if (!prev || !next) return false
+  if (/[A-Za-z0-9]-$/.test(prev)) return pathTokenCharRe.test(next[0])
+  if (prev.endsWith('/')) return pathTokenCharRe.test(next[0])
+  const lastSp = Math.max(prev.lastIndexOf(' '), prev.lastIndexOf('\t'))
+  const lastTok = lastSp >= 0 ? prev.slice(lastSp + 1) : prev
+  if (lastTok.includes('/') && pathTokenCharRe.test(prev[prev.length - 1]) && pathTokenCharRe.test(next[0])) {
+    const sp = next.search(/[ \t]/)
+    const firstNext = sp >= 0 ? next.slice(0, sp) : next
+    if (/[/._-]/.test(firstNext) || !commonFollowWords.has(firstNext.toLowerCase())) return true
+  }
+  return false
+}
 
 // A line between choices: a rule (Claude Code's questions put their last
 // choices under one: "4. Chat about this"). Only in such a question.
@@ -474,6 +536,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   let footerLimit = 0
   let totalSkipped = 0
+  let hasFooterCue = beside || !!rawFooter
   const maxFooter = hasAskFooter ? 12 : menuFooterLimit
   const maxSkipped = hasAskFooter ? 48 : menuFooterLimit
   while (
@@ -482,7 +545,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     totalSkipped < maxSkipped &&
     !menuLine.test(lines[end - 1]) &&
     !(hasAskFooter && submitRowRe.test(lines[end - 1])) &&
-    !goesOn(lines, end - 1, beside)
+    !goesOn(lines, end - 1, beside) &&
+    !(!told && goesAfterLast(lines, end - 1, hasFooterCue))
   ) {
     const l = lines[end - 1]
     if (previewOnly?.[end - 1]) {
@@ -586,6 +650,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       }
     }
     if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
+    if (keyHint.test(l) || describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) hasFooterCue = true
     end--
     totalSkipped++
     footerLimit++
@@ -595,7 +660,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean; submit?: boolean }[] = []
   let marked = 0
   let top = -1
-  let more: string[] = [] // (lines going on from the choice above them)
+  let more: { text: string; softWrap: boolean }[] = [] // (lines going on from the choice above them)
   let seenSubmit = false
   for (let i = end - 1; i >= 0; i--) {
     const m = menuLine.exec(lines[i])
@@ -612,11 +677,18 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         }
       }
       if (goesOn(lines, i, beside)) {
-        more.unshift(moreLine.exec(lines[i])![1])
+        more.unshift({ text: moreLine.exec(lines[i])![1], softWrap: false })
         continue
       }
       if (!told && rows.length > 0 && !rows[0].submit && goesBetween(lines, i, Number(rows[0].key))) {
-        more.unshift(lines[i].trim())
+        const rawLine = lines[i]
+        const prevRaw = i > 0 ? lines[i - 1] : ''
+        const softWrap = rawLine.length > 0 && rawLine[0] !== ' ' && rawLine[0] !== '\t' && !prevRaw.endsWith(' ') && !prevRaw.endsWith('\t')
+        more.unshift({ text: rawLine.trim(), softWrap })
+        continue
+      }
+      if (!told && rows.length === 0 && goesAfterLast(lines, i, hasFooterCue)) {
+        more.unshift({ text: lines[i].trim(), softWrap: true })
         continue
       }
       // (A blank or a rule with more choices above it: still the menu.)
@@ -632,8 +704,13 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     }
     const most = codex || wideLabel ? maxCodexLabel : maxLabel
     const clipped = (s: string) => (s.length > most ? s.slice(0, most - 1) + '…' : s)
-    const label = told && !beside ? m[3] : codex ? [m[3], ...more].reduce(joinWrapped) : [m[3], ...more].join(' ')
-    const desc = told && !beside && more.length ? clipped(more.join(' ')) : undefined
+    const label =
+      told && !beside
+        ? m[3]
+        : codex
+          ? more.reduce((acc, p) => (p.softWrap && isSoftWrappedPathJoin(acc, p.text) ? acc + p.text : joinWrapped(acc, p.text)), m[3])
+          : more.reduce((acc, p) => (p.softWrap && isSoftWrappedPathJoin(acc, p.text) ? acc + p.text : acc + ' ' + p.text), m[3])
+    const desc = told && !beside && more.length ? clipped(more.map((p) => p.text).join(' ')) : undefined
     more = []
     top = i
     const selected = !!m[1]

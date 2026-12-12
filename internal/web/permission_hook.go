@@ -123,23 +123,59 @@ func (t permLaunchTarget) isTmux() bool {
 	return t.Pane == "" && t.HerdrSocket == "" && t.HerdrSocketHash == ([16]byte{}) && (t.TmuxSessionID != "" || t.TmuxSession != "")
 }
 
+type permBackendIdentity struct {
+	HostConfig      string
+	HostFingerprint string
+	SSHUser         string
+	BootID          string
+	ProcPID         int64
+	ProcStart       int64
+}
+
+func mergePermBackendIdentity(base, overlay permBackendIdentity) permBackendIdentity {
+	if overlay.HostConfig != "" {
+		base.HostConfig = overlay.HostConfig
+	}
+	if overlay.HostFingerprint != "" {
+		base.HostFingerprint = overlay.HostFingerprint
+	}
+	if overlay.SSHUser != "" {
+		base.SSHUser = overlay.SSHUser
+	}
+	if overlay.BootID != "" {
+		base.BootID = overlay.BootID
+	}
+	if overlay.ProcPID > 0 && overlay.ProcStart > 0 {
+		base.ProcPID = overlay.ProcPID
+		base.ProcStart = overlay.ProcStart
+	}
+	return base
+}
+
 // permSessionCtx identifies the caller's web session and bound mux identity
 // (herdr server socket/workspace/pane or tmux socket/session id/pane) when
 // checking visibility or authorization for a PermissionRequest.
 type permSessionCtx struct {
-	OwnerID        int64
-	HostID         int64
-	WebSessionID   string
-	Persistence    string
-	HerdrSocket    string
-	HerdrWorkspace string
-	TmuxSession    string
-	TmuxSessionID  string
-	TmuxSocket     string
-	Pane           string
-	ThreadID       string // active Codex thread ID (strictly matched for Codex requests)
-	OCSessionID    string // active OpenCode session ID (strictly matched for OpenCode requests)
-	OCService      bool   // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
+	OwnerID          int64
+	HostID           int64
+	WebSessionID     string
+	Persistence      string
+	HerdrSocket      string
+	HerdrWorkspace   string
+	TmuxSession      string
+	TmuxSessionID    string
+	TmuxSocket       string
+	Pane             string
+	ThreadID         string   // active Codex thread ID (strictly matched for Codex requests)
+	OCSessionID      string   // active OpenCode session ID (strictly matched for OpenCode requests)
+	OCService        bool     // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
+	HostConfig       string   // concrete host endpoint/auth config for the active terminal session
+	HostFingerprint  string   // verified SSH host key fingerprint for the active backend
+	SSHUser          string   // SSH login username on the active backend
+	BootID           string   // Linux boot_id of the active backend when known
+	ProcPID          int64    // located foreground Claude PID in pane when known
+	ProcStart        int64    // located foreground Claude proc start ticks in pane when known
+	ClaudeSessionIDs []string // current + proven alias Claude session IDs of the located process
 }
 
 func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
@@ -155,6 +191,7 @@ func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 		TmuxSessionID: sess.CurrentTmuxSessionID(),
 		TmuxSocket:    sess.CurrentTmuxSocket(),
 		Pane:          pane,
+		HostConfig:    peerHostConfig(sess),
 	}
 	if ctx.Persistence == store.PersistHerdr {
 		ctx.HerdrSocket, _ = sess.CurrentHerdrIdentity()
@@ -163,24 +200,144 @@ func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 }
 
 func (s *Server) permSessionCtx(sess *term.Session, pane string) permSessionCtx {
+	return s.permSessionCtxWith(sess, pane, nil)
+}
+
+// permSessionCtxWith is permSessionCtx for callers that already hold held.mu
+// (the conversation read path). When the pane's state is held itself, its
+// binding is read without locking again; sync.Mutex is not reentrant.
+func (s *Server) permSessionCtxWith(sess *term.Session, pane string, held *convoState) permSessionCtx {
 	ctx := permSessionCtxFromSession(sess, pane)
-	if s == nil || sess == nil || ctx.Persistence != store.PersistHerdr {
+	if s == nil || sess == nil {
 		return ctx
 	}
-	if sock := s.herdrSocks.get(sess.ID); sock != "" {
-		ctx.HerdrSocket = sock
+	if acct := s.herdrSocks.accountOf(sess.ID); acct.fingerprint != "" || acct.username != "" {
+		ctx.HostFingerprint = acct.fingerprint
+		ctx.SSHUser = acct.username
+	}
+	if bid := s.herdrSocks.bootIDOf(sess.ID); bid != "" {
+		ctx.BootID = bid
+	}
+	if ctx.Persistence == store.PersistHerdr {
+		if sock := s.herdrSocks.get(sess.ID); sock != "" {
+			ctx.HerdrSocket = sock
+		}
+		if pane != "" {
+			hp, hasPane := s.herdrSocks.paneOf(sess.ID, pane)
+			if hasPane && hp.WorkspaceID != "" {
+				ctx.HerdrWorkspace = hp.WorkspaceID
+			}
+			if loc, ok := s.herdrSocks.locatedProcOf(sess.ID, pane); ok && (loc.agent == "" || loc.agent == "claude") {
+				if loc.bootID != "" {
+					ctx.BootID = loc.bootID
+				}
+				if loc.pid > 0 && loc.start > 0 {
+					ctx.ProcPID = loc.pid
+					ctx.ProcStart = loc.start
+				}
+			}
+			if hp.ID == "" {
+				hp.ID = pane
+			}
+			info := s.paneTrackedSession(sess, sess.ID, hp)
+			if info.HasLocated && (info.Agent == "" || info.Agent == "claude") {
+				if info.PID > 0 && info.Start > 0 {
+					ctx.ProcPID = info.PID
+					ctx.ProcStart = info.Start
+				}
+				if info.BootID != "" {
+					ctx.BootID = info.BootID
+				}
+				ctx.ClaudeSessionIDs = info.all()
+			}
+		}
+		return ctx
 	}
 	if pane != "" {
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.WorkspaceID != "" {
-			ctx.HerdrWorkspace = hp.WorkspaceID
+		if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+			if st != held {
+				st.mu.Lock()
+			}
+			if st.bind != nil && (st.bind.Agent == "" || st.bind.Agent == "claude") {
+				if st.bind.PID > 0 && st.bind.Start > 0 {
+					ctx.ProcPID = st.bind.PID
+					ctx.ProcStart = st.bind.Start
+				}
+				if sid := normalizeSessionID(st.bind.Session); isValidLocatedSID(sid) {
+					ctx.ClaudeSessionIDs = []string{sid}
+				}
+			}
+			if st != held {
+				st.mu.Unlock()
+			}
 		}
 	}
 	return ctx
 }
 
+func (s *Server) permBackendIdentityForSession(sess *term.Session, pane string) permBackendIdentity {
+	if s == nil || sess == nil {
+		return permBackendIdentity{}
+	}
+	pctx := s.permSessionCtx(sess, pane)
+	return permBackendIdentity{
+		HostConfig:      pctx.HostConfig,
+		HostFingerprint: pctx.HostFingerprint,
+		SSHUser:         pctx.SSHUser,
+		BootID:          pctx.BootID,
+		ProcPID:         pctx.ProcPID,
+		ProcStart:       pctx.ProcStart,
+	}
+}
+
+func (s *Server) permBackendIdentityFromRefs(refs []gw.HostUserRef, tgt permLaunchTarget) permBackendIdentity {
+	var id permBackendIdentity
+	for _, ref := range refs {
+		if ref.UserID == tgt.OwnerID && ref.HostID == tgt.HostID {
+			if ref.Fingerprint != "" {
+				id.HostFingerprint = ref.Fingerprint
+			}
+			if ref.SSHUser != "" {
+				id.SSHUser = ref.SSHUser
+			}
+			break
+		}
+	}
+	if s == nil || s.terms == nil || tgt.OwnerID <= 0 || tgt.HostID <= 0 {
+		return id
+	}
+	pane := tgt.Pane
+	if tgt.isTmux() {
+		pane = tgt.TmuxPane
+	}
+	for _, rs := range s.terms.Running(tgt.OwnerID, tgt.HostID) {
+		pctx := s.permSessionCtx(rs, pane)
+		if !matchesLaunchTarget(pctx, tgt) {
+			continue
+		}
+		if id.HostFingerprint != "" && pctx.HostFingerprint != "" && pctx.HostFingerprint != id.HostFingerprint {
+			continue
+		}
+		if id.SSHUser != "" && pctx.SSHUser != "" && pctx.SSHUser != id.SSHUser {
+			continue
+		}
+		id = mergePermBackendIdentity(id, permBackendIdentity{
+			HostConfig:      pctx.HostConfig,
+			HostFingerprint: pctx.HostFingerprint,
+			SSHUser:         pctx.SSHUser,
+			BootID:          pctx.BootID,
+			ProcPID:         pctx.ProcPID,
+			ProcStart:       pctx.ProcStart,
+		})
+		break
+	}
+	return id
+}
+
 type permPendingEntry struct {
 	req        proto.PermissionRequestInfo
 	target     permLaunchTarget
+	backend    permBackendIdentity
 	addedSeq   uint64
 	receivedAt time.Time
 }
@@ -188,6 +345,7 @@ type permPendingEntry struct {
 type permResolvedRec struct {
 	req      proto.PermissionRequestInfo
 	target   permLaunchTarget
+	backend  permBackendIdentity
 	reason   string
 	behavior string
 	at       time.Time
@@ -197,6 +355,8 @@ type releasedSubagentEntry struct {
 	prompt      convo.ReleasedSubagentPrompt
 	launchToken string
 	target      permLaunchTarget
+	backend     permBackendIdentity
+	sessionID   string
 	createdAtMs int64
 	consumed    bool
 	consumedAt  time.Time
@@ -232,8 +392,9 @@ type permHookLookup struct {
 }
 
 type resolvedLaunchReq struct {
-	req    proto.PermissionRequestInfo
-	target permLaunchTarget
+	req     proto.PermissionRequestInfo
+	target  permLaunchTarget
+	backend permBackendIdentity
 }
 
 // permTokenMAC signs and verifies self-verifying launch tokens using a
@@ -1193,7 +1354,7 @@ func (p *permHookStore) pruneReleasedSubagentLocked(b *permHostBucket, now time.
 	}
 }
 
-func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, target permLaunchTarget, reason string, now time.Time) {
+func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, target permLaunchTarget, backend permBackendIdentity, reason string, now time.Time) {
 	if b == nil || req.ID == "" {
 		return
 	}
@@ -1208,10 +1369,16 @@ func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req prot
 		// when both the release RPC and the async resolved event report the same ID.
 		if _, exists := b.releasedSubagent[req.ID]; !exists {
 			if prompt, ok := convo.ExtractReleasedSubagentPrompt(req.ID, req.ToolName, req.ToolInput, req.CWD, req.AgentID, req.AgentType, now); ok {
+				sid := normalizeSessionID(req.SessionID)
+				if !isValidLocatedSID(sid) {
+					sid = ""
+				}
 				b.releasedSubagent[req.ID] = releasedSubagentEntry{
 					prompt:      prompt,
 					launchToken: req.LaunchToken,
 					target:      target,
+					backend:     backend,
+					sessionID:   sid,
 					createdAtMs: req.CreatedAtMs,
 				}
 			}
@@ -1225,9 +1392,41 @@ func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req prot
 	p.pruneReleasedSubagentLocked(b, now)
 }
 
+func matchesReleasedBackend(ctx permSessionCtx, rel releasedSubagentEntry) bool {
+	if rel.backend.HostConfig != "" && ctx.HostConfig != rel.backend.HostConfig {
+		return false
+	}
+	if rel.backend.HostFingerprint != "" && ctx.HostFingerprint != rel.backend.HostFingerprint {
+		return false
+	}
+	if rel.backend.SSHUser != "" && ctx.SSHUser != rel.backend.SSHUser {
+		return false
+	}
+	if rel.backend.BootID != "" && ctx.BootID != rel.backend.BootID {
+		return false
+	}
+	if rel.backend.ProcPID > 0 && rel.backend.ProcStart > 0 && (ctx.ProcPID != rel.backend.ProcPID || ctx.ProcStart != rel.backend.ProcStart) {
+		return false
+	}
+	if rel.sessionID != "" && len(ctx.ClaudeSessionIDs) > 0 {
+		matchedSID := false
+		for _, sid := range ctx.ClaudeSessionIDs {
+			if strings.EqualFold(sid, rel.sessionID) {
+				matchedSID = true
+				break
+			}
+		}
+		if !matchedSID {
+			return false
+		}
+	}
+	return true
+}
+
 // matchReleasedSubagent matches a parsed subagent screen prompt against active,
 // unexpired, unconsumed released subagent requests for ctx's exact launch
-// target. Fail-closed: returns InstanceOK only when exactly one record matches.
+// target and backend/process identity. Fail-closed: returns InstanceOK only
+// when exactly one record matches.
 func (p *permHookStore) matchReleasedSubagent(ctx permSessionCtx, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
 	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" || sem == nil || strings.TrimSpace(sem.AgentType) == "" {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
@@ -1246,7 +1445,7 @@ func (p *permHookStore) matchReleasedSubagent(ctx permSessionCtx, sem *convo.Pro
 			continue
 		}
 		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
-		if !matchesLaunchTarget(ctx, tgt) {
+		if !matchesLaunchTarget(ctx, tgt) || !matchesReleasedBackend(ctx, rel) {
 			continue
 		}
 		cands = append(cands, rel.prompt)
@@ -1320,6 +1519,10 @@ func (p *permHookStore) upsertRequest(ownerID, hostID int64, req proto.Permissio
 }
 
 func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) (ok bool, isNew bool, capReason string) {
+	return p.upsertRequestTrackedWithBackend(ownerID, hostID, req, target, permBackendIdentity{})
+}
+
+func (p *permHookStore) upsertRequestTrackedWithBackend(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget, backend permBackendIdentity) (ok bool, isNew bool, capReason string) {
 	if ownerID <= 0 || hostID <= 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 		return false, false, ""
 	}
@@ -1351,6 +1554,7 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 		}
 		prev.req = req
 		prev.target = target
+		prev.backend = mergePermBackendIdentity(prev.backend, backend)
 		b.pending[req.ID] = prev
 		return true, false, ""
 	}
@@ -1361,6 +1565,7 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 	b.pending[req.ID] = permPendingEntry{
 		req:        req,
 		target:     target,
+		backend:    backend,
 		addedSeq:   p.seq,
 		receivedAt: now,
 	}
@@ -1370,6 +1575,10 @@ func (p *permHookStore) upsertRequestTracked(ownerID, hostID int64, req proto.Pe
 }
 
 func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionResolvedEventData, target permLaunchTarget) string {
+	return p.markResolvedWithBackend(ownerID, hostID, ev, target, permBackendIdentity{})
+}
+
+func (p *permHookStore) markResolvedWithBackend(ownerID, hostID int64, ev proto.PermissionResolvedEventData, target permLaunchTarget, backend permBackendIdentity) string {
 	if ownerID <= 0 || hostID <= 0 || ev.ID == "" {
 		return ""
 	}
@@ -1384,17 +1593,21 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	delete(b.pending, ev.ID)
 	delete(b.overflowReleasing, ev.ID)
 	var req proto.PermissionRequestInfo
+	var mergedBackend permBackendIdentity
 	if existed {
 		req = ent.req
+		mergedBackend = mergePermBackendIdentity(ent.backend, backend)
 		if target.OwnerID == 0 {
 			target = ent.target
 		}
 	} else if prev, ok := b.resolved[ev.ID]; ok {
 		req = prev.req
+		mergedBackend = mergePermBackendIdentity(prev.backend, backend)
 		if target.OwnerID == 0 {
 			target = prev.target
 		}
 	} else {
+		mergedBackend = backend
 		req = proto.PermissionRequestInfo{
 			ID:             ev.ID,
 			AgentKind:      ev.AgentKind,
@@ -1411,11 +1624,12 @@ func (p *permHookStore) markResolved(ownerID, hostID int64, ev proto.PermissionR
 	b.resolved[ev.ID] = permResolvedRec{
 		req:      req,
 		target:   target,
+		backend:  mergedBackend,
 		reason:   reason,
 		behavior: ev.Behavior,
 		at:       now,
 	}
-	p.updateReleasedSubagentLocked(b, req, target, reason, now)
+	p.updateReleasedSubagentLocked(b, req, target, mergedBackend, reason, now)
 	p.pruneResolvedLocked(b, now)
 	return req.SessionID
 }
@@ -1511,6 +1725,7 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			}
 			prev.req = item.req
 			prev.target = item.target
+			prev.backend = mergePermBackendIdentity(prev.backend, item.backend)
 			b.pending[id] = prev
 			continue
 		}
@@ -1522,6 +1737,7 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 		b.pending[id] = permPendingEntry{
 			req:        item.req,
 			target:     item.target,
+			backend:    item.backend,
 			addedSeq:   p.seq,
 			receivedAt: now,
 		}
@@ -1559,6 +1775,9 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 			b.overflowReleasing[id] = st
 		}
 	}
+	// Disconnect invalidates all released-subagent records for this host so a
+	// later reconnect or host repoint can never reuse an old host's release.
+	clear(b.releasedSubagent)
 	if len(b.pending) == 0 {
 		return nil, nil
 	}
@@ -1584,6 +1803,17 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 	}
 	p.pruneResolvedLocked(b, now)
 	return affected, affectedOCSessions
+}
+
+// invalidateHostBackend clears all released-subagent records and disconnects
+// pending permission requests when a host record is repointed, its SSH user or
+// connection config changes, or a new host key is accepted, WITHOUT marking
+// the host as deleted.
+func (p *permHookStore) invalidateHostBackend(ownerID, hostID int64) {
+	if p == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	_, _ = p.onHostDisconnected(ownerID, hostID)
 }
 
 func (p *permHookStore) forgetHost(ownerID, hostID int64) {
@@ -2185,7 +2415,8 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 		// terminal dialog handles it and no unrelated user/session ever sees it.
 		return
 	}
-	stored, isNew, capReason := s.permHooks.upsertRequestTracked(tgt.OwnerID, tgt.HostID, req, tgt)
+	backend := s.permBackendIdentityFromRefs(refs, tgt)
+	stored, isNew, capReason := s.permHooks.upsertRequestTrackedWithBackend(tgt.OwnerID, tgt.HostID, req, tgt, backend)
 	if capReason != "" {
 		s.handlePermissionOverflow(tgt.OwnerID, tgt.HostID, req, capReason)
 		return
@@ -2220,7 +2451,8 @@ func (s *Server) onCorraldPermissionResolved(refs []gw.HostUserRef, ev proto.Per
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		return
 	}
-	s.permHooks.markResolved(tgt.OwnerID, tgt.HostID, ev, tgt)
+	backend := s.permBackendIdentityFromRefs(refs, tgt)
+	s.permHooks.markResolvedWithBackend(tgt.OwnerID, tgt.HostID, ev, tgt, backend)
 	s.clearSubagentPermAlert(ev.ID)
 	s.wakeMatchingPermissionSessions(tgt)
 }
@@ -2246,7 +2478,8 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 			continue
 		}
 		k := permScopeKey{ownerID: tgt.OwnerID, hostID: tgt.HostID}
-		grouped[k] = append(grouped[k], resolvedLaunchReq{req: req, target: tgt})
+		backend := s.permBackendIdentityFromRefs(refs, tgt)
+		grouped[k] = append(grouped[k], resolvedLaunchReq{req: req, target: tgt, backend: backend})
 	}
 	for _, ref := range refs {
 		if ref.UserID <= 0 || ref.HostID <= 0 {
@@ -2446,7 +2679,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 		}
 		subagentID = strings.TrimSpace(st.sid)
 	}
-	pctx := s.permSessionCtx(sess, pane)
+	pctx := s.permSessionCtxWith(sess, pane, st)
 	if agent == proto.PermissionAgentCodex && st.reason == "" {
 		sid := strings.ToLower(strings.TrimSpace(st.sid))
 		if sid == "" && st.bind != nil {
@@ -2898,6 +3131,7 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 			pane:            parentPane,
 			token:           tok,
 			keys:            map[string]bool{"1": true, "2": true},
+			choices:         map[string]string{"1": "Allow", "2": "Deny"},
 			taskEn:          who.taskEn,
 			taskZh:          who.taskZh,
 			ctxEn:           who.ctxEn,
@@ -3454,7 +3688,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		}
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {
 			reason := parsePermResolvedReason(rpcErr.Message)
-			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
+			s.permHooks.markResolvedWithBackend(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
 				Kind:           lookup.req.Kind,
@@ -3465,7 +3699,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 				AgentID:        lookup.req.AgentID,
 				AgentType:      lookup.req.AgentType,
 				Reason:         reason,
-			}, target)
+			}, target, s.permBackendIdentityForSession(sess, pane))
 			s.clearSubagentPermAlert(lookup.req.ID)
 			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_resolved", reason))
@@ -3699,7 +3933,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {
 			reason := parsePermResolvedReason(rpcErr.Message)
-			s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
+			s.permHooks.markResolvedWithBackend(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 				ID:             lookup.req.ID,
 				AgentKind:      lookup.req.AgentKind,
 				Kind:           lookup.req.Kind,
@@ -3710,7 +3944,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 				AgentID:        lookup.req.AgentID,
 				AgentType:      lookup.req.AgentType,
 				Reason:         reason,
-			}, target)
+			}, target, s.permBackendIdentityForSession(sess, pane))
 			s.clearSubagentPermAlert(lookup.req.ID)
 			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("already_resolved", reason))
@@ -3759,7 +3993,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		return
 	}
 
-	s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
+	s.permHooks.markResolvedWithBackend(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 		ID:             lookup.req.ID,
 		AgentKind:      lookup.req.AgentKind,
 		Kind:           lookup.req.Kind,
@@ -3770,7 +4004,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		AgentID:        lookup.req.AgentID,
 		AgentType:      lookup.req.AgentType,
 		Reason:         proto.PermissionReasonToTerminal,
-	}, target)
+	}, target, s.permBackendIdentityForSession(sess, pane))
 	s.clearSubagentPermAlert(lookup.req.ID)
 	s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 	s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("released", proto.PermissionReasonToTerminal))

@@ -116,8 +116,10 @@ func (s *Server) paneLogRef(ctx context.Context, sess *term.Session, hp herdr.Pa
 	switch agent := strings.ToLower(hp.Agent); {
 	case strings.Contains(agent, "codex"):
 		return s.codexLogSure(ctx, sess, hp.ID)
-	case strings.Contains(agent, "claude") && hp.AgentSession != nil && claudeSessionID.MatchString(hp.AgentSession.Value):
-		return "claude:" + strings.ToLower(hp.AgentSession.Value), nil
+	case strings.Contains(agent, "claude"):
+		if info := s.paneClaudeSession(sess, hp); claudeSessionID.MatchString(info.Current) {
+			return "claude:" + strings.ToLower(info.Current), nil
+		}
 	}
 	return "", nil
 }

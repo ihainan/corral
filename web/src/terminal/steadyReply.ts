@@ -84,7 +84,7 @@ export function steadySame(a: string, was: number, b: string, now: number): bool
 }
 
 // (at: when it was read, as kept.)
-type Screen = { text: string; digest: string; cut?: boolean; at?: number }
+type Screen = { text: string; digest: string; cut?: boolean; at?: number; instance_id?: string }
 
 // The screens read lately, by digest (whole, not cut), and when first: what
 // an answer's digest showed. (Module-wide: a target is made again at each
@@ -110,7 +110,7 @@ export function keepShown<S extends Screen>(s: S): S {
 // nothing was pressed: sending it again presses it once at most. Only
 // where the screen answered counts down (any other, as before); not once
 // the one answering is gone (alive: the card no longer shown — review581).
-export async function steadily<B extends { digest: string }>(send: (b: B) => Promise<unknown>, look: () => Promise<Screen>, b: B, alive: () => boolean = () => true, retry = true): Promise<unknown> {
+export async function steadily<B extends { digest: string; instance_id?: string }>(send: (b: B) => Promise<unknown>, look: () => Promise<Screen>, b: B, alive: () => boolean = () => true, retry = true): Promise<unknown> {
   if (!alive()) throw new Error('reply target gone')
   const first = shown.get(b.digest)
   let prev = first
@@ -129,6 +129,7 @@ export async function steadily<B extends { digest: string }>(send: (b: B) => Pro
         throw e
       }
       const at = now.at ?? Date.now()
+      if (body.instance_id && now.instance_id !== body.instance_id) throw e
       if (now.cut || now.digest === body.digest || !steadySame(first.text, first.at, now.text, at) || !steadySame(prev.text, prev.at, now.text, at) || !alive()) throw e
       prev = { text: now.text, at }
       body = { ...body, digest: now.digest }

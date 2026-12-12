@@ -295,7 +295,7 @@ func (s *Server) observeCodexConversation(sess *term.Session, pane string, st *c
 		return
 	}
 
-	pctx := s.permSessionCtx(sess, pane)
+	pctx := s.permSessionCtxWith(sess, pane, st)
 	target, ok := buildCodexLaunchTarget(pctx)
 	if !ok {
 		s.codexPerms.forgetPaneKey(s, scope.ownerID, scope.hostID, paneKey)

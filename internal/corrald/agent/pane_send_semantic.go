@@ -438,6 +438,7 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 			if liveSem != nil {
 				r.recordPromptSem(liveSem)
 				curSem = liveSem
+				r.curSem = liveSem
 			}
 			if err != nil {
 				stage := "before_enter"
@@ -483,6 +484,7 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 				r.curSem = nextSem
 			}
 			curSem = nextSem
+			r.curSem = nextSem
 		}
 		if err != nil {
 			stage := "before_key"

@@ -483,6 +483,9 @@ fi
 # (The host's clock now: when its processes were seen, by the clock they
 # started by.)
 printf 'hostnow=%s\0' "$(date +%s 2>/dev/null)"
+_bid=
+{ IFS= read -r _bid </proc/sys/kernel/random/boot_id; } 2>/dev/null || _bid=
+[ -n "$_bid" ] && printf 'bootid=%s\0' "$_bid"
 nl=$(printf '\nx'); nl=${nl%x}
 btime=$(sed -n 's/^btime \([0-9]*\)$/\1/p' /proc/stat 2>/dev/null); hz=$(getconf CLK_TCK 2>/dev/null)
 case $hz in ''|*[!0-9]*|0) hz=;; esac
@@ -622,12 +625,14 @@ emit_claude() { # pid sessionfile cfgdir
   json_str entrypoint
   if [ "$v" = sdk-cli ] && tr '\0\n' '\n\001' <"/proc/$_ecpid/environ" 2>/dev/null | grep -qx 'CORRAL_SIDE_COPY=1'; then _seen_claude="$_seen_claude $_ecpid"; return 0; fi
   log= _ln=0
-  for l in "$_eccfg"/projects/*/"$sid".jsonl; do
-    case $l in *"$nl"*) continue;; esac
-    [ -f "$l" ] || continue
-    _ln=$((_ln + 1))
-    if [ "$_ln" -eq 1 ]; then log=$l; else log=; fi
-  done
+  if [ ! -L "$_eccfg/projects" ]; then
+    for l in "$_eccfg"/projects/*/"$sid".jsonl; do
+      case $l in *"$nl"*) continue;; esac
+      [ -f "$l" ] && [ ! -L "$l" ] && [ ! -L "${l%/*}" ] || continue
+      _ln=$((_ln + 1))
+      if [ "$_ln" -eq 1 ]; then log=$l; else log=; fi
+    done
+  fi
   if [ "$_ln" -gt 1 ]; then
     _ecreal=$(cd -- "$_eccfg" 2>/dev/null && pwd -P)
     _fdm=0
@@ -646,7 +651,7 @@ emit_claude() { # pid sessionfile cfgdir
           continue
         fi ;;
       esac
-      [ -f "$_fdt" ] || continue
+      [ -f "$_fdt" ] && [ ! -L "$_fdt" ] && [ ! -L "${_fdt%/*}" ] || continue
       if [ "$_fdm" -eq 0 ]; then
         log=$_fdt _fdm=1
       elif [ "$log" != "$_fdt" ]; then
@@ -1308,6 +1313,7 @@ type convoLocated struct {
 	noProc                         bool             // the host has no /proc
 	fastIncomplete                 bool             // pane-tree fast locate could not confirm a single candidate
 	hostNow                        int64            // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string           // Linux /proc/sys/kernel/random/boot_id when available
 	resumeOf                       map[int64]string // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
@@ -1389,6 +1395,13 @@ func parseConvoLocate(out string) (l convoLocated) {
 		if v, ok := strings.CutPrefix(rec, "hostnow="); ok {
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n < 1e11 {
 				l.hostNow = n*1000 + 999
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "bootid="); ok {
+			v = strings.TrimSpace(v)
+			if convoUUID.MatchString(v) {
+				l.bootID = strings.ToLower(v)
 			}
 			continue
 		}
@@ -2523,11 +2536,14 @@ func pickConvoProc(procs []convoProc, persistence, pane, herdrSocket, tmuxPID, p
 		}
 		return false
 	}
-	// (Higher first, in that order.)
-	rank := func(p *convoProc) [2]bool {
-		return [2]bool{want != "" && p.sid == want, !under(p)}
+	// (Higher first, in that order:
+	//   1. not started under another agent in this pane (descendant cannot beat parent);
+	//   2. foreground process in the pane (suspended old agent cannot beat foreground agent);
+	//   3. session ID hint only as a tiebreaker among equal (!under, fg) peers.)
+	rank := func(p *convoProc) [3]bool {
+		return [3]bool{!under(p), p.fg, want != "" && p.sid == want}
 	}
-	ahead := func(a, b [2]bool) bool {
+	ahead := func(a, b [3]bool) bool {
 		for k := range a {
 			if a[k] != b[k] {
 				return a[k]
@@ -2536,7 +2552,7 @@ func pickConvoProc(procs []convoProc, persistence, pane, herdrSocket, tmuxPID, p
 		return false
 	}
 	var best *convoProc
-	var bestRank [2]bool
+	var bestRank [3]bool
 	for _, p := range in {
 		if r := rank(p); best == nil || ahead(r, bestRank) || r == bestRank && p.start > best.start {
 			best, bestRank = p, r
@@ -4214,7 +4230,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			if fout, fat, flooked, fshared, ferr := s.runConvoScan(ctx, sess, proto.AgentLocateParams{Mode: "herdr", ShellPID: plan.shellPID, PIDs: plan.pids}, convoLocatePidsCommand(plan.shellPID, plan.pids), after); ferr == nil {
 				fl := parseConvoLocate(string(fout))
 				outcome := "pids_miss"
-				if _, ok := fastLocateAccept(fl, pane, socket, s.herdrSocks.sid(sess.ID, pane)); ok {
+				if _, ok := fastLocateAccept(fl, pane, socket, s.herdrWantSID(sess, pane)); ok {
 					out, at, looked, l, fastHit = fout, fat, flooked, fl, true
 					scanMode = "fast"
 					if fshared {
@@ -4421,7 +4437,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		}
 		var p *convoProc
 		if !(sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing) {
-			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrSocks.sid(sess.ID, pane))
+			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrWantSID(sess, pane))
 		}
 		claudeActiveMiss := false
 		missReason := convoNoAgent
@@ -4470,7 +4486,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 						} else {
 							s.convoClaimed.seeAliveOn(hostKey, l, aliveCodex(l), l.now())
 							s.recordLocatedProcs(sess, l, true, "", looked)
-							p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+							p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrWantSID(sess, pane))
 							if p != nil {
 								rescanOutcome = "recovered"
 							}
@@ -4650,7 +4666,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		if agent == "claude" || agent == "agy" {
 			found = sid // (else none there now, or another: not that one's)
 		}
-		s.locatedEverywhere(sess, pane, found, looked)
+		if found != "" && st.bind != nil {
+			s.locatedProcEverywhere(sess, pane, st.bind.PID, st.bind.Start, agent, found, log, st.bind.TerminalID, looked)
+		} else {
+			s.locatedEverywhere(sess, pane, found, looked)
+		}
 		s.noteAgyPane(sess.ID, pane, agent == "agy")
 	}
 	// (No python3 or sqlite3 module to read OpenCode/Devin's DB with, found reading:
@@ -5560,8 +5580,38 @@ func tmuxPaneLockSocketTag(mode, sock string) string {
 	return "-" + hex.EncodeToString(sum[:6])
 }
 
+var claudeHostInstIDRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+// claudeHostInstance carries the bound Claude Code main-session tool_use ID
+// and non-symlink JSONL log path for atomic host-side verification inside the
+// remote convoGated shell script right before sending keys or text.
+type claudeHostInstance struct {
+	ID      string
+	LogPath string
+}
+
+func (c claudeHostInstance) valid() bool {
+	if !claudeHostInstIDRe.MatchString(c.ID) {
+		return false
+	}
+	if _, isSub := convo.ParseReleasedSubagentInstanceID(c.ID); isSub {
+		return false
+	}
+	if strings.TrimSpace(c.LogPath) == "" || strings.ContainsAny(c.LogPath, "\r\n\x00") {
+		return false
+	}
+	return true
+}
+
 func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID) string {
+	return convoGatedWithTmuxAndInstance(gate, mode, session, pane, socket, pid, start, sid, n, keys, read, id, claudeHostInstance{})
+}
+
+func convoGatedWithTmuxAndInstance(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID, inst claudeHostInstance) string {
 	id = sanitizeTmuxTarget(id)
+	if !inst.valid() {
+		inst = claudeHostInstance{}
+	}
 	if mode == "tmux" && id.SessionID == "" && tmuxSessionIDRE.MatchString(session) {
 		id.SessionID = session
 	}
@@ -5570,8 +5620,8 @@ func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int
 tsessid=` + sshx.QuoteShell(id.SessionID) + ` tsrvpid=` + sshx.QuoteShell(id.ServerPID) + ` tsock=` + sshx.QuoteShell(id.SocketPath) + `
 mode=$1 sess=$2 p=$3 pid=$4 start=$5 len=$6 sock=$7 sid=$8 rd=$9
 shift 9
-gate=$1
-shift
+gate=$1 instid=$2 instlog=$3
+shift 3
 if [ "$mode" = tmux ]; then unset TMUX TMUX_PANE; fi
 ` + tmuxCmdHelperSh + `
 _tmux_live_pid=
@@ -6203,6 +6253,33 @@ tmux_cap() {
   tcmd capture-pane -p "$@" -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 10; }
   check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
 }
+check_claude_inst() {
+  [ -n "$instid" ] || return 0
+  [ -n "$instlog" ] || exit 26
+  [ -f "$instlog" ] && [ ! -L "$instlog" ] && [ ! -L "${instlog%/*}" ] || exit 26
+  tail -c 524288 "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" '
+    {
+      norm = $0
+      gsub(/[ \t]*:[ \t]*/, ":", norm)
+      if (index(norm, "\"tool_use_id\":\"" id "\"") > 0) {
+        answered = 1
+      }
+      if (index(norm, "\"type\":\"tool_use\"") > 0 && index(norm, "\"id\":\"" id "\"") > 0) {
+        seen = 1
+        interrupted = 0
+      } else if (seen && index(norm, "Request interrupted by user") > 0) {
+        interrupted = 1
+      }
+    }
+    END {
+      if (answered || interrupted) exit 25
+      if (!seen) exit 26
+      exit 0
+    }
+  '
+  _irc=$?
+  [ "$_irc" -eq 0 ] || exit "$_irc"
+}
 if [ -n "$gate" ]; then
   waiting
   case $gate in
@@ -6313,7 +6390,8 @@ if [ -n "$gate" ]; then
       tmux_cap
       d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
-    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10
+    check_claude_inst ;;
   replycd:*)
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
@@ -6340,7 +6418,8 @@ if [ -n "$gate" ]; then
     d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
     rm -f "$lk2"; lk2=
     case $_cs in ''|*[!0-9]*) exit 10;; esac
-    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10
+    check_claude_inst ;;
   card:*)
     # (A card's key: not while it waits; its region of the screen, read with
     # its colours as the gateway read it, still the same: cardRegionAwk. NULs
@@ -6380,10 +6459,54 @@ dv_check_enter() {
   [ -n "$dvs" ] || exit 20
   printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
 }
+reply_check_digit() {
+  _rd_saved_k=$k
+  _rd_digit=$1
+  [ "$dv" != reply ] || exit 21
+  front_or_exit 3
+  k=$_rd_saved_k
+  if [ "$mode" = tmux ]; then
+    lk=$(mktemp) || exit 21
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+    tcmd capture-pane -p -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 21; }
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+  else
+    lk=$(mktemp) || exit 21
+    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 21; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 21; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) rm -f "$lk"; lk=; exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
+  reply:*)
+    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
+    d=$(cat "$lk" | steady_pipe | sha256sum)
+    [ "${d%% *}" = "${gate#reply:}" ] || { rm -f "$lk"; lk=; exit 20; } ;;
+  esac
+  rm -f "$lk"; lk=
+}
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
     front_or_exit 3
+    case $gate in
+    reply:*|replycd:*)
+      _has_digit=0
+      for _dk in "$@"; do
+        case $_dk in [0-9]) _has_digit=1; break ;; esac
+      done
+      if [ "$_has_digit" = 1 ]; then
+        [ $# -eq 1 ] || exit 21
+        case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi ;;
+    esac
     [ $# -gt 0 ] && typing=1
     dv_moved=0
     for k in "$@"; do
@@ -6391,6 +6514,8 @@ if [ "$mode" = tmux ]; then
         sleep 0.3
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
+        case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
         dv_moved=1
@@ -6414,6 +6539,7 @@ if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   tcmd load-buffer -b "$b" "$f" 9>&- || exit 4
   front_or_exit 3
+  check_claude_inst
   boxbefore
   check_tmux_pane || exit 22
   typing=1
@@ -6438,6 +6564,17 @@ else
   cr=$(printf '\r')
   if [ "$len" = keys ]; then
     front || exit 3
+    case $gate in
+    reply:*|replycd:*)
+      _has_digit=0
+      for _dk in "$@"; do
+        case $_dk in [0-9]) _has_digit=1; break ;; esac
+      done
+      if [ "$_has_digit" = 1 ]; then
+        [ $# -eq 1 ] || exit 21
+        case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi ;;
+    esac
     [ $# -gt 0 ] && typing=1
     dv_moved=0
     for k in "$@"; do
@@ -6464,6 +6601,8 @@ else
         dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
+        case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
       fi
@@ -6486,6 +6625,7 @@ else
   [ "${t%x}" != "$t" ] || exit 4
   t=${t%x}
   front || exit 3
+  check_claude_inst
   boxbefore
   typing=1
   HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[200~$t$e[201~" >/dev/null 2>&1 9>&- || exit 6
@@ -6517,12 +6657,14 @@ fi`
 	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", replyDigitCheckPipe)  // (see convo_reply.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk)             // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", claudeBoxSqueezeAwk)
+	script = stripShellCommentLines(script)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
-		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate)
+		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
 	for _, k := range keys {
 		cmd += " " + sshx.QuoteShell(k)
 	}
@@ -7089,9 +7231,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		return false
 	}
 	// (One thing at a time to a pane, a message or keys (and an answer, see
-	// replyToPane), from the check to its last key; once its command is on
+	// replyToPaneWithInstance), from the check to its last key; once its command is on
 	// its way, given back when that has ended.)
-	// (An answer's lock first, then the pane's turn: as herdr's own answer takes them, see replyToPane.)
+	// (An answer's lock first, then the pane's turn: as herdr's own answer takes them, see replyToPaneWithInstance.)
 	// (A list asked for of a process found here before, and kept: answered
 	// with nothing asked of the host — neither its pane's turn nor the scan
 	// of its processes. Nothing is typed for it.)
@@ -7227,7 +7369,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			pi := s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane)
 			plan = planHerdrFastLocate(pi, b.Pane, hp, hasPane)
 		}
-		wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
+		wantSID := s.herdrWantSID(sess, b.Pane)
 		var l convoLocated
 		if sess.CurrentPersistence() == "tmux" {
 			s.ensureTmuxTarget(ctx, sess)
@@ -7694,6 +7836,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	gate := ""
 	codexQueueNow := false
 	menuWant := ""
+	initialReplyScreen := ""
 	semLogPath := ""
 	semPromptKind := ""
 	semPromptTool := ""
@@ -7708,6 +7851,10 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
 		cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
 		if semAvailable && hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.TopClipped && !s.corraldSupportsSemanticGateFor(sess, true) {
+			semAvailable = false
+			sshForceFallback = true
+		}
+		if semAvailable && (convo.IsMenuDigitKeys(b.Keys) || (hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.Scrolled)) && !s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify) {
 			semAvailable = false
 			sshForceFallback = true
 		}
@@ -7787,6 +7934,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
+					ended.Done()
+					reason = "bad_request"
+					writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
+					return
+				}
 				if keysHasEnter(b.Keys) {
 					wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
 					if rerr != nil || wantTarget == "" {
@@ -7796,6 +7949,14 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						return
 					}
 					menuWant = wantTarget
+				} else if convo.IsMenuDigitKeys(b.Keys) {
+					wantTarget, rerr := convo.ResolveSemanticDigitTarget(semEntry.sem, b.Keys, b.Choice)
+					if rerr != nil || wantTarget == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
 				}
 				semInstanceID = instID
 				semLogPath = logPath
@@ -7925,6 +8086,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				return logMatch.ID, true
 			}
+			var verifiedLiveSem *convo.PromptSemantic
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
@@ -7965,10 +8127,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 			}
 			replyGateForLog = gate
-			// Any approval/choice-menu Enter reply (and every Devin reply) resolves
-			// the exact expected target (name + scope) from the live screen so every
+			// Any approval/choice-menu Enter reply, single-digit reply, or Devin
+			// reply verifies the live screen before sending keys; Enter/Devin
+			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
+			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && keysHasSpace(b.Keys))) {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -7990,12 +8153,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
 				}
-				if front.agent == "claude" && !b.Fill {
-					if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
+					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
+						// Recognized non-tool Claude menu (trust, login, update,
+						// exit, /model): no pending tool_use; proceed with menu check.
+					} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
 						resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
 						if !ok {
 							return
 						}
+						verifiedLiveSem = liveSem
 						verifiedLiveContentHash = liveSem.ContentHash
 						if resolvedID != "" {
 							semInstanceID = resolvedID
@@ -8012,17 +8179,34 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						reason = "instance_not_found"
 						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
 						return
+					} else {
+						setFallbackPromptRefusal(nil, res.Out)
+						ended.Done()
+						reason = "prompt_unverifiable"
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "prompt_unverifiable",
+							msgEn:  "Cannot identify and verify the Claude Code prompt on this screen; check and answer in the terminal.",
+							msgZh:  "无法识别并核对当前屏幕上的 Claude Code 审批提示，请到终端查看并回复",
+						})
+						return
 					}
 				}
+				initialReplyScreen = string(res.Out)
 				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 				if !ok {
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
 					ended.Done()
 					reason = code
-					writeError(w, http.StatusConflict, code, msg)
+					status := http.StatusConflict
+					if code == "bad_request" {
+						status = http.StatusBadRequest
+					}
+					writeError(w, status, code, msg)
 					return
 				}
-				if wantTarget != "" {
+				if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}
@@ -8037,56 +8221,77 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && keysHasEnter(b.Keys) && verifiedInstance {
-				expectedInstID := semInstanceID
-				expectedContentHash := verifiedLiveContentHash
-				expectedLogPath := fallbackLogPath
-				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
-					finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
-					if !parsed {
-						if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
-							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-						}
-						return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
+			if front.agent == "claude" && !b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
+				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
+					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
+					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
+				if canUpgradeToSem {
+					semExpected = verifiedLiveSem
+					semLogPath = fallbackLogPath
+					semPromptKind = string(verifiedLiveSem.Kind)
+					semPromptTool = verifiedLiveSem.ToolName
+					replyPromptStruct = verifiedLiveSem
+					replyPromptRegion = verifiedLiveSem.RegionText
+					gate = "sem:" + verifiedLiveSem.ContentHash + ":" + verifiedLiveSem.StateHash + ":" + hex.EncodeToString([]byte(semInstanceID))
+					if keysHasEnter(b.Keys) && menuWant != "" {
+						gate += ":" + hex.EncodeToString([]byte(menuWant))
 					}
-					if strings.TrimSpace(finalSem.AgentType) != "" {
-						match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, finalSem)
-						if match.Status != convo.InstanceOK {
-							detail := "instance_not_found"
-							if match.Status == convo.InstanceAmbiguous {
-								detail = "multiple_candidates"
+					replyGateForLog = "sem"
+				} else {
+					semLogPath = fallbackLogPath
+					expectedInstID := semInstanceID
+					expectedContentHash := verifiedLiveContentHash
+					expectedLiveSem := verifiedLiveSem
+					expectedLogPath := fallbackLogPath
+					sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
+						finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
+						if !parsed {
+							if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
+								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
 							}
-							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
 						}
-						if expectedInstID != "" && match.ID != expectedInstID {
-							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-						}
-					} else {
-						logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, finalSem, expectedInstID)
-						if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
-							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-						}
-						if mismatch {
-							return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
-						}
-						if logMatch.Status == convo.InstanceAnswered {
-							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-						}
-						if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
-							detail := "instance_not_found"
-							switch logMatch.Status {
-							case convo.InstanceAmbiguous:
-								detail = "multiple_candidates"
-							case convo.InstanceLogUnreadable:
-								detail = "log_unreadable"
+						if strings.TrimSpace(finalSem.AgentType) != "" {
+							match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, finalSem)
+							if match.Status != convo.InstanceOK {
+								detail := "instance_not_found"
+								if match.Status == convo.InstanceAmbiguous {
+									detail = "multiple_candidates"
+								}
+								return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
 							}
-							return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							if expectedInstID != "" && match.ID != expectedInstID {
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+						} else {
+							logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, finalSem, expectedInstID)
+							if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+							if mismatch {
+								return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
+							}
+							if logMatch.Status == convo.InstanceAnswered {
+								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							}
+							if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
+								detail := "instance_not_found"
+								switch logMatch.Status {
+								case convo.InstanceAmbiguous:
+									detail = "multiple_candidates"
+								case convo.InstanceLogUnreadable:
+									detail = "log_unreadable"
+								}
+								return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
+							}
 						}
+						if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
+							if expectedLiveSem == nil || !convo.SameSemanticPromptAcrossScroll(expectedLiveSem, finalSem) {
+								return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
+							}
+						}
+						return nil
 					}
-					if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
-						return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
-					}
-					return nil
 				}
 			}
 		}
@@ -8515,6 +8720,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			What:              what,
 			Agent:             front.agent,
 			MenuWant:          menuWant,
+			InitialScreen:     initialReplyScreen,
+			InstanceID:        semInstanceID,
 			LogPath:           semLogPath,
 			PromptKind:        semPromptKind,
 			PromptTool:        semPromptTool,
@@ -9002,23 +9209,72 @@ func (s *Server) serveSubagentFromRoot(w http.ResponseWriter, r *http.Request, s
 	home := strings.TrimSuffix(root, ".jsonl") // (the session's own folder, beside its log)
 	dir := home + "/subagents"
 	file := dir + "/agent-" + agent + ".jsonl"
+	// Build candidate session folders: the current session first, then any
+	// earlier same-process session aliases (from /branch or /clear) in the
+	// same project directory so subagents started before a branch/clear stay
+	// readable.
+	homes := []string{home}
+	if _, paneID, hasPane := strings.Cut(key, "\x00"); hasPane && paneID != "" && !strings.ContainsRune(paneID, '\x00') && sess != nil && sess.CurrentPersistence() == "herdr" {
+		hp, _ := s.herdrSocks.paneOf(sess.ID, paneID)
+		if hp.ID == "" {
+			hp = herdr.Pane{ID: paneID, Agent: "claude"}
+		}
+		info := s.paneClaudeSession(sess, hp)
+		if info.TermMismatch || (info.HasLocated && !info.has(mainSID)) || (!info.HasLocated && info.Current != "" && !info.has(mainSID)) {
+			writeError(w, http.StatusConflict, "session_changed", "the Claude Code session in this pane changed")
+			return
+		}
+		if info.HasLocated && info.has(mainSID) {
+			projDir := path.Dir(root)
+			for _, alias := range info.all() {
+				if !isValidLocatedSID(alias) || strings.EqualFold(alias, mainSID) {
+					continue
+				}
+				cand := projDir + "/" + strings.ToLower(alias)
+				if !slices.Contains(homes, cand) {
+					homes = append(homes, cand)
+				}
+			}
+		}
+	}
 	// (The session's folder, its subagents' and the log: none a link (to
 	// another session's, or out of them), the log a plain file (not a pipe
 	// a read would wait on). Looked at, then opened: between the two, only
 	// the account itself could change them, which can read all it reaches
 	// in its terminal anyway; this keeps a log from being taken for
 	// another, not a boundary.)
+	chosenFile := file
+	chosenRoot := root
 	err := s.withSFTPPriority(r.Context(), sess, older, convoReadLimit, func(c *sftplite.Client) error {
-		for _, p := range []string{home, dir, file} {
-			fi, err := c.Lstat(p)
-			if err != nil {
-				return err
+		var firstErr error
+		for i, h := range homes {
+			d := h + "/subagents"
+			f := d + "/agent-" + agent + ".jsonl"
+			var checkErr error
+			for _, p := range []string{h, d, f} {
+				fi, err := c.Lstat(p)
+				if err != nil {
+					checkErr = err
+					break
+				}
+				if fi.Mode()&fs.ModeSymlink != 0 || (p == f && !fi.Mode().IsRegular()) || (p != f && !fi.IsDir()) {
+					checkErr = errSubagentFile
+					break
+				}
 			}
-			if fi.Mode()&fs.ModeSymlink != 0 || (p == file && !fi.Mode().IsRegular()) || (p != file && !fi.IsDir()) {
-				return errSubagentFile
+			if checkErr == nil {
+				chosenFile = f
+				chosenRoot = h + ".jsonl"
+				return nil
+			}
+			if i == 0 {
+				firstErr = checkErr
+			}
+			if !errors.Is(checkErr, fs.ErrNotExist) {
+				return checkErr
 			}
 		}
-		return nil
+		return firstErr
 	})
 	if errors.Is(err, errSubagentFile) {
 		writeError(w, http.StatusForbidden, "not_allowed", "not a subagent's log")
@@ -9028,7 +9284,7 @@ func (s *Server) serveSubagentFromRoot(w http.ResponseWriter, r *http.Request, s
 		writeFileError(w, err)
 		return
 	}
-	s.subagentAnswer(w, r, sess, key+"\x00"+root+"\x00"+agent, "claude", file, agent, gen, rev, older, true)
+	s.subagentAnswer(w, r, sess, key+"\x00"+chosenRoot+"\x00"+agent, "claude", chosenFile, agent, gen, rev, older, true)
 }
 
 // checkBgCLILog verifies that a background CLI subagent's session log and its

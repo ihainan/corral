@@ -27,8 +27,15 @@ type chimeCounts struct {
 	// since: another word of a finish of it (the same work looked at, its
 	// subagents back) is not another — review588-4; another session's in
 	// the pane is (review590-1).
-	told map[string]string
-	poke func() // (has the watcher's last summary go again)
+	told        map[string]string
+	poke        func() // (has the watcher's last summary go again)
+	sameSession func(pane, a, b string) bool
+}
+
+func (c *chimeCounts) setSameSession(f func(pane, a, b string) bool) {
+	c.mu.Lock()
+	c.sameSession = f
+	c.mu.Unlock()
 }
 
 func newChimeCounts() *chimeCounts {
@@ -45,7 +52,8 @@ func (c *chimeCounts) addRound(pane, sid string, round int64) {
 	// in the pane is news, whatever its round — review593. Not told: not a
 	// round before the last counted.)
 	t, ok := c.told[pane]
-	if (ok && (t == sid || t == "" || sid == "")) || (!ok && round != 0 && round <= c.counted[pane]) {
+	sameTold := ok && (t == sid || t == "" || sid == "" || (c.sameSession != nil && c.sameSession(pane, t, sid)))
+	if sameTold || (!ok && round != 0 && round <= c.counted[pane]) {
 		c.mu.Unlock()
 		return
 	}
@@ -151,7 +159,7 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 	// answered, it worked on too briefly to be seen at it — review590-2.)
 	case (tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) && (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked):
 		var round int64
-		sid := agentSession(tr.Pane)
+		sid := s.paneClaudeSession(sess, tr.Pane).Current
 		if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
 			if x, ok := rs.current(tr.Pane.ID); ok {
 				round = x.n
@@ -160,8 +168,10 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 				}
 			}
 		}
-		// (Not told by herdr: as the gateway found it on the host — review592-2.)
-		sid = s.bgSession(sess, tr.Pane.ID, sid)
+		// (Fallback when paneClaudeSession had no entry: bgSession prefers located over herdr.)
+		if sid == "" {
+			sid = s.bgSession(sess, tr.Pane.ID, agentSession(tr.Pane))
+		}
 		go func() {
 			// (Looked at meanwhile — done to idle, the agents page showing it
 			// — another round at rest: what was left running is asked of that

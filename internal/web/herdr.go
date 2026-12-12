@@ -450,6 +450,11 @@ type herdrSockets struct {
 	// its conversation found it at, and when that was looked for (kept for
 	// the session's life, bounded; "" none found there).
 	located map[string]map[string]locatedAt
+	// livePanes: terminal session → set of pane IDs present in the watcher's
+	// latest snapshot (used for closed-pane-first eviction under h.mu).
+	livePanes map[string]map[string]bool
+	// bootID: terminal session → remote Linux boot_id observed during locate.
+	bootID map[string]string
 	// inView: terminal session → the panes herdr shows now (its focused
 	// tab's), as its last snapshot says; none where that is not known.
 	inView map[string]map[string]bool
@@ -503,6 +508,41 @@ func (h *herdrSockets) serverKeyOf(id string) string {
 		return w.key
 	}
 	return id
+}
+
+func (h *herdrSockets) rawServerKeyOf(id string) string {
+	h.mu.Lock()
+	w, ok := h.server[id]
+	h.mu.Unlock()
+	if ok {
+		return w.key
+	}
+	return ""
+}
+
+func (h *herdrSockets) setBootID(id, bootID string) {
+	bootID = strings.ToLower(strings.TrimSpace(bootID))
+	if h == nil || id == "" || !convoUUID.MatchString(bootID) {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.path[id]; !ok {
+		return
+	}
+	if h.bootID == nil {
+		h.bootID = map[string]string{}
+	}
+	h.bootID[id] = bootID
+}
+
+func (h *herdrSockets) bootIDOf(id string) string {
+	if h == nil || id == "" {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.bootID[id]
 }
 
 // paneOf: a pane as its watcher's last snapshot has it (its agent's entry
@@ -628,34 +668,24 @@ func (h *herdrSockets) snapshotsOfWithLineage(owner int64) []snapshotWithLineage
 }
 
 type locatedAt struct {
-	sid string
-	at  time.Time
+	sid        string
+	at         time.Time
+	pid        int64
+	start      int64
+	agent      string
+	log        string
+	termID     string
+	hostConfig string
+	herdrInst  string
+	bootID     string
+	history    []string
+	taskSID    string
 }
 
 // setLocated notes what a pane was found to run (sid, "" none) by a look
 // begun at: one begun before the one noted says less, and is not taken.
 func (h *herdrSockets) setLocated(id, pane, sid string, at time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.path[id]; !ok {
-		return // (not watched: nothing reads it)
-	}
-	if h.located == nil {
-		h.located = map[string]map[string]locatedAt{}
-	}
-	m := h.located[id]
-	if m == nil {
-		m = map[string]locatedAt{}
-		h.located[id] = m
-	}
-	was, had := m[pane]
-	if had && at.Before(was.at) {
-		return
-	}
-	if !had && len(m) >= 256 {
-		return
-	}
-	m[pane] = locatedAt{sid, at}
+	h.setLocatedProc(id, pane, 0, 0, "", sid, "", "", at)
 }
 
 func (h *herdrSockets) locatedOf(id, pane string) string {
@@ -670,11 +700,19 @@ func (h *herdrSockets) locatedAtOf(id, pane string) (string, time.Time) {
 	return loc.sid, loc.at
 }
 
-// recordHerdrLocatedSIDs updates locatedEverywhere for each pane using ONLY the
-// primary process chosen by pickConvoProc (stamped with scan start time scanAt)
-// so a background child Claude CLI in the same pane cannot overwrite its
-// parent's located SID.
+// recordHerdrLocatedSIDs updates locatedProcEverywhere for each pane using ONLY
+// the primary process chosen by pickConvoProc (stamped with scan start time
+// scanAt) so a background child Claude CLI in the same pane cannot overwrite
+// its parent's located SID, and clears stale locate entries for panes where no
+// tracked agent is running in the full scan.
 func (s *Server) recordHerdrLocatedSIDs(sess *term.Session, socket string, procs []convoProc, scanAt time.Time) {
+	s.recordHerdrLocatedSIDsWithBoot(sess, socket, procs, "", scanAt)
+}
+
+func (s *Server) recordHerdrLocatedSIDsWithBoot(sess *term.Session, socket string, procs []convoProc, bootID string, scanAt time.Time) {
+	if bootID != "" {
+		s.herdrSocks.setBootID(sess.ID, bootID)
+	}
 	seenPanes := map[string]struct{}{}
 	for _, p := range procs {
 		if p.herdrSocket != socket || !herdrPane.MatchString(p.herdrPane) {
@@ -683,8 +721,42 @@ func (s *Server) recordHerdrLocatedSIDs(sess *term.Session, socket string, procs
 		seenPanes[p.herdrPane] = struct{}{}
 	}
 	for pane := range seenPanes {
-		if primary := pickConvoProc(procs, "herdr", pane, socket, "", "", s.herdrSocks.sid(sess.ID, pane)); primary != nil && (primary.agent == "claude" || primary.agent == "agy") && convoUUID.MatchString(primary.sid) {
-			s.locatedEverywhere(sess, pane, primary.sid, scanAt)
+		primary := pickConvoProc(procs, "herdr", pane, socket, "", "", s.herdrWantSID(sess, pane))
+		switch {
+		case primary != nil && (primary.agent == "claude" || primary.agent == "agy") && isValidLocatedSID(primary.sid):
+			termID := ""
+			if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+				termID = hp.TerminalID
+			}
+			s.locatedProcEverywhereWithBoot(sess, pane, primary.pid, primary.start, primary.agent, primary.sid, primary.log, termID, bootID, scanAt)
+		case primary != nil && primary.agent == "agy" && isZeroSessionUUID(primary.sid):
+			// Agy presence lock temporarily unreadable (all-zero UUID sentinel):
+			// never store the zero UUID; preserve an existing valid same-process
+			// record, or clear if the pane previously held a different process.
+			if prev, ok := s.locatedProcAcross(sess, sess.ID, pane); ok && prev.sid != "" {
+				if prev.agent != "agy" || prev.pid != primary.pid || prev.start != primary.start {
+					s.clearLocatedProcEverywhere(sess, pane, scanAt)
+				}
+			}
+		default:
+			// No tracked Claude/agy primary process in this pane (e.g. switched
+			// to Codex/Devin/OpenCode or exited): clear stale locate cache.
+			s.clearLocatedProcEverywhere(sess, pane, scanAt)
+		}
+	}
+	// Any pane that previously had a located record on this herdr server but no
+	// longer appears in a full host scan has no tracked process running: clear it.
+	checked := map[string]struct{}{}
+	for _, target := range s.siblingHerdrSessions(sess) {
+		for _, pane := range s.herdrSocks.locatedPanesOf(target.ID) {
+			if _, ok := seenPanes[pane]; ok {
+				continue
+			}
+			if _, dup := checked[pane]; dup {
+				continue
+			}
+			checked[pane] = struct{}{}
+			s.clearLocatedProcEverywhere(sess, pane, scanAt)
 		}
 	}
 }
@@ -830,6 +902,8 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.cmds, id)
 		delete(h.chimes, id)
 		delete(h.located, id)
+		delete(h.livePanes, id)
+		delete(h.bootID, id)
 		delete(h.inView, id)
 		delete(h.server, id)
 		delete(h.acct, id)
@@ -842,11 +916,15 @@ func (h *herdrSockets) set(id, path string) {
 	}
 }
 
-// setSids keeps the agent session ids of a snapshot's panes.
+// setSids keeps the agent session ids and live pane IDs of a snapshot's panes.
 func (h *herdrSockets) setSids(id string, snap *herdr.Snapshot) {
 	m := map[string]string{}
+	live := map[string]bool{}
 	for _, list := range [][]herdr.Pane{snap.Panes, snap.Agents} {
 		for _, p := range list {
+			if p.ID != "" {
+				live[p.ID] = true
+			}
 			if v := agentSession(p); v != "" {
 				m[p.ID] = v
 			}
@@ -860,7 +938,11 @@ func (h *herdrSockets) setSids(id string, snap *herdr.Snapshot) {
 	if h.sids == nil {
 		h.sids = map[string]map[string]string{}
 	}
+	if h.livePanes == nil {
+		h.livePanes = map[string]map[string]bool{}
+	}
 	h.sids[id] = m
+	h.livePanes[id] = live
 }
 
 // setView keeps which panes a snapshot says herdr shows: those of its
@@ -1064,6 +1146,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return err
 	})
+	rounds.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setRounds(sess.ID, rounds)
 	bg := newBgProber(func(ctx context.Context, sids []string, tail int) (map[string]bgRecord, error) {
 		out, err := sshx.Output(ctx, sess.Client(), bgTailCommand(sids, tail), len(sids)*(tail+256))
@@ -1073,8 +1158,14 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return parseBgTails(out), nil
 	})
+	bg.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setBg(sess.ID, bg)
 	chimes := newChimeCounts()
+	chimes.setSameSession(func(pane, a, b string) bool {
+		return s.paneSameClaudeProcess(sess, pane, a, b)
+	})
 	s.herdrSocks.setChimes(sess.ID, chimes)
 	waitKinds := newWaitKindTracker()
 	s.herdrSocks.setWaitKinds(sess.ID, waitKinds)
@@ -1102,11 +1193,13 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			if p.herdrSocket != socket || !herdrPane.MatchString(p.herdrPane) {
 				continue
 			}
-			if p.log != "" {
+			if p.log != "" && !isZeroSessionUUID(p.sid) {
 				lineage.notePaneLog(p.herdrPane, p.agent, p.sid, p.log)
 			}
 		}
-		s.recordHerdrLocatedSIDs(sess, socket, found.procs, tLoc)
+		if !found.noProc {
+			s.recordHerdrLocatedSIDsWithBoot(sess, socket, found.procs, found.bootID, tLoc)
+		}
 		if off, ok := hostClockAhead(string(locOut), got); ok {
 			lineage.noteClock(off)
 		}
@@ -1126,6 +1219,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	}
 	cmds := newCmdSubProber(nil)
 	cmds.setSocket(socket)
+	cmds.setOnScanFound(func(found map[string][]bgCmd) {
+		s.noteCmdScanAliases(sess, found)
+	})
 	s.herdrSocks.setCmds(sess.ID, cmds)
 	detachCmds := s.herdrCmds.attach(ctx, cmdHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}, cmds, s.wrapBgCmdScan(sess.HostID, rawCmdScan), func() bool {
 		return s.vis.watched(sess.ID)
@@ -1202,14 +1298,16 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					if p.herdrSocket != socket || !herdrPane.MatchString(p.herdrPane) {
 						continue
 					}
-					if p.log != "" {
+					if p.log != "" && !isZeroSessionUUID(p.sid) {
 						lineage.notePaneLog(p.herdrPane, p.agent, p.sid, p.log)
 					}
 					if w := procWrote(p, found.cands); w > at[p.herdrPane] {
 						at[p.herdrPane] = w
 					}
 				}
-				s.recordHerdrLocatedSIDs(sess, socket, found.procs, tLoc)
+				if !found.noProc {
+					s.recordHerdrLocatedSIDsWithBoot(sess, socket, found.procs, found.bootID, tLoc)
+				}
 				pctx, pcancel := context.WithTimeout(ctx, 15*time.Second)
 				if panes, perr := s.codexPanes.of(pctx, sess, socket); perr == nil {
 					resumedWrote(at, panes, found.cands)
@@ -1320,6 +1418,23 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
 			sum := summarize(name, snap, times, false)
+			// Prefer /proc-located session ID over lagging herdr agent_session
+			// for Claude Code / agy panes so rounds, bg/cmd decorators, and
+			// frontend state all follow /branch and /clear immediately.
+			for i := range sum.Workspaces {
+				for j := range sum.Workspaces[i].Agents {
+					a := &sum.Workspaces[i].Agents[j]
+					if isTrackedProcAgent(a.Agent) {
+						hp, ok := snapPane(snap, a.PaneID)
+						if !ok {
+							hp = herdr.Pane{ID: a.PaneID, Agent: a.Agent, TerminalID: a.TerminalID}
+						}
+						if info := s.paneClaudeSession(sess, hp); info.Current != "" {
+							a.Session = info.Current
+						}
+					}
+				}
+			}
 			sum.FGInputSeq = snap.InputSeq
 			rounds.number(&sum, false)
 			titles.track(&sum)
@@ -1332,9 +1447,22 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					} else if isOpenCodeAgent(a.Agent) {
 						hasOpenCode = true
 					}
-					sid := s.bgSession(sess, a.PaneID, a.Session)
+					hp, ok := snapPane(snap, a.PaneID)
+					if !ok {
+						hp = herdr.Pane{ID: a.PaneID, Agent: a.Agent, TerminalID: a.TerminalID}
+					}
+					info := s.paneClaudeSession(sess, hp)
+					sid := info.Current
+					if sid == "" {
+						sid = s.bgSession(sess, a.PaneID, a.Session)
+					}
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
-					cmds.consider(a.PaneID, a.Agent, a.Status, s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid))
+					cmdSID := s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid)
+					if isTrackedProcAgent(a.Agent) {
+						cmds.considerProc(a.PaneID, a.Agent, a.Status, cmdSID, info.all(), info.PID, info.Start)
+					} else {
+						cmds.consider(a.PaneID, a.Agent, a.Status, cmdSID)
+					}
 				}
 			}
 			if hasDevin {
@@ -1357,11 +1485,24 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				s.herdrSocks.setView(sess.ID, snap)
 			}
 			times.changed(tr.Pane.ID, tr.To)
-			rounds.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
+			trInfo := s.paneClaudeSession(sess, tr.Pane)
+			trSID := trInfo.Current
+			if trSID == "" {
+				trSID = agentSession(tr.Pane)
+			}
+			rounds.changed(tr.Pane.ID, tr.To, trSID)
 			r, _ := rounds.current(tr.Pane.ID)
-			sid := s.bgSession(sess, tr.Pane.ID, r.session)
+			sid := trInfo.Current
+			if sid == "" {
+				sid = s.bgSession(sess, tr.Pane.ID, r.session)
+			}
 			bg.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, sid, r.n)
-			cmds.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, s.cmdSession(sess, tr.Pane.ID, tr.Pane.Agent, tr.Pane.Title, sid))
+			cmdSID := s.cmdSession(sess, tr.Pane.ID, tr.Pane.Agent, tr.Pane.Title, sid)
+			if isTrackedProcAgent(tr.Pane.Agent) {
+				cmds.considerProc(tr.Pane.ID, tr.Pane.Agent, tr.To, cmdSID, trInfo.all(), trInfo.PID, trInfo.Start)
+			} else {
+				cmds.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, cmdSID)
+			}
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
 			}
@@ -1857,7 +1998,7 @@ const (
 )
 
 func init() {
-	for c := '0'; c <= '9'; c++ {
+	for c := '1'; c <= '9'; c++ {
 		replyKeys[string(c)] = true
 	}
 }
@@ -1979,7 +2120,41 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	full, text, digest, cut, err := paneScreenFullFor(ctx, c, pane, agyPane)
+	hp, _ := s.herdrSocks.paneOf(sess.ID, pane)
+	agentKind := canonicalAgentKind(hp.Agent)
+	var full, text, digest string
+	var cut bool
+	var err error
+	var ocFocusedChoice string
+	if agentKind == "opencode" {
+		ansiRaw, aerr := c.ReadPaneANSI(ctx, pane, "visible", 0)
+		if aerr == nil {
+			ansiScreen := strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+			full = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiScreen), ""), " \t\n")
+			sum := sha256.Sum256(steadyScreen([]byte(full)))
+			digest = hex.EncodeToString(sum[:])
+			text = full
+			if len(text) > maxScreenBytes {
+				at := len(text) - maxScreenBytes
+				for at < len(text) && !utf8.RuneStart(text[at]) {
+					at++
+				}
+				text, cut = text[at:], true
+			}
+			if m, ok := convo.ParseChoiceMenuFor("opencode", ansiScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+				ocFocusedChoice = m.Options[m.Selected].Target
+			}
+		} else {
+			if fb, derr := herdr.Dial(ctx, sess.Client(), s.herdrSocks.get(sess.ID)); derr == nil {
+				full, text, digest, cut, err = paneScreenFullFor(ctx, fb, pane, false)
+				_ = fb.Close()
+			} else {
+				err = aerr
+			}
+		}
+	} else {
+		full, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agyPane)
+	}
 	if err != nil {
 		writeHerdrError(w, err)
 		return
@@ -1992,8 +2167,25 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if !cut {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
+	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if ocFocusedChoice != "" {
+		resp["focused_choice"] = ocFocusedChoice
+	}
+	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
+			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
+				resp["prompt_kind"] = sem.Kind
+				if instID, instStatus := s.resolveHerdrScreenClaudeInstance(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, sem); instID != "" {
+					resp["instance_id"] = instID
+					if instStatus != "" {
+						resp["instance_status"] = instStatus
+					}
+				}
+			}
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "cut": cut})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // herdrJoined: shown (a pane's screen as shown) with the lines the
@@ -2249,10 +2441,11 @@ func hostClockAhead(out string, got int64) (int64, bool) {
 func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	pane := r.PathValue("pane")
 	var b struct {
-		Digest string   `json:"digest"`
-		Keys   []string `json:"keys"`
-		Text   string   `json:"text"`
-		Choice string   `json:"choice"`
+		Digest     string   `json:"digest"`
+		Keys       []string `json:"keys"`
+		Text       string   `json:"text"`
+		Choice     string   `json:"choice"`
+		InstanceID string   `json:"instance_id"`
 	}
 	if err := readJSON(r, &b); err != nil || !herdrPaneID.MatchString(pane) || len(b.Digest) != 64 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
@@ -2282,7 +2475,11 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !validReplyKeys(b.Keys) {
-			writeError(w, http.StatusBadRequest, "bad_request", "too many keys")
+			msg := "too many keys"
+			if convo.KeysHaveDigit(b.Keys) {
+				msg = "digit keys must be sent alone"
+			}
+			writeError(w, http.StatusBadRequest, "bad_request", msg)
 			return
 		}
 	default:
@@ -2293,29 +2490,33 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, nil)
+	s.replyToPaneWithInstance(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, strings.TrimSpace(b.InstanceID), nil, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may
-// still reach it (see replyToPane).
+// still reach it (see replyToPaneWithInstance).
 const answerSettle = 3 * time.Second
 
 // herdrDialWaitFn is herdr.DialWait (overridable in unit tests to simulate
 // dial-wait contention on SSH auxiliary channels).
 var herdrDialWaitFn = herdr.DialWait
 
-// replyToPane types an answer (keys, or text and Enter) into a herdr pane if
-// its screen is still the one named by digest (and, with still, while it
-// says so: checked right before typing), and writes the outcome.
-func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func() bool) {
-	var check func(context.Context, *herdr.Client, string) bool
-	if still != nil {
-		check = func(context.Context, *herdr.Client, string) bool { return still() }
-	}
-	s.replyToPaneWithCheck(w, r, sess, socket, pane, digest, keys, text, wantChoice, check)
+type herdrAlertVerify struct {
+	instanceID         string
+	promptKind         string
+	promptTool         string
+	logPath            string
+	releasedSubagentID string
 }
 
-func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool) {
+func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
+	s.replyToPaneWithInstance(w, r, sess, socket, pane, digest, keys, text, wantChoice, "", still, alertBind)
+}
+
+// replyToPaneWithInstance types an answer (keys, or text and Enter) into a
+// herdr pane if its screen is still the one named by digest (and, with still,
+// while it says so: checked right before typing), and writes the outcome.
+func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice, wantInstanceID string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -2388,9 +2589,72 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	defer typer.Close()
-	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	devinPane := s.isDevinHerdrPane(sess.ID, pane)
-	fullShown, shown, shownDigest, shownCut, err := paneScreenFullFor(ctx, reader, pane, agyPane)
+	hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane)
+	agentHint := hp.Agent
+	// If watcher has no pane/agent metadata yet, query live herdr snapshot
+	// over the forwarded Unix socket (zero SSH execs) BEFORE deciding agent
+	// kind or screen read mode so stale agyPanes markers never override a live
+	// Claude pane.
+	if !hasHP || strings.TrimSpace(agentHint) == "" {
+		if snapCli, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+			if snap, serr := snapCli.Snapshot(ctx); serr == nil && snap != nil {
+				if liveP, found := herdrSnapshotPane(snap, pane); found {
+					hp, hasHP = liveP, true
+					agentHint = liveP.Agent
+				}
+			}
+			_ = snapCli.Close()
+		}
+	}
+	agentKind := canonicalAgentKind(agentHint)
+	if agentKind != "" && agentKind != "agy" {
+		s.noteAgyPane(sess.ID, pane, false)
+	}
+	devinPane := isDevinAgent(agentHint) || s.isDevinHerdrPane(sess.ID, pane)
+	if devinPane {
+		agentKind = "devin"
+	}
+	// Only treat a pane as confirmed agy when live watcher/snapshot reports
+	// agy (never trust a potentially stale agyPanes marker to skip Claude
+	// verification). cachedAgyHint is used only for screen read mode.
+	agyPane := !devinPane && isAgyAgent(agentHint)
+	if agyPane {
+		agentKind = "agy"
+	}
+	cachedAgyHint := false
+	if !agyPane && !devinPane && agentKind == "" {
+		if v, ok := s.agyPanes.Load(sess.ID + "\x00" + pane); ok && v.(bool) {
+			cachedAgyHint = true
+		}
+	}
+	readAsAgy := agyPane || cachedAgyHint
+	readAsOCAnsi := agentKind == "opencode"
+	var fullShown, menuInitScreen, shown, shownDigest string
+	var shownCut bool
+	if readAsOCAnsi {
+		ansiRaw, aerr := reader.ReadPaneANSI(ctx, pane, "visible", 0)
+		if aerr != nil {
+			fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, false)
+			menuInitScreen = fullShown
+		} else {
+			ansiRaw = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+			menuInitScreen = ansiRaw
+			fullShown = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiRaw), ""), " \t\n")
+			sum := sha256.Sum256(steadyScreen([]byte(fullShown)))
+			shownDigest = hex.EncodeToString(sum[:])
+			shown = fullShown
+			if len(shown) > maxScreenBytes {
+				at := len(shown) - maxScreenBytes
+				for at < len(shown) && !utf8.RuneStart(shown[at]) {
+					at++
+				}
+				shown, shownCut = shown[at:], true
+			}
+		}
+	} else {
+		fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, readAsAgy)
+		menuInitScreen = fullShown
+	}
 	if err != nil {
 		reader.Close()
 		writeHerdrError(w, err)
@@ -2398,6 +2662,11 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 	}
 	defer reader.Close()
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
+	if readAsOCAnsi && menuInitScreen != "" {
+		if m, ok := convo.ParseChoiceMenuFor("opencode", menuInitScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+			screen["focused_choice"] = m.Options[m.Selected].Target
+		}
+	}
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
 	}
@@ -2408,7 +2677,15 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			return
 		}
 	}
-	if lock.digest == digest && time.Since(lock.at) < answeredFor {
+	reqInstID := strings.TrimSpace(wantInstanceID)
+	if reqInstID == "" && alertBind != nil {
+		if alertBind.releasedSubagentID != "" {
+			reqInstID = convo.FormatReleasedSubagentInstanceID(alertBind.releasedSubagentID)
+		} else {
+			reqInstID = strings.TrimSpace(alertBind.instanceID)
+		}
+	}
+	if time.Since(lock.at) < answeredFor && lock.repeats(digest, reqInstID, "") {
 		recordRefusal("pre_submit", "already_answered", 0, []byte(fullShown))
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
@@ -2422,68 +2699,525 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	var menuWant string
-	var agentHint string
-	var hp herdr.Pane
-	hasHP := false
-	if hp, hasHP = s.herdrSocks.paneOf(sess.ID, pane); hasHP {
-		agentHint = hp.Agent
+	_ = reader.Close()
+	if text == "" && convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
+		recordRefusal("pre_submit", "bad_request", 0, []byte(fullShown))
+		writeErrorExtra(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone", screen)
+		return
 	}
-	agentKind := agentHint
-	if devinPane {
-		agentKind = "devin"
-	}
-	// Verify Claude Code fallback screen content matches the actual pending
-	// tool_use in the session log when available (prevents pane output spoofing).
-	// On the unbound herdr entry (no instance_id), clipped approval screens
-	// cannot confirm the full command safely and must be refused fail-closed.
+	isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
+	isSubmitAction := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || keysHasSpace(keys)
+	var liveSem *convo.PromptSemantic
+	semParsed := false
+	isNonToolMenu := false
 	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") {
-		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed {
-			isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
-			if liveSem.TopClipped && !isEscOnly {
+		isNonToolMenu = isClaudeNonToolMenu(fullShown)
+		if !isNonToolMenu {
+			liveSem, semParsed = convo.ParseClaudePromptSemantic(fullShown)
+			if semParsed && liveSem.TopClipped && !isEscOnly {
 				recordRefusal("pre_submit", "clipped_unverifiable", 0, []byte(fullShown))
-				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm the command to approve; check and answer in the terminal", map[string]any{
-					"detail": "clipped_unverifiable",
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "clipped_unverifiable",
+					msgEn:  "Cannot confirm the command to approve because the prompt is clipped; check and answer in the terminal.",
+					msgZh:  "审批提示内容已被截断，无法核对要批准的命令，请到终端查看并回复",
 				})
 				return
 			}
-			if agentKind == "claude" && strings.TrimSpace(liveSem.AgentType) == "" {
-				if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
-					if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-						if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem)) {
-							recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
-							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-								"detail":     "prompt_content_mismatch",
-								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-							})
-							return
+		}
+	}
+	runMenuCheck := func() bool {
+		if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys) || convo.IsMenuDigitKeys(keys)) {
+			var code, msg string
+			var ok bool
+			// Verify against the same full screen input whose digest was served to
+			// the page, so >64 KiB truncated screens do not fail digest re-checking.
+			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(menuInitScreen), digest, keys, wantChoice)
+			if !ok {
+				recordRefusal("pre_submit", code, 0, []byte(fullShown))
+				writeErrorExtra(w, http.StatusConflict, code, msg, screen)
+				return false
+			}
+		}
+		return true
+	}
+	menuChecked := false
+	if alertBind == nil || alertBind.instanceID == "" {
+		if !runMenuCheck() {
+			return
+		}
+		menuChecked = true
+	}
+	// Pre-submit verification for Claude Code (and unknown-agent panes where
+	// watcher/snapshot have no Agent metadata yet):
+	//   - Lightweight re-locate of the foreground Claude process (pid, start,
+	//     sessions/<pid>.json sessionId, log) merged with the log tail read in
+	//     one remote invocation; clears stale locate cache when no foreground
+	//     Claude process is found.
+	//   - Non-tool Claude menus (folder trust, login, update, exit, /model)
+	//     have no pending tool_use and pass via screen menu verification.
+	//   - Non-/proc hosts (macOS, BSD) fall back to verifying the pending
+	//     tool_use in the non-symlink project log for herdr's UUID session id.
+	//   - Fails closed with bilingual (EN + ZH) reasons when no verified
+	//     pending tool_use or released-subagent instance can be confirmed.
+	var verifiedClaude verifiedClaudeReply
+	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") && isSubmitAction && !isNonToolMenu {
+		if hp.ID == "" {
+			hp.ID = pane
+		}
+		herdrSID := normalizeSessionID(agentSession(hp))
+
+		notifyTimingMu.RLock()
+		hasLogHook := alertInstanceLogHook != nil
+		hasProbeHook := herdrReplyProbeHook != nil
+		notifyTimingMu.RUnlock()
+
+		var probe herdrClaudeProbeResult
+		probed := false
+		if hasProbeHook || !hasLogHook {
+			probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
+		}
+
+		if probed && !probe.noProc {
+			if probe.fgClaude != nil {
+				agentKind = "claude"
+				hp.Agent = "claude"
+				s.noteAgyPane(sess.ID, pane, false)
+				termID := sanitizeTermID(hp.TerminalID)
+				s.locatedProcEverywhereWithBoot(sess, pane, probe.fgClaude.pid, probe.fgClaude.start, "claude", probe.fgClaude.sid, probe.fgClaude.log, termID, probe.bootID, probe.scanAt)
+				if herdrSID != "" && !strings.EqualFold(herdrSID, probe.fgClaude.sid) {
+					infoNow := s.paneTrackedSession(sess, sess.ID, hp)
+					if infoNow.HasLocated && !infoNow.has(herdrSID) {
+						if proven, _ := s.proveLaggingHerdrSID(ctx, sess, socket, pane, termID, herdrSID, probe); proven {
+							s.noteProvenAliasEverywhere(sess, pane, probe.fgClaude.pid, probe.fgClaude.start, herdrSID, termID, probe.bootID, probe.scanAt)
 						}
+					}
+				}
+			} else {
+				s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+				if agentKind == "" && probe.otherFGAgent != "" {
+					agentKind = probe.otherFGAgent
+					if agentKind == "devin" {
+						devinPane = true
+					} else if agentKind == "agy" {
+						agyPane = true
+						readAsAgy = true
 					}
 				}
 			}
 		}
+
+		looksLikeClaude := semParsed || isClaudeLikePromptScreen(fullShown) || (probed && probe.claudeUnreadable)
+		needClaudeVerify := agentKind == "claude" || semParsed || (agentKind == "" && probed && looksLikeClaude)
+		if !needClaudeVerify && agentKind == "" && !probed {
+			recordRefusal("pre_submit", "agent_unverified", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "cannot_verify",
+				detail: "agent_unverified",
+				msgEn:  "Cannot verify which agent is running in this pane; check and answer in the terminal.",
+				msgZh:  "无法确认该窗格当前运行的智能体，无法核对命令，请到终端查看并回复",
+			})
+			return
+		}
+
+		if needClaudeVerify {
+			if probed && !probe.noProc && probe.fgClaude == nil {
+				recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "no_claude_process",
+					msgEn:  "No foreground Claude Code process was found in this pane; check and answer in the terminal.",
+					msgZh:  "该窗格未检测到前台 Claude Code 进程，无法核对要批准的命令，请到终端查看并回复",
+				})
+				return
+			}
+			if !semParsed {
+				recordRefusal("pre_submit", "prompt_unverifiable", 0, []byte(fullShown))
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "prompt_unverifiable",
+					msgEn:  "Cannot identify and verify the Claude Code prompt on this screen; check and answer in the terminal.",
+					msgZh:  "无法识别并核对当前屏幕上的 Claude Code 审批提示，请到终端查看并回复",
+				})
+				return
+			}
+			if !probed && !hasLogHook {
+				recordRefusal("pre_submit", "locate_unreadable", 0, []byte(fullShown))
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "locate_unreadable",
+					msgEn:  "Cannot verify the live Claude Code process in this pane; check and answer in the terminal.",
+					msgZh:  "无法定位该窗格当前的 Claude Code 进程以核对命令，请到终端查看并回复",
+				})
+				return
+			}
+
+			if strings.TrimSpace(liveSem.AgentType) != "" {
+				// Subagent approval ("· from the <type> agent"): must match an
+				// active released-subagent hook instance (and not conflict with
+				// the pane's current Claude session/process).
+				hpForResolve := hp
+				hpForResolve.Agent = "claude"
+				if !(probed && probe.noProc) {
+					if _, conflict := s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve); conflict != "" {
+						if alertBind != nil && alertBind.instanceID != "" {
+							recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
+							writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+							return
+						}
+						recordRefusal("pre_submit", conflict, 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: conflict,
+							msgEn:  "Cannot verify the subagent approval because the Claude Code session or process in this pane changed. Check and answer in the terminal.",
+							msgZh:  "该窗格的 Claude Code 会话或进程已变化，无法核对子代理审批命令，请到终端查看并回复",
+						})
+						return
+					}
+				}
+				pctx := s.permSessionCtx(sess, pane)
+				if probed && !probe.noProc && probe.fgClaude != nil {
+					pctx.ProcPID = probe.fgClaude.pid
+					pctx.ProcStart = probe.fgClaude.start
+					if probe.bootID != "" {
+						pctx.BootID = probe.bootID
+					}
+				}
+				match := s.permHooks.matchReleasedSubagent(pctx, liveSem)
+				if alertBind != nil && alertBind.instanceID != "" {
+					if match.Status != convo.InstanceOK || match.ID != alertBind.instanceID {
+						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
+						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+						return
+					}
+				}
+				if match.Status != convo.InstanceOK {
+					detail := "subagent_instance_not_found"
+					msgEn := "No matching pending subagent permission request was found; check and answer in the terminal."
+					msgZh := "未找到对应的待审批子代理权限请求，无法核对命令，请到终端查看并回复"
+					if match.Status == convo.InstanceAmbiguous {
+						detail = "subagent_instance_ambiguous"
+						msgEn = "Multiple pending subagent permission requests match this prompt; check and answer in the terminal."
+						msgZh = "存在多个匹配的子代理权限请求，无法唯一确认此卡片，请到终端查看并回复"
+					}
+					recordRefusal("pre_submit", detail, 0, []byte(fullShown))
+					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+						status: http.StatusConflict,
+						code:   "cannot_verify",
+						detail: detail,
+						msgEn:  msgEn,
+						msgZh:  msgZh,
+					})
+					return
+				}
+				if still == nil && (alertBind == nil || alertBind.instanceID == "") {
+					if wantInstanceID == "" {
+						recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "missing_instance_id",
+							msgEn:  "Cannot verify which Claude Code approval instance this reply targets; check and answer in the terminal.",
+							msgZh:  "缺少待审批实例编号，无法核对此回复对应的是哪次 Claude Code 审批，请到终端查看并回复",
+						})
+						return
+					}
+					if wantInstanceID != match.ID {
+						recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "instance_changed",
+							msgEn:  "The pending Claude Code approval changed since this dialog opened; check and answer in the terminal.",
+							msgZh:  "待审批的 Claude Code 请求自打开对话框后已变化，请到终端查看并回复",
+						})
+						return
+					}
+				}
+				relReqID, _ := convo.ParseReleasedSubagentInstanceID(match.ID)
+				vc := verifiedClaudeReply{
+					required:      true,
+					verified:      true,
+					noProc:        probed && probe.noProc,
+					instID:        match.ID,
+					relSubagentID: relReqID,
+					termID:        sanitizeTermID(hp.TerminalID),
+					sem:           liveSem,
+				}
+				if probed && !probe.noProc && probe.fgClaude != nil {
+					vc.pid = probe.fgClaude.pid
+					vc.start = probe.fgClaude.start
+					vc.sid = probe.fgClaude.sid
+					vc.bootID = probe.bootID
+				}
+				verifiedClaude = vc
+			} else {
+				var logPath, conflict string
+				var initRaw []byte
+				var initOK bool
+				var initSize int64
+				if probed && probe.noProc {
+					// Non-/proc host (macOS, BSD): verify against the sole
+					// non-symlink project log for herdr's UUID session ID.
+					logPath = probe.noProcLog
+					if probe.logOK && logPath != "" {
+						initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
+					}
+				} else {
+					hpForResolve := hp
+					hpForResolve.Agent = "claude"
+					logPath, conflict = s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve)
+					if conflict == "" && logPath == "" && hasLogHook && !hasProbeHook && alertBind != nil && alertBind.logPath != "" {
+						logPath = alertBind.logPath
+					}
+					if conflict != "" {
+						if alertBind != nil && alertBind.instanceID != "" {
+							recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
+							writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+							return
+						}
+						recordRefusal("pre_submit", conflict, 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: conflict,
+							msgEn:  "Cannot verify the command to approve because the Claude Code session or process in this pane changed. Check and answer in the terminal.",
+							msgZh:  "该窗格的 Claude Code 会话或进程已变化，无法核对要批准的命令，请到终端查看并回复",
+						})
+						return
+					}
+					if probed && probe.fgClaude != nil && probe.logOK && probe.fgClaude.log == logPath {
+						initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
+					}
+				}
+				if alertBind != nil && alertBind.instanceID != "" {
+					// Merged alert instance verification: reuse the probe's
+					// log tail directly (zero extra SSH calls) and return 410
+					// alert_gone if the bound instance is no longer pending.
+					if strings.TrimSpace(logPath) == "" {
+						recordRefusal("pre_submit", "log_unavailable", 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status:    http.StatusConflict,
+							code:      "cannot_verify",
+							detail:    "log_unavailable",
+							msgEn:     "Cannot locate the current Claude Code session log to verify the command. Check and answer in the terminal.",
+							msgZh:     "无法定位当前 Claude Code 会话日志以核对命令，请到终端查看并回复",
+							refusalAs: "log_unavailable",
+						})
+						return
+					}
+					raw, ok := initRaw, initOK
+					if !ok {
+						raw, ok = s.readClaudeLogTailForAlert(ctx, sess, logPath)
+					}
+					if !ok {
+						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
+						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+						return
+					}
+					usedTail := claudeInstanceTailBytes
+					chk := convo.VerifyClaudeToolUsePending(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
+					if chk.Status == convo.InstanceNotFound && (initSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes) {
+						usedTail = s.expandedClaudeTailSize(sess, pane, logPath, initSize)
+						if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
+							raw = expRaw
+							chk = convo.VerifyClaudeToolUsePending(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
+						}
+					}
+					if !chk.OK() || !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, liveSem) {
+						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
+						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+						return
+					}
+					vc := verifiedClaudeReply{
+						required:  true,
+						verified:  true,
+						noProc:    probed && probe.noProc,
+						instID:    alertBind.instanceID,
+						logPath:   logPath,
+						tailBytes: usedTail,
+						termID:    sanitizeTermID(hp.TerminalID),
+						sem:       liveSem,
+					}
+					if probed && probe.noProc {
+						vc.sid = probe.noProcSID
+					} else if probed && probe.fgClaude != nil {
+						vc.pid = probe.fgClaude.pid
+						vc.start = probe.fgClaude.start
+						vc.sid = probe.fgClaude.sid
+						vc.bootID = probe.bootID
+					}
+					verifiedClaude = vc
+				} else {
+					vc, ref := s.verifyClaudePromptLogInstance(ctx, sess, pane, logPath, initRaw, initOK, initSize, liveSem)
+					if ref != nil {
+						recordRefusal("pre_submit", ref.refusalAs, 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, ref)
+						return
+					}
+					liveInstToken := vc.instID
+					if liveInstToken == "" && vc.ambiguous && len(vc.candidates) > 0 {
+						liveInstToken = herdrAmbiguousInstanceToken(vc.candidates)
+					}
+					if still == nil {
+						if wantInstanceID == "" {
+							recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
+							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+								status: http.StatusConflict,
+								code:   "cannot_verify",
+								detail: "missing_instance_id",
+								msgEn:  "Cannot verify which Claude Code approval instance this reply targets; check and answer in the terminal.",
+								msgZh:  "缺少待审批实例编号，无法核对此回复对应的是哪次 Claude Code 审批，请到终端查看并回复",
+							})
+							return
+						}
+						if liveInstToken == "" || wantInstanceID != liveInstToken {
+							recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
+							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+								status: http.StatusConflict,
+								code:   "cannot_verify",
+								detail: "instance_changed",
+								msgEn:  "The pending Claude Code approval changed since this dialog opened; check and answer in the terminal.",
+								msgZh:  "待审批的 Claude Code 请求自打开对话框后已变化，请到终端查看并回复",
+							})
+							return
+						}
+					}
+					vc.noProc = probed && probe.noProc
+					if probed && probe.noProc {
+						vc.sid = probe.noProcSID
+					} else if probed && probe.fgClaude != nil {
+						vc.pid = probe.fgClaude.pid
+						vc.start = probe.fgClaude.start
+						vc.sid = probe.fgClaude.sid
+						vc.bootID = probe.bootID
+					}
+					vc.termID = sanitizeTermID(hp.TerminalID)
+					verifiedClaude = vc
+				}
+			}
+		}
 	}
-	_ = reader.Close()
-	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
-		var code, msg string
-		var ok bool
-		// Verify against the same full screen input whose digest was served to
-		// the page, so >64 KiB truncated screens do not fail digest re-checking.
-		menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
-		if !ok {
-			recordRefusal("pre_submit", code, 0, []byte(fullShown))
-			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
+	if !menuChecked {
+		if !runMenuCheck() {
 			return
 		}
 	}
 	roundBeforePress := s.paneRound(sess.ID, pane)
+	errHerdrAlertGone := errors.New("herdr alert gone")
+	// verifyFinalHerdrInstance re-verifies the bound notification state (via
+	// still, which checks alert currency and herdr snapshot state_change_seq)
+	// and re-verifies the initially-bound Claude process + pending instance on
+	// the final live screen right before sending Enter, digit, text, or Space.
+	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull string) error {
+		if still != nil && !still(pctx, reReader, afterFull) {
+			return errHerdrAlertGone
+		}
+		// Every final submit re-locates the foreground Claude process and
+		// re-checks the pending instance: a screen-only check would let the
+		// keys answer the next identical prompt (a new tool_use id).
+		if verr := s.reverifyClaudeBeforeFinalSubmit(pctx, sess, socket, pane, afterFull, verifiedClaude, true); verr != nil {
+			if alertBind != nil && alertBind.instanceID != "" && errors.Is(verr, errClaudeFinalVerifyFailed) {
+				return errHerdrAlertGone
+			}
+			return verr
+		}
+		return nil
+	}
 	if text != "" {
+		// Re-read the live screen right before sending text + Enter and verify
+		// the prompt subject / semantic state / screen digest and bound Claude
+		// instance did not change while checking or dialing.
+		reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+		if rerr != nil {
+			recordRefusal("before_text", "menu_unreadable", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "menu_unreadable",
+				detail: "menu_unreadable",
+				msgEn:  convo.ErrMenuUnreadable.Error(),
+				msgZh:  "无法读取当前屏幕以核对回复目标，请到终端查看并回复",
+			})
+			return
+		}
+		afterFull, _, afterDigest, _, rerr := paneScreenFullFor(ctx, reReader, pane, readAsAgy)
+		if rerr != nil {
+			reReader.Close()
+			recordRefusal("before_text", "menu_unreadable", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "menu_unreadable",
+				detail: "menu_unreadable",
+				msgEn:  convo.ErrMenuUnreadable.Error(),
+				msgZh:  "无法读取当前屏幕以核对回复目标，请到终端查看并回复",
+			})
+			return
+		}
+		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
+		reReader.Close()
+		if errors.Is(finalErr, errHerdrAlertGone) {
+			recordRefusal("before_text", "alert_gone", 0, []byte(fullShown))
+			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
+		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {
+			recordRefusal("before_text", "instance_changed", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "cannot_verify",
+				detail: "instance_changed",
+				msgEn:  "The pending Claude Code approval changed before confirmation; check and answer in the terminal.",
+				msgZh:  "待审批的 Claude Code 请求在确认前已变化，请到终端查看并回复",
+			})
+			return
+		}
+		textChanged := errors.Is(finalErr, convo.ErrMenuChanged)
+		if !textChanged {
+			if verifiedClaude.required && verifiedClaude.sem != nil {
+				liveAfterSem, okAfter := convo.ParseClaudePromptSemantic(afterFull)
+				if !okAfter || liveAfterSem.Kind != verifiedClaude.sem.Kind || liveAfterSem.ContentHash != verifiedClaude.sem.ContentHash || liveAfterSem.StateHash != verifiedClaude.sem.StateHash {
+					textChanged = true
+				}
+			} else if _, hasInitMenu := convo.ParseChoiceMenuFor(agentKind, fullShown); hasInitMenu {
+				if !convo.MenuPromptSameFor(agentKind, fullShown, afterFull) {
+					textChanged = true
+				} else {
+					initSel, ok1 := convo.MenuSelectedTargetFor(agentKind, fullShown)
+					liveSel, ok2 := convo.MenuSelectedTargetFor(agentKind, afterFull)
+					if !ok1 || !ok2 || !convo.MenuTargetMatches(liveSel, initSel) {
+						textChanged = true
+					}
+				}
+			} else if afterDigest != shownDigest {
+				if agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now()) {
+					textChanged = true
+				}
+			}
+		}
+		if textChanged {
+			recordRefusal("before_text", "screen_changed", 0, []byte(fullShown))
+			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", map[string]any{
+				"text":       shown,
+				"digest":     shownDigest,
+				"cut":        shownCut,
+				"message_zh": "屏幕提示已变化，请重新查看后再回复",
+			})
+			return
+		}
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if keysHasEnter(keys) {
 		// All approval/choice-menu Enter replies go through the single unified
 		// convo.PressMenuEnterFor verifier (never allowing an empty target):
 		// send arrow keys first (if any), pause briefly for repaint, dial the
 		// Enter connection BEFORE the final check, re-read the live screen, and
-		// verify highlighted name + scope match menuWant before pressing Enter.
+		// verify prompt subject + highlighted option + pending instance before
+		// pressing Enter.
 		moved := len(keys) > 1
 		if moved {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
@@ -2494,6 +3228,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			err = convo.PressMenuEnterFor(
 				ctx,
 				agentKind,
+				menuInitScreen,
 				menuWant,
 				moved,
 				func(pctx context.Context) (string, error) {
@@ -2514,16 +3249,38 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					afterShown, _, _, rerr := paneScreenCutFor(pctx, reReader, pane, agyPane)
-					reReader.Close()
+					var afterFull, afterMenu string
+					if readAsOCAnsi {
+						ansiRaw, aerr := reReader.ReadPaneANSI(pctx, pane, "visible", 0)
+						if aerr != nil {
+							afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, false)
+							afterMenu = afterFull
+						} else {
+							afterMenu = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+							afterFull = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(afterMenu), ""), " \t\n")
+						}
+					} else {
+						afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+						afterMenu = afterFull
+					}
 					if rerr != nil {
+						reReader.Close()
 						if moved && enterTyper != nil {
 							enterTyper.Close()
 							enterTyper = nil
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					return afterShown, nil
+					verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
+					reReader.Close()
+					if verr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", verr
+					}
+					return afterMenu, nil
 				},
 				func(pctx context.Context) error {
 					sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})
@@ -2536,6 +3293,33 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			)
 			if moved && enterTyper != nil {
 				enterTyper.Close()
+			}
+			if errors.Is(err, errHerdrAlertGone) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "alert_gone", sentN, []byte(fullShown))
+				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+				return
+			}
+			if errors.Is(err, errClaudeFinalVerifyFailed) {
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "instance_changed", sentN, []byte(fullShown))
+				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+					status: http.StatusConflict,
+					code:   "cannot_verify",
+					detail: "instance_changed",
+					msgEn:  "The pending Claude Code approval changed before confirmation; check and answer in the terminal.",
+					msgZh:  "待审批的 Claude Code 请求在确认前已变化，请到终端查看并回复",
+				})
+				return
 			}
 			if errors.Is(err, convo.ErrMenuUnreadable) {
 				if devinPane {
@@ -2562,6 +3346,143 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				return
 			}
 		}
+	} else if convo.IsMenuDigitKeys(keys) {
+		// Re-read the live screen right before pressing a single digit key and
+		// verify the prompt subject, cursor state, printed digit option and the
+		// pending (or released-subagent) instance still match fullShown/menuWant.
+		err = convo.PressMenuDigitFor(
+			ctx,
+			agentKind,
+			fullShown,
+			keys,
+			menuWant,
+			func(pctx context.Context) (string, error) {
+				reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+				if rerr != nil {
+					return "", convo.ErrMenuUnreadable
+				}
+				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+				if rerr != nil {
+					reReader.Close()
+					return "", convo.ErrMenuUnreadable
+				}
+				verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
+				reReader.Close()
+				if verr != nil {
+					return "", verr
+				}
+				return afterFull, nil
+			},
+			func(pctx context.Context) error {
+				return typer.SendKeys(pctx, pane, keys)
+			},
+		)
+		if errors.Is(err, errHerdrAlertGone) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
+			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
+		if errors.Is(err, errClaudeFinalVerifyFailed) {
+			recordRefusal("before_key", "instance_changed", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "cannot_verify",
+				detail: "instance_changed",
+				msgEn:  "The pending Claude Code approval changed before confirmation; check and answer in the terminal.",
+				msgZh:  "待审批的 Claude Code 请求在确认前已变化，请到终端查看并回复",
+			})
+			return
+		}
+		if errors.Is(err, convo.ErrMenuUnreadable) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+			return
+		}
+		if errors.Is(err, convo.ErrMenuChanged) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "menu_changed", 0, []byte(fullShown))
+			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+			return
+		}
+	} else if keysHasSpace(keys) && (verifiedClaude.required || still != nil) {
+		// Re-read the live screen right before sending Space (e.g. toggling a
+		// Claude AskUserQuestion multi-select checkbox) and re-verify the
+		// prompt state and bound pending instance.
+		reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+		if rerr != nil {
+			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "menu_unreadable",
+				detail: "menu_unreadable",
+				msgEn:  convo.ErrMenuUnreadable.Error(),
+				msgZh:  "无法读取当前屏幕以核对回复目标，请到终端查看并回复",
+			})
+			return
+		}
+		afterFull, _, afterDigest, _, rerr := paneScreenFullFor(ctx, reReader, pane, readAsAgy)
+		if rerr != nil {
+			reReader.Close()
+			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "menu_unreadable",
+				detail: "menu_unreadable",
+				msgEn:  convo.ErrMenuUnreadable.Error(),
+				msgZh:  "无法读取当前屏幕以核对回复目标，请到终端查看并回复",
+			})
+			return
+		}
+		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
+		reReader.Close()
+		if errors.Is(finalErr, errHerdrAlertGone) {
+			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
+			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
+		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {
+			recordRefusal("before_key", "instance_changed", 0, []byte(fullShown))
+			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+				status: http.StatusConflict,
+				code:   "cannot_verify",
+				detail: "instance_changed",
+				msgEn:  "The pending Claude Code approval changed before confirmation; check and answer in the terminal.",
+				msgZh:  "待审批的 Claude Code 请求在确认前已变化，请到终端查看并回复",
+			})
+			return
+		}
+		spaceChanged := errors.Is(finalErr, convo.ErrMenuChanged)
+		if !spaceChanged {
+			if verifiedClaude.required && verifiedClaude.sem != nil {
+				liveAfterSem, okAfter := convo.ParseClaudePromptSemantic(afterFull)
+				if !okAfter || liveAfterSem.Kind != verifiedClaude.sem.Kind || liveAfterSem.ContentHash != verifiedClaude.sem.ContentHash || liveAfterSem.StateHash != verifiedClaude.sem.StateHash {
+					spaceChanged = true
+				}
+			} else if afterDigest != shownDigest {
+				if agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now()) {
+					spaceChanged = true
+				}
+			}
+		}
+		if spaceChanged {
+			recordRefusal("before_key", "screen_changed", 0, []byte(fullShown))
+			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", map[string]any{
+				"text":       shown,
+				"digest":     shownDigest,
+				"cut":        shownCut,
+				"message_zh": "屏幕提示已变化，请重新查看后再回复",
+			})
+			return
+		}
+		err = typer.SendKeys(ctx, pane, keys)
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)
 	}
@@ -2583,7 +3504,20 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		outcome = "unknown"
 	}
 	if outcome != "refused" {
-		lock.digest, lock.at = digest, time.Now()
+		if verifiedClaude.relSubagentID != "" {
+			s.permHooks.consumeReleasedSubagent(sess.OwnerID, sess.HostID, verifiedClaude.relSubagentID)
+		}
+		answeredInstID := reqInstID
+		if answeredInstID == "" {
+			if verifiedClaude.relSubagentID != "" {
+				answeredInstID = convo.FormatReleasedSubagentInstanceID(verifiedClaude.relSubagentID)
+			} else if verifiedClaude.instID != "" {
+				answeredInstID = verifiedClaude.instID
+			} else if verifiedClaude.ambiguous && len(verifiedClaude.candidates) > 0 {
+				answeredInstID = herdrAmbiguousInstanceToken(verifiedClaude.candidates)
+			}
+		}
+		lock.digest, lock.instanceID, lock.stateHash, lock.at = digest, answeredInstID, "", time.Now()
 		s.notePaneInput(sess.ID, pane)
 		if devinPane && len(keys) == 1 && keys[0] == "esc" {
 			s.mayMarkRoundInterrupted(sess.ID, pane, roundBeforePress, doneDecisionEvidence{

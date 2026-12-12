@@ -418,13 +418,14 @@ type gatedRun struct {
 	paneMoved bool
 
 	// Semantic gate and refusal evidence state.
-	curSem            *convo.PromptSemantic
-	semRetried        bool
-	refusalStage      string
-	refusalReason     string
-	lastInstReason    string
-	lastPromptRegion  string
-	lastPromptSummary string
+	curSem             *convo.PromptSemantic
+	initialReplyScreen string
+	semRetried         bool
+	refusalStage       string
+	refusalReason      string
+	lastInstReason     string
+	lastPromptRegion   string
+	lastPromptSummary  string
 }
 
 // verifyTmuxOwnership verifies that r.p.Pane currently exists on the bound
@@ -1200,6 +1201,7 @@ func (r *gatedRun) checkInitialGate() int {
 			r.refusalReason = "screen_changed"
 			return 10
 		}
+		r.initialReplyScreen = string(raw)
 	case strings.HasPrefix(g, "replycd:"):
 		if r.st != "waiting" {
 			r.refusalReason = "not_waiting"
@@ -1221,6 +1223,7 @@ func (r *gatedRun) checkInitialGate() int {
 			r.refusalReason = "screen_changed"
 			return 10
 		}
+		r.initialReplyScreen = string(raw)
 	case strings.HasPrefix(g, "sem:"):
 		return r.checkSemInitialGate()
 	case strings.HasPrefix(g, "card:"):
@@ -1469,6 +1472,7 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 	err := convo.PressMenuEnterFor(
 		r.ctx,
 		agentKind,
+		r.initialReplyScreen,
 		r.pg.menuWant,
 		moved,
 		func(ctx context.Context) (string, error) {
@@ -1492,6 +1496,75 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 			return string(raw), nil
 		},
 		sendEnter,
+	)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errMenuPaneMoved):
+		return exitTmuxPaneMoved
+	case errors.Is(err, errMenuNotInFront):
+		return 3
+	case errors.Is(err, errMenuScreenChanged):
+		return 10
+	case errors.Is(err, convo.ErrMenuUnreadable):
+		return 21
+	case errors.Is(err, convo.ErrMenuChanged):
+		return 20
+	default:
+		return 6
+	}
+}
+
+func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Context) error) int {
+	agentKind := ""
+	switch {
+	case r.pg.dv == "reply":
+		agentKind = "devin"
+	case r.pg.cx || r.pg.cxplan:
+		agentKind = "codex"
+	case r.pg.agy == "reply":
+		agentKind = "agy"
+	}
+	wantTarget := strings.TrimSpace(r.pg.menuWant)
+	if wantTarget == "" {
+		// Legacy gateway (e.g. older gateway with upgraded corrald) sent
+		// areply:<digest> / reply:<digest> without a :<hex-target> suffix.
+		// Resolve the expected target from the digest-verified initial screen
+		// (or refuse fail-closed if unreadable) so the live screen is STILL
+		// verified right before sending the digit key.
+		resolved, rerr := convo.ResolveMenuDigitTargetFromScreen(agentKind, r.initialReplyScreen, keys)
+		if rerr != nil || resolved == "" {
+			return 21
+		}
+		wantTarget = resolved
+	}
+	err := convo.PressMenuDigitFor(
+		r.ctx,
+		agentKind,
+		r.initialReplyScreen,
+		keys,
+		wantTarget,
+		func(ctx context.Context) (string, error) {
+			if !r.front() {
+				if r.paneMoved {
+					return "", errMenuPaneMoved
+				}
+				return "", errMenuNotInFront
+			}
+			raw, ok := r.readPlainScreen(false)
+			if !ok {
+				if r.paneMoved {
+					return "", errMenuPaneMoved
+				}
+				return "", convo.ErrMenuUnreadable
+			}
+			r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
+			if strings.HasPrefix(r.pg.gate, "replycd:") && !r.matchesReplyCD(raw) {
+				return "", errMenuScreenChanged
+			}
+			return string(raw), nil
+		},
+		sendDigit,
 	)
 	switch {
 	case err == nil:
@@ -1551,6 +1624,22 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 					return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
 				}); code != 0 {
 					return r.refusalResult(code, "before_enter", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
+				}
+				keysSent++
+				moved = true
+				continue
+			}
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveDigit(r.p.Keys) {
+				if !convo.IsMenuDigitKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
+				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
+					if _, ok := r.verifyTmuxOwnership(); !ok {
+						return errMenuPaneMoved
+					}
+					return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
+				}); code != 0 {
+					return r.refusalResult(code, "before_key", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
 				}
 				keysSent++
 				moved = true
@@ -1718,6 +1807,19 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {
 					return r.refusalResult(code, "before_enter", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
+				}
+				keysSent++
+				moved = true
+				continue
+			}
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveDigit(r.p.Keys) {
+				if !convo.IsMenuDigitKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
+				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
+					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
+				}); code != 0 {
+					return r.refusalResult(code, "before_key", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
 				}
 				keysSent++
 				moved = true

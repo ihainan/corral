@@ -145,10 +145,10 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // pin: the prompt instance this answer began on. Every key of one answer is
 // sent for it, so if another prompt (even one that reads the same) has taken
 // its place between two keys, the gateway refuses instead of pressing on.
-async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string): Promise<Screen> {
+async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string, choice?: string): Promise<Screen> {
   const inst = pin || from.instance_id
   try {
-    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys })
+    await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys, ...(choice ? { choice } : {}) })
   } catch (e) {
     if (isCorraldUnknownResult(e) || refused(e)) throw e
     throw new Unsure()
@@ -375,8 +375,9 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     if (!sameQ(q, q0, log)) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== q.own) {
+      const choice = q.options.find((o) => o.n === n)?.label
       try {
-        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin)
+        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin, choice)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
         throw e
@@ -432,14 +433,16 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
   for (;;) {
     const q = at(s)
     if (!sameQ(q, q0, log)) throw new Unsure()
+    const lastN = q.options[q.options.length - 1]?.n
+    const submitRow = lastN !== undefined ? lastN + 1 : q.options.length + 1
+    const curRow = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : undefined)
     const was = q.options.find((p) => p.n === n)
     if (!was) {
       if (!log || moves >= 4) throw new Unsure()
-      const cur = q.options.find((o) => o.cursor)?.n
-      if (cur === undefined || cur === n) throw new Unsure()
-      const d = n - cur
+      if (curRow === undefined || curRow === n) throw new Unsure()
+      const d = n - curRow
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
-      const targetN = cur + (d > 0 ? keys.length : -keys.length)
+      const targetN = curRow + (d > 0 ? keys.length : -keys.length)
       try {
         s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
         moves++
@@ -457,7 +460,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     const cur = q.options.find((o) => o.cursor)?.n
     if ((q.own !== undefined && cur === q.own) || q.submit?.cursor) {
       if (moves >= 4) throw new Unsure()
-      const fromRow = q.submit?.cursor ? q.options.length + 1 : cur!
+      const fromRow = q.submit?.cursor ? submitRow : cur!
       const d = n - fromRow
       if (d === 0) throw new Unsure()
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
@@ -484,6 +487,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
             : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
         pin,
+        was.label,
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -528,7 +532,8 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     if (subMoves >= 4) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
-    const totalRows = q.partial && total > 0 ? total + 1 : q.options.length
+    const lastN = q.options[q.options.length - 1]?.n ?? q.options.length
+    const totalRows = q.partial && total > 0 ? total + 1 : Math.max(q.options.length, lastN)
     const left = totalRows - cur + 1
     if (left <= 0) throw new Unsure()
     const stepN = Math.min(4, left)
@@ -928,7 +933,17 @@ export function PlanPanel({ call, shown, digest, target, drive, busy, onScreen, 
           </button>
         </p>
       )}
-      <Choices digest={digest} options={shown.options.filter((o) => !/^Tell Claude what to change$/i.test(o.label))} busy={busy} onAct={onAct} onPick={(n) => drive((now) => step(withAlive(target, alive), now, [String(n)], (x) => x.kind !== 'plan'))} />
+      <Choices
+        digest={digest}
+        options={shown.options.filter((o) => !/^Tell Claude what to change$/i.test(o.label))}
+        busy={busy}
+        onAct={onAct}
+        onPick={(n) => {
+          const opt = shown.options.find((o) => o.n === n)
+          const choice = opt ? (opt.desc ? `${opt.label} ${opt.desc}` : opt.label) : undefined
+          drive((now) => step(withAlive(target, alive), now, [String(n)], (x) => x.kind !== 'plan', undefined, choice))
+        }}
+      />
       {(() => {
         const change = shown.options.find((o) => /^Tell Claude what to change$/i.test(o.label))
         // (Codex's has no such choice: "No, stay in Plan mode", then a message, is how a change is asked for.)

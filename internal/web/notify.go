@@ -381,8 +381,9 @@ type waitAlert struct {
 	session            string
 	pane               string
 	agent              string
-	digest             string          // of the screen the alert was made from
-	keys               map[string]bool // the choices its buttons press
+	digest             string            // of the screen the alert was made from
+	keys               map[string]bool   // the choices its buttons press
+	choices            map[string]string // key -> option label shown on the notification button
 	token              string
 	at                 time.Time
 	taskEn             string
@@ -1878,6 +1879,11 @@ func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane, roun
 	}
 	paneAgent := canonicalAgentKind(pane.Agent)
 	paneSID := strings.TrimSpace(agentSession(pane))
+	if paneAgent == "claude" || paneAgent == "agy" {
+		if info := s.paneClaudeSessionByID(sessionID, pane); info.Current != "" {
+			paneSID = info.Current
+		}
+	}
 	if paneAgent == "" || paneSID == "" {
 		return ""
 	}
@@ -2095,10 +2101,7 @@ func (s *Server) bgRunningSummary(sess *term.Session, pane herdr.Pane, round int
 		cp = s.herdrSocks.cmdsOf(sess.ID)
 	}
 	if cp != nil {
-		sid := agentSession(pane)
-		if sid == "" {
-			sid = s.bgSession(sess, pane.ID, "")
-		}
+		sid := s.bgSession(sess, pane.ID, agentSession(pane))
 		cmds, cliSubs := cp.runningTaskCounts(pane.ID, sid)
 		if cmds+cliSubs > 0 {
 			running = true
@@ -2206,7 +2209,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if delay <= 0 {
 			return s.waitAlerts.current(tag, wait) && !s.paneWatched(sess.ID, tr.Pane.ID) && sessRunning(sess)
 		}
-		text0, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
+		text0, d0, hasD0 := s.readPaneScreenFor(sess, tr.Pane.ID, isAgyAgent(tr.Pane.Agent) || s.isAgyHerdrPane(sess.ID, tr.Pane.ID))
 		if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
 			return false
 		}
@@ -2235,7 +2238,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				return false
 			}
 			now := time.Now()
-			_, d1, hasD1 := s.readPaneScreen(sess, tr.Pane.ID)
+			_, d1, hasD1 := s.readPaneScreenFor(sess, tr.Pane.ID, isAgyAgent(tr.Pane.Agent) || s.isAgyHerdrPane(sess.ID, tr.Pane.ID))
 			if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
 				return false
 			}
@@ -2428,7 +2431,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				al.logPath = logPath
 				al.releasedSubagentID = relID
 			}
-		} else if sem != nil && isFileWriteScreenTool(sem.ToolName) {
+		} else if w.kind == waitKindApprove || (sem != nil && (sem.Kind == convo.PromptKindClaudePermission || isFileWriteScreenTool(sem.ToolName) || isBashScreenTool(sem.ToolName))) {
 			allowQuickButtons = false
 		}
 	}
@@ -2436,22 +2439,42 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		first, last := w.menu[0], w.menu[len(w.menu)-1]
 		firstZh, lastZh := translateChoiceZh(first.label), translateChoiceZh(last.label)
 		// A button shows its whole, unmasked choice, or there is none.
+		// Also verify each button's full choice label passes digit verification
+		// against rawScreen so a truncated/wrapped option that cannot assemble
+		// its complete label never produces a button that would be refused.
 		if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax &&
 			maskSecrets(first.label) == first.label && maskSecrets(last.label) == last.label &&
 			maskSecrets(firstZh) == firstZh && maskSecrets(lastZh) == lastZh {
-			al.digest, al.token, al.keys = digest, randomToken(), map[string]bool{}
-			for _, item := range []struct {
+			type quickItem struct {
 				c  waitChoice
 				zh string
-			}{{first, firstZh}, {last, lastZh}} {
-				note.Actions = append(note.Actions, notify.Action{
-					Action:  item.c.key,
-					Title:   item.c.label,
-					TitleZh: item.zh,
-				})
-				al.keys[item.c.key] = true
 			}
-			note.Answer = al.token
+			var valid []quickItem
+			for _, item := range []quickItem{{first, firstZh}, {last, lastZh}} {
+				lbl := strings.TrimSpace(item.c.label)
+				if lbl == "" || strings.HasSuffix(lbl, "…") {
+					continue
+				}
+				if rawScreen != "" {
+					if _, err := convo.ResolveMenuDigitTarget(tr.Pane.Agent, rawScreen, []string{item.c.key}, item.c.label); err != nil {
+						continue
+					}
+				}
+				valid = append(valid, item)
+			}
+			if len(valid) > 0 {
+				al.digest, al.token, al.keys, al.choices = digest, randomToken(), map[string]bool{}, map[string]string{}
+				for _, item := range valid {
+					note.Actions = append(note.Actions, notify.Action{
+						Action:  item.c.key,
+						Title:   item.c.label,
+						TitleZh: item.zh,
+					})
+					al.keys[item.c.key] = true
+					al.choices[item.c.key] = item.c.label
+				}
+				note.Answer = al.token
+			}
 		}
 	}
 	s.waitAlerts.send(al, func() bool {
@@ -2472,7 +2495,7 @@ func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, stri
 }
 
 func (s *Server) readWaitAskScreen(sess *term.Session, pane herdr.Pane) (waitAsk, string, string) {
-	if text, digest, ok := s.readPaneScreen(sess, pane.ID); ok {
+	if text, digest, ok := s.readPaneScreenFor(sess, pane.ID, isAgyAgent(pane.Agent) || s.isAgyHerdrPane(sess.ID, pane.ID)); ok {
 		scrAsk := waitQuestionFor(pane.Agent, text)
 		if scrAsk.kind != waitKindUnknown && len(scrAsk.menu) >= 2 && (scrAsk.question != "" || scrAsk.command != "") {
 			return scrAsk, digest, text
@@ -2502,23 +2525,6 @@ func (s *Server) readClaudeLogTailForAlert(ctx context.Context, sess *term.Sessi
 	return s.readClaudeInstanceLogTail(ctx, sess, logPath)
 }
 
-func (s *Server) claudeLogPathForPane(sessionID string, pane herdr.Pane) string {
-	if s == nil {
-		return ""
-	}
-	st := s.convos.peek(sessionID + "\x00" + pane.ID)
-	if st == nil {
-		return ""
-	}
-	st.mu.Lock()
-	logPath, sid := st.log, st.sid
-	st.mu.Unlock()
-	if paneSID := agentSession(pane); paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
-		return ""
-	}
-	return strings.TrimSpace(logPath)
-}
-
 func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Session, pane herdr.Pane, screenText string) (convo.ClaudeInstanceMatch, string, string, *convo.PromptSemantic) {
 	if s == nil || sess == nil || pane.Agent != "claude" {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, "", "", nil
@@ -2535,39 +2541,14 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 		}
 		return match, "", relID, sem
 	}
-	logPath := s.claudeLogPathForPane(sess.ID, pane)
+	logPath, conflict := s.resolveClaudeLogForPane(sess, sess.ID, pane)
+	if conflict != "" || logPath == "" {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, "", "", sem
+	}
 	if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
 		return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName), logPath, "", sem
 	}
 	return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, logPath, "", sem
-}
-
-func (s *Server) verifyHerdrAlertInstance(ctx context.Context, sess *term.Session, al *waitAlert, fullShown string) bool {
-	if al == nil || al.instanceID == "" {
-		return true
-	}
-	if al.releasedSubagentID != "" {
-		sem, ok := convo.ParseClaudePromptSemantic(fullShown)
-		if !ok {
-			return false
-		}
-		match := s.permHooks.matchReleasedSubagent(s.permSessionCtx(sess, al.pane), sem)
-		return match.Status == convo.InstanceOK && match.ID == al.instanceID
-	}
-	raw, ok := s.readClaudeLogTailForAlert(ctx, sess, al.logPath)
-	if !ok {
-		return false
-	}
-	chk := convo.VerifyClaudeToolUsePending(raw, al.instanceID, convo.PromptKind(al.promptKind), al.promptTool)
-	if !chk.OK() {
-		return false
-	}
-	if sem, ok := convo.ParseClaudePromptSemantic(fullShown); ok {
-		if !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, sem) {
-			return false
-		}
-	}
-	return true
 }
 
 // tmuxReadPaneScreenCommand verifies pane belongs to sessionID (and bound
@@ -2589,10 +2570,10 @@ cat "$f"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath) + " " + sshx.QuoteShell(pane)
 }
 
-// readPaneScreen reads a waiting pane's screen via herdr or read-only tmux
+// readPaneScreenFor reads a waiting pane's screen via herdr or read-only tmux
 // capture-pane (or waitScreenHook in tests). For tmux, digest is returned
 // empty so push action buttons (which target herdr) are never attached.
-func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest string, ok bool) {
+func (s *Server) readPaneScreenFor(sess *term.Session, pane string, agyPane bool) (text, digest string, ok bool) {
 	if hook := getWaitScreenHook(); hook != nil {
 		return hook(sess, pane)
 	}
@@ -2627,8 +2608,11 @@ func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest s
 		return "", "", false
 	}
 	defer c.Close()
-	full, text, digest, _, err := paneScreenFullFor(ctx, c, pane, false)
-	if err == nil {
+	full, text, digest, _, err := paneScreenFullFor(ctx, c, pane, agyPane)
+	if err == nil && agyPane {
+		s.noteAgyPane(sess.ID, pane, true)
+	}
+	if err == nil && !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		s.countdowns.remember(digest, []byte(full))
 	}
 	return text, digest, err == nil
@@ -2677,13 +2661,25 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPaneWithCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", "", func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
+	var alertBind *herdrAlertVerify
+	if al.instanceID != "" {
+		alertBind = &herdrAlertVerify{
+			instanceID:         al.instanceID,
+			promptKind:         al.promptKind,
+			promptTool:         al.promptTool,
+			logPath:            al.logPath,
+			releasedSubagentID: al.releasedSubagentID,
+		}
+	}
+	s.replyToPaneWithAlertCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", al.choices[b.Key], func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
 		if !s.waitAlerts.current(al.tag, al.wait) {
 			return false
 		}
 		// When a Claude instance ID is bound, rely on authoritative instance
-		// verification (plus herdr terminal_id/state_change_seq when bound),
-		// not seenRounds.n which advances on late AgentSession metadata backfill.
+		// verification (merged into replyToPaneWithAlertCheck's initial and
+		// final probes — zero extra SSH round trips) plus herdr
+		// terminal_id/state_change_seq when bound, not seenRounds.n which
+		// advances on late AgentSession metadata backfill.
 		// Otherwise verify the dedicated wait-round counter that only advances
 		// on genuine wait-round/status/mark/session changes.
 		if al.instanceID == "" {
@@ -2711,7 +2707,7 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 				// herdr closes each request connection after one response, and
 				// reader was already used by paneScreenFullFor, so dial a fresh
 				// connection for the live snapshot check.
-				snapCli, derr := herdr.DialWait(checkCtx, sess.Client(), socket, 2*time.Second)
+				snapCli, derr := herdrDialWaitFn(checkCtx, sess.Client(), socket, 2*time.Second)
 				if derr != nil {
 					return false
 				}
@@ -2732,11 +2728,8 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if al.instanceID != "" {
-			return s.verifyHerdrAlertInstance(checkCtx, sess, al, fullShown)
-		}
 		return true
-	})
+	}, alertBind)
 }
 
 // herdrSnapshotPane looks up paneID in a live herdr snapshot, preferring the

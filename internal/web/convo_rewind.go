@@ -1107,11 +1107,17 @@ func evalCommitExec(res sshx.ExecResult, err error) (claudeRewindCommit, error) 
 }
 
 type herdrClaudeRewindPane struct {
+	srv                      *Server
 	sess                     *term.Session
 	inflight                 *inFlightCounter
 	socket, pane, terminalID string
 	pid, start               int64
 	sid                      string
+	// initialHerdrSID is the herdr-reported session ID already observed at the
+	// start of rewind when /proc + sessions/<pid>.json proved (pid, start, sid)
+	// is the live foreground Claude process (allows lagging herdr agent_session
+	// across /branch or /clear while still rejecting a genuine mid-rewind change).
+	initialHerdrSID string
 }
 
 func (p *herdrClaudeRewindPane) checkHerdrSnapshot(ctx context.Context) error {
@@ -1128,8 +1134,27 @@ func (p *herdrClaudeRewindPane) checkHerdrSnapshot(ctx context.Context) error {
 	if !ok || (p.terminalID != "" && info.TerminalID != p.terminalID) {
 		return rwErr(http.StatusConflict, "terminal_changed", "the terminal in this pane changed")
 	}
+	if p.srv != nil && p.sess != nil {
+		loc := p.srv.paneClaudeSession(p.sess, info)
+		if loc.TermMismatch {
+			return rwErr(http.StatusConflict, "terminal_changed", "the terminal in this pane changed")
+		}
+		if loc.HasLocated && loc.PID > 0 && loc.Start > 0 && (loc.PID != p.pid || loc.Start != p.start) {
+			return rwErr(http.StatusConflict, "process_changed", "the Claude Code process in this pane changed")
+		}
+		if hsid := herdrValidatedUUID(info); hsid != "" && !strings.EqualFold(hsid, p.sid) {
+			sameProcAlias := loc.HasLocated && loc.PID == p.pid && loc.Start == p.start && loc.has(hsid)
+			sameInitialLag := p.initialHerdrSID != "" && strings.EqualFold(hsid, p.initialHerdrSID)
+			if !sameProcAlias && !sameInitialLag {
+				return rwErr(http.StatusConflict, "session_changed", "herdr reports a different session in this pane")
+			}
+		}
+		return nil
+	}
 	if hsid := herdrValidatedUUID(info); hsid != "" && !strings.EqualFold(hsid, p.sid) {
-		return rwErr(http.StatusConflict, "session_changed", "herdr reports a different session in this pane")
+		if p.initialHerdrSID == "" || !strings.EqualFold(hsid, p.initialHerdrSID) {
+			return rwErr(http.StatusConflict, "session_changed", "herdr reports a different session in this pane")
+		}
 	}
 	return nil
 }
@@ -1435,6 +1460,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	// Verify physical pane (herdr live snapshot or tmux server+session+pane identity).
 	socket := s.herdrSocks.get(sess.ID)
 	var liveTermID, liveHerdrSID, liveHerdrStatus, tmuxPanePID string
+	var liveInfo herdr.Pane
 	var tmuxID tmuxTargetID
 	var livePI *herdr.PaneProcessInfoResult
 	if sess.CurrentPersistence() == "herdr" {
@@ -1463,6 +1489,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 			fail(rwErr(http.StatusConflict, "terminal_changed", "the terminal in this pane changed"))
 			return
 		}
+		liveInfo = info
 		liveTermID, liveHerdrSID, liveHerdrStatus = info.TerminalID, herdrValidatedUUID(info), info.AgentStatus
 	} else {
 		tmuxID = s.ensureTmuxTarget(ctx, sess)
@@ -1492,6 +1519,8 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		tmuxTarget = b.Pane
 	}
 	var front *convoProc
+	var frontScanAt time.Time
+	var frontBootID string
 	if sess.CurrentPersistence() == "herdr" {
 		if plan := planHerdrFastLocate(livePI, b.Pane, herdr.Pane{}, false); plan.mode == herdrFastPIDs {
 			tFast := time.Now()
@@ -1507,8 +1536,10 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 				if !located.noProc {
 					s.recordLocatedProcs(sess, located, false, b.Pane, tFast)
 				}
-				if p, ok := fastLocateAccept(located, b.Pane, socket, liveHerdrSID); ok && !located.noProc && p != nil && p.pid == b.PID && p.start == b.Start && p.sid == b.Session {
+				if p, ok := fastLocateAccept(located, b.Pane, socket, s.herdrWantSID(sess, b.Pane)); ok && !located.noProc && p != nil && p.pid == b.PID && p.start == b.Start && p.sid == b.Session {
 					front = p
+					frontScanAt = tFast
+					frontBootID = located.bootID
 				}
 			}
 		}
@@ -1554,7 +1585,26 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 			s.recordLocatedProcs(sess, located, true, "", tLoc)
 		}
 		s.perfLocate("locate.full", tLoc, nil, len(located.procs), sess.HostID)
-		front = pickConvoProc(located.procs, sess.CurrentPersistence(), b.Pane, socket, located.tmuxPID, located.paneTTY, liveHerdrSID)
+		front = pickConvoProc(located.procs, sess.CurrentPersistence(), b.Pane, socket, located.tmuxPID, located.paneTTY, s.herdrWantSID(sess, b.Pane))
+		frontScanAt = tLoc
+		frontBootID = located.bootID
+	}
+	herdrSessionMismatch := false
+	if liveHerdrSID != "" && !strings.EqualFold(liveHerdrSID, b.Session) {
+		// Same live OS process (front.pid == b.PID && front.start == b.Start)
+		// with front.sid == b.Session from sessions/<pid>.json matched by
+		// procStart: herdr's agent_session lags behind /branch and /clear, so
+		// treat same-process aliases (and lagging herdr on the verified live
+		// process) as the same occupant; only reject if the process changed or
+		// sessions/<pid>.json itself disagrees.
+		if front == nil || front.pid != b.PID || front.start != b.Start || front.sid != b.Session {
+			herdrSessionMismatch = true
+		} else if sess.CurrentPersistence() == "herdr" {
+			loc := s.paneClaudeSession(sess, liveInfo)
+			if loc.TermMismatch || (loc.HasLocated && loc.PID > 0 && loc.Start > 0 && (loc.PID != b.PID || loc.Start != b.Start)) {
+				herdrSessionMismatch = true
+			}
+		}
 	}
 	switch {
 	case front == nil || front.pid != b.PID || front.start != b.Start:
@@ -1563,7 +1613,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	case front.agent != "claude":
 		fail(rwErr(http.StatusConflict, "unsupported", "rewind is only supported for Claude Code"))
 		return
-	case front.sid != b.Session || (liveHerdrSID != "" && !strings.EqualFold(liveHerdrSID, b.Session)):
+	case front.sid != b.Session || herdrSessionMismatch:
 		fail(rwErr(http.StatusConflict, "session_changed", "the Claude Code session in this pane changed"))
 		return
 	case !front.fg:
@@ -1572,6 +1622,12 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	case liveHerdrStatus == herdr.StatusWorking || liveHerdrStatus == herdr.StatusBlocked:
 		fail(rwErr(http.StatusConflict, "agent_busy", "the agent is busy"))
 		return
+	}
+	// Update locate cache ONLY after PID/SID/foreground/agent checks pass,
+	// stamped with the scan's start time so an older scan never overwrites a
+	// newer locate.
+	if sess.CurrentPersistence() == "herdr" && b.Pane != "" && front.agent == "claude" && isValidLocatedSID(front.sid) && !frontScanAt.IsZero() {
+		s.locatedProcEverywhereWithBoot(sess, b.Pane, front.pid, front.start, front.agent, front.sid, front.log, liveTermID, frontBootID, frontScanAt)
 	}
 	if status := s.convoFreshStatusInteractive(ctx, sess, &convoBind{PID: front.pid, Start: front.start, Session: front.sid}, true); status != "" && status != "idle" {
 		fail(rwErr(http.StatusConflict, "agent_busy", "the agent is busy or waiting for input"))
@@ -1630,7 +1686,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sess.CurrentPersistence() == "herdr" {
-		pane = &herdrClaudeRewindPane{sess: sess, inflight: &running, socket: socket, pane: b.Pane, terminalID: liveTermID, pid: front.pid, start: front.start, sid: front.sid}
+		pane = &herdrClaudeRewindPane{srv: s, sess: sess, inflight: &running, socket: socket, pane: b.Pane, terminalID: liveTermID, pid: front.pid, start: front.start, sid: front.sid, initialHerdrSID: liveHerdrSID}
 	} else {
 		pane = &tmuxClaudeRewindPane{sess: sess, inflight: &running, pane: b.Pane, panePID: tmuxPanePID, tmuxID: tmuxID, pid: front.pid, start: front.start, sid: front.sid}
 	}

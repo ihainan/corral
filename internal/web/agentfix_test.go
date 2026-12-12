@@ -652,6 +652,29 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 
 	// 2. Narrow 60-col permanent-allow fixture: choice name mismatch MUST refuse
 	//    with 409 menu_unreadable and send ZERO keys.
+	const narrowSID = "aaaaaaaa-1111-4111-8111-111111111199"
+	const narrowLog = "/home/demo/.claude/projects/-work/" + narrowSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: narrowSID, log: narrowLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/home/demo/projects/corral-gateway","message":{"content":[{"type":"tool_use","id":"toolu_narrow","name":"Bash","input":{"command":"touch /home/demo/projects/corral-gateway/internal/web/\nhandlers/out.txt","description":"Create output file"}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
 	narrowBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "menu-parity", "claude-narrow-60-permanent-allow.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -665,8 +688,9 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 	r = admin.do("GET", base+"screen", nil)
 	mustStatus(t, r, 200, "get narrow-60 screen")
 	digNarrow, _ := r.json()["digest"].(string)
+	instNarrow, _ := r.json()["instance_id"].(string)
 	// Frontend says user clicked "No", but keys=["enter"] would hit "Yes" -> MUST refuse!
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrow, "keys": []string{"enter"}, "choice": "No"})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrow, "instance_id": instNarrow, "keys": []string{"enter"}, "choice": "No"})
 	mustStatus(t, r, 409, "choice mismatch must return 409")
 	if r.code() != "menu_unreadable" || len(hd.typed()) != 0 {
 		t.Fatalf("choice mismatch = (%q, typed=%v), want menu_unreadable with 0 keys sent", r.code(), hd.typed())
@@ -674,7 +698,7 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 
 	// 3. Narrow 60-col permanent-allow: clicking No (down, down, enter) when arrow
 	//    drops (cursor stays on 1. Yes) -> MUST refuse Enter with 409 menu_changed.
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrow, "keys": []string{"down", "down", "enter"}, "choice": "No"})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrow, "instance_id": instNarrow, "keys": []string{"down", "down", "enter"}, "choice": "No"})
 	mustStatus(t, r, 409, "dropped arrow on narrow-60 must return 409")
 	if r.code() != "menu_changed" {
 		t.Fatalf("dropped arrow code = %q, want menu_changed (%s)", r.code(), r.Body)
@@ -702,7 +726,8 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 	r = admin.do("GET", base+"screen", nil)
 	mustStatus(t, r, 200, "get narrow-60 ok screen")
 	digNarrowOK, _ := r.json()["digest"].(string)
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrowOK, "keys": []string{"down", "down", "enter"}, "choice": "No"})
+	instNarrowOK, _ := r.json()["instance_id"].(string)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digNarrowOK, "instance_id": instNarrowOK, "keys": []string{"down", "down", "enter"}, "choice": "No"})
 	mustStatus(t, r, 200, "narrow-60 No with verified cursor movement must succeed")
 }
 
