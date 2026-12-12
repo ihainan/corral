@@ -19,21 +19,24 @@ import {
   ApiError,
   errorText,
   type AdminAuxLLMTestResult,
+  type AdminSecurityPolicy,
   type AdminSettingItem,
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
 } from '../api'
 import { getLang, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
-import { Dialog, LoadError, useToast } from '../components/ui'
-import { Seg, Setting, Switch } from '../components/SettingsControls'
+import { Confirm, Dialog, LoadError, useToast } from '../components/ui'
+import { Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
+import { registerDraftCheck } from '../leaveGuard'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import { useDeskPages } from '../workbench'
 import { SecurityPolicyRows } from './AdminPhase2'
+import type { SystemSettingsSubId } from './settingsNav'
 import {
   AUX_CONN_KEYS,
   AUX_THOUGHT_DEFAULT_KEYS,
@@ -49,7 +52,7 @@ import {
   buildSpeechConnTestPayload,
   canResetSetting,
   clearFieldError,
-  collectPageSettingsChanges,
+  collectGroupSettingsChanges,
   describePendingSettingChange,
   draftFromSettings,
   draftValueFromDefault,
@@ -58,6 +61,7 @@ import {
   formatAuxThoughtDefaultsSummary,
   formatBytes,
   formatPresetChipLabel,
+  formatSystemGroupSummary,
   formatUptime,
   getSettingPresets,
   groupSettings,
@@ -83,6 +87,7 @@ import {
   type DurationUnit,
   type SettingDraftMap,
   type SettingDraftValue,
+  type SettingGroupKey,
 } from './adminSettingsLogic'
 import { whenText } from './pageText'
 
@@ -206,7 +211,7 @@ function AuxConnectionSummaryRow({
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
 
   return (
-    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
+    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')} data-setting-item="aux_llm_conn">
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.auxConn.label')}</span>
@@ -265,7 +270,7 @@ function SpeechConnectionSummaryRow({
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
 
   return (
-    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
+    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')} data-setting-item="speech_conn">
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.speechConn.label')}</span>
@@ -310,6 +315,7 @@ function AuxThoughtDefaultsRow({
     <button
       type="button"
       className="admin-sys-item admin-sys-nav-row"
+      data-setting-item="aux_llm_thought_defaults"
       disabled={busy}
       onClick={onOpen}
     >
@@ -878,11 +884,21 @@ function SettingRow({
   )
 }
 
-export function AdminSystemSettingsPage() {
+export function AdminSystemSettingsContent({
+  sub,
+  onOpenSub,
+  onDirty,
+  onOpenAccount,
+}: {
+  sub: SystemSettingsSubId | null
+  onOpenSub: (sub: SystemSettingsSubId) => void
+  onDirty?: (dirty: boolean) => void
+  onOpenAccount?: () => void
+}) {
   const { patchBoot } = useSession()
   const toast = useToast()
-  const desk = useDeskPages()
   const [data, setData] = useState<AdminSystemSettingsResponse | null>(null)
+  const [securityPolicy, setSecurityPolicy] = useState<AdminSecurityPolicy | null>(null)
   const [draft, setDraft] = useState<SettingDraftMap>({})
   const [pendingResets, setPendingResets] = useState<Set<string>>(() => new Set())
   const [customExpanded, setCustomExpanded] = useState<Record<string, boolean>>({})
@@ -890,11 +906,11 @@ export function AdminSystemSettingsPage() {
   const [failed, setFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [dirtyListOpen, setDirtyListOpen] = useState(false)
+  const [discardAsk, setDiscardAsk] = useState(false)
   const [auxDialogOpen, setAuxDialogOpen] = useState(false)
   const [speechDialogOpen, setSpeechDialogOpen] = useState(false)
   const [defaultsDialogOpen, setDefaultsDialogOpen] = useState(false)
   const [securityDialog, setSecurityDialog] = useState<ReactNode>(null)
-  const scrolledHashRef = useRef(false)
 
   const syncBootFromSettings = useCallback(
     (items: AdminSettingItem[]) => {
@@ -928,6 +944,7 @@ export function AdminSystemSettingsPage() {
     setDraft(nextDraft)
     setPendingResets(new Set())
     setDirtyListOpen(false)
+    setDiscardAsk(false)
     setCustomExpanded(initialCustomExpandedFromSettings(res.settings, nextDraft))
     setFieldErrors({})
     setFailed(false)
@@ -938,26 +955,27 @@ export function AdminSystemSettingsPage() {
     api<AdminSystemSettingsResponse>('GET', '/api/admin/settings')
       .then((res) => applyResponse(res))
       .catch(() => setFailed(true))
+    api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
+      .then((p) => setSecurityPolicy(p))
+      .catch(() => {})
   }, [applyResponse])
 
   useEffect(() => {
     load()
   }, [load])
 
-  // Support deep links like /admin/settings#security or /admin/settings#features.
+  // Reset per-subpage draft state when switching between subpages or returning home.
   useEffect(() => {
-    if (!data || scrolledHashRef.current) return
-    const hash = window.location.hash.replace(/^#/, '')
-    if (!hash) return
-    scrolledHashRef.current = true
-    const target =
-      document.getElementById(`sys-group-${hash}`) ??
-      document.getElementById(hash)
-    if (target) {
-      const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      requestAnimationFrame(() => target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' }))
-    }
-  }, [data])
+    if (!data) return
+    const nextDraft = draftFromSettings(data.settings)
+    setDraft(nextDraft)
+    setPendingResets(new Set())
+    setDirtyListOpen(false)
+    setDiscardAsk(false)
+    setCustomExpanded(initialCustomExpandedFromSettings(data.settings, nextDraft))
+    setFieldErrors({})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sub])
 
   const pollingDisk = shouldPollDiskStatus(data?.status)
   useEffect(() => {
@@ -989,16 +1007,29 @@ export function AdminSystemSettingsPage() {
   const groups = useMemo(() => (data ? groupSettings(data.settings) : []), [data])
   const pending = useMemo(
     () =>
-      data
-        ? collectPageSettingsChanges(data.settings, draft, pendingResets)
+      data && sub
+        ? collectGroupSettingsChanges(data.settings, sub, draft, pendingResets)
         : { values: {}, errors: {}, dirtyKeys: [], resetKeys: [] },
-    [data, draft, pendingResets],
+    [data, sub, draft, pendingResets],
   )
   const dirtySet = useMemo(() => new Set(pending.dirtyKeys), [pending.dirtyKeys])
   const hasChanges = pending.dirtyKeys.length > 0
 
   useEffect(() => {
-    if (!hasChanges) setDirtyListOpen(false)
+    onDirty?.(hasChanges)
+  }, [hasChanges, onDirty])
+
+  useEffect(() => () => onDirty?.(false), [onDirty])
+
+  const hasChangesRef = useRef(hasChanges)
+  hasChangesRef.current = hasChanges
+  useEffect(() => registerDraftCheck(() => hasChangesRef.current), [])
+
+  useEffect(() => {
+    if (!hasChanges) {
+      setDirtyListOpen(false)
+      setDiscardAsk(false)
+    }
   }, [hasChanges])
 
   const byKey = useMemo(() => new Map((data?.settings ?? []).map((x) => [x.key, x])), [data])
@@ -1022,6 +1053,21 @@ export function AdminSystemSettingsPage() {
     () => (data?.settings ?? []).filter((x) => isAuxThoughtDefaultKey(x.key)),
     [data],
   )
+
+  const speechProviderName = useMemo(() => {
+    const baseUrl = String(speechUrlItem?.value ?? '').trim()
+    const model = String(speechModelItem?.value ?? '').trim()
+    if (!baseUrl || !model) return undefined
+    const desc = describeLlmConnection({
+      baseUrl,
+      model,
+      scope: 'admin',
+      lang: getLang(),
+      customLabel: t('llm.conn.custom'),
+      presets: SPEECH_PROVIDER_PRESETS,
+    })
+    return desc.configured && desc.providerName ? desc.providerName : undefined
+  }, [speechUrlItem?.value, speechModelItem?.value])
 
   const setDraftValue = (key: string, val: SettingDraftValue) => {
     setDraft((prev) => ({ ...prev, [key]: val }))
@@ -1057,14 +1103,15 @@ export function AdminSystemSettingsPage() {
     setDraft(nextDraft)
     setPendingResets(new Set())
     setDirtyListOpen(false)
+    setDiscardAsk(false)
     setCustomExpanded(initialCustomExpandedFromSettings(data.settings, nextDraft))
     setFieldErrors({})
   }
 
   const handleSave = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (!data || saving) return
-    const check = collectPageSettingsChanges(data.settings, draft, pendingResets)
+    if (!data || !sub || saving) return
+    const check = collectGroupSettingsChanges(data.settings, sub, draft, pendingResets)
     if (Object.keys(check.errors).length > 0) {
       setFieldErrors(check.errors)
       toast(t('admin.sysSettings.fixErrors'), true)
@@ -1252,205 +1299,281 @@ export function AdminSystemSettingsPage() {
     return (res.models ?? []).map((m) => m.id)
   }
 
-  const body =
-    data === null && failed ? (
-      <div className={desk ? 'admin-desk-body' : undefined}>
+  const scopeBanner = (
+    <div className="admin-sys-scope-banner" role="note">
+      {t('admin.sysSettings.scopeBanner')}
+    </div>
+  )
+
+  if (data === null && failed) {
+    return (
+      <div className="admin-sys-content">
+        {scopeBanner}
         <LoadError onRetry={load} />
       </div>
-    ) : data === null ? (
-      <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
-    ) : (
-      <div className={desk ? 'admin-sys-content is-desk' : 'admin-sys-content'}>
-        <SystemStatusPanel status={data.status} desk={desk} />
-        <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
-          <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
-          {groups.map((g) => {
-            const visibleItems =
-              g.group === 'aux_llm'
-                ? g.items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key))
-                : g.group === 'speech'
-                  ? g.items.filter((x) => !isSpeechConnectionKey(x.key))
-                  : g.items
-            return (
-              <section
-                key={g.group}
-                id={`sys-section-${g.group}`}
-                className={desk ? 'admin-sys-section admin-sys-group' : 'section admin-section admin-sys-group'}
-                aria-labelledby={`sys-group-${g.group}`}
-              >
-                <div className="admin-section-head">
-                  {renderGroupIcon(g.group)}
-                  <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
-                </div>
-                <div className="admin-sys-list">
-                  {g.group === 'aux_llm' && (
-                    <AuxConnectionSummaryRow
-                      urlItem={auxUrlItem}
-                      modelItem={auxModelItem}
-                      keyItem={auxKeyItem}
-                      busy={saving}
-                      onOpen={() => setAuxDialogOpen(true)}
-                    />
-                  )}
-                  {g.group === 'speech' && (
-                    <SpeechConnectionSummaryRow
-                      urlItem={speechUrlItem}
-                      modelItem={speechModelItem}
-                      keyItem={speechKeyItem}
-                      busy={saving}
-                      onOpen={() => setSpeechDialogOpen(true)}
-                    />
-                  )}
-                  {visibleItems.map((item) => (
-                    <SettingRow
-                      key={item.key}
-                      item={item}
-                      draftVal={draft[item.key]}
-                      error={fieldErrors[item.key]}
-                      busy={saving}
-                      dirty={dirtySet.has(item.key)}
-                      resetPending={pendingResets.has(item.key)}
-                      customExpanded={Boolean(customExpanded[item.key])}
-                      onCustomExpand={(open) => setCustomExpanded((prev) => ({ ...prev, [item.key]: open }))}
-                      onChange={(val) => setDraftValue(item.key, val)}
-                      onReset={() => handleQueueReset(item)}
-                    />
-                  ))}
-                  {g.group === 'aux_llm' && (
-                    <AuxThoughtDefaultsRow
-                      items={auxThoughtDefaultItems}
-                      busy={saving}
-                      onOpen={() => setDefaultsDialogOpen(true)}
-                    />
-                  )}
-                  {g.group === 'security' && <SecurityPolicyRows onDialog={setSecurityDialog} />}
-                </div>
-              </section>
-            )
-          })}
+    )
+  }
 
-          {hasChanges && (
-            <div className="admin-sys-savebar" role="region" aria-label={pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
-              {dirtyListOpen && pendingSummaries.length > 0 && (
-                <ul id="admin-sys-dirty-list" className="admin-sys-savebar-list">
-                  {pendingSummaries.map((chg) => (
-                    <li key={chg.key}>
-                      <button
-                        type="button"
-                        className="admin-sys-savebar-item"
-                        onClick={() => {
-                          const el = document.querySelector<HTMLElement>(`[data-setting-item="${chg.key}"]`)
-                          const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-                          el?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
-                        }}
-                      >
-                        <span className="admin-sys-savebar-item-name">{chg.label}</span>
-                        <span className="admin-sys-savebar-item-val">{chg.summary}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <div className="admin-sys-savebar-row">
-                <button
-                  type="button"
-                  className="admin-sys-dirty admin-sys-dirty-toggle"
-                  aria-expanded={dirtyListOpen}
-                  aria-controls="admin-sys-dirty-list"
-                  aria-label={t('admin.sysSettings.toggleChangesList')}
-                  onClick={() => setDirtyListOpen((v) => !v)}
-                >
-                  <span role="status">{pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
-                  {dirtyListOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronUp size={15} aria-hidden="true" />}
-                </button>
-                <div className="spacer" />
-                <div className="admin-sys-savebar-acts">
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={saving}
-                    onClick={handleDiscard}
-                  >
-                    {t('admin.sysSettings.discard')}
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={saving}
-                  >
-                    <Save size={15} aria-hidden="true" />
-                    <span>{saving ? t('common.saving') : t('common.save')}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </form>
-
-        {auxDialogOpen && (
-          <LlmConnectionDialog
-            scope="admin"
-            title={t('admin.sysSettings.auxConn.dialogTitle')}
-            subtitle={t('admin.sysSettings.auxConn.dialogSub')}
-            initialBaseUrl={String(auxUrlItem?.value ?? '')}
-            initialModel={String(auxModelItem?.value ?? '')}
-            hasSavedKey={Boolean(auxKeyItem?.value)}
-            savedKeyHint={auxKeyItem?.secret_hint}
-            locks={{
-              baseUrl: auxUrlItem?.locked ? settingLockText(auxUrlItem) : undefined,
-              model: auxModelItem?.locked ? settingLockText(auxModelItem) : undefined,
-              apiKey: auxKeyItem?.locked ? settingLockText(auxKeyItem) : undefined,
-            }}
-            allowEmptyClear={!auxUrlItem?.locked && !auxModelItem?.locked}
-            canClearKey={Boolean(auxKeyItem?.value && !auxKeyItem.locked)}
-            saveLabel={t('admin.sysSettings.saveImmediate')}
-            immediateNote={t('admin.sysSettings.dialogImmediateNote')}
-            onSave={handleAuxConnSave}
-            onTest={handleAuxConnTest}
-            onFetchModels={handleAuxFetchModels}
-            onClose={() => setAuxDialogOpen(false)}
-          />
-        )}
-
-        {speechDialogOpen && (
-          <LlmConnectionDialog
-            scope="admin"
-            presets={SPEECH_PROVIDER_PRESETS}
-            icon={<Mic size={18} />}
-            modelHint={t('admin.sysSettings.speechConn.modelHint')}
-            title={t('admin.sysSettings.speechConn.dialogTitle')}
-            subtitle={t('admin.sysSettings.speechConn.dialogSub')}
-            initialBaseUrl={String(speechUrlItem?.value ?? '')}
-            initialModel={String(speechModelItem?.value ?? '')}
-            hasSavedKey={Boolean(speechKeyItem?.value)}
-            savedKeyHint={speechKeyItem?.secret_hint}
-            locks={{
-              baseUrl: speechUrlItem?.locked ? settingLockText(speechUrlItem) : undefined,
-              model: speechModelItem?.locked ? settingLockText(speechModelItem) : undefined,
-              apiKey: speechKeyItem?.locked ? settingLockText(speechKeyItem) : undefined,
-            }}
-            allowEmptyClear={!speechUrlItem?.locked && !speechModelItem?.locked}
-            canClearKey={Boolean(speechKeyItem?.value && !speechKeyItem.locked)}
-            saveLabel={t('admin.sysSettings.saveImmediate')}
-            immediateNote={t('admin.sysSettings.dialogImmediateNote')}
-            onSave={handleSpeechConnSave}
-            onTest={handleSpeechConnTest}
-            onFetchModels={handleSpeechFetchModels}
-            onClose={() => setSpeechDialogOpen(false)}
-          />
-        )}
-
-        {defaultsDialogOpen && (
-          <AuxThoughtDefaultsDialog
-            items={auxThoughtDefaultItems}
-            onSave={handleAuxDefaultsSave}
-            onClose={() => setDefaultsDialogOpen(false)}
-          />
-        )}
-
-        {securityDialog}
+  if (data === null) {
+    return (
+      <div className="admin-sys-content">
+        {scopeBanner}
+        <p className="loading">{t('common.loading')}</p>
       </div>
     )
+  }
+
+  // System Settings Home: scope notice, compact system status, and 6 group summary rows.
+  if (!sub) {
+    return (
+      <div className="admin-sys-content">
+        {scopeBanner}
+        <section className="section">
+          <div className="settings-group">
+            {groups.map((g) => (
+              <SettingNavRow
+                key={g.group}
+                label={settingGroupTitle(g.group)}
+                icon={renderGroupIcon(g.group)}
+                summary={formatSystemGroupSummary({
+                  group: g.group as SettingGroupKey,
+                  items: data.settings,
+                  securityPolicy,
+                  speechProvider: speechProviderName,
+                })}
+                onClick={() => onOpenSub(g.group as SystemSettingsSubId)}
+              />
+            ))}
+          </div>
+        </section>
+        <SystemStatusPanel status={data.status} desk={false} />
+      </div>
+    )
+  }
+
+  const activeGroup = groups.find((g) => g.group === sub)
+  const visibleItems = activeGroup
+    ? activeGroup.group === 'aux_llm'
+      ? activeGroup.items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key))
+      : activeGroup.group === 'speech'
+        ? activeGroup.items.filter((x) => !isSpeechConnectionKey(x.key))
+        : activeGroup.items
+    : []
+
+  return (
+    <div className="admin-sys-content">
+      {scopeBanner}
+      <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
+        <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
+        {activeGroup && (
+          <section
+            id={`sys-section-${activeGroup.group}`}
+            className="section admin-sys-group"
+            aria-labelledby={`sys-group-${activeGroup.group}`}
+          >
+            <div className="admin-section-head">
+              {renderGroupIcon(activeGroup.group)}
+              <h2 id={`sys-group-${activeGroup.group}`}>{settingGroupTitle(activeGroup.group)}</h2>
+            </div>
+            <div className="admin-sys-list">
+              {activeGroup.group === 'aux_llm' && (
+                <AuxConnectionSummaryRow
+                  urlItem={auxUrlItem}
+                  modelItem={auxModelItem}
+                  keyItem={auxKeyItem}
+                  busy={saving}
+                  onOpen={() => setAuxDialogOpen(true)}
+                />
+              )}
+              {activeGroup.group === 'speech' && (
+                <SpeechConnectionSummaryRow
+                  urlItem={speechUrlItem}
+                  modelItem={speechModelItem}
+                  keyItem={speechKeyItem}
+                  busy={saving}
+                  onOpen={() => setSpeechDialogOpen(true)}
+                />
+              )}
+              {visibleItems.map((item) => (
+                <SettingRow
+                  key={item.key}
+                  item={item}
+                  draftVal={draft[item.key]}
+                  error={fieldErrors[item.key]}
+                  busy={saving}
+                  dirty={dirtySet.has(item.key)}
+                  resetPending={pendingResets.has(item.key)}
+                  customExpanded={Boolean(customExpanded[item.key])}
+                  onCustomExpand={(open) => setCustomExpanded((prev) => ({ ...prev, [item.key]: open }))}
+                  onChange={(val) => setDraftValue(item.key, val)}
+                  onReset={() => handleQueueReset(item)}
+                />
+              ))}
+              {activeGroup.group === 'aux_llm' && (
+                <AuxThoughtDefaultsRow
+                  items={auxThoughtDefaultItems}
+                  busy={saving}
+                  onOpen={() => setDefaultsDialogOpen(true)}
+                />
+              )}
+              {activeGroup.group === 'security' && (
+                <SecurityPolicyRows
+                  onDialog={setSecurityDialog}
+                  onOpenAccount={onOpenAccount}
+                  onPolicyChange={setSecurityPolicy}
+                />
+              )}
+            </div>
+          </section>
+        )}
+
+        {hasChanges && (
+          <div className="admin-sys-savebar" role="region" aria-label={pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
+            {dirtyListOpen && pendingSummaries.length > 0 && (
+              <ul id="admin-sys-dirty-list" className="admin-sys-savebar-list">
+                {pendingSummaries.map((chg) => (
+                  <li key={chg.key}>
+                    <button
+                      type="button"
+                      className="admin-sys-savebar-item"
+                      onClick={() => {
+                        const el = document.querySelector<HTMLElement>(`[data-setting-item="${chg.key}"]`)
+                        const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                        el?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+                      }}
+                    >
+                      <span className="admin-sys-savebar-item-name">{chg.label}</span>
+                      <span className="admin-sys-savebar-item-val">{chg.summary}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="admin-sys-savebar-row">
+              <button
+                type="button"
+                className="admin-sys-dirty admin-sys-dirty-toggle"
+                aria-expanded={dirtyListOpen}
+                aria-controls="admin-sys-dirty-list"
+                aria-label={t('admin.sysSettings.toggleChangesList')}
+                onClick={() => setDirtyListOpen((v) => !v)}
+              >
+                <span role="status">{pending.dirtyKeys.length === 1 ? t('admin.sysSettings.unsavedCountOne') : t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+                {dirtyListOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronUp size={15} aria-hidden="true" />}
+              </button>
+              <div className="spacer" />
+              <div className="admin-sys-savebar-acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving}
+                  onClick={() => setDiscardAsk(true)}
+                >
+                  {t('admin.sysSettings.discard')}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={saving}
+                >
+                  <Save size={15} aria-hidden="true" />
+                  <span>{saving ? t('common.saving') : t('common.save')}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {discardAsk && (
+        <Confirm
+          title={
+            pending.dirtyKeys.length === 1
+              ? t('admin.sysSettings.discardConfirmTitleOne')
+              : t('admin.sysSettings.discardConfirmTitle', { n: pending.dirtyKeys.length })
+          }
+          body={
+            pending.dirtyKeys.length === 1
+              ? t('admin.sysSettings.discardConfirmBodyOne')
+              : t('admin.sysSettings.discardConfirmBody', { n: pending.dirtyKeys.length })
+          }
+          confirm={t('admin.sysSettings.discardConfirmBtn')}
+          danger
+          onClose={() => setDiscardAsk(false)}
+          onConfirm={handleDiscard}
+        />
+      )}
+
+      {auxDialogOpen && (
+        <LlmConnectionDialog
+          scope="admin"
+          title={t('admin.sysSettings.auxConn.dialogTitle')}
+          subtitle={t('admin.sysSettings.auxConn.dialogSub')}
+          initialBaseUrl={String(auxUrlItem?.value ?? '')}
+          initialModel={String(auxModelItem?.value ?? '')}
+          hasSavedKey={Boolean(auxKeyItem?.value)}
+          savedKeyHint={auxKeyItem?.secret_hint}
+          locks={{
+            baseUrl: auxUrlItem?.locked ? settingLockText(auxUrlItem) : undefined,
+            model: auxModelItem?.locked ? settingLockText(auxModelItem) : undefined,
+            apiKey: auxKeyItem?.locked ? settingLockText(auxKeyItem) : undefined,
+          }}
+          allowEmptyClear={!auxUrlItem?.locked && !auxModelItem?.locked}
+          canClearKey={Boolean(auxKeyItem?.value && !auxKeyItem.locked)}
+          saveLabel={t('admin.sysSettings.saveImmediate')}
+          immediateNote={t('admin.sysSettings.dialogImmediateNote')}
+          onSave={handleAuxConnSave}
+          onTest={handleAuxConnTest}
+          onFetchModels={handleAuxFetchModels}
+          onClose={() => setAuxDialogOpen(false)}
+        />
+      )}
+
+      {speechDialogOpen && (
+        <LlmConnectionDialog
+          scope="admin"
+          presets={SPEECH_PROVIDER_PRESETS}
+          icon={<Mic size={18} />}
+          modelHint={t('admin.sysSettings.speechConn.modelHint')}
+          title={t('admin.sysSettings.speechConn.dialogTitle')}
+          subtitle={t('admin.sysSettings.speechConn.dialogSub')}
+          initialBaseUrl={String(speechUrlItem?.value ?? '')}
+          initialModel={String(speechModelItem?.value ?? '')}
+          hasSavedKey={Boolean(speechKeyItem?.value)}
+          savedKeyHint={speechKeyItem?.secret_hint}
+          locks={{
+            baseUrl: speechUrlItem?.locked ? settingLockText(speechUrlItem) : undefined,
+            model: speechModelItem?.locked ? settingLockText(speechModelItem) : undefined,
+            apiKey: speechKeyItem?.locked ? settingLockText(speechKeyItem) : undefined,
+          }}
+          allowEmptyClear={!speechUrlItem?.locked && !speechModelItem?.locked}
+          canClearKey={Boolean(speechKeyItem?.value && !speechKeyItem.locked)}
+          saveLabel={t('admin.sysSettings.saveImmediate')}
+          immediateNote={t('admin.sysSettings.dialogImmediateNote')}
+          onSave={handleSpeechConnSave}
+          onTest={handleSpeechConnTest}
+          onFetchModels={handleSpeechFetchModels}
+          onClose={() => setSpeechDialogOpen(false)}
+        />
+      )}
+
+      {defaultsDialogOpen && (
+        <AuxThoughtDefaultsDialog
+          items={auxThoughtDefaultItems}
+          onSave={handleAuxDefaultsSave}
+          onClose={() => setDefaultsDialogOpen(false)}
+        />
+      )}
+
+      {securityDialog}
+    </div>
+  )
+}
+
+export function AdminSystemSettingsPage() {
+  const desk = useDeskPages()
+  const [sub, setSub] = useState<SystemSettingsSubId | null>(null)
+  const content = <AdminSystemSettingsContent sub={sub} onOpenSub={setSub} />
 
   if (desk) {
     return (
@@ -1460,7 +1583,9 @@ export function AdminSystemSettingsPage() {
             <h1>{t('admin.sysSettings.title')}</h1>
           </div>
         </div>
-        <div className="desk-scroll">{body}</div>
+        <div className="desk-scroll">
+          <div className="admin-sys-content is-desk">{content}</div>
+        </div>
       </main>
     )
   }
@@ -1471,7 +1596,7 @@ export function AdminSystemSettingsPage() {
         <PhoneBack />
         <h1>{t('admin.sysSettings.title')}</h1>
       </div>
-      {body}
+      {content}
     </main>
   )
 }

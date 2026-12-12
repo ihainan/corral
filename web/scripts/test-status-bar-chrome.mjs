@@ -80,6 +80,7 @@ function transpileRecordings() {
     .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
     .replace(/^import \{[^}]+\} from '\.\.\/workbench'\r?\n/m, 'const deskRowKey = () => {}, shouldActivateDeskRowOnClick = () => false, shouldActivateDeskRowOnDoubleClick = () => false, useCoarse = () => false, useDeskPages = () => false;\n')
     .replace(/^import \{[^}]+\} from '\.\/pageText'\r?\n/m, 'const byDay = () => [], clockText = () => "", durationText = () => "", spanFrom = () => 0;\n')
+    .replace(/^import \{ openSettingsModal \} from '\.\/Settings'\r?\n/m, 'const openSettingsModal = () => {};\n')
   return ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
   }).outputText

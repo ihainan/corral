@@ -21,7 +21,7 @@ Corral envelope-encrypts all stored secrets in SQLite:
 - SSH private keys, passphrases, and passwords (`credentials`)
 - Two-step authenticator secrets (`totp`)
 - Per-user auxiliary model API keys (`translate`) and speech recognition API keys (`speech`)
-- Organization-level auxiliary model and speech recognition API keys saved via **Admin → System Settings** (`system_secrets`)
+- Organization-level auxiliary model and speech recognition API keys saved via **Settings → System Settings** (`system_secrets`)
 
 Each secret is encrypted with a random 32-byte AES-256-GCM data encryption key (DEK), and the DEK is wrapped with `CORRAL_MASTER_KEY` (32 bytes, base64-encoded) along with row-bound associated data and a `key_id` (`SHA-256("corral-master-key-id:" || key)[:6]`).
 

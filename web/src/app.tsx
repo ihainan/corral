@@ -24,9 +24,10 @@ import { HostsPage } from './pages/Hosts'
 import { HostEditPage } from './pages/HostEdit'
 import { HostDiagnosticsPage } from './pages/HostDiagnostics'
 import { KeysPage } from './pages/Keys'
-import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId } from './pages/Settings'
+import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId, type SettingsSubId } from './pages/Settings'
+import { buildSettingsPath, parseLegacyAdminSettingsHash } from './pages/settingsNav'
 import { SubscriptionsPage } from './pages/Subscriptions'
-import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage, AdminSystemSettingsPage } from './pages/Admin'
+import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage } from './pages/Admin'
 import { RequireTwoStepPage } from './pages/TwoStep'
 import { preloadTerminal, RecordingPlayerPage, RecordingsPage, TerminalPage } from './pages/lazyPages'
 import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
@@ -259,23 +260,45 @@ function WaitingTitleSync() {
 }
 
 function SettingsModalHost() {
-  const [openCat, setOpenCat] = useState<SettingsCatId | null>(null)
+  const [openTarget, setOpenTarget] = useState<{
+    cat: SettingsCatId
+    sub: SettingsSubId | null
+    focusItem: string | null
+    nonce: number
+  } | null>(null)
+  const [closeReqNonce, setCloseReqNonce] = useState(0)
   const path = usePath()
   const pathRef = useRef(path)
   pathRef.current = path
+  const openRef = useRef(false)
+  openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId =>
     pathRef.current === '/agents' ? 'chat' : pathRef.current.startsWith('/t/') || pathRef.current === '/t' ? 'terminal' : 'general'
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
-      const cat = (e as CustomEvent<{ cat?: SettingsCatId }>).detail?.cat
-      setOpenCat(cat ?? defaultCatForPath())
+      const detail = (e as CustomEvent<{ cat?: SettingsCatId; sub?: SettingsSubId | null; focusItem?: string | null }>).detail
+      setOpenTarget((prev) => ({
+        cat: detail?.cat ?? defaultCatForPath(),
+        sub: detail?.sub ?? null,
+        focusItem: detail?.focusItem ?? null,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }))
     }
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
         if (!isDesktopSettings()) return
         e.preventDefault()
-        setOpenCat((v) => (v ? null : defaultCatForPath()))
+        if (openRef.current) {
+          setCloseReqNonce((n) => n + 1)
+        } else {
+          setOpenTarget((prev) => ({
+            cat: defaultCatForPath(),
+            sub: null,
+            focusItem: null,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }))
+        }
       }
     }
     window.addEventListener(OPEN_SETTINGS, onOpen)
@@ -286,10 +309,32 @@ function SettingsModalHost() {
     }
   }, [])
   useEffect(() => {
-    if (path === '/settings' || path.startsWith('/settings/')) setOpenCat(null)
+    if (path === '/settings' || path.startsWith('/settings/')) setOpenTarget(null)
   }, [path])
-  if (!openCat) return null
-  return <SettingsDialog initialCat={openCat} onClose={() => setOpenCat(null)} />
+  if (!openTarget) return null
+  return (
+    <SettingsDialog
+      initialCat={openTarget.cat}
+      initialSub={openTarget.sub}
+      initialFocusItem={openTarget.focusItem}
+      targetNonce={openTarget.nonce}
+      closeRequestNonce={closeReqNonce}
+      onClose={() => setOpenTarget(null)}
+    />
+  )
+}
+
+function AdminSettingsRedirect() {
+  useEffect(() => {
+    const sub = parseLegacyAdminSettingsHash(location.hash)
+    if (isDesktopSettings()) {
+      navigate('/', true)
+      openSettingsModal('sysconf', sub)
+    } else {
+      navigate(buildSettingsPath('sysconf', sub), true)
+    }
+  }, [])
+  return null
 }
 
 // Whoever signs in on this device takes over its notifications. A failure
@@ -355,7 +400,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
     if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>
     if ((m = match('/admin/users/:id', path))) return <Shell active="users"><AdminUserDetailPage id={Number(m.id)} /></Shell>
     if (path === '/admin/audit') return <Shell active="audit"><AdminAuditPage /></Shell>
-    if (path === '/admin/settings') return <Shell active="sysconf"><AdminSystemSettingsPage /></Shell>
+    if (path === '/admin/settings') return <AdminSettingsRedirect />
   }
   return <Redirect to="/" />
 }
@@ -457,6 +502,9 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
         if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
           e.preventDefault()
           openSettingsModal()
+        } else if (i.key === 'sysconf' && isPlainPrimaryClick(e) && isDesktopSettings()) {
+          e.preventDefault()
+          openSettingsModal('sysconf')
         }
       }}
       aria-current={i.key === active ? 'page' : undefined}

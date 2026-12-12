@@ -126,7 +126,7 @@ Serve Corral behind an HTTPS reverse proxy (or `tailscale serve`) that forwards 
 
 ## Configuration
 
-Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) are required. Additional deployment options—including network allow/deny lists (`CORRAL_ALLOWED_NETWORKS`), OIDC SSO (`CORRAL_OIDC_*`), forwarded ports (`CORRAL_FORWARD_DOMAIN`), auxiliary LLM (`CORRAL_AUX_LLM_*`), and server-side speech recognition (`CORRAL_SPEECH_*`)—are configured through environment variables or **Admin → System Settings** (environment variables take precedence and lock the matching UI controls).
+Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) are required. Additional deployment options—including network allow/deny lists (`CORRAL_ALLOWED_NETWORKS`), OIDC SSO (`CORRAL_OIDC_*`), forwarded ports (`CORRAL_FORWARD_DOMAIN`), auxiliary LLM (`CORRAL_AUX_LLM_*`), and server-side speech recognition (`CORRAL_SPEECH_*`)—are configured through environment variables or **Settings → System Settings** (environment variables take precedence and lock the matching UI controls).
 
 See [Configuration](docs/configuration.md) for the complete reference.
 

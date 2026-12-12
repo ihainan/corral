@@ -68,12 +68,12 @@ import {
   XCircle,
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
-import { api, ApiError, authGen, errorText, type Me } from '../api'
+import { api, ApiError, authGen, errorText, type Me, type PersonalAccessToken } from '../api'
 import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
-import { reloadPage } from '../leaveGuard'
+import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
-import { navigate, usePath } from '../router'
+import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
 import { Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
@@ -89,6 +89,7 @@ import {
   getCatDef,
   getSubpageDef,
   isSettingItemVisible,
+  isSystemSettingsSubId,
   parseSettingsPath,
   SETTINGS_CATS,
   shouldInterceptSettingsSearchShortcut,
@@ -100,6 +101,8 @@ import {
   type SettingsSubId,
   type SettingsVisibility,
 } from './settingsNav'
+import { AdminSystemSettingsContent } from './AdminSystemSettings'
+import { countActiveTokens } from './tokensLogic'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
   checkWebhookFormPrefix,
@@ -173,9 +176,12 @@ const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (pointer: fine)'
 export function isDesktopSettings(): boolean {
   return !isCoarse() && window.matchMedia(DESKTOP_SETTINGS_MQ).matches
 }
-export function openSettingsModal(cat?: SettingsCatId) {
-  if (isDesktopSettings()) window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat } }))
-  else navigate(cat === 'subscriptions' ? '/subscriptions' : cat ? buildSettingsPath(cat) : '/settings')
+export function openSettingsModal(cat?: SettingsCatId, sub?: SettingsSubId | null, focusItem?: string | null) {
+  if (isDesktopSettings()) {
+    window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat, sub: sub ?? null, focusItem: focusItem ?? null } }))
+  } else {
+    navigate(cat === 'subscriptions' && !sub ? '/subscriptions' : cat ? buildSettingsPath(cat, sub) : '/settings')
+  }
 }
 
 function useDesktopSettings(): boolean {
@@ -301,16 +307,45 @@ function useSearchItemFocus(
     if (!targetItemId) return
     const root = containerRef.current ?? document
     const find = () => root.querySelector<HTMLElement>(`[data-setting-item="${targetItemId}"]`)
-    const el = find()
-    if (!el) return
-    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
-    el.classList.remove('is-search-hit')
-    void el.offsetWidth
-    el.classList.add('is-search-hit')
-    const timer = window.setTimeout(() => el.classList.remove('is-search-hit'), 1800)
-    onConsumed()
-    return () => window.clearTimeout(timer)
+    let clearTimer: number | undefined
+    let stopTimer: number | undefined
+    let obs: MutationObserver | null = null
+    const highlight = (el: HTMLElement) => {
+      const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+      el.classList.remove('is-search-hit')
+      void el.offsetWidth
+      el.classList.add('is-search-hit')
+      clearTimer = window.setTimeout(() => el.classList.remove('is-search-hit'), 1800)
+      onConsumed()
+    }
+    const immediate = find()
+    if (immediate) {
+      highlight(immediate)
+      return () => {
+        if (clearTimer !== undefined) window.clearTimeout(clearTimer)
+      }
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      obs = new MutationObserver(() => {
+        const found = find()
+        if (!found) return
+        obs?.disconnect()
+        obs = null
+        if (stopTimer !== undefined) window.clearTimeout(stopTimer)
+        highlight(found)
+      })
+      obs.observe(root === document ? document.body : root, { childList: true, subtree: true })
+      stopTimer = window.setTimeout(() => {
+        obs?.disconnect()
+        obs = null
+      }, 3000)
+    }
+    return () => {
+      obs?.disconnect()
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer)
+      if (stopTimer !== undefined) window.clearTimeout(stopTimer)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetItemId, ...deps])
 }
@@ -2186,10 +2221,12 @@ interface SettingsContentProps {
   modal?: boolean
   onClose?: () => void
   onOpenSub: (sub: SettingsSubId) => void
+  onSelectCat: (cat: SettingsCatId, sub?: SettingsSubId | null) => void
   onProfileDirty: (dirty: boolean) => void
   onTranslateDirty: (dirty: boolean) => void
   onSpeechDirty: (dirty: boolean) => void
   onWebhookDirty: (dirty: boolean) => void
+  onSysconfDirty: (dirty: boolean) => void
   lang: Lang
   onRequestLang: (next: Lang) => void
   onOpenSchemes: () => void
@@ -2197,7 +2234,7 @@ interface SettingsContentProps {
 }
 
 function SettingsCategoryContent(props: SettingsContentProps) {
-  const { cat, sub, visibility, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, onSpeechDirty, onWebhookDirty, lang, onRequestLang, onOpenSchemes, push } = props
+  const { cat, sub, visibility, modal, onClose, onOpenSub, onSelectCat, onProfileDirty, onTranslateDirty, onSpeechDirty, onWebhookDirty, onSysconfDirty, lang, onRequestLang, onOpenSchemes, push } = props
   const { boot, me, setMe } = useSession()
   const prefs = usePrefs()
   const reader = useScreenReader()
@@ -2682,6 +2719,17 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           </section>
         </>
       )
+
+    case 'sysconf':
+      if (me?.role !== 'admin') return null
+      return (
+        <AdminSystemSettingsContent
+          sub={isSystemSettingsSubId(sub) ? sub : null}
+          onOpenSub={(s) => onOpenSub(s)}
+          onDirty={onSysconfDirty}
+          onOpenAccount={() => onSelectCat('account', null)}
+        />
+      )
   }
 }
 
@@ -2768,7 +2816,25 @@ function SettingsSearchResults(props: {
   )
 }
 
-function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+function SettingsWorkbench({
+  modal,
+  initialCat,
+  initialSub,
+  initialFocusItem,
+  targetNonce,
+  closeRequestNonce,
+  onClose,
+  onDirtyChange,
+}: {
+  modal?: boolean
+  initialCat?: SettingsCatId
+  initialSub?: SettingsSubId | null
+  initialFocusItem?: string | null
+  targetNonce?: number
+  closeRequestNonce?: number
+  onClose?: () => void
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const { me, boot } = useSession()
   const prefs = usePrefs()
   const path = usePath()
@@ -2779,28 +2845,60 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
   const [translateDirty, setTranslateDirty] = useState(false)
   const [speechDirty, setSpeechDirty] = useState(false)
   const [webhookDirty, setWebhookDirty] = useState(false)
+  const [sysconfDirty, setSysconfDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
-  const [modalCat, setModalCat] = useState<SettingsCatId>(initialCat ?? 'general')
-  const [modalSub, setModalSub] = useState<SettingsSubId | null>(null)
+  const isAdmin = me?.role === 'admin'
+  const initSafeCat: SettingsCatId = initialCat && (initialCat !== 'sysconf' || isAdmin) ? initialCat : 'general'
+  const initSafeSub: SettingsSubId | null = initialSub && getSubpageDef(initSafeCat, initialSub) ? initialSub : null
+  const [modalCat, setModalCat] = useState<SettingsCatId>(initSafeCat)
+  const [modalSub, setModalSub] = useState<SettingsSubId | null>(initSafeSub)
   const [query, setQuery] = useState('')
-  const [focusItemId, setFocusItemId] = useState<string | null>(null)
+  const [focusItemId, setFocusItemId] = useState<string | null>(initialFocusItem ?? null)
   const shellRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const handledCloseNonce = useRef(closeRequestNonce ?? 0)
 
-  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty
+  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
+  const hasDirtyRef = useRef(hasDirty)
+  hasDirtyRef.current = hasDirty
   useEffect(() => {
     onDirtyChange?.(hasDirty)
   }, [hasDirty, onDirtyChange])
 
+  useEffect(() => registerDraftCheck(() => hasDirtyRef.current), [])
+
+  useEffect(() => {
+    if (modal) return
+    return registerNavGuard((_to, proceed) => {
+      if (!hasDirtyRef.current) return false
+      setLeaveAction(() => proceed)
+      return true
+    })
+  }, [modal])
+
   useEffect(() => {
     if (modal && initialCat) {
-      setModalCat(initialCat)
-      setModalSub(null)
+      const safeCat: SettingsCatId = initialCat === 'sysconf' && !isAdmin ? 'general' : initialCat
+      const safeSub: SettingsSubId | null = initialSub && getSubpageDef(safeCat, initialSub) ? initialSub : null
+      setModalCat(safeCat)
+      setModalSub(safeSub)
+      setQuery('')
+      setFocusItemId(initialFocusItem ?? null)
     }
-  }, [modal, initialCat])
+  }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin])
+
+  useEffect(() => {
+    if (!modal || !onClose || !closeRequestNonce || closeRequestNonce === handledCloseNonce.current) return
+    handledCloseNonce.current = closeRequestNonce
+    if (hasDirtyRef.current) {
+      setLeaveAction(() => onClose)
+    } else {
+      onClose()
+    }
+  }, [modal, onClose, closeRequestNonce])
 
   // Redirect /settings?sso=... to account on desktop page too
   useEffect(() => {
@@ -2811,8 +2909,9 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
     }
   }, [modal, urlRoute.cat])
 
-  const cat: SettingsCatId = modal ? modalCat : (urlRoute.cat ?? 'general')
-  const sub: SettingsSubId | null = modal ? modalSub : urlRoute.sub
+  const rawCat: SettingsCatId = modal ? modalCat : (urlRoute.cat ?? 'general')
+  const cat: SettingsCatId = rawCat === 'sysconf' && !isAdmin ? 'general' : rawCat
+  const sub: SettingsSubId | null = rawCat === 'sysconf' && !isAdmin ? null : (modal ? modalSub : urlRoute.sub)
 
   const switchLang = (v: Lang) => {
     setLang(v)
@@ -2849,7 +2948,6 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
     return () => window.removeEventListener('keydown', onKey)
   }, [modal])
 
-  const isAdmin = me?.role === 'admin'
   const hasRecordings = !!boot?.recordings
   const oidcEnabled = !!boot?.oidc?.enabled
   const pushEnabled = push.info ? Boolean(push.info.enabled) : true
@@ -2869,7 +2967,9 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
     [query, isAdmin, hasRecordings, visibility],
   )
 
-  const activeCat = matchedCats.some((c) => c.id === cat) ? cat : (matchedCats[0]?.id ?? cat)
+  // Keep activeCat pinned to the selected category while searching so
+  // SettingsCategoryContent stays mounted and unsaved drafts are never lost (S3).
+  const activeCat = cat
   const activeDef = getCatDef(activeCat)
   const activeSubDef = sub ? getSubpageDef(activeCat, sub) : null
   const searching = query.trim().length > 0
@@ -2879,7 +2979,7 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
       setModalCat(id)
       setModalSub(nextSub)
     } else {
-      navigate(buildSettingsPath(id, nextSub))
+      navigate(buildSettingsPath(id, nextSub), false, null, true)
     }
     bodyRef.current?.scrollTo({ top: 0 })
   }
@@ -2903,14 +3003,68 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
   }
 
   const handleSelectSearchItem = (item: SettingsItemDef) => {
+    const targetSub = item.sub ?? null
+    if (item.cat === activeCat && targetSub === (activeSubDef?.id ?? null)) {
+      setQuery('')
+      setFocusItemId(item.id)
+      return
+    }
     guardNavigation(() => {
       setQuery('')
-      doSelectCat(item.cat, item.sub ?? null)
+      doSelectCat(item.cat, targetSub)
       setFocusItemId(item.id)
     })
   }
 
+  const handleSelectExternalLink = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
+    if (!isPlainPrimaryClick(e)) return
+    if (hasDirty) {
+      e.preventDefault()
+      setLeaveAction(() => () => {
+        onClose?.()
+        navigate(href, false, null, true)
+      })
+    } else {
+      onClose?.()
+    }
+  }
+
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
+
+  const renderCatNavBtn = (item: SettingsCatDef) => (
+    <button
+      key={item.id}
+      type="button"
+      className="sm-nav-item"
+      aria-current={!searching && activeCat === item.id ? 'page' : undefined}
+      onClick={() => {
+        if (item.id === activeCat && (activeSubDef?.id ?? null) === null) {
+          setQuery('')
+          return
+        }
+        guardNavigation(() => {
+          setQuery('')
+          doSelectCat(item.id, null)
+        })
+      }}
+    >
+      {renderSettingsIcon(item.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
+      <span>{t(item.labelKey)}</span>
+    </button>
+  )
+
+  const renderLinkNavItem = (link: SettingsLinkDef) => (
+    <AppLink
+      key={link.id}
+      href={link.href}
+      className="sm-nav-item sm-nav-link"
+      onClick={(e) => handleSelectExternalLink(e, link.href)}
+    >
+      {renderSettingsIcon(link.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
+      <span>{t(link.labelKey)}</span>
+      <ChevronRight size={13} className="sm-nav-chev" aria-hidden="true" />
+    </AppLink>
+  )
 
   return (
     <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
@@ -2948,47 +3102,17 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
           {navGroups.map((g) => (
             <div key={g.id} className="sm-group">
               <div className="sm-group-label">{t(g.labelKey)}</div>
-              {g.cats.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="sm-nav-item"
-                  aria-current={!searching && activeCat === item.id ? 'page' : undefined}
-                  onClick={() => {
-                    guardNavigation(() => {
-                      setQuery('')
-                      doSelectCat(item.id, null)
-                    })
-                  }}
-                >
-                  {renderSettingsIcon(item.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
-                  <span>{t(item.labelKey)}</span>
-                </button>
-              ))}
-              {g.links.map((link) => (
-                <AppLink
-                  key={link.id}
-                  href={link.href}
-                  className="sm-nav-item sm-nav-link"
-                  onClick={(e) => {
-                    if (isPlainPrimaryClick(e)) {
-                      if (hasDirty) {
-                        e.preventDefault()
-                        setLeaveAction(() => () => {
-                          onClose?.()
-                          navigate(link.href)
-                        })
-                      } else {
-                        onClose?.()
-                      }
-                    }
-                  }}
-                >
-                  {renderSettingsIcon(link.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
-                  <span>{t(link.labelKey)}</span>
-                  <ChevronRight size={13} className="sm-nav-chev" aria-hidden="true" />
-                </AppLink>
-              ))}
+              {g.id === 'admin' ? (
+                <>
+                  {g.links.map(renderLinkNavItem)}
+                  {g.cats.map(renderCatNavBtn)}
+                </>
+              ) : (
+                <>
+                  {g.cats.map(renderCatNavBtn)}
+                  {g.links.map(renderLinkNavItem)}
+                </>
+              )}
             </div>
           ))}
           {matchedCats.length === 0 && matchedLinks.length === 0 && <p className="sm-empty">{t('settings.searchNone')}</p>}
@@ -3037,23 +3161,29 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
           )}
         </header>
         <div className="sm-body" ref={bodyRef}>
-          {searching ? (
+          {searching && (
             <SettingsSearchResults
               items={matchedItems}
               cats={unmatchedCats}
               links={matchedLinks}
               onSelectItem={handleSelectSearchItem}
               onSelectCat={(cid) => {
+                if (cid === activeCat && (activeSubDef?.id ?? null) === null) {
+                  setQuery('')
+                  return
+                }
                 guardNavigation(() => {
                   setQuery('')
                   doSelectCat(cid, null)
                 })
               }}
               onSelectLink={(e) => {
-                if (isPlainPrimaryClick(e)) onClose?.()
+                const href = e.currentTarget.getAttribute('href')
+                if (href) handleSelectExternalLink(e, href)
               }}
             />
-          ) : (
+          )}
+          <div className="sm-content-wrap" hidden={searching}>
             <SettingsCategoryContent
               cat={activeCat}
               sub={activeSubDef?.id ?? null}
@@ -3062,16 +3192,18 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
               modal={modal}
               onClose={onClose}
               onOpenSub={(s) => selectCat(activeCat, s)}
+              onSelectCat={(cid, nextSub) => selectCat(cid, nextSub ?? null)}
               onProfileDirty={setProfileDirty}
               onTranslateDirty={setTranslateDirty}
               onSpeechDirty={setSpeechDirty}
               onWebhookDirty={setWebhookDirty}
+              onSysconfDirty={setSysconfDirty}
               lang={lang}
               onRequestLang={requestLang}
               onOpenSchemes={() => setSchemesOpen(true)}
               push={push}
             />
-          )}
+          </div>
         </div>
       </div>
       {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
@@ -3092,6 +3224,7 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
             setTranslateDirty(false)
             setSpeechDirty(false)
             setWebhookDirty(false)
+            setSysconfDirty(false)
             run()
           }}
         />
@@ -3100,11 +3233,34 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
   )
 }
 
-export function SettingsDialog({ initialCat, onClose }: { initialCat?: SettingsCatId; onClose: () => void }) {
+export function SettingsDialog({
+  initialCat,
+  initialSub,
+  initialFocusItem,
+  targetNonce,
+  closeRequestNonce,
+  onClose,
+}: {
+  initialCat?: SettingsCatId
+  initialSub?: SettingsSubId | null
+  initialFocusItem?: string | null
+  targetNonce?: number
+  closeRequestNonce?: number
+  onClose: () => void
+}) {
   const [dirty, setDirty] = useState(false)
   return (
     <Dialog title={t('settings.title')} onClose={onClose} hideTitle guard={dirty} className="dlg settings-modal">
-      <SettingsWorkbench modal initialCat={initialCat} onClose={onClose} onDirtyChange={setDirty} />
+      <SettingsWorkbench
+        modal
+        initialCat={initialCat}
+        initialSub={initialSub}
+        initialFocusItem={initialFocusItem}
+        targetNonce={targetNonce}
+        closeRequestNonce={closeRequestNonce}
+        onClose={onClose}
+        onDirtyChange={setDirty}
+      />
     </Dialog>
   )
 }
@@ -3166,6 +3322,7 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
     touch: touchParts.join(' · '),
     account: accountSummary,
     subscriptions: t('subs.entryHint'),
+    sysconf: t('admin.sysSettings.scopeBanner'),
   }
 }
 
@@ -3181,6 +3338,7 @@ export function SettingsPage() {
   const [translateDirty, setTranslateDirty] = useState(false)
   const [speechDirty, setSpeechDirty] = useState(false)
   const [webhookDirty, setWebhookDirty] = useState(false)
+  const [sysconfDirty, setSysconfDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
@@ -3188,9 +3346,25 @@ export function SettingsPage() {
   const [focusItemId, setFocusItemId] = useState<string | null>(null)
   const pageRef = useRef<HTMLElement>(null)
 
-  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty
+  const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
+  const hasDirtyRef = useRef(hasDirty)
+  hasDirtyRef.current = hasDirty
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
+
+  useEffect(() => {
+    if (desktop) return
+    return registerDraftCheck(() => hasDirtyRef.current)
+  }, [desktop])
+
+  useEffect(() => {
+    if (desktop) return
+    return registerNavGuard((_to, proceed) => {
+      if (!hasDirtyRef.current) return false
+      setLeaveAction(() => proceed)
+      return true
+    })
+  }, [desktop])
 
   const switchLang = (v: Lang) => {
     setLang(v)
@@ -3263,12 +3437,12 @@ export function SettingsPage() {
   const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })
   const searching = query.trim().length > 0
 
-  const activeCat = routeState.cat
+  const activeCat = routeState.cat === 'sysconf' && !isAdmin ? null : routeState.cat
   const validSub = activeCat && routeState.sub ? getSubpageDef(activeCat, routeState.sub) : null
 
   const openCat = (c: SettingsCatId, s: SettingsSubId | null = null) => {
     if (activeCat === null) rememberSettingsScroll()
-    navigate(buildSettingsPath(c, s))
+    navigate(buildSettingsPath(c, s), false, null, true)
     window.scrollTo({ top: 0 })
   }
 
@@ -3289,19 +3463,19 @@ export function SettingsPage() {
             type="button"
             className="icon-btn settings-back-btn"
             aria-label={t('settings.back')}
-            onClick={() => guardMobileNav(() => navigate(backHref))}
+            onClick={() => guardMobileNav(() => navigate(backHref, false, null, true))}
           >
             <ArrowLeft size={20} strokeWidth={1.75} aria-hidden="true" />
           </button>
           <div className="settings-mobile-head-text">
             <nav className="sm-crumb settings-mobile-crumb" aria-label={t('settings.title')}>
-              <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate('/settings'))}>
+              <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate('/settings', false, null, true))}>
                 {t('settings.title')}
               </button>
               {validSub && (
                 <>
                   <span className="sm-crumb-sep" aria-hidden="true">/</span>
-                  <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate(buildSettingsPath(activeCat)))}>
+                  <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate(buildSettingsPath(activeCat), false, null, true))}>
                     {t(catDef.labelKey)}
                   </button>
                 </>
@@ -3316,10 +3490,12 @@ export function SettingsPage() {
           sub={validSub?.id ?? null}
           visibility={visibility}
           onOpenSub={(s) => guardMobileNav(() => openCat(activeCat, s))}
+          onSelectCat={(cid, nextSub) => guardMobileNav(() => openCat(cid, nextSub ?? null))}
           onProfileDirty={setProfileDirty}
           onTranslateDirty={setTranslateDirty}
           onSpeechDirty={setSpeechDirty}
           onWebhookDirty={setWebhookDirty}
+          onSysconfDirty={setSysconfDirty}
           lang={lang}
           onRequestLang={requestLang}
           onOpenSchemes={() => setSchemesOpen(true)}
@@ -3344,6 +3520,7 @@ export function SettingsPage() {
               setTranslateDirty(false)
               setSpeechDirty(false)
               setWebhookDirty(false)
+              setSysconfDirty(false)
               run()
             }}
           />
@@ -3397,7 +3574,7 @@ export function SettingsPage() {
         <>
           <section className="section" data-settings-home-list="">
             <div className="settings-group">
-              {SETTINGS_CATS.map((catItem) => (
+              {SETTINGS_CATS.filter((c) => !c.requiresAdmin).map((catItem) => (
                 <button
                   key={catItem.id}
                   type="button"
@@ -3426,6 +3603,19 @@ export function SettingsPage() {
                     <span className="setting-label"><span>{t(link.labelKey)}</span></span>
                     <ChevronRight size={16} className="chev" aria-hidden="true" />
                   </AppLink>
+                ))}
+                {sec.cats.map((catItem) => (
+                  <button
+                    key={catItem.id}
+                    type="button"
+                    className="setting setting-link"
+                    data-settings-cat={catItem.id}
+                    onClick={() => openCat(catItem.id)}
+                  >
+                    {renderSettingsIcon(catItem.iconKey, { size: 18, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                    <span className="setting-label"><span>{t(catItem.labelKey)}</span></span>
+                    <ChevronRight size={16} className="chev" aria-hidden="true" />
+                  </button>
                 ))}
               </div>
             </section>
@@ -3515,17 +3705,24 @@ function AvatarSetting({ preview }: { preview: boolean }) {
   )
 }
 
+const DISPLAY_NAME_MAX = 64
+
 function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
   const { me, patchMe } = useSession()
   const toast = useToast()
   const [display, setDisplay] = useState(me?.display_name ?? '')
   const [busy, setBusy] = useState(false)
   const dirty = display !== (me?.display_name ?? '')
+  const tooLong = [...display.trim()].length > DISPLAY_NAME_MAX
   useEffect(() => onDirty(dirty), [dirty, onDirty])
   useEffect(() => () => onDirty(false), [onDirty])
   const save = async (e: FormEvent) => {
     e.preventDefault()
     if (busy || !dirty) return
+    if (tooLong) {
+      toast(t('error.display_name_too_long'), true)
+      return
+    }
     setBusy(true)
     try {
       const gen = authGen()
@@ -3545,11 +3742,20 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
         <div className="setting-label">
           <label htmlFor="s-display">{t('settings.displayName')}</label>
           <span className="hint" id="s-display-hint">{t('settings.username', { name: me?.username ?? '' })}</span>
+          {tooLong && <span className="field-err" id="s-display-err" role="alert">{t('error.display_name_too_long')}</span>}
         </div>
       </div>
       <div className="setting-control">
-        <input id="s-display" className="input" aria-describedby="s-display-hint" value={display} onChange={(e) => setDisplay(e.target.value)} />
-        {dirty && <button className="btn" disabled={busy}>{t('common.save')}</button>}
+        <input
+          id="s-display"
+          className="input"
+          maxLength={DISPLAY_NAME_MAX}
+          aria-describedby={tooLong ? 's-display-hint s-display-err' : 's-display-hint'}
+          aria-invalid={tooLong || undefined}
+          value={display}
+          onChange={(e) => setDisplay(e.target.value)}
+        />
+        {dirty && <button className="btn" disabled={busy || tooLong}>{t('common.save')}</button>}
       </div>
     </form>
   )
@@ -3652,6 +3858,24 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
   const [mismatch, setMismatch] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [activeTokenCount, setActiveTokenCount] = useState<number | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    api<PersonalAccessToken[]>('GET', '/api/me/tokens')
+      .then((list) => {
+        if (!cancelled) setActiveTokenCount(countActiveTokens(list))
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  const revokeNote =
+    activeTokenCount === 1
+      ? t('settings.passwordRevokeNoteCountOne')
+      : activeTokenCount !== null && activeTokenCount > 1
+        ? t('settings.passwordRevokeNoteCount', { n: activeTokenCount })
+        : t('settings.passwordRevokeNote')
   const close = () => !busy && onClose()
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -3667,7 +3891,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
     setError('')
     try {
       await api('POST', '/api/me/password', { current: cur, next })
-      toast(t('settings.passwordChanged'))
+      toast(t(activeTokenCount === 0 ? 'settings.passwordChanged' : 'settings.passwordChangedWithTokens'))
       setBusy(false)
       onClose()
     } catch (err) {
@@ -3687,6 +3911,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
         <Field label={t('settings.againPassword')} htmlFor="s-again" error={mismatch ? t('settings.passwordMismatch') : undefined}>
           <input id="s-again" className="input" type="password" autoComplete="new-password" value={again} onChange={(e) => (setAgain(e.target.value), setMismatch(false))} required aria-invalid={mismatch} />
         </Field>
+        <p className="hint pw-revoke-note" role="note">{revokeNote}</p>
         {error && <p className="err" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>{t('common.cancel')}</button>

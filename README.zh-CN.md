@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md sha256:74851d43e236 -->
+<!-- i18n-source: README.md sha256:a1ffe012f4dd -->
 <p align="center">
   <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：蓝色方块上的终端提示符">
 </p>
@@ -127,7 +127,7 @@ volumes:
 
 ## 配置
 
-启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。其余部署选项——包括网络允许/拒绝列表（`CORRAL_ALLOWED_NETWORKS`）、OIDC 单点登录（`CORRAL_OIDC_*`）、端口转发域名（`CORRAL_FORWARD_DOMAIN`）、辅助模型（`CORRAL_AUX_LLM_*`）与服务端语音识别（`CORRAL_SPEECH_*`）——均可通过环境变量或**管理 → 系统设置**配置（环境变量优先级更高，并会锁定界面中的对应设置项）。
+启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。其余部署选项——包括网络允许/拒绝列表（`CORRAL_ALLOWED_NETWORKS`）、OIDC 单点登录（`CORRAL_OIDC_*`）、端口转发域名（`CORRAL_FORWARD_DOMAIN`）、辅助模型（`CORRAL_AUX_LLM_*`）与服务端语音识别（`CORRAL_SPEECH_*`）——均可通过环境变量或**设置 → 系统设置**配置（环境变量优先级更高，并会锁定界面中的对应设置项）。
 
 完整说明见[配置参考](docs/zh-CN/configuration.md)。
 

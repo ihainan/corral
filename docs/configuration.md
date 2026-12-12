@@ -2,7 +2,7 @@
 
 # Configuration
 
-This document lists every runtime environment variable read by Corral, including default values, validation rules, and whether setting a variable locks the corresponding entry under **Admin → System Settings**.
+This document lists every runtime environment variable read by Corral, including default values, validation rules, and whether setting a variable locks the corresponding entry under **Settings → System Settings**.
 
 Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) are required to start the gateway.
 
@@ -11,7 +11,7 @@ Only `CORRAL_PUBLIC_URL` and `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) a
 Corral resolves configurable runtime settings in strict precedence order:
 
 1. **Environment variable** (`env`) — highest priority.
-2. **Database override** (`db`) — saved by an administrator under **Admin → System Settings** (stored in the `system_settings` table, and in the vault-encrypted `system_secrets` table for API keys).
+2. **Database override** (`db`) — saved by an administrator under **Settings → System Settings** (stored in the `system_settings` table, and in the vault-encrypted `system_secrets` table for API keys).
 3. **Built-in default** (`default`) — fallback when neither an environment variable nor a database override is present.
 
 When an environment variable mapped to a System Settings entry is set to a non-empty value at startup, Corral marks that setting as locked (`env_override`):
@@ -151,7 +151,7 @@ Users can also enable **Hide details in notifications** under **Settings → Not
 
 ### Webhook Allowlist Scope and Limitations
 
-`CORRAL_WEBHOOK_PREFIXES` matches each webhook request URL by scheme, host (including explicit port), and whole-segment path prefix (with HTTP redirects disabled), and full prefixes are exposed only to administrators in **Admin → System Settings** (regular users see only origin-level `scheme://host[:port]` scope). Note the following limitations:
+`CORRAL_WEBHOOK_PREFIXES` matches each webhook request URL by scheme, host (including explicit port), and whole-segment path prefix (with HTTP redirects disabled), and full prefixes are exposed only to administrators in **Settings → System Settings** (regular users see only origin-level `scheme://host[:port]` scope). Note the following limitations:
 
 - **No DNS / resolved-IP validation**: Allowlist checks inspect the URL's hostname and path prefix only and do not validate DNS resolution results or resolved IP addresses (such as loopback, private, link-local, or DNS-rebinding targets).
 - **Path-normalization assumptions**: Path-prefix matching rejects `.` / `..` segments and compares escaped paths on whole segments, assuming reverse proxies and upstream receivers normalize paths identically.
@@ -164,7 +164,7 @@ Users can also enable **Hide details in notifications** under **Settings → Not
 |---|---|---|---|
 | `CORRAL_CORRALD_DIR` | `corrald/` beside the `corral` executable (`/usr/local/share/corral/corrald` in container image) | Directory containing `linux-amd64/corrald` and `linux-arm64/corrald` (and optionally `manifest.json`). If missing or unreadable, `corrald` installation is unavailable and Corral uses SSH exec and SFTP directly. | No |
 | `CORRAL_GATEWAY_ID` | Hostname of `CORRAL_PUBLIC_URL` | Stable gateway identifier written into per-host `corrald` authorization bindings. Set explicitly if the gateway's public hostname may change while keeping existing host authorizations. | No |
-| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` or `off`/`false`/`0`. Administrator kill-switch controlling whether installing or using `corrald` is permitted across all hosts. Setting any non-empty value locks the **Host Helper (`corrald`)** toggle in Admin → System Settings. | Yes (`corrald_enabled`, inverted) |
+| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` or `off`/`false`/`0`. Administrator kill-switch controlling whether installing or using `corrald` is permitted across all hosts. Setting any non-empty value locks the **Host Helper (`corrald`)** toggle in **Settings → System Settings**. | Yes (`corrald_enabled`, inverted) |
 
 ## Bundled `herdr` Installer
 

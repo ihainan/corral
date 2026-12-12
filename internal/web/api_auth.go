@@ -266,7 +266,7 @@ func (s *Server) apiUpdateMe(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(b.DisplayName)
 	if len([]rune(name)) > 64 {
-		writeError(w, http.StatusBadRequest, "invalid", "display name is too long")
+		writeError(w, http.StatusBadRequest, "display_name_too_long", "display name is too long")
 		return
 	}
 	u := currentUser(r)
@@ -1000,7 +1000,7 @@ func (s *Server) apiAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(b.DisplayName)
 	if len([]rune(name)) > 64 {
-		writeError(w, http.StatusBadRequest, "invalid", "display name is too long")
+		writeError(w, http.StatusBadRequest, "display_name_too_long", "display name is too long")
 		return
 	}
 	mustChange := b.MustChange == nil || *b.MustChange

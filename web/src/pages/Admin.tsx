@@ -14,6 +14,8 @@ import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToa
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
+import { isPlainPrimaryClick } from '../linkPolicy'
+import { isDesktopSettings, openSettingsModal } from './Settings'
 import { AdminUserDetailPage, DeleteUserDialog, UserDetailAside } from './AdminPhase2'
 import { AdminSystemSettingsPage } from './AdminSystemSettings'
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
@@ -90,7 +92,16 @@ function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
           </p>
         </div>
         <div className="admin-policy-actions">
-          <AppLink className="btn admin-policy-jump" href="/admin/settings#features">
+          <AppLink
+            className="btn admin-policy-jump"
+            href="/admin/settings#features"
+            onClick={(e) => {
+              if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+                e.preventDefault()
+                openSettingsModal('sysconf', 'features')
+              }
+            }}
+          >
             <span>{t('admin.corrald.openSettings')}</span>
             <ChevronRight size={15} aria-hidden="true" />
           </AppLink>
@@ -121,7 +132,16 @@ function SecurityPolicyMovedLink({ desk }: { desk?: boolean }) {
       aria-label={t('admin.security.title')}
     >
       <div className="admin-policy-moved-row">
-        <AppLink className="admin-policy-moved-link" href="/admin/settings#security">
+        <AppLink
+          className="admin-policy-moved-link"
+          href="/admin/settings#security"
+          onClick={(e) => {
+            if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+              e.preventDefault()
+              openSettingsModal('sysconf', 'security')
+            }
+          }}
+        >
           <Shield size={16} aria-hidden="true" />
           <span className="admin-policy-moved-text">{t('admin.security.movedNotice')}</span>
           <ChevronRight size={15} className="chev" aria-hidden="true" />

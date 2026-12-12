@@ -1,9 +1,9 @@
-<!-- i18n-source: docs/configuration.md sha256:2d21f8ed6694 -->
+<!-- i18n-source: docs/configuration.md sha256:a420fc7249b7 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
 
-本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**管理 → 系统设置**中的对应配置项。
+本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**设置 → 系统设置**中的对应配置项。
 
 启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。
 
@@ -12,7 +12,7 @@
 Corral 按严格优先级解析可配置的运行时选项：
 
 1. **环境变量**（`env`）——最高优先级。
-2. **数据库覆盖值**（`db`）——由管理员在**管理 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
+2. **数据库覆盖值**（`db`）——由管理员在**设置 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
 3. **内置默认值**（`default`）——既无环境变量也无数据库覆盖值时的回退值。
 
 当映射到系统设置项的环境变量在启动时被设为非空值时，Corral 会将该项标记为已锁定（`env_override`）：
@@ -152,7 +152,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 ### Webhook 允许列表的作用范围与限制
 
-`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**管理 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
+`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**设置 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
 
 - **不做 DNS / 解析 IP 校验**：允许列表仅检查 URL 的主机名与路径前缀，不校验 DNS 解析结果或解析后的 IP 地址（例如回环地址、内网地址、链路本地地址或 DNS 重绑定目标）。
 - **路径归一化假设**：路径前缀匹配拒绝 `.` / `..` 路径段，并按完整路径段比对转义后的路径，前提是反向代理与上游接收方对路径执行一致的归一化处理。
@@ -165,7 +165,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 |---|---|---|---|
 | `CORRAL_CORRALD_DIR` | `corral` 可执行文件同级 `corrald/` 目录（容器镜像中为 `/usr/local/share/corral/corrald`） | 存放 `linux-amd64/corrald` 与 `linux-arm64/corrald`（及可选 `manifest.json`）的目录。若缺失或不可读，则无法安装 `corrald`，Corral 直接使用 SSH exec 与 SFTP。 | 否 |
 | `CORRAL_GATEWAY_ID` | `CORRAL_PUBLIC_URL` 的主机名 | 写入各主机 `corrald` 授权绑定的稳定网关标识。若网关公网主机名日后可能变更且希望保留现有主机授权，建议显式设置此项。 | 否 |
-| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**管理 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
+| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**设置 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
 
 ## 内置 `herdr` 安装器
 

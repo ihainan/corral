@@ -8,10 +8,24 @@ export type SettingsCatId =
   | 'touch'
   | 'account'
   | 'subscriptions'
+  | 'sysconf'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries' | 'keybar' | 'tokens'
+export type SystemSettingsSubId = 'aux_llm' | 'speech' | 'storage' | 'sessions' | 'security' | 'features'
 
-export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
+export type SettingsSubId =
+  | 'shortcuts'
+  | 'advanced'
+  | 'about'
+  | 'sidebar'
+  | 'speech'
+  | 'translate'
+  | 'webhook'
+  | 'deliveries'
+  | 'keybar'
+  | 'tokens'
+  | SystemSettingsSubId
+
+export type SettingsLinkId = 'recordings' | 'users' | 'audit'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
 export type SettingsIconKey =
   | 'sliders'
@@ -28,10 +42,11 @@ export type SettingsIconKey =
 
 export interface SettingsCatDef {
   id: SettingsCatId
-  group: Exclude<SettingsGroupId, 'admin'>
+  group: SettingsGroupId
   labelKey: I18nKey
   keywords: string
   iconKey: SettingsIconKey
+  requiresAdmin?: boolean
 }
 
 export interface SettingsSubDef {
@@ -173,6 +188,14 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     keywords: 'subscriptions quota usage limit plan claude codex antigravity gemini weekly five hour reset 订阅 额度 用量 套餐 重置',
     iconKey: 'gauge',
   },
+  {
+    id: 'sysconf',
+    group: 'admin',
+    labelKey: 'nav.systemSettings',
+    keywords: 'admin administration system settings config server upload recording timeout language code-server corrald aux llm speech security policy totp 2fa webhook 管理 系统设置 系统 配置 服务端 上传 录像 超时 语言 辅助模型 语音 安全策略 两步验证',
+    iconKey: 'serverCog',
+    requiresAdmin: true,
+  },
 ]
 
 export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
@@ -248,6 +271,42 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     labelKey: 'settings.sub.tokens',
     keywords: 'token personal access token pat api v1 cli corralctl bearer script revoke 访问令牌 个人访问令牌 令牌 脚本 吊销',
   },
+  {
+    cat: 'sysconf',
+    id: 'aux_llm',
+    labelKey: 'admin.sysSettings.group.aux_llm',
+    keywords: 'aux llm model api key base url thinking translate summarize rate limit rpm daily chars 辅助模型 模型 密钥 接口 地址 思考 翻译 总结 频率 限流 额度',
+  },
+  {
+    cat: 'sysconf',
+    id: 'speech',
+    labelKey: 'admin.sysSettings.group.speech',
+    keywords: 'speech voice asr stt bailian openai groq siliconflow api key daily minutes 语音 输入 识别 百炼 密钥 每日 时长',
+  },
+  {
+    cat: 'sysconf',
+    id: 'storage',
+    labelKey: 'admin.sysSettings.group.storage',
+    keywords: 'storage recording cast retention days max mb upload file size 存储 录像 会话录像 保留天数 大小 上限 上传 文件',
+  },
+  {
+    cat: 'sysconf',
+    id: 'sessions',
+    labelKey: 'admin.sysSettings.group.sessions',
+    keywords: 'sessions connection ssh max sessions detach timeout idle 会话 连接 单用户 单主机 超时 保留时长',
+  },
+  {
+    cat: 'sysconf',
+    id: 'security',
+    labelKey: 'admin.sysSettings.group.security',
+    keywords: 'security login idle timeout max age personal access tokens pat 2fa totp mfa saved password 安全 登录 空闲 超时 有效期 个人访问令牌 强制两步验证 禁止保存主机密码',
+  },
+  {
+    cat: 'sysconf',
+    id: 'features',
+    labelKey: 'admin.sysSettings.group.features',
+    keywords: 'features defaults code-server vscode corrald helper daemon default language webhook prefixes 功能 默认项 网页代码编辑器 辅助进程 默认界面语言 回调 前缀',
+  },
 ]
 
 export const SETTINGS_ITEMS: SettingsItemDef[] = [
@@ -315,6 +374,32 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
 
   // Subscriptions
   { id: 'subscriptions', cat: 'subscriptions', labelKey: 'settings.cat.subscriptions', keywords: 'subscriptions quota usage plan claude codex antigravity gemini 订阅 额度 用量 套餐' },
+
+  // System Settings (Admin)
+  { id: 'aux_llm_conn', cat: 'sysconf', sub: 'aux_llm', labelKey: 'admin.sysSettings.auxConn.label', keywords: 'aux llm model connection api key base url openai deepseek 辅助模型 模型 接口 连接 密钥 地址' },
+  { id: 'aux_llm_allow_user', cat: 'sysconf', sub: 'aux_llm', labelKey: 'admin.sysSettings.item.aux_llm_allow_user.label', keywords: 'aux llm allow user own api key 辅助模型 允许用户 自定义 模型 密钥' },
+  { id: 'aux_llm_thought_defaults', cat: 'sysconf', sub: 'aux_llm', labelKey: 'admin.sysSettings.auxDefaults.label', keywords: 'thinking thought translate summarize default new user 思考 翻译 总结 新用户 默认' },
+  { id: 'aux_llm_rate_limit_rpm', cat: 'sysconf', sub: 'aux_llm', labelKey: 'admin.sysSettings.item.aux_llm_rate_limit_rpm.label', keywords: 'aux llm rate limit rpm requests per minute 辅助模型 频率 上限 限流' },
+  { id: 'aux_llm_daily_chars', cat: 'sysconf', sub: 'aux_llm', labelKey: 'admin.sysSettings.item.aux_llm_daily_chars.label', keywords: 'aux llm daily chars quota limit 辅助模型 每日 字符 额度 上限' },
+  { id: 'speech_conn', cat: 'sysconf', sub: 'speech', labelKey: 'admin.sysSettings.speechConn.label', keywords: 'speech voice asr stt connection bailian api key model 语音 识别 接口 连接 百炼 密钥 模型' },
+  { id: 'speech_allow_user', cat: 'sysconf', sub: 'speech', labelKey: 'admin.sysSettings.item.speech_allow_user.label', keywords: 'speech allow user own api key 语音 允许用户 自定义 密钥' },
+  { id: 'speech_daily_minutes', cat: 'sysconf', sub: 'speech', labelKey: 'admin.sysSettings.item.speech_daily_minutes.label', keywords: 'speech daily minutes quota limit 语音 每日 时长 分钟 上限' },
+  { id: 'recording', cat: 'sysconf', sub: 'storage', labelKey: 'admin.sysSettings.item.recording.label', keywords: 'session recording enable cast asciicast unencrypted 启用会话录像 会话录像 录像 录制 明文' },
+  { id: 'recording_days', cat: 'sysconf', sub: 'storage', labelKey: 'admin.sysSettings.item.recording_days.label', keywords: 'recording retention days cleanup 录像保留天数 录像 保留 天数 清理' },
+  { id: 'recording_max_mb', cat: 'sysconf', sub: 'storage', labelKey: 'admin.sysSettings.item.recording_max_mb.label', keywords: 'recording max mb size limit 单个录像大小上限 录像 大小 上限' },
+  { id: 'upload_max_mb', cat: 'sysconf', sub: 'storage', labelKey: 'admin.sysSettings.item.upload_max_mb.label', keywords: 'upload max mb file size limit 上传文件大小上限 上传 文件 大小' },
+  { id: 'max_sessions_per_user', cat: 'sysconf', sub: 'sessions', labelKey: 'admin.sysSettings.item.max_sessions_per_user.label', keywords: 'max sessions per user limit 单用户最大同时会话数 会话 上限' },
+  { id: 'ssh_max_sessions', cat: 'sysconf', sub: 'sessions', labelKey: 'admin.sysSettings.item.ssh_max_sessions.label', keywords: 'ssh max sessions per host sshd 单主机最大 SSH 会话数' },
+  { id: 'detach_timeout', cat: 'sysconf', sub: 'sessions', labelKey: 'admin.sysSettings.item.detach_timeout.label', keywords: 'detach timeout session keep idle close 关闭页面后会话保留时长 会话 保留 超时' },
+  { id: 'login_idle_timeout', cat: 'sysconf', sub: 'security', labelKey: 'admin.sysSettings.item.login_idle_timeout.label', keywords: 'login idle timeout session expire 登录空闲超时 登录 超时' },
+  { id: 'login_max_age', cat: 'sysconf', sub: 'security', labelKey: 'admin.sysSettings.item.login_max_age.label', keywords: 'login max age lifetime 登录最长有效期 登录 有效期' },
+  { id: 'personal_access_tokens', cat: 'sysconf', sub: 'security', labelKey: 'admin.sysSettings.item.personal_access_tokens.label', keywords: 'personal access tokens pat api cli 允许个人访问令牌 个人访问令牌 令牌' },
+  { id: 'security_require_totp', cat: 'sysconf', sub: 'security', labelKey: 'admin.security.requireTotp', keywords: 'require two step 2fa totp mfa security policy 强制两步验证 两步验证 安全策略' },
+  { id: 'security_forbid_saved_password', cat: 'sysconf', sub: 'security', labelKey: 'admin.security.forbidPw', keywords: 'forbid saved host passwords ssh key security policy 禁止保存主机密码 主机密码 安全策略' },
+  { id: 'code_server', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.code_server.label', keywords: 'code-server vscode editor web 网页代码编辑器 编辑器' },
+  { id: 'corrald_enabled', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.corrald_enabled.label', keywords: 'corrald helper daemon toggle 辅助进程总开关 辅助进程' },
+  { id: 'default_language', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.default_language.label', keywords: 'default language ui zh en 默认界面语言 语言' },
+  { id: 'webhook_prefixes', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.webhook_prefixes.label', keywords: 'webhook prefixes bark dingtalk wecom feishu telegram ntfy slack discord 允许的地址前缀 回调 推送 前缀' },
 ]
 
 export const SETTINGS_LINKS: SettingsLinkDef[] = [
@@ -345,21 +430,26 @@ export const SETTINGS_LINKS: SettingsLinkDef[] = [
     iconKey: 'scroll',
     requiresAdmin: true,
   },
-  {
-    id: 'sysconf',
-    group: 'admin',
-    href: '/admin/settings',
-    labelKey: 'nav.systemSettings',
-    keywords: 'admin administration system settings config server upload recording timeout language code-server corrald 管理 系统设置 系统 配置 服务端 上传 录像 超时 语言',
-    iconKey: 'serverCog',
-    requiresAdmin: true,
-  },
 ]
 
 const CAT_IDS = new Set<string>(SETTINGS_CATS.map((c) => c.id))
+const SYS_SUB_IDS = new Set<string>(['aux_llm', 'speech', 'storage', 'sessions', 'security', 'features'])
 
 export function isSettingsCatId(v: string | null | undefined): v is SettingsCatId {
   return !!v && CAT_IDS.has(v)
+}
+
+export function isSystemSettingsSubId(v: string | null | undefined): v is SystemSettingsSubId {
+  return !!v && SYS_SUB_IDS.has(v)
+}
+
+export function parseLegacyAdminSettingsHash(hash: string): SystemSettingsSubId | null {
+  const raw = hash.replace(/^#/, '').replace(/^sys-(?:section|group)-/, '')
+  return isSystemSettingsSubId(raw) ? raw : null
+}
+
+export function visibleSettingsCats(opts: { isAdmin: boolean }): SettingsCatDef[] {
+  return SETTINGS_CATS.filter((c) => !c.requiresAdmin || opts.isAdmin)
 }
 
 export function getCatDef(cat: SettingsCatId): SettingsCatDef {
@@ -396,6 +486,7 @@ export interface FullPageSettingsSection {
   id: 'admin' | 'more'
   labelKey: I18nKey
   links: SettingsLinkDef[]
+  cats: SettingsCatDef[]
 }
 
 // Sections shown on full-page /settings home (phones and touch tablets) at the
@@ -407,13 +498,14 @@ export function fullPageSettingsSections(opts: {
 }): FullPageSettingsSection[] {
   const visible = visibleSettingsLinks(opts)
   const adminLinks = visible.filter((l) => l.group === 'admin')
+  const adminCats = visibleSettingsCats(opts).filter((c) => c.group === 'admin')
   const moreLinks = visible.filter((l) => l.id === 'recordings')
   const sections: FullPageSettingsSection[] = []
-  if (adminLinks.length > 0) {
-    sections.push({ id: 'admin', labelKey: 'settings.group.admin', links: adminLinks })
+  if (adminLinks.length > 0 || adminCats.length > 0) {
+    sections.push({ id: 'admin', labelKey: 'settings.group.admin', links: adminLinks, cats: adminCats })
   }
   if (moreLinks.length > 0) {
-    sections.push({ id: 'more', labelKey: 'settings.more', links: moreLinks })
+    sections.push({ id: 'more', labelKey: 'settings.more', links: moreLinks, cats: [] })
   }
   return sections
 }
@@ -436,12 +528,14 @@ export function filterSettingsNav(opts: {
   items: SettingsItemDef[]
 } {
   const q = opts.query.trim().toLowerCase()
+  const visibleCats = visibleSettingsCats(opts)
+  const visibleCatIds = new Set<SettingsCatId>(visibleCats.map((c) => c.id))
   const visibleLinks = visibleSettingsLinks(opts)
   const groupLabel = new Map<SettingsGroupId, string>(
     SETTINGS_GROUPS.map((g) => [g.id, t(g.labelKey).toLowerCase()]),
   )
   const catLabel = new Map<SettingsCatId, string>(
-    SETTINGS_CATS.map((c) => [c.id, t(c.labelKey).toLowerCase()]),
+    visibleCats.map((c) => [c.id, t(c.labelKey).toLowerCase()]),
   )
   const matches = (group: SettingsGroupId, labelKey: I18nKey, keywords: string) => {
     if (!q) return true
@@ -454,6 +548,7 @@ export function filterSettingsNav(opts: {
 
   const items = q
     ? SETTINGS_ITEMS.filter((item) => {
+        if (!visibleCatIds.has(item.cat)) return false
         if (!isSettingItemVisible(item.id, opts.visibility)) return false
         const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
         return (
@@ -466,7 +561,7 @@ export function filterSettingsNav(opts: {
     : []
 
   const matchedItemCats = new Set<SettingsCatId>(items.map((it) => it.cat))
-  const cats = SETTINGS_CATS.filter(
+  const cats = visibleCats.filter(
     (c) => matches(c.group, c.labelKey, c.keywords) || matchedItemCats.has(c.id),
   )
   // Categories that matched via category-level keywords even though no

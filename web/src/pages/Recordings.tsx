@@ -16,6 +16,7 @@ import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../com
 import { local } from '../storage'
 import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
 import { byDay, clockText, durationText, spanFrom, type DaySpan } from './pageText'
+import { openSettingsModal } from './Settings'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
 
@@ -317,7 +318,26 @@ export function RecordingsPage() {
               <button type="button" className="link-btn" onClick={() => narrow(NO_FILTER)}>{t('common.clearFilters')}</button>
             </p>
           ) : list.recordings.length === 0 ? (
-            <EmptyState icon={<Film size={20} strokeWidth={1.75} />} title={t('rec.empty')} />
+            <EmptyState
+              icon={<Film size={20} strokeWidth={1.75} />}
+              title={t('rec.empty')}
+              body={
+                list.enabled
+                  ? t('rec.emptyOnBody')
+                  : admin
+                    ? t('rec.emptyOffAdminBody')
+                    : t('rec.emptyOffMemberBody')
+              }
+              action={
+                list.enabled ? (
+                  <AppLink className="btn btn-primary" href="/">{t('rec.emptyOpenHosts')}</AppLink>
+                ) : admin ? (
+                  <button type="button" className="btn btn-primary" onClick={() => openSettingsModal('sysconf', 'storage')}>
+                    {t('rec.emptyOpenSettings')}
+                  </button>
+                ) : undefined
+              }
+            />
           ) : null}
         </div>
         {!failed && flat.length > 0 && (
@@ -466,7 +486,26 @@ export function RecordingsPage() {
           <button type="button" className="link-btn" onClick={() => narrow(NO_FILTER)}>{t('common.clearFilters')}</button>
         </p>
       ) : list.recordings.length === 0 ? (
-        <EmptyState icon={<Film size={20} strokeWidth={1.75} />} title={t('rec.empty')} />
+        <EmptyState
+          icon={<Film size={20} strokeWidth={1.75} />}
+          title={t('rec.empty')}
+          body={
+            list.enabled
+              ? t('rec.emptyOnBody')
+              : admin
+                ? t('rec.emptyOffAdminBody')
+                : t('rec.emptyOffMemberBody')
+          }
+          action={
+            list.enabled ? (
+              <AppLink className="btn btn-primary" href="/">{t('rec.emptyOpenHosts')}</AppLink>
+            ) : admin ? (
+              <button type="button" className="btn btn-primary" onClick={() => openSettingsModal('sysconf', 'storage')}>
+                {t('rec.emptyOpenSettings')}
+              </button>
+            ) : undefined
+          }
+        />
       ) : (
         byDay(list.recordings, (r) => r.started_at).map((g) => (
         <section className="day-group" key={g.key} aria-label={g.heading}>
