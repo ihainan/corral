@@ -13,13 +13,16 @@ import {
   formatCooldownShort,
   formatCreditsAmount,
   formatForecastSummary,
+  formatRefreshAllSummary,
   formatRefreshWaitButton,
   formatResetCountdown,
   hasRefreshingSubscriptions,
   isSubscriptionStale,
   isSubscriptionUnfetched,
+  mergeSubscriptionItems,
   providerDisplayName,
   providerIconProgram,
+  quotaWindowCapturedAt,
   refreshableSubscriptions,
   refreshCooldownRemaining,
   scopedAllowancePct,
@@ -28,6 +31,7 @@ import {
   subscriptionBackgroundErrorKey,
   subscriptionCreditsState,
   subscriptionHostsSummary,
+  subscriptionItemKey,
   subscriptionPrimaryHost,
   subscriptionRefreshButtonState,
   subscriptionRefreshErrorKey,
@@ -51,19 +55,25 @@ function WindowRow({
   label,
   kind,
   win,
+  capturedAt,
   nowSec,
   stale,
 }: {
   label: string
   kind: ForecastWindowKind
   win: SubQuotaWindow
+  capturedAt: number
   nowSec: number
   stale: boolean
 }) {
   const lang = getLang()
   const st = subscriptionWindowState(win, nowSec, stale)
+  const rawUsed = Number.isFinite(win.used) ? Math.max(0, Math.min(100, win.used)) : 0
   const mode = subscriptionWindowDetailMode(win.resets_at, nowSec, stale)
-  const fc = subscriptionWindowForecast(kind, win.used, win.resets_at, nowSec, stale)
+  const fc = subscriptionWindowForecast(kind, win.used, win.resets_at, capturedAt, nowSec, stale, {
+    startsAt: win.starts_at,
+    durationSec: win.duration_sec,
+  })
   const tone = effectiveWindowTone(st.tone, fc)
   const resetAtText = mode === 'countdown' && win.resets_at > 0 ? formatDateTime(win.resets_at * 1000) : ''
   const countdown = mode === 'countdown' ? formatResetCountdown(win.resets_at, nowSec, lang) : ''
@@ -85,18 +95,19 @@ function WindowRow({
     fullTitle = t('subs.windowUsedNoReset', { n: st.usedPct })
   }
   const toneCls = tone ? ` is-${tone}` : ''
-  const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > st.usedPct
+  const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > rawUsed
   const forecastText = formatForecastSummary(fc, nowSec, lang)
+  const secondaryNote = mode === 'expired' ? t('subs.windowExpiredNote', { n: st.usedPct }) : null
   return (
     <div className="subs-win">
       <div className="subs-win-row">
         <span className="subs-win-name">{label}</span>
         <div className={'subs-bar' + toneCls} aria-hidden="true">
-          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : st.usedPct}%` }} />
+          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : rawUsed}%` }} />
           {showProj && (
             <span
               className="subs-bar-proj"
-              style={{ left: `${st.usedPct}%`, width: `${Math.max(0, fc.barEndPct! - st.usedPct)}%` }}
+              style={{ left: `${rawUsed}%`, width: `${Math.max(0, fc.barEndPct! - rawUsed)}%` }}
             />
           )}
         </div>
@@ -104,16 +115,28 @@ function WindowRow({
           {detail}
         </span>
       </div>
+      {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
       {forecastText && <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')}>{forecastText}</div>}
     </div>
   )
 }
 
-function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit; nowSec: number; stale: boolean }) {
+function ScopedWindowRow({
+  entry,
+  capturedAt,
+  nowSec,
+  stale,
+}: {
+  entry: SubQuotaScopedLimit
+  capturedAt: number
+  nowSec: number
+  stale: boolean
+}) {
   const lang = getLang()
   const st = subscriptionWindowState(entry, nowSec, stale)
+  const rawUsed = Number.isFinite(entry.used) ? Math.max(0, Math.min(100, entry.used)) : 0
   const mode = subscriptionWindowDetailMode(entry.resets_at, nowSec, stale)
-  const fc = subscriptionWindowForecast('weekly', entry.used, entry.resets_at, nowSec, stale)
+  const fc = subscriptionWindowForecast('weekly', entry.used, entry.resets_at, capturedAt, nowSec, stale)
   const tone = effectiveWindowTone(st.tone, fc)
   const cap = scopedAllowancePct(entry)
   const resetAtText = mode === 'countdown' && entry.resets_at > 0 ? formatDateTime(entry.resets_at * 1000) : ''
@@ -138,8 +161,12 @@ function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit;
     fullTitle = cap !== undefined ? t('subs.scopedUsedNoReset', { n: st.usedPct, cap }) : t('subs.windowUsedNoReset', { n: st.usedPct })
   }
   const toneCls = tone ? ` is-${tone}` : ''
-  const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > st.usedPct
+  const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > rawUsed
   const forecastText = formatForecastSummary(fc, nowSec, lang)
+  const noteParts: string[] = []
+  if (cap !== undefined) noteParts.push(t('subs.scopedCapNote', { cap }))
+  if (mode === 'expired') noteParts.push(t('subs.windowExpiredNote', { n: st.usedPct }))
+  const secondaryNote = noteParts.length > 0 ? noteParts.join(' · ') : null
   return (
     <div className="subs-win is-scoped">
       <div className="subs-win-row">
@@ -147,11 +174,11 @@ function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit;
           {entry.name}
         </span>
         <div className={'subs-bar is-scoped' + toneCls} aria-hidden="true">
-          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : st.usedPct}%` }} />
+          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : rawUsed}%` }} />
           {showProj && (
             <span
               className="subs-bar-proj"
-              style={{ left: `${st.usedPct}%`, width: `${Math.max(0, fc.barEndPct! - st.usedPct)}%` }}
+              style={{ left: `${rawUsed}%`, width: `${Math.max(0, fc.barEndPct! - rawUsed)}%` }}
             />
           )}
         </div>
@@ -159,6 +186,7 @@ function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit;
           {detail}
         </span>
       </div>
+      {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
       {forecastText && <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')}>{forecastText}</div>}
     </div>
   )
@@ -190,6 +218,7 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
     fullTitle = t('subs.creditsUsedNoReset', { amt })
   }
   const toneCls = st.tone ? ` is-${st.tone}` : ''
+  const secondaryNote = mode === 'expired' ? t('subs.creditsExpiredNote', { amt }) : null
   return (
     <div className="subs-win">
       <div className="subs-win-row">
@@ -201,6 +230,7 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
           {detail}
         </span>
       </div>
+      {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
     </div>
   )
 }
@@ -356,10 +386,24 @@ export function SubscriptionCard({
             <div key={g.name} className="subs-group">
               <div className="subs-group-name">{g.name}</div>
               {g.five_hour && (
-                <WindowRow label={t('quota.fiveHour')} kind="five_hour" win={g.five_hour} nowSec={nowSec} stale={stale} />
+                <WindowRow
+                  label={t('quota.fiveHour')}
+                  kind="five_hour"
+                  win={g.five_hour}
+                  capturedAt={quotaWindowCapturedAt(g.five_hour.at, item.updated_at)}
+                  nowSec={nowSec}
+                  stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.five_hour.at, item.updated_at), nowSec)}
+                />
               )}
               {g.weekly && (
-                <WindowRow label={t('quota.weekly')} kind="weekly" win={g.weekly} nowSec={nowSec} stale={stale} />
+                <WindowRow
+                  label={t('quota.weekly')}
+                  kind="weekly"
+                  win={g.weekly}
+                  capturedAt={quotaWindowCapturedAt(g.weekly.at, item.updated_at)}
+                  nowSec={nowSec}
+                  stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.weekly.at, item.updated_at), nowSec)}
+                />
               )}
             </div>
           ))
@@ -370,20 +414,42 @@ export function SubscriptionCard({
                 label={t('quota.fiveHour')}
                 kind="five_hour"
                 win={item.quota.five_hour}
+                capturedAt={quotaWindowCapturedAt(item.quota.five_hour.at, item.updated_at)}
                 nowSec={nowSec}
-                stale={stale}
+                stale={
+                  !unfetched &&
+                  isSubscriptionStale(quotaWindowCapturedAt(item.quota.five_hour.at, item.updated_at), nowSec)
+                }
               />
             )}
             {item.quota.daily && (
-              <WindowRow label={t('subs.windowDaily')} kind="daily" win={item.quota.daily} nowSec={nowSec} stale={stale} />
+              <WindowRow
+                label={t('subs.windowDaily')}
+                kind="daily"
+                win={item.quota.daily}
+                capturedAt={quotaWindowCapturedAt(item.quota.daily.at, item.updated_at)}
+                nowSec={nowSec}
+                stale={
+                  !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.daily.at, item.updated_at), nowSec)
+                }
+              />
             )}
             {item.quota.weekly && (
-              <WindowRow label={t('quota.weekly')} kind="weekly" win={item.quota.weekly} nowSec={nowSec} stale={stale} />
+              <WindowRow
+                label={t('quota.weekly')}
+                kind="weekly"
+                win={item.quota.weekly}
+                capturedAt={quotaWindowCapturedAt(item.quota.weekly.at, item.updated_at)}
+                nowSec={nowSec}
+                stale={
+                  !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.weekly.at, item.updated_at), nowSec)
+                }
+              />
             )}
             {scopedWeekly.length > 0 && (
               <div className="subs-scoped-list">
                 {scopedWeekly.map((s) => (
-                  <ScopedWindowRow key={s.name} entry={s} nowSec={nowSec} stale={stale} />
+                  <ScopedWindowRow key={s.name} entry={s} capturedAt={item.updated_at} nowSec={nowSec} stale={stale} />
                 ))}
               </div>
             )}
@@ -392,8 +458,12 @@ export function SubscriptionCard({
                 label={t('subs.windowMonthly')}
                 kind="monthly"
                 win={item.quota.monthly}
+                capturedAt={quotaWindowCapturedAt(item.quota.monthly.at, item.updated_at)}
                 nowSec={nowSec}
-                stale={stale}
+                stale={
+                  !unfetched &&
+                  isSubscriptionStale(quotaWindowCapturedAt(item.quota.monthly.at, item.updated_at), nowSec)
+                }
               />
             )}
             {item.quota.credits && <CreditsRow credits={item.quota.credits} nowSec={nowSec} stale={stale} />}
@@ -441,6 +511,108 @@ export function SubscriptionCard({
   )
 }
 
+// Module-level refresh coordinator so closing and reopening the Settings modal
+// while a single refresh or "Refresh all" batch is in flight cannot start a
+// second concurrent batch and immediately reflects the active in-progress state.
+interface RefreshLockState {
+  refreshingKey: string
+  refreshingAll: boolean
+}
+
+type RefreshItemEvent =
+  | { kind: 'item'; oldKey: string; item: SubscriptionItem }
+  | { kind: 'cooldown'; key: string; nextRefreshAt: number }
+  | { kind: 'reload' }
+
+type RefreshOutcome = 'updated' | 'unchanged' | 'skipped' | 'failed'
+
+let refreshLockState: RefreshLockState = { refreshingKey: '', refreshingAll: false }
+const refreshLockListeners = new Set<() => void>()
+const refreshEventListeners = new Set<(ev: RefreshItemEvent) => void>()
+const latestItemsByKey = new Map<string, SubscriptionItem>()
+
+function setRefreshLockState(next: Partial<RefreshLockState>) {
+  refreshLockState = { ...refreshLockState, ...next }
+  for (const fn of refreshLockListeners) fn()
+}
+
+function recordLatestItems(list: readonly SubscriptionItem[]) {
+  latestItemsByKey.clear()
+  for (const it of list) {
+    latestItemsByKey.set(subscriptionItemKey(it), it)
+  }
+}
+
+function emitRefreshEvent(ev: RefreshItemEvent) {
+  if (ev.kind === 'item') {
+    const newKey = subscriptionItemKey(ev.item)
+    if (ev.oldKey !== newKey) {
+      latestItemsByKey.delete(ev.oldKey)
+    }
+    const cur = latestItemsByKey.get(newKey)
+    latestItemsByKey.set(newKey, cur ? mergeSubscriptionItems([cur], [ev.item])[0] : ev.item)
+  } else if (ev.kind === 'cooldown') {
+    const cur = latestItemsByKey.get(ev.key)
+    if (cur) {
+      latestItemsByKey.set(ev.key, {
+        ...cur,
+        next_refresh_at: Math.max(cur.next_refresh_at ?? 0, ev.nextRefreshAt),
+      })
+    }
+  }
+  for (const fn of refreshEventListeners) fn(ev)
+}
+
+async function executeRefreshOne(
+  item: SubscriptionItem,
+  { silent, toast }: { silent: boolean; toast: (msg: string, err?: boolean) => void },
+): Promise<RefreshOutcome> {
+  const oldKey = subscriptionItemKey(item)
+  try {
+    const res = await api<SubscriptionRefreshResponse>(
+      'POST',
+      '/api/subscriptions/refresh',
+      {
+        provider: item.provider,
+        account_key: item.account_key,
+      },
+      { timeoutMs: 40000 },
+    )
+    if (res.item.account_key !== item.account_key) {
+      emitRefreshEvent({ kind: 'reload' })
+    } else {
+      emitRefreshEvent({ kind: 'item', oldKey, item: res.item })
+    }
+    if (!silent) {
+      toast(t(subscriptionRefreshResultToastKey(item.provider, res.unchanged)))
+    }
+    return res.unchanged ? 'unchanged' : 'updated'
+  } catch (err) {
+    if (err instanceof ApiError && err.code === 'rate_limited') {
+      const extra = err.extra as { retry_after?: number; next_refresh_at?: number } | undefined
+      if (extra?.next_refresh_at) {
+        emitRefreshEvent({ kind: 'cooldown', key: oldKey, nextRefreshAt: extra.next_refresh_at })
+      }
+      if (!silent) {
+        const wait = formatCooldownShort(extra?.retry_after ?? 60, getLang())
+        toast(t('subs.cooldownWait', { d: wait }), true)
+      }
+      return 'skipped'
+    } else if (err instanceof ApiError) {
+      const key = subscriptionRefreshErrorKey(err.code)
+      if (err.code === 'account_changed') {
+        emitRefreshEvent({ kind: 'reload' })
+      }
+      if (!silent) {
+        toast(key ? t(key) : errorText(err), true)
+      }
+    } else if (!silent) {
+      toast(errorText(err), true)
+    }
+    return 'failed'
+  }
+}
+
 // heading: false on the standalone page, whose page head already names it.
 export function SubscriptionsSection({ heading = true, via }: { heading?: boolean; via?: string } = {}) {
   const toast = useToast()
@@ -448,10 +620,12 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
   const [items, setItems] = useState<SubscriptionItem[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [bgRefreshing, setBgRefreshing] = useState(false)
-  const [refreshingKey, setRefreshingKey] = useState('')
-  const [refreshingAll, setRefreshingAll] = useState(false)
+  const [refreshLock, setRefreshLock] = useState<RefreshLockState>(() => ({ ...refreshLockState }))
   const [openingHostId, setOpeningHostId] = useState<number | null>(null)
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+
+  const refreshingKey = refreshLock.refreshingKey
+  const refreshingAll = refreshLock.refreshingAll
 
   // Local clock tick only: redraws countdowns and relative timestamps with zero
   // network or provider calls.
@@ -467,7 +641,11 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
     setFailed(false)
     try {
       const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
-      setItems(res.items ?? [])
+      setItems((prev) => {
+        const merged = mergeSubscriptionItems(prev, res.items ?? [])
+        recordLatestItems(merged)
+        return merged
+      })
       setBgRefreshing(hasRefreshingSubscriptions(res))
       setNowSec(Math.floor(Date.now() / 1000))
     } catch {
@@ -479,6 +657,47 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
     void load()
   }, [load])
 
+  // Subscribe to module-level refresh lock and item updates across modal reopenings.
+  useEffect(() => {
+    const syncLock = () => setRefreshLock({ ...refreshLockState })
+    const onEvent = (ev: RefreshItemEvent) => {
+      if (ev.kind === 'reload') {
+        void load()
+        return
+      }
+      if (ev.kind === 'item') {
+        setItems((prev) => {
+          if (!prev) return prev
+          const next = prev.map((cur) =>
+            subscriptionItemKey(cur) === ev.oldKey ? mergeSubscriptionItems([cur], [ev.item])[0] : cur,
+          )
+          recordLatestItems(next)
+          return next
+        })
+        setNowSec(Math.floor(Date.now() / 1000))
+        return
+      }
+      setItems((prev) => {
+        if (!prev) return prev
+        const next = prev.map((cur) =>
+          subscriptionItemKey(cur) === ev.key
+            ? { ...cur, next_refresh_at: Math.max(cur.next_refresh_at ?? 0, ev.nextRefreshAt) }
+            : cur,
+        )
+        recordLatestItems(next)
+        return next
+      })
+      setNowSec(Math.floor(Date.now() / 1000))
+    }
+    refreshLockListeners.add(syncLock)
+    refreshEventListeners.add(onEvent)
+    syncLock()
+    return () => {
+      refreshLockListeners.delete(syncLock)
+      refreshEventListeners.delete(onEvent)
+    }
+  }, [load])
+
   // Poll GET /api/subscriptions every 3s while any entry is updating in the
   // background (capped at 40s, paused while hidden, stopped on unmount).
   useEffect(() => {
@@ -488,7 +707,11 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
       onPoll: async () => {
         const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
         const still = hasRefreshingSubscriptions(res)
-        setItems(res.items ?? [])
+        setItems((prev) => {
+          const merged = mergeSubscriptionItems(prev, res.items ?? [])
+          recordLatestItems(merged)
+          return merged
+        })
         setBgRefreshing(still)
         setNowSec(Math.floor(Date.now() / 1000))
         return still
@@ -520,110 +743,50 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
     }
   }
 
-  const refreshOne = async (
-    item: SubscriptionItem,
-    { silent }: { silent: boolean },
-  ): Promise<'updated' | 'unchanged' | 'failed'> => {
-    try {
-      const res = await api<SubscriptionRefreshResponse>(
-        'POST',
-        '/api/subscriptions/refresh',
-        {
-          provider: item.provider,
-          account_key: item.account_key,
-        },
-        { timeoutMs: 40000 },
-      )
-      if (res.item.account_key !== item.account_key) {
-        void load()
-      } else {
-        setItems((prev) =>
-          (prev ?? []).map((cur) =>
-            cur.provider === item.provider && cur.account_key === item.account_key ? res.item : cur,
-          ),
-        )
-      }
-      setNowSec(Math.floor(Date.now() / 1000))
-      if (!silent) {
-        toast(t(subscriptionRefreshResultToastKey(item.provider, res.unchanged)))
-      }
-      return res.unchanged ? 'unchanged' : 'updated'
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'rate_limited') {
-        const extra = err.extra as { retry_after?: number; next_refresh_at?: number } | undefined
-        if (extra?.next_refresh_at) {
-          setItems((prev) =>
-            (prev ?? []).map((cur) =>
-              cur.provider === item.provider && cur.account_key === item.account_key
-                ? { ...cur, next_refresh_at: extra.next_refresh_at }
-                : cur,
-            ),
-          )
-        }
-        if (!silent) {
-          const wait = formatCooldownShort(extra?.retry_after ?? 60, getLang())
-          toast(t('subs.cooldownWait', { d: wait }), true)
-        }
-      } else if (err instanceof ApiError) {
-        const key = subscriptionRefreshErrorKey(err.code)
-        if (err.code === 'account_changed') {
-          void load()
-        }
-        if (!silent) {
-          toast(key ? t(key) : errorText(err), true)
-        }
-      } else if (!silent) {
-        toast(errorText(err), true)
-      }
-      return 'failed'
-    }
-  }
-
   const onRefresh = async (item: SubscriptionItem) => {
-    const key = `${item.provider}\0${item.account_key}`
-    if (refreshingKey || refreshingAll) return
-    setRefreshingKey(key)
+    const key = subscriptionItemKey(item)
+    if (refreshLockState.refreshingKey || refreshLockState.refreshingAll) return
+    setRefreshLockState({ refreshingKey: key })
     try {
-      await refreshOne(item, { silent: false })
+      await executeRefreshOne(item, { silent: false, toast })
     } finally {
-      setRefreshingKey('')
+      setRefreshLockState({ refreshingKey: '' })
     }
   }
 
   const onRefreshAll = async () => {
-    if (refreshingKey || refreshingAll || refreshable.length === 0) return
+    if (refreshLockState.refreshingKey || refreshLockState.refreshingAll || refreshable.length === 0) return
     const targets = [...refreshable]
-    setRefreshingAll(true)
+    setRefreshLockState({ refreshingAll: true })
     let updated = 0
     let unchanged = 0
+    let skipped = 0
     let failedCount = 0
     try {
       for (const item of targets) {
-        const key = `${item.provider}\0${item.account_key}`
-        setRefreshingKey(key)
-        const outcome = await refreshOne(item, { silent: true })
+        const key = subscriptionItemKey(item)
+        const latest = latestItemsByKey.get(key)
+        const nowCheck = Math.floor(Date.now() / 1000)
+        if (
+          latest &&
+          (!latest.can_refresh || latest.refreshing || refreshCooldownRemaining(latest.next_refresh_at, nowCheck) > 0)
+        ) {
+          skipped++
+          continue
+        }
+        setRefreshLockState({ refreshingKey: key })
+        const outcome = await executeRefreshOne(item, { silent: true, toast })
         if (outcome === 'updated') updated++
         else if (outcome === 'unchanged') unchanged++
+        else if (outcome === 'skipped') skipped++
         else failedCount++
       }
-      if (updated > 0 && unchanged === 0 && failedCount === 0) {
-        toast(updated === 1 ? t('subs.refreshAllDoneOne') : t('subs.refreshAllDone', { updated }))
-      } else if (updated === 0 && unchanged > 0 && failedCount === 0) {
-        toast(t('subs.refreshAllUnchanged'))
-      } else if (updated === 0 && unchanged === 0 && failedCount > 0) {
-        toast(t('subs.refreshAllFailed'), true)
-      } else if (updated > 0 && unchanged > 0 && failedCount === 0) {
-        toast(t('subs.refreshAllPartialUnchanged', { updated, unchanged }))
-      } else if (updated > 0 && unchanged === 0 && failedCount > 0) {
-        toast(t('subs.refreshAllPartial', { updated, failed: failedCount }), true)
-      } else if (updated === 0 && unchanged > 0 && failedCount > 0) {
-        toast(t('subs.refreshAllUnchangedAndFailed', { unchanged, failed: failedCount }), true)
-      } else {
-        toast(t('subs.refreshAllMixed', { updated, unchanged, failed: failedCount }), true)
+      const summary = formatRefreshAllSummary({ updated, unchanged, skipped, failed: failedCount }, getLang())
+      if (summary.text) {
+        toast(summary.text, summary.isError)
       }
     } finally {
-      setRefreshingKey('')
-      setRefreshingAll(false)
+      setRefreshLockState({ refreshingKey: '', refreshingAll: false })
     }
   }
 

@@ -1536,7 +1536,17 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
    door: before the context, whose pop-up says there what the subscription's
    use would have stood in. A host's name can be long, so it is cut as the
    branch's name is. */
-.convo-runs-via { display: block; flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-runs-via {
+  display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden;
+  cursor: pointer; text-align: left;
+}
+.convo-runs-via-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.convo-runs-via:hover { background: var(--term-hover); color: var(--term-fg); }
+.convo-runs-via:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
 .convo-runs-ctx { flex: 0 0 auto; cursor: pointer; }
 /* (A touch screen: each 44 high to touch, the row as low as it looks, into the gaps around it) */
 @media (pointer: coarse) {
@@ -1689,6 +1699,17 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-row { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; font-variant-numeric: tabular-nums; }
 .convo-runs-row > :first-child { color: var(--term-fg-3, var(--fg-3)); flex: none; }
 .convo-runs-row > :last-child { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.convo-runs-via-link {
+  position: relative; padding: 0; border: 0; border-radius: var(--r-xs);
+  background: none; color: inherit; font: inherit; text-align: right; cursor: pointer;
+  text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.convo-runs-via-link:hover { color: var(--term-accent-text); }
+.convo-runs-via-link:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-runs-via-link::after { content: ''; position: absolute; inset: -10px -8px; }
+}
 .convo-runs-bar { position: relative; height: 6px; margin: 2px 0 6px; border-radius: 999px; background: var(--term-line, var(--line)); overflow: hidden; }
 .convo-runs-zone { position: absolute; top: 0; right: 0; bottom: 0; background: color-mix(in srgb, var(--term-fg, var(--fg)) 8%, transparent); pointer-events: none; }
 .convo-runs-bar i { position: relative; z-index: 1; display: block; height: 100%; border-radius: 999px; background: var(--term-accent-text, var(--accent-text)); }

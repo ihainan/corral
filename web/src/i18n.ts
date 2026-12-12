@@ -1883,7 +1883,10 @@ const zh = {
   'subs.windowCredits': '额度',
   'subs.windowCompactUsed': '{n}% · {in}后',
   'subs.windowCompactReset': '已重置',
+  'subs.windowExpiredNote': '上次 {n}%，等待新数据',
   'subs.creditsCompactUsed': '{amt} · {in}后',
+  'subs.creditsExpiredNote': '上次 {amt}，等待新数据',
+  'subs.scopedCapNote': '上限为周额度的 {cap}%',
   'subs.windowUsed': '已用 {n}% · {in}后重置',
   'subs.windowUsedNoReset': '已用 {n}%',
   'subs.windowUsedStale': '上次记录已用 {n}%',
@@ -7568,7 +7571,10 @@ const en: Record<Key, string> = {
   'subs.windowCredits': 'Credits',
   'subs.windowCompactUsed': '{n}% · {in}',
   'subs.windowCompactReset': 'Reset',
+  'subs.windowExpiredNote': 'Was {n}%, waiting for new data',
   'subs.creditsCompactUsed': '{amt} · {in}',
+  'subs.creditsExpiredNote': 'Was {amt}, waiting for new data',
+  'subs.scopedCapNote': 'Up to {cap}% of weekly',
   'subs.windowUsed': '{n}% used · resets in {in}',
   'subs.windowUsedNoReset': '{n}% used',
   'subs.windowUsedStale': 'Last recorded {n}% used',
@@ -11482,7 +11488,12 @@ tellServiceWorker(current)
 
 export function t(key: Key, params?: Record<string, string | number>): string {
   let s = tables[current][key] ?? zh[key] ?? key
-  if (params) for (const [k, v] of Object.entries(params)) s = s.replaceAll('{' + k + '}', String(v))
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      const rep = String(v)
+      s = s.replaceAll('{' + k + '}', () => rep)
+    }
+  }
   return s
 }
 

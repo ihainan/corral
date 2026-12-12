@@ -7,7 +7,7 @@ import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
-import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -5321,7 +5321,17 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {where && (
               <div className="convo-runs-row is-narrow-only is-narrow-via">
                 <span>{t('convo.viaRow')}</span>
-                <span>{where}</span>
+                <button
+                  type="button"
+                  className="convo-runs-via-link"
+                  title={t('convo.viaHint', { host: where })}
+                  onClick={() => {
+                    setOpen(false)
+                    openSettingsModal('subscriptions', { via: where })
+                  }}
+                >
+                  {where}
+                </button>
               </div>
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
@@ -5433,9 +5443,14 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       {/* Where its requests go, when that is somewhere of the person's own
           choosing: the host and nothing else of the address. */}
       {where && !head && (
-        <span className="convo-runs-item convo-runs-via" title={t('convo.viaHint', { host: where })}>
-          {t('convo.via', { host: where })}
-        </span>
+        <button
+          type="button"
+          className="convo-runs-item convo-runs-via"
+          title={t('convo.viaHint', { host: where })}
+          onClick={() => openSettingsModal('subscriptions', { via: where })}
+        >
+          <span className="convo-runs-via-text">{t('convo.via', { host: where })}</span>
+        </button>
       )}
       {showCtxBtn && (
         <button
@@ -5474,15 +5489,15 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
 // across openings. The account's, whichever session says it.
 interface QuotaGroup {
   name: string
-  five_hour?: { used: number; resets_at: number }
-  weekly?: { used: number; resets_at: number }
+  five_hour?: { used: number; resets_at: number; at?: number }
+  weekly?: { used: number; resets_at: number; at?: number }
 }
 interface Quota {
   known: boolean
   updated_at?: number // (unix seconds)
   plan?: string
-  five_hour?: { used: number; resets_at: number }
-  weekly?: { used: number; resets_at: number }
+  five_hour?: { used: number; resets_at: number; at?: number }
+  weekly?: { used: number; resets_at: number; at?: number }
   groups?: QuotaGroup[]
   read_failed?: boolean
 }
@@ -5717,10 +5732,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }
   }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
-  const shown = codex ? of.said : !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
+  const rawQuota = !codex && seen ? (seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined) : undefined
+  const shown = codex ? of.said : rawQuota
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
-  const groups = shown && 'groups' in shown ? shown.groups : undefined
+  const groups = rawQuota?.groups
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
     // (One past its reset counts as 0: so said, not left out — 11-23.)
     groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
@@ -5732,13 +5748,19 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   )
     // (A window past its reset: 0% now, said so — left out, the bar jumped between panes, 11-23.)
     .filter(([, , w]) => !!w)
-    .map(([name, kind, w]) => [name, kind, w!.resets_at > now ? w!.used : 0, w!.resets_at] as const)
+    .map(([name, kind, w]) => [
+      name,
+      kind,
+      w!.resets_at > now ? w!.used : 0,
+      w!.resets_at,
+      quotaWindowCapturedAt(w!.at, shown?.updated_at),
+    ] as const)
   if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
-  const stale = failed || (!!at && isSubscriptionStale(at, now))
   const lang = getLang()
-  const winViews = wins.map(([name, kind, used, end]) => {
-    const fc = subscriptionWindowForecast(kind, used, end, now, stale)
+  const winViews = wins.map(([name, kind, used, end, winAt]) => {
+    const winStale = failed || winAt <= 0 || isSubscriptionStale(winAt, now)
+    const fc = subscriptionWindowForecast(kind, used, end, winAt, now, winStale)
     const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
     const tone = effectiveWindowTone(baseTone, fc)
     const fcText = formatForecastSummary(fc, now, lang)

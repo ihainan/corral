@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
@@ -201,22 +202,25 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		t.Fatalf("expected subscription.refresh audit entry")
 	}
 
-	// 5. Immediate second manual refresh for the same account is rejected with 429 rate_limited.
+	// 5. Immediate second manual refresh for Claude within 5-minute cooldown returns
+	// 200 OK with unchanged=true (never 429) and invokes 0 additional refresh calls.
 	r2 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "claude",
 		"account_key": "uuid-claude-1",
 	})
-	mustStatus(t, r2, http.StatusTooManyRequests, "second refresh within 5 min blocked")
+	mustStatus(t, r2, http.StatusOK, "second Claude refresh within 5 min returns unchanged")
 	if refreshCalls.Load() != 1 {
-		t.Fatalf("rate-limited request must not invoke refresh, got %d calls", refreshCalls.Load())
+		t.Fatalf("cooldown Claude request must not invoke refresh, got %d calls", refreshCalls.Load())
 	}
-	j2 := r2.json()
-	if j2["error"] != "rate_limited" {
-		t.Fatalf("expected error=rate_limited, got %+v", j2)
+	var refResp2 subscriptionRefreshResponse
+	if err := json.Unmarshal(r2.Body, &refResp2); err != nil {
+		t.Fatal(err)
 	}
-	extra, _ := j2["extra"].(map[string]any)
-	if retryAfter, _ := extra["retry_after"].(float64); retryAfter <= 0 || retryAfter > 300 {
-		t.Fatalf("unexpected retry_after: %+v", extra)
+	if !refResp2.Unchanged {
+		t.Fatalf("expected unchanged=true for Claude within 5m cooldown, got %+v", refResp2)
+	}
+	if refResp2.Item.NextRefreshAt <= time.Now().Unix() {
+		t.Fatalf("expected future next_refresh_at on cooldown unchanged response, got %d", refResp2.Item.NextRefreshAt)
 	}
 
 	// 6. Fresh Antigravity snapshot (5 min old < 15 min) is rejected with 429 rate_limited;
@@ -2332,17 +2336,31 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 		)
 	}
 
+	makeConfigNoFetchedAt := func(uuid string, weeklyUsed float64) string {
+		return fmt.Sprintf(
+			`{"oauthAccount":{"accountUuid":%q},"cachedUsageUtilization":{"accountUuid":%q,"utilization":{"seven_day":{"utilization":%.1f,"resets_at":%q}}}}`,
+			uuid, uuid, weeklyUsed, resetFuture,
+		)
+	}
+
 	cases := []struct {
-		name           string
-		initialAge     time.Duration
-		usageExitCode  byte
-		updateOnUsage  bool
-		failSecondRead bool
-		wantStatus     int
-		wantCode       string
-		wantUnchanged  bool
-		wantUsageHits  int32
-		wantWeeklyUsed float64
+		name              string
+		dbInitialAge      time.Duration // optional DB age; defaults to initialAge
+		dbInitialWeekly   float64       // optional DB weekly; defaults to 40
+		initialAge        time.Duration
+		initialWeekly     float64 // defaults to 40
+		omitFetchedAt     bool
+		usageExitCode     byte
+		updateOnUsage     bool
+		failSecondRead    bool
+		secondPostRefresh bool
+		wantStatus        int
+		wantCode          string
+		wantUnchanged     bool
+		wantUsageHits     int32
+		wantWeeklyUsed    float64
+		wantDBWeeklyAfter float64 // if > 0, assert persisted DB weekly used after request
+		wantDBUpdatedAge  time.Duration
 	}{
 		{
 			name:           "cached_within_15m_returns_unchanged",
@@ -2353,6 +2371,31 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 			wantUnchanged:  true,
 			wantUsageHits:  0,
 			wantWeeklyUsed: 40,
+		},
+		{
+			name:              "within_5m_cooldown_returns_unchanged_not_429",
+			initialAge:        20 * time.Minute,
+			usageExitCode:     0,
+			updateOnUsage:     true,
+			secondPostRefresh: true,
+			wantStatus:        http.StatusOK,
+			wantUnchanged:     true,
+			wantUsageHits:     1,
+			wantWeeklyUsed:    55,
+		},
+		{
+			name:              "missing_fetched_at_treated_as_unchanged",
+			dbInitialAge:      20 * time.Minute,
+			initialAge:        20 * time.Minute,
+			omitFetchedAt:     true,
+			usageExitCode:     0,
+			updateOnUsage:     false,
+			wantStatus:        http.StatusOK,
+			wantUnchanged:     true,
+			wantUsageHits:     1,
+			wantWeeklyUsed:    40,
+			wantDBWeeklyAfter: 40,
+			wantDBUpdatedAge:  20 * time.Minute,
 		},
 		{
 			name:           "stale_15m_fetches_new_data",
@@ -2383,6 +2426,19 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 			wantUsageHits: 1,
 		},
 		{
+			name:              "first_read_newer_saved_before_usage_error",
+			dbInitialAge:      60 * time.Minute,
+			dbInitialWeekly:   30,
+			initialAge:        20 * time.Minute,
+			initialWeekly:     48,
+			usageExitCode:     1,
+			wantStatus:        http.StatusBadGateway,
+			wantCode:          "refresh_failed",
+			wantUsageHits:     1,
+			wantDBWeeklyAfter: 48,
+			wantDBUpdatedAge:  20 * time.Minute,
+		},
+		{
 			name:           "stale_15m_post_read_error_returns_502",
 			initialAge:     20 * time.Minute,
 			usageExitCode:  0,
@@ -2391,6 +2447,21 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 			wantStatus:     http.StatusBadGateway,
 			wantCode:       "refresh_failed",
 			wantUsageHits:  1,
+		},
+		{
+			name:              "first_read_newer_saved_before_second_read_error",
+			dbInitialAge:      60 * time.Minute,
+			dbInitialWeekly:   30,
+			initialAge:        20 * time.Minute,
+			initialWeekly:     48,
+			usageExitCode:     0,
+			updateOnUsage:     true,
+			failSecondRead:    true,
+			wantStatus:        http.StatusBadGateway,
+			wantCode:          "refresh_failed",
+			wantUsageHits:     1,
+			wantDBWeeklyAfter: 48,
+			wantDBUpdatedAge:  20 * time.Minute,
 		},
 	}
 
@@ -2404,14 +2475,31 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			initWeekly := tc.initialWeekly
+			if initWeekly == 0 {
+				initWeekly = 40
+			}
+			dbWeekly := tc.dbInitialWeekly
+			if dbWeekly == 0 {
+				dbWeekly = 40
+			}
+			dbAge := tc.dbInitialAge
+			if dbAge == 0 {
+				dbAge = tc.initialAge
+			}
+
 			var (
 				mu         sync.Mutex
 				readCalls  int
 				usageHits  atomic.Int32
 				fetchedAt  = now.Add(-tc.initialAge)
-				curConfig  = makeConfig("uuid-claude-c49", 40, fetchedAt)
+				dbAt       = now.Add(-dbAge)
+				curConfig  = makeConfig("uuid-claude-c49", initWeekly, fetchedAt)
 				authStatus = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"c49@example.com","subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}`
 			)
+			if tc.omitFetchedAt {
+				curConfig = makeConfigNoFetchedAt("uuid-claude-c49", initWeekly)
+			}
 
 			h.srv.agyQuota.nowFn = func() time.Time { return now }
 
@@ -2467,18 +2555,41 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 
 			h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "uuid-claude-c49", "c49@example.com", hostID, "c49-box", quotaInfo{
 				Known:     true,
-				UpdatedAt: fetchedAt.Unix(),
+				UpdatedAt: dbAt.Unix(),
 				Plan:      "Claude Max 5x",
-				Weekly:    &quotaWindow{Used: 40, ResetsAt: now.Add(48 * time.Hour).Unix()},
+				Weekly:    &quotaWindow{Used: dbWeekly, ResetsAt: now.Add(48 * time.Hour).Unix()},
 			})
 
 			r := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 				"provider":    "claude",
 				"account_key": "uuid-claude-c49",
 			})
+			if tc.secondPostRefresh {
+				mustStatus(t, r, http.StatusOK, tc.name+" first refresh")
+				r = alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+					"provider":    "claude",
+					"account_key": "uuid-claude-c49",
+				})
+			}
 			mustStatus(t, r, tc.wantStatus, tc.name)
 			if usageHits.Load() != tc.wantUsageHits {
 				t.Fatalf("usageHits = %d, want %d", usageHits.Load(), tc.wantUsageHits)
+			}
+			if tc.wantDBWeeklyAfter > 0 {
+				sn, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "claude", "uuid-claude-c49")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var persisted quotaInfo
+				if err := json.Unmarshal(sn.QuotaJSON, &persisted); err != nil {
+					t.Fatal(err)
+				}
+				if persisted.Weekly == nil || persisted.Weekly.Used != tc.wantDBWeeklyAfter {
+					t.Fatalf("persisted weekly = %+v, want %.1f", persisted.Weekly, tc.wantDBWeeklyAfter)
+				}
+				if tc.wantDBUpdatedAge > 0 && sn.UpdatedAt != now.Add(-tc.wantDBUpdatedAge).Unix() {
+					t.Fatalf("persisted updated_at = %d, want %d", sn.UpdatedAt, now.Add(-tc.wantDBUpdatedAge).Unix())
+				}
 			}
 			if tc.wantStatus != http.StatusOK {
 				if r.code() != tc.wantCode {
@@ -2497,5 +2608,23 @@ func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
 				t.Fatalf("weekly used = %+v, want %.1f", resp.Item.Quota.Weekly, tc.wantWeeklyUsed)
 			}
 		})
+	}
+}
+
+func TestSubscriptionsQuotaInfoFromConvoPreservesPerWindowAt(t *testing.T) {
+	now := time.Now().Unix()
+	fiveAt := now - 120
+	weekAt := now - 25*3600
+	qi := quotaInfoFromConvo(&convo.Quota{
+		UpdatedAt: weekAt,
+		Plan:      "pro",
+		FiveHour:  &convo.QuotaWindow{Used: 45, ResetsAt: now + 3*3600, At: fiveAt},
+		Weekly:    &convo.QuotaWindow{Used: 70, ResetsAt: now + 4*86400, At: weekAt},
+	})
+	if !qi.Known || qi.FiveHour == nil || qi.Weekly == nil {
+		t.Fatalf("expected known five_hour and weekly, got %+v", qi)
+	}
+	if qi.FiveHour.At != fiveAt || qi.Weekly.At != weekAt {
+		t.Fatalf("expected per-window At (%d, %d), got (%d, %d)", fiveAt, weekAt, qi.FiveHour.At, qi.Weekly.At)
 	}
 }
