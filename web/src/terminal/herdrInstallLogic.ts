@@ -32,6 +32,7 @@ export interface HerdrInstallStatusLike {
   can_replace?: boolean
   expected?: string
   got?: string
+  corrald_enabled?: boolean
 }
 
 export function classifyHerdrInstallView(
@@ -47,6 +48,7 @@ export function classifyHerdrInstallView(
     if (status.error === 'existing_binary' && status.can_replace) return 'conflict'
     if (status.error === 'unsupported_platform' || status.error === 'unknown_platform') return 'unsupported'
     if (status.error === 'host_key_changed' && status.expected && status.got) return 'hostkey'
+    if (status.error === 'host_key_unknown' && status.got) return 'hostkey'
     return 'error'
   }
   return 'confirm'
@@ -96,6 +98,8 @@ export type HerdrErrorKey =
   | 'herdrInstall.err.placeFailed'
   | 'herdrInstall.err.disconnected'
   | 'herdrInstall.err.authFailed'
+  | 'herdrInstall.err.authNotOffered'
+  | 'herdrInstall.err.authInteractive'
   | 'herdrInstall.err.inProgress'
   | 'herdrInstall.err.credentialMissing'
   | 'herdrInstall.err.credentialUnreadable'
@@ -129,6 +133,10 @@ export function herdrErrorKey(code?: string): HerdrErrorKey {
       return 'herdrInstall.err.disconnected'
     case 'auth_failed':
       return 'herdrInstall.err.authFailed'
+    case 'auth_not_offered':
+      return 'herdrInstall.err.authNotOffered'
+    case 'auth_interactive_required':
+      return 'herdrInstall.err.authInteractive'
     case 'install_in_progress':
       return 'herdrInstall.err.inProgress'
     case 'credential_missing':
@@ -188,6 +196,8 @@ export async function submitHerdrInstallRequest<T>(opts: {
   password: string
   replace?: boolean
   acceptFingerprint?: string
+  verifyFirstUse?: boolean
+  keepCorrald?: boolean
   clearPassword: () => void
   post: (body: Record<string, unknown>) => Promise<T>
 }): Promise<T> {
@@ -195,6 +205,8 @@ export async function submitHerdrInstallRequest<T>(opts: {
   if (opts.password) body.password = opts.password
   if (opts.replace) body.replace = true
   if (opts.acceptFingerprint) body.accept_fingerprint = opts.acceptFingerprint
+  if (opts.verifyFirstUse) body.verify_first_use = true
+  if (opts.keepCorrald !== undefined) body.keep_corrald = opts.keepCorrald
   opts.clearPassword()
   return opts.post(body)
 }

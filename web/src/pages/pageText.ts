@@ -49,6 +49,72 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   return out
 }
 
+// Parse pasted SSH target strings such as "alice@example.com:2222",
+// "ssh://alice@example.com:2222/", "alice@example.com", or "[::1]:2222".
+export interface ParsedHostAddress {
+  changed: boolean
+  address: string
+  username?: string
+  port?: string
+  strippedScheme: boolean
+}
+
+export function parseHostAddressInput(raw: string): ParsedHostAddress {
+  let s = raw.trim()
+  let strippedScheme = false
+  if (/^ssh:\/\//i.test(s)) {
+    s = s.replace(/^ssh:\/\//i, '').replace(/\/+$/, '')
+    strippedScheme = true
+  }
+  const m = s.match(/^(?:([^@\s/]+)@)?(\[[0-9a-fA-F:]+\]|[^:\s/]+)(?::(\d{1,5}))?$/)
+  if (!m) {
+    if (strippedScheme && s) {
+      return { changed: true, address: s.replace(/^\[|\]$/g, ''), strippedScheme }
+    }
+    return { changed: false, address: raw, strippedScheme: false }
+  }
+  const extractedUser = m[1] || undefined
+  const extractedPort = m[3] || undefined
+  if (!strippedScheme && !extractedUser && !extractedPort) {
+    return { changed: false, address: raw, strippedScheme: false }
+  }
+  return {
+    changed: true,
+    address: m[2].replace(/^\[|\]$/g, ''),
+    username: extractedUser,
+    port: extractedPort,
+    strippedScheme,
+  }
+}
+
+export function addressSplitToastKey(
+  parsed: Pick<ParsedHostAddress, 'username' | 'port'>,
+): 'host.addressSplit' | 'host.addressSplitUser' | 'host.addressSplitPort' | null {
+  if (parsed.username && parsed.port) return 'host.addressSplit'
+  if (parsed.username) return 'host.addressSplitUser'
+  if (parsed.port) return 'host.addressSplitPort'
+  return null
+}
+
+// Disambiguate keys with identical names in <select> dropdowns by appending the
+// last 8 characters of their SHA-256 fingerprint (or creation time if missing).
+export function formatKeyOptionLabel(
+  key: { name: string; fingerprint?: string; created_at?: number },
+  allKeys?: { name: string }[],
+): string {
+  const fp = (key.fingerprint ?? '').trim()
+  if (fp) {
+    const body = fp.includes(':') ? fp.slice(fp.indexOf(':') + 1) : fp
+    const suffix = body.length > 8 ? `…${body.slice(-8)}` : body
+    return `${key.name} (${suffix})`
+  }
+  const dup = allKeys ? allKeys.filter((k) => k.name === key.name).length > 1 : false
+  if (dup && key.created_at) {
+    return `${key.name} (${shortDateTime(key.created_at)})`
+  }
+  return key.name
+}
+
 // Remove stale validation errors for the fields just edited or auto-split (048).
 export function clearFieldErrors(
   prev: Record<string, string>,
@@ -109,6 +175,9 @@ export type HostCheck = {
   field?: string
   fingerprint?: string
   expected?: string
+  host_key_token?: string
+  corrald_enabled?: boolean
+  shared_account?: boolean
   login_tested: boolean
   open?: boolean
   installed?: 'added' | 'present'
@@ -116,6 +185,7 @@ export type HostCheck = {
   diagnostics?: HostDiagnostics
   jump_host_id?: number
   jump_host_name?: string
+  jump_hop?: 'jump' | 'target'
 }
 
 // A check's finding in words. auth: how the form signs in (a refusal is of
@@ -138,6 +208,11 @@ export function checkText(c: HostCheck, auth: 'password' | 'key' | 'ask', detail
   if (stage === 'auth' && (reason === 'refused' || reason === 'not_offered')) said = k(`host.check.auth.${reason}.${c.field === 'install_password' ? 'password' : auth === 'key' ? 'key' : 'password'}`)
   // (An address the guard refuses: in the words opening a terminal says it in.)
   if (stage === 'address' && reason === 'forbidden') said = t('error.target_forbidden')
+  if (!said && stage === 'jump' && c.jump_hop) {
+    // Specific jump-host failure reasons (key_changed, auth_failed, forbidden, etc.) stay generic to the jump host;
+    // transport failures (refused, timeout, dns, unreachable, handshake, etc.) distinguish hop 1 vs hop 2.
+    said = k(`host.check.jump.${c.jump_hop}.${reason}`) || k(`host.check.jump.${reason}`) || k(`host.check.jump.${c.jump_hop}`)
+  }
   if (!said) said = k(`host.check.${stage}.${reason}`) || k(`host.check.${stage}`) || t('host.check.other')
   if (detail && stage === 'hostkey' && c.expected) said += ' ' + t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })
   return verify ? t('host.install.verifyFailed', { why: said }) : said

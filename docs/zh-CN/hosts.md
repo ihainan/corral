@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/hosts.md sha256:dd93361e8cef -->
+<!-- i18n-source: docs/hosts.md sha256:6d9676d08765 -->
 [English](../hosts.md) | **简体中文**
 
 # 主机要求与能力
@@ -14,7 +14,9 @@
 - **OpenSSH（`sshd`）**：网关可直接访问（或经由单跳跳板机访问）的标准 SSH 服务。
 - **SFTP 子系统**：用于文件浏览器、拖拽与粘贴上传文件、未启用 `corrald` 时读取智能体 JSONL 日志、一键安装 `herdr` 以及安装 `corrald`。标准 OpenSSH 安装默认启用该子系统。
 - **通道上限（`MaxSessions`）**：Corral 将每条 SSH 连接的并发 `"session"` 通道数限制为 `CORRAL_SSH_MAX_SESSIONS`（默认 `9`，比 OpenSSH 默认的 `MaxSessions 10` 预留 1 个余量）。转发通道（`direct-tcpip` 与 `direct-streamlocal@openssh.com`）不计入此上限。
-- **跳板机**：用作跳板机的主机必须使用已保存的凭据（不能设为*每次输入密码*），自身不能再配置跳板机，且其 `sshd_config` 必须允许 TCP 转发（`AllowTcpForwarding yes`）。
+- **跳板机**：用作跳板机的主机必须使用已保存的凭据（不能设为*每次输入密码*）、具有已验证并记录的主机密钥指纹、自身不能再配置跳板机，且其 `sshd_config` 必须允许 TCP 转发（`AllowTcpForwarding yes`）。在测试/保存主机或选择跳板机时可直接完成指纹验证与记录。
+- **主机密钥指纹核对**：首次向尚未信任的主机发送凭据前（包括主机测试与保存、打开终端会话、安装公钥以及一键安装 `herdr`），Corral 会在 SSH 握手阶段暂停并展示主机密钥指纹供核对；测试通过时核对过的指纹会在保存主机时立即记录。
+- **SSH 交互式认证（多因素验证码 / 强制修改密码）**：Corral 支持公钥认证、保存或每次输入的密码认证，以及标准的单次 `keyboard-interactive` 密码提示。不支持 SSH 登录过程中的验证码（OTP/2FA/Duo 等）或强制修改密码交互；请改用 SSH 密钥登录，或先使用常规 SSH 客户端完成密码修改。
 
 ### 操作系统与 `/proc`
 
@@ -113,6 +115,7 @@ Corral 读取各智能体的会话日志；对于对话框（权限请求、提�
 
 - **二跳 SSH 会话中的编程智能体**：若你在 `herdr` 或 `tmux` 窗格内手动执行 `ssh other-host` 并在 `other-host` 上启动编程智能体，该智能体进程与会话日志位于 `other-host`，而非已连接主机的 `/proc` 中，Corral 无法发现该智能体或读取其对话。如需在 `other-host` 上使用智能体工作台，请在 Corral 中添加 `other-host` 并使用单跳跳板机设置。
 - **`docker exec` 或容器内的编程智能体**：通过 `docker exec`、`podman exec` 或 `kubectl exec` 在容器内启动的智能体运行在隔离的 PID 与文件系统命名空间中，其 `/proc` 条目、窗格 TTY 与日志路径无法与宿主机的复用器窗格关联。
+- **SSH 多因素验证码或强制改密交互**：要求在 SSH 登录时输入验证码（OTP/2FA/Duo 等）或强制修改密码的主机目前不受支持，连接时会明确提示原因而不会反复要求重输密码。请改用 SSH 密钥认证，或先用常规 SSH 客户端完成密码修改。
 - **非 Linux 主机上的智能体工作台**：macOS 与 BSD 主机缺少 Linux `/proc`（`/proc/self/stat`），仅支持终端、复用器接入、SFTP 文件浏览器与端口转发功能。
 
 ## 主机能力诊断

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -19,6 +20,104 @@ import (
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/vault"
 )
+
+const (
+	pendingHostKeyTTL = 10 * time.Minute
+	pendingHostKeyMax = 256
+)
+
+type pendingHostKeyEntry struct {
+	ownerID    int64
+	address    string
+	port       int
+	jumpHostID *int64
+	key        *store.HostKey
+	expiresAt  time.Time
+}
+
+// pendingHostKeys holds short-lived host keys verified during POST /api/hosts/test
+// or POST /api/hosts/install-key so a subsequent save pins the exact key the user
+// confirmed, without letting clients supply arbitrary key bytes.
+type pendingHostKeys struct {
+	mu      sync.Mutex
+	entries map[string]pendingHostKeyEntry
+}
+
+func (p *pendingHostKeys) issue(ownerID int64, address string, port int, jumpHostID *int64, key *store.HostKey) string {
+	if key == nil || len(key.KeyData) == 0 || key.Fingerprint == "" {
+		return ""
+	}
+	now := time.Now()
+	tok := installNonce()
+	var jcopy *int64
+	if jumpHostID != nil {
+		v := *jumpHostID
+		jcopy = &v
+	}
+	kcopy := &store.HostKey{
+		KeyType:     key.KeyType,
+		KeyData:     append([]byte(nil), key.KeyData...),
+		Fingerprint: key.Fingerprint,
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.entries == nil {
+		p.entries = make(map[string]pendingHostKeyEntry)
+	}
+	for k, e := range p.entries {
+		if now.After(e.expiresAt) {
+			delete(p.entries, k)
+		}
+	}
+	for len(p.entries) >= pendingHostKeyMax {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range p.entries {
+			if oldestKey == "" || e.expiresAt.Before(oldestTime) {
+				oldestKey, oldestTime = k, e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(p.entries, oldestKey)
+	}
+	p.entries[tok] = pendingHostKeyEntry{
+		ownerID:    ownerID,
+		address:    address,
+		port:       port,
+		jumpHostID: jcopy,
+		key:        kcopy,
+		expiresAt:  now.Add(pendingHostKeyTTL),
+	}
+	return tok
+}
+
+func (p *pendingHostKeys) take(token string, ownerID int64, address string, port int, jumpHostID *int64) *store.HostKey {
+	if token == "" {
+		return nil
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.entries[token]
+	if !ok {
+		return nil
+	}
+	if now.After(e.expiresAt) {
+		delete(p.entries, token)
+		return nil
+	}
+	if e.ownerID != ownerID || e.address != address || e.port != port || !sameID(e.jumpHostID, jumpHostID) {
+		return nil
+	}
+	delete(p.entries, token)
+	return &store.HostKey{
+		KeyType:     e.key.KeyType,
+		KeyData:     append([]byte(nil), e.key.KeyData...),
+		Fingerprint: e.key.Fingerprint,
+	}
+}
 
 // A host's connection, checked from its form before it is saved (POST
 // /api/hosts/test), and its public key put on it with a password typed once
@@ -33,7 +132,11 @@ import (
 // hostCheckBody is the form as it stands, and the host it edits (0: a new one).
 type hostCheckBody struct {
 	hostBody
-	ID int64 `json:"id"`
+	ID                int64  `json:"id"`
+	VerifyFirstUse    bool   `json:"verify_first_use,omitempty"`
+	AcceptFingerprint string `json:"accept_fingerprint,omitempty"`
+	KeepCorrald       *bool  `json:"keep_corrald,omitempty"`
+	PinHostKey        bool   `json:"pin_host_key,omitempty"`
 }
 
 // hostCheck says how far a connection got. Stage, where it stopped: address
@@ -50,6 +153,9 @@ type hostCheck struct {
 	Field          string                  `json:"field,omitempty"`
 	Fingerprint    string                  `json:"fingerprint,omitempty"`
 	Expected       string                  `json:"expected,omitempty"`
+	HostKeyToken   string                  `json:"host_key_token,omitempty"`
+	CorraldEnabled bool                    `json:"corrald_enabled,omitempty"`
+	SharedAccount  bool                    `json:"shared_account,omitempty"`
 	LoginTested    bool                    `json:"login_tested"`
 	Open           bool                    `json:"open,omitempty"`
 	Installed      string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
@@ -59,6 +165,10 @@ type hostCheck struct {
 	Diagnostics    *store.HostDiagnostics  `json:"diagnostics,omitempty"`
 	JumpHostID     int64                   `json:"jump_host_id,omitempty"`
 	JumpHostName   string                  `json:"jump_host_name,omitempty"`
+	JumpHop        string                  `json:"jump_hop,omitempty"`
+	seenKey        *sshx.Pinned
+	pinnedKey      *store.HostKey
+	endpointSame   bool
 	probeStartedAt time.Time
 }
 
@@ -141,7 +251,8 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		form.ID = h.ID
 	}
 	var pinned *store.HostKey
-	if h != nil && h.Address == b.Address && h.Port == b.Port && sameID(h.JumpHostID, b.JumpHostID) {
+	endpointSame := h != nil && h.Address == b.Address && h.Port == b.Port && sameID(h.JumpHostID, b.JumpHostID)
+	if endpointSame {
 		// (Not pinned yet: only ErrNotFound. Any other failure to read it is no
 		// leave to sign in to whatever key is shown — as a connection's own does.)
 		k, err := checkHostKey(s, ctx, u.ID, h.ID)
@@ -153,10 +264,21 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 			return t, nil, false
 		}
 	}
+	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
+	verifyFirstUse := b.VerifyFirstUse
 	// (Decided in the handshake, before any credential is sent, as a connection's is.)
 	t.Verify = func(seen *sshx.Pinned) error {
-		if pinned != nil && !bytes.Equal(pinned.KeyData, seen.KeyData) {
+		if pinned != nil {
+			if bytes.Equal(pinned.KeyData, seen.KeyData) {
+				return nil
+			}
+			if acceptFP != "" && acceptFP == seen.Fingerprint {
+				return nil
+			}
 			return &sshx.HostKeyChangedError{Expected: pinned.Fingerprint, Got: seen.Fingerprint}
+		}
+		if verifyFirstUse && !t.ProbeOnly && (acceptFP == "" || acceptFP != seen.Fingerprint) {
+			return &sshx.HostKeyUnknownError{Got: seen.Fingerprint, KeyType: seen.KeyType}
 		}
 		return nil
 	}
@@ -181,9 +303,8 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 			return hostCheck{}, ctx.Err()
 		}
 		hc := hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}
-		var jcu *jumpCredentialUnreadableError
-		if errors.As(err, &jcu) {
-			hc.JumpHostID, hc.JumpHostName = jcu.HostID, jcu.HostName
+		if jid, jname := jumpHostMeta(err); jid != 0 {
+			hc.JumpHostID, hc.JumpHostName = jid, jname
 		}
 		return hc, nil
 	}
@@ -204,17 +325,25 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 		res.Client.Close()
 	}
 	seen := ""
+	var seenKey *sshx.Pinned
 	if res != nil && res.SeenKey != nil {
 		seen = res.SeenKey.Fingerprint
+		seenKey = res.SeenKey
 	}
 	switch {
 	case err == nil:
 		// (Probing a host whose password is asked each time, and let in with none: said.)
-		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, probeStartedAt: probeStartedAt}, nil
+		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, seenKey: seenKey, probeStartedAt: probeStartedAt}, nil
 	case errors.Is(err, sshx.ErrProbed):
-		return hostCheck{OK: true, Fingerprint: seen}, nil
+		return hostCheck{OK: true, Fingerprint: seen, seenKey: seenKey}, nil
 	}
 	c, err := s.checkFailure(ctx, err)
+	if c.Stage == "jump" && form.JumpHostID != nil && c.JumpHostID == 0 {
+		c.JumpHostID = *form.JumpHostID
+		if jh, jerr := s.store.Host(ctx, form.OwnerID, *form.JumpHostID); jerr == nil {
+			c.JumpHostName = jh.Name
+		}
+	}
 	if c.Stage == "auth" && c.Reason != "bad_key" {
 		c.Field, c.Fingerprint = authField, seen
 	}
@@ -252,14 +381,57 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
+	u := currentUser(r)
+	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
+		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+	}
+	if c.OK && c.LoginTested && c.seenKey != nil {
+		acceptFP := strings.TrimSpace(b.AcceptFingerprint)
+		var existing *store.Host
+		var existingPinned *store.HostKey
+		endpointSame := false
+		if b.ID != 0 {
+			if h, herr := s.store.Host(ctx, u.ID, b.ID); herr == nil {
+				existing = h
+				endpointSame = h.Address == form.Address && h.Port == form.Port && sameID(h.JumpHostID, form.JumpHostID)
+				if endpointSame {
+					if k, kerr := checkHostKey(s, ctx, u.ID, h.ID); kerr == nil {
+						existingPinned = k
+					}
+				}
+			}
+		}
+		switch {
+		case existing != nil && endpointSame && existingPinned != nil && !bytes.Equal(existingPinned.KeyData, c.seenKey.KeyData) && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
+			// User explicitly trusted a rotated host key during test/save: commit
+			// rotation with the exact same post-acceptance cleanup as session open.
+			if ok, accepted, terr := s.trustHostKey(ctx, existing, c.seenKey, acceptFP); terr == nil && ok && accepted {
+				s.audit(r, "hostkey.accept", hostTarget(existing), map[string]any{"fingerprint": c.seenKey.Fingerprint})
+				keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+				s.applyHostKeyRotation(ctx, u.ID, existing.ID, c.seenKey.Fingerprint, keepCorrald)
+			}
+		case existing != nil && endpointSame && existingPinned == nil && b.PinHostKey && acceptFP != "" && acceptFP == c.seenKey.Fingerprint:
+			// User explicitly verified and pinned an untrusted existing host (e.g. jump host).
+			_ = s.store.PinHostKey(ctx, u.ID, existing.ID, toHostKey(c.seenKey))
+		case existingPinned == nil:
+			// New host, moved endpoint, or untrusted existing host: issue a short-lived
+			// token so saving the host pins the verified host key immediately.
+			c.HostKeyToken = s.hostKeyTokens.issue(u.ID, form.Address, form.Port, form.JumpHostID, toHostKey(c.seenKey))
+		}
+		// Only after full authentication succeeds (never on failed logins or probes):
+		// report whether another Corral user already binds this (fingerprint, username).
+		if shared, serr := s.store.HasSharedHostAccountByFingerprint(ctx, u.ID, c.seenKey.Fingerprint, form.Username); serr == nil {
+			c.SharedAccount = shared
+		}
+	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
 		if b.ID != 0 {
-			s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities, c.probeStartedAt)
+			s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 		}
 		var cs store.CorraldHostSummary
 		var hasRow bool
 		if b.ID != 0 {
-			if states, serr := s.store.ListCorraldHostStates(ctx, currentUser(r).ID); serr == nil {
+			if states, serr := s.store.ListCorraldHostStates(ctx, u.ID); serr == nil {
 				cs, hasRow = states[b.ID]
 			}
 		}
@@ -461,9 +633,19 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
+	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
+		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+	}
 	if c.OK && b.SwitchToKey && b.ID != 0 {
 		if !s.switchHostToKey(w, r, u, b.ID, &b.hostBody, &c) {
 			return
+		}
+	}
+	if c.OK && c.seenKey != nil {
+		if b.ID == 0 || !c.Switched {
+			c.HostKeyToken = s.hostKeyTokens.issue(u.ID, form.Address, form.Port, form.JumpHostID, toHostKey(c.seenKey))
+		} else if c.Switched {
+			_ = s.store.PinHostKey(ctx, u.ID, b.ID, toHostKey(c.seenKey))
 		}
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && b.ID != 0 {
@@ -611,9 +793,8 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 			return hostCheck{}, ctx.Err()
 		}
 		hc := hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}
-		var jcu *jumpCredentialUnreadableError
-		if errors.As(err, &jcu) {
-			hc.JumpHostID, hc.JumpHostName = jcu.HostID, jcu.HostName
+		if jid, jname := jumpHostMeta(err); jid != 0 {
+			hc.JumpHostID, hc.JumpHostName = jid, jname
 		}
 		return hc, nil
 	}
@@ -621,6 +802,12 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 	res, err := sshx.Dial(ctx, s.guard, pw)
 	if err != nil {
 		c, cerr := s.checkFailure(ctx, err)
+		if c.Stage == "jump" && form.JumpHostID != nil && c.JumpHostID == 0 {
+			c.JumpHostID = *form.JumpHostID
+			if jh, jerr := s.store.Host(ctx, form.OwnerID, *form.JumpHostID); jerr == nil {
+				c.JumpHostName = jh.Name
+			}
+		}
 		if c.Stage == "auth" {
 			c.Field = "install_password"
 		}
@@ -709,12 +896,17 @@ var installReasons = map[string]bool{"notreadable": true, "scan": true, "nohome"
 // and the rest, as there).
 func (s *Server) checkFailure(ctx context.Context, err error) (hostCheck, error) {
 	var hk *sshx.HostKeyChangedError
+	var hku *sshx.HostKeyUnknownError
 	var je *sshx.JumpError
 	switch {
 	case ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded):
 		return hostCheck{}, ctx.Err()
 	case errors.As(err, &je):
-		c := hostCheck{Stage: "jump", Field: "jump_host_id", Reason: jumpReason(err)}
+		hop := "jump"
+		if je.Through {
+			hop = "target"
+		}
+		c := hostCheck{Stage: "jump", Field: "jump_host_id", Reason: jumpReason(err), JumpHop: hop}
 		switch {
 		case errors.As(je.Err, &hk):
 			c.Reason = "key_changed"
@@ -726,8 +918,12 @@ func (s *Server) checkFailure(ctx context.Context, err error) (hostCheck, error)
 		return c, nil
 	case errors.As(err, &hk):
 		return hostCheck{Stage: "hostkey", Reason: "changed", Field: "address", Fingerprint: hk.Got, Expected: hk.Expected}, nil
+	case errors.As(err, &hku):
+		return hostCheck{Stage: "hostkey", Reason: "unknown", Fingerprint: hku.Got}, nil
 	case errors.Is(err, netguard.ErrForbidden):
 		return hostCheck{Stage: "address", Reason: "forbidden", Field: "address"}, nil
+	case errors.Is(err, sshx.ErrInteractiveAuthRequired):
+		return hostCheck{Stage: "auth", Reason: "interactive_required", LoginTested: true}, nil
 	case errors.Is(err, sshx.ErrAuthNotOffered):
 		return hostCheck{Stage: "auth", Reason: "not_offered", LoginTested: true}, nil
 	case errors.Is(err, sshx.ErrAuthFailed):
@@ -738,6 +934,10 @@ func (s *Server) checkFailure(ctx context.Context, err error) (hostCheck, error)
 		return hostCheck{Stage: "address", Reason: "dns", Field: "address"}, nil
 	case "bad_key":
 		return hostCheck{Stage: "auth", Reason: "bad_key", Field: "credential_id"}, nil
+	case "handshake_algo":
+		return hostCheck{Stage: "ssh", Reason: "algo"}, nil
+	case "handshake_reset":
+		return hostCheck{Stage: "ssh", Reason: "reset"}, nil
 	case "handshake":
 		return hostCheck{Stage: "ssh", Reason: "handshake", Field: "port"}, nil
 	case "refused":
