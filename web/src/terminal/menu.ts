@@ -237,6 +237,23 @@ function goesBetween(lines: string[], i: number, nextKey: number): boolean {
 // Not Claude Code's, which breaks at spaces only: "foo-" "bar" is "foo- bar".)
 const joinWrapped = (a: string, b: string) => (/[A-Za-z0-9]-$/.test(a) ? a + b : a + ' ' + b)
 
+const pathTokenCharRe = /^[A-Za-z0-9_.\-/]$/
+const commonFollowWords = new Set(['in', 'for', 'from', 'with', 'and', 'or', 'to', 'on', 'at', 'by', 'of', 'the', 'this', 'that', 'permanently'])
+
+function isSoftWrappedPathJoin(prev: string, next: string): boolean {
+  if (!prev || !next) return false
+  if (/[A-Za-z0-9]-$/.test(prev)) return pathTokenCharRe.test(next[0])
+  if (prev.endsWith('/')) return pathTokenCharRe.test(next[0])
+  const lastSp = Math.max(prev.lastIndexOf(' '), prev.lastIndexOf('\t'))
+  const lastTok = lastSp >= 0 ? prev.slice(lastSp + 1) : prev
+  if (lastTok.includes('/') && pathTokenCharRe.test(prev[prev.length - 1]) && pathTokenCharRe.test(next[0])) {
+    const sp = next.search(/[ \t]/)
+    const firstNext = sp >= 0 ? next.slice(0, sp) : next
+    if (/[/._-]/.test(firstNext) || !commonFollowWords.has(firstNext.toLowerCase())) return true
+  }
+  return false
+}
+
 // A line between choices: a rule (Claude Code's questions put their last
 // choices under one: "4. Chat about this"). Only in such a question.
 const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
@@ -438,7 +455,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean; submit?: boolean }[] = []
   let marked = 0
   let top = -1
-  let more: string[] = [] // (lines going on from the choice above them)
+  let more: { text: string; softWrap: boolean }[] = [] // (lines going on from the choice above them)
   let seenSubmit = false
   for (let i = end - 1; i >= 0; i--) {
     const m = menuLine.exec(lines[i])
@@ -455,11 +472,14 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         }
       }
       if (goesOn(lines, i, beside)) {
-        more.unshift(moreLine.exec(lines[i])![1])
+        more.unshift({ text: moreLine.exec(lines[i])![1], softWrap: false })
         continue
       }
       if (!told && rows.length > 0 && !rows[0].submit && goesBetween(lines, i, Number(rows[0].key))) {
-        more.unshift(lines[i].trim())
+        const rawLine = lines[i]
+        const prevRaw = i > 0 ? lines[i - 1] : ''
+        const softWrap = rawLine.length > 0 && rawLine[0] !== ' ' && rawLine[0] !== '\t' && !prevRaw.endsWith(' ') && !prevRaw.endsWith('\t')
+        more.unshift({ text: rawLine.trim(), softWrap })
         continue
       }
       // (A blank or a rule with more choices above it: still the menu.)
@@ -475,8 +495,13 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     }
     const most = codex || wideLabel ? maxCodexLabel : maxLabel
     const clipped = (s: string) => (s.length > most ? s.slice(0, most - 1) + '…' : s)
-    const label = told && !beside ? m[3] : codex ? [m[3], ...more].reduce(joinWrapped) : [m[3], ...more].join(' ')
-    const desc = told && !beside && more.length ? clipped(more.join(' ')) : undefined
+    const label =
+      told && !beside
+        ? m[3]
+        : codex
+          ? more.reduce((acc, p) => (p.softWrap && isSoftWrappedPathJoin(acc, p.text) ? acc + p.text : joinWrapped(acc, p.text)), m[3])
+          : more.reduce((acc, p) => (p.softWrap && isSoftWrappedPathJoin(acc, p.text) ? acc + p.text : acc + ' ' + p.text), m[3])
+    const desc = told && !beside && more.length ? clipped(more.map((p) => p.text).join(' ')) : undefined
     more = []
     top = i
     const selected = !!m[1]

@@ -479,9 +479,17 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 		}
 		return target, "", "", true
 	}
+	rawClean := strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen))
+	plain := panelSGR.ReplaceAllString(rawClean, "")
 	_, curDigest, _ := screenOf(rawScreen)
 	if curDigest != wantDigest {
-		if agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now()) {
+		matchedPlain := false
+		if agent == "opencode" && strings.Contains(rawClean, "\x1b[") {
+			plainTrimmed := strings.TrimRight(plain, " \t\n")
+			_, plainDigest, _ := screenOf([]byte(plainTrimmed))
+			matchedPlain = plainDigest == wantDigest
+		}
+		if !matchedPlain && (agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now())) {
 			return "", "screen_changed", "the screen changed; look again before answering", false
 		}
 	}
@@ -491,7 +499,6 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 	if convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
 		return "", "bad_request", "digit keys must be sent alone", false
 	}
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
 	if convo.IsMenuDigitKeys(keys) {
 		target, err := convo.ResolveMenuDigitTarget(agent, plain, keys, wantChoice)
 		if err != nil || target == "" {
@@ -502,7 +509,11 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 	if !keysHasEnter(keys) {
 		return "", "", "", true
 	}
-	target, err := convo.ResolveMenuEnterTarget(agent, plain, keys, wantChoice)
+	enterScreen := plain
+	if agent == "opencode" || agent == "" {
+		enterScreen = rawClean
+	}
+	target, err := convo.ResolveMenuEnterTarget(agent, enterScreen, keys, wantChoice)
 	if err != nil || target == "" {
 		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
 	}

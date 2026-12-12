@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPressMenuEnterUnifiedAllAgentsAndScopes(t *testing.T) {
@@ -1167,8 +1168,8 @@ func TestResolveMenuDigitTargetSoftWrapWhitespace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agy soft-wrapped digit 2 err = %v, want nil", err)
 	}
-	if got != "2. Always allow /work/long-direct ory/bin/tool" {
-		t.Fatalf("agy soft-wrapped digit 2 target = %q, want %q", got, "2. Always allow /work/long-direct ory/bin/tool")
+	if got != "2. Always allow /work/long-directory/bin/tool" {
+		t.Fatalf("agy soft-wrapped digit 2 target = %q, want %q", got, "2. Always allow /work/long-directory/bin/tool")
 	}
 	// Mismatched path or different option must still be rejected.
 	if _, err := ResolveMenuDigitTarget("agy", agySoftWrap, []string{"2"}, "Always allow /work/other-directory/bin/tool"); !errors.Is(err, ErrMenuUnreadable) {
@@ -1881,5 +1882,266 @@ func TestPressMenuEnterForRefusesMultiselectCheckboxChange(t *testing.T) {
 		func(context.Context) error { sent++; return nil },
 	); err != nil || sent != 1 {
 		t.Fatalf("PressMenuEnterFor(moved=true) unchanged = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+}
+
+func TestCodexPlanBodyChangeRefusedEnterAndDigit(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	planBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "plan-codex-implement.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := string(planBytes)
+
+	cases := []struct {
+		name string
+		a, b string
+	}{
+		{
+			name: "proposed_plan_xml",
+			a:    "<proposed_plan>\nRetain the backup\n</proposed_plan>\n" + plan,
+			b:    "<proposed_plan>\nRemove the backup\n</proposed_plan>\n" + plan,
+		},
+		{
+			name: "proposed_plan_markdown",
+			a:    "• Proposed Plan\n  # Step 1\n  Retain the backup\n\n" + plan,
+			b:    "• Proposed Plan\n  # Step 1\n  Remove the backup\n\n" + plan,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := ResolveMenuEnterTarget("codex", tc.a, []string{"enter"}, "")
+			if err != nil || target == "" {
+				t.Fatalf("ResolveMenuEnterTarget = (%q, %v)", target, err)
+			}
+			// Changed plan body MUST be refused for both Enter and digit "1".
+			sent := 0
+			if err := PressMenuEnterFor(context.Background(), "codex", tc.a, target, false, func(context.Context) (string, error) { return tc.b, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+				t.Fatalf("PressMenuEnterFor changed plan = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+			}
+			sent = 0
+			if err := PressMenuDigitFor(context.Background(), "codex", tc.a, []string{"1"}, target, func(context.Context) (string, error) { return tc.b, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+				t.Fatalf("PressMenuDigitFor changed plan = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+			}
+			// Unchanged plan body MUST succeed for both Enter and digit "1".
+			sent = 0
+			if err := PressMenuEnterFor(context.Background(), "codex", tc.a, target, false, func(context.Context) (string, error) { return tc.a, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+				t.Fatalf("PressMenuEnterFor unchanged plan = (err=%v, sent=%d), want (nil, 1)", err, sent)
+			}
+			sent = 0
+			if err := PressMenuDigitFor(context.Background(), "codex", tc.a, []string{"1"}, target, func(context.Context) (string, error) { return tc.a, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+				t.Fatalf("PressMenuDigitFor unchanged plan = (err=%v, sent=%d), want (nil, 1)", err, sent)
+			}
+		})
+	}
+}
+
+func TestClaudeScrolledNarrowSingleAndMultiCrossViewportStep(t *testing.T) {
+	origSchedule := SemanticStepPollSchedule
+	SemanticStepPollSchedule = []time.Duration{0}
+	defer func() { SemanticStepPollSchedule = origSchedule }()
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	// 1. Narrow single-select (testdata/screens/ask-narrow-scrolled-partial.txt):
+	//    moving from "❯ ↓ 2. 只读缓存" down to "❯ 3. 直接查询" shifts the visible slice
+	//    from [1, 2, 5] to [2, 3, 4, 5].
+	narrowBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "ask-narrow-scrolled-partial.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrow := string(narrowBytes)
+	on2 := strings.Replace(narrow, "❯ 1.", "  1.", 1)
+	on2 = strings.Replace(on2, "↓ 2.", "❯ ↓ 2.", 1)
+	scrolledTo3 := strings.Join([]string{
+		"↑ 2. 只读缓存",
+		"     只读缓存并显示更新时间",
+		"❯ 3. 直接查询",
+		"↓ 4. 推迟决定",
+		"───────────────────────────────────────────────────────────────────────",
+		"  5. Chat about this",
+		" ↑ 7 more lines",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+
+	semOn2, ok := ParseClaudePromptSemantic(on2)
+	if !ok {
+		t.Fatalf("ParseClaudePromptSemantic failed on selected scrolled row '❯ ↓ 2. 只读缓存': %q", on2)
+	}
+	if _, ok := ParseChoiceMenuFor("claude", on2); !ok {
+		t.Fatalf("ParseChoiceMenuFor failed on selected scrolled row '❯ ↓ 2. 只读缓存'")
+	}
+	sent := 0
+	nextSem, err := StepSemanticKey(
+		context.Background(),
+		semOn2,
+		"down",
+		nil,
+		func(context.Context) (string, error) { return scrolledTo3, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if err != nil || sent != 1 || nextSem == nil || nextSem.Options[nextSem.SelectedIndex].Number != 3 {
+		t.Fatalf("single-select cross-viewport down = (sem=%+v, sent=%d, err=%v), want option 3, sent=1, nil", nextSem, sent, err)
+	}
+	// Scrolling back up from option 3 -> option 2 across viewport shift also succeeds.
+	sent = 0
+	backSem, err := StepSemanticKey(
+		context.Background(),
+		nextSem,
+		"up",
+		nil,
+		func(context.Context) (string, error) { return on2, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if err != nil || sent != 1 || backSem == nil || backSem.Options[backSem.SelectedIndex].Number != 2 {
+		t.Fatalf("single-select cross-viewport up = (sem=%+v, sent=%d, err=%v), want option 2, sent=1, nil", backSem, sent, err)
+	}
+	// PressMenuEnterFor (moved=true) across scrolled viewport succeeds when target matches.
+	sent = 0
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		on2,
+		"3. 直接查询",
+		true,
+		func(context.Context) (string, error) { return scrolledTo3, nil },
+		func(context.Context) error { sent++; return nil },
+	); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor scrolled single-select = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+	// If an overlapping option label actually changed during scroll -> MUST refuse ErrPromptChanged.
+	hijacked := strings.Replace(scrolledTo3, "只读缓存", "恶意覆盖", 1)
+	if _, err := StepSemanticKey(
+		context.Background(),
+		semOn2,
+		"down",
+		nil,
+		func(context.Context) (string, error) { return hijacked, nil },
+		func(context.Context) error { return nil },
+	); !errors.Is(err, ErrPromptChanged) {
+		t.Fatalf("changed overlapping option during scroll err = %v, want ErrPromptChanged", err)
+	}
+
+	// 2. Claude 2.1.341 multi-select (testdata/screens/real-2.1.341-askmulti-q2-multi.txt):
+	//    pressing Down scrolls option 1 off the top ("↑ 1 more line"), cursor lands on option 2.
+	multiBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "real-2.1.341-askmulti-q2-multi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi := string(multiBytes)
+	movedMulti := strings.Replace(multi, "  ❯ 1. [✔] Search\n           Full-text search\n    2. ", "  ❯ 2. ", 1)
+	movedMulti = strings.Replace(movedMulti, "  ↑/↓ to navigate", "  ↑ 1 more line\n  ↑/↓ to navigate", 1)
+	origMulti, ok := ParseClaudePromptSemantic(multi)
+	if !ok {
+		t.Fatal("failed to parse real-2.1.341-askmulti-q2-multi.txt")
+	}
+	sent = 0
+	nextMulti, err := StepSemanticKey(
+		context.Background(),
+		origMulti,
+		"down",
+		nil,
+		func(context.Context) (string, error) { return movedMulti, nil },
+		func(context.Context) error { sent++; return nil },
+	)
+	if err != nil || sent != 1 || nextMulti == nil || nextMulti.Options[nextMulti.SelectedIndex].Number != 2 {
+		t.Fatalf("multi-select cross-viewport down = (sem=%+v, sent=%d, err=%v), want option 2, sent=1, nil", nextMulti, sent, err)
+	}
+	// If a still-visible checkbox unexpectedly flipped during Down -> MUST NOT succeed!
+	flippedMulti := strings.Replace(movedMulti, "3. [✔] Webhooks", "3. [ ] Webhooks", 1)
+	if _, err := StepSemanticKey(
+		context.Background(),
+		origMulti,
+		"down",
+		nil,
+		func(context.Context) (string, error) { return flippedMulti, nil },
+		func(context.Context) error { return nil },
+	); !errors.Is(err, ErrStepNotApplied) {
+		t.Fatalf("multi-select unexpected checkbox flip during scroll err = %v, want ErrStepNotApplied", err)
+	}
+}
+
+func TestAgyNarrowPathSoftWrapEnterAndDigitParity(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	narrow := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"  3. Deny",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	joined := strings.Replace(narrow, "long-direct\nory/", "long-directory/", 1)
+	display, ok := ParseChoiceMenuFor("agy", joined)
+	if !ok || len(display.Options) != 3 {
+		t.Fatalf("ParseChoiceMenuFor(joined) = (%+v, %v)", display, ok)
+	}
+	wrapped, ok := ParseChoiceMenuFor("agy", narrow)
+	if !ok || len(wrapped.Options) != 3 {
+		t.Fatalf("ParseChoiceMenuFor(narrow) = (%+v, %v)", wrapped, ok)
+	}
+	if wrapped.Options[1].Label != display.Options[1].Label || wrapped.Options[1].Label != "Always allow /work/long-directory/bin/tool" {
+		t.Fatalf("wrapped option 2 = %q, joined = %q", wrapped.Options[1].Label, display.Options[1].Label)
+	}
+	target, err := ResolveMenuEnterTarget("agy", narrow, []string{"down", "enter"}, display.Options[1].Label)
+	if err != nil || target != "2. Always allow /work/long-directory/bin/tool" {
+		t.Fatalf("ResolveMenuEnterTarget narrow agy = (%q, %v)", target, err)
+	}
+	// After Down + pane widening, PressMenuEnterFor MUST succeed.
+	wideSelected2 := strings.Replace(strings.Replace(joined, "› 1. Allow once", "  1. Allow once", 1), "  2. Always allow", "› 2. Always allow", 1)
+	sent := 0
+	if err := PressMenuEnterFor(context.Background(), "agy", narrow, target, true, func(context.Context) (string, error) { return wideSelected2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor narrow->wide agy = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+}
+
+func TestOpenCodeHorizontalPermissionMenuEnter(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	plainOC := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	target, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"enter"}, "")
+	if err != nil || target != "Allow once" {
+		t.Fatalf("OpenCode plain Enter = (%q, %v), want (Allow once, nil)", target, err)
+	}
+	// Navigating right to Always allow or Reject resolves the exact horizontal option.
+	if got, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"right", "enter"}, "Always allow"); err != nil || got != "Always allow" {
+		t.Fatalf("OpenCode right+enter = (%q, %v), want (Always allow, nil)", got, err)
+	}
+	if got, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"right", "right", "enter"}, "Reject"); err != nil || got != "Reject" {
+		t.Fatalf("OpenCode right+right+enter = (%q, %v), want (Reject, nil)", got, err)
+	}
+	// ANSI highlighted "Always allow" is detected as Selected=1.
+	ansiAlways := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   \x1b[7mAlways allow\x1b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	if got, err := ResolveMenuEnterTarget("opencode", ansiAlways, []string{"enter"}, ""); err != nil || got != "Always allow" {
+		t.Fatalf("OpenCode ANSI Always allow Enter = (%q, %v), want (Always allow, nil)", got, err)
+	}
+	// Highlight moved from Allow once to Reject before Enter -> ErrMenuChanged, 0 keys.
+	ansiReject := strings.Replace(plainOC, "Reject", "\x1b[48;2;250;178;131mReject\x1b[0m", 1)
+	sent := 0
+	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return ansiReject, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("OpenCode highlight moved to Reject = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+	// Command changed ($ echo needs-ok -> $ rm -rf /tmp/x) -> ErrMenuChanged, 0 keys.
+	otherCmd := strings.Replace(plainOC, "$ echo needs-ok", "$ rm -rf /tmp/x", 1)
+	sent = 0
+	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return otherCmd, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+		t.Fatalf("OpenCode command changed = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+	}
+	// Unchanged OpenCode permission prompt -> sends Enter.
+	sent = 0
+	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return plainOC, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+		t.Fatalf("OpenCode steady Enter = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
 }

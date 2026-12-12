@@ -2209,7 +2209,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if delay <= 0 {
 			return s.waitAlerts.current(tag, wait) && !s.paneWatched(sess.ID, tr.Pane.ID) && sessRunning(sess)
 		}
-		text0, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
+		text0, d0, hasD0 := s.readPaneScreenFor(sess, tr.Pane.ID, isAgyAgent(tr.Pane.Agent) || s.isAgyHerdrPane(sess.ID, tr.Pane.ID))
 		if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
 			return false
 		}
@@ -2238,7 +2238,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				return false
 			}
 			now := time.Now()
-			_, d1, hasD1 := s.readPaneScreen(sess, tr.Pane.ID)
+			_, d1, hasD1 := s.readPaneScreenFor(sess, tr.Pane.ID, isAgyAgent(tr.Pane.Agent) || s.isAgyHerdrPane(sess.ID, tr.Pane.ID))
 			if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
 				return false
 			}
@@ -2495,7 +2495,7 @@ func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, stri
 }
 
 func (s *Server) readWaitAskScreen(sess *term.Session, pane herdr.Pane) (waitAsk, string, string) {
-	if text, digest, ok := s.readPaneScreen(sess, pane.ID); ok {
+	if text, digest, ok := s.readPaneScreenFor(sess, pane.ID, isAgyAgent(pane.Agent) || s.isAgyHerdrPane(sess.ID, pane.ID)); ok {
 		scrAsk := waitQuestionFor(pane.Agent, text)
 		if scrAsk.kind != waitKindUnknown && len(scrAsk.menu) >= 2 && (scrAsk.question != "" || scrAsk.command != "") {
 			return scrAsk, digest, text
@@ -2570,10 +2570,10 @@ cat "$f"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath) + " " + sshx.QuoteShell(pane)
 }
 
-// readPaneScreen reads a waiting pane's screen via herdr or read-only tmux
+// readPaneScreenFor reads a waiting pane's screen via herdr or read-only tmux
 // capture-pane (or waitScreenHook in tests). For tmux, digest is returned
 // empty so push action buttons (which target herdr) are never attached.
-func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest string, ok bool) {
+func (s *Server) readPaneScreenFor(sess *term.Session, pane string, agyPane bool) (text, digest string, ok bool) {
 	if hook := getWaitScreenHook(); hook != nil {
 		return hook(sess, pane)
 	}
@@ -2608,8 +2608,11 @@ func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest s
 		return "", "", false
 	}
 	defer c.Close()
-	full, text, digest, _, err := paneScreenFullFor(ctx, c, pane, false)
-	if err == nil {
+	full, text, digest, _, err := paneScreenFullFor(ctx, c, pane, agyPane)
+	if err == nil && agyPane {
+		s.noteAgyPane(sess.ID, pane, true)
+	}
+	if err == nil && !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		s.countdowns.remember(digest, []byte(full))
 	}
 	return text, digest, err == nil

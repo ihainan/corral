@@ -469,4 +469,77 @@ const buildEnv = () => {
   assert.equal(replies[0].instance_id, 'toolu_plan_wrap')
 }
 
+// 11. agy narrow path soft-wrap ("long-direct\nory/bin/tool") joins without
+//     inserting a space so frontend and backend produce the exact same label.
+{
+  const menuUrl = toDataUrl(
+    readRel('../src/terminal/menu.ts').replace("'./screenDecor'", JSON.stringify(screenDecorUrl)),
+  )
+  const { choices } = await import(menuUrl)
+  const agyNarrowPath = [
+    'Allow running this command?',
+    '  /work/long-directory/bin/tool --check',
+    '',
+    '› 1. Allow once',
+    '  2. Always allow /work/long-direct',
+    'ory/bin/tool',
+    '  3. Deny',
+    '',
+    'Esc to cancel',
+  ].join('\n')
+  const opts = choices(agyNarrowPath, 'agy')
+  assert.equal(opts.length, 3, 'agy narrow path menu must parse 3 choices')
+  assert.equal(opts[1].rawLabel, 'Always allow /work/long-directory/bin/tool', 'agy mid-path soft wrap must join without space')
+  assert.deepEqual(opts[1].keys, ['down', 'enter'], 'Esc to cancel menu uses arrow+enter')
+}
+
+// 12. steadily refuses countdown retry if instance_id changed between reads.
+{
+  const apiStubUrl = toDataUrl(`export class ApiError extends Error {
+    constructor(status, code, message, extra = {}) {
+      super(message || code)
+      this.status = status
+      this.code = code
+      this.extra = extra
+    }
+  }`)
+  const steadyUrl = toDataUrl(
+    readRel('../src/terminal/steadyReply.ts')
+      .replace("'../api'", JSON.stringify(apiStubUrl))
+      .replace(/import type .*\n/g, ''),
+  )
+  const { keepShown, steadily } = await import(steadyUrl)
+  const { ApiError: SteadyApiError } = await import(apiStubUrl)
+  const mkCountdown = (secs) =>
+    [
+      'Bash command',
+      '  pwd',
+      '',
+      `⚠ Claude Code will automatically deny this request in 1:${secs}, to avoid blocking progress on an unattended session.`,
+      '',
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+    ].join('\n')
+  const s1 = keepShown({ text: mkCountdown('55'), digest: 'dig-cd-1', instance_id: 'toolu_cd_1' })
+  let sendCalls = 0
+  let refused = false
+  try {
+    await steadily(
+      async () => {
+        sendCalls++
+        throw new SteadyApiError(409, 'screen_changed', 'changed', {})
+      },
+      async () => ({ text: mkCountdown('54'), digest: 'dig-cd-2', instance_id: 'toolu_cd_2' }),
+      { digest: s1.digest, instance_id: s1.instance_id, keys: ['1'] },
+      () => true,
+      true,
+    )
+  } catch (e) {
+    refused = e instanceof SteadyApiError && e.code === 'screen_changed'
+  }
+  assert.equal(refused, true, 'steadily must refuse countdown retry when instance_id changes')
+  assert.equal(sendCalls, 1, 'steadily must not resend when instance_id changed')
+}
+
 console.log('ask digit choice tests: all passed')

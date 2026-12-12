@@ -1828,3 +1828,84 @@ func TestCorraldReview1208TitledBorder(t *testing.T) {
 		t.Fatalf("corrald askDialogBounds must reject titled border between review and menu: (%d, %d)", top, end)
 	}
 }
+
+func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	screenA := "Run this command?\n  echo alpha\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	screenB := "Run this command?\n  echo beta\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	screenGone := "Working again; no option menu.\n"
+
+	runCase := func(t *testing.T, finalScreen string, keys []string) (proto.PaneSendResult, []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var reads int
+		var typed []string
+		sock := startFakeHerdrSocketServer(t, func(method string, p map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				reads++
+				text := screenA
+				if reads > 2 {
+					text = finalScreen
+				}
+				return map[string]any{"read": map[string]any{"text": text}}, nil
+			case "pane.send_keys":
+				for _, k := range p["keys"].([]any) {
+					typed = append(typed, fmt.Sprint(k))
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		// Legacy gateway format: "areply:<digest>" with NO ":<hex-target>" suffix.
+		gate := "areply:" + steadyDigest([]byte(screenA))
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    keys,
+			Gate:    gate,
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return res, append([]string(nil), typed...)
+	}
+
+	// 1. Menu vanishes before final re-read -> exit 21 (menu_unreadable), 0 keys typed.
+	resGone, typedGone := runCase(t, screenGone, []string{"1"})
+	if resGone.Exit != 21 || len(typedGone) != 0 {
+		t.Fatalf("legacy digit menu gone = (exit=%d, typed=%v), want (21, [])", resGone.Exit, typedGone)
+	}
+	// 2. Prompt command changes before final re-read -> exit 20 (menu_changed), 0 keys typed.
+	resChanged, typedChanged := runCase(t, screenB, []string{"1"})
+	if resChanged.Exit != 20 || len(typedChanged) != 0 {
+		t.Fatalf("legacy digit prompt changed = (exit=%d, typed=%v), want (20, [])", resChanged.Exit, typedChanged)
+	}
+	// 3. Steady menu -> exit 0, single key "1" typed.
+	resOK, typedOK := runCase(t, screenA, []string{"1"})
+	if resOK.Exit != 0 || len(typedOK) != 1 || typedOK[0] != "1" {
+		t.Fatalf("legacy digit steady = (exit=%d, typed=%v), want (0, [1])", resOK.Exit, typedOK)
+	}
+	// 4. Legacy digit combo ["down", "1"] -> refused fail-closed, 0 keys typed.
+	resCombo, typedCombo := runCase(t, screenA, []string{"down", "1"})
+	if resCombo.Exit != 21 || len(typedCombo) != 0 {
+		t.Fatalf("legacy digit combo = (exit=%d, typed=%v), want (21, [])", resCombo.Exit, typedCombo)
+	}
+}

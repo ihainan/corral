@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1011,5 +1013,224 @@ func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
 	}
 	if fOldSem.paneSendCalls.Load() != 0 || fOldSem.sshSendCalls.Load() != 1 {
 		t.Fatalf("old corrald claude digit calls: paneSend=%d sshSend=%d, want 0 and 1", fOldSem.paneSendCalls.Load(), fOldSem.sshSendCalls.Load())
+	}
+}
+
+func TestCustomTmuxSocketSSHFallbackAtomicHostInstanceCheck(t *testing.T) {
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────",
+		"Bash command",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	log1 := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_socket_a","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	log2 := log1 +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_socket_a","content":"/work"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_socket_b","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+
+	// 1. Verify gateway passes bound instance ID + log path into the remote SSH
+	//    command when custom tmux socket falls back to SSH (helper lacks sem:).
+	var noSem []string
+	for _, feat := range proto.DefaultFeatures() {
+		if !strings.HasPrefix(feat, "reply_semantic_gate") {
+			noSem = append(noSem, feat)
+		}
+	}
+	f := newSSHFallbackReplyFixtureWithFeatures(t, true, noSem, pwdScreen, log1)
+	f.env.sess.SetTmuxIdentity("$0", "99", "/tmp/tmux-1000/custom")
+
+	var capturedCmd string
+	f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			switch {
+			case strings.Contains(cmd, "corral-send-"):
+				_, _ = io.Copy(io.Discard, ch)
+				f.mu.Lock()
+				capturedCmd = cmd
+				f.mu.Unlock()
+				f.sshSendCalls.Add(1)
+				// Simulate remote host check_claude_inst exiting 25 when
+				// toolu_socket_a was answered after the gateway's last read!
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{25}))
+				return
+			case strings.Contains(cmd, f.sid+".jsonl"):
+				_, _ = ch.Write([]byte(log1))
+			case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
+				_, _ = ch.Write([]byte(fmt.Sprintf("%d\n%s%s", len(pwdScreen), pwdScreen, pwdScreen)))
+			case strings.Contains(cmd, "capture-pane"):
+				_, _ = ch.Write([]byte(pwdScreen))
+			default:
+				locateOut := "tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + f.sid + "\nlog=" + f.logPath + "\nagent=claude\nTMUX=/tmp/tmux-1000/custom,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+				_, _ = ch.Write([]byte(locateOut))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+
+	dig, instID, _ := f.readScreen(t)
+	if instID != "toolu_socket_a" {
+		t.Fatalf("screen instance_id = %q, want toolu_socket_a", instID)
+	}
+	p := f.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = instID
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := f.call("reply", p)
+	if st != http.StatusConflict || resp["error"] != "instance_changed" {
+		t.Fatalf("remote host exit 25 reply = (%d, %+v), want (409, instance_changed)", st, resp)
+	}
+	f.mu.Lock()
+	gotCmd := capturedCmd
+	f.mu.Unlock()
+	if !strings.Contains(gotCmd, "check_claude_inst") || !strings.Contains(gotCmd, "'toolu_socket_a'") || !strings.Contains(gotCmd, f.logPath) {
+		t.Fatalf("remote SSH send command missing atomic check_claude_inst args: %s", gotCmd)
+	}
+
+	// 2. When atomic host-side verification is impossible (missing LogPath on
+	//    VerifyFinalScreen), runGated refuses fail-closed with 0 SSH sends.
+	var refMeta *gatedRefusalMeta
+	_, err := f.env.srv.runGated(context.Background(), f.env.sess, gatedReq{
+		Gate:              "reply:" + dig,
+		Mode:              "tmux",
+		Session:           "s1",
+		Pane:              "%0",
+		Keys:              []string{"1"},
+		Agent:             "claude",
+		MenuWant:          "1. Yes",
+		InitialScreen:     pwdScreen,
+		InstanceID:        "toolu_socket_a",
+		LogPath:           "", // missing log path -> cannot verify atomically on host
+		RefusalOut:        &refMeta,
+		VerifyFinalScreen: func(context.Context, []byte) *sshFinalRefusal { return nil },
+	})
+	if err == nil || refMeta == nil || refMeta.Reason != "cannot_verify" {
+		t.Fatalf("missing logPath must fail closed: err=%v ref=%+v", err, refMeta)
+	}
+
+	// 3. Execute the real generated convoGatedWithTmuxAndInstance shell script
+	//    locally with a fake tmux binary + real JSONL log file: pending log1
+	//    sends key (exit 0); swapped log2 (identical pixels, toolu_socket_a
+	//    answered and toolu_socket_b pending) exits 25 with 0 keys sent!
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("sh"); err == nil {
+			tmpDir := t.TempDir()
+			logFile := filepath.Join(tmpDir, f.sid+".jsonl")
+			sentFile := filepath.Join(tmpDir, "sent.log")
+			binDir := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			screenFile := filepath.Join(tmpDir, "screen.txt")
+			if err := os.WriteFile(screenFile, []byte(pwdScreen), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			homeDir := filepath.Join(tmpDir, "home")
+			clSessions := filepath.Join(homeDir, ".claude", "sessions")
+			if err := os.MkdirAll(clSessions, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Spawn a dummy foreground child holding our real /proc/<pid>/stat & environ.
+			sleepCmd := exec.Command("sh", "-c", "sleep 30")
+			sleepCmd.Env = append(os.Environ(), "TMUX=/tmp/tmux-1000/custom,99,0", "TMUX_PANE=%0", "CLAUDE_CONFIG_DIR="+filepath.Join(homeDir, ".claude"))
+			if err := sleepCmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sleepCmd.Process.Kill(); _ = sleepCmd.Wait() })
+			pid := int64(sleepCmd.Process.Pid)
+			statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			statStr := string(statBytes)
+			rest := strings.Fields(statStr[strings.LastIndex(statStr, ") ")+2:])
+			var startTicks int64
+			_, _ = fmt.Sscan(rest[19], &startTicks)
+			pgrp := rest[2]
+			tpgid := rest[5]
+			// Only run full sh exec if sleep process is in foreground of its tty (or test check_claude_inst directly).
+			ttyTarget, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+			if pgrp == tpgid && ttyTarget != "" {
+				if err := os.WriteFile(filepath.Join(clSessions, fmt.Sprintf("%d.json", pid)), []byte(`{"sessionId":"`+f.sid+`","status":"waiting","waitingFor":"permission prompt"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				fakeTmux := fmt.Sprintf(`#!/bin/sh
+while true; do
+  case "$1" in
+    -u) shift ;;
+    -S|-L) shift 2 ;;
+    *) break ;;
+  esac
+done
+case "$1" in
+  display-message)
+    case "$*" in
+      *pane_tty*) printf '%%s\n' %q ;;
+      *) printf '%%s\n' '99 $0 %%0' ;;
+    esac ;;
+  capture-pane) cat %q ;;
+  send-keys) printf '%%s\n' "$*" >> %q ;;
+  delete-buffer) ;;
+esac
+`, ttyTarget, screenFile, sentFile)
+				homeBin := filepath.Join(homeDir, "bin")
+				if err := os.MkdirAll(homeBin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeBin, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				_, scrDig, _ := screenOf([]byte(pwdScreen))
+				cmdStr := convoGatedWithTmuxAndInstance(
+					"reply:"+scrDig, "tmux", "s1", "%0", "", pid, startTicks, f.sid, "keys", []string{"1"}, 0,
+					tmuxTargetID{SessionID: "$0", ServerPID: "99", SocketPath: "/tmp/tmux-1000/custom"},
+					claudeHostInstance{ID: "toolu_socket_a", LogPath: logFile},
+				)
+				runWithLog := func(content string) (int, string) {
+					_ = os.Remove(sentFile)
+					if err := os.WriteFile(logFile, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					c := exec.Command("sh", "-c", cmdStr)
+					c.Env = []string{
+						"PATH=" + binDir + ":" + os.Getenv("PATH"),
+						"HOME=" + homeDir,
+						"TMPDIR=" + tmpDir,
+						"XDG_RUNTIME_DIR=" + tmpDir,
+					}
+					out, err := c.CombinedOutput()
+					if err == nil {
+						return 0, string(out)
+					}
+					if ee, ok := err.(*exec.ExitError); ok {
+						return ee.ExitCode(), string(out)
+					}
+					t.Fatalf("sh exec error: %v (out=%q)", err, string(out))
+					return -1, ""
+				}
+				if rc, out := runWithLog(log2); rc != 25 {
+					t.Fatalf("swapped log2 remote exit = %d, want 25 (out=%q)", rc, out)
+				}
+				if _, err := os.Stat(sentFile); !os.IsNotExist(err) {
+					t.Fatalf("swapped log2 must send 0 keys, sentFile exists")
+				}
+				if rc, out := runWithLog(log1); rc != 0 {
+					t.Fatalf("pending log1 remote exit = %d, want 0 (out=%q)", rc, out)
+				}
+				sentBytes, err := os.ReadFile(sentFile)
+				if err != nil || !strings.Contains(string(sentBytes), "send-keys") {
+					t.Fatalf("pending log1 expected send-keys, got err=%v content=%q", err, string(sentBytes))
+				}
+			}
+		}
 	}
 }

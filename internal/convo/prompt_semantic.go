@@ -424,13 +424,19 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 		return false
 	}
 	// Verify it aligns reasonably with the preceding option's head or description indent.
+	// When a selected scrolled row renders both cursor and scroll arrow (e.g.
+	// "❯ ↓ 2. Label"), its head is 2 columns wider than the description indent.
 	head := menuChoiceHeadRe.FindString(stripBoxBorders(lines[optLine]))
 	if head != "" {
 		headLen := len([]rune(head))
-		if beside {
-			return lead >= headLen-1 && lead <= headLen+2
+		minSlack := 1
+		if strings.Contains(head, "❯") && (strings.Contains(head, "↑") || strings.Contains(head, "↓")) {
+			minSlack = 3
 		}
-		return lead >= headLen-1 && lead <= headLen+4
+		if beside {
+			return lead >= headLen-minSlack && lead <= headLen+2
+		}
+		return lead >= headLen-minSlack && lead <= headLen+4
 	}
 	return true
 }

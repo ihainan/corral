@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ErrMenuChanged is returned by PressMenuEnterFor when the live terminal screen
@@ -130,6 +131,52 @@ func normMenuText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func isPathTokenByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+		b == '_' || b == '-' || b == '.' || b == '/'
+}
+
+func isCommonFollowWord(w string) bool {
+	switch strings.ToLower(w) {
+	case "in", "for", "from", "with", "and", "or", "to", "on", "at", "by", "of", "the", "this", "that", "permanently":
+		return true
+	}
+	return false
+}
+
+// isSoftWrappedPathJoin reports whether a column-0 continuation line (next) is
+// a terminal mid-path or mid-hyphen soft wrap of prev (e.g. "/work/long-direct"
+// + "ory/bin/tool", ".../web/" + "handlers/...", or "extra-nested-" +
+// "directory-level/..."), as opposed to a word-boundary wrap.
+func isSoftWrappedPathJoin(prev, next string) bool {
+	if prev == "" || next == "" {
+		return false
+	}
+	if len(prev) >= 2 && prev[len(prev)-1] == '-' {
+		c := prev[len(prev)-2]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			return isPathTokenByte(next[0])
+		}
+	}
+	if prev[len(prev)-1] == '/' {
+		return isPathTokenByte(next[0])
+	}
+	lastTok := prev
+	if sp := strings.LastIndexAny(prev, " \t"); sp >= 0 {
+		lastTok = prev[sp+1:]
+	}
+	if strings.ContainsRune(lastTok, '/') && isPathTokenByte(prev[len(prev)-1]) && isPathTokenByte(next[0]) {
+		firstNext := next
+		if sp := strings.IndexAny(next, " \t"); sp >= 0 {
+			firstNext = next[:sp]
+		}
+		if strings.ContainsAny(firstNext, "/._-") || !isCommonFollowWord(firstNext) {
+			return true
+		}
+	}
+	return false
+}
+
 func menuJoinWrapped(a, b string) string {
 	if len(a) >= 2 && a[len(a)-1] == '-' {
 		c := a[len(a)-2]
@@ -230,11 +277,12 @@ func devinApprovalSubject(ap *DevinApproval) string {
 }
 
 var (
-	menuPromptHeaderRe = regexp.MustCompile(`(?i)^(?:` +
+	menuCodexPlanHeaderRe = regexp.MustCompile(`(?i)^implement\s+this\s+plan\?$`)
+	menuPromptHeaderRe    = regexp.MustCompile(`(?i)^(?:` +
 		`(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$` +
 		`|run\s+command\??$` +
 		`|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b` +
-		`|implement\s+this\s+plan\?$` +
+		`|(?:△\s*)?permission\s+required\b` +
 		`|do\s+you\s+trust\b` +
 		`|update\s+available\b` +
 		`|ready\s+to\s+code\?$` +
@@ -328,6 +376,12 @@ func menuPromptSubjectSlice(lines []string, top int) []string {
 				break
 			}
 		}
+		if leadSpaces <= 1 && menuCodexPlanHeaderRe.MatchString(clean) {
+			// Codex plan cards render the proposed plan body ABOVE
+			// "Implement this plan?" — keep the full prefix so any change to
+			// the plan body is detected before confirming.
+			return lines[:top]
+		}
 		if leadSpaces <= 1 && menuPromptHeaderRe.MatchString(clean) {
 			bound = i
 			break
@@ -369,6 +423,7 @@ func ParseChoiceMenu(screen string) (*ParsedMenu, bool) {
 // ParseChoiceMenuFor parses an approval or choice menu using agent-specific
 // wrapping and footer rules matching web/src/terminal/menu.ts.
 func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
+	rawNorm := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
 	plain := cleanMenuScreen(screen)
 	ag := strings.ToLower(strings.TrimSpace(agent))
 	parseDevin := func() (*ParsedMenu, bool) {
@@ -411,13 +466,19 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 	if m, ok := parseCursorChoiceMenu(lines); ok {
 		return m, true
 	}
+	if ag == "opencode" {
+		return parseOpenCodeHorizontalMenu(rawNorm, plain)
+	}
 	if ag == "" {
 		if cxLines, hasCodexFooter, ok := codexMenuLines(lines); ok {
 			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, true); ok {
 				return m, true
 			}
 		}
-		return parseDevin()
+		if m, ok := parseDevin(); ok {
+			return m, true
+		}
+		return parseOpenCodeHorizontalMenu(rawNorm, plain)
 	}
 	return nil, false
 }
@@ -463,8 +524,17 @@ func menuGoesOnMode(lines []string, i int, beside, codex bool) bool {
 			if codex {
 				return lead >= headNumLen
 			}
+			dualScrollCursor := (strings.Contains(head, "❯") || strings.Contains(head, "›")) &&
+				(strings.Contains(head, "↑") || strings.Contains(head, "↓"))
 			if beside {
-				return lead >= headNumLen-1 && lead <= headLen
+				minLead := headNumLen - 1
+				if dualScrollCursor {
+					minLead = headNumLen - 3
+				}
+				return lead >= minLead && lead <= headLen
+			}
+			if dualScrollCursor && (lead == headLen-2 || lead == headNumLen-2) {
+				return true
 			}
 			return lead == headLen || lead == headNumLen
 		}
@@ -836,8 +906,12 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 		submit   bool
 		scrolled bool
 	}
+	type menuContPart struct {
+		text     string
+		softWrap bool
+	}
 	var rows []row
-	var more []string
+	var more []menuContPart
 	marked := 0
 	top := -1
 	seenSubmit := false
@@ -860,12 +934,19 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 			}
 			if menuGoesOnMode(lines, i, beside, codex) {
 				if mm := menuMoreLineRe.FindStringSubmatch(lines[i]); mm != nil {
-					more = append([]string{mm[1]}, more...)
+					more = append([]menuContPart{{text: mm[1], softWrap: false}}, more...)
 				}
 				continue
 			}
 			if !told && len(rows) > 0 && !rows[0].submit && menuGoesBetween(lines, i, rows[0].num) {
-				more = append([]string{strings.TrimSpace(lines[i])}, more...)
+				rawLine := lines[i]
+				prevRaw := ""
+				if i > 0 {
+					prevRaw = lines[i-1]
+				}
+				softWrap := len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '\t' &&
+					!strings.HasSuffix(prevRaw, " ") && !strings.HasSuffix(prevRaw, "\t")
+				more = append([]menuContPart{{text: strings.TrimSpace(rawLine), softWrap: softWrap}}, more...)
 				continue
 			}
 			if told && len(rows) > 0 && len(more) == 0 && menuBetweenRuleRe.MatchString(lines[i]) {
@@ -889,11 +970,21 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 		} else if codex {
 			joined = m[3]
 			for _, part := range more {
-				joined = menuJoinWrapped(joined, part)
+				if part.softWrap && isSoftWrappedPathJoin(joined, part.text) {
+					joined += part.text
+				} else {
+					joined = menuJoinWrapped(joined, part.text)
+				}
 			}
 		} else {
-			parts := append([]string{m[3]}, more...)
-			joined = strings.Join(parts, " ")
+			joined = m[3]
+			for _, part := range more {
+				if part.softWrap && isSoftWrappedPathJoin(joined, part.text) {
+					joined += part.text
+				} else {
+					joined += " " + part.text
+				}
+			}
 		}
 		text := normMenuText(joined)
 		more = nil
@@ -1117,6 +1208,401 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 	return &ParsedMenu{Kind: "cursor", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj}, true
 }
 
+var (
+	ocHorizHintTailRe = regexp.MustCompile(`(?i)\s{2,}(?:ctrl\+\S|⇆|←|→|enter\s+confirm\b|esc\s+dismiss\b)`)
+	ocHorizHintCueRe  = regexp.MustCompile(`(?i)\benter\s+confirm\b|⇆\s*select|\besc\s+dismiss\b`)
+	ocPermHeaderRe    = regexp.MustCompile(`(?i)(?:^|[\s┃│])(?:△\s*)?permission\s+required\b`)
+	ocLeftBarStripRe  = regexp.MustCompile(`^[ \t]*[┃│][ \t]?`)
+	ocMultiSpaceRe    = regexp.MustCompile(`\s{2,}`)
+	ocActionLabelRe   = regexp.MustCompile(`(?i)^(?:allow\s+once|always\s+allow|allow\s+always|reject|deny|allow|once|always)$`)
+	ocTextMarkerRe    = regexp.MustCompile(`^(?:([❯>▸▶●])\s*(.+)|\[([^\[\]]+)\])$`)
+)
+
+type ocAnsiCellStyle struct {
+	bg   string
+	fg   string
+	rev  bool
+	bold bool
+	dim  bool
+}
+
+func parseOCAnsiLineStyles(rawLine string) ([]ocAnsiCellStyle, bool) {
+	if !strings.Contains(rawLine, "\x1b[") {
+		return nil, false
+	}
+	var styles []ocAnsiCellStyle
+	var cur ocAnsiCellStyle
+	for i := 0; i < len(rawLine); {
+		if rawLine[i] == '\x1b' && i+1 < len(rawLine) && rawLine[i+1] == '[' {
+			j := i + 2
+			for j < len(rawLine) && ((rawLine[j] >= '0' && rawLine[j] <= '9') || rawLine[j] == ';' || rawLine[j] == ':') {
+				j++
+			}
+			if j < len(rawLine) && rawLine[j] == 'm' {
+				params := rawLine[i+2 : j]
+				applyOCSGR(&cur, params)
+				i = j + 1
+				continue
+			}
+		}
+		_, sz := utf8.DecodeRuneInString(rawLine[i:])
+		if sz <= 0 {
+			sz = 1
+		}
+		styles = append(styles, cur)
+		i += sz
+	}
+	return styles, true
+}
+
+func applyOCSGR(st *ocAnsiCellStyle, params string) {
+	if params == "" {
+		*st = ocAnsiCellStyle{}
+		return
+	}
+	parts := strings.Split(params, ";")
+	for i := 0; i < len(parts); i++ {
+		code := parts[i]
+		if code == "" || code == "0" {
+			*st = ocAnsiCellStyle{}
+			continue
+		}
+		switch code {
+		case "1":
+			st.bold = true
+		case "2":
+			st.dim = true
+		case "7":
+			st.rev = true
+		case "22":
+			st.bold = false
+			st.dim = false
+		case "27":
+			st.rev = false
+		case "39":
+			st.fg = ""
+		case "49":
+			st.bg = ""
+		case "38":
+			if i+2 < len(parts) && parts[i+1] == "5" {
+				st.fg = "38;5;" + parts[i+2]
+				i += 2
+			} else if i+4 < len(parts) && parts[i+1] == "2" {
+				st.fg = strings.Join(parts[i:i+5], ";")
+				i += 4
+			}
+		case "48":
+			if i+2 < len(parts) && parts[i+1] == "5" {
+				st.bg = "48;5;" + parts[i+2]
+				i += 2
+			} else if i+4 < len(parts) && parts[i+1] == "2" {
+				st.bg = strings.Join(parts[i:i+5], ";")
+				i += 4
+			}
+		default:
+			n, err := strconv.Atoi(code)
+			if err != nil {
+				continue
+			}
+			if (n >= 30 && n <= 37) || (n >= 90 && n <= 97) {
+				st.fg = code
+			} else if (n >= 40 && n <= 47) || (n >= 100 && n <= 107) {
+				st.bg = code
+			}
+		}
+	}
+}
+
+func dominantOCSpanStyle(styles []ocAnsiCellStyle, plainRunes []rune, start, end int) ocAnsiCellStyle {
+	counts := make(map[ocAnsiCellStyle]int)
+	var best ocAnsiCellStyle
+	bestN := 0
+	for col := start; col < end && col < len(styles) && col < len(plainRunes); col++ {
+		if unicode.IsSpace(plainRunes[col]) {
+			continue
+		}
+		st := styles[col]
+		counts[st]++
+		if counts[st] > bestN {
+			bestN = counts[st]
+			best = st
+		}
+	}
+	return best
+}
+
+// detectOCHorizAnsiSelection determines which horizontal option is highlighted
+// by ANSI SGR styles. Returns (idx, true, false) when a single highlighted
+// option is identified, (-1, false, true) when styles are ambiguous (fail
+// closed), or (-1, false, false) when ANSI styles do not distinguish options.
+func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel int, found bool, ambiguous bool) {
+	styles, hasAnsi := parseOCAnsiLineStyles(rawLine)
+	if !hasAnsi || len(spans) < 2 {
+		return -1, false, false
+	}
+	plainRunes := []rune(plainLine)
+	optStyles := make([]ocAnsiCellStyle, len(spans))
+	for i, sp := range spans {
+		optStyles[i] = dominantOCSpanStyle(styles, plainRunes, sp[0], sp[1])
+	}
+	type bgKey struct {
+		bg  string
+		rev bool
+	}
+	bgCounts := make(map[bgKey]int, len(optStyles))
+	for _, st := range optStyles {
+		bgCounts[bgKey{bg: st.bg, rev: st.rev}]++
+	}
+	if len(bgCounts) > 1 {
+		if len(optStyles) >= 3 {
+			// In a 3+ button row, unselected buttons share a common background
+			// while the focused button has a unique accent/reverse style.
+			uniqueIdx := -1
+			uniqueCount := 0
+			for i, st := range optStyles {
+				if bgCounts[bgKey{bg: st.bg, rev: st.rev}] == 1 {
+					uniqueIdx = i
+					uniqueCount++
+				}
+			}
+			if uniqueCount == 1 {
+				return uniqueIdx, true, false
+			}
+			return -1, false, true
+		}
+		// 2-button row: pick the one with reverse video or explicit background.
+		hiIdx := -1
+		hiCount := 0
+		for i, st := range optStyles {
+			if st.rev || st.bg != "" {
+				hiIdx = i
+				hiCount++
+			}
+		}
+		if hiCount == 1 {
+			return hiIdx, true, false
+		}
+		return -1, false, true
+	}
+	// All options share the same bg/rev; check if a unique option differs by
+	// fg/bold/dim styling.
+	type fgKey struct {
+		fg   string
+		bold bool
+		dim  bool
+	}
+	fgCounts := make(map[fgKey]int, len(optStyles))
+	for _, st := range optStyles {
+		fgCounts[fgKey{fg: st.fg, bold: st.bold, dim: st.dim}]++
+	}
+	if len(fgCounts) > 1 {
+		if len(optStyles) >= 3 {
+			uniqueIdx := -1
+			uniqueCount := 0
+			for i, st := range optStyles {
+				if fgCounts[fgKey{fg: st.fg, bold: st.bold, dim: st.dim}] == 1 {
+					uniqueIdx = i
+					uniqueCount++
+				}
+			}
+			if uniqueCount == 1 {
+				return uniqueIdx, true, false
+			}
+			return -1, false, true
+		}
+		hiIdx := -1
+		hiCount := 0
+		for i, st := range optStyles {
+			if st.bold && !st.dim {
+				hiIdx = i
+				hiCount++
+			}
+		}
+		if hiCount == 1 {
+			return hiIdx, true, false
+		}
+	}
+	return -1, false, false
+}
+
+// parseOpenCodeHorizontalMenu parses OpenCode 2.2.6+'s horizontal permission
+// action bar (e.g. "Allow once   Always allow   Reject   ctrl+f fullscreen  ⇆ select  enter confirm").
+func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bool) {
+	rawLines := strings.Split(strings.TrimRight(rawScreen, "\n"), "\n")
+	plainLines := strings.Split(strings.TrimRight(plainScreen, "\n"), "\n")
+	if len(plainLines) == 0 {
+		return nil, false
+	}
+	end := len(plainLines)
+	for end > 0 && strings.TrimSpace(plainLines[end-1]) == "" {
+		end--
+	}
+	if end <= 0 {
+		return nil, false
+	}
+	minRow := end - 15
+	if minRow < 0 {
+		minRow = 0
+	}
+	for rowIdx := end - 1; rowIdx >= minRow; rowIdx-- {
+		plainLine := plainLines[rowIdx]
+		if strings.TrimSpace(plainLine) == "" {
+			continue
+		}
+		// Strip optional leading OpenCode left-bar ("  ┃  ") while keeping rune
+		// offset into plainLine for ANSI span mapping.
+		barMatch := ocLeftBarStripRe.FindStringIndex(plainLine)
+		contentStartByte := 0
+		if barMatch != nil {
+			contentStartByte = barMatch[1]
+		}
+		rest := plainLine[contentStartByte:]
+		hasRowHint := ocHorizHintCueRe.MatchString(rest)
+		optSeg := rest
+		if hloc := ocHorizHintTailRe.FindStringIndex(rest); hloc != nil {
+			optSeg = rest[:hloc[0]]
+		}
+		leadTrim := len(optSeg) - len(strings.TrimLeft(optSeg, " \t"))
+		trimmedOptSeg := strings.TrimSpace(optSeg)
+		if trimmedOptSeg == "" {
+			continue
+		}
+		// Split horizontal buttons by 2+ spaces, recording rune spans in plainLine.
+		type candOpt struct {
+			rawLabel string
+			label    string
+			marked   bool
+			span     [2]int
+		}
+		sepLocs := ocMultiSpaceRe.FindAllStringIndex(trimmedOptSeg, -1)
+		var cands []candOpt
+		pos := 0
+		baseByte := contentStartByte + leadTrim
+		addPart := func(s, e int) {
+			tok := strings.TrimSpace(trimmedOptSeg[s:e])
+			if tok == "" {
+				return
+			}
+			marked := false
+			lbl := tok
+			if mm := ocTextMarkerRe.FindStringSubmatch(tok); mm != nil {
+				marked = true
+				if mm[2] != "" {
+					lbl = strings.TrimSpace(mm[2])
+				} else if mm[3] != "" {
+					lbl = strings.TrimSpace(mm[3])
+				}
+			}
+			lbl = normMenuText(lbl)
+			startRune := utf8.RuneCountInString(plainLine[:baseByte+s])
+			endRune := utf8.RuneCountInString(plainLine[:baseByte+e])
+			cands = append(cands, candOpt{
+				rawLabel: tok,
+				label:    lbl,
+				marked:   marked,
+				span:     [2]int{startRune, endRune},
+			})
+		}
+		for _, loc := range sepLocs {
+			addPart(pos, loc[0])
+			pos = loc[1]
+		}
+		addPart(pos, len(trimmedOptSeg))
+		if len(cands) < 2 || len(cands) > 4 {
+			continue
+		}
+		actionHits := 0
+		for _, c := range cands {
+			if ocActionLabelRe.MatchString(c.label) {
+				actionHits++
+			}
+		}
+		if actionHits < 2 {
+			continue
+		}
+		// Require OpenCode permission context: key hints on/below the row OR
+		// "Permission required" header within 30 lines above.
+		hasBelowHint := hasRowHint
+		for k := rowIdx + 1; k < end && k <= rowIdx+3; k++ {
+			if ocHorizHintCueRe.MatchString(plainLines[k]) {
+				hasBelowHint = true
+				break
+			}
+		}
+		hasPermHeader := false
+		hdrMin := rowIdx - 30
+		if hdrMin < 0 {
+			hdrMin = 0
+		}
+		for k := rowIdx - 1; k >= hdrMin; k-- {
+			if ocPermHeaderRe.MatchString(plainLines[k]) {
+				hasPermHeader = true
+				break
+			}
+		}
+		if !hasBelowHint && !hasPermHeader {
+			continue
+		}
+		// Determine highlighted option: ANSI SGR > explicit text marker > default 0.
+		spans := make([][2]int, len(cands))
+		for i, c := range cands {
+			spans[i] = c.span
+		}
+		selIdx := -1
+		if rowIdx < len(rawLines) {
+			if idx, ok, ambig := detectOCHorizAnsiSelection(rawLines[rowIdx], plainLine, spans); ambig {
+				return nil, false
+			} else if ok {
+				selIdx = idx
+			}
+		}
+		if selIdx < 0 {
+			markedCount := 0
+			markedIdx := -1
+			for i, c := range cands {
+				if c.marked {
+					markedCount++
+					markedIdx = i
+				}
+			}
+			if markedCount > 1 {
+				return nil, false
+			}
+			if markedCount == 1 {
+				selIdx = markedIdx
+			} else {
+				// OpenCode 2.2.6 renders the horizontal bar with the first
+				// option ("Allow once") initially focused when read in plain text.
+				selIdx = 0
+			}
+		}
+		opts := make([]MenuOption, len(cands))
+		for i, c := range cands {
+			opts[i] = MenuOption{
+				Target:   c.label,
+				Label:    c.label,
+				Selected: i == selIdx,
+			}
+		}
+		subj := ""
+		if rowIdx > 0 {
+			strippedAbove := make([]string, rowIdx)
+			for i := 0; i < rowIdx; i++ {
+				strippedAbove[i] = ocLeftBarStripRe.ReplaceAllString(plainLines[i], "")
+			}
+			subj = menuSubjectFromLines(menuPromptSubjectSlice(strippedAbove, rowIdx))
+		}
+		return &ParsedMenu{
+			Kind:     "opencode_horizontal",
+			Options:  opts,
+			Selected: selIdx,
+			MenuTop:  rowIdx,
+			Subject:  subj,
+		}, true
+	}
+	return nil, false
+}
+
 // MenuSelectedTarget extracts the currently highlighted option's canonical
 // target (name + scope when present) from any supported approval/choice menu.
 func MenuSelectedTarget(screen string) (string, bool) {
@@ -1188,6 +1674,17 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 	}
 	idx := m.Selected
 	for _, k := range keys[:len(keys)-1] {
+		if m.Kind == "opencode_horizontal" {
+			switch k {
+			case "right", "Right":
+				idx++
+			case "left", "Left":
+				idx--
+			default:
+				return "", ErrMenuUnreadable
+			}
+			continue
+		}
 		switch k {
 		case "down", "Down":
 			idx++
@@ -1204,7 +1701,8 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 	if target == "" {
 		return "", ErrMenuUnreadable
 	}
-	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) &&
+		!digitChoiceMatchesOptionInList(wantChoice, idx, digitMatchOptsFromMenu(m)) {
 		return "", ErrMenuUnreadable
 	}
 	return target, nil
@@ -1364,6 +1862,156 @@ func menuCheckedStateSame(a, b *ParsedMenu) bool {
 	return true
 }
 
+// SameSemanticPromptAcrossScroll reports whether prev and next represent the
+// same Claude Code prompt when arrow navigation scrolls the visible option
+// viewport (e.g. narrow AskUserQuestion single-select or multi-select menus).
+// When neither frame is scrolled, strict ContentHash equality is required.
+func SameSemanticPromptAcrossScroll(prev, next *PromptSemantic) bool {
+	if prev == nil || next == nil || prev.Kind != next.Kind {
+		return false
+	}
+	if prev.ContentHash == next.ContentHash {
+		return true
+	}
+	if !prev.Scrolled && !next.Scrolled {
+		return false
+	}
+	if prev.ToolName != next.ToolName || prev.AgentType != next.AgentType ||
+		prev.Subject != next.Subject {
+		return false
+	}
+	if len(prev.Tabs) > 0 && len(next.Tabs) > 0 {
+		if !SamePromptTabSet(prev, next) || !samePromptTabAnswered(prev.Tabs, next.Tabs) {
+			return false
+		}
+	}
+	if prev.Question != "" && next.Question != "" && !sameWrappedText(prev.Question, next.Question) {
+		return false
+	}
+	prevByNum := make(map[int]PromptOption, len(prev.Options))
+	var prevSubmit *PromptOption
+	for i := range prev.Options {
+		o := prev.Options[i]
+		if o.IsSubmit {
+			cp := o
+			prevSubmit = &cp
+		} else if o.Number > 0 {
+			prevByNum[o.Number] = o
+		}
+	}
+	nextByNum := make(map[int]PromptOption, len(next.Options))
+	var nextSubmit *PromptOption
+	for i := range next.Options {
+		o := next.Options[i]
+		if o.IsSubmit {
+			cp := o
+			nextSubmit = &cp
+		} else if o.Number > 0 {
+			nextByNum[o.Number] = o
+		}
+	}
+	overlap := 0
+	sameKeySet := len(prevByNum) == len(nextByNum) && ((prevSubmit != nil) == (nextSubmit != nil))
+	for num, po := range prevByNum {
+		no, ok := nextByNum[num]
+		if !ok {
+			sameKeySet = false
+			continue
+		}
+		overlap++
+		if po.Label != no.Label || po.Checkbox != no.Checkbox || po.IsSubmit != no.IsSubmit {
+			return false
+		}
+		if po.Description != no.Description && !sameWrappedText(po.Description, no.Description) {
+			return false
+		}
+	}
+	if prevSubmit != nil && nextSubmit != nil {
+		overlap++
+		if prevSubmit.Label != nextSubmit.Label {
+			return false
+		}
+	}
+	// Require at least one shared option across a 1-step viewport scroll, and
+	// refuse if the exact same option numbers remained visible while ContentHash
+	// changed (meaning prompt content itself changed rather than scrolling).
+	if overlap == 0 || sameKeySet {
+		return false
+	}
+	return true
+}
+
+func visibleCheckedMatches(prev, next *PromptSemantic, wantChecked []int, toggledNum int) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	wantSet := make(map[int]bool, len(wantChecked))
+	for _, n := range wantChecked {
+		wantSet[n] = true
+	}
+	prevVis := make(map[int]bool, len(prev.Options))
+	for _, o := range prev.Options {
+		if o.Checkbox && o.Number > 0 {
+			prevVis[o.Number] = true
+		}
+	}
+	toggledSeen := toggledNum == 0
+	for _, o := range next.Options {
+		if !o.Checkbox || o.Number <= 0 {
+			continue
+		}
+		if o.Number == toggledNum {
+			toggledSeen = true
+			if o.Checked != wantSet[o.Number] {
+				return false
+			}
+			continue
+		}
+		if prevVis[o.Number] && o.Checked != wantSet[o.Number] {
+			return false
+		}
+	}
+	return toggledSeen
+}
+
+func scrolledCursorMatchesStep(curSem, nextSem *PromptSemantic, dir string) bool {
+	if curSem == nil || nextSem == nil ||
+		curSem.SelectedIndex < 0 || curSem.SelectedIndex >= len(curSem.Options) ||
+		nextSem.SelectedIndex < 0 || nextSem.SelectedIndex >= len(nextSem.Options) {
+		return false
+	}
+	curOpt := curSem.Options[curSem.SelectedIndex]
+	nextOpt := nextSem.Options[nextSem.SelectedIndex]
+	switch dir {
+	case "down":
+		if curOpt.Number > 0 && nextOpt.Number == curOpt.Number+1 {
+			return true
+		}
+		if !curOpt.IsSubmit && nextOpt.IsSubmit {
+			return true
+		}
+		if curOpt.IsSubmit && nextOpt.Number > 0 {
+			return true
+		}
+		if curOpt.Number > 0 && nextOpt.Number > curOpt.Number &&
+			nextSem.SelectedIndex > 0 && nextSem.Options[nextSem.SelectedIndex-1].Number == curOpt.Number {
+			return true
+		}
+	case "up":
+		if curOpt.Number > 1 && nextOpt.Number == curOpt.Number-1 {
+			return true
+		}
+		if curOpt.IsSubmit && !nextOpt.IsSubmit && nextOpt.Number > 0 {
+			return true
+		}
+		if curOpt.Number > 0 && nextOpt.Number > 0 && nextOpt.Number < curOpt.Number &&
+			nextSem.SelectedIndex+1 < len(nextSem.Options) && nextSem.Options[nextSem.SelectedIndex+1].Number == curOpt.Number {
+			return true
+		}
+	}
+	return false
+}
+
 // menuPromptSame verifies that initialScreen and liveScreen show the same
 // prompt subject (command/question/tool/approval body) and compatible
 // interaction state (checkbox selections and tab answered state, plus full
@@ -1375,11 +2023,17 @@ func menuPromptSame(agent, initialScreen string, initMenu *ParsedMenu, liveScree
 		initSem, ok1 := ParseClaudePromptSemantic(initialScreen)
 		liveSem, ok2 := ParseClaudePromptSemantic(liveScreen)
 		if ok1 && ok2 {
-			if initSem.Kind != liveSem.Kind || initSem.ContentHash != liveSem.ContentHash {
+			if initSem.Kind != liveSem.Kind {
 				return false
 			}
 			if !moved {
-				return initSem.StateHash == liveSem.StateHash
+				return initSem.ContentHash == liveSem.ContentHash && initSem.StateHash == liveSem.StateHash
+			}
+			if initSem.ContentHash != liveSem.ContentHash {
+				if !SameSemanticPromptAcrossScroll(initSem, liveSem) {
+					return false
+				}
+				return visibleCheckedMatches(initSem, liveSem, initSem.CheckedSet, 0)
 			}
 			return slices.Equal(initSem.CheckedSet, liveSem.CheckedSet) &&
 				samePromptTabAnswered(initSem.Tabs, liveSem.Tabs)
@@ -1609,6 +2263,47 @@ func ResolveMenuDigitTarget(agent, screen string, keys []string, wantChoice stri
 		return "", ErrMenuUnreadable
 	}
 	if !digitChoiceMatchesOptionInList(wantChoice, matchedIdx, digitMatchOptsFromMenu(m)) {
+		return "", ErrMenuUnreadable
+	}
+	return target, nil
+}
+
+// ResolveMenuDigitTargetFromScreen resolves the canonical target for a single
+// digit key ("1"-"9") directly from an already digest-verified initial screen
+// when a legacy gateway did not attach an explicit option target. It enforces
+// the same structural checks as ResolveMenuDigitTarget (single digit, non-Devin
+// numbered menu, cursor not on "Type something", unique printed option number).
+func ResolveMenuDigitTargetFromScreen(agent, screen string, keys []string) (string, error) {
+	digit, ok := menuDigitKey(keys)
+	if !ok {
+		return "", ErrMenuUnreadable
+	}
+	m, ok := parseChoiceMenuForDigit(agent, screen)
+	if !ok || m == nil || len(m.Options) == 0 {
+		return "", ErrMenuUnreadable
+	}
+	if m.Selected >= 0 && m.Selected < len(m.Options) && isMenuOwnInputLabel(m.Options[m.Selected].Label) {
+		return "", ErrMenuUnreadable
+	}
+	seen := make(map[int]bool, len(m.Options))
+	matchedIdx := -1
+	for i, opt := range m.Options {
+		if opt.Number == 0 {
+			continue
+		}
+		if opt.Number < 1 || opt.Number > 9 || seen[opt.Number] {
+			return "", ErrMenuUnreadable
+		}
+		seen[opt.Number] = true
+		if opt.Number == digit {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 {
+		return "", ErrMenuUnreadable
+	}
+	target := strings.TrimSpace(m.Options[matchedIdx].Target)
+	if target == "" {
 		return "", ErrMenuUnreadable
 	}
 	return target, nil
@@ -1902,7 +2597,8 @@ func ResolveSemanticEnterTarget(sem *PromptSemantic, keys []string, wantChoice s
 	if target == "" {
 		return "", ErrMenuUnreadable
 	}
-	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) &&
+		!digitChoiceMatchesOptionInList(wantChoice, idx, digitMatchOptsFromSemantic(sem)) {
 		return "", ErrMenuUnreadable
 	}
 	return target, nil
@@ -2064,6 +2760,7 @@ func StepSemanticKey(
 	mode := stepModeTerminal
 	wantIdx := curSem.SelectedIndex
 	var wantChecked []int
+	toggledNum := 0
 
 	curOnOwn := curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) &&
 		semOwnTypeRe.MatchString(curSem.Options[curSem.SelectedIndex].Label)
@@ -2077,14 +2774,16 @@ func StepSemanticKey(
 
 	switch normKey {
 	case "down":
-		if curSem.SelectedIndex+1 >= len(curSem.Options) {
+		canScrollDown := curSem.Scrolled && curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Number > 0
+		if curSem.SelectedIndex+1 >= len(curSem.Options) && !canScrollDown {
 			return curSem, ErrMenuUnreadable
 		}
 		mode = stepModeCursor
 		wantIdx = curSem.SelectedIndex + 1
 		wantChecked = curSem.CheckedSet
 	case "up":
-		if curSem.SelectedIndex-1 < 0 {
+		canScrollUp := curSem.Scrolled && curSem.SelectedIndex == 0 && len(curSem.Options) > 0 && curSem.Options[0].Number > 1
+		if curSem.SelectedIndex-1 < 0 && !canScrollUp {
 			return curSem, ErrMenuUnreadable
 		}
 		mode = stepModeCursor
@@ -2093,7 +2792,8 @@ func StepSemanticKey(
 	case "space":
 		if curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Checkbox && !curOnOwn {
 			mode = stepModeToggle
-			wantChecked = toggleIntInSortedSet(curSem.CheckedSet, curSem.Options[curSem.SelectedIndex].Number)
+			toggledNum = curSem.Options[curSem.SelectedIndex].Number
+			wantChecked = toggleIntInSortedSet(curSem.CheckedSet, toggledNum)
 		}
 	case "tab", "shift+tab", "btab", "left", "right":
 		// When cursor is on the free-text "Type something else" row or on the
@@ -2115,6 +2815,7 @@ func StepSemanticKey(
 			for _, o := range curSem.Options {
 				if o.Number == d && o.Checkbox {
 					mode = stepModeToggle
+					toggledNum = d
 					wantChecked = toggleIntInSortedSet(curSem.CheckedSet, d)
 					break
 				}
@@ -2192,17 +2893,25 @@ func StepSemanticKey(
 		lastSem = nextSem
 		switch mode {
 		case stepModeCursor:
-			if nextSem.ContentHash != curSem.ContentHash {
+			if !SameSemanticPromptAcrossScroll(curSem, nextSem) {
 				return nextSem, ErrPromptChanged
 			}
-			if nextSem.SelectedIndex == wantIdx && slices.Equal(nextSem.CheckedSet, wantChecked) {
+			if nextSem.ContentHash == curSem.ContentHash {
+				if nextSem.SelectedIndex == wantIdx && slices.Equal(nextSem.CheckedSet, wantChecked) {
+					return nextSem, nil
+				}
+			} else if scrolledCursorMatchesStep(curSem, nextSem, normKey) && visibleCheckedMatches(curSem, nextSem, wantChecked, 0) {
 				return nextSem, nil
 			}
 		case stepModeToggle:
-			if nextSem.ContentHash != curSem.ContentHash {
+			if !SameSemanticPromptAcrossScroll(curSem, nextSem) {
 				return nextSem, ErrPromptChanged
 			}
-			if slices.Equal(nextSem.CheckedSet, wantChecked) {
+			if nextSem.ContentHash == curSem.ContentHash {
+				if slices.Equal(nextSem.CheckedSet, wantChecked) {
+					return nextSem, nil
+				}
+			} else if visibleCheckedMatches(curSem, nextSem, wantChecked, toggledNum) {
 				return nextSem, nil
 			}
 		case stepModeTab:

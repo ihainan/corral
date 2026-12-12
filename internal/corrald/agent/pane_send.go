@@ -1525,12 +1525,25 @@ func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Cont
 	case r.pg.agy == "reply":
 		agentKind = "agy"
 	}
+	wantTarget := strings.TrimSpace(r.pg.menuWant)
+	if wantTarget == "" {
+		// Legacy gateway (e.g. older gateway with upgraded corrald) sent
+		// areply:<digest> / reply:<digest> without a :<hex-target> suffix.
+		// Resolve the expected target from the digest-verified initial screen
+		// (or refuse fail-closed if unreadable) so the live screen is STILL
+		// verified right before sending the digit key.
+		resolved, rerr := convo.ResolveMenuDigitTargetFromScreen(agentKind, r.initialReplyScreen, keys)
+		if rerr != nil || resolved == "" {
+			return 21
+		}
+		wantTarget = resolved
+	}
 	err := convo.PressMenuDigitFor(
 		r.ctx,
 		agentKind,
 		r.initialReplyScreen,
 		keys,
-		r.pg.menuWant,
+		wantTarget,
 		func(ctx context.Context) (string, error) {
 			if !r.front() {
 				if r.paneMoved {
@@ -1616,7 +1629,10 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				moved = true
 				continue
 			}
-			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && r.pg.menuWant != "" && convo.IsMenuDigitKeys(r.p.Keys) {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveDigit(r.p.Keys) {
+				if !convo.IsMenuDigitKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
 				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
 					if _, ok := r.verifyTmuxOwnership(); !ok {
 						return errMenuPaneMoved
@@ -1796,7 +1812,10 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				moved = true
 				continue
 			}
-			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && r.pg.menuWant != "" && convo.IsMenuDigitKeys(r.p.Keys) {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveDigit(r.p.Keys) {
+				if !convo.IsMenuDigitKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
 				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {

@@ -200,6 +200,13 @@ func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 }
 
 func (s *Server) permSessionCtx(sess *term.Session, pane string) permSessionCtx {
+	return s.permSessionCtxWith(sess, pane, nil)
+}
+
+// permSessionCtxWith is permSessionCtx for callers that already hold held.mu
+// (the conversation read path). When the pane's state is held itself, its
+// binding is read without locking again; sync.Mutex is not reentrant.
+func (s *Server) permSessionCtxWith(sess *term.Session, pane string, held *convoState) permSessionCtx {
 	ctx := permSessionCtxFromSession(sess, pane)
 	if s == nil || sess == nil {
 		return ctx
@@ -248,7 +255,9 @@ func (s *Server) permSessionCtx(sess *term.Session, pane string) permSessionCtx 
 	}
 	if pane != "" {
 		if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-			st.mu.Lock()
+			if st != held {
+				st.mu.Lock()
+			}
 			if st.bind != nil && (st.bind.Agent == "" || st.bind.Agent == "claude") {
 				if st.bind.PID > 0 && st.bind.Start > 0 {
 					ctx.ProcPID = st.bind.PID
@@ -258,7 +267,9 @@ func (s *Server) permSessionCtx(sess *term.Session, pane string) permSessionCtx 
 					ctx.ClaudeSessionIDs = []string{sid}
 				}
 			}
-			st.mu.Unlock()
+			if st != held {
+				st.mu.Unlock()
+			}
 		}
 	}
 	return ctx
@@ -2668,7 +2679,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 		}
 		subagentID = strings.TrimSpace(st.sid)
 	}
-	pctx := s.permSessionCtx(sess, pane)
+	pctx := s.permSessionCtxWith(sess, pane, st)
 	if agent == proto.PermissionAgentCodex && st.reason == "" {
 		sid := strings.ToLower(strings.TrimSpace(st.sid))
 		if sid == "" && st.bind != nil {

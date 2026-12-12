@@ -163,9 +163,15 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 	prevProbe := herdrReplyProbeHook
 	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
 		n := probeCalls.Add(1)
-		raw := curFirstLog.Load().(string)
+		v1 := curFirstLog.Load()
+		if v1 == nil {
+			return herdrClaudeProbeResult{}, false
+		}
+		raw := v1.(string)
 		if n >= 2 {
-			raw = curSecondLog.Load().(string)
+			if v2 := curSecondLog.Load(); v2 != nil {
+				raw = v2.(string)
+			}
 		}
 		return herdrClaudeProbeResult{
 			probed: true, scanAt: time.Now(), bootID: bootID, btime: 1700000000, hz: 100, fgClaudeCount: 1,
@@ -188,14 +194,19 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_bash_A","content":"ok"}]}}` + "\n" +
 		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_bash_B","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
 	hd.setScreen(bashScreen)
-	digBash, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	curFirstLog.Store(bashA)
+	curSecondLog.Store(bashA)
+	probeCalls.Store(0)
+	scrBash := admin.do("GET", base+"screen", nil).json()
+	digBash, _ := scrBash["digest"].(string)
+	instBash, _ := scrBash["instance_id"].(string)
 
 	for _, tc := range []struct {
 		name string
 		body map[string]any
 	}{
-		{"enter", map[string]any{"digest": digBash, "keys": []string{"enter"}}},
-		{"digit", map[string]any{"digest": digBash, "keys": []string{"1"}, "choice": "Yes"}},
+		{"enter", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"enter"}}},
+		{"digit", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"1"}, "choice": "Yes"}},
 	} {
 		probeCalls.Store(0)
 		curFirstLog.Store(bashA)
@@ -219,18 +230,23 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_ask_A","content":"done"}]}}` + "\n" +
 		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_B","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Which features should be enabled?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"
 	hd.setScreen(askMulti)
-	digAsk, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	curFirstLog.Store(askA)
+	curSecondLog.Store(askA)
+	probeCalls.Store(0)
+	scrAsk := admin.do("GET", base+"screen", nil).json()
+	digAsk, _ := scrAsk["digest"].(string)
+	instAsk, _ := scrAsk["instance_id"].(string)
 
 	probeCalls.Store(0)
 	curFirstLog.Store(askA)
 	curSecondLog.Store(askB)
-	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "text": "custom feature"})
+	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "text": "custom feature"})
 	mustBilingualRefusal(t, rText, "cannot_verify", "instance_changed")
 
 	probeCalls.Store(0)
 	curFirstLog.Store(askA)
 	curSecondLog.Store(askB)
-	rSpace := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "keys": []string{"space"}})
+	rSpace := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "keys": []string{"space"}})
 	mustBilingualRefusal(t, rSpace, "cannot_verify", "instance_changed")
 	if len(hd.typed()) != 0 {
 		t.Fatalf("swapped instance across Enter/Digit/Text/Space must send 0 keys, got %v", hd.typed())
@@ -240,7 +256,7 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 	probeCalls.Store(0)
 	curFirstLog.Store(askA)
 	curSecondLog.Store(askA)
-	rSpaceOK := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "keys": []string{"space"}})
+	rSpaceOK := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "keys": []string{"space"}})
 	mustStatus(t, rSpaceOK, http.StatusOK, "steady AskUserQuestion standalone space")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "space" {
 		t.Fatalf("expected space typed, got %v", got)
@@ -249,7 +265,6 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 	// 2c. Ambiguous identical candidates {A1, A2} -> {B1, B2} or {B1} MUST refuse;
 	// same set {A2, A1} succeeds.
 	hd.setScreen("step-ambig\n" + bashScreen)
-	digAmb, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	ambA := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_a1","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n" +
 		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_a2","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
 	ambB := ambA +
@@ -259,19 +274,25 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 	ambSingleB := ambA +
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"ok"},{"type":"tool_result","tool_use_id":"toolu_a2","content":"ok"}]}}` + "\n" +
 		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
+	probeCalls.Store(0)
+	curFirstLog.Store(ambA)
+	curSecondLog.Store(ambA)
+	scrAmb := admin.do("GET", base+"screen", nil).json()
+	digAmb, _ := scrAmb["digest"].(string)
+	instAmb, _ := scrAmb["instance_id"].(string)
 
 	for _, nextLog := range []string{ambB, ambSingleB} {
 		probeCalls.Store(0)
 		curFirstLog.Store(ambA)
 		curSecondLog.Store(nextLog)
-		rSwap := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "keys": []string{"enter"}})
+		rSwap := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
 		mustBilingualRefusal(t, rSwap, "cannot_verify", "instance_changed")
 	}
 
 	probeCalls.Store(0)
 	curFirstLog.Store(ambA)
 	curSecondLog.Store(ambA)
-	rSameAmb := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "keys": []string{"enter"}})
+	rSameAmb := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
 	mustStatus(t, rSameAmb, http.StatusOK, "ambiguous same candidate set succeeds")
 }
 
@@ -843,7 +864,10 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 	mustBilingualRefusal(t, rMacNoLog, "cannot_verify", "log_unavailable")
 
 	probeMode.Store(1)
-	rMacOK := admin.do("POST", base+"reply", map[string]any{"digest": digMac, "keys": []string{"enter"}})
+	scrMac := admin.do("GET", base+"screen", nil).json()
+	digMac, _ = scrMac["digest"].(string)
+	instMac, _ := scrMac["instance_id"].(string)
+	rMacOK := admin.do("POST", base+"reply", map[string]any{"digest": digMac, "instance_id": instMac, "keys": []string{"enter"}})
 	mustStatus(t, rMacOK, http.StatusOK, "macOS/BSD no-/proc fallback with valid UUID log succeeds")
 
 	// 8b parser test: noproc=1 output with non-matching path or symlink rejected.
@@ -900,11 +924,13 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 
 	// 8c end-to-end: initial 512 KiB truncated -> expanded to 4 MiB -> final probe ALSO uses >= 4 MiB!
 	hd.setScreen(makeClaudeBashPromptScreen("echo big-log"))
-	digBig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(3)
+	scrBig := admin.do("GET", base+"screen", nil).json()
+	digBig, _ := scrBig["digest"].(string)
+	instBig, _ := scrBig["instance_id"].(string)
 	probeCount.Store(0)
 	lastFinalTail.Store(0)
-	rBig := admin.do("POST", base+"reply", map[string]any{"digest": digBig, "keys": []string{"enter"}})
+	rBig := admin.do("POST", base+"reply", map[string]any{"digest": digBig, "instance_id": instBig, "keys": []string{"enter"}})
 	mustStatus(t, rBig, http.StatusOK, "expanded 4 MiB tail must carry over to final probe")
 	if gotTail := int(lastFinalTail.Load()); gotTail < claudeInstanceExpandedTailBytes {
 		t.Fatalf("final probe tailBytes = %d, want >= %d", gotTail, claudeInstanceExpandedTailBytes)

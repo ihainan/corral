@@ -358,8 +358,20 @@ export function useReply(
                   ? 'state'
                   : 'changed'
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
-        if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
-        else void load().then(() => live.current && setChanged(nextChanged))
+        const extraInst = typeof e.extra.instance_id === 'string' ? e.extra.instance_id : undefined
+        const needsInst = targetRef.current.agent === 'claude' || !targetRef.current.agent
+        if (typeof e.extra.digest === 'string' && (extraInst || !needsInst)) {
+          setScreen(
+            keepShown({
+              text: String(e.extra.text ?? ''),
+              digest: e.extra.digest,
+              cut: e.extra.cut === true,
+              ...(extraInst ? { instance_id: extraInst } : {}),
+            }),
+          )
+        } else {
+          void load().then(() => live.current && setChanged(nextChanged))
+        }
         setChanged(nextChanged)
       } else if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
         setRefusalCode(e.code)
@@ -674,14 +686,14 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
 // another choice, asked anew. Enter takes the choice marked on the screen,
 // so it asks as that one does.)
 function useConfirm(
-  screen: { text: string; digest: string } | null,
+  screen: { text: string; digest: string; instance_id?: string } | null,
   opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[],
   send: (keys: string[], choice?: string) => void,
   onStart?: () => void,
   canAct?: () => boolean,
 ) {
   const [asked, setAsked] = useState<{ key: string; digest: string } | null>(null)
-  const digest = screen?.digest ?? ''
+  const digest = screen ? screen.digest + '\0' + (screen.instance_id ?? '') : ''
   useEffect(() => {
     if (!asked) return
     const tm = window.setTimeout(() => setAsked(null), 6000)

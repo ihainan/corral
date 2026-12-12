@@ -458,7 +458,10 @@ func TestHerdrReplyChecksCurrentLogWhenHerdrLagsAndFailsClosedOnProcChange(t *te
 
 	// 2. When C.jsonl actually matches the screen, approval succeeds even while herdr lags at A.
 	curLogBytes = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ok","name":"Bash","input":{"command":"echo safe-cmd"}}]}}` + "\n")
-	rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	scrOK := admin.do("GET", base+"screen", nil).json()
+	digOK, _ := scrOK["digest"].(string)
+	instOK, _ := scrOK["instance_id"].(string)
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": digOK, "instance_id": instOK, "keys": []string{"enter"}})
 	mustStatus(t, rOK, http.StatusOK, "matching command while herdr lags at A")
 	if len(hd.typed()) != 1 {
 		t.Fatalf("expected 1 key sent when C.jsonl matches, got %v", hd.typed())

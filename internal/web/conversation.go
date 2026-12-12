@@ -5580,8 +5580,38 @@ func tmuxPaneLockSocketTag(mode, sock string) string {
 	return "-" + hex.EncodeToString(sum[:6])
 }
 
+var claudeHostInstIDRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+// claudeHostInstance carries the bound Claude Code main-session tool_use ID
+// and non-symlink JSONL log path for atomic host-side verification inside the
+// remote convoGated shell script right before sending keys or text.
+type claudeHostInstance struct {
+	ID      string
+	LogPath string
+}
+
+func (c claudeHostInstance) valid() bool {
+	if !claudeHostInstIDRe.MatchString(c.ID) {
+		return false
+	}
+	if _, isSub := convo.ParseReleasedSubagentInstanceID(c.ID); isSub {
+		return false
+	}
+	if strings.TrimSpace(c.LogPath) == "" || strings.ContainsAny(c.LogPath, "\r\n\x00") {
+		return false
+	}
+	return true
+}
+
 func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID) string {
+	return convoGatedWithTmuxAndInstance(gate, mode, session, pane, socket, pid, start, sid, n, keys, read, id, claudeHostInstance{})
+}
+
+func convoGatedWithTmuxAndInstance(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID, inst claudeHostInstance) string {
 	id = sanitizeTmuxTarget(id)
+	if !inst.valid() {
+		inst = claudeHostInstance{}
+	}
 	if mode == "tmux" && id.SessionID == "" && tmuxSessionIDRE.MatchString(session) {
 		id.SessionID = session
 	}
@@ -5590,8 +5620,8 @@ func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int
 tsessid=` + sshx.QuoteShell(id.SessionID) + ` tsrvpid=` + sshx.QuoteShell(id.ServerPID) + ` tsock=` + sshx.QuoteShell(id.SocketPath) + `
 mode=$1 sess=$2 p=$3 pid=$4 start=$5 len=$6 sock=$7 sid=$8 rd=$9
 shift 9
-gate=$1
-shift
+gate=$1 instid=$2 instlog=$3
+shift 3
 if [ "$mode" = tmux ]; then unset TMUX TMUX_PANE; fi
 ` + tmuxCmdHelperSh + `
 _tmux_live_pid=
@@ -6223,6 +6253,33 @@ tmux_cap() {
   tcmd capture-pane -p "$@" -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 10; }
   check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
 }
+check_claude_inst() {
+  [ -n "$instid" ] || return 0
+  [ -n "$instlog" ] || exit 26
+  [ -f "$instlog" ] && [ ! -L "$instlog" ] && [ ! -L "${instlog%/*}" ] || exit 26
+  tail -c 524288 "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" '
+    {
+      norm = $0
+      gsub(/[ \t]*:[ \t]*/, ":", norm)
+      if (index(norm, "\"tool_use_id\":\"" id "\"") > 0) {
+        answered = 1
+      }
+      if (index(norm, "\"type\":\"tool_use\"") > 0 && index(norm, "\"id\":\"" id "\"") > 0) {
+        seen = 1
+        interrupted = 0
+      } else if (seen && index(norm, "Request interrupted by user") > 0) {
+        interrupted = 1
+      }
+    }
+    END {
+      if (answered || interrupted) exit 25
+      if (!seen) exit 26
+      exit 0
+    }
+  '
+  _irc=$?
+  [ "$_irc" -eq 0 ] || exit "$_irc"
+}
 if [ -n "$gate" ]; then
   waiting
   case $gate in
@@ -6333,7 +6390,8 @@ if [ -n "$gate" ]; then
       tmux_cap
       d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
-    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10
+    check_claude_inst ;;
   replycd:*)
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
@@ -6360,7 +6418,8 @@ if [ -n "$gate" ]; then
     d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
     rm -f "$lk2"; lk2=
     case $_cs in ''|*[!0-9]*) exit 10;; esac
-    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10
+    check_claude_inst ;;
   card:*)
     # (A card's key: not while it waits; its region of the screen, read with
     # its colours as the gateway read it, still the same: cardRegionAwk. NULs
@@ -6411,6 +6470,7 @@ if [ "$mode" = tmux ]; then
         sleep 0.3
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
+        check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
         dv_moved=1
@@ -6434,6 +6494,7 @@ if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   tcmd load-buffer -b "$b" "$f" 9>&- || exit 4
   front_or_exit 3
+  check_claude_inst
   boxbefore
   check_tmux_pane || exit 22
   typing=1
@@ -6484,6 +6545,7 @@ else
         dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
+        check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
       fi
@@ -6506,6 +6568,7 @@ else
   [ "${t%x}" != "$t" ] || exit 4
   t=${t%x}
   front || exit 3
+  check_claude_inst
   boxbefore
   typing=1
   HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[200~$t$e[201~" >/dev/null 2>&1 9>&- || exit 6
@@ -6542,7 +6605,7 @@ fi`
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", claudeBoxSqueezeAwk)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
-		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate)
+		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
 	for _, k := range keys {
 		cmd += " " + sshx.QuoteShell(k)
 	}
@@ -7105,9 +7168,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		return false
 	}
 	// (One thing at a time to a pane, a message or keys (and an answer, see
-	// replyToPane), from the check to its last key; once its command is on
+	// replyToPaneWithInstance), from the check to its last key; once its command is on
 	// its way, given back when that has ended.)
-	// (An answer's lock first, then the pane's turn: as herdr's own answer takes them, see replyToPane.)
+	// (An answer's lock first, then the pane's turn: as herdr's own answer takes them, see replyToPaneWithInstance.)
 	// (A list asked for of a process found here before, and kept: answered
 	// with nothing asked of the host — neither its pane's turn nor the scan
 	// of its processes. Nothing is typed for it.)
@@ -8100,7 +8163,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
+			if front.agent == "claude" && !b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
 					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
@@ -8117,9 +8180,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 					replyGateForLog = "sem"
 				} else {
+					semLogPath = fallbackLogPath
 					expectedInstID := semInstanceID
 					expectedContentHash := verifiedLiveContentHash
 					expectedCachedSem := cachedSem
+					expectedLiveSem := verifiedLiveSem
 					expectedLogPath := fallbackLogPath
 					sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
 						finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
@@ -8168,7 +8233,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							}
 						}
 						if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
-							return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
+							baseSem := expectedLiveSem
+							if baseSem == nil {
+								baseSem = expectedCachedSem
+							}
+							if !convo.SameSemanticPromptAcrossScroll(baseSem, finalSem) {
+								return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
+							}
 						}
 						return nil
 					}
@@ -8584,6 +8655,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			Agent:             front.agent,
 			MenuWant:          menuWant,
 			InitialScreen:     initialReplyScreen,
+			InstanceID:        semInstanceID,
 			LogPath:           semLogPath,
 			PromptKind:        semPromptKind,
 			PromptTool:        semPromptTool,

@@ -130,6 +130,7 @@ func TestReview1_1_PreSubmitRelocateAndClearOnExit(t *testing.T) {
 	// 1a. /clear happened before next periodic scan: pre-submit probe discovers B,
 	//     updates cache to B, checks B's log in the SAME probe call, and refuses!
 	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	probeCalls.Store(0)
 	r := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
 	mustBilingualRefusal(t, r, "prompt_content_mismatch", "prompt_content_mismatch")
 	if len(hd.typed()) != 0 {
@@ -339,22 +340,26 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 
 	// 2d. InstanceNotFound recovered on brief retry -> 200 OK.
 	mode.Store(2)
-	r2 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	r2 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_found", "keys": []string{"enter"}})
 	mustStatus(t, r2, http.StatusOK, "recovered on brief retry")
 
 	// 2e. 512 KiB tail truncation recovered via expanded read -> 200 OK.
 	hd.setScreen(makeClaudeBashPromptScreen("echo verify-me") + "\n")
 	hd.setScreen("step-expanded\n" + makeClaudeBashPromptScreen("echo verify-me"))
-	digExp, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	mode.Store(3)
-	r3 := admin.do("POST", base+"reply", map[string]any{"digest": digExp, "keys": []string{"enter"}})
+	scrExp := admin.do("GET", base+"screen", nil).json()
+	digExp, _ := scrExp["digest"].(string)
+	instExp, _ := scrExp["instance_id"].(string)
+	r3 := admin.do("POST", base+"reply", map[string]any{"digest": digExp, "instance_id": instExp, "keys": []string{"enter"}})
 	mustStatus(t, r3, http.StatusOK, "recovered via expanded tail read")
 
 	// 2f. Ambiguous where ALL candidates match screen -> 200 OK.
 	hd.setScreen("step-ambig-ok\n" + makeClaudeBashPromptScreen("echo verify-me"))
-	digAmb, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	mode.Store(5)
-	r5 := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "keys": []string{"enter"}})
+	scrAmb := admin.do("GET", base+"screen", nil).json()
+	digAmb, _ := scrAmb["digest"].(string)
+	instAmb, _ := scrAmb["instance_id"].(string)
+	r5 := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
 	mustStatus(t, r5, http.StatusOK, "ambiguous with all candidates matching")
 
 	// 2g. Push notification for Claude Bash card with NO verified instance -> NO quick buttons!
@@ -506,7 +511,10 @@ func TestReview1_3_NoBypassOnMissingAgentMetadataUnparsedSemanticOrSubagent(t *t
 		Reason: proto.PermissionReasonToTerminal,
 	}, target)
 
-	rSubOK := admin.do("POST", base+"reply", map[string]any{"digest": digSub, "keys": []string{"enter"}})
+	scrSub := admin.do("GET", base+"screen", nil).json()
+	digSub, _ = scrSub["digest"].(string)
+	instSub, _ := scrSub["instance_id"].(string)
+	rSubOK := admin.do("POST", base+"reply", map[string]any{"digest": digSub, "instance_id": instSub, "keys": []string{"enter"}})
 	mustStatus(t, rSubOK, http.StatusOK, "verified released-subagent approval")
 	if len(hd.typed()) != 1 {
 		t.Fatalf("expected 1 key typed on verified subagent approval, got %v", hd.typed())
@@ -598,7 +606,9 @@ func TestReview1_4_FinalPreSendCheckCoversEnterDigitAndText(t *testing.T) {
 	})
 
 	hd.setScreen(askA)
-	digAskA, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	scrAskA := admin.do("GET", base+"screen", nil).json()
+	digAskA, _ := scrAskA["digest"].(string)
+	instAskA, _ := scrAskA["instance_id"].(string)
 	var reads atomic.Int32
 	hd.mu.Lock()
 	hd.onRead = func(string) string {
@@ -608,7 +618,7 @@ func TestReview1_4_FinalPreSendCheckCoversEnterDigitAndText(t *testing.T) {
 		return askB
 	}
 	hd.mu.Unlock()
-	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAskA, "text": "dev-cluster"})
+	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAskA, "instance_id": instAskA, "text": "dev-cluster"})
 	mustStatus(t, rText, http.StatusConflict, "text reply screen swapped before SendInput")
 	if rText.code() != "screen_changed" {
 		t.Fatalf("text reply swap code = %q, want screen_changed (%s)", rText.code(), rText.Body)
@@ -634,8 +644,11 @@ func TestReview1_4_FinalPreSendCheckCoversEnterDigitAndText(t *testing.T) {
 		}
 	}
 	hd.mu.Unlock()
-	digBash, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rEnterSwap := admin.do("POST", base+"reply", map[string]any{"digest": digBash, "keys": []string{"down", "down", "enter"}, "choice": "No"})
+	scrBash := admin.do("GET", base+"screen", nil).json()
+	digBash, _ := scrBash["digest"].(string)
+	instBash, _ := scrBash["instance_id"].(string)
+	probeCall.Store(0)
+	rEnterSwap := admin.do("POST", base+"reply", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"down", "down", "enter"}, "choice": "No"})
 	mustBilingualRefusal(t, rEnterSwap, "cannot_verify", "instance_changed")
 	for _, call := range hd.typed() {
 		if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
@@ -865,7 +878,11 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 		notifyTimingMu.Lock()
 		prevProbe := herdrReplyProbeHook
 		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
-			p := curProbe.Load().(herdrClaudeProbeResult)
+			v := curProbe.Load()
+			if v == nil {
+				return herdrClaudeProbeResult{}, false
+			}
+			p := v.(herdrClaudeProbeResult)
 			p.scanAt = time.Now()
 			if p.fgClaude != nil {
 				cp := *p.fgClaude
@@ -934,7 +951,10 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 		pValid.herdrLogOK = true
 		pValid.herdrLogMtimeRaw = "1700000006.250"
 		setProbe(pValid)
-		rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+		scrValid := admin.do("GET", base+"screen", nil).json()
+		digValid, _ := scrValid["digest"].(string)
+		instValid, _ := scrValid["instance_id"].(string)
+		rOK := admin.do("POST", base+"reply", map[string]any{"digest": digValid, "instance_id": instValid, "keys": []string{"enter"}})
 		mustStatus(t, rOK, http.StatusOK, "proof 8(a) valid mtime after procStart")
 		// A is now recorded in alias cache!
 		sess, _ := h.srv.terms.GetAny(id)
@@ -1017,7 +1037,10 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 
 		// Valid: exact matching host_config + boot_id + herdr_instance + terminal_id + pid + proc_start -> DB proof succeeds -> 200 OK!
 		probeStart.Store(500)
-		rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+		scrOK := admin.do("GET", base+"screen", nil).json()
+		digOK, _ := scrOK["digest"].(string)
+		instOK, _ := scrOK["instance_id"].(string)
+		rOK := admin.do("POST", base+"reply", map[string]any{"digest": digOK, "instance_id": instOK, "keys": []string{"enter"}})
 		mustStatus(t, rOK, http.StatusOK, "proof 8(b) valid DB observation across restart")
 	})
 

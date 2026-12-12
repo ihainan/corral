@@ -1060,7 +1060,7 @@ func TestReplyMenuTargetForScreenDigitReviewFixes(t *testing.T) {
 		"1-3 to select · Esc to cancel",
 	}, "\n"))
 	_, agyDig, _ := screenOf(agySoftWrap)
-	if got, code, _, ok := replyMenuTargetForScreen("agy", agySoftWrap, agyDig, []string{"2"}, "Always allow /work/long-directory/bin/tool"); !ok || code != "" || got != "2. Always allow /work/long-direct ory/bin/tool" {
+	if got, code, _, ok := replyMenuTargetForScreen("agy", agySoftWrap, agyDig, []string{"2"}, "Always allow /work/long-directory/bin/tool"); !ok || code != "" || got != "2. Always allow /work/long-directory/bin/tool" {
 		t.Fatalf("agy soft-wrapped digit 2 = (%q, %q, %v), want target", got, code, ok)
 	}
 }

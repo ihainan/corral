@@ -51,7 +51,8 @@ type gatedReq struct {
 	Agent             string                                                 // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter/digit verification
 	MenuWant          string                                                 // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor / PressMenuDigitFor
 	InitialScreen     string                                                 // initial live screen captured before sending keys, used to verify the same prompt on re-read
-	LogPath           string                                                 // optional Claude Code JSONL path for host-side sem: tool_use instance verification
+	InstanceID        string                                                 // optional bound Claude Code tool_use ID for atomic host-side SSH fallback verification
+	LogPath           string                                                 // optional Claude Code JSONL path for host-side sem: / SSH fallback tool_use instance verification
 	PromptKind        string                                                 // optional parsed PromptKind for sem: verification
 	PromptTool        string                                                 // optional parsed ToolName for sem: verification
 	RefusalOut        **gatedRefusalMeta                                     // optional out-parameter receiving structured corrald refusal evidence
@@ -229,6 +230,31 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	sshFallback := func() ([]byte, error) {
+		var hostInst claudeHostInstance
+		if req.VerifyFinalScreen != nil {
+			if _, isSub := convo.ParseReleasedSubagentInstanceID(req.InstanceID); !isSub {
+				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath}
+				if !hostInst.valid() {
+					// Cannot atomically verify the bound Claude Code main-session
+					// tool_use instance on the host (e.g. missing log path or ID):
+					// fail closed instead of sending keys.
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:    "pre_submit",
+							KeyIndex: 1,
+							Reason:   "cannot_verify",
+							KeysSent: 0,
+						}
+					}
+					release()
+					err := &sshx.ExitError{Status: 11}
+					if req.What != "" {
+						s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+					}
+					return nil, err
+				}
+			}
+		}
 		isEnterReply := lenSpec == "keys" && isReplyGate(req.Gate) && keysHasEnter(req.Keys)
 		isDigitReply := lenSpec == "keys" && isReplyGate(req.Gate) && convo.IsMenuDigitKeys(req.Keys)
 		if isEnterReply || isDigitReply {
@@ -261,7 +287,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				moved = len(navKeys) > 0
 				finalKeys = []string{enterKey}
 				if moved {
-					navCmd := convoGatedWithTmux(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0, tmuxTarget)
+					navCmd := convoGatedWithTmuxAndInstance(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0, tmuxTarget, hostInst)
 					steps.Add(1)
 					navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 					if navErr != nil {
@@ -333,7 +359,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						finalGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
 					}
 				}
-				cmd := convoGatedWithTmux(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", finalKeys, readLines, tmuxTarget)
+				cmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", finalKeys, readLines, tmuxTarget, hostInst)
 				steps.Add(1)
 				out, err := execGatedSSH(pctx, cmd, "", steps.Done)
 				finalOut = out
@@ -414,6 +440,14 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					case 21:
 						detail = "menu_unreadable"
 						knownPreEnterRefusal = true
+					case 25:
+						status = 10
+						detail = "instance_changed"
+						knownPreEnterRefusal = true
+					case 26:
+						status = 11
+						detail = "instance_not_found"
+						knownPreEnterRefusal = true
 					case 4, 7, 11:
 						detail = "send_failed"
 						knownPreEnterRefusal = true
@@ -444,6 +478,16 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 					enterErr = &sshx.ExitError{Status: status}
 				} else if status > 0 {
+					if detail != "" && req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(refScreen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        stageName,
+							KeyIndex:     1,
+							Reason:       detail,
+							KeysSent:     0,
+							PromptRegion: region,
+						}
+					}
 					enterErr = &sshx.ExitError{Status: status}
 				}
 			}
@@ -452,8 +496,28 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			return finalOut, enterErr
 		}
-		cmd := convoGatedWithTmux(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget)
+		cmd := convoGatedWithTmuxAndInstance(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget, hostInst)
 		out, err := execGatedSSH(ctx, cmd, req.Text, release)
+		var hostExitErr *sshx.ExitError
+		if err != nil && errors.As(err, &hostExitErr) {
+			if hostExitErr.Status == 25 || hostExitErr.Status == 26 {
+				mapped := 10
+				reason := "instance_changed"
+				if hostExitErr.Status == 26 {
+					mapped = 11
+					reason = "instance_not_found"
+				}
+				if req.RefusalOut != nil {
+					*req.RefusalOut = &gatedRefusalMeta{
+						Stage:    "pre_submit",
+						KeyIndex: 1,
+						Reason:   reason,
+						KeysSent: 0,
+					}
+				}
+				err = &sshx.ExitError{Status: mapped}
+			}
+		}
 		if req.What != "" {
 			s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 		}

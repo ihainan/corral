@@ -2123,8 +2123,24 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if !cut {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
+	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+		hp, _ := s.herdrSocks.paneOf(sess.ID, pane)
+		agentKind := canonicalAgentKind(hp.Agent)
+		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
+			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
+				resp["prompt_kind"] = sem.Kind
+				if instID, instStatus := s.resolveHerdrScreenClaudeInstance(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, sem); instID != "" {
+					resp["instance_id"] = instID
+					if instStatus != "" {
+						resp["instance_status"] = instStatus
+					}
+				}
+			}
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "cut": cut})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // herdrJoined: shown (a pane's screen as shown) with the lines the
@@ -2380,10 +2396,11 @@ func hostClockAhead(out string, got int64) (int64, bool) {
 func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	pane := r.PathValue("pane")
 	var b struct {
-		Digest string   `json:"digest"`
-		Keys   []string `json:"keys"`
-		Text   string   `json:"text"`
-		Choice string   `json:"choice"`
+		Digest     string   `json:"digest"`
+		Keys       []string `json:"keys"`
+		Text       string   `json:"text"`
+		Choice     string   `json:"choice"`
+		InstanceID string   `json:"instance_id"`
 	}
 	if err := readJSON(r, &b); err != nil || !herdrPaneID.MatchString(pane) || len(b.Digest) != 64 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
@@ -2428,27 +2445,16 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, nil)
+	s.replyToPaneWithInstance(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, strings.TrimSpace(b.InstanceID), nil, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may
-// still reach it (see replyToPane).
+// still reach it (see replyToPaneWithInstance).
 const answerSettle = 3 * time.Second
 
 // herdrDialWaitFn is herdr.DialWait (overridable in unit tests to simulate
 // dial-wait contention on SSH auxiliary channels).
 var herdrDialWaitFn = herdr.DialWait
-
-// replyToPane types an answer (keys, or text and Enter) into a herdr pane if
-// its screen is still the one named by digest (and, with still, while it
-// says so: checked right before typing), and writes the outcome.
-func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func() bool) {
-	var check func(context.Context, *herdr.Client, string) bool
-	if still != nil {
-		check = func(context.Context, *herdr.Client, string) bool { return still() }
-	}
-	s.replyToPaneWithCheck(w, r, sess, socket, pane, digest, keys, text, wantChoice, check)
-}
 
 type herdrAlertVerify struct {
 	instanceID         string
@@ -2458,11 +2464,14 @@ type herdrAlertVerify struct {
 	releasedSubagentID string
 }
 
-func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool) {
-	s.replyToPaneWithAlertCheck(w, r, sess, socket, pane, digest, keys, text, wantChoice, still, nil)
+func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
+	s.replyToPaneWithInstance(w, r, sess, socket, pane, digest, keys, text, wantChoice, "", still, alertBind)
 }
 
-func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
+// replyToPaneWithInstance types an answer (keys, or text and Enter) into a
+// herdr pane if its screen is still the one named by digest (and, with still,
+// while it says so: checked right before typing), and writes the outcome.
+func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice, wantInstanceID string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -2574,7 +2583,33 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	readAsAgy := agyPane || cachedAgyHint
-	fullShown, shown, shownDigest, shownCut, err := paneScreenFullFor(ctx, reader, pane, readAsAgy)
+	readAsOCAnsi := agentKind == "opencode"
+	var fullShown, menuInitScreen, shown, shownDigest string
+	var shownCut bool
+	if readAsOCAnsi {
+		ansiRaw, aerr := reader.ReadPaneANSI(ctx, pane, "visible", 0)
+		if aerr != nil {
+			fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, false)
+			menuInitScreen = fullShown
+		} else {
+			ansiRaw = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+			menuInitScreen = ansiRaw
+			fullShown = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiRaw), ""), " \t\n")
+			sum := sha256.Sum256(steadyScreen([]byte(fullShown)))
+			shownDigest = hex.EncodeToString(sum[:])
+			shown = fullShown
+			if len(shown) > maxScreenBytes {
+				at := len(shown) - maxScreenBytes
+				for at < len(shown) && !utf8.RuneStart(shown[at]) {
+					at++
+				}
+				shown, shownCut = shown[at:], true
+			}
+		}
+	} else {
+		fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, readAsAgy)
+		menuInitScreen = fullShown
+	}
 	if err != nil {
 		reader.Close()
 		writeHerdrError(w, err)
@@ -2640,7 +2675,7 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 			var ok bool
 			// Verify against the same full screen input whose digest was served to
 			// the page, so >64 KiB truncated screens do not fail digest re-checking.
-			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
+			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(menuInitScreen), digest, keys, wantChoice)
 			if !ok {
 				recordRefusal("pre_submit", code, 0, []byte(fullShown))
 				writeErrorExtra(w, http.StatusConflict, code, msg, screen)
@@ -2823,6 +2858,30 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 					})
 					return
 				}
+				if still == nil && (alertBind == nil || alertBind.instanceID == "") {
+					if wantInstanceID == "" {
+						recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "missing_instance_id",
+							msgEn:  "Cannot verify which Claude Code approval instance this reply targets; check and answer in the terminal.",
+							msgZh:  "缺少待审批实例编号，无法核对此回复对应的是哪次 Claude Code 审批，请到终端查看并回复",
+						})
+						return
+					}
+					if wantInstanceID != match.ID {
+						recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
+						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+							status: http.StatusConflict,
+							code:   "cannot_verify",
+							detail: "instance_changed",
+							msgEn:  "The pending Claude Code approval changed since this dialog opened; check and answer in the terminal.",
+							msgZh:  "待审批的 Claude Code 请求自打开对话框后已变化，请到终端查看并回复",
+						})
+						return
+					}
+				}
 				relReqID, _ := convo.ParseReleasedSubagentInstanceID(match.ID)
 				vc := verifiedClaudeReply{
 					required:      true,
@@ -2943,6 +3002,34 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 						recordRefusal("pre_submit", ref.refusalAs, 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, ref)
 						return
+					}
+					liveInstToken := vc.instID
+					if liveInstToken == "" && vc.ambiguous && len(vc.candidates) > 0 {
+						liveInstToken = herdrAmbiguousInstanceToken(vc.candidates)
+					}
+					if still == nil {
+						if wantInstanceID == "" {
+							recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
+							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+								status: http.StatusConflict,
+								code:   "cannot_verify",
+								detail: "missing_instance_id",
+								msgEn:  "Cannot verify which Claude Code approval instance this reply targets; check and answer in the terminal.",
+								msgZh:  "缺少待审批实例编号，无法核对此回复对应的是哪次 Claude Code 审批，请到终端查看并回复",
+							})
+							return
+						}
+						if liveInstToken == "" || wantInstanceID != liveInstToken {
+							recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
+							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+								status: http.StatusConflict,
+								code:   "cannot_verify",
+								detail: "instance_changed",
+								msgEn:  "The pending Claude Code approval changed since this dialog opened; check and answer in the terminal.",
+								msgZh:  "待审批的 Claude Code 请求自打开对话框后已变化，请到终端查看并回复",
+							})
+							return
+						}
 					}
 					vc.noProc = probed && probe.noProc
 					if probed && probe.noProc {
@@ -3083,7 +3170,7 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 			err = convo.PressMenuEnterFor(
 				ctx,
 				agentKind,
-				fullShown,
+				menuInitScreen,
 				menuWant,
 				moved,
 				func(pctx context.Context) (string, error) {
@@ -3104,7 +3191,20 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+					var afterFull, afterMenu string
+					if readAsOCAnsi {
+						ansiRaw, aerr := reReader.ReadPaneANSI(pctx, pane, "visible", 0)
+						if aerr != nil {
+							afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, false)
+							afterMenu = afterFull
+						} else {
+							afterMenu = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+							afterFull = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(afterMenu), ""), " \t\n")
+						}
+					} else {
+						afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+						afterMenu = afterFull
+					}
 					if rerr != nil {
 						reReader.Close()
 						if moved && enterTyper != nil {
@@ -3122,7 +3222,7 @@ func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Reques
 						}
 						return "", verr
 					}
-					return afterFull, nil
+					return afterMenu, nil
 				},
 				func(pctx context.Context) error {
 					sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})

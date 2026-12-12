@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -817,6 +818,95 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 	}
 }
 
+func herdrAmbiguousInstanceToken(cands []string) string {
+	if len(cands) == 0 {
+		return ""
+	}
+	sorted := append([]string(nil), cands...)
+	sort.Strings(sorted)
+	return "set:" + strings.Join(sorted, ",")
+}
+
+// resolveHerdrScreenClaudeInstance resolves the currently pending Claude Code
+// prompt instance ID (unique tool_use ID, released-subagent ID, or canonical
+// sorted candidate-set token) for GET /herdr/panes/{pane}/screen without
+// mutating located-process caches or failing the screen read.
+func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) (string, convo.InstanceStatus) {
+	if s == nil || sess == nil || sem == nil || sem.TopClipped {
+		return "", ""
+	}
+	if hp.ID == "" {
+		hp.ID = pane
+	}
+	herdrSID := normalizeSessionID(agentSession(hp))
+
+	notifyTimingMu.RLock()
+	hasLogHook := alertInstanceLogHook != nil
+	hasProbeHook := herdrReplyProbeHook != nil
+	notifyTimingMu.RUnlock()
+
+	var probe herdrClaudeProbeResult
+	probed := false
+	if hasProbeHook || !hasLogHook {
+		probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
+	}
+	if probed && !probe.noProc && probe.fgClaude == nil {
+		return "", ""
+	}
+	if strings.TrimSpace(sem.AgentType) != "" {
+		pctx := s.permSessionCtx(sess, pane)
+		if probed && !probe.noProc && probe.fgClaude != nil {
+			pctx.ProcPID = probe.fgClaude.pid
+			pctx.ProcStart = probe.fgClaude.start
+			if probe.bootID != "" {
+				pctx.BootID = probe.bootID
+			}
+		}
+		match := s.permHooks.matchReleasedSubagent(pctx, sem)
+		if match.Status == convo.InstanceOK && match.ID != "" {
+			return match.ID, match.Status
+		}
+		return "", match.Status
+	}
+	var logPath string
+	var initRaw []byte
+	var initOK bool
+	var initSize int64
+	if probed && probe.noProc {
+		logPath = probe.noProcLog
+		if probe.logOK && logPath != "" {
+			initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
+		}
+	} else if probed && probe.fgClaude != nil {
+		logPath = probe.fgClaude.log
+		if probe.logOK && logPath != "" {
+			initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
+		}
+	} else {
+		hpForResolve := hp
+		hpForResolve.Agent = "claude"
+		var conflict string
+		logPath, conflict = s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve)
+		if conflict != "" {
+			return "", ""
+		}
+	}
+	if strings.TrimSpace(logPath) == "" {
+		return "", ""
+	}
+	vc, ref := s.verifyClaudePromptLogInstance(ctx, sess, pane, logPath, initRaw, initOK, initSize, sem)
+	if ref != nil || !vc.verified {
+		return "", ""
+	}
+	if vc.instID != "" {
+		return vc.instID, convo.InstanceOK
+	}
+	if vc.ambiguous && len(vc.candidates) > 0 {
+		return herdrAmbiguousInstanceToken(vc.candidates), convo.InstanceAmbiguous
+	}
+	return "", ""
+}
+
 func sameStringSet(a, b []string) bool {
 	if len(a) == 0 || len(a) != len(b) {
 		return false
@@ -843,7 +933,7 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 	if !ok {
 		return errClaudeFinalVerifyFailed
 	}
-	if v.sem != nil && (liveSem.Kind != v.sem.Kind || liveSem.ContentHash != v.sem.ContentHash) {
+	if v.sem != nil && !convo.SameSemanticPromptAcrossScroll(v.sem, liveSem) {
 		return convo.ErrMenuChanged
 	}
 	notifyTimingMu.RLock()
