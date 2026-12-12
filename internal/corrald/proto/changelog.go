@@ -25,7 +25,7 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
-		Version: "2026-12-12",
+		Version: "2026-12-13",
 		Zh: []string{
 			"收紧卡片回答 Claude Code 提问（AskUserQuestion）与审批时的屏幕核对：两次读屏间哪怕只是题目或选项的行内空格个数变化，内容哈希也会立刻察觉并拒绝发送按键；题签的行内空格按原样核对，同时校验调用的单选/多选属性与屏幕复选框一致；切换题签后的后续按键也会对照最新画面重新核验。",
 		},
