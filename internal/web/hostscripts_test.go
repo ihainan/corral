@@ -39,6 +39,7 @@ func TestHostScriptsParse(t *testing.T) {
 		"fork find claude":          forkFindCommand("claude", "11111111-2222-4333-8444-555555555501"),
 		"logs wrote claude":         logsWroteCommand([]string{"claude:11111111-2222-4333-8444-555555555501"}) + "; " + hostNowCommand,
 		"gated herdr":               convoGatedCommand("free", "herdr", "", "w1:p1", "/tmp/herdr.sock", 100, 200, "11111111-2222-4333-8444-555555555501", 0, []string{"enter"}, 0),
+		"herdr reply claude probe":  herdrReplyClaudeProbeCommand("/tmp/herdr.sock", "w1:p1", "11111111-2222-4333-8444-555555555501", 4096),
 		"gated tmux":                convoGatedWithTmux("free", "tmux", "main", "%1", "", 100, 200, "11111111-2222-4333-8444-555555555501", "keys", []string{"Up", "Enter"}, 0, tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),
 		"rewind check herdr":        claudeRewindCheckSh("herdr", "w1:p1", "/tmp/herdr.sock", "", 100, 200, "11111111-2222-4333-8444-555555555501"),
 		"rewind check tmux":         claudeRewindCheckShWithTmux("tmux", "%1", "", "9001", 100, 200, "11111111-2222-4333-8444-555555555501", tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"}),

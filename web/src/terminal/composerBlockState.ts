@@ -8,14 +8,21 @@ export const BEGUN_REFRESH_MAX_MS = 8000
 
 export interface BegunRefreshState {
   bind: string
-  since: number
+  /**
+   * Timestamp (ms) when the visible BEGUN_REFRESH_MAX_MS fallback countdown
+   * started, or null while deferred in a hidden tab (countdown begins once the
+   * tab becomes visible and the refresh actually runs).
+   */
+  since: number | null
+  id?: number
 }
 
 /**
  * Reports whether a post-agent_changed NO_SESSION refresh lock is still active.
  * Unlocks automatically when the refresh settles (state cleared), when the pane
  * changes or binds a real session / becomes ready, or once BEGUN_REFRESH_MAX_MS
- * elapses so a transient agent_changed can never permanently lock the composer.
+ * elapses while visible so a transient agent_changed can never permanently lock
+ * the composer.
  */
 export function isBegunRefreshActive(
   state: BegunRefreshState | null | undefined,
@@ -28,7 +35,7 @@ export function isBegunRefreshActive(
   if (!state || !state.bind || state.bind !== bindKey) return false
   if (convoStatus === 'ready') return false
   if (bindSession && bindSession !== CONVO_NO_SESSION) return false
-  if (nowMs - state.since >= maxMs) return false
+  if (state.since !== null && nowMs - state.since >= maxMs) return false
   return true
 }
 

@@ -2,10 +2,12 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -405,7 +407,10 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		{"native binary", "claude", "/usr/local/bin/claude", "claude\x01", true},
 		{"versioned native binary", "2.1.346", "/home/user/.local/share/claude/versions/2.1.346", "claude\x01", true},
 		{"versioned native with claude comm", "claude", "/home/user/.local/share/claude/versions/2.1.346", "claude\x01", true},
+		{"claude symlink to custom version path", "claude", "/opt/custom/bin/2.1.346", "/usr/local/bin/claude\x01", true},
 		{"npm node claude-code", "node", "/usr/bin/node", "node\x01/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\x01", true},
+		{"npm node24 MainThread claude-code", "MainThread", "/home/user/.nvm/versions/node/v24.22.0/bin/node", "node\x01/home/user/.nvm/versions/node/v24.22.0/lib/node_modules/@anthropic-ai/claude-code/cli.js\x01", true},
+		{"npm node after process.title=claude", "claude", "/home/user/.nvm/versions/node/v24.22.0/bin/node", "claude\x01", true},
 		{"bun claude wrapper", "bun", "/home/user/.bun/bin/bun", "bun\x01/home/user/.local/bin/claude\x01", true},
 		{"sh wrapper named claude", "claude", "/bin/sh", "sh\x01/usr/local/bin/claude\x01", true},
 		{"cat spoofing trust screen", "cat", "/usr/bin/cat", "cat\x01claude-trust.txt\x01", false},
@@ -414,7 +419,10 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		{"bash -c cat claude", "bash", "/bin/bash", "bash\x01-c\x01cat claude-trust.txt\x01", false},
 		{"exec -a claude cat", "cat", "/usr/bin/cat", "claude\x01trust.txt\x01", false},
 		{"node -e mentioning claude", "node", "/usr/bin/node", "node\x01-e\x01/* claude */ console.log('trust')\x01", false},
+		{"MainThread node -e mentioning claude", "MainThread", "/usr/bin/node", "node\x01-e\x01/* claude */ console.log('trust')\x01", false},
+		{"MainThread non-node app", "MainThread", "/usr/bin/firefox", "firefox\x01https://claude.ai\x01", false},
 		{"node arbitrary script with claude arg", "node", "/usr/bin/node", "node\x01/tmp/spoof.js\x01claude\x01", false},
+		{"unqualified version binary outside claude dir", "2.1.346", "/tmp/bin/2.1.346", "/tmp/bin/2.1.346\x01", false},
 		{"empty exe fails closed", "claude", "", "claude\x01", false},
 	}
 	for _, tc := range cliCases {
@@ -431,6 +439,16 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		{"claude native", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{"claude"}}, true},
 		{"claude versioned", herdr.ProcessEntry{PID: 101, Name: "2.1.346", Argv: []string{"/Users/user/.local/share/claude/versions/2.1.346"}}, true},
 		{"node claude-code", herdr.ProcessEntry{PID: 102, Name: "node", Argv: []string{"node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"}}, true},
+		{"node24 MainThread claude-code", herdr.ProcessEntry{PID: 102, Name: "MainThread", Argv: []string{"node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"}}, true},
+		{"claude name with node claude-code argv", herdr.ProcessEntry{PID: 102, Name: "claude", Argv: []string{"node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"}}, true},
+		{"sh wrapper named claude", herdr.ProcessEntry{PID: 102, Name: "sh", Argv: []string{"sh", "/usr/local/bin/claude"}}, true},
+		{"claude missing argv fails closed", herdr.ProcessEntry{PID: 100, Name: "claude"}, false},
+		{"claude empty argv0 fails closed", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{""}}, false},
+		{"claude name with cat argv fails closed", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{"cat", "claude-trust.txt"}}, false},
+		{"claude name with node -e fails closed", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{"node", "-e", "/* claude */"}}, false},
+		{"claude name with sh -c fails closed", herdr.ProcessEntry{PID: 100, Name: "claude", Argv: []string{"sh", "-c", "cat claude-trust.txt"}}, false},
+		{"version name outside claude dir fails closed", herdr.ProcessEntry{PID: 101, Name: "2.1.346", Argv: []string{"/tmp/bin/2.1.346"}}, false},
+		{"MainThread non-node app fails closed", herdr.ProcessEntry{PID: 102, Name: "MainThread", Argv: []string{"firefox", "https://claude.ai"}}, false},
 		{"cat trust file", herdr.ProcessEntry{PID: 103, Name: "cat", Argv: []string{"cat", "claude-trust.txt"}}, false},
 		{"less trust file", herdr.ProcessEntry{PID: 104, Name: "less", Argv: []string{"less", "claude-trust.txt"}}, false},
 		{"zsh shell", herdr.ProcessEntry{PID: 105, Name: "zsh", Argv: []string{"-zsh"}}, false},
@@ -501,6 +519,252 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		if !strings.Contains(string(out), "CORRAL_REPLY_PROBE=1\x00") {
 			t.Fatalf("herdrReplyClaudeProbeCommand missing sentinel: %q", out)
 		}
+	}
+}
+
+func TestClaudeForegroundProbeNativeAndNpmProcFixtures(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	const (
+		sock = "/tmp/herdr-fixture.sock"
+		pane = "w1:p1"
+	)
+
+	makeStat := func(pid, ppid, pgrp, tpgid int, comm string, start int64) string {
+		// Fields after "(comm) ": 1=state, 2=ppid, 3=pgrp, 4=session, 5=tty_nr,
+		// 6=tpgid, 7..19=zeros, 20=starttime.
+		return fmt.Sprintf("%d (%s) S %d %d %d 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0\n",
+			pid, comm, ppid, pgrp, pgrp, tpgid, start)
+	}
+
+	type procCase struct {
+		name      string
+		comm      string
+		exeTarget string
+		cmdline   string
+		pgrp      int
+		tpgid     int
+		paneID    string
+		herdrAnc  bool
+		wantHit   bool
+	}
+
+	tmpBinRoot := t.TempDir()
+	nativeVer := filepath.Join(tmpBinRoot, ".local", "share", "claude", "versions", "2.1.346")
+	nativeLink := filepath.Join(tmpBinRoot, ".local", "bin", "claude")
+	nodeBin := filepath.Join(tmpBinRoot, "nvm", "v24.22.0", "bin", "node")
+	catBin := filepath.Join(tmpBinRoot, "usr", "bin", "cat")
+	ffBin := filepath.Join(tmpBinRoot, "usr", "bin", "firefox")
+	for _, f := range []string{nativeVer, nodeBin, catBin, ffBin} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(nativeLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nativeVer, nativeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	npmCLI := filepath.Join(tmpBinRoot, "nvm", "v24.22.0", "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+
+	cases := []procCase{
+		{
+			name:      "native install via ~/.local/bin/claude symlink (comm=claude)",
+			comm:      "claude",
+			exeTarget: nativeVer,
+			cmdline:   nativeLink + "\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   true,
+		},
+		{
+			name:      "native install direct version binary (comm=2.1.346)",
+			comm:      "2.1.346",
+			exeTarget: nativeVer,
+			cmdline:   nativeVer + "\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   true,
+		},
+		{
+			name:      "npm global install on Node 24 (comm=MainThread)",
+			comm:      "MainThread",
+			exeTarget: nodeBin,
+			cmdline:   "node\x00" + npmCLI + "\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   true,
+		},
+		{
+			name:      "npm global install on Node 20/22 (comm=node)",
+			comm:      "node",
+			exeTarget: nodeBin,
+			cmdline:   "node\x00" + npmCLI + "\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   true,
+		},
+		{
+			name:      "npm global install after process.title=claude (comm=claude, exe=node)",
+			comm:      "claude",
+			exeTarget: nodeBin,
+			cmdline:   "claude\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   true,
+		},
+		{
+			name:      "spoofed cat displaying trust text rejected",
+			comm:      "cat",
+			exeTarget: catBin,
+			cmdline:   "cat\x00claude-trust.txt\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   false,
+		},
+		{
+			name:      "Node 24 MainThread running node -e rejected",
+			comm:      "MainThread",
+			exeTarget: nodeBin,
+			cmdline:   "node\x00-e\x00/* claude */ console.log('trust')\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   false,
+		},
+		{
+			name:      "non-node MainThread process rejected",
+			comm:      "MainThread",
+			exeTarget: ffBin,
+			cmdline:   "firefox\x00https://claude.ai\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   false,
+		},
+		{
+			name:      "background Claude (fg=0) rejected",
+			comm:      "claude",
+			exeTarget: nativeVer,
+			cmdline:   "claude\x00",
+			pgrp:      300,
+			tpgid:     200,
+			paneID:    pane,
+			herdrAnc:  true,
+			wantHit:   false,
+		},
+		{
+			name:      "wrong pane rejected",
+			comm:      "claude",
+			exeTarget: nativeVer,
+			cmdline:   "claude\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    "w9:p9",
+			herdrAnc:  true,
+			wantHit:   false,
+		},
+		{
+			name:      "missing herdr ancestor rejected",
+			comm:      "claude",
+			exeTarget: nativeVer,
+			cmdline:   "claude\x00",
+			pgrp:      300,
+			tpgid:     300,
+			paneID:    pane,
+			herdrAnc:  false,
+			wantHit:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeProc := t.TempDir()
+			fakeHome := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(fakeProc, "self"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(fakeProc, "sys", "kernel", "random"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(fakeProc, "self", "stat"), []byte("1 (sh) S 0 1 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(fakeProc, "stat"), []byte("btime 1700000000\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(fakeProc, "sys", "kernel", "random", "boot_id"), []byte("11111111-1111-4111-8111-111111111111\n"), 0o644)
+
+			// Ancestor chain: 100 (herdr or init-other) -> 200 (zsh) -> 300 (target)
+			ancComm := "herdr"
+			if !tc.herdrAnc {
+				ancComm = "sshd"
+			}
+			for _, p := range []struct {
+				pid  int
+				ppid int
+				comm string
+			}{
+				{100, 1, ancComm},
+				{200, 100, "zsh"},
+			} {
+				d := filepath.Join(fakeProc, strconv.Itoa(p.pid))
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				_ = os.WriteFile(filepath.Join(d, "comm"), []byte(p.comm+"\n"), 0o644)
+				_ = os.WriteFile(filepath.Join(d, "stat"), []byte(makeStat(p.pid, p.ppid, p.pid, p.pid, p.comm, 1000)), 0o644)
+			}
+
+			// Target process PID 300 (no sessions/300.json created!).
+			d := filepath.Join(fakeProc, "300")
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(d, "comm"), []byte(tc.comm+"\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(d, "stat"), []byte(makeStat(300, 200, tc.pgrp, tc.tpgid, tc.comm, 99001)), 0o644)
+			_ = os.WriteFile(filepath.Join(d, "cmdline"), []byte(tc.cmdline), 0o644)
+			_ = os.WriteFile(filepath.Join(d, "environ"), []byte("HERDR_PANE_ID="+tc.paneID+"\x00HERDR_SOCKET_PATH="+sock+"\x00"), 0o644)
+			if err := os.Symlink(tc.exeTarget, filepath.Join(d, "exe")); err != nil {
+				t.Fatal(err)
+			}
+
+			cmdStr := strings.ReplaceAll(herdrReplyClaudeProbeCommand(sock, pane, "", 4096), "/proc", fakeProc)
+			c := exec.Command(sh, "-c", cmdStr)
+			c.Env = []string{"HOME=" + fakeHome, "PATH=" + os.Getenv("PATH")}
+			out, err := c.CombinedOutput()
+			if err != nil {
+				t.Fatalf("probe sh failed: %v (%s)", err, out)
+			}
+			res := parseHerdrClaudeProbe(out, sock, pane, "", time.Now())
+			if !res.probed || res.noProc {
+				t.Fatalf("unexpected probe result: %+v", res)
+			}
+			if res.fgClaude != nil {
+				t.Fatalf("expected sessionless fgClaude=nil, got %+v", res.fgClaude)
+			}
+			gotHit := res.fgClaudeNoSess != nil && res.fgClaudeNoSess.pid == 300 && res.fgClaudeNoSess.start == 99001
+			if gotHit != tc.wantHit {
+				t.Fatalf("fgClaudeNoSess hit = %v (proc=%+v), want %v (raw=%q)", gotHit, res.fgClaudeNoSess, tc.wantHit, out)
+			}
+		})
 	}
 }
 

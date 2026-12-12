@@ -5738,6 +5738,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // settles (or times out after BEGUN_REFRESH_MAX_MS, preventing permanent lock
   // when a transient agent_changed refreshes back to NO_SESSION + no_log).
   const [begunRefresh, setBegunRefresh] = useState<BegunRefreshState | null>(null)
+  const begunRefreshN = useRef(0)
   const rowSessionId = row && !row.lost ? row.a.session : undefined
   const rowWaitKind = row && !row.lost ? row.a.wait_kind : undefined
   const begunRefreshing = isBegunRefreshActive(begunRefresh, bindKey, convo.status, convo.bind?.session, Date.now())
@@ -5748,11 +5749,33 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       setBegunRefresh(null)
       return
     }
+    const reqId = begunRefresh.id
+    const onVisibility = () => {
+      if (document.hidden) {
+        setBegunRefresh((cur) => (cur && cur.id === reqId && cur.since !== null ? { ...cur, since: null } : cur))
+      } else {
+        setBegunRefresh((cur) => (cur && cur.id === reqId && cur.since === null ? { ...cur, since: Date.now() } : cur))
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    if (begunRefresh.since === null) {
+      if (!document.hidden) {
+        setBegunRefresh((cur) => (cur && cur.id === reqId && cur.since === null ? { ...cur, since: Date.now() } : cur))
+      }
+      return () => document.removeEventListener('visibilitychange', onVisibility)
+    }
+    if (document.hidden) {
+      setBegunRefresh((cur) => (cur && cur.id === reqId && cur.since !== null ? { ...cur, since: null } : cur))
+      return () => document.removeEventListener('visibilitychange', onVisibility)
+    }
     const left = Math.max(0, begunRefresh.since + BEGUN_REFRESH_MAX_MS - now)
     const timer = window.setTimeout(() => {
-      setBegunRefresh((cur) => (cur === begunRefresh ? null : cur))
+      setBegunRefresh((cur) => (cur?.id === reqId ? null : cur))
     }, left)
-    return () => window.clearTimeout(timer)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.clearTimeout(timer)
+    }
   }, [begunRefresh, convo.status, convo.bind?.session, bindKey])
   useEffect(() => {
     if (bound && convo.bind?.session === NO_SESSION && rowSessionId && rowSessionId !== NO_SESSION) {
@@ -6011,9 +6034,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // message: not typed to the one it began, which the page has not
         // read yet; read now, to be sent again there.)
         if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
-          const req: BegunRefreshState = { bind: sentBind, since: Date.now() }
+          const reqId = ++begunRefreshN.current
+          const req: BegunRefreshState = { bind: sentBind, since: document.hidden ? null : Date.now(), id: reqId }
           setBegunRefresh(req)
-          convo.refresh(() => setBegunRefresh((cur) => (cur === req ? null : cur)))
+          convo.refresh(() => setBegunRefresh((cur) => (cur?.id === reqId ? null : cur)))
           const msg = t('agents.codexBegun')
           reportSendError(sentBind, msg)
           return { ok: false, status: 'rejected', error: msg }

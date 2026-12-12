@@ -1048,7 +1048,7 @@ func (w *Watcher) pollProcesses() (added, removed []int) {
 
 		startChanged := st.start != prev.start
 		execChanged := comm != prev.comm || exe != prev.exe
-		needCmdCheck := comm == "node" || comm == "bun" || prev.comm == "node" || prev.comm == "bun" || prev.isAgent()
+		needCmdCheck := isClaudeRuntimeComm(comm) || isClaudeRuntimeComm(prev.comm) || prev.isAgent()
 		if needCmdCheck && !startChanged && !execChanged {
 			if w.readCmdlineHash(pidDir) != prev.cmdlineHash {
 				execChanged = true
@@ -1203,12 +1203,22 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 		if isPiExePath(exe) {
 			agentKind = "pi"
 		}
-	case comm == "node" || comm == "bun":
+	case comm == "node" || comm == "nodejs" || comm == "bun" || comm == "deno":
 		if raw, err := w.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline")); err == nil {
 			cmdHash = sha256.Sum256(raw)
 			cmdHashed = true
 			if bytes.Contains(raw, []byte("claude")) {
 				agentKind = "claude"
+			}
+		}
+	case comm == "MainThread":
+		if isClaudeJSRuntimeExe(exe) {
+			if raw, err := w.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline")); err == nil {
+				cmdHash = sha256.Sum256(raw)
+				cmdHashed = true
+				if bytes.Contains(raw, []byte("claude")) {
+					agentKind = "claude"
+				}
 			}
 		}
 	case isVersionComm(comm):

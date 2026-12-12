@@ -938,15 +938,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       clearTimeout(timer)
       timer = undefined
       scheduledMs = null
-      if (stopped) return
+      if (stopped || document.hidden) return // (visibilitychange starts it again; keep refresh waiters until a real read completes)
       const myWaiters = nextWaiters
       nextWaiters = []
-      if (document.hidden) {
-        flushWaiters(myWaiters)
-        return // (visibilitychange starts it again)
-      }
       const mine = new AbortController()
       ctl = mine
+      let completed = false
       const pane = paneRef.current
       const key = keyOf(sessionId, pane)
       const q = new URLSearchParams({ gen: String(gen), rev: String(rev) })
@@ -1061,6 +1058,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           next = convoNextPollDelay({ covered, active: lastActive, more: lastMore })
           if (wantOlder.current !== null) next = 0 // (asked for meanwhile)
         }
+        completed = true
       } catch (e) {
         if (stopped || mine.signal.aborted || (e instanceof ApiError && e.code === 'aborted')) return
         if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
@@ -1072,9 +1070,10 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         lastError = true
         next = RETRY
         setConvo((c) => (c.failing && !c.peers ? c : { ...c, status: c.entries.length ? c.status : 'error', failing: true, peers: undefined, okAt: lastOk.current || c.okAt }))
+        completed = true
       } finally {
         if (ctl === mine) ctl = null
-        if (!stopped && myWaiters.length) flushWaiters(myWaiters)
+        if (!stopped && completed && myWaiters.length) flushWaiters(myWaiters)
       }
       if (again) {
         const nextSrc = againSrc
@@ -1087,7 +1086,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     }
     const onVisible = () => {
       if (document.hidden) unlook()
-      else if (!timer && !ctl) void run('other')
+      else if (!ctl && (nextWaiters.length || !timer)) {
+        clearTimeout(timer)
+        timer = undefined
+        scheduledMs = null
+        void run('other')
+      }
     }
     const offConvoHint = onPushConvo((hintSession, hintPane) => {
       if (stopped || document.hidden) return

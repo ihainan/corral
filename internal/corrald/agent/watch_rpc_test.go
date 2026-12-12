@@ -1474,3 +1474,88 @@ func TestWatcherDevinSQLiteWALAndInPlaceMtime(t *testing.T) {
 	_ = os.Chtimes(dbPath, future, future)
 	cl.readEvent(t, 2*time.Second, isDevinDBEvent)
 }
+
+func TestClaudeNode24MainThreadCandidate(t *testing.T) {
+	if !isClaudeRuntimeComm("MainThread") || !isClaudeRuntimeComm("node") || !isClaudeRuntimeComm("nodejs") || !isClaudeRuntimeComm("bun") || !isClaudeRuntimeComm("deno") {
+		t.Fatal("expected JS runtime comms to match isClaudeRuntimeComm")
+	}
+	if isClaudeRuntimeComm("cat") || isClaudeRuntimeComm("bash") {
+		t.Fatal("unexpected non-runtime match in isClaudeRuntimeComm")
+	}
+	if !isClaudeJSRuntimeExe("/home/u/.nvm/versions/node/v24.22.0/bin/node") ||
+		!isClaudeJSRuntimeExe("/usr/bin/node (deleted)") ||
+		!isClaudeJSRuntimeExe("/usr/local/bin/bun") {
+		t.Fatal("expected JS runtime exe paths to match isClaudeJSRuntimeExe")
+	}
+	if isClaudeJSRuntimeExe("/usr/bin/firefox") || isClaudeJSRuntimeExe("") {
+		t.Fatal("unexpected non-JS runtime match in isClaudeJSRuntimeExe")
+	}
+
+	fakeProc := t.TempDir()
+	fakeHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fakeProc, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(fakeProc, "self", "stat"), []byte("1 (sh) S 0 1 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeProc, "stat"), []byte("btime 1700000000\n"), 0o644)
+	customCfg := filepath.Join(fakeHome, "custom-claude")
+	sessDir := filepath.Join(customCfg, "sessions")
+	projDir := filepath.Join(customCfg, "projects", "-work")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nodeBin := filepath.Join(fakeHome, "bin", "node")
+	ffBin := filepath.Join(fakeHome, "bin", "firefox")
+	for _, b := range []string{nodeBin, ffBin} {
+		if err := os.MkdirAll(filepath.Dir(b), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(b, []byte("#!/bin/sh\n"), 0o755)
+	}
+
+	const sid = "77777777-1111-4111-8111-111111111111"
+	_ = os.WriteFile(filepath.Join(projDir, sid+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(sessDir, "300.json"), []byte(`{"sessionId":"`+sid+`","procStart":99001}`), 0o600)
+
+	makeProc := func(pid int, comm, exe, cmdline, env string) {
+		d := filepath.Join(fakeProc, strconv.Itoa(pid))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(d, "comm"), []byte(comm+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "stat"), []byte(fmt.Sprintf("%d (%s) S 100 %d %d 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 99001 0 0\n", pid, comm, pid, pid, pid)), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "cmdline"), []byte(cmdline), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "environ"), []byte(env), 0o644)
+		if exe != "" {
+			_ = os.Symlink(exe, filepath.Join(d, "exe"))
+		}
+	}
+	// PID 100 = herdr parent
+	makeProc(100, "herdr", "", "herdr\x00", "")
+	// PID 300 = Node 24 MainThread running npm claude-code with custom CLAUDE_CONFIG_DIR
+	makeProc(300, "MainThread", nodeBin, "node\x00/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\x00",
+		"CLAUDE_CONFIG_DIR="+customCfg+"\x00HERDR_PANE_ID=w1:p1\x00HERDR_SOCKET_PATH=/tmp/herdr.sock\x00")
+	// PID 301 = unrelated MainThread (firefox)
+	makeProc(301, "MainThread", ffBin, "firefox\x00https://claude.ai\x00",
+		"CLAUDE_CONFIG_DIR="+customCfg+"\x00HERDR_PANE_ID=w1:p1\x00HERDR_SOCKET_PATH=/tmp/herdr.sock\x00")
+
+	uid := uint32(os.Getuid())
+	loc, err := NewLocator(LocatorOptions{
+		ProcRoot: fakeProc,
+		Home:     fakeHome,
+		UID:      &uid,
+	})
+	if err != nil {
+		t.Fatalf("NewLocator: %v", err)
+	}
+	out := string(loc.LocateWith(context.Background(), "herdr", "", "", "", ""))
+	if !strings.Contains(out, "pid=300\n") || !strings.Contains(out, "sid="+sid+"\n") {
+		t.Fatalf("expected Node 24 MainThread Claude process pid=300 to be located, got: %q", out)
+	}
+	if strings.Contains(out, "pid=301\n") {
+		t.Fatalf("unrelated firefox MainThread pid=301 must not be located: %q", out)
+	}
+}

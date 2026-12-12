@@ -205,10 +205,21 @@ for (const program of AGENTS) {
   assert.equal(begunRefreshing.disabled, true, `${program} begunRefreshing must disable composer`)
   assert.equal(begunRefreshing.key, 'agents.codexBegun')
 
-  // 2e-bis (Review2 P2 #3): transient agent_changed followed by refresh returning
-  // the same NO_SESSION + no_log must unlock (either on refresh settle or timeout).
-  const reqState = { bind: `s1 ${program}`, since: 1000 }
+  // 2e-bis (Review2 P2 #3 & Review3 P3): transient agent_changed followed by refresh
+  // returning the same NO_SESSION + no_log must unlock (either on refresh settle or
+  // timeout); while hidden (since === null), lock stays active until visible.
+  const reqState = { bind: `s1 ${program}`, since: 1000, id: 1 }
   assert.equal(isBegunRefreshActive(reqState, `s1 ${program}`, 'none', NO_SESSION, 1500), true)
+  assert.equal(
+    isBegunRefreshActive({ bind: `s1 ${program}`, since: null, id: 2 }, `s1 ${program}`, 'none', NO_SESSION, 100000),
+    true,
+    'hidden deferred refresh (since: null) must not expire before becoming visible',
+  )
+  assert.equal(
+    isBegunRefreshActive({ bind: `s1 ${program}`, since: null, id: 2 }, `s1 ${program}`, 'ready', REAL_SESSION, 100000),
+    false,
+    'hidden deferred refresh still unlocks on ready',
+  )
   assert.equal(isBegunRefreshActive(null, `s1 ${program}`, 'none', NO_SESSION, 1500), false, 'cleared on refresh settle')
   assert.equal(
     isBegunRefreshActive(reqState, `s1 ${program}`, 'none', NO_SESSION, 1000 + BEGUN_REFRESH_MAX_MS),
@@ -335,9 +346,263 @@ assert.match(agentsChatSrc, /resolveComposerBlockState\(/, 'AgentsChat must driv
 assert.match(agentsChatSrc, /<textarea[\s\S]*?value=\{draft\}[\s\S]*?disabled=\{composerDisabled\}/, 'composer textarea must bind disabled={composerDisabled} while preserving draft value')
 assert.match(agentsChatSrc, /className=\{'composer-blocked-bar is-' \+ \(composerBlock\.tone \?\? 'waiting'\)\} role="status" aria-live="polite"/, 'disabled composer must render live aria-live status bar in composer position')
 assert.match(agentsChatSrc, /if \(bound && convo\.bind\?\.session === NO_SESSION && rowSessionId && rowSessionId !== NO_SESSION\) \{\s*convo\.refresh\(\)/, 'NO_SESSION with live rowSessionId must auto-refresh conversation')
-assert.match(agentsChatSrc, /setBegunRefresh\(req\)\s*\n\s*convo\.refresh\(\(\) => setBegunRefresh\(\(cur\) => \(cur === req \? null : cur\)\)\)/, 'agent_changed on NO_SESSION must clear begunRefresh when refresh settles')
+assert.match(agentsChatSrc, /setBegunRefresh\(req\)\s*\n\s*convo\.refresh\(\(\) => setBegunRefresh\(\(cur\) => \(cur\?\.id === reqId \? null : cur\)\)\)/, 'agent_changed on NO_SESSION must clear begunRefresh by reqId when refresh settles')
 assert.match(agentsChatSrc, /isBegunRefreshActive\(begunRefresh, bindKey, convo\.status, convo\.bind\?\.session/, 'AgentsChat must bound begunRefresh via isBegunRefreshActive and timeout')
 assert.match(agentsChatSrc, /<MicButton dictation=\{dictation\} isTouch=\{isTouch\} disabled=\{composerDisabled\} \/>/, 'dictation mic button must also disable when composer is disabled')
+
+// 4. Hidden-tab refresh & visible 8s fallback timer integration (Review3 P3).
+{
+  const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/conversation.ts', import.meta.url)), 'utf8')
+  const hookStart = convoSrc.indexOf('export function useConversation(')
+  const hookEnd = convoSrc.indexOf('// Whether the agent is asking', hookStart)
+  assert.ok(hookStart >= 0 && hookEnd > hookStart, 'must locate useConversation in conversation.ts')
+  const actualHook = convoSrc.slice(hookStart, hookEnd)
+
+  const effectStart = agentsChatSrc.indexOf('  useEffect(() => {\n    if (!begunRefresh) return')
+  const effectEnd = agentsChatSrc.indexOf('  useEffect', effectStart + 4)
+  assert.ok(effectStart >= 0 && effectEnd > effectStart, 'must locate begunRefresh useEffect in AgentsChat.tsx')
+  const exactEffect = agentsChatSrc.slice(effectStart, effectEnd)
+
+  const blockSrc = readFileSync(fileURLToPath(new URL('../src/terminal/composerBlockState.ts', import.meta.url)), 'utf8').replace(/^import .*\n/gm, '')
+  const visListeners = new Set()
+  const mockDoc = {
+    hidden: false,
+    addEventListener(ev, fn) {
+      if (ev === 'visibilitychange') visListeners.add(fn)
+    },
+    removeEventListener(ev, fn) {
+      if (ev === 'visibilitychange') visListeners.delete(fn)
+    },
+  }
+  const setHidden = (h) => {
+    mockDoc.hidden = h
+    for (const fn of [...visListeners]) fn()
+  }
+  let clock = 100
+  let tick = 0
+  const timers = new Map()
+  const mockSetTimeout = (fn, ms) => {
+    const id = ++tick
+    timers.set(id, { fn, ms })
+    return id
+  }
+  const mockClearTimeout = (id) => {
+    timers.delete(id)
+  }
+  const reads = []
+  let tracked
+  const effects = []
+  const mode = { pane: 'w1:p1', pid: 100, start: 200, session: NO_SESSION, agent: 'codex' }
+  const bindKey = 'w1:p1 100 200 ' + NO_SESSION
+  const noLogResp = { available: false, reason: 'no_log', gen: 1, bind: mode, agent_status: 'idle' }
+  const complete = async (r) => {
+    r.resolve(noLogResp)
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  const hookInputs = {
+    document: mockDoc,
+    window: { setTimeout: mockSetTimeout, clearTimeout: mockClearTimeout },
+    setTimeout: mockSetTimeout,
+    clearTimeout: mockClearTimeout,
+    Date: { now: () => clock },
+    crypto: globalThis.crypto,
+    NO_SESSION,
+    CONVO_NO_SESSION: NO_SESSION,
+    bindKey,
+    useRef: (current) => ({ current }),
+    useState: (f) => {
+      tracked = typeof f === 'function' ? f() : f
+      return [tracked, (change) => (tracked = typeof change === 'function' ? change(tracked) : change)]
+    },
+    useEffect: (f) => effects.push(f),
+    useCallback: (f) => f,
+    useMemo: (f) => f(),
+    keyOf: (sid, pane) => sid + ':' + pane,
+    kept: new Map(),
+    knownSession: () => undefined,
+    watchPushHosts: () => () => {},
+    POLL: 1000,
+    CONVO_POLL_COVERED: 3000,
+    initial: (of) => ({ of, entries: [], status: 'loading' }),
+    isPushHostCovered: () => false,
+    currentHerdrSnapshot: () => undefined,
+    shouldKeepReadForSidebar: () => true,
+    nextConvoReadAt: ({ now }) => now,
+    convoNonePollDelay: () => 1000,
+    nextPermRequests: () => undefined,
+    sameBind: (a, b) => a === b,
+    remember: () => {},
+    onPushConvo: () => () => {},
+    onPushStateChange: () => () => {},
+    fetch: async () => {},
+    api: (_method, url) => new Promise((resolve, reject) => reads.push({ url, resolve, reject })),
+    ApiError: Error,
+    isPaneOwnershipErrorCode: () => false,
+    RETRY: 1000,
+    composerUnboundCopyKey: () => 'agents.cannotSend',
+    readSessionsNow: () => {},
+    triggerCorraldHintsCheck: () => {},
+    matchesConvoHint: () => false,
+    convoNextPollDelay: () => 1000,
+    convoFromKept: () => ({}),
+    cmdsOf: () => undefined,
+    sameMeta: () => true,
+    nextConvoPeers: () => undefined,
+    MAX: 100,
+  }
+  globalThis.__corralHiddenRefreshInputs = hookInputs
+  const bundleSrc =
+    'const {' +
+    Object.keys(hookInputs).join(',') +
+    '} = globalThis.__corralHiddenRefreshInputs;\n' +
+    actualHook +
+    '\n' +
+    blockSrc +
+    '\nexport function runBegunEffect(begunRefresh, convo, setBegunRefresh) {\n' +
+    '  let cleanup;\n' +
+    '  const useEffect = (fn) => { cleanup = fn(); };\n' +
+    exactEffect +
+    '\n  return cleanup;\n' +
+    '}\n'
+  const bundleJs = ts.transpileModule(bundleSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(bundleJs).toString('base64')}`)
+
+  const convo = mod.useConversation('sid', true, mode.pane, 17)
+  const cleanups = effects.map((f) => f())
+  assert.equal(reads.length, 1, 'initial visible read starts')
+  await complete(reads[0])
+  assert.equal(tracked.status, 'none')
+  assert.equal(tracked.bind.session, NO_SESSION)
+
+  let begunState = null
+  let begunCleanup
+  let reqSeq = 0
+  const syncBegunEffect = () => {
+    begunCleanup?.()
+    begunCleanup = mod.runBegunEffect(begunState, tracked, (upd) => {
+      const next = typeof upd === 'function' ? upd(begunState) : upd
+      if (next !== begunState) {
+        begunState = next
+        syncBegunEffect()
+      }
+    })
+  }
+  const armBegun = () => {
+    const reqId = ++reqSeq
+    begunState = { bind: bindKey, since: mockDoc.hidden ? null : clock, id: reqId }
+    syncBegunEffect()
+    convo.refresh(() => {
+      const next = begunState?.id === reqId ? null : begunState
+      if (next !== begunState) {
+        begunState = next
+        syncBegunEffect()
+      }
+    })
+    return reqId
+  }
+  const isLocked = () =>
+    mod.resolveComposerBlockState({
+      hostReconnecting: false,
+      bound: true,
+      convoStatus: tracked.status,
+      convoReason: tracked.reason,
+      bindSession: tracked.bind?.session,
+      agent: { program: 'codex', status: 'idle' },
+      waits: false,
+      answered: false,
+      dialogOpen: false,
+      begunRefreshing: mod.isBegunRefreshActive(begunState, bindKey, tracked.status, tracked.bind?.session, clock),
+    }).disabled
+
+  // 4a. Hidden tab: agent_changed must NOT issue a request, must NOT unlock while
+  //     hidden (even after >8s), must issue a real request when visible, stay locked
+  //     while that request is in flight, and unlock only after it completes.
+  setHidden(true)
+  clock = 1000
+  const timersBefore = new Set(timers.keys())
+  armBegun()
+  assert.equal(reads.length, 1, 'hidden refresh must not send request yet')
+  assert.ok(begunState && begunState.since === null, 'hidden refresh lock must defer fallback timer (since=null)')
+  assert.equal(isLocked(), true, 'composer stays locked while hidden')
+  assert.equal(
+    [...timers.keys()].filter((k) => !timersBefore.has(k)).length,
+    0,
+    'no 8s fallback timer may be scheduled while tab is hidden',
+  )
+
+  // 20 seconds elapse while still hidden: must STILL remain locked!
+  clock = 21000
+  assert.equal(isLocked(), true, 'composer stays locked after 20s in hidden tab')
+  assert.equal(reads.length, 1, 'still no request while hidden')
+
+  // Tab becomes visible at t=21000: real request fires AND 8s timer starts from 21000!
+  setHidden(false)
+  assert.equal(reads.length, 2, 'becoming visible must issue the deferred refresh request')
+  assert.ok(begunState && begunState.since === 21000, '8s fallback countdown must start when visible (since=21000)')
+  assert.equal(isLocked(), true, 'composer MUST remain locked while visible refresh is still in flight')
+  const visTimerEntry = [...timers.entries()].find(([k, t]) => !timersBefore.has(k) && t.ms === BEGUN_REFRESH_MAX_MS)
+  assert.ok(visTimerEntry, '8s fallback timer must be scheduled upon becoming visible')
+
+  // Complete the real refresh with same NO_SESSION / no_log -> unlocks cleanly!
+  clock = 21200
+  await complete(reads[1])
+  assert.equal(begunState, null, 'lock must clear once the real visible refresh completes')
+  assert.equal(isLocked(), false, 'composer unlocks after real refresh settles')
+
+  // 4b. Hidden tab becomes visible, and the deferred refresh hangs: 8s fallback
+  //     counts from visibleAt (not from when armed while hidden).
+  setHidden(true)
+  clock = 30000
+  armBegun()
+  assert.equal(reads.length, 2, 'hidden refresh #2 deferred')
+  clock = 50000
+  assert.equal(isLocked(), true, 'still locked after 20s hidden')
+  const timersBeforeVis2 = new Set(timers.keys())
+  setHidden(false)
+  assert.equal(reads.length, 3, 'visible #2 fires deferred read')
+  const fallbackTimer2 = [...timers.entries()].find(([k, t]) => !timersBeforeVis2.has(k) && t.ms === BEGUN_REFRESH_MAX_MS)
+  assert.ok(fallbackTimer2, '8s timer starts at t=50000')
+  clock = 57999
+  assert.equal(isLocked(), true, 'still locked 7999ms after becoming visible')
+  clock = 58000
+  fallbackTimer2[1].fn()
+  assert.equal(begunState, null, '8s fallback unlocks 8000ms after becoming visible')
+  assert.equal(isLocked(), false, 'composer unlocked by 8s fallback')
+  await complete(reads[2])
+
+  // 4c. Refresh queued while an in-flight read is running, then tab hides before
+  //     follow-up can fire: old read must NOT unlock; becoming visible fires follow-up
+  //     and unlocks only when that follow-up completes.
+  clock = 60000
+  convo.refresh() // starts reads[3]
+  assert.equal(reads.length, 4)
+  armBegun() // queues behind reads[3]
+  assert.equal(isLocked(), true)
+  setHidden(true)
+  assert.ok(begunState && begunState.since === null, 'hiding pauses 8s timer while waiting')
+  await complete(reads[3]) // triggers schedule(0) while hidden
+  const zeroTimer = [...timers.entries()].find(([, t]) => t.ms === 0)
+  assert.ok(zeroTimer, 'follow-up timer scheduled')
+  timers.delete(zeroTimer[0])
+  zeroTimer[1].fn() // runs while hidden -> must NOT fire request or flush waiter!
+  assert.equal(reads.length, 4, 'queued follow-up must not send while hidden')
+  assert.equal(isLocked(), true, 'older in-flight read must not unlock deferred follow-up')
+  clock = 80000
+  assert.equal(isLocked(), true, 'still locked after 20s hidden')
+  setHidden(false)
+  assert.equal(reads.length, 5, 'becoming visible fires the queued follow-up')
+  assert.equal(isLocked(), true, 'still locked while queued follow-up is in flight')
+  await complete(reads[4])
+  assert.equal(begunState, null)
+  assert.equal(isLocked(), false, 'unlocks once queued follow-up completes')
+
+  begunCleanup?.()
+  for (const c of cleanups) c?.()
+  delete globalThis.__corralHiddenRefreshInputs
+}
 
 const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
 assert.match(replyDialogSrc, /if \(dv \|\| nonToolStartup\) return null/, 'InlineReply must omit free-text input on non-tool startup menus')
