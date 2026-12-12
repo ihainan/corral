@@ -780,6 +780,157 @@ export function areAllQuestionsAnswered(
   return questions.length > 0 && questions.every((q, i) => isQuestionAnswered(q, drafts.get(i)))
 }
 
+export type AskGuidanceI18nKey =
+  | 'ask.nth'
+  | 'ask.nextQuestion'
+  | 'ask.progressRemaining'
+  | 'ask.progressDone'
+  | 'ask.listSep'
+  | 'ask.pickAtLeastOne'
+  | 'ask.goOn'
+  | 'permHook.submitAnswers'
+
+export type AskGuidanceTranslate = (key: AskGuidanceI18nKey, vars?: Record<string, string | number>) => string
+
+export interface QuestionLike {
+  header?: string
+  multiSelect?: boolean
+}
+
+export interface MultiQuestionProgress {
+  answeredCount: number
+  total: number
+  unansweredIndices: number[]
+  /** Next unanswered question other than currentIndex (searching forward, then wrapping around from 0); -1 if none. */
+  nextUnansweredIndex: number
+  allReady: boolean
+}
+
+export interface QuestionActionView {
+  /** 'next' jumps to targetIndex; 'submit' submits answers. */
+  kind: 'next' | 'submit'
+  /** Tab index to jump to when kind === 'next', else -1. */
+  targetIndex: number
+  label: string
+  /** True when the button should be disabled (aside from busy/expired). */
+  disabledWhenIdle: boolean
+  /** Progress or hint text shown next to the action buttons (empty when none). */
+  hint: string
+  /** True when all questions are answered. */
+  complete: boolean
+}
+
+export function questionTabLabel(
+  q: Pick<QuestionLike, 'header'>,
+  index: number,
+  translate: (key: 'ask.nth', vars?: Record<string, string | number>) => string,
+): string {
+  const header = q.header?.trim()
+  return header || translate('ask.nth', { n: index + 1 })
+}
+
+export function findNextUnansweredQuestion(
+  total: number,
+  currentIndex: number,
+  isAnswered: (index: number) => boolean,
+): number {
+  if (total <= 0) return -1
+  const start = Math.max(0, Math.min(currentIndex, total - 1))
+  for (let i = start + 1; i < total; i++) {
+    if (!isAnswered(i)) return i
+  }
+  for (let i = 0; i < start; i++) {
+    if (!isAnswered(i)) return i
+  }
+  return -1
+}
+
+export function computeQuestionProgress(
+  questions: readonly QuestionLike[],
+  currentIndex: number,
+  isAnswered: (index: number) => boolean,
+): MultiQuestionProgress {
+  const total = questions.length
+  const unansweredIndices: number[] = []
+  for (let i = 0; i < total; i++) {
+    if (!isAnswered(i)) unansweredIndices.push(i)
+  }
+  const answeredCount = total - unansweredIndices.length
+  const nextUnansweredIndex = findNextUnansweredQuestion(total, currentIndex, isAnswered)
+  return {
+    answeredCount,
+    total,
+    unansweredIndices,
+    nextUnansweredIndex,
+    allReady: total > 0 && unansweredIndices.length === 0,
+  }
+}
+
+export function buildQuestionActionView(
+  questions: readonly QuestionLike[],
+  currentIndex: number,
+  isAnswered: (index: number) => boolean,
+  translate: AskGuidanceTranslate,
+): QuestionActionView {
+  const multiQuestion = questions.length > 1
+  const safeIdx = Math.max(0, Math.min(currentIndex, Math.max(0, questions.length - 1)))
+  const progress = computeQuestionProgress(questions, safeIdx, isAnswered)
+
+  if (!multiQuestion) {
+    const ready = progress.allReady
+    const curMulti = Boolean(questions[0]?.multiSelect)
+    return {
+      kind: 'submit',
+      targetIndex: -1,
+      label: curMulti ? translate('ask.goOn') : translate('permHook.submitAnswers'),
+      disabledWhenIdle: !ready,
+      hint: curMulti && !ready ? translate('ask.pickAtLeastOne') : '',
+      complete: ready,
+    }
+  }
+
+  const sep = translate('ask.listSep')
+  const hint = progress.allReady
+    ? translate('ask.progressDone', { total: progress.total })
+    : translate('ask.progressRemaining', {
+        done: progress.answeredCount,
+        total: progress.total,
+        missing: progress.unansweredIndices.map((i) => questionTabLabel(questions[i], i, translate)).join(sep),
+      })
+
+  if (progress.allReady) {
+    return {
+      kind: 'submit',
+      targetIndex: -1,
+      label: translate('permHook.submitAnswers'),
+      disabledWhenIdle: false,
+      hint,
+      complete: true,
+    }
+  }
+
+  if (progress.nextUnansweredIndex >= 0) {
+    const nextHeader = questionTabLabel(questions[progress.nextUnansweredIndex], progress.nextUnansweredIndex, translate)
+    return {
+      kind: 'next',
+      targetIndex: progress.nextUnansweredIndex,
+      label: translate('ask.nextQuestion', { header: nextHeader }),
+      disabledWhenIdle: false,
+      hint,
+      complete: false,
+    }
+  }
+
+  return {
+    kind: 'submit',
+    targetIndex: -1,
+    label: translate('permHook.submitAnswers'),
+    disabledWhenIdle: true,
+    hint,
+    complete: false,
+  }
+}
+
 export function buildQuestionAnswersPayload(
   questions: StructuredAskQuestion[],
   drafts: QuestionDrafts,

@@ -309,4 +309,8 @@ assert.equal(oc.isSinglePickOpenCodeForm(initialVisible), true)
 assert.equal(oc.shouldAutoSubmitOpenCodePick(condRevealForm.fields, initialVisible, { enable: true }, 'enable'), false)
 assert.equal(oc.shouldAutoSubmitOpenCodePick(condRevealForm.fields, initialVisible, { enable: false }, 'enable'), true)
 
+// 7. Form error summary beside Submit button.
+const ocCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/opencodePermCard.tsx', import.meta.url)), 'utf8')
+assert.ok(ocCardSrc.includes("permHook.oc.checkFields"), 'OpenCodePermissionCard must summarize invalid fields next to Submit button')
+
 console.log('opencode perm card logic tests passed')

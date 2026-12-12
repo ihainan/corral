@@ -3,9 +3,13 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
-function toDataUrl(tsSource) {
+function toDataUrl(tsSource, isTsx = false) {
   const { outputText } = ts.transpileModule(tsSource, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
   })
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
@@ -16,9 +20,11 @@ Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, c
 globalThis.document = { documentElement: { lang: 'zh-CN' } }
 
 const i18nSrcRaw = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-const i18n = await import(toDataUrl(i18nSrcRaw))
+const i18nUrl = toDataUrl(i18nSrcRaw)
+const i18n = await import(i18nUrl)
 
 const logicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermLogic.ts', import.meta.url)), 'utf8')
+const logicUrl = toDataUrl(logicSrc)
 const {
   isSubagentPermissionRequest,
   isPermissionRequestHeld,
@@ -38,9 +44,13 @@ const {
   isQuestionAnswered,
   areAllQuestionsAnswered,
   buildQuestionAnswersPayload,
+  questionTabLabel,
+  findNextUnansweredQuestion,
+  computeQuestionProgress,
+  buildQuestionActionView,
   classifyPermissionOutcome,
   isFallbackOutcome,
-} = await import(toDataUrl(logicSrc))
+} = await import(logicUrl)
 
 // 1. Screen-parsed card suppression while a structured request is pending.
 assert.equal(shouldSuppressScreenCard(undefined), false)
@@ -835,6 +845,440 @@ assert.ok(chatSrc.includes('<StructuredPermissionStack'), 'AgentsChat must rende
   const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
   const headingUses = replySrc.split('formatScreenSubagentHeading(block, t)').length - 1
   assert.equal(headingUses, 2, `ReplyDialog.tsx must use formatScreenSubagentHeading(block, t) in both ReplyDialog and ReplyCard (found ${headingUses})`)
+}
+
+// 12. Multi-question & single-question multi-select guidance (logic + interactive StructuredPermissionCard).
+{
+  // 12a. Bilingual i18n keys for guidance & OwnBox button label.
+  for (const key of [
+    'ask.unanswered',
+    'ask.nextQuestion',
+    'ask.progressRemaining',
+    'ask.progressDone',
+    'ask.listSep',
+    'ask.pickAtLeastOne',
+    'own.useThis',
+    'permHook.codex.completeRequired',
+    'permHook.oc.checkFields',
+  ]) {
+    const count = i18nSrc.split(`'${key}':`).length - 1
+    assert.equal(count, 2, `${key} must be defined in both zh and en (found ${count})`)
+  }
+
+  const threeQsReq = {
+    id: 'req-guide-3',
+    tool_name: 'AskUserQuestion',
+    tool_input: {
+      questions: [
+        {
+          header: '优先事项',
+          question: '今天下午优先处理哪一项工作？',
+          multiSelect: false,
+          options: [{ label: '修复引导' }, { label: '写文档' }],
+        },
+        {
+          header: '验收范围',
+          question: '本次验收需要覆盖哪些设备形态？（可多选）',
+          multiSelect: true,
+          options: [{ label: '手机' }, { label: '平板' }, { label: '桌面' }],
+        },
+        {
+          header: '变更窗口',
+          question: '希望什么时候合入？',
+          multiSelect: false,
+          options: [{ label: '今天下午' }, { label: '明天上午' }],
+        },
+      ],
+    },
+    created_at_ms: 1,
+    expires_at_ms: 2,
+  }
+  const threeQs = parseStructuredAskQuestions(threeQsReq)
+  assert.equal(threeQs.length, 3)
+
+  // 12b. Pure helper assertions in zh-CN and en.
+  i18n.setLang('zh-CN')
+  let d = createQuestionDrafts()
+  d = setQuestionDraft(d, 0, { selected: ['修复引导'], text: '' })
+  d = setQuestionDraft(d, 1, { selected: ['手机', '平板'], text: '' })
+  const act2of3Zh = buildQuestionActionView(threeQs, 1, (i) => isQuestionAnswered(threeQs[i], d.get(i)), i18n.t)
+  assert.equal(act2of3Zh.kind, 'next')
+  assert.equal(act2of3Zh.targetIndex, 2)
+  assert.equal(act2of3Zh.disabledWhenIdle, false)
+  assert.equal(act2of3Zh.label, '下一题：变更窗口')
+  assert.equal(act2of3Zh.hint, '已答 2/3，还差：变更窗口')
+
+  // Wrap-around: on last question (idx 2) when idx 0 is unanswered.
+  let dWrap = createQuestionDrafts()
+  dWrap = setQuestionDraft(dWrap, 1, { selected: ['手机'], text: '' })
+  dWrap = setQuestionDraft(dWrap, 2, { selected: ['今天下午'], text: '' })
+  assert.equal(findNextUnansweredQuestion(3, 2, (i) => isQuestionAnswered(threeQs[i], dWrap.get(i))), 0)
+  const actWrapZh = buildQuestionActionView(threeQs, 2, (i) => isQuestionAnswered(threeQs[i], dWrap.get(i)), i18n.t)
+  assert.equal(actWrapZh.kind, 'next')
+  assert.equal(actWrapZh.targetIndex, 0)
+  assert.equal(actWrapZh.disabledWhenIdle, false)
+  assert.equal(actWrapZh.label, '下一题：优先事项')
+  assert.equal(actWrapZh.hint, '已答 2/3，还差：优先事项')
+
+  // Progress text with multiple remaining questions and fallback headers.
+  const noHeaderQs = [
+    { question: 'Q1?', multiSelect: false, options: [{ label: 'A' }] },
+    { question: 'Q2?', multiSelect: false, options: [{ label: 'B' }] },
+    { question: 'Q3?', multiSelect: false, options: [{ label: 'C' }] },
+  ]
+  const act0of3Zh = buildQuestionActionView(noHeaderQs, 0, () => false, i18n.t)
+  assert.equal(act0of3Zh.kind, 'next')
+  assert.equal(act0of3Zh.targetIndex, 1)
+  assert.equal(act0of3Zh.label, '下一题：第 2 题')
+  assert.equal(act0of3Zh.hint, '已答 0/3，还差：第 1 题、第 2 题、第 3 题')
+
+  // Only current question unanswered -> submit disabled with clear progress hint naming current question.
+  const actOnlyCurrentZh = buildQuestionActionView(threeQs, 2, (i) => isQuestionAnswered(threeQs[i], d.get(i)), i18n.t)
+  assert.equal(actOnlyCurrentZh.kind, 'submit')
+  assert.equal(actOnlyCurrentZh.disabledWhenIdle, true)
+  assert.equal(actOnlyCurrentZh.label, '提交回答')
+  assert.equal(actOnlyCurrentZh.hint, '已答 2/3，还差：变更窗口')
+
+  // All answered -> submit enabled + done text.
+  const dAll = setQuestionDraft(d, 2, { selected: ['今天下午'], text: '' })
+  const actAllZh = buildQuestionActionView(threeQs, 2, (i) => isQuestionAnswered(threeQs[i], dAll.get(i)), i18n.t)
+  assert.equal(actAllZh.kind, 'submit')
+  assert.equal(actAllZh.disabledWhenIdle, false)
+  assert.equal(actAllZh.label, '提交回答')
+  assert.equal(actAllZh.hint, '3 道题都答好了')
+  assert.equal(actAllZh.complete, true)
+
+  // Single-question multi-select: disabled with hint when empty, enabled without hint when ticked.
+  const loneMulti = [threeQs[1]]
+  const actLoneEmptyZh = buildQuestionActionView(loneMulti, 0, () => false, i18n.t)
+  assert.equal(actLoneEmptyZh.kind, 'submit')
+  assert.equal(actLoneEmptyZh.disabledWhenIdle, true)
+  assert.equal(actLoneEmptyZh.label, '选好了')
+  assert.equal(actLoneEmptyZh.hint, '至少选一项')
+  const actLoneTickedZh = buildQuestionActionView(loneMulti, 0, () => true, i18n.t)
+  assert.equal(actLoneTickedZh.disabledWhenIdle, false)
+  assert.equal(actLoneTickedZh.hint, '')
+
+  // English copy checks.
+  i18n.setLang('en')
+  const act2of3En = buildQuestionActionView(threeQs, 1, (i) => isQuestionAnswered(threeQs[i], d.get(i)), i18n.t)
+  assert.equal(act2of3En.label, 'Next: 变更窗口')
+  assert.equal(act2of3En.hint, '2/3 answered, remaining: 变更窗口')
+  const act0of3En = buildQuestionActionView(noHeaderQs, 0, () => false, i18n.t)
+  assert.equal(act0of3En.label, 'Next: Question 2')
+  assert.equal(act0of3En.hint, '0/3 answered, remaining: Question 1, Question 2, Question 3')
+  const actAllEn = buildQuestionActionView(threeQs, 2, (i) => isQuestionAnswered(threeQs[i], dAll.get(i)), i18n.t)
+  assert.equal(actAllEn.label, 'Submit answers')
+  assert.equal(actAllEn.hint, 'All 3 answered')
+  const actLoneEmptyEn = buildQuestionActionView(loneMulti, 0, () => false, i18n.t)
+  assert.equal(actLoneEmptyEn.label, 'Done')
+  assert.equal(actLoneEmptyEn.hint, 'Select at least one')
+  assert.equal(i18n.t('own.useThis'), 'Use this')
+  assert.equal(questionTabLabel({ header: '  Scope  ' }, 0, i18n.t), 'Scope')
+  assert.equal(questionTabLabel({}, 0, i18n.t), 'Question 1')
+
+  // 12c. Interactive StructuredPermissionCard tests with lightweight hook harness.
+  let activeHooks = null
+  const FakeReact = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement(type, props, ...children) {
+      const flat = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true)
+      return { type, props: { ...(props || {}), children: flat.length === 1 ? flat[0] : flat } }
+    },
+  }
+  globalThis.__TEST_STRUCTURED_REACT__ = {
+    React: FakeReact,
+    useState: (init) => activeHooks.useState(init),
+    useRef: (init) => activeHooks.useRef(init),
+    useEffect: (fn, deps) => activeHooks.useEffect(fn, deps),
+  }
+  const apiCalls = []
+  globalThis.__TEST_STRUCTURED_API__ = async (method, path, body) => {
+    apiCalls.push({ method, path, body })
+    return { ok: true, id: body.request_id, resolved_by: 'corral' }
+  }
+  const reactStubUrl = `data:text/javascript;base64,${Buffer.from(
+    `const R = globalThis.__TEST_STRUCTURED_REACT__
+export const Fragment = R.React.Fragment
+export const useState = R.useState
+export const useRef = R.useRef
+export const useEffect = R.useEffect
+export default R.React
+`,
+  ).toString('base64')}`
+  const apiStubUrl = `data:text/javascript;base64,${Buffer.from(
+    `export class ApiError extends Error { constructor(code, message) { super(message); this.code = code } }
+export const api = (...args) => globalThis.__TEST_STRUCTURED_API__(...args)
+export function errorText(e) { return String(e) }
+`,
+  ).toString('base64')}`
+  const ownBoxStubUrl = `data:text/javascript;base64,${Buffer.from(
+    `export function OwnBox(props) { return { type: 'OwnBoxStub', props } }
+`,
+  ).toString('base64')}`
+  const noopCompUrl = `data:text/javascript;base64,${Buffer.from(
+    `export function CodexPermissionCard() { return null }
+export function OpenCodePermissionCard() { return null }
+export function StructuredPlanCard() { return null }
+export function isCodexPermissionRequest() { return false }
+export function isOpenCodePermissionRequest() { return false }
+export function parseStructuredPlanRequest() { return null }
+export function normalizeInlineText(s) { return s }
+`,
+  ).toString('base64')}`
+
+  const cardRewritten =
+    `import React from '${reactStubUrl}'\n` +
+    cardSrc
+      .replace(/from 'react'/g, `from '${reactStubUrl}'`)
+      .replace(/from '\.\.\/api'/g, `from '${apiStubUrl}'`)
+      .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
+      .replace(/from '\.\/askCard'/g, `from '${ownBoxStubUrl}'`)
+      .replace(/from '\.\/structuredPermLogic'/g, `from '${logicUrl}'`)
+      .replace(/from '\.\/(?:codexPermCard|codexPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
+  const { StructuredPermissionCard } = await import(toDataUrl(cardRewritten, true))
+
+  function createHarness() {
+    const states = []
+    const refs = []
+    const effectDeps = []
+    let sIdx = 0
+    let rIdx = 0
+    let eIdx = 0
+    const hooks = {
+      useState(init) {
+        const idx = sIdx++
+        if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+        const setState = (next) => {
+          states[idx] = typeof next === 'function' ? next(states[idx]) : next
+        }
+        return [states[idx], setState]
+      },
+      useRef(init) {
+        const idx = rIdx++
+        if (!(idx in refs)) refs[idx] = { current: init }
+        return refs[idx]
+      },
+      useEffect(fn, deps) {
+        const idx = eIdx++
+        const prev = effectDeps[idx]
+        const changed = !prev || !deps || deps.length !== prev.length || deps.some((x, i) => !Object.is(x, prev[i]))
+        if (changed) {
+          effectDeps[idx] = deps
+          fn()
+        }
+      },
+    }
+    return {
+      render(props) {
+        activeHooks = hooks
+        sIdx = 0
+        rIdx = 0
+        eIdx = 0
+        return StructuredPermissionCard(props)
+      },
+    }
+  }
+
+  function textOf(node) {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (typeof node === 'object' && node.props) return textOf(node.props.children)
+    return ''
+  }
+
+  function findAll(node, pred, out = []) {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const item of node) findAll(item, pred, out)
+      return out
+    }
+    if (pred(node)) out.push(node)
+    if (node.props && node.props.children !== undefined) findAll(node.props.children, pred, out)
+    return out
+  }
+
+  // Interactive scenario 1: 3 questions, answer first 2 -> Next points to 3rd -> click Next jumps -> answer 3rd -> Submit submits all 3.
+  i18n.setLang('zh-CN')
+  const h1 = createHarness()
+  const baseProps = { sessionId: 's-1', request: threeQsReq }
+  let tree = h1.render(baseProps)
+
+  // Answer Q0 (single-select) -> auto-advances to Q1.
+  const q0Opts = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))
+  q0Opts[0].props.onClick()
+  tree = h1.render(baseProps)
+  assert.equal(textOf(findAll(tree, (n) => n.props?.className === 'convo-ask-q')[0]), '本次验收需要覆盖哪些设备形态？（可多选）')
+
+  // Tick two options on Q1 (multi-select) -> stays on Q1, primary button says "下一题：变更窗口" and is enabled.
+  let q1Opts = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))
+  q1Opts[0].props.onClick()
+  tree = h1.render(baseProps)
+  q1Opts = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))
+  q1Opts[1].props.onClick()
+  tree = h1.render(baseProps)
+
+  const goBtn2of3 = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-go'))[0]
+  assert.equal(textOf(goBtn2of3), '下一题：变更窗口')
+  assert.equal(goBtn2of3.props.disabled, false)
+  const prog2of3 = findAll(tree, (n) => n.props?.className?.includes('convo-ask-progress'))[0]
+  assert.equal(textOf(prog2of3), '已答 2/3，还差：变更窗口')
+
+  // Tabs mark answered (is-done + sr-only 已答) vs unanswered (is-todo + sr-only 未答).
+  const tabItems = findAll(tree, (n) => n.type === 'li')
+  assert.equal(tabItems.length, 3)
+  assert.ok(tabItems[0].props.className.includes('is-done') && textOf(tabItems[0]).includes('已答'))
+  assert.ok(tabItems[1].props.className.includes('is-done') && tabItems[1].props.className.includes('is-now'))
+  assert.ok(tabItems[2].props.className.includes('is-todo') && textOf(tabItems[2]).includes('未答'))
+
+  // OwnBox uses "用这个答案" instead of "提交".
+  const ownBoxEl = findAll(tree, (n) => n.type === 'OwnBoxStub' || n.type?.name === 'OwnBox')[0]
+  assert.equal(ownBoxEl.props.goLabel, '用这个答案')
+
+  // Click primary button ("下一题：变更窗口") -> jumps to Q2.
+  goBtn2of3.props.onClick()
+  tree = h1.render(baseProps)
+  assert.equal(textOf(findAll(tree, (n) => n.props?.className === 'convo-ask-q')[0]), '希望什么时候合入？')
+
+  // Answer Q2 -> all 3 answered -> primary button becomes "提交回答" (enabled) + progress "3 道题都答好了".
+  const q2Opts = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))
+  q2Opts[0].props.onClick()
+  tree = h1.render(baseProps)
+  const goBtnAll = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-go'))[0]
+  assert.equal(textOf(goBtnAll), '提交回答')
+  assert.equal(goBtnAll.props.disabled, false)
+  const progAll = findAll(tree, (n) => n.props?.className?.includes('convo-ask-progress'))[0]
+  assert.equal(textOf(progAll), '3 道题都答好了')
+
+  // Click Submit -> sends all 3 answers via API.
+  apiCalls.length = 0
+  goBtnAll.props.onClick()
+  await Promise.resolve()
+  assert.equal(apiCalls.length, 1)
+  assert.equal(apiCalls[0].method, 'POST')
+  assert.equal(apiCalls[0].body.behavior, 'allow')
+  assert.deepEqual(apiCalls[0].body.answers, [
+    { index: 0, question: '今天下午优先处理哪一项工作？', selected: ['修复引导'] },
+    { index: 1, question: '本次验收需要覆盖哪些设备形态？（可多选）', selected: ['手机', '平板'] },
+    { index: 2, question: '希望什么时候合入？', selected: ['今天下午'] },
+  ])
+
+  // Interactive scenario 2: wrap-around from last tab (idx 2) back to first tab (idx 0) when Q0 is unanswered.
+  const h2 = createHarness()
+  tree = h2.render(baseProps)
+  const tabBtns = findAll(tree, (n) => n.type === 'li').map((li) => findAll(li, (n) => n.type === 'button')[0])
+  // Jump to tab 1 (multi-select) and tick an option.
+  tabBtns[1].props.onClick()
+  tree = h2.render(baseProps)
+  findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))[0].props.onClick()
+  tree = h2.render(baseProps)
+  // Jump to tab 2 (last) and stay on tab 2 while Q0 is still unanswered.
+  findAll(tree, (n) => n.type === 'li').map((li) => findAll(li, (n) => n.type === 'button')[0])[2].props.onClick()
+  tree = h2.render(baseProps)
+  assert.equal(textOf(findAll(tree, (n) => n.props?.className === 'convo-ask-q')[0]), '希望什么时候合入？')
+  const goBtnWrap = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-go'))[0]
+  assert.equal(textOf(goBtnWrap), '下一题：优先事项')
+  assert.equal(goBtnWrap.props.disabled, false)
+  // Clicking Next wraps back to Q0!
+  goBtnWrap.props.onClick()
+  tree = h2.render(baseProps)
+  assert.equal(textOf(findAll(tree, (n) => n.props?.className === 'convo-ask-q')[0]), '今天下午优先处理哪一项工作？')
+
+  // Interactive scenario 3: single-question multi-select shows "至少选一项" while nothing ticked, clears once ticked.
+  const loneMultiReq = {
+    id: 'req-lone-multi',
+    tool_name: 'AskUserQuestion',
+    tool_input: { questions: [threeQsReq.tool_input.questions[1]] },
+    created_at_ms: 1,
+    expires_at_ms: 2,
+  }
+  const h3 = createHarness()
+  tree = h3.render({ sessionId: 's-1', request: loneMultiReq })
+  const goBtnLone0 = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-go'))[0]
+  assert.equal(textOf(goBtnLone0), '选好了')
+  assert.equal(goBtnLone0.props.disabled, true)
+  const hintLone0 = findAll(tree, (n) => n.props?.className?.includes('convo-ask-progress'))[0]
+  assert.equal(textOf(hintLone0), '至少选一项')
+
+  // Tick one option -> enabled and hint disappears.
+  findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-opt'))[0].props.onClick()
+  tree = h3.render({ sessionId: 's-1', request: loneMultiReq })
+  const goBtnLone1 = findAll(tree, (n) => n.type === 'button' && n.props.className?.includes('convo-ask-go'))[0]
+  assert.equal(goBtnLone1.props.disabled, false)
+  assert.equal(findAll(tree, (n) => n.props?.className?.includes('convo-ask-progress')).length, 0)
+
+  // Verify askCard.tsx uses own.useThis in AskPanel, keeps default own.go in PlanPanel, and marks unanswered tabs.
+  const askCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askCard.tsx', import.meta.url)), 'utf8')
+  assert.ok(askCardSrc.includes("goLabel={t('own.useThis')}"), 'AskPanel OwnBox must use own.useThis')
+  assert.ok(askCardSrc.includes("t(done ? 'ask.answered' : 'ask.unanswered')"), 'AskPanel tabs must announce unanswered state for screen readers')
+  assert.ok(askCardSrc.includes("done ? 'is-done' : 'is-todo'"), 'AskPanel tabs must mark unanswered tabs with is-todo')
+  const planSection = askCardSrc.slice(askCardSrc.indexOf('export function PlanPanel'))
+  assert.ok(!planSection.includes("own.useThis"), 'PlanPanel OwnBox must keep default Submit wording for plan-change feedback')
+}
+
+// 13. Sticky card footer action row (.convo-ask-more) inside .convo-dock-ask.
+{
+  const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  const baseMore = termCss.match(/^\.convo-ask-more\s*\{([^}]*)\}/m)
+  assert.ok(baseMore, 'base .convo-ask-more rule must exist')
+  assert.doesNotMatch(baseMore[1], /position:\s*sticky/, 'base .convo-ask-more must not be sticky outside .convo-dock-ask')
+
+  assert.match(
+    termCss,
+    /\.convo-dock-ask\s+\.convo-ask:has\(>\s*\.convo-ask-more,\s*:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more\)\s*\{\s*padding-bottom:\s*0;\s*\}/,
+    'dock ask card hosting a sticky .convo-ask-more footer must hand its bottom padding over to the footer instead of using a negative bottom margin',
+  )
+  assert.match(
+    termCss,
+    /\.convo-dock-ask\s+:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*margin-inline:\s*-16px;[^}]*margin-bottom:\s*0;[^}]*padding:\s*10px\s+16px\s+14px;[^}]*background:\s*var\(--term-bg\);[^}]*border-top:\s*1px\s+solid\s+var\(--term-line\);/,
+    'dock ask cards must pin .convo-ask-more to bottom with full-bleed card background and top divider while excluding .ask-hook-hint',
+  )
+  assert.match(
+    termCss,
+    /\.convo-dock-ask\.has-more:not\(:focus-within\):not\(:has\([^)]*:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more[^)]*\)\)\s*\{[^}]*mask-image:/,
+    'has-more fade mask must skip cards with a sticky .convo-ask-more footer so buttons and progress stay crisp',
+  )
+  assert.match(
+    termCss,
+    /\.convo-dock-ask\.has-more\s+:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more\s*\{[^}]*box-shadow:/,
+    'has-more must emphasize the top shadow on sticky .convo-ask-more in light theme',
+  )
+  assert.match(
+    termCss,
+    /\.term-root\.dark\s+\.convo-dock-ask\.has-more\s+:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more\s*\{[^}]*box-shadow:/,
+    'has-more must emphasize the top shadow on sticky .convo-ask-more in dark theme',
+  )
+  assert.match(
+    termCss,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[^}]*\.convo-dock-ask\s+:not\(\.ask-hook-hint\)\s*>\s*\.convo-ask-more\s*\{[^}]*background:\s*Canvas;[^}]*border-top-color:\s*CanvasText;/,
+    'forced-colors mode must keep sticky .convo-ask-more opaque on Canvas with a CanvasText top divider',
+  )
+
+  // Ensure every dock card keeps .convo-ask-more at the card bottom so sticky never covers trailing elements.
+  const codexSrc = readFileSync(fileURLToPath(new URL('../src/terminal/codexPermCard.tsx', import.meta.url)), 'utf8')
+  const fcStart = codexSrc.indexOf('if (fileChangeView)')
+  const fcEnd = codexSrc.indexOf('if (userInputView)', fcStart)
+  const fcBlock = codexSrc.slice(fcStart, fcEnd)
+  assert.ok(
+    fcBlock.indexOf('className="convo-ask-opts"') < fcBlock.indexOf('className="convo-ask-more"'),
+    'codexPermCard fileChangeView must place .convo-ask-more after .convo-ask-opts',
+  )
+
+  const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  const structStart = replySrc.indexOf('if (structured && screen && (asking || state.kind === \'review\'))')
+  const structEnd = replySrc.indexOf('const q = cx ?', structStart)
+  const structBlock = replySrc.slice(structStart, structEnd)
+  assert.ok(
+    structBlock.indexOf('{shown && screenBox}') < structBlock.indexOf('<div className="convo-ask-more">') &&
+      structBlock.indexOf('{hookHint}') < structBlock.indexOf('<div className="convo-ask-more">'),
+    'ReplyDialog structured card must render screenBox and hookHint before .convo-ask-more',
+  )
+  const genericBlock = replySrc.slice(structEnd)
+  assert.ok(
+    genericBlock.indexOf('{shown && !needScreen && screenBox}') < genericBlock.indexOf('<div className="convo-ask-more">'),
+    'ReplyDialog screen card must render screenBox before .convo-ask-more',
+  )
 }
 
 console.log('structured perm tests: all passed')

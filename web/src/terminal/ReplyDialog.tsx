@@ -1424,6 +1424,8 @@ export function InlineReply({
         ) : state.kind === 'plan' && call ? (
           <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
         ) : null}
+        {shown && screenBox}
+        {hookHint}
         <div className="convo-ask-more">
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
@@ -1432,8 +1434,6 @@ export function InlineReply({
             {t('convo.pressEscCancel')}
           </button>
         </div>
-        {shown && screenBox}
-        {hookHint}
       </div>
     )
   }
@@ -1596,6 +1596,7 @@ export function InlineReply({
               )}
             </p>
           )}
+          {shown && !needScreen && screenBox}
           {(!needScreen || opts.length === 0) && (
             <div className="convo-ask-more">
               {/* (The screen shown whole already: no button to show it.) */}
@@ -1617,7 +1618,6 @@ export function InlineReply({
               )}
             </div>
           )}
-          {shown && !needScreen && screenBox}
         </>
       )}
     </div>

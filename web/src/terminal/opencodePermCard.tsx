@@ -205,6 +205,9 @@ export function OpenCodePermissionCard({
     const hasExternal = formHasExternalField(form.fields)
     const singlePick = !hasExternal && isSinglePickOpenCodeForm(visible)
     const heading = form.title || t('permHook.oc.formHeading')
+    const errorFieldLabels = visible
+      .filter((f) => Boolean(fieldErrors[f.key]))
+      .map((f) => f.title || f.key)
 
     const setValue = (key: string, value: OpenCodeFormValue | undefined) => {
       onAct?.()
@@ -568,6 +571,11 @@ export function OpenCodePermissionCard({
             >
               {t('permHook.cancel')}
             </button>
+            {!hasExternal && errorFieldLabels.length > 0 && (
+              <span className="convo-ask-progress is-err" role="alert">
+                {t('permHook.oc.checkFields', { missing: errorFieldLabels.join(t('ask.listSep')) })}
+              </span>
+            )}
           </div>
         </form>
       </div>
