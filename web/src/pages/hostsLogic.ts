@@ -337,3 +337,19 @@ export function buildCloseSessionConfirmSub(opts: {
   const started = tr('hosts.startedAgo', { when: startedWhen })
   return hostName ? `${hostName} · ${started}` : started
 }
+
+// Picks the best active session on a host for opening the file browser directly
+// from the Hosts menu (D34): prefers a connected ("running") session over one
+// that is currently reconnecting.
+export function pickSessionForHostFiles<S extends Pick<SessionInfo, 'id' | 'host_id' | 'state'>>(
+  hostId: number,
+  sessions: readonly S[],
+): S | null {
+  let fallback: S | null = null
+  for (const s of sessions) {
+    if (s.host_id !== hostId) continue
+    if (s.state === 'running') return s
+    if (s.state === 'reconnecting' && !fallback) fallback = s
+  }
+  return fallback
+}

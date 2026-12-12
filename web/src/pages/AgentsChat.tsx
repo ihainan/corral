@@ -156,6 +156,7 @@ import {
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
 import { findArrivingEntry, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
@@ -477,7 +478,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // The tabs workspace (agentTabs.tsx + agentTabPolicy.ts): 1 or 2 editor groups,
   // each with its own tab bar and active tab. Kept per signed-in account; none ever
   // kept, the page opens as it did before tabs (last shown, else first).
-  const user = useSession().me?.id ?? 0
+  const sessionCtx = useSession()
+  const user = sessionCtx.me?.id ?? 0
+  const gatewayHerdrAvailable = sessionCtx.boot?.herdr_install !== false
   const init = useRef<{
     workspace: AgentWorkspaceState<AgentTab>
     ever: boolean
@@ -829,6 +832,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
+  const [emptyHostsLoaded, setEmptyHostsLoaded] = useState(false)
   const [hostPickerMode, setHostPickerMode] = useState<'reopen' | 'herdr' | null>(null)
   const reopenConnect = useConnect((s) => {
     if (s.persistence === 'tmux' || s.persistence === 'herdr') {
@@ -838,13 +842,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       navigate('/t/' + s.id)
     }
   })
-  const connectHostById = async (hostId: number, mode: 'reopen' | 'herdr') => {
+  const connectHostById = async (hostId: number, mode: 'reopen' | 'herdr' | 'tmux') => {
     if (reopening || reopenConnect.busyHost !== null) return
     setReopening(true)
     try {
       const h = await api<Host>('GET', '/api/hosts/' + hostId)
       setHostPickerMode(null)
-      reopenConnect.connect(h, mode === 'herdr' ? { kind: 'herdr_new' } : undefined)
+      reopenConnect.connect(h, mode === 'herdr' ? { kind: 'herdr_new' } : mode === 'tmux' ? { kind: 'tmux_new' } : undefined)
     } catch (e) {
       toast(t('agents.reopenFailed', { why: errorText(e) }), true)
     } finally {
@@ -868,7 +872,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     let alive = true
     void api<Host[]>('GET', '/api/hosts')
       .then((list) => {
-        if (alive) setEmptyHosts(list)
+        if (alive) {
+          setEmptyHosts(list)
+          setEmptyHostsLoaded(true)
+        }
       })
       .catch(() => {})
     return () => {
@@ -2466,15 +2473,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const held = missingKind === 'holding'
       const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
       const canNew = sessions !== null && canCreateAgentInSessions(sessions)
-      const emptyDiagHint = sessions !== null && missingKind === 'empty_sessions' && isFocused ? pickAgentsEmptyDiagHint(sessions, emptyHosts) : null
+      const emptyPlan =
+        sessions !== null
+          ? resolveAgentsEmptyPlan({
+              hosts: emptyHostsLoaded ? emptyHosts : null,
+              sessions,
+              gatewayHerdrAvailable,
+            })
+          : null
+      const emptyMessageText =
+        missingKind === 'initial_loading' || missingKind === 'waiting'
+          ? t('common.loading')
+          : held
+            ? t('agents.holding')
+            : emptyPlan
+              ? t(emptyPlan.messageKey, emptyPlan.hostName ? { host: emptyPlan.hostName } : undefined)
+              : t(agentsEmptyMessageKey(emptyKind))
+      const emptyDiagHint =
+        sessions !== null && missingKind === 'empty_sessions' && isFocused && emptyPlan?.step !== 'add_host'
+          ? pickAgentsEmptyDiagHint(sessions, emptyHosts)
+          : null
       const emptyDiagIssueKey = emptyDiagHint?.issue ? diagIssueKey(emptyDiagHint.issue.code) : ''
       const emptyDiagIssueText =
         emptyDiagHint?.issue && hasKey(emptyDiagIssueKey)
           ? t(emptyDiagIssueKey as I18nKey, emptyDiagHint.issue.params)
           : ''
+      const showAddFirstHost = emptyPlan?.step === 'add_host'
+      const showOpenTmux = emptyPlan?.step === 'open_tmux' && !!emptyPlan.hostId
+      const showOpenReadiness = emptyPlan?.step === 'open_readiness' && !!emptyPlan.hostId
+      const showInstallHerdr =
+        !canNew &&
+        !showAddFirstHost &&
+        !showOpenTmux &&
+        !showOpenReadiness &&
+        (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) &&
+        !!installHerdrTarget
+      const hasPrimaryCta =
+        canNew ||
+        showAddFirstHost ||
+        showOpenTmux ||
+        showOpenReadiness ||
+        (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
+        (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
+        showInstallHerdr
       return (
         <div className="agents-chat-empty">
-          <p>{missingKind === 'initial_loading' || missingKind === 'waiting' ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
+          <p>{emptyMessageText}</p>
           {emptyDiagHint && (
             <p className="agents-diag-hint">
               <span>
@@ -2494,6 +2538,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           )}
           {sessions !== null && missingKind === 'empty_sessions' && isFocused && (
             <div className="agents-chat-empty-acts">
+              {showAddFirstHost && (
+                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
+                  {t('hosts.addFirst')}
+                </button>
+              )}
               {canNew && (
                 <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
                   {t('newAgent.title')}
@@ -2514,7 +2563,26 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   {t('agents.openHerdr')}
                 </button>
               )}
-              {!canNew && (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) && installHerdrTarget && (
+              {showOpenTmux && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={reopening || reopenConnect.busyHost !== null}
+                  onClick={() => void connectHostById(emptyPlan.hostId!, 'tmux')}
+                >
+                  {t('agents.openTmux')}
+                </button>
+              )}
+              {showOpenReadiness && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => navigate(`/hosts/${emptyPlan.hostId}/diagnostics`)}
+                >
+                  {t('agents.openReadiness')}
+                </button>
+              )}
+              {showInstallHerdr && (
                 <button
                   type="button"
                   className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
@@ -2525,14 +2593,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               )}
               <button
                 type="button"
-                className={
-                  canNew ||
-                  (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
-                  (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
-                  ((emptyKind === 'plain_only' || herdrReadyHosts.length === 0) && !!installHerdrTarget)
-                    ? 'btn btn-ghost'
-                    : 'btn btn-primary'
-                }
+                className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
                 onClick={() => navigate('/')}
               >
                 {t('agents.toHosts')}

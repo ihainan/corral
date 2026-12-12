@@ -397,11 +397,12 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"chimeTone":           oneOf("bell", "soft", "ping"),
 	"chimeBells":          isBool,
 	// Who has the keys with a terminal focused: it (Corral's own shortcuts let go) or Corral.
-	"keysFirst":    oneOf("terminal", "corral"),
-	"confirmLeave": isBool,
-	"corraldHints": isBool,
-	"installHints": oneOf("ask", "never"),
-	"lang":         oneOf("zh-CN", "en"),
+	"keysFirst":           oneOf("terminal", "corral"),
+	"confirmLeave":        isBool,
+	"corraldHints":        isBool,
+	"installHints":        oneOf("ask", "never"),
+	"onboardingDismissed": isBool,
+	"lang":                oneOf("zh-CN", "en"),
 }
 
 // validSetting is true for a known setting with a valid value. null is no

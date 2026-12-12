@@ -30,6 +30,7 @@ const i18nUrl = loadTs('../src/i18n.ts')
 const i18n = await import(i18nUrl)
 const diagLogicUrl = loadTs('../src/terminal/hostDiagnostics.ts')
 const diagLogic = await import(diagLogicUrl)
+const onboardingLogicUrl = loadTs('../src/terminal/onboardingLogic.ts')
 
 // Stubs for HostDiagnosticsPanel dependencies.
 const lucideStubUrl = `data:text/javascript;base64,${Buffer.from(
@@ -105,6 +106,7 @@ const pageUrl = loadTs(
     '../components/ui': uiStubUrl,
     './pageText': pageTextStubUrl,
     '../terminal/hostDiagnostics': diagLogicUrl,
+    '../terminal/onboardingLogic': onboardingLogicUrl,
   },
   true,
 )

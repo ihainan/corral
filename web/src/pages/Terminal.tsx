@@ -595,6 +595,27 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setFilesReveal(undefined)
     setFilesOpen(true)
   }
+  useEffect(() => {
+    if (watch || !active || ended) return
+    const checkFilesParam = () => {
+      if (location.pathname !== '/t/' + id) return
+      const q = new URLSearchParams(location.search)
+      if (q.get('files') !== '1') return
+      q.delete('files')
+      const next = q.toString()
+      history.replaceState(history.state, '', location.pathname + (next ? '?' + next : '') + location.hash)
+      filesOpens.current = connRef.current?.isOpen() ? connRef.current.opens : -1
+      setFilesReveal(undefined)
+      setFilesOpen(true)
+    }
+    checkFilesParam()
+    const offNav = onNavigate(checkFilesParam)
+    const offOpen = onOpenRequest(checkFilesParam)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [id, watch, active, ended])
   const code = useCode()
   const refreshCode = code.refresh
   const codeHost = boot.code ? info?.host_id : undefined

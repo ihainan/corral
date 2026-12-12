@@ -40,6 +40,12 @@ import {
   hasCachedCapabilities,
   shouldAutoProbeHost,
 } from '../terminal/hostDiagnostics'
+import {
+  evaluateHostAgentAnswer,
+  readinessBadgeTone,
+  readinessTitleKey,
+  type HostAgentAnswerKind,
+} from '../terminal/onboardingLogic'
 
 type ProbeResponse = HostCheck & {
   host?: Host
@@ -120,6 +126,41 @@ function formatAgentsVal(caps: HostCapabilities | null | undefined): string {
   return installed.map((k) => t(`newAgent.kind.${k}`)).join(', ')
 }
 
+function readinessAnswerKey(kind: HostAgentAnswerKind): I18nKey {
+  switch (kind) {
+    case 'ready':
+      return 'readiness.answer.ready'
+    case 'partial':
+      return 'readiness.answer.partial'
+    case 'needs_mux':
+      return 'readiness.answer.needsMux'
+    case 'no_agent_cli':
+      return 'readiness.answer.noAgentCli'
+    case 'unsupported':
+      return 'readiness.answer.unsupported'
+    default:
+      return 'readiness.answer.unchecked'
+  }
+}
+
+function readinessIcon(id: string) {
+  switch (id) {
+    case 'terminal':
+      return <Columns2 size={16} aria-hidden="true" />
+    case 'files':
+      return <Database size={16} aria-hidden="true" />
+    case 'persistence':
+      return <Layers size={16} aria-hidden="true" />
+    case 'agent_detect':
+    case 'convo_read':
+      return <Bot size={16} aria-hidden="true" />
+    case 'live_updates':
+      return <Zap size={16} aria-hidden="true" />
+    default:
+      return <Info size={16} aria-hidden="true" />
+  }
+}
+
 export function HostDiagnosticsPanel({
   host,
   diagnostics,
@@ -144,6 +185,20 @@ export function HostDiagnosticsPanel({
   const checkedAt = diagnostics.checked_at || caps?.checked_at || 0
   const showProbingState = probing && (autoProbing || !hasCached || Boolean(diagnostics.needs_probe))
   const summaryMsg = showProbingState ? null : diagSummaryMessage(diagnostics)
+  const readinessItems = diagnostics.readiness ?? []
+  const agentAnswer = evaluateHostAgentAnswer({
+    id: host.id,
+    name: host.name,
+    auth: host.auth,
+    capabilities: host.capabilities,
+    diagnostics,
+  })
+  const verdictTone =
+    agentAnswer.kind === 'ready'
+      ? 'is-ready'
+      : agentAnswer.kind === 'partial' || agentAnswer.kind === 'needs_mux' || agentAnswer.kind === 'no_agent_cli'
+        ? 'is-warn'
+        : ''
   const target = host.port && host.port !== 22 ? `${host.username}@${host.address}:${host.port}` : `${host.username}@${host.address}`
 
   const checkedText = showProbingState
@@ -207,6 +262,54 @@ export function HostDiagnosticsPanel({
         </section>
       ) : (
         <>
+          {readinessItems.length > 0 && (
+            <section className="host-diag-section" aria-labelledby="host-diag-readiness-h">
+              <h2 id="host-diag-readiness-h" className="host-diag-h2">
+                {t('readiness.sectionTitle')}
+              </h2>
+              <div className={'host-readiness-verdict' + (verdictTone ? ' ' + verdictTone : '')}>
+                <p className="host-readiness-q">{t('readiness.question')}</p>
+                <p className="host-readiness-a">{t(readinessAnswerKey(agentAnswer.kind))}</p>
+              </div>
+              <div className="host-caps-group host-diag-list">
+                {readinessItems.map((item) => {
+                  const tone = readinessBadgeTone(item.status, item.id)
+                  const rKey = item.reason_code ? `readiness.reason.${item.reason_code}` : ''
+                  const rText = rKey && hasKey(rKey) ? safeT(rKey, item.params) : item.reason_code ? safeT(diagReasonKey(item.reason_code), item.params) : ''
+                  return (
+                    <div key={item.id} className="host-diag-item" data-readiness={item.id} data-status={item.status}>
+                      <div className="host-diag-item-head">
+                        <span className="host-diag-item-title">
+                          {readinessIcon(item.id)}
+                          <span>{safeT(readinessTitleKey(item.id))}</span>
+                        </span>
+                        <span className={'sm-badge' + (tone ? ' ' + tone : '')}>
+                          {safeT(diagStatusLabelKey(item.status))}
+                        </span>
+                      </div>
+                      {rText && <p className="host-diag-reason">{rText}</p>}
+                      {item.command && (
+                        <div className="access-tier-cmd-box host-diag-cmd-box">
+                          <code>{item.command}</code>
+                          {onCopyCommand && (
+                            <button
+                              type="button"
+                              className="btn access-tier-copy"
+                              aria-label={copiedCmd === item.command ? t('common.copied') : t('common.copy')}
+                              onClick={() => onCopyCommand(item.command!)}
+                            >
+                              {copiedCmd === item.command ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
           <section className="host-diag-section" aria-labelledby="host-diag-features-h">
             <h2 id="host-diag-features-h" className="host-diag-h2">
               {t('hostDiag.featuresTitle')}

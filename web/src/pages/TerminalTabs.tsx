@@ -542,6 +542,20 @@ export function TerminalTabs({ current }: { current: string }) {
   // (Several at once, from a tab's menu: the others, or those to its right.)
   const [closingMany, setClosingMany] = useState<{ keep: SessionInfo; list: SessionInfo[] } | null>(null)
   const [renaming, setRenaming] = useState<SessionInfo | null>(null)
+  const [hasHosts, setHasHosts] = useState<boolean | null>(null)
+  const homeState = terminalsHomeViewState(sessions, !!initialError)
+  useEffect(() => {
+    if (current !== TERMINALS || homeState !== 'empty') return
+    let alive = true
+    void api<unknown[]>('GET', '/api/hosts')
+      .then((list) => {
+        if (alive) setHasHosts(Array.isArray(list) && list.length > 0)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [current, homeState])
 
   // Keep tab order, lastTerminal, and displayed names in sync immediately when
   // any terminal session is renamed (from the tab menu or the terminal menu).
@@ -596,7 +610,8 @@ export function TerminalTabs({ current }: { current: string }) {
       {current === TERMINALS && (
         <TerminalsHome
           bar={bar}
-          state={terminalsHomeViewState(sessions, !!initialError)}
+          state={homeState}
+          hasHosts={hasHosts}
           errorText={initialError}
           onRetry={() => {
             setInitialError('')
@@ -904,12 +919,14 @@ export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; wait
 function TerminalsHome({
   bar,
   state,
+  hasHosts,
   errorText: errMsg,
   onRetry,
   onNew,
 }: {
   bar: React.ReactNode
   state: TerminalsHomeState
+  hasHosts?: boolean | null
   errorText?: string
   onRetry: () => void
   onNew: () => void
@@ -947,11 +964,18 @@ function TerminalsHome({
         )}
         {state === 'empty' && (
           <div className="agents-chat-empty">
-            <p>{t('terms.none')}</p>
-            <button type="button" className="btn btn-primary" onClick={onNew}>
-              <Plus size={16} aria-hidden="true" />
-              {t('tabs.new')}
-            </button>
+            <p>{hasHosts === false ? t('terms.noneNoHosts') : t('terms.none')}</p>
+            {hasHosts === false ? (
+              <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
+                <Plus size={16} aria-hidden="true" />
+                {t('hosts.addFirst')}
+              </button>
+            ) : (
+              <button type="button" className="btn btn-primary" onClick={onNew}>
+                <Plus size={16} aria-hidden="true" />
+                {t('tabs.new')}
+              </button>
+            )}
             <button type="button" className="btn btn-ghost" onClick={() => navigate('/')}>
               <Server size={16} aria-hidden="true" />
               {t('agents.toHosts')}

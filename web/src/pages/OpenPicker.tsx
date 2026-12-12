@@ -15,8 +15,14 @@ import {
   filterUnopenedPickerSessions,
   openAnotherTabChoice,
   paginatePickerSessions,
+  resolvePickerNewOptions,
 } from '../terminal/openPickerLogic'
-import { isDuplicateMuxName, tmuxNormalizedPreview, validateMuxSessionName, validateTmuxSessionName } from '../terminal/sessionRenamePolicy'
+import {
+  evaluateNewSessionName,
+  isDuplicateMuxName,
+  validateMuxSessionName,
+  validateTmuxSessionName,
+} from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -61,6 +67,7 @@ export function OpenPicker(props: {
   const lastRef = useRef<HTMLButtonElement | null>(null)
   const [picked, setPicked] = useState<OpenChoice | null>(null) // being opened
   const [newName, setNewName] = useState('')
+  const [newFocusKind, setNewFocusKind] = useState<'herdr_new' | 'tmux_new' | null>(null)
   const [tmuxFilter, setTmuxFilter] = useState('')
   const [tmuxLimit, setTmuxLimit] = useState(PICKER_PAGE_SIZE)
   const [localErr, setLocalErr] = useState('')
@@ -71,8 +78,29 @@ export function OpenPicker(props: {
   useEffect(() => {
     setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
   }, [host.id, host.install_hints_muted, syncSeq])
-  const nameErr = localErr || props.error || ''
-  const tmuxSavePreview = !nameErr && (c.tmux || c.unknown) ? tmuxNormalizedPreview(newName) : null
+  const hasTmuxNew = !!(c.tmux || c.unknown)
+  const hasHerdrNew = !!c.herdr
+  const nameFeedback = evaluateNewSessionName(newName, {
+    hasTmux: hasTmuxNew,
+    hasHerdr: hasHerdrNew,
+    focusKind: newFocusKind,
+  })
+  const liveMuxErr = (() => {
+    if (!newName) return ''
+    if (hasHerdrNew && !hasTmuxNew && nameFeedback.herdrError) {
+      return nameFeedback.herdrError === 'too_long' ? t('sessionRename.tooLong') : t('sessionRename.invalidMux')
+    }
+    if (hasTmuxNew && nameFeedback.tmuxError && (!hasHerdrNew || !!nameFeedback.herdrError)) {
+      if (nameFeedback.tmuxError === 'too_long') return t('sessionRename.tooLongTmux')
+      if (nameFeedback.tmuxError === 'has_hash') return t('sessionRename.tmuxNoHash')
+      if (nameFeedback.tmuxError === 'trailing_semicolon') return t('sessionRename.tmuxNoTrailingSemicolon')
+      return t('sessionRename.invalidTmux')
+    }
+    return ''
+  })()
+  const nameErr = localErr || props.error || liveMuxErr
+  const tmuxSavePreview = !nameErr && !nameFeedback.tmuxOnlyCompatible ? nameFeedback.tmuxPreview : null
+  const newOptions = resolvePickerNewOptions({ herdr: c.herdr, tmux: c.tmux, unknown: c.unknown })
 
   const tmuxState = c.tmux ? 'installed' : c.unknown ? 'unknown' : 'missing'
   const herdrState = c.herdr ? 'installed' : c.unknown ? 'unknown' : 'missing'
@@ -179,7 +207,15 @@ export function OpenPicker(props: {
   }
 
   // meta: on the right of the name; sub: a line under it.
-  const item = (choice: OpenChoice, icon: React.ReactNode, title: string, meta?: string, sub?: string, rowKey?: string) => {
+  const item = (
+    choice: OpenChoice,
+    icon: React.ReactNode,
+    title: string,
+    meta?: string,
+    sub?: string,
+    rowKey?: string,
+    extra?: { badge?: string; onFocusKind?: () => void; onBlurKind?: () => void },
+  ) => {
     const isLast = same(last, choice)
     const opening = props.busy && picked?.kind === choice.kind && (choice.kind === 'tmux_new' || choice.kind === 'herdr_new' || (picked.name ?? '') === (choice.name ?? ''))
     const right = opening ? t('hosts.connecting') : isLast ? [meta, t('picker.last')].filter(Boolean).join(' · ') : meta
@@ -191,11 +227,18 @@ export function OpenPicker(props: {
           disabled={props.busy}
           ref={isLast ? lastRef : undefined}
           aria-busy={opening || undefined}
+          onMouseEnter={extra?.onFocusKind}
+          onFocus={extra?.onFocusKind}
+          onMouseLeave={extra?.onBlurKind}
+          onBlur={extra?.onBlurKind}
           onClick={() => pickChoice(choice)}
         >
           <span className="pick-icon">{icon}</span>
           <span className="pick-main">
-            <span className="pick-title mux-name">{title}</span>
+            <span className="pick-title-row">
+              <span className="pick-title mux-name">{title}</span>
+              {extra?.badge && <span className="pick-rec-badge">{extra.badge}</span>}
+            </span>
             {sub && <span className="pick-sub">{sub}</span>}
           </span>
           {right && <span className="pick-meta">{right}</span>}
@@ -409,13 +452,54 @@ export function OpenPicker(props: {
               }}
             />
             {nameErr && <p className="err">{nameErr}</p>}
+            {!nameErr && nameFeedback.tmuxOnlyCompatible && (
+              <p className="pick-name-warn">
+                {nameFeedback.tmuxPreview
+                  ? t('picker.nameTmuxOnlyWithPreview', { name: nameFeedback.tmuxPreview })
+                  : t('picker.nameTmuxOnlyNotice')}
+              </p>
+            )}
             {tmuxSavePreview && <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxSavePreview })}</p>}
+            {!nameErr && !nameFeedback.tmuxOnlyCompatible && !tmuxSavePreview && nameFeedback.ruleHintKey && (
+              <p className="hint">{t(nameFeedback.ruleHintKey)}</p>
+            )}
           </div>
         )}
         <ul className="pick-list">
-          {(c.tmux || c.unknown) && item({ kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' }, <Plus size={16} />, t('picker.tmuxNew'), undefined, t('picker.tmuxNewHint'))}
-          {c.herdr && item({ kind: 'herdr_new' }, <Plus size={16} />, t('picker.herdrNew'), undefined, t('picker.herdrNewHint'))}
-          {item({ kind: 'shell' }, <SquareTerminal size={16} />, t('picker.shell'), undefined, t('picker.shellHint'))}
+          {newOptions.map((opt) => {
+            const badge = opt.recommendedForAgents ? t('picker.recommendedForAgents') : undefined
+            if (opt.kind === 'herdr_new') {
+              return item(
+                { kind: 'herdr_new' },
+                <Plus size={16} />,
+                t('picker.herdrNew'),
+                undefined,
+                t('picker.herdrNewHint'),
+                undefined,
+                {
+                  badge,
+                  onFocusKind: () => setNewFocusKind('herdr_new'),
+                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'herdr_new' ? null : cur)),
+                },
+              )
+            }
+            if (opt.kind === 'tmux_new') {
+              return item(
+                { kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' },
+                <Plus size={16} />,
+                t('picker.tmuxNew'),
+                undefined,
+                t('picker.tmuxNewHint'),
+                undefined,
+                {
+                  badge,
+                  onFocusKind: () => setNewFocusKind('tmux_new'),
+                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'tmux_new' ? null : cur)),
+                },
+              )
+            }
+            return item({ kind: 'shell' }, <SquareTerminal size={16} />, t('picker.shell'), undefined, t('picker.shellHint'))
+          })}
         </ul>
         {showHerdrSuggest && (
           <div className={'pick-herdr-suggest' + (herdrSuggestOpen ? ' is-open' : '')}>

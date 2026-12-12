@@ -1,0 +1,480 @@
+// Regression tests for ux12 first-run onboarding guide & D04, D07, D16, D17, D34.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript-api'
+
+function loadTs(relPath, extraImports = {}) {
+  let code = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
+  for (const [spec, url] of Object.entries(extraImports)) {
+    code = code.replaceAll(`'${spec}'`, `'${url}'`).replaceAll(`"${spec}"`, `"${url}"`)
+  }
+  const { outputText } = ts.transpileModule(code, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+}
+
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+globalThis.document = { documentElement: { lang: 'zh-CN' } }
+globalThis.window = { location: { origin: 'https://corral.example' } }
+
+const i18nUrl = loadTs('../src/i18n.ts')
+const onboardingUrl = loadTs('../src/terminal/onboardingLogic.ts')
+const openPickerUrl = loadTs('../src/terminal/openPickerLogic.ts')
+const renamePolicyUrl = loadTs('../src/terminal/sessionRenamePolicy.ts')
+const tmuxRowStubUrl = `data:text/javascript;base64,${Buffer.from('export function usefulSessionTitle(s){return s||""}').toString('base64')}`
+const hostsLogicUrl = loadTs('../src/pages/hostsLogic.ts', { '../terminal/tmuxRow': tmuxRowStubUrl })
+
+const i18n = await import(i18nUrl)
+const onboarding = await import(onboardingUrl)
+const openPicker = await import(openPickerUrl)
+const renamePolicy = await import(renamePolicyUrl)
+const hostsLogic = await import(hostsLogicUrl)
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+// ----------------------------------------------------------------------------
+// 1. Onboarding checklist state machine (5 steps computed from real data)
+// ----------------------------------------------------------------------------
+{
+  // Loading (hosts === null) -> hidden, does not flash empty checklist.
+  const loading = onboarding.computeOnboardingChecklist({
+    hosts: null,
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(loading.visible, false)
+
+  // Zero hosts -> Step 1 (add_host) active, visible unless permanently dismissed.
+  const zero = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(zero.visible, true)
+  assert.equal(zero.currentStepId, 'add_host')
+  assert.equal(zero.completedCoreCount, 0)
+  assert.equal(zero.nextAction.kind, 'add_host')
+  assert.equal(zero.steps.length, 5)
+  assert.equal(zero.steps[4].id, 'enable_push')
+  assert.equal(zero.steps[4].optional, true)
+  assert.equal(zero.steps[0].state, 'current')
+
+  // Permanently dismissed -> hidden; forceShow (reopened from Help) -> visible.
+  const dismissedZero = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: true,
+  })
+  assert.equal(dismissedZero.visible, false)
+  const reopened = onboarding.computeOnboardingChecklist({
+    hosts: [],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: true,
+    forceShow: true,
+  })
+  assert.equal(reopened.visible, true)
+
+  // Host added, unchecked readiness -> Step 2 (readiness) active with open_readiness.
+  const uncheckedHost = {
+    id: 1,
+    name: 'dev-1',
+    auth: 'key',
+    capabilities: null,
+    diagnostics: {
+      corrald_state: 'not_installed',
+      needs_probe: true,
+      items: [],
+      readiness: [
+        { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+        { id: 'files', status: 'unknown', reason_code: 'not_checked', next_action: 'run_check' },
+        { id: 'persistence', status: 'unknown', reason_code: 'not_checked', next_action: 'run_check' },
+        { id: 'agent_detect', status: 'unknown', reason_code: 'not_checked', next_action: 'run_check' },
+        { id: 'convo_read', status: 'unknown', reason_code: 'not_checked', next_action: 'run_check' },
+        { id: 'live_updates', status: 'unknown', reason_code: 'not_checked', next_action: 'run_check' },
+      ],
+    },
+  }
+  const step2Unchecked = onboarding.computeOnboardingChecklist({
+    hosts: [uncheckedHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(step2Unchecked.currentStepId, 'readiness')
+  assert.equal(step2Unchecked.completedCoreCount, 1)
+  assert.equal(step2Unchecked.nextAction.kind, 'open_readiness')
+  assert.equal(step2Unchecked.nextAction.hostId, 1)
+
+  // Host checked, lacks herdr & tmux, gateway bundles herdr -> Step 2 offers install_herdr.
+  const noMuxHost = {
+    id: 2,
+    name: 'bare-box',
+    auth: 'key',
+    capabilities: { tmux: 'missing', herdr: 'missing', os: 'linux', proc_stat: 'readable', checked_at: 1700000000 },
+    diagnostics: {
+      corrald_state: 'not_installed',
+      items: [],
+      readiness: [
+        { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+        { id: 'files', status: 'available', reason_code: 'sftp_ready' },
+        { id: 'persistence', status: 'unavailable', reason_code: 'agents_no_mux', next_action: 'install_herdr' },
+        { id: 'agent_detect', status: 'unavailable', reason_code: 'agents_no_mux', next_action: 'install_herdr' },
+        { id: 'convo_read', status: 'available', reason_code: 'convo_ready' },
+        { id: 'live_updates', status: 'not_enabled', reason_code: 'corrald_not_installed' },
+      ],
+    },
+  }
+  const step2NoMux = onboarding.computeOnboardingChecklist({
+    hosts: [noMuxHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+    gatewayHerdrAvailable: true,
+  })
+  assert.equal(step2NoMux.currentStepId, 'readiness')
+  assert.equal(step2NoMux.nextAction.kind, 'install_herdr')
+  const step2NoMuxNoGw = onboarding.computeOnboardingChecklist({
+    hosts: [noMuxHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+    gatewayHerdrAvailable: false,
+  })
+  assert.equal(step2NoMuxNoGw.nextAction.kind, 'open_readiness')
+
+  // Host has tmux ready (no herdr) -> readiness DONE, Step 3 opens tmux (never pushes herdr install).
+  const tmuxHost = {
+    id: 3,
+    name: 'tmux-box',
+    auth: 'key',
+    capabilities: { tmux: 'installed', tmux_version: '3.4', herdr: 'missing', os: 'linux', proc_stat: 'readable', checked_at: 1700000000 },
+    diagnostics: {
+      corrald_state: 'not_installed',
+      items: [],
+      readiness: [
+        { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+        { id: 'files', status: 'available', reason_code: 'sftp_ready' },
+        { id: 'persistence', status: 'available', reason_code: 'tmux_ready' },
+        { id: 'agent_detect', status: 'available', reason_code: 'agents_ready' },
+        { id: 'convo_read', status: 'available', reason_code: 'convo_ready' },
+        { id: 'live_updates', status: 'not_enabled', reason_code: 'corrald_not_installed' },
+      ],
+    },
+  }
+  const step3Tmux = onboarding.computeOnboardingChecklist({
+    hosts: [tmuxHost],
+    sessions: [],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(step3Tmux.currentStepId, 'open_session')
+  assert.equal(step3Tmux.completedCoreCount, 2)
+  assert.equal(step3Tmux.nextAction.kind, 'open_session')
+  assert.equal(step3Tmux.nextAction.sessionKind, 'tmux')
+
+  // Persistent session open, no agents yet -> Step 4 (start_agent).
+  const step4 = onboarding.computeOnboardingChecklist({
+    hosts: [tmuxHost],
+    sessions: [{ id: 's1', host_id: 3, persistence: 'tmux', state: 'running', meta: { t: 'tmux', workspaces: [] } }],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(step4.currentStepId, 'start_agent')
+  assert.equal(step4.completedCoreCount, 3)
+  assert.equal(step4.nextAction.kind, 'start_agent')
+
+  // Active agent running, push still off -> coreDone=true (optional step 5 does NOT block completion), auto-hides unless reopened.
+  const allCoreDone = onboarding.computeOnboardingChecklist({
+    hosts: [tmuxHost],
+    sessions: [
+      {
+        id: 's1',
+        host_id: 3,
+        persistence: 'tmux',
+        state: 'running',
+        meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%1', agent: 'claude' }] }] },
+      },
+    ],
+    pushEnabled: false,
+    dismissed: false,
+  })
+  assert.equal(allCoreDone.coreDone, true)
+  assert.equal(allCoreDone.completedCoreCount, 4)
+  assert.equal(allCoreDone.visible, false)
+  assert.equal(allCoreDone.steps[4].state, 'pending')
+  assert.equal(allCoreDone.nextAction.kind, 'enable_push')
+
+  const reopenedDone = onboarding.computeOnboardingChecklist({
+    hosts: [tmuxHost],
+    sessions: [
+      {
+        id: 's1',
+        host_id: 3,
+        persistence: 'tmux',
+        state: 'running',
+        meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%1', agent: 'claude' }] }] },
+      },
+    ],
+    pushEnabled: true,
+    dismissed: true,
+    forceShow: true,
+  })
+  assert.equal(reopenedDone.visible, true)
+  assert.equal(reopenedDone.steps[4].state, 'done')
+}
+
+// ----------------------------------------------------------------------------
+// 2. Host agent readiness direct answer (evaluateHostAgentAnswer)
+// ----------------------------------------------------------------------------
+{
+  const macHost = {
+    id: 10,
+    name: 'mac',
+    auth: 'key',
+    capabilities: { os: 'darwin', tmux: 'installed', herdr: 'missing', checked_at: 1700000000 },
+    diagnostics: {
+      corrald_state: 'unsupported',
+      items: [],
+      readiness: [
+        { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+        { id: 'files', status: 'available', reason_code: 'sftp_ready' },
+        { id: 'persistence', status: 'available', reason_code: 'tmux_ready' },
+        { id: 'agent_detect', status: 'unavailable', reason_code: 'non_linux', params: { os: 'macOS' } },
+        { id: 'convo_read', status: 'unavailable', reason_code: 'non_linux', params: { os: 'macOS' } },
+        { id: 'live_updates', status: 'not_enabled', reason_code: 'corrald_unsupported_platform' },
+      ],
+    },
+  }
+  assert.equal(onboarding.evaluateHostAgentAnswer(macHost).kind, 'unsupported')
+
+  const noCliHost = {
+    id: 11,
+    name: 'linux-empty',
+    auth: 'key',
+    capabilities: { os: 'linux', tmux: 'installed', herdr: 'installed', herdr_version: '0.9.5', checked_at: 1700000000 },
+    diagnostics: {
+      corrald_state: 'not_installed',
+      items: [],
+      readiness: [
+        { id: 'terminal', status: 'available', reason_code: 'terminal_ready' },
+        { id: 'files', status: 'available', reason_code: 'sftp_ready' },
+        { id: 'persistence', status: 'available', reason_code: 'herdr_ready' },
+        { id: 'agent_detect', status: 'unavailable', reason_code: 'agents_none_installed' },
+        { id: 'convo_read', status: 'available', reason_code: 'convo_ready' },
+        { id: 'live_updates', status: 'not_enabled', reason_code: 'corrald_not_installed' },
+      ],
+    },
+  }
+  assert.equal(onboarding.evaluateHostAgentAnswer(noCliHost).kind, 'no_agent_cli')
+}
+
+// ----------------------------------------------------------------------------
+// 3. D04: Zero-host Agents empty state & Hosts empty state copy
+// ----------------------------------------------------------------------------
+{
+  const zeroPlan = onboarding.resolveAgentsEmptyPlan({ hosts: [], sessions: [] })
+  assert.equal(zeroPlan.step, 'add_host')
+  assert.equal(zeroPlan.messageKey, 'agents.noHosts')
+
+  // tmux-ready host gets open_tmux without forcing herdr install.
+  const tmuxOnlyPlan = onboarding.resolveAgentsEmptyPlan({
+    hosts: [
+      {
+        id: 7,
+        name: 'prod-tmux',
+        auth: 'key',
+        capabilities: { os: 'linux', tmux: 'installed', tmux_version: '3.3', herdr: 'missing', proc_stat: 'readable', checked_at: 1700000000 },
+        diagnostics: {
+          corrald_state: 'not_installed',
+          items: [],
+          readiness: [
+            { id: 'persistence', status: 'available', reason_code: 'tmux_ready' },
+            { id: 'agent_detect', status: 'available', reason_code: 'agents_ready' },
+          ],
+        },
+      },
+    ],
+    sessions: [],
+  })
+  assert.equal(tmuxOnlyPlan.step, 'open_tmux')
+  assert.equal(tmuxOnlyPlan.hostId, 7)
+
+  // Hosts empty copy mentions coding agents & phone/browser in both languages.
+  i18n.setLang('zh-CN')
+  assert.match(i18n.t('hosts.empty.short'), /智能体/)
+  assert.match(i18n.t('hosts.empty.short'), /手机/)
+  assert.match(i18n.t('agents.noHosts'), /第一台服务器/)
+  assert.ok(!i18n.t('agents.noHosts').includes('tmux 或 herdr'))
+
+  i18n.setLang('en')
+  assert.match(i18n.t('hosts.empty.short'), /coding agents/i)
+  assert.match(i18n.t('hosts.empty.short'), /phone/i)
+  assert.match(i18n.t('agents.noHosts'), /first server/i)
+}
+
+// ----------------------------------------------------------------------------
+// 4. D07: Terminal empty state & NewTabDialog zero-host primary action
+// ----------------------------------------------------------------------------
+{
+  const termTabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+  assert.match(termTabsSrc, /hasHosts === false \? t\('terms\.noneNoHosts'\) : t\('terms\.none'\)/)
+  assert.match(termTabsSrc, /navigate\('\/hosts\/new'\)/)
+  assert.match(termTabsSrc, /t\('hosts\.addFirst'\)/)
+
+  const newDlgSrc = readSrc('../src/terminal/NewSessionDialog.tsx')
+  assert.match(newDlgSrc, /hosts !== null && hosts\.length === 0/)
+  assert.match(newDlgSrc, /navigate\('\/hosts\/new'\)/)
+  assert.match(newDlgSrc, /t\('hosts\.addFirst'\)/)
+}
+
+// ----------------------------------------------------------------------------
+// 5. D16: OpenPicker option ordering, recommendation badge, and goal copy
+// ----------------------------------------------------------------------------
+{
+  // Both herdr & tmux -> herdr first and recommended; tmux not marked recommended.
+  assert.deepEqual(openPicker.resolvePickerNewOptions({ herdr: true, tmux: true }), [
+    { kind: 'herdr_new', recommendedForAgents: true },
+    { kind: 'tmux_new', recommendedForAgents: false },
+    { kind: 'shell', recommendedForAgents: false },
+  ])
+
+  // tmux only -> tmux recommended for agents (does not push herdr).
+  assert.deepEqual(openPicker.resolvePickerNewOptions({ herdr: false, tmux: true }), [
+    { kind: 'tmux_new', recommendedForAgents: true },
+    { kind: 'shell', recommendedForAgents: false },
+  ])
+
+  // unknown probe -> tmux + shell, neither recommended without confirmation.
+  assert.deepEqual(openPicker.resolvePickerNewOptions({ herdr: false, tmux: false, unknown: true }), [
+    { kind: 'tmux_new', recommendedForAgents: false },
+    { kind: 'shell', recommendedForAgents: false },
+  ])
+
+  // shell only -> just shell.
+  assert.deepEqual(openPicker.resolvePickerNewOptions({ herdr: false, tmux: false }), [
+    { kind: 'shell', recommendedForAgents: false },
+  ])
+
+  i18n.setLang('zh-CN')
+  assert.match(i18n.t('picker.herdrNewHint'), /编程智能体/)
+  assert.match(i18n.t('picker.tmuxNewHint'), /编程智能体/)
+  assert.match(i18n.t('picker.shellHint'), /临时/)
+  i18n.setLang('en')
+  assert.match(i18n.t('picker.herdrNewHint'), /coding agents/i)
+  assert.match(i18n.t('picker.tmuxNewHint'), /coding agents/i)
+  assert.match(i18n.t('picker.shellHint'), /quick/i)
+}
+
+// ----------------------------------------------------------------------------
+// 6. D17: Live tmux vs herdr session name rules in OpenPicker
+// ----------------------------------------------------------------------------
+{
+  // herdr-only: invalid chars flagged immediately.
+  const hOnlyEmpty = renamePolicy.evaluateNewSessionName('', { hasTmux: false, hasHerdr: true })
+  assert.equal(hOnlyEmpty.ruleHintKey, 'picker.nameRule.herdrOnly')
+  const hOnlyDot = renamePolicy.evaluateNewSessionName('my.app', { hasTmux: false, hasHerdr: true })
+  assert.equal(hOnlyDot.herdrError, 'invalid_chars')
+  assert.equal(hOnlyDot.tmuxOnlyCompatible, false)
+
+  // tmux-only: dot/colon shows preview; '#' and trailing ';' flagged immediately.
+  const tOnlyEmpty = renamePolicy.evaluateNewSessionName('', { hasTmux: true, hasHerdr: false })
+  assert.equal(tOnlyEmpty.ruleHintKey, 'picker.nameRule.tmuxOnly')
+  const tOnlyDot = renamePolicy.evaluateNewSessionName('my.app:1', { hasTmux: true, hasHerdr: false })
+  assert.equal(tOnlyDot.tmuxError, '')
+  assert.equal(tOnlyDot.tmuxPreview, 'my_app_1')
+  const tOnlyHash = renamePolicy.evaluateNewSessionName('bad#name', { hasTmux: true, hasHerdr: false })
+  assert.equal(tOnlyHash.tmuxError, 'has_hash')
+  assert.equal(tOnlyHash.tmuxPreview, null)
+
+  // Both tmux & herdr: focus switches static hint; dot/space triggers tmuxOnlyCompatible notice.
+  assert.equal(
+    renamePolicy.evaluateNewSessionName('', { hasTmux: true, hasHerdr: true }).ruleHintKey,
+    'picker.nameRule.both',
+  )
+  assert.equal(
+    renamePolicy.evaluateNewSessionName('', { hasTmux: true, hasHerdr: true, focusKind: 'herdr_new' }).ruleHintKey,
+    'picker.nameRule.herdrOnly',
+  )
+  assert.equal(
+    renamePolicy.evaluateNewSessionName('', { hasTmux: true, hasHerdr: true, focusKind: 'tmux_new' }).ruleHintKey,
+    'picker.nameRule.tmuxOnly',
+  )
+
+  const bothDot = renamePolicy.evaluateNewSessionName('proj.v1', { hasTmux: true, hasHerdr: true })
+  assert.equal(bothDot.tmuxOnlyCompatible, true)
+  assert.equal(bothDot.tmuxPreview, 'proj_v1')
+  assert.equal(bothDot.herdrError, 'invalid_chars')
+
+  const bothSpace = renamePolicy.evaluateNewSessionName('my session', { hasTmux: true, hasHerdr: true })
+  assert.equal(bothSpace.tmuxOnlyCompatible, true)
+  assert.equal(bothSpace.tmuxPreview, null)
+
+  const bothSafe = renamePolicy.evaluateNewSessionName('proj_v1-a', { hasTmux: true, hasHerdr: true })
+  assert.equal(bothSafe.tmuxOnlyCompatible, false)
+  assert.equal(bothSafe.herdrError, '')
+  assert.equal(bothSafe.tmuxError, '')
+}
+
+// ----------------------------------------------------------------------------
+// 7. D34: Host menu "Browse files" entry & session picker + Terminal ?files=1
+// ----------------------------------------------------------------------------
+{
+  // Prefers running over reconnecting session on same host.
+  const picked = hostsLogic.pickSessionForHostFiles(5, [
+    { id: 's-other', host_id: 2, state: 'running' },
+    { id: 's-reconn', host_id: 5, state: 'reconnecting' },
+    { id: 's-live', host_id: 5, state: 'running' },
+  ])
+  assert.equal(picked?.id, 's-live')
+
+  const fallbackReconn = hostsLogic.pickSessionForHostFiles(5, [
+    { id: 's-reconn', host_id: 5, state: 'reconnecting' },
+  ])
+  assert.equal(fallbackReconn?.id, 's-reconn')
+
+  assert.equal(hostsLogic.pickSessionForHostFiles(9, [{ id: 's-live', host_id: 5, state: 'running' }]), null)
+
+  const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+  assert.match(hostsSrc, /t\('hosts\.browseFiles'\)/)
+  assert.match(hostsSrc, /t\('hosts\.readinessCheck'\)/)
+  assert.match(hostsSrc, /pickSessionForHostFiles/)
+  assert.match(hostsSrc, /\?files=1/)
+  assert.match(hostsSrc, /GettingStartedCard/)
+  assert.match(hostsSrc, /t\('hosts\.helpMenu'\)/)
+
+  const termSrc = readSrc('../src/pages/Terminal.tsx')
+  assert.match(termSrc, /q\.get\('files'\) !== '1'/)
+  assert.match(termSrc, /q\.delete\('files'\)/)
+}
+
+// ----------------------------------------------------------------------------
+// 8. Reopen checklist from Settings -> About & HostDiagnostics readiness view
+// ----------------------------------------------------------------------------
+{
+  const settingsSrc = readSrc('../src/pages/Settings.tsx')
+  assert.match(settingsSrc, /data-setting-item="onboardingGuide"/)
+  assert.match(settingsSrc, /onboardingDismissed:\s*false/)
+  assert.match(settingsSrc, /navigate\('\/\?guide=1'\)/)
+
+  const settingsNavSrc = readSrc('../src/pages/settingsNav.ts')
+  assert.match(settingsNavSrc, /id:\s*'onboardingGuide'/)
+
+  const diagSrc = readSrc('../src/pages/HostDiagnostics.tsx')
+  assert.match(diagSrc, /t\('readiness\.sectionTitle'\)/)
+  assert.match(diagSrc, /t\('readiness\.question'\)/)
+  assert.match(diagSrc, /diagnostics\.readiness/)
+
+  const agentsSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.match(agentsSrc, /resolveAgentsEmptyPlan/)
+  assert.match(agentsSrc, /t\('hosts\.addFirst'\)/)
+  assert.match(agentsSrc, /t\('agents\.openTmux'\)/)
+}
+
+console.log('ux12-guide (onboarding + D04/D07/D16/D17/D34): all tests passed')

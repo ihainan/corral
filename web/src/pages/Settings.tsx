@@ -2346,6 +2346,23 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             <section className="section">
               <h2>{t('settings.about.docs')}</h2>
               <div className="settings-group">
+                <button
+                  type="button"
+                  className="setting setting-link"
+                  data-setting-item="onboardingGuide"
+                  onClick={() => {
+                    setPrefs({ onboardingDismissed: false })
+                    onClose?.()
+                    navigate('/?guide=1')
+                  }}
+                >
+                  <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
+                  <span className="setting-label">
+                    <span>{t('onboarding.reopen')}</span>
+                    <span className="hint">{t('onboarding.reopenHint')}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </button>
                 <AppLink className="setting setting-link" href={docs.quickStart} newTab data-setting-item="doc-quickstart">
                   <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
                   <span className="setting-label">
