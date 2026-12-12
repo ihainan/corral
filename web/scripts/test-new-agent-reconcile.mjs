@@ -10,21 +10,19 @@ const { outputText: policyJs } = ts.transpileModule(policySrc, {
 })
 const {
   isUncertainNewAgentError,
-  UncertainLaunchStore,
   reconcileUncertainNewAgent,
-  collectSessionPaneIds,
-  UNCERTAIN_LAUNCH_TTL_MS,
 } = await import(`data:text/javascript;base64,${Buffer.from(policyJs).toString('base64')}`)
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 const dialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+const storageSrc = readFileSync(fileURLToPath(new URL('../src/storage.ts', import.meta.url)), 'utf8')
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 
-// 1. Error classification: uncertain vs definite
+// 1. Error classification: uncertain vs definite (including server-side recent_uncertain)
 for (const code of ['network', 'aborted', 'unknown', 'in_progress', 'server', 'bad_gateway', 'gateway_timeout', 'timeout', 'herdr_unavailable', undefined]) {
   assert.equal(isUncertainNewAgentError(code), true, `code ${String(code)} must be treated as uncertain`)
 }
-for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_only_agent', 'no_session', 'ssh_channels_busy', 'herdr_busy', 'start_failed', 'busy', 'bad_request']) {
+for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_only_agent', 'no_session', 'ssh_channels_busy', 'herdr_busy', 'start_failed', 'busy', 'recent_uncertain', 'bad_request']) {
   assert.equal(isUncertainNewAgentError(code), false, `code ${code} must be treated as definite failure`)
 }
 
@@ -46,7 +44,23 @@ for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_onl
   assert.equal(outcome.result.pane, 'w8:p1')
 }
 
-// 3. Reconciliation: transient network error on first check, then found on retry
+// 3. Reconciliation: closed pane (gone) stops immediately and returns gone
+{
+  let calls = 0
+  const outcome = await reconcileUncertainNewAgent({
+    maxAttempts: 4,
+    delayMs: 0,
+    sleep: async () => {},
+    check: async () => {
+      calls++
+      return { status: 'gone', workspace: 'w9', pane: 'w9:p1' }
+    },
+  })
+  assert.equal(calls, 1, 'gone must stop immediately without retrying')
+  assert.equal(outcome.outcome, 'gone')
+}
+
+// 4. Reconciliation: transient network error on first check, then found on retry (preserving prompt_sent=false)
 {
   let calls = 0
   const outcome = await reconcileUncertainNewAgent({
@@ -56,15 +70,16 @@ for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_onl
     check: async () => {
       calls++
       if (calls === 1) throw new Error('network timeout')
-      return { status: 'found', workspace: 'w9', pane: 'w9:p1' }
+      return { status: 'found', workspace: 'w9', pane: 'w9:p1', prompt_sent: false }
     },
   })
   assert.equal(calls, 2)
   assert.equal(outcome.outcome, 'found')
   assert.equal(outcome.result.pane, 'w9:p1')
+  assert.equal(outcome.result.prompt_sent, false)
 }
 
-// 4. Reconciliation: definite failure surfaced cleanly
+// 5. Reconciliation: definite failure surfaced cleanly
 {
   const outcome = await reconcileUncertainNewAgent({
     maxAttempts: 3,
@@ -76,7 +91,7 @@ for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_onl
   assert.equal(outcome.error, 'start_failed')
 }
 
-// 5. Reconciliation: persistent not_found stops quickly and reports unknown
+// 6. Reconciliation: persistent not_found stops quickly and reports unknown
 {
   let calls = 0
   const outcome = await reconcileUncertainNewAgent({
@@ -92,58 +107,27 @@ for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_onl
   assert.equal(outcome.outcome, 'unknown')
 }
 
-// 6. Anti-duplicate store: blocks repeat start for same (session, dir, kind) even across dialog reopen & trailing slash
-{
-  const backing = new Map()
-  const storage = {
-    get: (k) => backing.get(k) ?? null,
-    set: (k, v) => backing.set(k, v),
-    remove: (k) => backing.delete(k),
-  }
-  const t0 = Date.now()
-  const store1 = new UncertainLaunchStore(storage, t0)
-  store1.record(
-    {
-      sessionId: 'sess-1',
-      dir: '/home/alice/proj/',
-      kind: 'codex',
-      startedAt: t0,
-      key: 'key-12345678',
-      knownPanes: ['w1:p1', 'w2:p1'],
-    },
-    t0,
-  )
-
-  // Reopen dialog (new store instance backed by same sessionStorage)
-  const store2 = new UncertainLaunchStore(storage, t0 + 5000)
-  const hit = store2.find('sess-1', '/home/alice/proj', 'codex', t0 + 5000)
-  assert.ok(hit, 'same session + dir + kind hits duplicate guard')
-  assert.equal(hit.key, 'key-12345678')
-
-  // Different agent kind or different dir does not block
-  assert.equal(store2.find('sess-1', '/home/alice/proj', 'claude', t0 + 5000), undefined)
-  assert.equal(store2.find('sess-1', '/home/alice/other', 'codex', t0 + 5000), undefined)
-
-  // Expired record clears automatically
-  assert.equal(store2.find('sess-1', '/home/alice/proj', 'codex', t0 + UNCERTAIN_LAUNCH_TTL_MS + 1), undefined)
-}
-
-// 7. collectSessionPaneIds extracts all existing panes for exclusion
-{
-  const ids = collectSessionPaneIds({
-    meta: {
-      t: 'herdr',
-      workspaces: [
-        { agents: [{ pane_id: 'w1:p1' }, { pane_id: 'w1:p2' }] },
-        { agents: [{ pane_id: 'w2:p1' }] },
-      ],
-    },
-  })
-  assert.deepEqual(ids, ['w1:p1', 'w1:p2', 'w2:p1'])
-}
+// 7. Server-side duplicate guard & key-only /agents/check contract (no sessionStorage store)
+assert.doesNotMatch(dialogSrc, /UncertainLaunchStore|uncertainLaunchStore/, 'frontend must not use sessionStorage UncertainLaunchStore')
+assert.doesNotMatch(storageSrc, /corral\.newAgentUncertain/, 'storage.ts must not keep legacy corral.newAgentUncertain key')
+assert.doesNotMatch(dialogSrc, /known_panes/, 'frontend must not send known_panes to /agents/check')
+assert.match(dialogSrc, /err\.code === 'recent_uncertain'/, 'NewAgentDialog must handle server 409 recent_uncertain')
+assert.match(dialogSrc, /confirm_duplicate:\s*true/, 'NewAgentDialog must send confirm_duplicate: true when user confirms')
+assert.match(dialogSrc, /reconciled\.outcome === 'gone'/, 'NewAgentDialog must handle gone status from /agents/check')
+assert.match(dialogSrc, /newAgent\.paneGone/, 'NewAgentDialog must display newAgent.paneGone when pane closed')
+assert.match(dialogSrc, /newAgent\.devinPromptDraft/, 'NewAgentDialog must notify user when Devin initial prompt stays in draft')
 
 // 8. Bilingual i18n keys, list action, duplicate warning, and narrow-screen wrap CSS
-for (const key of ['newAgent.checking', 'newAgent.viewList', 'newAgent.checkAgain', 'newAgent.dupWarn', 'newAgent.startAnyway']) {
+for (const key of [
+  'newAgent.checking',
+  'newAgent.viewList',
+  'newAgent.checkAgain',
+  'newAgent.dupWarn',
+  'newAgent.startAnyway',
+  'newAgent.paneGone',
+  'newAgent.devinPromptDraft',
+  'newAgent.devinPromptManual',
+]) {
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
   assert.equal(matches?.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
 }

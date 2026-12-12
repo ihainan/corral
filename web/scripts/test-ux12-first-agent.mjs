@@ -340,12 +340,12 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
-    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {}));\n',
+    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal, session = { get: () => null, set: () => {} }, onClearUserStorage = () => () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal;\n')
   .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
@@ -360,7 +360,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, collectSessionPaneIds, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, UncertainLaunchStore, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')

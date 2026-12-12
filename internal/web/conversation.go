@@ -623,6 +623,29 @@ json_str_esc() {
     esac
   done
 }
+# Clip JSON-escaped session name v to at most 200 bytes on a UTF-8 character
+# boundary without leaving a dangling trailing backslash or partial \uXXXX.
+clip_sname() {
+  [ "${#v}" -le 50 ] && return 0
+  v=$(printf '%s\n' "$v" | LC_ALL=C awk 'BEGIN{for(i=128;i<256;i++)ord[sprintf("%c",i)]=i}{
+    s=$0
+    if(length(s)>200){
+      s=substr(s,1,200)
+      n=length(s); c=0
+      while(n>0){b=ord[substr(s,n,1)]; if(b>=128&&b<192){c++;n--}else break}
+      if(n>0){b=ord[substr(s,n,1)]; need=(b>=240?4:(b>=224?3:(b>=192?2:1))); if(c+1<need) s=substr(s,1,n-1)}else if(c>0){s=""}
+      n=length(s); bs=0
+      while(n>0&&substr(s,n,1)=="\\"){bs++;n--}
+      if(bs%2==1) s=substr(s,1,length(s)-1)
+      if(match(s,/\\u([0-9a-fA-F]([0-9a-fA-F][0-9a-fA-F]?)?)?$/)){
+        u=RSTART-1; bs=0
+        while(u>0&&substr(s,u,1)=="\\"){bs++;u--}
+        if(bs%2==0) s=substr(s,1,RSTART-1)
+      }
+    }
+    printf "%s", s
+  }')
+}
 json_num() {
   json_after "$1"; [ -n "$r" ] || return 0
   while :; do case $r in '"'*) r=${r#\"};; *) break;; esac; done
@@ -689,7 +712,10 @@ emit_claude() { # pid sessionfile cfgdir
   fi
   _seen_claude="$_seen_claude $_ecpid"
   _rec_sname= _rec_pst= _rec_pwf=
-  json_str_esc name; _rec_sname=$v
+  # Known limitation: json_str_esc uses json_after, which matches the first
+  # "name" key anywhere in the JSON; Claude Code's sessions/<pid>.json currently
+  # has no nested object containing a "name" field.
+  json_str_esc name; clip_sname; _rec_sname=$v
   if [ "$mode" = tmux_all ]; then
     json_str status; _rec_pst=$v
     json_str waitingFor; _rec_pwf=$v
@@ -3514,7 +3540,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		}
 	}
 	s.recordConvoHintBinding(sess, pane, st)
-	ans := convoAnswer{Gen: st.gen, Bind: st.bind, Entries: []convo.Entry{}, DefaultChanged: defaultChangedOf(sess.ID)}
+	ans := convoAnswer{Gen: st.gen, Bind: cloneConvoBind(st.bind), Entries: []convo.Entry{}, DefaultChanged: defaultChangedOf(sess.ID)}
 	if lookID.MatchString(look) && sess.CurrentPersistence() == "tmux" && pane != "" {
 		s.looks.note(sess.ID, pane, look)
 	}
@@ -3525,7 +3551,12 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		// says it does still, a dialog of its own open above all — a
 		// message to it is refused then. herdr says busy or idle itself.)
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "claude" && !st.sub {
-			now := s.convoFreshStatus(ctx, sess, st.bind)
+			now, sname, matched := s.convoFreshSessionInfo(ctx, sess, st.bind, false)
+			if matched && (st.bind.Agent == "" || st.bind.Agent == "claude") && st.bind.SessionName != sname {
+				cp := *st.bind
+				cp.SessionName = sname
+				st.bind = &cp
+			}
 			if sess.CurrentPersistence() != "tmux" {
 				now = herdrProcStatus(now)
 			}
@@ -3568,6 +3599,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			}
 		}
 		s.attachConversationPermission(sess, pane, st, &ans)
+		ans.Bind = cloneConvoBind(st.bind)
 		return &ans, true
 	}
 	prevRev := 0
@@ -3595,6 +3627,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	if st.reason != "" { // (found reading: OpenCode's, with no python3)
 		perfOutcome = st.reason
 		ans.Reason = st.reason
+		ans.Bind = cloneConvoBind(st.bind)
 		return &ans, true
 	}
 	grew := st.parser != nil && st.parser.Rev() != prevRev
@@ -3805,6 +3838,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	if ocBoundSID == "" && st.bind != nil {
 		ocBoundSID = strings.TrimSpace(st.bind.Session)
 	}
+	ans.Bind = cloneConvoBind(st.bind)
 	st.mu.Unlock()
 	stLocked = false
 	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
@@ -5306,18 +5340,20 @@ func convoProcStatus(c *sftplite.Client, st *convoState) string {
 		return ""
 	}
 	status, sname, matched := procSessionInfoOf(b, st.bind)
-	if matched && (st.bind.Agent == "" || st.bind.Agent == "claude") {
-		st.bind.SessionName = sname
+	if matched && (st.bind.Agent == "" || st.bind.Agent == "claude") && st.bind.SessionName != sname {
+		cp := *st.bind
+		cp.SessionName = sname
+		st.bind = &cp
 	}
 	return status
 }
 
-// convoFreshStatus is convoProcStatus for a Claude Code with no log yet (a
-// new conversation): its file read on the host, under its CLAUDE_CONFIG_DIR
-// (or $HOME/.claude) as locating read it (the SFTP session may start
-// elsewhere). "" when it cannot tell.
-func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *convoBind) string {
-	return s.convoFreshStatusInteractive(ctx, sess, b, false)
+func cloneConvoBind(b *convoBind) *convoBind {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
 }
 
 // convoFreshDefaultMeta resolves the active/default model for a newly started
@@ -5408,6 +5444,11 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 }
 
 func (s *Server) convoFreshStatusInteractive(ctx context.Context, sess *term.Session, b *convoBind, interactive bool) string {
+	status, _, _ := s.convoFreshSessionInfo(ctx, sess, b, interactive)
+	return status
+}
+
+func (s *Server) convoFreshSessionInfo(ctx context.Context, sess *term.Session, b *convoBind, interactive bool) (status, sessionName string, matched bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var await time.Duration
@@ -5417,13 +5458,9 @@ func (s *Server) convoFreshStatusInteractive(ctx context.Context, sess *term.Ses
 	res, err := sshx.Exec(ctx, sess.Client(), freshStatusCommand(b.PID), 64<<10, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpStatus, err)
-		return ""
+		return "", "", false
 	}
-	status, sname, matched := procSessionInfoOf(res.Out, b)
-	if matched && (b.Agent == "" || b.Agent == "claude") {
-		b.SessionName = sname
-	}
-	return status
+	return procSessionInfoOf(res.Out, b)
 }
 
 func freshStatusCommand(pid int64) string {
@@ -5469,8 +5506,31 @@ func runningSigOf(items []convo.Running) string {
 	return strings.Join(ids, ",")
 }
 
+// clipUTF8Bytes truncates s to at most maxBytes bytes on a UTF-8 character
+// boundary so no multi-byte rune is split.
+func clipUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		w := utf8.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if i+w > maxBytes {
+			break
+		}
+		end = i + w
+	}
+	return s[:end]
+}
+
 // sanitizeClaudeSessionName trims and strips control characters from Claude
-// Code's sessions/<pid>.json "name" field, clipping to 200 runes.
+// Code's sessions/<pid>.json "name" field, clipping to at most 200 UTF-8 bytes.
 func sanitizeClaudeSessionName(s string) string {
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -5481,11 +5541,7 @@ func sanitizeClaudeSessionName(s string) string {
 	if s == "" {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) > 200 {
-		s = string(runes[:200])
-	}
-	return s
+	return clipUTF8Bytes(s, 200)
 }
 
 // procStatusOf: what the session file b says, if it is of the process and
@@ -5497,6 +5553,7 @@ func procStatusOf(b []byte, bind *convoBind) string {
 
 // procSessionInfoOf parses status and Claude Code's optional session message
 // name from sessions/<pid>.json when it matches bind.Session and bind.Start.
+// A non-string "name" value is ignored without invalidating status parsing.
 func procSessionInfoOf(b []byte, bind *convoBind) (status, sessionName string, matched bool) {
 	if bind == nil {
 		return "", "", false
@@ -5506,12 +5563,17 @@ func procSessionInfoOf(b []byte, bind *convoBind) (status, sessionName string, m
 		WaitingFor string          `json:"waitingFor"`
 		SessionID  string          `json:"sessionId"`
 		ProcStart  json.RawMessage `json:"procStart"`
-		Name       string          `json:"name"`
+		Name       json.RawMessage `json:"name"`
 	}
 	if json.Unmarshal(b, &f) != nil || f.SessionID != bind.Session || strings.Trim(string(f.ProcStart), `"`) != strconv.FormatInt(bind.Start, 10) {
 		return "", "", false
 	}
-	sessionName = sanitizeClaudeSessionName(f.Name)
+	if len(f.Name) > 0 {
+		var rawName string
+		if json.Unmarshal(f.Name, &rawName) == nil {
+			sessionName = sanitizeClaudeSessionName(rawName)
+		}
+	}
 	switch f.Status {
 	case "busy", "idle":
 		return f.Status, sessionName, true

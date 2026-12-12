@@ -74,7 +74,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
-    'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => React.createElement("div", { role: "dialog" }, children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {}));\n',
+    'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => React.createElement("div", { role: "dialog" }, children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = ({ provider }) => React.createElement("span", { "data-provider": provider });\n')
@@ -82,7 +82,7 @@ const patchedNewAgent = newAgentTsx
     /^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m,
     'const inferModelProvider = () => null, resolveModelProvider = (m) => m?.provider || null;\n',
   )
-  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} }, session = { get: () => null, set: () => {} }, onClearUserStorage = () => () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
   .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
@@ -91,7 +91,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, collectSessionPaneIds, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, UncertainLaunchStore, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')

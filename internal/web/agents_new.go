@@ -91,19 +91,43 @@ var (
 	newAgentConfirmTries = 3
 	newAgentConfirmStep  = 600 * time.Millisecond
 	newAgentCheckWait    = 3 * time.Second
+	newAgentUncertainTTL = 3 * time.Minute
 )
 
 type newAgentRun struct {
-	done   chan struct{}
-	status int
-	body   []byte
-	at     time.Time
+	done      chan struct{}
+	status    int
+	body      []byte
+	at        time.Time
+	sessionID string
+	userID    int64
+	reqKey    string
+	kind      string
+	dir       string
+	workspace string
+	pane      string
+	startName string
+	wtPath    string
+	wtBranch  string
+	hasPrompt bool
+	isTmux    bool
+}
+
+type uncertainLaunch struct {
+	key       string
+	pane      string
+	workspace string
+	dir       string
+	kind      string
+	expiresAt time.Time
 }
 
 type newAgents struct {
-	mu   sync.Mutex
-	runs map[string]*newAgentRun // by person, session, key
-	busy map[string]bool         // by person and session
+	mu        sync.Mutex
+	runs      map[string]*newAgentRun     // by person, session, key
+	busy      map[string]bool             // by person and session
+	uncertain map[string]*uncertainLaunch // by person, session, normalized dir, kind
+	homes     map[string]string           // cached remote home dir by session ID
 }
 
 // POST /api/sessions/{id}/agents {"dir", "kind", "label", "resume", "fork", "at", "worktree", "key"}
@@ -122,16 +146,17 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
 		// (fork, Codex's: rewound in its own terminal to before the person's
 		// message back-th from the last, its words at_text — codexRewind.)
-		Back           int    `json:"back"`
-		AtText         string `json:"at_text"`
-		Clear          bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
-		Worktree       bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
-		WorktreeBranch string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
-		ParentPane     string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
-		Placement      string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
-		Prompt         string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
-		Model          string `json:"model"`           // (optional startup --model value for new sessions)
-		Key            string `json:"key"`
+		Back             int    `json:"back"`
+		AtText           string `json:"at_text"`
+		Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
+		Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
+		WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
+		ParentPane       string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
+		Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
+		Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
+		Model            string `json:"model"`           // (optional startup --model value for new sessions)
+		Key              string `json:"key"`
+		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
 	}
 	err := readJSON(r, &b)
 	if err == nil && b.Kind == "pi" {
@@ -197,10 +222,35 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	who := sess.ID + "\x00" + strconv.FormatInt(u.ID, 10)
 	key := who + "\x00" + b.Key
-	run, first, busy := s.newAgents.take(key, who)
+	home := s.newAgents.homeOf(sess.ID)
+	if !b.ConfirmDuplicate && dir != "" && home == "" && s.newAgents.hasUncertainFor(who) {
+		home = s.resolveSessionHome(r.Context(), sess)
+	}
+	normDir := normalizeLaunchDir(dir, home)
+	run, first, busy, dup := s.newAgents.takeWithOpts(key, who, newAgentTakeOpts{
+		sessionID:        sess.ID,
+		userID:           u.ID,
+		reqKey:           b.Key,
+		kind:             b.Kind,
+		dir:              normDir,
+		home:             home,
+		hasPrompt:        b.Kind == "devin" && b.Resume == "" && prompt != "",
+		isTmux:           socket == "",
+		confirmDuplicate: b.ConfirmDuplicate,
+	})
 	switch {
 	case busy:
 		writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
+		return
+	case dup != nil:
+		extra := map[string]any{"key": dup.key}
+		if dup.pane != "" {
+			extra["pane"] = dup.pane
+		}
+		if dup.workspace != "" {
+			extra["workspace"] = dup.workspace
+		}
+		writeErrorExtra(w, http.StatusConflict, "recent_uncertain", "a recent launch for this folder and agent has an uncertain outcome", extra)
 		return
 	case !first:
 		select {
@@ -218,13 +268,16 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key})
-	s.newAgents.finish(key, who, run, rec.status, rec.body.Bytes())
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key}, run)
+	clientLost := r.Context().Err() != nil
+	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
 		w.Header()[k] = v
 	}
 	w.WriteHeader(rec.status)
-	_, _ = w.Write(rec.body.Bytes())
+	if _, writeErr := w.Write(rec.body.Bytes()); writeErr != nil && rec.status == http.StatusOK {
+		s.newAgents.markUncertain(who, run)
+	}
 	outcome := "started"
 	if rec.status != http.StatusOK {
 		outcome = "failed"
@@ -260,7 +313,7 @@ type agentStart struct {
 	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
 }
 
-func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart) {
+func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart, run *newAgentRun) {
 	// A copy: of the session's log found by its id, in the folder it began
 	// in (not the one asked for: the copy is of that folder's session).
 	var src string
@@ -282,13 +335,19 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	// physical CLAUDE_CONFIG_DIR (including default ~/.claude) so an inherited
 	// CLAUDE_CONFIG_DIR in the target shell/herdr cannot redirect resume.
 	var claudeCfgDir string
+	needHome := s.newAgents.homeOf(sess.ID) == ""
 	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		if strings.HasPrefix(dir, "~") {
-			home, err := c.RealPath(".")
-			if err != nil {
-				return err
+		if strings.HasPrefix(dir, "~") || needHome {
+			home, rerr := c.RealPath(".")
+			if rerr == nil && strings.HasPrefix(home, "/") {
+				home = path.Clean(home)
+				s.newAgents.rememberHome(sess.ID, home)
+				if strings.HasPrefix(dir, "~") {
+					dir = normalizeLaunchDir(dir, home)
+				}
+			} else if strings.HasPrefix(dir, "~") {
+				return rerr
 			}
-			dir = path.Join(home, strings.TrimPrefix(dir, "~"))
 		}
 		if kind == "claude" && src != "" {
 			realCfg := ""
@@ -316,6 +375,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		writeFileError(w, err)
 		return
 	}
+	s.newAgents.setRunDir(run, dir)
 	rawLabel := cleanAgentLabel(label)
 	label = agentLabel(label, dir)
 	// Claude Code's: its log (up to a message, where one is named) a
@@ -478,11 +538,6 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
 		return
 	}
-	startedAt := time.Now()
-	var knownPanes map[string]bool
-	if snap, ok := s.herdrSocks.snapshotOf(sess.ID); ok && snap != nil {
-		knownPanes = herdrSnapshotPaneSet(snap)
-	}
 	c := herdrDialWait(w, ctx, sess, socket, 2*time.Second)
 	if c == nil {
 		keep = false
@@ -523,6 +578,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	if how.placement == "split" && rawLabel == "" {
 		startName = agentName(kind, kind)
 	}
+	s.newAgents.setRunTarget(run, ws, pane, startName, wtPath, wtBranch)
 	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
 		if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
 			OwnerID:        sess.OwnerID,
@@ -564,14 +620,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", why, map[string]any{"closed": closed, "workspace": ws})
 		return
 	case why != "":
-		// Before returning "unknown", verify against herdr whether the agent
-		// actually started in the created pane (or a matching recent pane).
-		if confirmedWS, confirmedPane, confirmedTerm, ok := s.confirmHerdrAgentStarted(sess, socket, pane, dir, kind, startName, startedAt, knownPanes); ok {
+		// Before returning "unknown", verify against herdr whether the exact
+		// pane created for this launch is already running the requested agent.
+		if confirmedWS, confirmedTerm, ok := s.confirmHerdrPaneStarted(sess, socket, pane, kind); ok {
 			if confirmedWS != "" {
 				ws = confirmedWS
-			}
-			if confirmedPane != "" {
-				pane = confirmedPane
 			}
 			if confirmedTerm != "" {
 				termID = confirmedTerm
@@ -1095,30 +1148,93 @@ func (s *Server) closePane(sess *term.Session, socket, pane string) error {
 	return c.ClosePane(ctx, pane)
 }
 
-func (a *newAgents) take(key, who string) (run *newAgentRun, first, busy bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.runs == nil {
-		a.runs, a.busy = map[string]*newAgentRun{}, map[string]bool{}
-	}
+type newAgentTakeOpts struct {
+	sessionID        string
+	userID           int64
+	reqKey           string
+	kind             string
+	dir              string
+	home             string
+	hasPrompt        bool
+	isTmux           bool
+	confirmDuplicate bool
+}
+
+func (a *newAgents) pruneLocked(now time.Time) {
 	for k, r := range a.runs {
 		select {
 		case <-r.done:
-			if time.Since(r.at) > newAgentKept {
+			if now.Sub(r.at) > newAgentKept {
 				delete(a.runs, k)
 			}
 		default:
 		}
 	}
+	for k, u := range a.uncertain {
+		if !now.Before(u.expiresAt) {
+			delete(a.uncertain, k)
+		}
+	}
+}
+
+func uncertainMapKey(who, dir, kind string) string {
+	return who + "\x00" + dir + "\x00" + kind
+}
+
+func (a *newAgents) take(key, who string) (run *newAgentRun, first, busy bool) {
+	r, f, b, _ := a.takeWithOpts(key, who, newAgentTakeOpts{})
+	return r, f, b
+}
+
+func (a *newAgents) takeWithOpts(key, who string, opts newAgentTakeOpts) (run *newAgentRun, first, busy bool, dup *uncertainLaunch) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runs == nil {
+		a.runs = map[string]*newAgentRun{}
+		a.busy = map[string]bool{}
+		a.uncertain = map[string]*uncertainLaunch{}
+		a.homes = map[string]string{}
+	}
+	now := time.Now()
+	a.pruneLocked(now)
 	if r, ok := a.runs[key]; ok {
-		return r, false, false
+		return r, false, false, nil
 	}
 	if a.busy[who] {
-		return nil, false, true
+		return nil, false, true, nil
 	}
-	r := &newAgentRun{done: make(chan struct{}), at: time.Now()}
+	home := opts.home
+	if home == "" {
+		home = a.homes[opts.sessionID]
+	}
+	if opts.dir != "" {
+		aliases := uncertainDirAliases(opts.dir, home)
+		if !opts.confirmDuplicate {
+			for _, d := range aliases {
+				if u, ok := a.uncertain[uncertainMapKey(who, d, opts.kind)]; ok && now.Before(u.expiresAt) {
+					cp := *u
+					return nil, false, false, &cp
+				}
+			}
+		} else {
+			for _, d := range aliases {
+				delete(a.uncertain, uncertainMapKey(who, d, opts.kind))
+			}
+		}
+	}
+	r := &newAgentRun{
+		done:      make(chan struct{}),
+		at:        now,
+		sessionID: opts.sessionID,
+		userID:    opts.userID,
+		reqKey:    opts.reqKey,
+		kind:      opts.kind,
+		dir:       normalizeLaunchDir(opts.dir, home),
+		hasPrompt: opts.hasPrompt,
+		isTmux:    opts.isTmux,
+	}
 	a.runs[key], a.busy[who] = r, true
-	return r, true, false
+	return r, true, false, nil
 }
 
 func (a *newAgents) lookup(key string) *newAgentRun {
@@ -1130,10 +1246,139 @@ func (a *newAgents) lookup(key string) *newAgentRun {
 	return a.runs[key]
 }
 
-func (a *newAgents) finish(key, who string, r *newAgentRun, status int, body []byte) {
+func (a *newAgents) homeOf(sessionID string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	r.status, r.body, r.at = status, append([]byte(nil), body...), time.Now()
+	return a.homes[sessionID]
+}
+
+func (a *newAgents) rememberHome(sessionID, home string) {
+	if sessionID == "" || home == "" || !strings.HasPrefix(home, "/") {
+		return
+	}
+	home = path.Clean(home)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.homes == nil {
+		a.homes = map[string]string{}
+	}
+	a.homes[sessionID] = home
+}
+
+func (a *newAgents) hasUncertainFor(who string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.uncertain) == 0 {
+		return false
+	}
+	now := time.Now()
+	prefix := who + "\x00"
+	for k, u := range a.uncertain {
+		if !now.Before(u.expiresAt) {
+			delete(a.uncertain, k)
+			continue
+		}
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *newAgents) setRunDir(r *newAgentRun, dir string) {
+	if r == nil || dir == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.dir = normalizeLaunchDir(dir, a.homes[r.sessionID])
+}
+
+func (a *newAgents) setRunTarget(r *newAgentRun, ws, pane, startName, wtPath, wtBranch string) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.workspace = ws
+	r.pane = pane
+	r.startName = startName
+	r.wtPath = wtPath
+	r.wtBranch = wtBranch
+}
+
+func (a *newAgents) recordUncertainLocked(who string, r *newAgentRun, now time.Time) {
+	if r == nil || r.dir == "" || r.kind == "" {
+		return
+	}
+	if a.uncertain == nil {
+		a.uncertain = map[string]*uncertainLaunch{}
+	}
+	home := a.homes[r.sessionID]
+	normDir := normalizeLaunchDir(r.dir, home)
+	if normDir == "" {
+		return
+	}
+	for _, d := range uncertainDirAliases(normDir, home) {
+		delete(a.uncertain, uncertainMapKey(who, d, r.kind))
+	}
+	a.uncertain[uncertainMapKey(who, normDir, r.kind)] = &uncertainLaunch{
+		key:       r.reqKey,
+		pane:      r.pane,
+		workspace: r.workspace,
+		dir:       normDir,
+		kind:      r.kind,
+		expiresAt: now.Add(newAgentUncertainTTL),
+	}
+}
+
+func (a *newAgents) clearUncertainLocked(who string, r *newAgentRun) {
+	if r == nil || len(a.uncertain) == 0 {
+		return
+	}
+	home := a.homes[r.sessionID]
+	if r.dir != "" && r.kind != "" {
+		for _, d := range uncertainDirAliases(r.dir, home) {
+			delete(a.uncertain, uncertainMapKey(who, d, r.kind))
+		}
+	}
+	if r.reqKey != "" {
+		prefix := who + "\x00"
+		for k, u := range a.uncertain {
+			if strings.HasPrefix(k, prefix) && u.key == r.reqKey {
+				delete(a.uncertain, k)
+			}
+		}
+	}
+}
+
+func (a *newAgents) clearUncertainForRun(who string, r *newAgentRun) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.clearUncertainLocked(who, r)
+}
+
+func (a *newAgents) markUncertain(who string, r *newAgentRun) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordUncertainLocked(who, r, time.Now())
+}
+
+func (a *newAgents) finish(key, who string, r *newAgentRun, status int, body []byte) {
+	a.finishRun(key, who, r, status, body, false)
+}
+
+func (a *newAgents) finishRun(key, who string, r *newAgentRun, status int, body []byte, clientLost bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	r.status, r.body, r.at = status, append([]byte(nil), body...), now
+	switch {
+	case status >= 500 || (status == http.StatusOK && clientLost):
+		a.recordUncertainLocked(who, r, now)
+	case status == http.StatusOK || (status >= 400 && status < 500):
+		a.clearUncertainLocked(who, r)
+	}
 	close(r.done)
 	delete(a.busy, who)
 }

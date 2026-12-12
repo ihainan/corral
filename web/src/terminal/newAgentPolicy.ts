@@ -638,6 +638,7 @@ const DEFINITE_NEW_AGENT_ERROR_CODES = new Set([
   'herdr_busy',
   'start_failed',
   'busy',
+  'recent_uncertain',
   'bad_request',
   'not_found',
   'unsupported',
@@ -648,128 +649,24 @@ const DEFINITE_NEW_AGENT_ERROR_CODES = new Set([
 
 // Reports whether an error from POST /api/sessions/{id}/agents leaves the
 // launch outcome uncertain (network/frontend timeout, reverse proxy 502/504,
-// 502 unknown, in_progress, etc.) so the idempotency key must be preserved and
-// the client should reconcile via POST /api/sessions/{id}/agents/check.
+// 502 unknown, in_progress, etc.) so the client should reconcile via
+// POST /api/sessions/{id}/agents/check using the launch idempotency key.
 export function isUncertainNewAgentError(code: string | undefined): boolean {
   if (!code) return true
   return !DEFINITE_NEW_AGENT_ERROR_CODES.has(code)
 }
 
-export function normalizeNewAgentDedupDir(dir: string): string {
-  const s = dir.trim().replace(/\/+$/, '')
-  return s || '/'
-}
-
-export function uncertainLaunchKey(sessionId: string, dir: string, kind: string): string {
-  return `${sessionId}\0${normalizeNewAgentDedupDir(dir)}\0${kind}`
-}
-
-export interface UncertainNewAgentRecord {
+export interface UncertainNewAgentRef {
   sessionId: string
   dir: string
   kind: StartableAgentKind
-  startedAt: number
   key: string
-  knownPanes: string[]
   workspace?: string
   pane?: string
-  expiresAt: number
-}
-
-export const UNCERTAIN_LAUNCH_TTL_MS = 3 * 60 * 1000
-const UNCERTAIN_LAUNCH_STORAGE_KEY = 'corral.newAgentUncertain'
-
-export interface LaunchStorageLike {
-  get(key: string): string | null
-  set(key: string, value: string): void
-}
-
-export class UncertainLaunchStore {
-  private map = new Map<string, UncertainNewAgentRecord>()
-  private storage?: LaunchStorageLike
-
-  constructor(storage?: LaunchStorageLike, now = Date.now()) {
-    this.storage = storage
-    this.load(now)
-  }
-
-  private load(now = Date.now()) {
-    if (!this.storage) return
-    try {
-      const raw = this.storage.get(UNCERTAIN_LAUNCH_STORAGE_KEY)
-      if (!raw) return
-      const parsed = JSON.parse(raw)
-      if (!Array.isArray(parsed)) return
-      for (const item of parsed) {
-        if (
-          item &&
-          typeof item.sessionId === 'string' &&
-          typeof item.dir === 'string' &&
-          typeof item.kind === 'string' &&
-          typeof item.startedAt === 'number' &&
-          typeof item.expiresAt === 'number' &&
-          item.expiresAt > now
-        ) {
-          this.map.set(uncertainLaunchKey(item.sessionId, item.dir, item.kind), item as UncertainNewAgentRecord)
-        }
-      }
-    } catch {
-      /* ignore corrupt storage */
-    }
-  }
-
-  private persist() {
-    if (!this.storage) return
-    try {
-      this.storage.set(UNCERTAIN_LAUNCH_STORAGE_KEY, JSON.stringify([...this.map.values()]))
-    } catch {
-      /* ignore storage errors */
-    }
-  }
-
-  private prune(now: number) {
-    let changed = false
-    for (const [k, v] of this.map) {
-      if (v.expiresAt <= now) {
-        this.map.delete(k)
-        changed = true
-      }
-    }
-    if (changed) this.persist()
-  }
-
-  record(rec: Omit<UncertainNewAgentRecord, 'expiresAt'>, now = Date.now(), ttlMs = UNCERTAIN_LAUNCH_TTL_MS): UncertainNewAgentRecord {
-    this.prune(now)
-    const full: UncertainNewAgentRecord = {
-      ...rec,
-      dir: normalizeNewAgentDedupDir(rec.dir),
-      expiresAt: now + ttlMs,
-    }
-    this.map.set(uncertainLaunchKey(full.sessionId, full.dir, full.kind), full)
-    this.persist()
-    return full
-  }
-
-  find(sessionId: string, dir: string, kind: string, now = Date.now()): UncertainNewAgentRecord | undefined {
-    this.prune(now)
-    return this.map.get(uncertainLaunchKey(sessionId, dir, kind))
-  }
-
-  clear(sessionId: string, dir: string, kind: string) {
-    const k = uncertainLaunchKey(sessionId, dir, kind)
-    if (this.map.delete(k)) {
-      this.persist()
-    }
-  }
-
-  clearAll() {
-    this.map.clear()
-    this.persist()
-  }
 }
 
 export interface NewAgentCheckResult {
-  status: 'found' | 'in_progress' | 'failed' | 'not_found'
+  status: 'found' | 'in_progress' | 'failed' | 'gone' | 'not_found'
   workspace?: string
   pane?: string
   tmux?: string
@@ -785,6 +682,7 @@ export interface NewAgentCheckResult {
 
 export type ReconcileNewAgentOutcome =
   | { outcome: 'found'; result: NewAgentCheckResult }
+  | { outcome: 'gone' }
   | { outcome: 'failed'; error: string; message: string; extra?: Record<string, unknown> }
   | { outcome: 'unknown' }
 
@@ -815,6 +713,9 @@ export async function reconcileUncertainNewAgent(opts: {
     if (res.status === 'found' && (res.pane || res.tmux)) {
       return { outcome: 'found', result: res }
     }
+    if (res.status === 'gone') {
+      return { outcome: 'gone' }
+    }
     if (res.status === 'failed' && res.error) {
       return { outcome: 'failed', error: res.error, message: res.message ?? '', extra: res.extra }
     }
@@ -828,15 +729,4 @@ export async function reconcileUncertainNewAgent(opts: {
     }
   }
   return { outcome: 'unknown' }
-}
-
-export function collectSessionPaneIds(sess: { meta?: { t?: string; workspaces?: { agents?: { pane_id?: string }[] }[] } | null } | undefined): string[] {
-  if (!sess?.meta || sess.meta.t !== 'herdr') return []
-  const ids: string[] = []
-  for (const ws of sess.meta.workspaces ?? []) {
-    for (const a of ws.agents ?? []) {
-      if (a.pane_id) ids.push(a.pane_id)
-    }
-  }
-  return ids
 }

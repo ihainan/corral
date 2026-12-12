@@ -37,13 +37,14 @@ type fakeHerdr struct {
 	sent   []map[string]any // pane.send_keys / pane.send_input params, with "method"
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
-	onSend   string
-	onRead   func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
-	onKeys   func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
-	tabs     []any                                  // the snapshot's tabs
-	panes    []any                                  // the snapshot's panes
-	agents   []any                                  // the snapshot's agent panes
-	procInfo map[string]herdr.PaneProcessInfoResult // pane.process_info answers by pane_id
+	onSend     string
+	dropCreate bool
+	onRead     func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
+	onKeys     func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
+	tabs       []any                                  // the snapshot's tabs
+	panes      []any                                  // the snapshot's panes
+	agents     []any                                  // the snapshot's agent panes
+	procInfo   map[string]herdr.PaneProcessInfoResult // pane.process_info answers by pane_id
 }
 
 func newFakeHerdr(t *testing.T) *fakeHerdr {
@@ -111,6 +112,10 @@ func (f *fakeHerdr) serve(c net.Conn) {
 				return
 			}
 		case "workspace.create":
+			if f.dropCreate {
+				f.mu.Unlock()
+				return
+			}
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
 			result = map[string]any{

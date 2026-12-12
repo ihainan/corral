@@ -10,26 +10,9 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/term"
 )
-
-func herdrSnapshotPaneSet(snap *herdr.Snapshot) map[string]bool {
-	if snap == nil {
-		return nil
-	}
-	out := make(map[string]bool, len(snap.Panes)+len(snap.Agents))
-	for _, p := range snap.Panes {
-		if p.ID != "" {
-			out[p.ID] = true
-		}
-	}
-	for _, p := range snap.Agents {
-		if p.ID != "" {
-			out[p.ID] = true
-		}
-	}
-	return out
-}
 
 func herdrPaneMatchesKind(p herdr.Pane, kind string) bool {
 	want := strings.ToLower(strings.TrimSpace(kind))
@@ -40,147 +23,103 @@ func herdrPaneMatchesKind(p herdr.Pane, kind string) bool {
 	return got == want
 }
 
-func cleanAgentPath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+// normalizeLaunchDir cleans d and expands a leading "~" using home when home
+// is an absolute path on the remote host.
+func normalizeLaunchDir(d, home string) string {
+	d = strings.TrimSpace(d)
+	if d == "" {
 		return ""
 	}
-	if p == "~" {
+	home = strings.TrimSpace(home)
+	if home != "" && strings.HasPrefix(home, "/") {
+		home = path.Clean(home)
+	} else {
+		home = ""
+	}
+	switch {
+	case d == "~":
+		if home != "" {
+			return home
+		}
 		return "~"
+	case strings.HasPrefix(d, "~/"):
+		clean := path.Clean("/" + d[2:])
+		if clean == "/" {
+			if home != "" {
+				return home
+			}
+			return "~"
+		}
+		if home != "" {
+			return path.Clean(home + clean)
+		}
+		return "~" + clean
+	case strings.HasPrefix(d, "/"):
+		return path.Clean(d)
+	default:
+		return path.Clean(d)
 	}
-	if strings.HasPrefix(p, "~/") {
-		return "~" + path.Clean("/"+p[2:])
-	}
-	if strings.HasPrefix(p, "/") {
-		return path.Clean(p)
-	}
-	return p
 }
 
-// herdrPaneMatchesDir compares a pane's working directory against the requested
-// dir. Supports exact cleaned-path match and ~/... matching /home/<u|root>/...
-// or /Users/<u>/... when the caller passed an unexpanded home-relative path.
-func herdrPaneMatchesDir(p herdr.Pane, wantDir string) bool {
-	want := cleanAgentPath(wantDir)
-	if want == "" {
-		return false
+// uncertainDirAliases returns all normalized directory keys that represent d
+// given home: the canonical path plus its "~" equivalent when under home, so
+// an uncertain launch recorded before home was resolved still matches one after.
+func uncertainDirAliases(d, home string) []string {
+	norm := normalizeLaunchDir(d, home)
+	if norm == "" {
+		return nil
 	}
-	candidates := []string{cleanAgentPath(p.WorkCwd()), cleanAgentPath(p.Cwd)}
-	for _, got := range candidates {
-		if got == "" {
-			continue
-		}
-		if got == want {
-			return true
-		}
-		if strings.HasPrefix(want, "~/") || want == "~" {
-			suffix := strings.TrimPrefix(want, "~")
-			// Match /root<suffix>
-			if got == path.Clean("/root"+suffix) {
-				return true
-			}
-			// Match /home/<user><suffix> or /Users/<user><suffix>
-			for _, prefix := range []string{"/home/", "/Users/"} {
-				if rest, ok := strings.CutPrefix(got, prefix); ok {
-					if slash := strings.IndexByte(rest, '/'); slash > 0 {
-						if suffix != "" && rest[slash:] == suffix {
-							return true
-						}
-					} else if rest != "" && suffix == "" {
-						return true
-					}
-				}
-			}
+	out := []string{norm}
+	home = strings.TrimSpace(home)
+	if home != "" && strings.HasPrefix(home, "/") {
+		cleanHome := path.Clean(home)
+		if norm == cleanHome {
+			out = append(out, "~")
+		} else if strings.HasPrefix(norm, cleanHome+"/") {
+			out = append(out, "~"+strings.TrimPrefix(norm, cleanHome))
 		}
 	}
-	return false
+	return out
 }
 
-// findMatchingHerdrPaneInSnap checks first for an explicit paneID running kind
-// (or matching startName), and otherwise searches for a newly created pane
-// matching (dir, kind, startedAt) not present in knownPanes.
-func findMatchingHerdrPaneInSnap(snap *herdr.Snapshot, bornAt map[string]int64, paneID, dir, kind, startName string, startedAt time.Time, knownPanes map[string]bool) (herdr.Pane, bool) {
-	if snap == nil {
+// findExactHerdrPaneInSnap looks up the exact paneID in snap (preferring the
+// richer entry in snap.Agents over snap.Panes). It never guesses another pane.
+func findExactHerdrPaneInSnap(snap *herdr.Snapshot, paneID string) (herdr.Pane, bool) {
+	if snap == nil || paneID == "" {
 		return herdr.Pane{}, false
 	}
-	// Deduplicate agents + panes, preferring snap.Agents entries (richer metadata).
-	seen := map[string]bool{}
-	var all []herdr.Pane
 	for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
 		for _, p := range list {
-			if p.ID == "" || seen[p.ID] {
-				continue
-			}
-			seen[p.ID] = true
-			all = append(all, p)
-		}
-	}
-
-	if paneID != "" {
-		for _, p := range all {
-			if p.ID != paneID {
-				continue
-			}
-			if herdrPaneMatchesKind(p, kind) || (startName != "" && p.Name == startName && p.AgentStatus != "" && p.AgentStatus != herdr.StatusGone) {
+			if p.ID == paneID {
 				return p, true
 			}
 		}
 	}
-
-	// Fallback: match by (dir, kind, start time, not in knownPanes).
-	sinceMs := int64(0)
-	if !startedAt.IsZero() {
-		sinceMs = startedAt.UnixMilli() - 5000 // allow small clock/watcher skew
-	}
-	var matches []herdr.Pane
-	for _, p := range all {
-		if !herdrPaneMatchesKind(p, kind) {
-			continue
-		}
-		if p.AgentStatus == herdr.StatusGone {
-			continue
-		}
-		if len(knownPanes) > 0 && knownPanes[p.ID] {
-			continue
-		}
-		if !herdrPaneMatchesDir(p, dir) {
-			continue
-		}
-		born := bornAt[p.ID]
-		if sinceMs > 0 && born > 0 && born < sinceMs {
-			continue
-		}
-		// Require at least one recency signal: either excluded from knownPanes
-		// or born at/after sinceMs.
-		if len(knownPanes) == 0 && (sinceMs <= 0 || born <= 0) {
-			continue
-		}
-		matches = append(matches, p)
-	}
-	if len(matches) == 0 {
-		return herdr.Pane{}, false
-	}
-	if len(matches) == 1 {
-		return matches[0], true
-	}
-	// Multiple new matching panes: pick the newest by bornAt if strictly newest.
-	bestIdx := -1
-	var bestBorn int64
-	tie := false
-	for i, p := range matches {
-		b := bornAt[p.ID]
-		if b > bestBorn {
-			bestBorn = b
-			bestIdx = i
-			tie = false
-		} else if b == bestBorn && b > 0 {
-			tie = true
-		}
-	}
-	if bestIdx >= 0 && bestBorn > 0 && !tie {
-		return matches[bestIdx], true
-	}
 	return herdr.Pane{}, false
+}
+
+func (s *Server) resolveSessionHome(ctx context.Context, sess *term.Session) string {
+	if sess == nil || sess.Client() == nil {
+		return ""
+	}
+	if cached := s.newAgents.homeOf(sess.ID); cached != "" {
+		return cached
+	}
+	var home string
+	_ = s.withSFTP(ctx, sess, 5*time.Second, func(c *sftplite.Client) error {
+		rp, err := c.RealPath(".")
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(rp, "/") {
+			home = path.Clean(rp)
+		}
+		return nil
+	})
+	if home != "" {
+		s.newAgents.rememberHome(sess.ID, home)
+	}
+	return home
 }
 
 func (s *Server) snapshotForNewAgentCheck(ctx context.Context, sess *term.Session, socket string) *herdr.Snapshot {
@@ -206,11 +145,14 @@ func (s *Server) snapshotForNewAgentCheck(ctx context.Context, sess *term.Sessio
 	return nil
 }
 
-// confirmHerdrAgentStarted verifies with herdr whether an agent whose start
-// result was uncertain actually started in pane (or in a matching newly born
-// pane). Runs on a fresh bounded context so an expired start ctx cannot skip
-// verification.
-func (s *Server) confirmHerdrAgentStarted(sess *term.Session, socket, pane, dir, kind, startName string, startedAt time.Time, knownPanes map[string]bool) (ws, paneID, termID string, ok bool) {
+// confirmHerdrPaneStarted verifies with herdr whether the exact pane created
+// for this launch is still present and running kind. Runs on a fresh bounded
+// context so an expired start ctx cannot skip verification. Never matches a
+// different pane.
+func (s *Server) confirmHerdrPaneStarted(sess *term.Session, socket, pane, kind string) (ws, termID string, ok bool) {
+	if pane == "" || kind == "" {
+		return "", "", false
+	}
 	tries := newAgentConfirmTries
 	if tries < 1 {
 		tries = 1
@@ -222,46 +164,28 @@ func (s *Server) confirmHerdrAgentStarted(sess *term.Session, socket, pane, dir,
 			break
 		}
 		snap := s.snapshotForNewAgentCheck(ctx, sess, socket)
-		bornAt := s.herdrSocks.lineageOf(sess.ID).bornTimes()
-		if p, found := findMatchingHerdrPaneInSnap(snap, bornAt, pane, dir, kind, startName, startedAt, knownPanes); found {
-			return p.WorkspaceID, p.ID, p.TerminalID, true
+		if p, exists := findExactHerdrPaneInSnap(snap, pane); exists && p.AgentStatus != herdr.StatusGone && herdrPaneMatchesKind(p, kind) {
+			return p.WorkspaceID, p.TerminalID, true
 		}
 	}
-	return "", "", "", false
+	return "", "", false
 }
 
 // POST /api/sessions/{id}/agents/check
-// Reconciles an uncertain new-agent start (e.g. after frontend/proxy timeout or
-// unknown response) by first checking the server's idempotency record for key
-// and, if still unresolved, searching live herdr panes by (dir, kind, since).
+// Reconciles an uncertain new-agent start strictly by its server-recorded
+// idempotency key. Never accepts an arbitrary client-supplied pane or guesses
+// another pane by directory/kind/time.
 func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		Key        string   `json:"key"`
-		Dir        string   `json:"dir"`
-		Kind       string   `json:"kind"`
-		Since      int64    `json:"since"`
-		KnownPanes []string `json:"known_panes"`
-		Pane       string   `json:"pane"`
+		Key string `json:"key"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
 		return
 	}
-	if b.Kind != "" && !agentKinds[b.Kind] {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
+	if b.Key == "" || !newAgentKey.MatchString(b.Key) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
 		return
-	}
-	if b.Pane != "" && !herdrPaneID.MatchString(b.Pane) {
-		b.Pane = ""
-	}
-	if b.Key != "" && !newAgentKey.MatchString(b.Key) {
-		b.Key = ""
-	}
-	dir := ""
-	if b.Dir != "" {
-		if cleaned, ok := agentDir(b.Dir); ok {
-			dir = cleaned
-		}
 	}
 	u := currentUser(r)
 	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
@@ -274,90 +198,154 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Check the in-memory idempotency record for this launch key.
-	if b.Key != "" {
-		who := sess.ID + "\x00" + strconv.FormatInt(u.ID, 10)
-		key := who + "\x00" + b.Key
-		if run := s.newAgents.lookup(key); run != nil {
-			select {
-			case <-run.done:
-			default:
-				// Still running: wait briefly in case it finishes right now.
-				waitCtx, cancel := context.WithTimeout(r.Context(), newAgentCheckWait)
-				select {
-				case <-run.done:
-					cancel()
-				case <-waitCtx.Done():
-					cancel()
-					writeJSON(w, http.StatusOK, map[string]any{"status": "in_progress"})
-					return
-				}
-			}
-			if run.status == http.StatusOK {
-				var out map[string]any
-				if json.Unmarshal(run.body, &out) == nil && out != nil {
-					out["status"] = "found"
-					writeJSON(w, http.StatusOK, out)
-					return
-				}
-			} else if run.status >= 400 && run.status < 500 && run.status != http.StatusConflict {
-				var errBody struct {
-					Error   string         `json:"error"`
-					Message string         `json:"message"`
-					Extra   map[string]any `json:"extra"`
-				}
-				_ = json.Unmarshal(run.body, &errBody)
-				if errBody.Error != "" {
-					res := map[string]any{
-						"status":  "failed",
-						"error":   errBody.Error,
-						"message": errBody.Message,
-					}
-					if errBody.Extra != nil {
-						res["extra"] = errBody.Extra
-					}
-					writeJSON(w, http.StatusOK, res)
-					return
-				}
-			} else if run.status == http.StatusBadGateway && b.Pane == "" {
-				var errBody struct {
-					Extra struct {
-						Pane string `json:"pane"`
-					} `json:"extra"`
-				}
-				if json.Unmarshal(run.body, &errBody) == nil && herdrPaneID.MatchString(errBody.Extra.Pane) {
-					b.Pane = errBody.Extra.Pane
-				}
-			}
-		}
-	}
-
-	// 2. For herdr sessions, search live panes by (pane, dir, kind, since).
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" || (b.Pane == "" && (dir == "" || b.Kind == "")) {
+	who := sess.ID + "\x00" + strconv.FormatInt(u.ID, 10)
+	runKey := who + "\x00" + b.Key
+	run := s.newAgents.lookup(runKey)
+	if run == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
 		return
 	}
-	known := make(map[string]bool, len(b.KnownPanes))
-	for _, p := range b.KnownPanes {
-		if herdrPaneID.MatchString(p) {
-			known[p] = true
+	select {
+	case <-run.done:
+	default:
+		// Still running: wait briefly in case it finishes right now.
+		waitCtx, cancel := context.WithTimeout(r.Context(), newAgentCheckWait)
+		select {
+		case <-run.done:
+			cancel()
+		case <-waitCtx.Done():
+			cancel()
+			writeJSON(w, http.StatusOK, map[string]any{"status": "in_progress"})
+			return
 		}
 	}
-	var startedAt time.Time
-	if b.Since > 0 {
-		startedAt = time.UnixMilli(b.Since)
+
+	// Definite failure recorded for this launch.
+	if run.status >= 400 && run.status < 500 && run.status != http.StatusConflict {
+		s.newAgents.clearUncertainForRun(who, run)
+		var errBody struct {
+			Error   string         `json:"error"`
+			Message string         `json:"message"`
+			Extra   map[string]any `json:"extra"`
+		}
+		_ = json.Unmarshal(run.body, &errBody)
+		if errBody.Error != "" {
+			res := map[string]any{
+				"status":  "failed",
+				"error":   errBody.Error,
+				"message": errBody.Message,
+			}
+			if errBody.Extra != nil {
+				res["extra"] = errBody.Extra
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		return
+	}
+
+	// Completed 200 OK: for herdr launches, verify the created pane is still
+	// present in the current herdr snapshot before returning found.
+	if run.status == http.StatusOK {
+		var out map[string]any
+		if json.Unmarshal(run.body, &out) != nil || out == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+			return
+		}
+		if run.isTmux {
+			s.newAgents.clearUncertainForRun(who, run)
+			out["status"] = "found"
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		paneID, _ := out["pane"].(string)
+		if paneID == "" {
+			paneID = run.pane
+		}
+		socket := s.herdrSocks.get(sess.ID)
+		if paneID == "" || socket == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+			return
+		}
+		snap := s.snapshotForNewAgentCheck(r.Context(), sess, socket)
+		if snap == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+			return
+		}
+		p, exists := findExactHerdrPaneInSnap(snap, paneID)
+		if !exists || p.AgentStatus == herdr.StatusGone {
+			s.newAgents.clearUncertainForRun(who, run)
+			ws, _ := out["workspace"].(string)
+			if ws == "" {
+				ws = run.workspace
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "gone",
+				"workspace": ws,
+				"pane":      paneID,
+			})
+			return
+		}
+		s.newAgents.clearUncertainForRun(who, run)
+		s.herdrSocks.poke(sess.ID)
+		out["status"] = "found"
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	// Uncertain outcome (e.g. 502 unknown): only check the exact pane created
+	// by the server for this launch. If pane creation itself was uncertain
+	// (run.pane == ""), do not guess — return not_found.
+	if run.pane == "" || run.isTmux {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		return
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		return
 	}
 	snap := s.snapshotForNewAgentCheck(r.Context(), sess, socket)
-	bornAt := s.herdrSocks.lineageOf(sess.ID).bornTimes()
-	if p, found := findMatchingHerdrPaneInSnap(snap, bornAt, b.Pane, dir, b.Kind, "", startedAt, known); found {
-		s.herdrSocks.poke(sess.ID)
+	if snap == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		return
+	}
+	p, exists := findExactHerdrPaneInSnap(snap, run.pane)
+	if !exists || p.AgentStatus == herdr.StatusGone {
+		s.newAgents.clearUncertainForRun(who, run)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":    "found",
-			"workspace": p.WorkspaceID,
-			"pane":      p.ID,
+			"status":    "gone",
+			"workspace": run.workspace,
+			"pane":      run.pane,
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+	if !herdrPaneMatchesKind(p, run.kind) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
+		return
+	}
+	s.newAgents.clearUncertainForRun(who, run)
+	s.herdrSocks.poke(sess.ID)
+	ws := p.WorkspaceID
+	if ws == "" {
+		ws = run.workspace
+	}
+	res := map[string]any{
+		"status":    "found",
+		"workspace": ws,
+		"pane":      p.ID,
+	}
+	if run.wtPath != "" {
+		res["worktree_path"] = run.wtPath
+	}
+	if run.wtBranch != "" {
+		res["worktree_branch"] = run.wtBranch
+	}
+	if run.hasPrompt {
+		// Snapshot-confirmed Devin launch never ran devinSendInitialPrompt, so
+		// explicitly inform the frontend to keep the prompt in the draft.
+		res["prompt_sent"] = false
+	}
+	writeJSON(w, http.StatusOK, res)
 }

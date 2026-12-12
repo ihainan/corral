@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
@@ -155,16 +156,42 @@ func (l *Locator) parseClaudeSession(pid, sessionFile string) (st procStat, sid,
 		return st, sid, ps, "", 2
 	}
 	var sf struct {
-		Name string `json:"name"`
+		Name json.RawMessage `json:"name"`
 	}
-	if json.Unmarshal(raw, &sf) == nil {
-		name = sanitizeClaudeSessionName(sf.Name)
+	if json.Unmarshal(raw, &sf) == nil && len(sf.Name) > 0 {
+		var rawName string
+		if json.Unmarshal(sf.Name, &rawName) == nil {
+			name = sanitizeClaudeSessionName(rawName)
+		}
 	}
 	return st, sid, ps, name, 1
 }
 
+// clipUTF8Bytes truncates s to at most maxBytes bytes on a UTF-8 character
+// boundary so no multi-byte rune is split.
+func clipUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		w := utf8.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if i+w > maxBytes {
+			break
+		}
+		end = i + w
+	}
+	return s[:end]
+}
+
 // sanitizeClaudeSessionName trims and removes control characters from Claude
-// Code's sessions/<pid>.json "name" field, clipping to 200 runes.
+// Code's sessions/<pid>.json "name" field, clipping to at most 200 UTF-8 bytes.
 func sanitizeClaudeSessionName(s string) string {
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -175,22 +202,29 @@ func sanitizeClaudeSessionName(s string) string {
 	if s == "" {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) > 200 {
-		s = string(runes[:200])
-	}
-	return s
+	return clipUTF8Bytes(s, 200)
 }
 
 func encodeSingleLineJSONString(s string) string {
 	if s == "" {
 		return ""
 	}
-	b, err := json.Marshal(s)
-	if err != nil || len(b) < 2 {
-		return ""
+	for s != "" {
+		b, err := json.Marshal(s)
+		if err != nil || len(b) < 2 {
+			return ""
+		}
+		enc := string(b[1 : len(b)-1])
+		if len(enc) <= 200 {
+			return enc
+		}
+		_, size := utf8.DecodeLastRuneInString(s)
+		if size <= 0 {
+			return ""
+		}
+		s = s[:len(s)-size]
 	}
-	return string(b[1 : len(b)-1])
+	return ""
 }
 
 // resolveClaudeLog finds the unambiguous log file for a Claude session, using
