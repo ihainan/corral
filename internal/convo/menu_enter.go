@@ -229,6 +229,113 @@ func devinApprovalSubject(ap *DevinApproval) string {
 	return strings.Join(parts, "\n")
 }
 
+var (
+	menuPromptHeaderRe = regexp.MustCompile(`(?i)^(?:` +
+		`(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$` +
+		`|run\s+command\??$` +
+		`|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b` +
+		`|implement\s+this\s+plan\?$` +
+		`|do\s+you\s+trust\b` +
+		`|update\s+available\b` +
+		`|ready\s+to\s+code\?$` +
+		`|exit\s+plan\s+mode\?$` +
+		`|review\s+your\s+answers$` +
+		`|bash\s+command$` +
+		`|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b` +
+		`|web(?:fetch|search)\b` +
+		`|mcp\s+tool\b` +
+		`|tool\s+call\b` +
+		`|command\s+approval\b` +
+		`|allow\s+\S+.*\?$` +
+		`)`)
+)
+
+func isMenuTurnBoundary(l string) bool {
+	if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "⎿ ") {
+		return true
+	}
+	if strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "› ") {
+		return !menuNumberedRowRe.MatchString(l)
+	}
+	return false
+}
+
+// menuPromptSubjectSlice isolates the prompt box / header / command block
+// directly above the menu options (lines[:top]), excluding older terminal
+// scrollback above the prompt's border, rule, turn boundary, or top header so
+// pane widening that reveals earlier output in a fixed-line capture does not
+// look like a changed prompt.
+func menuPromptSubjectSlice(lines []string, top int) []string {
+	if top <= 0 || len(lines) == 0 {
+		return nil
+	}
+	if top > len(lines) {
+		top = len(lines)
+	}
+	bound := 0
+	boxDepth := 0
+	seenContent := false
+	for i := top - 1; i >= 0; i-- {
+		l := lines[i]
+		trimmed := strings.TrimSpace(l)
+		if IsBoxBotLine(l) {
+			boxDepth++
+			continue
+		}
+		if IsBoxTopLine(l) {
+			if boxDepth > 0 {
+				boxDepth--
+				continue
+			}
+			bound = i
+			break
+		}
+		if boxDepth > 0 {
+			continue
+		}
+		indented := strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "\t")
+		if !indented && IsSolidRuleLine(l) {
+			if seenContent {
+				bound = i + 1
+				break
+			}
+			continue
+		}
+		if isMenuTurnBoundary(l) {
+			if seenContent {
+				bound = i + 1
+				break
+			}
+			continue
+		}
+		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+			continue
+		}
+		seenContent = true
+		unboxed := stripBoxBorders(l)
+		clean := strings.TrimSpace(unboxed)
+		if isAskTabBarLine(clean) {
+			bound = i
+			break
+		}
+		leadSpaces := 0
+		for _, r := range unboxed {
+			if r == ' ' {
+				leadSpaces++
+			} else if r == '\t' {
+				leadSpaces += 2
+			} else {
+				break
+			}
+		}
+		if leadSpaces <= 1 && menuPromptHeaderRe.MatchString(clean) {
+			bound = i
+			break
+		}
+	}
+	return lines[bound:top]
+}
+
 func menuSubjectFromLines(lines []string) string {
 	if len(lines) == 0 {
 		return ""
@@ -296,49 +403,12 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		if !ok {
 			return nil, false
 		}
-		return parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, false)
-	}
-	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false); ok {
-		return m, true
-	}
-	if m, ok := parseCursorChoiceMenu(lines); ok {
-		return m, true
-	}
-	if ag == "" {
-		if cxLines, hasCodexFooter, ok := codexMenuLines(lines); ok {
-			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, false); ok {
-				return m, true
-			}
-		}
-		return parseDevin()
-	}
-	return nil, false
-}
-
-// parseChoiceMenuForDigit parses a menu for single-digit replies. It first runs
-// the strict ParseChoiceMenuFor parser (requiring numbering from 1), and only
-// when that fails allows a visible contiguous scrolled slice (e.g. "2. [ ] …",
-// "3. …", "4. …" after option 1 scrolled off-screen on a narrow pane) at the
-// bottom of the screen with a highlighted row, no duplicate numbers, and at
-// least one menu feature (scroll cue, multi-select checkboxes, or menu footer).
-func parseChoiceMenuForDigit(agent, screen string) (*ParsedMenu, bool) {
-	if m, ok := ParseChoiceMenuFor(agent, screen); ok {
-		return m, true
-	}
-	ag := strings.ToLower(strings.TrimSpace(agent))
-	if ag == "devin" {
-		return nil, false
-	}
-	plain := cleanMenuScreen(screen)
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	if ag == "codex" {
-		cxLines, hasCodexFooter, ok := codexMenuLines(lines)
-		if !ok {
-			return nil, false
-		}
 		return parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, true)
 	}
 	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, true); ok {
+		return m, true
+	}
+	if m, ok := parseCursorChoiceMenu(lines); ok {
 		return m, true
 	}
 	if ag == "" {
@@ -347,8 +417,19 @@ func parseChoiceMenuForDigit(agent, screen string) (*ParsedMenu, bool) {
 				return m, true
 			}
 		}
+		return parseDevin()
 	}
 	return nil, false
+}
+
+// parseChoiceMenuForDigit parses a menu for single-digit replies. It delegates
+// to ParseChoiceMenuFor (which already supports scrolled/gapped menus guarded
+// by genuine menu features) while refusing unnumbered Devin menus.
+func parseChoiceMenuForDigit(agent, screen string) (*ParsedMenu, bool) {
+	if strings.EqualFold(strings.TrimSpace(agent), "devin") {
+		return nil, false
+	}
+	return ParseChoiceMenuFor(agent, screen)
 }
 
 func menuLead(l string) int {
@@ -850,6 +931,8 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 	checkboxCount := 0
 	hasChecked := false
 	startNum := 0
+	prevNum := 0
+	hasChatGap := false
 	submitIdx := -1
 	selIdx := -1
 	opts := make([]MenuOption, len(rows))
@@ -877,14 +960,23 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 		if r.num < 1 || r.num > 9 {
 			return nil, false
 		}
+		bareText := menuCheckboxRe.ReplaceAllString(r.text, "")
+		isChatRow := strings.EqualFold(strings.TrimSpace(bareText), "Chat about this")
 		if numCount == 0 {
 			if !allowScrolledSlice && r.num != 1 {
 				return nil, false
 			}
 			startNum = r.num
-		} else if r.num != startNum+numCount {
-			return nil, false
+		} else if r.num != prevNum+1 {
+			// Allow a numbering gap ONLY before a trailing "Chat about this" row
+			// when middle options scrolled out of a narrow AskUserQuestion pane
+			// (matching askScreen.ts hasChatGap).
+			if !(allowScrolledSlice && isChatRow && i == len(rows)-1 && r.num > prevNum+1) {
+				return nil, false
+			}
+			hasChatGap = true
 		}
+		prevNum = r.num
 		numCount++
 		if cm := menuCheckboxRe.FindStringSubmatch(r.text); cm != nil {
 			checkboxCount++
@@ -892,8 +984,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 				hasChecked = true
 			}
 		}
-		bareText := menuCheckboxRe.ReplaceAllString(r.text, "")
-		if !strings.EqualFold(strings.TrimSpace(bareText), "Chat about this") && !semOwnTypeRe.MatchString(strings.TrimSpace(bareText)) {
+		if !isChatRow && !semOwnTypeRe.MatchString(strings.TrimSpace(bareText)) {
 			regularNonOwnCount++
 		}
 		if r.selected {
@@ -932,16 +1023,19 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 	if selIdx < 0 {
 		return nil, false
 	}
-	// When numbering does not start at 1 (scrolled slice fallback), require at
-	// least one genuine menu feature (scroll cue, multi-select checkboxes,
-	// Submit/Next row, or menu footer) so ordinary output ending in "❯ 2. ..."
-	// and "3. ..." is never mistaken for a menu.
+	// When numbering does not start at 1 (scrolled slice) or has a scrolled gap
+	// before "Chat about this", require genuine menu features (scroll cue,
+	// multi-select checkboxes, Submit/Next row, or menu footer) so ordinary
+	// numbered output is never mistaken for a menu.
 	if startNum > 1 && !hasScrollCue && !isCheckboxMenu && !hasFooterCue && submitIdx < 0 {
+		return nil, false
+	}
+	if hasChatGap && !hasScrollCue && !hasFooterCue {
 		return nil, false
 	}
 	subj := ""
 	if top > 0 {
-		subj = menuSubjectFromLines(lines[:top])
+		subj = menuSubjectFromLines(menuPromptSubjectSlice(lines, top))
 	}
 	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj}, true
 }
@@ -1018,7 +1112,7 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 	}
 	subj := ""
 	if top > 0 {
-		subj = menuSubjectFromLines(lines[:top])
+		subj = menuSubjectFromLines(menuPromptSubjectSlice(lines, top))
 	}
 	return &ParsedMenu{Kind: "cursor", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj}, true
 }
@@ -1209,22 +1303,84 @@ func sameWrappedText(a, b string) bool {
 	return false
 }
 
+func samePromptTabAnswered(a, b []PromptTab) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Answered != b[i].Answered {
+			return false
+		}
+	}
+	return true
+}
+
+func menuCheckedStateSame(a, b *ParsedMenu) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	var ac, bc []struct {
+		num     int
+		checked bool
+	}
+	for _, o := range a.Options {
+		if o.Checkbox {
+			ac = append(ac, struct {
+				num     int
+				checked bool
+			}{num: o.Number, checked: o.Checked})
+		}
+	}
+	for _, o := range b.Options {
+		if o.Checkbox {
+			bc = append(bc, struct {
+				num     int
+				checked bool
+			}{num: o.Number, checked: o.Checked})
+		}
+	}
+	if len(ac) == 0 && len(bc) == 0 {
+		return true
+	}
+	if len(ac) != len(bc) {
+		return false
+	}
+	for i := range ac {
+		if ac[i] != bc[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // menuPromptSame verifies that initialScreen and liveScreen show the same
-// prompt subject (command/question/tool/approval body) so a re-read showing
-// a different command with identical option labels ("1. Yes") is refused.
-func menuPromptSame(agent, initialScreen string, initMenu *ParsedMenu, liveScreen string, liveMenu *ParsedMenu) bool {
+// prompt subject (command/question/tool/approval body) and compatible
+// interaction state (checkbox selections and tab answered state, plus full
+// StateHash when moved is false) so a re-read showing a different command or
+// modified multi-select checkboxes is refused.
+func menuPromptSame(agent, initialScreen string, initMenu *ParsedMenu, liveScreen string, liveMenu *ParsedMenu, moved bool) bool {
 	ag := strings.ToLower(strings.TrimSpace(agent))
 	if ag == "" || ag == "claude" {
 		initSem, ok1 := ParseClaudePromptSemantic(initialScreen)
 		liveSem, ok2 := ParseClaudePromptSemantic(liveScreen)
 		if ok1 && ok2 {
-			return initSem.Kind == liveSem.Kind && initSem.ContentHash == liveSem.ContentHash
+			if initSem.Kind != liveSem.Kind || initSem.ContentHash != liveSem.ContentHash {
+				return false
+			}
+			if !moved {
+				return initSem.StateHash == liveSem.StateHash
+			}
+			return slices.Equal(initSem.CheckedSet, liveSem.CheckedSet) &&
+				samePromptTabAnswered(initSem.Tabs, liveSem.Tabs)
 		}
 		if ok1 != ok2 {
 			return false
 		}
 	}
 	if initMenu == nil || liveMenu == nil || initMenu.Kind != liveMenu.Kind {
+		return false
+	}
+	if !menuCheckedStateSame(initMenu, liveMenu) {
 		return false
 	}
 	return sameWrappedText(initMenu.Subject, liveMenu.Subject)
@@ -1488,7 +1644,7 @@ func PressMenuDigitFor(
 	if !liveOK || liveMenu == nil || liveMenu.Selected < 0 || liveMenu.Selected >= len(liveMenu.Options) {
 		return ErrMenuUnreadable
 	}
-	if !menuPromptSame(agent, initialScreen, initMenu, live, liveMenu) {
+	if !menuPromptSame(agent, initialScreen, initMenu, live, liveMenu, false) {
 		return ErrMenuChanged
 	}
 	ag := strings.ToLower(strings.TrimSpace(agent))
@@ -1686,7 +1842,7 @@ func PressMenuEnterFor(
 			if !ok || liveMenu.Selected < 0 || liveMenu.Selected >= len(liveMenu.Options) {
 				return "", ErrMenuUnreadable
 			}
-			if checkPrompt && !menuPromptSame(agent, initialScreen, initMenu, live, liveMenu) {
+			if checkPrompt && !menuPromptSame(agent, initialScreen, initMenu, live, liveMenu, moved) {
 				return "", ErrMenuChanged
 			}
 			sel := liveMenu.Options[liveMenu.Selected].Target

@@ -138,6 +138,10 @@ type PromptSemantic struct {
 	HiddenAbove int `json:"-"`
 	// ScreenCols is the terminal width, taken from the prompt's rules; 0 when unknown.
 	ScreenCols int `json:"-"`
+	// Scrolled reports whether this prompt is a scrolled/partial slice of a
+	// longer menu (options starting >1, numbering gap before "Chat about this",
+	// or header/question scrolled off with scroll cues).
+	Scrolled bool `json:"scrolled,omitempty"`
 }
 
 var (
@@ -368,6 +372,7 @@ type rawPromptRow struct {
 	selected bool
 	isSubmit bool
 	isChat   bool
+	scrolled bool
 }
 
 type promptMenuBlock struct {
@@ -375,9 +380,13 @@ type promptMenuBlock struct {
 	lastLine     int
 	rows         []rawPromptRow
 	selectedIdx  int
+	startNum     int
 	hasCheckbox  bool
 	hasOwnType   bool
 	hasChat      bool
+	hasScrollCue bool
+	hasFooterCue bool
+	hasChatGap   bool
 }
 
 func stripBoxBorders(l string) string {
@@ -487,9 +496,13 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			lbl := strings.TrimSpace(m[4])
 			isChat := strings.EqualFold(lbl, "Chat about this")
 
-			// Verify strictly descending numbering against previously collected numbered row.
+			// Verify strictly descending numbering against previously collected numbered row,
+			// allowing a gap ONLY directly above a trailing "Chat about this" row (when
+			// middle options scrolled out of a narrow AskUserQuestion viewport).
 			if prevNum := firstNumberedRowNum(rows); prevNum > 0 && num != prevNum-1 {
-				return promptMenuBlock{}, false
+				if !(len(rows) == 1 && rows[0].isChat && num < prevNum) {
+					return promptMenuBlock{}, false
+				}
 			}
 			if sel {
 				marked++
@@ -511,6 +524,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 				rawBox:   m[3],
 				selected: sel,
 				isChat:   isChat,
+				scrolled: menuScrolledRowRe.MatchString(l),
 			}}, rows...)
 			if isChat {
 				seenChat = true
@@ -616,6 +630,10 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	regularNonOwnCount := 0
 	cbCount := 0
 	hasChecked := false
+	startNum := 0
+	prevNum := 0
+	hasChatGap := false
+	hasScrollCue := false
 	selIdx := -1
 	hasCheckbox := false
 	hasOwnType := false
@@ -625,6 +643,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		if r.selected {
 			selIdx = i
 		}
+		if r.scrolled {
+			hasScrollCue = true
+		}
 		if r.isSubmit {
 			if submitIdx >= 0 || numCount < 2 {
 				return promptMenuBlock{}, false
@@ -632,10 +653,16 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			submitIdx = i
 			continue
 		}
-		numCount++
-		if r.num != numCount {
-			return promptMenuBlock{}, false
+		if numCount == 0 {
+			startNum = r.num
+		} else if r.num != prevNum+1 {
+			if !(r.isChat && i == len(rows)-1 && r.num > prevNum+1) {
+				return promptMenuBlock{}, false
+			}
+			hasChatGap = true
 		}
+		prevNum = r.num
+		numCount++
 		if r.checkbox {
 			cbCount++
 			if r.checked {
@@ -658,15 +685,27 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	// actually a multi-select prompt (not a single-select menu whose literal
 	// option text happens to begin with "[ ] ").
 	hasSpaceToggle := false
+	hasFooterCue := false
 	for k := lastLine + 1; k < len(lines) && k <= lastLine+8; k++ {
-		if strings.Contains(strings.ToLower(stripBoxBorders(lines[k])), "space to toggle") {
+		clean := stripBoxBorders(lines[k])
+		if IsScrollHint(clean) {
+			hasScrollCue = true
+		}
+		if strings.Contains(strings.ToLower(clean), "space to toggle") {
 			hasSpaceToggle = true
-			break
+			hasFooterCue = true
+		}
+		if semHintLineRe.MatchString(clean) || IsAskKeyHintLine(clean) || menuKeyHintRe.MatchString(clean) {
+			hasFooterCue = true
 		}
 	}
 	hasAskTabAbove := false
 	for k := firstOptLine - 1; k >= floor && firstOptLine-k <= 20; k-- {
-		if isAskTabBarLine(stripBoxBorders(lines[k])) {
+		clean := stripBoxBorders(lines[k])
+		if firstOptLine-k <= 4 && IsScrollHint(clean) {
+			hasScrollCue = true
+		}
+		if isAskTabBarLine(clean) {
 			hasAskTabAbove = true
 			break
 		}
@@ -689,14 +728,27 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	if submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected {
 		return promptMenuBlock{}, false
 	}
+	// Require scroll cues or genuine menu features when numbering does not start
+	// at 1 or has a gap before "Chat about this" (parity with askScreen.ts and
+	// menu_enter.go).
+	if startNum > 1 && !hasScrollCue && !hasCheckbox && !hasFooterCue && submitIdx < 0 {
+		return promptMenuBlock{}, false
+	}
+	if hasChatGap && !hasScrollCue && !hasFooterCue {
+		return promptMenuBlock{}, false
+	}
 	return promptMenuBlock{
 		firstOptLine: firstOptLine,
 		lastLine:     lastLine,
 		rows:         rows,
 		selectedIdx:  selIdx,
+		startNum:     startNum,
 		hasCheckbox:  hasCheckbox,
 		hasOwnType:   hasOwnType,
 		hasChat:      hasChat,
+		hasScrollCue: hasScrollCue,
+		hasFooterCue: hasFooterCue,
+		hasChatGap:   hasChatGap,
 	}, true
 }
 
@@ -1243,8 +1295,22 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 		if tabIdx >= 0 {
 			qStart = tabIdx + 1
 		}
+		// On a scrolled menu whose first visible option is >1 and whose tab bar
+		// scrolled off, deeply indented lines directly above the first option are
+		// leftover description rows of the scrolled-off option (startNum-1), not
+		// question text.
+		skipIndentedDesc := -1
+		if blk.startNum > 1 && tabIdx < 0 && blk.firstOptLine >= 0 && blk.firstOptLine < len(workLines) {
+			optLine := stripBoxBorders(workLines[blk.firstOptLine])
+			if idx := strings.Index(optLine, strconv.Itoa(blk.startNum)+"."); idx >= 0 {
+				skipIndentedDesc = len([]rune(optLine[:idx])) + 2
+			}
+		}
 		var qLines, qRows []string
 		for _, l := range cleanHeader[qStart:] {
+			if skipIndentedDesc > 0 && len(qLines) == 0 && menuLead(l) >= skipIndentedDesc {
+				continue
+			}
 			if strings.TrimSpace(l) == "│" && len(qRows) > 0 {
 				qRows = append(qRows, l) // (a blank row between paragraphs)
 				continue
@@ -1269,9 +1335,14 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			qRows = qRows[:len(qRows)-1]
 		}
 		question := joinSmartWrapped(qLines)
-		// Require at least a question or a tab bar so random lists don't match.
+		scrolled := blk.startNum > 1 || blk.hasChatGap || (blk.hasScrollCue && question == "" && len(tabs) == 0)
+		// Require at least a question or a tab bar so random lists don't match,
+		// EXCEPT on scrolled partial AskUserQuestion screens where header and
+		// question scrolled off the top (guarded by scroll cues + Ask menu features).
 		if question == "" && len(tabs) == 0 {
-			return nil, false
+			if !(blk.hasScrollCue && (blk.hasChat || blk.hasOwnType || blk.hasCheckbox || blk.hasFooterCue)) {
+				return nil, false
+			}
 		}
 		opts, checked := buildPromptOptions(blk, true, beside)
 		return &PromptSemantic{
@@ -1284,6 +1355,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			QuestionLines:      qLines,
 			QuestionScreenRows: qRows,
 			ScreenCols:         promptScreenCols(rawLines[max(0, headerStart-2) : headerStart+1]),
+			Scrolled:           scrolled,
 			Options:            opts,
 			SelectedIndex:      blk.selectedIdx,
 			CheckedSet:         checked,

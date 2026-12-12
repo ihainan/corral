@@ -1832,7 +1832,11 @@ func askPromptMatchesToolQuestions(qs []askToolQuestion, sem *PromptSemantic) bo
 		// questions, and the choices under it must be that same question's: a page
 		// showing question 2's text over question 1's options is not this prompt.
 		for _, q := range qs {
-			if askQuestionShown(sem, q.Question) && askOptionsShown(sem, q.Options) {
+			qOK := askQuestionShown(sem, q.Question)
+			if !qOK && sem.Scrolled && strings.TrimSpace(sem.Question) == "" && len(sem.QuestionLines) == 0 && len(askAgentOptions(sem.Options)) >= 2 {
+				qOK = true
+			}
+			if qOK && askOptionsShown(sem, q.Options) {
 				return true
 			}
 		}
@@ -2046,8 +2050,21 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 		return true
 	}
 	got := askAgentOptions(sem.Options)
+	wantSlice := want
 	if len(got) != len(want) {
-		return false
+		if !sem.Scrolled || len(got) == 0 || len(got) > len(want) {
+			return false
+		}
+		startNum := got[0].Number
+		if startNum < 1 || startNum-1+len(got) > len(want) {
+			return false
+		}
+		for i, o := range got {
+			if o.Number != startNum+i {
+				return false
+			}
+		}
+		wantSlice = want[startNum-1 : startNum-1+len(got)]
 	}
 	withRows := true
 	widest := 0
@@ -2061,8 +2078,8 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 		}
 	}
 	if !withRows {
-		for i := range want {
-			if !askRowsMatch([]string{got[i].Label}, want[i].Label) {
+		for i := range wantSlice {
+			if !askRowsMatch([]string{got[i].Label}, wantSlice[i].Label) {
 				return false
 			}
 		}
@@ -2076,7 +2093,7 @@ func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 	}
 	for limit := max(widest, 2); limit <= top; limit++ {
 		for _, rule := range wrapKindText.rules(sem.claudeVersion) {
-			if askOptionsDrawnAt(got, want, limit, rule) {
+			if askOptionsDrawnAt(got, wantSlice, limit, rule) {
 				return true
 			}
 		}

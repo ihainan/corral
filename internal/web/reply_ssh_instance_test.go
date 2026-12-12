@@ -827,3 +827,189 @@ func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
 		t.Fatalf("semantic digit match keys = %v, want [1]", gotKeys)
 	}
 }
+
+func TestCustomTmuxSocketFinalInstanceVerification(t *testing.T) {
+	// Review3 #1: Custom tmux socket sessions must verify the pending tool_use
+	// instance right before final key submission — either via corrald sem: (when
+	// corrald supports custom tmux sockets + sem:) OR via SSH fallback with
+	// VerifyFinalScreen (never dropping VerifyFinalScreen by handing reply: to corrald).
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────",
+		"Bash command",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	log1 := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sock_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	log2 := log1 +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sock_1","content":"/work"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sock_2","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+
+	// 1. Modern corrald with FeatureTmuxCustomSocket + FeatureReplySemanticGate + FeatureReplyMenuVerify:
+	//    custom tmux socket routes via sem: (carrying bound instance ID) on corrald.
+	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, log1)
+	fSem.env.sess.SetTmuxIdentity("$0", "99", "/tmp/tmux-1000/custom")
+	dig, instID, _ := fSem.readScreen(t)
+	if instID != "toolu_sock_1" {
+		t.Fatalf("custom socket screen instance_id = %q, want toolu_sock_1", instID)
+	}
+	p := fSem.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = instID
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := fSem.call("reply", p)
+	if st != http.StatusOK {
+		t.Fatalf("custom socket sem reply = (%d, %+v), want 200 OK", st, resp)
+	}
+	if fSem.paneSendCalls.Load() != 1 || fSem.sshSendCalls.Load() != 0 {
+		t.Fatalf("custom socket sem calls: paneSend=%d sshSend=%d, want 1 and 0", fSem.paneSendCalls.Load(), fSem.sshSendCalls.Load())
+	}
+	fSem.mu.Lock()
+	gotGate := fSem.lastPaneSend.Gate
+	gotSock := fSem.lastPaneSend.TmuxSocket
+	fSem.mu.Unlock()
+	if !strings.HasPrefix(gotGate, "sem:") || gotSock != "/tmp/tmux-1000/custom" {
+		t.Fatalf("custom socket sem params: gate=%q sock=%q", gotGate, gotSock)
+	}
+
+	// 2. Custom tmux socket with a corrald that supports FeatureTmuxCustomSocket
+	//    but NOT FeatureReplySemanticGate: gateway falls back to reply: with
+	//    VerifyFinalScreen and MUST route to SSH fallback (not corrald) so
+	//    toolu_sock_1 -> toolu_sock_2 swap on final read is refused!
+	noSemFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != proto.FeatureReplySemanticGate && feat != proto.FeatureReplySemanticGateClipped {
+			noSemFeatures = append(noSemFeatures, feat)
+		}
+	}
+	fNoSem := newSSHFallbackReplyFixtureWithFeatures(t, true, noSemFeatures, pwdScreen, log1)
+	fNoSem.env.sess.SetTmuxIdentity("$0", "99", "/tmp/tmux-1000/custom")
+	dig2, instID2, _ := fNoSem.readScreen(t)
+	if instID2 != "toolu_sock_1" {
+		t.Fatalf("custom socket fallback instance_id = %q, want toolu_sock_1", instID2)
+	}
+	var logCalls atomic.Int32
+	fNoSem.mu.Lock()
+	fNoSem.logFn = func() string {
+		// Initial fallback checks see toolu_sock_1; final VerifyFinalScreen sees toolu_sock_2.
+		if logCalls.Add(1) <= 2 {
+			return log1
+		}
+		return log2
+	}
+	fNoSem.mu.Unlock()
+	p2 := fNoSem.basePayload()
+	p2["digest"] = dig2
+	p2["instance_id"] = instID2
+	p2["keys"] = []string{"1"}
+	p2["choice"] = "Yes"
+	st2, resp2 := fNoSem.call("reply", p2)
+	if st2 != http.StatusConflict || resp2["error"] != "instance_changed" {
+		t.Fatalf("custom socket swapped instance reply = (%d, %+v), want (409, instance_changed)", st2, resp2)
+	}
+	if fNoSem.paneSendCalls.Load() != 0 || fNoSem.sshSendCalls.Load() != 0 {
+		t.Fatalf("custom socket swapped instance must not send keys: paneSend=%d sshSend=%d", fNoSem.paneSendCalls.Load(), fNoSem.sshSendCalls.Load())
+	}
+}
+
+func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
+	// Review3 #3: Gateway upgraded ahead of host corrald (daemon lacks
+	// FeatureReplyMenuVerify).
+	oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != proto.FeatureReplyMenuVerify {
+			oldFeatures = append(oldFeatures, feat)
+		}
+	}
+
+	// 1. agy tmux single-digit reply (areply:) against old corrald MUST NOT go
+	//    to old corrald (which skips PressMenuDigitFor final re-read); it runs
+	//    the gateway's verified SSH fallback and refuses if the menu changed.
+	agyScreenA := strings.Join([]string{
+		"────────────────────────────────────────",
+		"Run this command?",
+		"  echo alpha",
+		"❯ 1. Yes, run command",
+		"  2. No, cancel",
+		"esc to cancel",
+	}, "\n")
+	agyScreenB := strings.Replace(agyScreenA, "echo alpha", "echo beta", 1)
+	_, agyDig, _ := screenOf([]byte(agyScreenA))
+
+	runAgyDigit := func(t *testing.T, features []string, liveScreen string) (*sshFallbackReplyFixture, error) {
+		t.Helper()
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, features, agyScreenA, "")
+		f.mu.Lock()
+		f.liveScreenFn = func() string { return liveScreen }
+		f.mu.Unlock()
+		_, err := f.env.srv.runGated(context.Background(), f.env.sess, gatedReq{
+			Gate:          "areply:" + agyDig,
+			Mode:          "tmux",
+			Session:       "s1",
+			Pane:          "%0",
+			Keys:          []string{"1"},
+			Agent:         "agy",
+			MenuWant:      "1. Yes, run command",
+			InitialScreen: agyScreenA,
+			What:          "reply",
+		})
+		return f, err
+	}
+
+	// 1a. Old corrald + unchanged screen -> verified SSH fallback runs (paneSend=0, sshSend=1).
+	fOldOK, err := runAgyDigit(t, oldFeatures, agyScreenA)
+	if err != nil {
+		t.Fatalf("old corrald agy digit unchanged err = %v, want nil via SSH fallback", err)
+	}
+	if fOldOK.paneSendCalls.Load() != 0 || fOldOK.sshSendCalls.Load() != 1 {
+		t.Fatalf("old corrald agy digit calls: paneSend=%d sshSend=%d, want 0 and 1", fOldOK.paneSendCalls.Load(), fOldOK.sshSendCalls.Load())
+	}
+
+	// 1b. Old corrald + changed command on final re-read -> SSH fallback catches
+	//     prompt change and refuses without sending any key.
+	fOldChanged, err := runAgyDigit(t, oldFeatures, agyScreenB)
+	if err == nil {
+		t.Fatal("old corrald agy digit with changed command must fail, got nil")
+	}
+	if fOldChanged.paneSendCalls.Load() != 0 || fOldChanged.sshSendCalls.Load() != 0 {
+		t.Fatalf("old corrald agy digit changed must not send: paneSend=%d sshSend=%d", fOldChanged.paneSendCalls.Load(), fOldChanged.sshSendCalls.Load())
+	}
+
+	// 1c. New corrald (advertises FeatureReplyMenuVerify) -> routes directly to corrald.
+	fNewOK, err := runAgyDigit(t, proto.DefaultFeatures(), agyScreenA)
+	if err != nil {
+		t.Fatalf("new corrald agy digit err = %v, want nil", err)
+	}
+	if fNewOK.paneSendCalls.Load() != 1 || fNewOK.sshSendCalls.Load() != 0 {
+		t.Fatalf("new corrald agy digit calls: paneSend=%d sshSend=%d, want 1 and 0", fNewOK.paneSendCalls.Load(), fNewOK.sshSendCalls.Load())
+	}
+
+	// 2. Claude semantic single-digit reply against old corrald (lacks
+	//    FeatureReplyMenuVerify) MUST fall back to verified SSH path (not sem:
+	//    to old corrald which skips pre-toggle re-read).
+	approvalBytes, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "claude-approval-2.1.334.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalScreen := string(approvalBytes)
+	pendingLog := `{"type":"assistant","version":"2.1.334","cwd":"/work/proj","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_old_sem_digit","name":"Bash","input":{"command":"touch approved-2.txt && ls -l approved-2.txt"}}]}}` + "\n"
+	fOldSem := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, approvalScreen, pendingLog)
+	dig, instID, _ := fOldSem.readScreen(t)
+	p := fOldSem.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = instID
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := fOldSem.call("reply", p)
+	if st != http.StatusOK {
+		t.Fatalf("old corrald claude digit reply = (%d, %+v), want 200 OK via verified SSH", st, resp)
+	}
+	if fOldSem.paneSendCalls.Load() != 0 || fOldSem.sshSendCalls.Load() != 1 {
+		t.Fatalf("old corrald claude digit calls: paneSend=%d sshSend=%d, want 0 and 1", fOldSem.paneSendCalls.Load(), fOldSem.sshSendCalls.Load())
+	}
+}

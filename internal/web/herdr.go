@@ -2430,6 +2430,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 	// tool_use in the session log when available (prevents pane output spoofing).
 	// On the unbound herdr entry (no instance_id), clipped approval screens
 	// cannot confirm the full command safely and must be refused fail-closed.
+	var initialClaudeInstID, initialClaudeLogPath string
 	if !agyPane && !devinPane && (agentKind == "claude" || agentKind == "") {
 		if liveSem, parsed := convo.ParseClaudePromptSemantic(fullShown); parsed {
 			isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
@@ -2443,13 +2444,18 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			if agentKind == "claude" && strings.TrimSpace(liveSem.AgentType) == "" {
 				if logPath := s.claudeLogPathForPane(sess.ID, hp); logPath != "" {
 					if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-						if m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem); mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem)) {
+						m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem)
+						if mismatch || (m.Status == convo.InstanceOK && !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem)) {
 							recordRefusal("pre_submit", "prompt_content_mismatch", 0, []byte(fullShown))
 							writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
 								"detail":     "prompt_content_mismatch",
 								"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
 							})
 							return
+						}
+						if m.Status == convo.InstanceOK && m.ID != "" {
+							initialClaudeInstID = m.ID
+							initialClaudeLogPath = logPath
 						}
 					}
 				}
@@ -2475,6 +2481,31 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	}
 	roundBeforePress := s.paneRound(sess.ID, pane)
+	errHerdrAlertGone := errors.New("herdr alert gone")
+	// verifyFinalHerdrInstance re-verifies the bound notification instance (via
+	// still, which checks alert currency, herdr snapshot state_change_seq, and
+	// Claude pending tool_use ID) or the initially-seen Claude tool_use ID on
+	// the final live screen right before pressing Enter or a digit key.
+	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull string) error {
+		if still != nil && !still(pctx, reReader, afterFull) {
+			return errHerdrAlertGone
+		}
+		if still == nil && initialClaudeInstID != "" && initialClaudeLogPath != "" {
+			afterSem, parsed := convo.ParseClaudePromptSemantic(afterFull)
+			if !parsed {
+				return convo.ErrMenuUnreadable
+			}
+			raw, ok := s.readClaudeLogTailForAlert(pctx, sess, initialClaudeLogPath)
+			if !ok {
+				return convo.ErrMenuUnreadable
+			}
+			chk := convo.VerifyClaudeToolUsePending(raw, initialClaudeInstID, afterSem.Kind, afterSem.ToolName)
+			if !chk.OK() || !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, afterSem) {
+				return convo.ErrMenuChanged
+			}
+		}
+		return nil
+	}
 	if text != "" {
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if keysHasEnter(keys) {
@@ -2482,7 +2513,7 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		// convo.PressMenuEnterFor verifier (never allowing an empty target):
 		// send arrow keys first (if any), pause briefly for repaint, dial the
 		// Enter connection BEFORE the final check, re-read the live screen, and
-		// verify highlighted name + scope match menuWant before pressing Enter.
+		// verify highlighted name + scope + instance match before pressing Enter.
 		moved := len(keys) > 1
 		if moved {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
@@ -2523,6 +2554,13 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 						}
 						return "", convo.ErrMenuUnreadable
 					}
+					if verr := verifyFinalHerdrInstance(pctx, reReader, afterFull); verr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", verr
+					}
 					return afterFull, nil
 				},
 				func(pctx context.Context) error {
@@ -2536,6 +2574,18 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 			)
 			if moved && enterTyper != nil {
 				enterTyper.Close()
+			}
+			if errors.Is(err, errHerdrAlertGone) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				sentN := 0
+				if moved {
+					sentN = len(keys) - 1
+				}
+				recordRefusal("before_enter", "alert_gone", sentN, []byte(fullShown))
+				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+				return
 			}
 			if errors.Is(err, convo.ErrMenuUnreadable) {
 				if devinPane {
@@ -2564,8 +2614,8 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 		}
 	} else if convo.IsMenuDigitKeys(keys) {
 		// Re-read the live screen right before pressing a single digit key and
-		// verify the prompt subject, cursor state, and printed digit option
-		// still match fullShown/menuWant.
+		// verify the prompt subject, cursor state, pending instance, and printed
+		// digit option still match fullShown/menuWant.
 		err = convo.PressMenuDigitFor(
 			ctx,
 			agentKind,
@@ -2582,12 +2632,23 @@ func (s *Server) replyToPaneWithCheck(w http.ResponseWriter, r *http.Request, se
 				if rerr != nil {
 					return "", convo.ErrMenuUnreadable
 				}
+				if verr := verifyFinalHerdrInstance(pctx, reReader, afterFull); verr != nil {
+					return "", verr
+				}
 				return afterFull, nil
 			},
 			func(pctx context.Context) error {
 				return typer.SendKeys(pctx, pane, keys)
 			},
 		)
+		if errors.Is(err, errHerdrAlertGone) {
+			if devinPane {
+				s.devinPressed(sess, pane)
+			}
+			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
+			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
 		if errors.Is(err, convo.ErrMenuUnreadable) {
 			if devinPane {
 				s.devinPressed(sess, pane)

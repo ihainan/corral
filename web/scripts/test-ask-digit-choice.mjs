@@ -406,4 +406,67 @@ const buildEnv = () => {
   assert.equal(replies[0].choice, 'Yes, implement this plan Switch to Default and start coding.')
 }
 
+// 7. Review3 #6: Claude Code narrow-pane plan options with wrapped label lines
+//    join continuation lines and send the complete option label as choice.
+{
+  const narrowClaudePlan = [
+    'Ready to code?',
+    '',
+    'Would you like to proceed?',
+    '❯ 1. Yes, clear context and',
+    '     auto-accept edits',
+    '  2. Yes, auto-accept edits',
+    '  3. Yes, manually approve edits',
+    '  4. Tell Claude what to',
+    '     change',
+    '',
+    'ctrl+g to edit in Vim · /work/demo/plan.md',
+  ].join('\n')
+  const shown = readAskScreen(narrowClaudePlan)
+  assert.equal(shown.kind, 'plan', 'wrapped Claude plan must parse as plan')
+  assert.equal(shown.options.length, 4)
+  assert.equal(shown.options[0].label, 'Yes, clear context and auto-accept edits')
+  assert.equal(shown.options[3].label, 'Tell Claude what to change')
+
+  const { PlanPanel, Choices, resetHooks } = buildEnv()
+  resetHooks()
+  const replies = []
+  const target = {
+    key: 'claude-plan-wrap',
+    agent: 'claude',
+    screen: async () => ({ text: 'Working...\n', digest: 'd-after' }),
+    reply: async (body) => {
+      replies.push(body)
+    },
+  }
+  const now = { text: narrowClaudePlan, digest: 'd-claude-wrap-1', instance_id: 'toolu_plan_wrap' }
+  let pendingRun = null
+  const drive = (fn) => {
+    pendingRun = fn(now)
+  }
+  const tree = PlanPanel({
+    call: { id: 'p-claude-wrap', name: 'ExitPlanMode', plan: '1. Update handler' },
+    shown,
+    digest: now.digest,
+    target,
+    drive,
+    busy: false,
+    onScreen: () => {},
+    alive: () => true,
+  })
+  const choicesEl = findAll(tree, (el) => el.type === Choices)[0]
+  assert.ok(choicesEl, 'PlanPanel must render Choices for wrapped Claude plan')
+  const renderedChoices = Choices(choicesEl.props)
+  const buttons = findAll(renderedChoices, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+  // Option 4 ("Tell Claude what to change") is filtered out of Choices even when wrapped.
+  assert.equal(buttons.length, 3, 'wrapped "Tell Claude what to change" must be filtered out of Choices')
+  buttons[0].props.onClick()
+  assert.ok(pendingRun, 'clicking wrapped Claude PlanPanel option 1 must invoke drive')
+  await pendingRun
+  assert.equal(replies.length, 1)
+  assert.deepEqual(replies[0].keys, ['1'])
+  assert.equal(replies[0].choice, 'Yes, clear context and auto-accept edits')
+  assert.equal(replies[0].instance_id, 'toolu_plan_wrap')
+}
+
 console.log('ask digit choice tests: all passed')

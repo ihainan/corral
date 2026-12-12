@@ -96,11 +96,24 @@ func (s *Server) corraldSupportsSemanticGateFor(sess *term.Session, clipped bool
 			return false
 		}
 		bound := tmuxTargetOf(sess)
-		if !isDefaultTmuxSocketPath(bound.SocketPath) {
+		customSock := (bound.SocketPath != "" && !isDefaultTmuxSocketPath(bound.SocketPath)) || sess.CurrentTmuxSocket() != ""
+		if customSock && !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
 			return false
 		}
 	}
 	return true
+}
+
+func (s *Server) corraldHasPaneAnswerFeature(sess *term.Session, feature string) bool {
+	if s == nil || sess == nil || sess.HostID <= 0 {
+		return false
+	}
+	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
+	if !ok || cl == nil || cl.Closed() {
+		return false
+	}
+	hello := cl.LastHello()
+	return hello != nil && hello.HasFeature(feature)
 }
 
 func gatedCapName(gate string) string {
@@ -455,11 +468,12 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		return out, err
 	}
 
-	// VerifyFinalScreen alone does not pick the route: it guards the SSH
-	// fallback whenever that runs; hosts whose corrald can take the reply keep
-	// their corrald path. ForceSSH is set when this host's corrald cannot
-	// parse the (clipped) prompt the same way.
-	if !strings.HasPrefix(req.Gate, "sem:") && req.ForceSSH {
+	// Whenever the caller requires SSH fallback (ForceSSH) or prepared a
+	// gateway-side final-screen instance verifier (VerifyFinalScreen) on a
+	// non-sem: gate (e.g. Claude fallback reply when sem: was unavailable or
+	// custom-socket corrald lacks sem:), NEVER drop VerifyFinalScreen by
+	// handing the reply: gate to corrald; run sshFallback() instead.
+	if !strings.HasPrefix(req.Gate, "sem:") && (req.ForceSSH || req.VerifyFinalScreen != nil) {
 		return sshFallback()
 	}
 
@@ -486,6 +500,23 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		hello := cl.LastHello()
 		if hello == nil || !hello.HasFeature(proto.FeatureReplySemanticGate) {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
+		if convo.IsMenuDigitKeys(req.Keys) && !hello.HasFeature(proto.FeatureReplyMenuVerify) {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
+	}
+
+	// Protocol compatibility: older corrald daemons that do not advertise
+	// FeatureReplyMenuVerify skip the final live re-read for single-digit menu
+	// replies and do not verify prompt subject, multi-select checkbox state, or
+	// scrolled/gapped Claude menus before Enter. Fall back to the gateway's
+	// fully verified SSH path (which runs convo.PressMenuDigitFor /
+	// convo.PressMenuEnterFor with atomic host gating) rather than skipping
+	// those checks.
+	if lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
+			return sshFallback()
 		}
 	}
 
