@@ -540,11 +540,14 @@ rec() { # pid start fg procstart sid log agent [via]
     codex) codex_ep "$1";;
     esac
   fi
+  _sn_line=
+  [ -n "$_rec_sname" ] && _sn_line="sname=$_rec_sname$nl"
   if [ "$mode" = tmux_all ]; then
-    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\nprocstatus=%s\nwaitingfor=%s\nlogstate=%s\n%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_rec_pst" "$_rec_pwf" "$_rec_lst" "$env"
-    _rec_pst= _rec_pwf= _rec_lst=
+    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\nprocstatus=%s\nwaitingfor=%s\nlogstate=%s\n%s%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_rec_pst" "$_rec_pwf" "$_rec_lst" "$_sn_line" "$env"
+    _rec_sname= _rec_pst= _rec_pwf= _rec_lst=
   else
-    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$env"
+    printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_sn_line" "$env"
+    _rec_sname=
   fi
 }
 # (A file's lines joined by $2, as tr would put it in place of each
@@ -595,6 +598,30 @@ json_after() {
 json_str() {
   json_after "$1"; [ -n "$r" ] || return 0
   case $r in '"'*) r=${r#\"}; case $r in *'"'*) v=${r%%\"*};; esac;; esac
+}
+json_str_esc() {
+  json_after "$1"; [ -n "$r" ] || return 0
+  case $r in '"'*) r=${r#\"};; *) return 0;; esac
+  v=
+  while :; do
+    case $r in
+    *'"'*)
+      _jsh=${r%%\"*}
+      _jst=${r#*\"}
+      _jsb=$_jsh _jso=0
+      while :; do
+        case $_jsb in *\\) _jsb=${_jsb%\\}; _jso=$((1 - _jso));; *) break;; esac
+      done
+      if [ "$_jso" = 1 ]; then
+        v=$v$_jsh\"
+        r=$_jst
+      else
+        v=$v$_jsh
+        break
+      fi ;;
+    *) v=; break ;;
+    esac
+  done
 }
 json_num() {
   json_after "$1"; [ -n "$r" ] || return 0
@@ -661,7 +688,8 @@ emit_claude() { # pid sessionfile cfgdir
     done
   fi
   _seen_claude="$_seen_claude $_ecpid"
-  _rec_pst= _rec_pwf=
+  _rec_sname= _rec_pst= _rec_pwf=
+  json_str_esc name; _rec_sname=$v
   if [ "$mode" = tmux_all ]; then
     json_str status; _rec_pst=$v
     json_str waitingFor; _rec_pwf=$v
@@ -1157,13 +1185,14 @@ exit 0`
 }
 
 type convoProc struct {
-	pid, start int64
-	fg         bool  // in front on its terminal: what is typed there reaches it
-	started    int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
-	wrote      int64 // when its log was last written, unix milliseconds (0: not known)
-	wroteTold  bool  // wrote is its last record's time (not the file's)
-	sid, log   string
-	agent      string // "claude" (Claude Code), "codex", "opencode", "agy", "devin" or "pi"
+	pid, start  int64
+	fg          bool  // in front on its terminal: what is typed there reaches it
+	started     int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
+	wrote       int64 // when its log was last written, unix milliseconds (0: not known)
+	wroteTold   bool  // wrote is its last record's time (not the file's)
+	sid, log    string
+	sessionName string // (Claude Code) sessions/<pid>.json "name" (SendMessage peer name)
+	agent       string // "claude" (Claude Code), "codex", "opencode", "agy", "devin" or "pi"
 	// ocService: an OpenCode 2's, whose database its background service
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
@@ -1478,6 +1507,10 @@ func parseConvoLocate(out string) (l convoLocated) {
 				}
 			case "sid":
 				p.sid = v
+			case "sname":
+				if v != "" {
+					p.sessionName = sanitizeClaudeSessionName(unescapeJSON(v))
+				}
 			case "log":
 				p.log = v
 			case "logmtime":
@@ -3156,13 +3189,14 @@ const (
 // in it (its pid and start time) and its session, so the browser can tell
 // whether what it shows, and what it would act on, is still that.
 type convoBind struct {
-	Pane       string `json:"pane"`
-	TerminalID string `json:"terminal_id,omitempty"` // (herdr: terminal instance id of the pane)
-	PID        int64  `json:"pid"`
-	Start      int64  `json:"start"`
-	Session    string `json:"session"`
-	Agent      string `json:"agent"`           // "claude" or "codex"
-	Title      string `json:"title,omitempty"` // (tmux: the pane's title)
+	Pane        string `json:"pane"`
+	TerminalID  string `json:"terminal_id,omitempty"` // (herdr: terminal instance id of the pane)
+	PID         int64  `json:"pid"`
+	Start       int64  `json:"start"`
+	Session     string `json:"session"`
+	SessionName string `json:"session_name,omitempty"` // (Claude Code) sessions/<pid>.json "name" (SendMessage name)
+	Agent       string `json:"agent"`                  // "claude" or "codex"
+	Title       string `json:"title,omitempty"`        // (tmux: the pane's title)
 	// Via: the host the process's requests go to, where it is not the
 	// model maker's own ("sub2api.example.com"); absent where it is, and
 	// for an agent whose endpoint is not read (OpenCode's). Auth: how it
@@ -4621,6 +4655,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		st.bind = nil
 		if p != nil {
 			b := &convoBind{PID: p.pid, Start: p.start, Session: p.sid, Agent: p.agent, Pane: p.herdrPane, Via: p.ep, Auth: p.auth, ac: p.ac}
+			if p.agent == "claude" && p.sessionName != "" {
+				b.SessionName = p.sessionName
+			}
 			if sess.CurrentPersistence() == "herdr" && p.herdrPane != "" {
 				if hp, ok := s.herdrSocks.paneDetail(sess.ID, p.herdrPane); ok {
 					b.TerminalID = hp.TerminalID
@@ -5268,7 +5305,11 @@ func convoProcStatus(c *sftplite.Client, st *convoState) string {
 	if err != nil {
 		return ""
 	}
-	return procStatusOf(b, st.bind)
+	status, sname, matched := procSessionInfoOf(b, st.bind)
+	if matched && (st.bind.Agent == "" || st.bind.Agent == "claude") {
+		st.bind.SessionName = sname
+	}
+	return status
 }
 
 // convoFreshStatus is convoProcStatus for a Claude Code with no log yet (a
@@ -5378,7 +5419,11 @@ func (s *Server) convoFreshStatusInteractive(ctx context.Context, sess *term.Ses
 		s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 		return ""
 	}
-	return procStatusOf(res.Out, b)
+	status, sname, matched := procSessionInfoOf(res.Out, b)
+	if matched && (b.Agent == "" || b.Agent == "claude") {
+		b.SessionName = sname
+	}
+	return status
 }
 
 func freshStatusCommand(pid int64) string {
@@ -5424,37 +5469,68 @@ func runningSigOf(items []convo.Running) string {
 	return strings.Join(ids, ",")
 }
 
+// sanitizeClaudeSessionName trims and strips control characters from Claude
+// Code's sessions/<pid>.json "name" field, clipping to 200 runes.
+func sanitizeClaudeSessionName(s string) string {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s))
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > 200 {
+		s = string(runes[:200])
+	}
+	return s
+}
+
 // procStatusOf: what the session file b says, if it is of the process and
 // session bound (another's under a reused pid says nothing).
 func procStatusOf(b []byte, bind *convoBind) string {
+	status, _, _ := procSessionInfoOf(b, bind)
+	return status
+}
+
+// procSessionInfoOf parses status and Claude Code's optional session message
+// name from sessions/<pid>.json when it matches bind.Session and bind.Start.
+func procSessionInfoOf(b []byte, bind *convoBind) (status, sessionName string, matched bool) {
+	if bind == nil {
+		return "", "", false
+	}
 	var f struct {
 		Status     string          `json:"status"`
 		WaitingFor string          `json:"waitingFor"`
 		SessionID  string          `json:"sessionId"`
 		ProcStart  json.RawMessage `json:"procStart"`
+		Name       string          `json:"name"`
 	}
 	if json.Unmarshal(b, &f) != nil || f.SessionID != bind.Session || strings.Trim(string(f.ProcStart), `"`) != strconv.FormatInt(bind.Start, 10) {
-		return ""
+		return "", "", false
 	}
+	sessionName = sanitizeClaudeSessionName(f.Name)
 	switch f.Status {
 	case "busy", "idle":
-		return f.Status
+		return f.Status, sessionName, true
 	case "shell":
 		// (Its turn over, a shell of its own running: one typed with "!",
 		// or what it left in the background (a command run there). Said as
 		// it is: busy where it is not told apart (see shellWord).)
-		return "shell"
+		return "shell", sessionName, true
 	case "waiting":
 		// What for, as Claude Code 2.1.312 says it: "permission prompt",
 		// "input needed" (a question), "sandbox request", "worker request",
 		// "dialog open" (a picker, a dialog of its own); another, "other".
 		switch f.WaitingFor {
 		case "permission prompt", "input needed", "sandbox request", "worker request", "dialog open":
-			return "waiting:" + f.WaitingFor
+			return "waiting:" + f.WaitingFor, sessionName, true
 		}
-		return "waiting:other"
+		return "waiting:other", sessionName, true
 	}
-	return ""
+	return "", sessionName, true
 }
 
 // convoSendCommand types a message into a pane, or presses keys there

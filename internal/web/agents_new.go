@@ -87,6 +87,12 @@ const (
 	maxDevinPrompt = 32 << 10
 )
 
+var (
+	newAgentConfirmTries = 3
+	newAgentConfirmStep  = 600 * time.Millisecond
+	newAgentCheckWait    = 3 * time.Second
+)
+
 type newAgentRun struct {
 	done   chan struct{}
 	status int
@@ -472,7 +478,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
 		return
 	}
-	c := herdrDial(w, ctx, sess, socket)
+	startedAt := time.Now()
+	var knownPanes map[string]bool
+	if snap, ok := s.herdrSocks.snapshotOf(sess.ID); ok && snap != nil {
+		knownPanes = herdrSnapshotPaneSet(snap)
+	}
+	c := herdrDialWait(w, ctx, sess, socket, 2*time.Second)
 	if c == nil {
 		keep = false
 		return
@@ -551,48 +562,65 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			closed = s.closeWorkspace(sess, socket, ws) == nil
 		}
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", why, map[string]any{"closed": closed, "workspace": ws})
+		return
 	case why != "":
+		// Before returning "unknown", verify against herdr whether the agent
+		// actually started in the created pane (or a matching recent pane).
+		if confirmedWS, confirmedPane, confirmedTerm, ok := s.confirmHerdrAgentStarted(sess, socket, pane, dir, kind, startName, startedAt, knownPanes); ok {
+			if confirmedWS != "" {
+				ws = confirmedWS
+			}
+			if confirmedPane != "" {
+				pane = confirmedPane
+			}
+			if confirmedTerm != "" {
+				termID = confirmedTerm
+			}
+			s.herdrSocks.poke(sess.ID)
+			goto startedOK
+		}
 		// (Started or not, it cannot be told: left as it is, for the person to see.)
 		writeErrorExtra(w, http.StatusBadGateway, "unknown", why, map[string]any{"workspace": ws, "pane": pane})
-	default:
-		if hasParent && pane != how.parentPane {
-			tokens := map[string]string{"corral_parent_pane": how.parentPane}
-			if parentTerm != "" {
-				tokens["corral_parent_term"] = parentTerm
-			}
-			if parentSess != "" {
-				tokens["corral_parent_session"] = parentSess
-			}
-			if how.key != "" {
-				tokens["corral_spawn_op"] = "spawn:" + how.key
-			}
-			// Best-effort metadata token so other Corral instances/restarts see it immediately.
-			mctx, mcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if mc, merr := herdr.Dial(mctx, sess.Client(), socket); merr == nil {
-				_ = mc.ReportMetadata(mctx, pane, "corral-lineage", tokens, lineageMetadataTTLMs)
-				mc.Close()
-			}
-			mcancel()
-			if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
-				lt.RecordCorralSpawn(ctx, pane, termID, how.parentPane, parentTerm, parentSess, "spawn:"+how.key)
-			}
-		}
-		out := map[string]any{"workspace": ws, "pane": pane}
-		if wtPath != "" {
-			out["worktree_path"] = wtPath
-		}
-		if wtBranch != "" {
-			out["worktree_branch"] = wtBranch
-		}
-		if kind == "codex" && how.fork {
-			hp, found := s.herdrRewindPaneOf(ctx, sess, socket, pane, how.resume)
-			s.codexForkAfter(ctx, out, hp, found, how, label, dir)
-		}
-		if kind == "devin" && how.resume == "" && how.prompt != "" {
-			out["prompt_sent"] = s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
-		}
-		writeJSON(w, http.StatusOK, out)
+		return
 	}
+startedOK:
+	if hasParent && pane != how.parentPane {
+		tokens := map[string]string{"corral_parent_pane": how.parentPane}
+		if parentTerm != "" {
+			tokens["corral_parent_term"] = parentTerm
+		}
+		if parentSess != "" {
+			tokens["corral_parent_session"] = parentSess
+		}
+		if how.key != "" {
+			tokens["corral_spawn_op"] = "spawn:" + how.key
+		}
+		// Best-effort metadata token so other Corral instances/restarts see it immediately.
+		mctx, mcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if mc, merr := herdr.Dial(mctx, sess.Client(), socket); merr == nil {
+			_ = mc.ReportMetadata(mctx, pane, "corral-lineage", tokens, lineageMetadataTTLMs)
+			mc.Close()
+		}
+		mcancel()
+		if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
+			lt.RecordCorralSpawn(ctx, pane, termID, how.parentPane, parentTerm, parentSess, "spawn:"+how.key)
+		}
+	}
+	out := map[string]any{"workspace": ws, "pane": pane}
+	if wtPath != "" {
+		out["worktree_path"] = wtPath
+	}
+	if wtBranch != "" {
+		out["worktree_branch"] = wtBranch
+	}
+	if kind == "codex" && how.fork {
+		hp, found := s.herdrRewindPaneOf(ctx, sess, socket, pane, how.resume)
+		s.codexForkAfter(ctx, out, hp, found, how, label, dir)
+	}
+	if kind == "devin" && how.resume == "" && how.prompt != "" {
+		out["prompt_sent"] = s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // agentStartCmd: herdr's own `agent start` of the agent, every value quoted.
@@ -988,9 +1016,10 @@ func parseHerdrAgentStartOut(out []byte, execErr error) (failed bool, why string
 	}
 	if res.Error != nil {
 		why := clipText(res.Error.Message, 300)
-		// (herdr lost hold of it, or of its name, on the way: started or not,
-		// it cannot be told.)
-		if strings.Contains(res.Error.Code, "transport") || res.Error.Code == "agent_name_not_found" {
+		codeLower := strings.ToLower(res.Error.Code)
+		// (herdr lost hold of it, timed out waiting for readiness, or lost its
+		// name on the way: started or not, it must be verified against herdr.)
+		if strings.Contains(codeLower, "transport") || strings.Contains(codeLower, "timeout") || res.Error.Code == "agent_name_not_found" {
 			return false, why
 		}
 		return true, why
@@ -1090,6 +1119,15 @@ func (a *newAgents) take(key, who string) (run *newAgentRun, first, busy bool) {
 	r := &newAgentRun{done: make(chan struct{}), at: time.Now()}
 	a.runs[key], a.busy[who] = r, true
 	return r, true, false
+}
+
+func (a *newAgents) lookup(key string) *newAgentRun {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runs == nil {
+		return nil
+	}
+	return a.runs[key]
 }
 
 func (a *newAgents) finish(key, who string, r *newAgentRun, status int, body []byte) {

@@ -931,6 +931,23 @@ func (t *lineageTracker) waitParent(ctx context.Context, pane string) (string, b
 	}
 }
 
+// bornTimes returns a snapshot of known pane birth timestamps (unix ms) keyed
+// by pane_id for currently live panes.
+func (t *lineageTracker) bornTimes() map[string]int64 {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]int64, len(t.live))
+	for pane, info := range t.live {
+		if at := t.born[bornKey(info)]; at > 0 {
+			out[pane] = at
+		}
+	}
+	return out
+}
+
 // decorate populates ParentPane, ParentTermID, ParentSession, LineageSource,
 // TerminalID, and CreatedAt on each live herdrAgent in sum, enforcing symmetric
 // occupant identity binding for both child and parent.

@@ -41,7 +41,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -3210,6 +3210,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+          onViewList={() => {
+            setNewAgent(false)
+            void readSessionsNow()
+            if (stack) setScreen('list')
+            else showConvoSidebar()
+          }}
           onInstallHerdr={(host) => {
             setNewAgent(false)
             setInstallHerdrHost(host)

@@ -570,6 +570,10 @@ type Meta struct {
 	// Collab: (Codex) its collaboration mode, "default" or "plan" (Shift+Tab
 	// in its terminal, /plan): apart from Mode, its approval policy.
 	Collab string `json:"collab,omitempty"`
+	// ApprovalsReviewer: (Codex) who reviews escalated approval requests:
+	// "user" or "auto_review" (when Codex's review model approves commands
+	// automatically instead of prompting the user). Empty when absent.
+	ApprovalsReviewer string `json:"approvals_reviewer,omitempty"`
 	// Effort is how hard the model is asked to think (Claude Code's
 	// /effort, its status line's "·H"): low, medium, high, xhigh, max.
 	Effort string `json:"effort,omitempty"`

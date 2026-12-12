@@ -51,12 +51,14 @@ export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
 export const USER_DATA_SESSION_SCOPED_KEYS: readonly string[] = [
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.newAgentUncertain',
 ]
 
 export const USER_DATA_SESSION_CLEAR_KEYS: readonly string[] = [
   'corral.drafts',
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.newAgentUncertain',
 ]
 
 export const USER_DATA_SESSION_PREFIXES: readonly string[] = [

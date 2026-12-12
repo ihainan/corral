@@ -505,6 +505,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/quota", SignedIn, s.apiConversationQuota)
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
+	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
 	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)
 	s.handle("GET /api/sessions/{id}/claude-sessions", SignedIn, s.apiClaudeSessions)

@@ -128,33 +128,69 @@ func (l *Locator) isSideCopy(pidDir string) bool {
 
 // parseClaudeSession reads and validates a Claude session JSON file against
 // /proc/<pid>/stat. Returns:
-//   - ok=1: valid interactive/normal Claude Code session
+//   - ok=1: valid interactive/normal Claude Code session (with optional message name)
 //   - ok=2: Corral side-question copy (sdk-cli + CORRAL_SIDE_COPY=1) to ignore
 //   - ok=0: invalid or mismatched process
-func (l *Locator) parseClaudeSession(pid, sessionFile string) (st procStat, sid, ps string, ok int) {
+func (l *Locator) parseClaudeSession(pid, sessionFile string) (st procStat, sid, ps, name string, ok int) {
 	pidDir := filepath.Join(l.procRoot, pid)
 	if !l.rd.isRegularFile(proto.ReadAgentLogsClaude, sessionFile) ||
 		!l.rd.isReadableFile(proto.ReadProc, filepath.Join(pidDir, "environ")) {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	st, statOK := l.readProcStat(pid)
 	if !statOK {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	raw, err := l.rd.readFileLimit(proto.ReadAgentLogsClaude, sessionFile, 65536)
 	if err != nil {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	c := strings.ReplaceAll(string(raw), "\n", "")
 	sid = jsonStr(c, "sessionId")
 	ps = jsonNum(c, "procStart")
 	if !isAllDigits(ps) || ps != st.start || !isUUID(sid) {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	if jsonStr(c, "entrypoint") == "sdk-cli" && l.isSideCopy(pidDir) {
-		return st, sid, ps, 2
+		return st, sid, ps, "", 2
 	}
-	return st, sid, ps, 1
+	var sf struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &sf) == nil {
+		name = sanitizeClaudeSessionName(sf.Name)
+	}
+	return st, sid, ps, name, 1
+}
+
+// sanitizeClaudeSessionName trims and removes control characters from Claude
+// Code's sessions/<pid>.json "name" field, clipping to 200 runes.
+func sanitizeClaudeSessionName(s string) string {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s))
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > 200 {
+		s = string(runes[:200])
+	}
+	return s
+}
+
+func encodeSingleLineJSONString(s string) string {
+	if s == "" {
+		return ""
+	}
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return ""
+	}
+	return string(b[1 : len(b)-1])
 }
 
 // resolveClaudeLog finds the unambiguous log file for a Claude session, using

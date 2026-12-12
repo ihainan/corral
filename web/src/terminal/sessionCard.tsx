@@ -18,6 +18,7 @@ import { api, ApiError } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
 import { recordGitInfoWorktree } from './worktreeCache'
+import { resolveCardSessionIdentity } from './sessionIdentity'
 import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
 import { duration } from './convoTime'
 import { AgentIcon } from './agentIcons'
@@ -95,6 +96,9 @@ export interface CardData {
   sid: string
   pane: string
   hostId?: number
+  sessionId?: string
+  agent?: string
+  sessionName?: string
   // What the agent's log says it changed, of what is loaded of it.
   edits: { files: CardFile[]; add: number; del: number } | null
   running: { id: string; kind: string; what: string; ts?: string; agent?: string; task?: string }[]
@@ -438,6 +442,21 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
   const toast = useToast()
   const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId)
   const [copiedWtPath, setCopiedWtPath] = useState(false)
+  const [copiedId, setCopiedId] = useState<'session' | 'name' | ''>('')
+  const sessionIdentity = useMemo(
+    () => resolveCardSessionIdentity({ sessionId: data.sessionId, agent: data.agent, sessionName: data.sessionName }),
+    [data.sessionId, data.agent, data.sessionName],
+  )
+  const copyIdentity = (which: 'session' | 'name', val: string) => {
+    void copyText(val).then((ok) => {
+      if (ok) {
+        setCopiedId(which)
+        window.setTimeout(() => setCopiedId((cur) => (cur === which ? '' : cur)), 1500)
+      } else {
+        toast(val)
+      }
+    })
+  }
   const [inspectOpen, setInspectOpen] = useState(false)
   const { inspect, loading: inspectLoading } = usePaneInspect(data.sid, data.pane, inspectOpen)
   const [envOpen, setEnvOpen] = useState(false)
@@ -700,6 +719,48 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
             <Row icon={<ListTodo size={16} />}>
               <span className="scard-one">{current.subject}</span>
             </Row>
+          )}
+        </section>
+      )}
+
+      {(sessionIdentity.sessionId || sessionIdentity.sessionName) && (
+        <section className="scard-sec" data-sec="session">
+          <h3 className="scard-head">{t('card.session')}</h3>
+          {sessionIdentity.sessionId && (
+            <div className="scard-id-row">
+              <span className="scard-id-label">{t('card.sessionId')}</span>
+              <code className="scard-id-val scard-mono" title={sessionIdentity.sessionId}>
+                {sessionIdentity.sessionId}
+              </code>
+              <button
+                type="button"
+                className="btn scard-wt-copy scard-id-copy"
+                aria-label={t('card.copySessionId')}
+                title={t('card.copySessionId')}
+                onClick={() => copyIdentity('session', sessionIdentity.sessionId!)}
+              >
+                {copiedId === 'session' ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                <span>{t(copiedId === 'session' ? 'common.copied' : 'common.copy')}</span>
+              </button>
+            </div>
+          )}
+          {sessionIdentity.sessionName && (
+            <div className="scard-id-row" title={t('card.sessionNameHint')}>
+              <span className="scard-id-label">{t('card.sessionName')}</span>
+              <span className="scard-id-val" title={sessionIdentity.sessionName}>
+                {sessionIdentity.sessionName}
+              </span>
+              <button
+                type="button"
+                className="btn scard-wt-copy scard-id-copy"
+                aria-label={t('card.copySessionName')}
+                title={t('card.copySessionName')}
+                onClick={() => copyIdentity('name', sessionIdentity.sessionName!)}
+              >
+                {copiedId === 'name' ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                <span>{t(copiedId === 'name' ? 'common.copied' : 'common.copy')}</span>
+              </button>
+            </div>
           )}
         </section>
       )}

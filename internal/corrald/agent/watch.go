@@ -1124,7 +1124,7 @@ func (w *Watcher) agentLogInfo(pid, pidDir, kind string) (sig, primaryLog string
 	case "claude":
 		clcfg := w.loc.claudeConfigDir(pidDir)
 		cf := clcfg + "/sessions/" + pid + ".json"
-		if _, sid, _, status := w.loc.parseClaudeSession(pid, cf); status == 1 {
+		if _, sid, _, _, status := w.loc.parseClaudeSession(pid, cf); status == 1 {
 			lp := w.loc.resolveClaudeLog(pid, clcfg, sid)
 			return sid + "\x00" + lp, lp
 		}
@@ -1218,7 +1218,7 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 	default:
 		clcfg := w.loc.claudeConfigDir(pidDir)
 		cf := clcfg + "/sessions/" + pid + ".json"
-		if _, _, _, status := w.loc.parseClaudeSession(pid, cf); status == 1 {
+		if _, _, _, _, status := w.loc.parseClaudeSession(pid, cf); status == 1 {
 			agentKind = "claude"
 		}
 	}
