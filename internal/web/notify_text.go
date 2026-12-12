@@ -1001,7 +1001,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 				q = []string{"Review your answers"}
 				break
 			}
-			if askNewMultiTabLine.MatchString(lines[i]) && hasCompactRow {
+			if (askNewMultiTabLine.MatchString(lines[i]) || convo.WrappedNewTabStartEndingAt(lines, i) >= 0) && hasCompactRow {
 				q = []string{"Review your answers"}
 				break
 			}
@@ -1033,6 +1033,10 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 				break
 			}
 			l := trimmed(i)
+			if st := convo.WrappedAskTabBarStartEndingAt(lines, i); st >= 0 && start-st <= maxAbove {
+				i = st
+				continue
+			}
 			if l == "" || askTabHeaderLine.MatchString(l) || askNewTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
 				continue
 			}

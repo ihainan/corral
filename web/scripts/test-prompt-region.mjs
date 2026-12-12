@@ -16,7 +16,7 @@ const toUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('b
 
 const decorUrl = toUrl(ts.transpileModule(readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'screenDecor.ts'), 'utf8'), opts).outputText)
 const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts'), 'utf8').replace("'./screenDecor'", `'${decorUrl}'`)
-const { promptRegionLines, promptRegion, textCols } = await import(toUrl(ts.transpileModule(menuSrc, opts).outputText))
+const { promptRegionLines, promptRegion, choices, asksQuestion, question, textCols } = await import(toUrl(ts.transpileModule(menuSrc, opts).outputText))
 
 const HINT = /\besc to (?:cancel|interrupt|go back)\b|\benter to (?:select|confirm|submit)\b/i
 const RULE = /^─{10,}\s*$/
@@ -93,7 +93,10 @@ assert.ok(checked >= 60, `only ${checked} screens had a prompt`)
     const nfoot = nl.findIndex((l) => /esc to cancel/i.test(l))
     const narrowTail = ['', '─'.repeat(44), '❯ ', '─'.repeat(44), '  ? for shortcuts'].join('\n')
     const screen = [...nl.slice(0, nfoot), ' Esc to cancel · Tab to amend · ctrl+x r to', ' report unwanted prompt'].join('\n')
-    assert.equal(promptRegionLines(screen + '\n' + narrowTail).at(-1), ' report unwanted prompt', 'a wrapped multi-word footer keeps its second row')
+    const reg = promptRegion(screen + '\n' + narrowTail)
+    assert.equal(reg.found, true, 'a wrapped multi-word footer still finds the prompt')
+    assert.match(reg.lines[0], RULE, 'a wrapped multi-word footer still starts at the rule')
+    assert.equal(reg.lines.at(-1), ' report unwanted prompt', 'a wrapped multi-word footer keeps its second row')
   }
   // A whole footer with room to spare does not go on to the line under it.
   {
@@ -108,6 +111,138 @@ assert.ok(checked >= 60, `only ${checked} screens had a prompt`)
   const got = promptRegionLines(fake.join('\n'))
   assert.ok(got.includes(' ❯ x'), 'a "❯" between rules inside the command must stay in the card')
   assert.equal(got.at(-1), noFoot.at(-1), 'the prompt without a footer keeps its last line')
+}
+
+// Single-question multi-select ("space to toggle · esc to cancel"), narrow
+// single-select ("enter to select · esc to cancel"), wrapped footers (2- and
+// 3-line), Review pages (classic and compact), and wrapped tab bars.
+{
+  // (1) Real single-question multi-select with │-wrapped question and Submit row.
+  for (const name of ['2.1.345-40x40-ask-mixed-b-visible.txt', '2.1.345-52x40-ask-mixed-b-visible.txt']) {
+    const screen = readFileSync(join(screensDir, name), 'utf8').replace(/\s+$/, '')
+    const cols = Math.max(...screen.split('\n').map((l) => [...l].length))
+    const reg = promptRegion(screen)
+    assert.equal(reg.found, true, `${name}: prompt must be found`)
+    assert.match(reg.lines[0], RULE, `${name}: must start at the prompt rule`)
+    assert.equal(reg.lines.at(-1), '  space to toggle · esc to cancel', `${name}: must end at key hint`)
+    assert.ok(!reg.lines.some((l) => /Who should be able to see|case ask-mixed-b/.test(l)), `${name}: chat history must not leak`)
+    assert.deepEqual(promptRegionLines(screen + statusTail(cols)), reg.lines, `${name}: status bar must not leak`)
+    assert.equal(asksQuestion(screen), true, `${name}: asksQuestion must be true`)
+    const opts = choices(screen, 'claude')
+    assert.equal(opts.length, 4, `${name}: must parse 3 checkbox options + Submit`)
+    assert.equal(opts[3].label, 'Submit', `${name}: 4th option must be Submit`)
+    assert.equal(opts[0].label, '[ ] 写进 .env（推荐）', `${name}: option 1 label must stay separate from its description`)
+    assert.ok(opts[0].desc && opts[0].desc.includes('与现有密钥放在一起'), `${name}: option 1 description must be preserved`)
+
+    // Narrow wrapped multi-select footer: "space to toggle · esc to" / "cancel".
+    const wrappedLines = screen.split('\n')
+    wrappedLines.splice(-1, 1, '  space to toggle · esc to', '  cancel')
+    const wrapped = wrappedLines.join('\n')
+    const wReg = promptRegion(wrapped + statusTail(cols))
+    assert.equal(wReg.found, true, `${name} wrapped footer: prompt must be found`)
+    assert.match(wReg.lines[0], RULE, `${name} wrapped footer: must start at rule`)
+    assert.equal(wReg.lines.at(-1), '  cancel', `${name} wrapped footer: must keep second hint row`)
+  }
+
+  // (2) Narrow single-select ("enter to select · esc to cancel" and "←/→ to switch · enter to select · esc to cancel").
+  for (const name of ['2.1.345-40x40-ask-two-visible.txt', '2.1.341-60x40-ask-two-visible.txt']) {
+    const screen = readFileSync(join(screensDir, name), 'utf8').replace(/\s+$/, '')
+    assert.equal(asksQuestion(screen), true, `${name}: asksQuestion must be true`)
+    const opts = choices(screen, 'claude')
+    assert.deepEqual(
+      opts.map((o) => o.label),
+      ['Bark', '邮件', 'Type something else'],
+      `${name}: option labels must not absorb descriptions`,
+    )
+    assert.equal(opts[0].desc, '推送到 iPhone', `${name}: option 1 description must be preserved`)
+  }
+
+  // (3) Wrapped 2-line and 3-line AskUserQuestion footers and "n to add notes".
+  const baseAsk = [
+    '❯ earlier chat message',
+    '● Done.',
+    '',
+    '────────────────────────────────────────────',
+    '  Ask  目标环境   发布窗口   回滚方式',
+    '   Submit',
+    '  本次演练先在哪个环境执行？',
+    '  ❯ 1. 开发集群',
+    '       先在开发环境验证流程',
+    '    2. 预发集群',
+    '       在预发环境做全量演练',
+    '    3. Type something else',
+    '',
+  ]
+  const footerVariants = [
+    ['  enter to select · esc to cancel'],
+    ['  Enter to select · Tab/Arrow keys to', '  navigate · Esc to cancel'],
+    ['  Enter to select · Tab/Arrow keys to', '  navigate · Tab to switch', '  questions · Esc to cancel'],
+    ['  Enter to select · ↑/↓ to navigate ·', '  Esc to cancel'],
+    ['  Enter to select · ↑/↓ to navigate', '  · Esc to cancel'],
+    ['  Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel'],
+  ]
+  for (const foot of footerVariants) {
+    const w = Math.max(44, ...foot.map((l) => textCols(l)))
+    const ask = baseAsk.map((l) => (RULE.test(l) ? '─'.repeat(w) : l))
+    const screen = [...ask, ...foot].join('\n')
+    const reg = promptRegion(screen + statusTail(w))
+    assert.equal(reg.found, true, `wrapped tab + footer ${JSON.stringify(foot)}: must be found`)
+    assert.match(reg.lines[0], RULE, `wrapped tab + footer ${JSON.stringify(foot)}: must start at rule`)
+    assert.equal(reg.lines.at(-1), foot.at(-1), `wrapped tab + footer ${JSON.stringify(foot)}: must keep last footer row`)
+    assert.ok(!reg.lines.some((l) => /earlier chat message/.test(l)), `wrapped tab + footer ${JSON.stringify(foot)}: must drop chat history`)
+  }
+  // question() must not swallow a wrapped tab bar when no blank line precedes the question.
+  assert.equal(
+    question([...baseAsk, '  enter to select · esc to cancel'].join('\n')),
+    '本次演练先在哪个环境执行？',
+    'question() must stop at a wrapped tab bar even without a blank line',
+  )
+
+  // (4) Compact Review page with wrapped 2-line tab bar and Classic Review page with wrapped footer.
+  const compactReviewWrapped = [
+    '❯ earlier turn',
+    '● Done.',
+    '────────────────────────────────────────────',
+    '  Ask  目标环境 ✔   发布窗口 ✔   回滚方式 ✔',
+    '   Submit',
+    '',
+    '  目标环境: 开发集群',
+    '  发布窗口: 工作日白天',
+    '  回滚方式: 自动回退',
+    '',
+    '  ❯ 1. Submit answers',
+    '    2. Cancel',
+    '',
+    '  enter to select · esc to',
+    '  cancel',
+  ].join('\n')
+  const crReg = promptRegion(compactReviewWrapped + statusTail(44))
+  assert.equal(crReg.found, true, 'compact review with wrapped tab bar must be found')
+  assert.match(crReg.lines[0], RULE, 'compact review must start at rule')
+  assert.equal(crReg.lines.at(-1), '  cancel', 'compact review must keep wrapped footer second row')
+  assert.ok(!crReg.lines.some((l) => /earlier turn/.test(l)), 'compact review must drop chat history')
+
+  const classicReviewWrapped = [
+    '❯ earlier turn',
+    '────────────────────────────────────────────────────────────',
+    '←  ☒ A  ☒ B  ✔ Submit  →',
+    '',
+    'Review your answers',
+    '',
+    ' │ ● Question one?',
+    '   → Yes',
+    '',
+    '❯ 1. Submit answers',
+    '  2. Cancel',
+    '',
+    'Enter to select · Tab/Arrow keys to',
+    'navigate · Esc to cancel',
+    '───────────────────────────────────────── my-session ─',
+  ].join('\n')
+  const clReg = promptRegion(classicReviewWrapped)
+  assert.equal(clReg.found, true, 'classic review with wrapped footer must be found')
+  assert.match(clReg.lines[0], RULE, 'classic review must start at rule')
+  assert.equal(clReg.lines.at(-1), 'navigate · Esc to cancel', 'classic review must end at wrapped footer and drop titled bottom rule')
 }
 
 // Emoji drawn as one character take two columns, however many code points.

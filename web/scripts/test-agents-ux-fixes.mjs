@@ -37,7 +37,12 @@ const paletteLogicUrl = toDataUrl(
   transpile(readSrc('../src/paletteLogic.ts')).replace(/from\s+['"]\.\/terminal\/sideState['"]/, `from '${sideStateUrl}'`),
 )
 const screenDecorUrl = toDataUrl(transpile(readSrc('../src/terminal/screenDecor.ts')))
-const askScreenUrl = toDataUrl(transpile(readSrc('../src/terminal/askScreen.ts')).replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`))
+const wrapWidthUrl = toDataUrl(transpile(readSrc('../src/terminal/wrapWidth.ts')))
+const askScreenUrl = toDataUrl(
+  transpile(readSrc('../src/terminal/askScreen.ts'))
+    .replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`)
+    .replace(/from\s+['"]\.\/wrapWidth['"]/, `from '${wrapWidthUrl}'`),
+)
 const menuUrl = toDataUrl(transpile(readSrc('../src/terminal/menu.ts')).replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`))
 const sessionNameUrl = toDataUrl(
   transpile(readSrc('../src/terminal/sessionName.ts')).replace(

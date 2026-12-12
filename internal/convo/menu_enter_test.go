@@ -738,3 +738,74 @@ func TestParseChoiceMenuReview1208TitledBorder(t *testing.T) {
 		t.Fatalf("arbitrary trailing line must not parse as menu: %+v", m)
 	}
 }
+
+func TestParseChoiceMenuNarrowAskMultiSelectAndWrappedFooters(t *testing.T) {
+	// (1) Real single-question multi-select screens ("space to toggle · esc to cancel")
+	// must parse all 3 checkbox options plus the trailing Submit row, keeping labels separate from descriptions.
+	for _, name := range []string{
+		"2.1.345-40x40-ask-mixed-b-visible.txt",
+		"2.1.345-52x40-ask-mixed-b-visible.txt",
+	} {
+		raw, err := os.ReadFile(filepath.Join("testdata", "prompt-wrap", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		m, ok := ParseChoiceMenuFor("claude", string(raw))
+		if !ok {
+			t.Fatalf("%s: ParseChoiceMenuFor returned ok=false", name)
+		}
+		if len(m.Options) != 4 {
+			t.Fatalf("%s: got %d options, want 4: %+v", name, len(m.Options), m.Options)
+		}
+		if m.Options[0].Label != "[ ] 写进 .env（推荐）" || !m.Options[0].Selected {
+			t.Fatalf("%s: option[0] = %+v", name, m.Options[0])
+		}
+		if m.Options[3].Label != "Submit" || m.Options[3].Target != "Submit" {
+			t.Fatalf("%s: option[3] = %+v, want Submit", name, m.Options[3])
+		}
+		// Wrapped 2-line multi-select footer ("space to toggle · esc to" / "cancel").
+		wrapped := strings.Replace(string(raw), "  space to toggle · esc to cancel", "  space to toggle · esc to\n  cancel", 1)
+		mw, ok := ParseChoiceMenuFor("claude", wrapped)
+		if !ok || len(mw.Options) != 4 || mw.Options[3].Target != "Submit" {
+			t.Fatalf("%s wrapped footer: got ok=%v opts=%+v", name, ok, mw)
+		}
+	}
+
+	// (2) Real narrow single-select screens ("enter to select · esc to cancel" and
+	// "←/→ to switch · enter to select · esc to cancel") must keep descriptions out of option labels.
+	for _, name := range []string{
+		"2.1.345-40x40-ask-two-visible.txt",
+		"2.1.341-60x40-ask-two-visible.txt",
+	} {
+		raw, err := os.ReadFile(filepath.Join("testdata", "prompt-wrap", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		m, ok := ParseChoiceMenuFor("claude", string(raw))
+		if !ok || len(m.Options) != 3 {
+			t.Fatalf("%s: got ok=%v m=%+v", name, ok, m)
+		}
+		if m.Options[0].Label != "Bark" || m.Options[1].Label != "邮件" || m.Options[2].Label != "Type something else" {
+			t.Fatalf("%s: unexpected labels %+v", name, m.Options)
+		}
+	}
+
+	// (3) Wrapped permission footer ("Esc to cancel · Tab to amend · ctrl+x r to" / "report unwanted prompt").
+	permWrapped := strings.Join([]string{
+		"────────────────────────────────────────────",
+		" Bash command",
+		"",
+		"   make deploy",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		"",
+		" Esc to cancel · Tab to amend · ctrl+x r to",
+		" report unwanted prompt",
+	}, "\n")
+	mp, ok := ParseChoiceMenuFor("claude", permWrapped)
+	if !ok || len(mp.Options) != 2 || mp.Options[0].Label != "Yes" || mp.Options[1].Label != "No" {
+		t.Fatalf("wrapped permission footer: got ok=%v m=%+v", ok, mp)
+	}
+}

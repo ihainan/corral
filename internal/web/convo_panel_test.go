@@ -775,3 +775,219 @@ func TestSteadyScreenReview1208TitledBorderParity(t *testing.T) {
 		t.Fatalf("stale review separated by titled border must not match askDialogBounds: (%d, %d)", top, end)
 	}
 }
+
+func TestWrappedAskTabBarSteadyAwkAndNotify(t *testing.T) {
+	awkEngines := availableAwkEngines()
+	if len(awkEngines) == 0 {
+		t.Fatal("no awk binary found on host")
+	}
+	cases := []struct {
+		name     string
+		screen   string
+		wantTop  int
+		wantQ    string
+		isReview bool
+	}{
+		{
+			name: "three_questions_submit_only_cont",
+			screen: strings.Join([]string{
+				"❯ case drill",
+				"",
+				"────────────────────────────────────────────",
+				"  Ask  目标环境   发布窗口   回滚方式",
+				"   Submit",
+				"",
+				"  本次演练先在哪个环境执行？",
+				"  ❯ 1. 开发集群",
+				"       先在开发环境验证流程",
+				"    2. 预发集群",
+				"       在预发环境做全量演练",
+				"    3. Type something else",
+				"",
+				"  enter to select · esc to cancel",
+			}, "\n"),
+			wantTop: 3,
+			wantQ:   "本次演练先在哪个环境执行？ (2 options)",
+		},
+		{
+			name: "four_questions_tab_and_submit_cont",
+			screen: strings.Join([]string{
+				"❯ case sync",
+				"",
+				"─────────────────────────────────────────────────",
+				"  Ask  部署区域 ✔   日志级别   通知渠道",
+				"   QA 验收   Submit",
+				"",
+				"  │ 切换期间服务端采用什么日志级别？",
+				"  ❯ 1. 保持 info",
+				"       只记录关键状态变更",
+				"    2. 临时 debug",
+				"       输出完整请求链路便于核查",
+				"    3. Type something else",
+				"",
+				"  ←/→ to switch · enter to select · esc to cancel",
+			}, "\n"),
+			wantTop: 3,
+			wantQ:   "切换期间服务端采用什么日志级别？ (2 options)",
+		},
+		{
+			name: "four_questions_compact_review_wrapped",
+			screen: strings.Join([]string{
+				"❯ case review",
+				"",
+				"─────────────────────────────────────────────────",
+				"  Ask  部署区域 ✔   日志级别 ✔   通知渠道 ✔",
+				"   QA 验收 ✔   Submit",
+				"",
+				"  部署区域:  华北机房",
+				"  日志级别:  保持 info",
+				"  通知渠道:  值班群",
+				"  QA 验收:   切换后",
+				"",
+				"  ❯ 1. Submit answers",
+				"    2. Cancel",
+				"",
+				"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+			}, "\n"),
+			wantTop:  3,
+			isReview: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(tc.screen, "\n")
+			top, end, ok := askDialogBounds(lines)
+			if !ok || top != tc.wantTop || end <= top {
+				t.Fatalf("askDialogBounds = (%d, %d, %v), want top=%d ok=true", top, end, ok, tc.wantTop)
+			}
+			goSteady := steadyScreen([]byte(tc.screen + "\n"))
+			for _, eng := range awkEngines {
+				out, err := runSteadyAwk(eng, tc.screen)
+				if err != nil {
+					t.Fatalf("%s failed: %v", eng, err)
+				}
+				if string(out) != string(goSteady) {
+					t.Fatalf("%s steadyAwk mismatch:\n--- %s ---\n%s\n--- go ---\n%s", eng, eng, out, goSteady)
+				}
+			}
+			w := waitQuestionFor("claude", tc.screen)
+			if w.kind != waitKindQuestion {
+				t.Fatalf("waitQuestionFor.kind = %q, want question", w.kind)
+			}
+			if tc.isReview {
+				if w.question != "Review your answers before submitting" {
+					t.Fatalf("waitQuestionFor review = %+v", w)
+				}
+			} else if w.question != tc.wantQ {
+				t.Fatalf("waitQuestionFor.question = %q, want %q", w.question, tc.wantQ)
+			}
+		})
+	}
+}
+
+func TestAskDialogBoundsAndSteadyAwkPromptWrapSingleMultiAndNarrow(t *testing.T) {
+	awkEngines := availableAwkEngines()
+	if len(awkEngines) == 0 {
+		t.Fatal("no awk binary found on host")
+	}
+	dir := filepath.Join("..", "convo", "testdata", "prompt-wrap")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read prompt-wrap dir: %v", err)
+	}
+	checked := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, "-visible.txt") || !strings.Contains(name, "-ask-") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		screen := strings.TrimRight(string(raw), "\n")
+		lines := strings.Split(screen, "\n")
+		top, end, ok := askDialogBounds(lines)
+		if !ok || top < 0 || end <= top {
+			t.Fatalf("%s: askDialogBounds = (%d, %d, %v), want bounded ask region", name, top, end, ok)
+		}
+		goSteady := steadyScreen([]byte(screen + "\n"))
+		for _, eng := range awkEngines {
+			out, err := runSteadyAwk(eng, screen)
+			if err != nil {
+				t.Fatalf("%s (%s): %v", name, eng, err)
+			}
+			if string(out) != string(goSteady) {
+				t.Fatalf("%s (%s): steadyAwk mismatch with Go steadyScreen", name, eng)
+			}
+		}
+		checked++
+	}
+	if checked < 20 {
+		t.Fatalf("expected >= 20 ask prompt-wrap screens, checked %d", checked)
+	}
+}
+
+// Regression for review #7: notify_text waitQuestionFor must preserve leading
+// "Submit" and "✔ Submit" question lines on the exact ask_tabwrap_test.go inputs
+// while still skipping genuine >=2-tab wrapped legacy and 2.1.340+ tab bars.
+func TestNotifyTextSubmitQuestionAndLoneLegacyTabParity(t *testing.T) {
+	body := strings.Join([]string{
+		"  ❯ 1. 立即执行",
+		"       马上提交变更",
+		"    2. 暂缓执行",
+		"       等待下个窗口",
+		"    3. Type something else",
+		"",
+		"  enter to select · esc to cancel",
+	}, "\n")
+	cases := []struct {
+		name  string
+		head  string
+		wantQ string
+	}{
+		{
+			name:  "single_line_bar_then_submit_question",
+			head:  "────────────────────────────────────────────────\n  Ask  部署区域   通知渠道   Submit\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "wrapped_bar_then_submit_question",
+			head:  "────────────────────────────────────────\n  Ask  部署区域   通知渠道\n   Submit\n  Submit the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "new_lone_tab_submit",
+			head:  "────────────────────────────────────────\n  Ask · 部署区域\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "legacy_lone_tab_submit",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域\n  Submit\n  the deployment plan now?",
+			wantQ: "Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "legacy_lone_tab_tick_submit",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域\n  ✔ Submit\n  the deployment plan now?",
+			wantQ: "✔ Submit the deployment plan now? (2 options)",
+		},
+		{
+			name:  "wrapped_legacy_two_tab_bar_skipped",
+			head:  "────────────────────────────────────────\n  ☐ 部署区域  ☐ 通知渠道\n  ✔ Submit\n  the deployment plan now?",
+			wantQ: "the deployment plan now? (2 options)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scr := tc.head + "\n" + body
+			w := waitQuestionFor("claude", scr)
+			if w.kind != waitKindQuestion {
+				t.Fatalf("waitQuestionFor.kind = %q, want question (got %+v)", w.kind, w)
+			}
+			if w.question != tc.wantQ {
+				t.Fatalf("waitQuestionFor.question = %q, want %q", w.question, tc.wantQ)
+			}
+		})
+	}
+}

@@ -6,7 +6,7 @@ import { isPaneOwnershipErrorCode } from './busyCode'
 import { t } from '../i18n'
 import { registerDraftCheck } from '../leaveGuard'
 import { Markdown } from './markdown'
-import { readAskScreen, sameLoose, sameWords, type AskScreen, type ScreenOption } from './askScreen'
+import { askOptionMatches, askQuestionMatches, readAskScreen, sameWords, type AskScreen, type ScreenOption } from './askScreen'
 import { choiceText, lasting } from './askText'
 import type { ConvoAsk, ConvoTool } from './conversation'
 import type { ReplyTarget } from './ReplyDialog'
@@ -41,42 +41,29 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
   if (!call || call.name !== 'AskUserQuestion' || call.done || !call.asks?.length || s.kind !== 'question') return -1
   const asks = call.asks
   if (asks.some((a) => a.cut)) return -1
-  if (s.tabs.length > 0 && (s.tabs.length !== asks.length || s.tabs.some((tab, i) => !!asks[i].header && !sameLabel(tab.label, asks[i].header!, [])))) return -1
-  if (s.tabs.length === 0 && (!s.partial || !!s.question) && asks.length !== 1) return -1
-  // (Spaces not counted, as the screen may break a word: only where no two
-  // of what it could be are alike so — else the words as they are.)
-  const loose = (all: string[]) => new Set(all.map((x) => x.replace(/\s+/g, ''))).size === all.length
-  const sameQuestion = loose(asks.map((a) => a.question)) ? sameLoose : sameWords
+  if (s.tabs.length > 0) {
+    const allHaveHeader = asks.every((a) => !!a.header?.trim())
+    if (s.tabWrapped && !allHaveHeader) return -1
+    if (s.tabs.length !== asks.length || s.tabs.some((tab, i) => !!asks[i].header && tab.label.trim() !== asks[i].header!.trim())) return -1
+  }
+  if (s.tabs.length === 0 && (!s.partial || !!s.question) && !s.arrowTab && asks.length !== 1) return -1
   const matchesAsk = (a: ConvoAsk) => {
+    if (s.tabs.length === 0 && s.header && a.header && s.header.trim() !== a.header.trim()) return false
     if (!!a.multi !== s.multi) return false
-    if ((!s.partial || !!s.question) && !sameQuestion(a.question, s.question)) return false
+    if ((!s.partial || !!s.question) && !askQuestionMatches(s, a.question)) return false
     if (s.own !== undefined && s.own !== a.options.length + 1) return false
     const shown = s.options.filter((o) => o.n !== s.own)
     const labels = a.options.map((o) => o.label)
-    // (Previews beside: a long label goes on under it, in its column, and nothing
-    // else is there, so it is compared whole. Told by a start, a card still up of a
-    // question gone could answer the next, whose labels only end differently. Not
-    // the same: the terminal is shown instead.)
-    const nos = (x: string) => x.replace(/\s+/g, '')
-    const whole = (o: (typeof shown)[number], asked: string) => !!nos(asked) && nos(o.label + (o.under ?? '')) === nos(asked)
-    const wrappedLabel = (o: (typeof shown)[number], asked: ConvoAsk['options'][number]) => {
-      const aLbl = nos(asked.label)
-      const l = nos(o.label)
-      if (!l || !o.desc || !aLbl.startsWith(l)) return false
-      const combined = nos(o.label + o.desc)
-      if (!combined.startsWith(aLbl) || labels.filter((x) => nos(x).startsWith(l)).length !== 1) return false
-      const tail = combined.slice(aLbl.length)
-      const desc = nos(asked.description ?? '')
-      if (!tail) return !desc || !!s.partial
-      const cleanTail = tail.endsWith('…') ? tail.slice(0, -1) : tail
-      return !!desc && !!cleanTail && (tail === desc || desc.startsWith(cleanTail))
-    }
     const optOK = (o: (typeof shown)[number], asked: ConvoAsk['options'][number]) =>
-      s.beside ? whole(o, asked.label) : sameLabel(o.label, asked.label, labels, o.cut) || wrappedLabel(o, asked)
+      askOptionMatches(o, asked, { beside: s.beside, partial: s.partial, screenCols: s.screenCols, allLabels: labels })
     if (s.partial) {
       return shown.length > 0 && shown.length <= a.options.length && shown.every((o) => o.n >= 1 && o.n <= a.options.length && optOK(o, a.options[o.n - 1]))
     }
     return shown.length === a.options.length && shown.every((o, i) => o.n === i + 1 && optOK(o, a.options[i]))
+  }
+  if (s.activeTab !== undefined) {
+    if (s.activeTab < 0 || s.activeTab >= asks.length) return -1
+    return matchesAsk(asks[s.activeTab]) ? s.activeTab : -1
   }
   const matches: number[] = []
   asks.forEach((a, i) => {
@@ -84,31 +71,11 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
   })
   if (matches.length !== 1) return -1
   // (Two questions alike: which one this is cannot be told.)
-  if (s.question && asks.filter((a) => sameQuestion(a.question, s.question)).length !== 1) return -1
+  if (s.question && asks.filter((a) => (!s.header || !a.header || s.header.trim() === a.header.trim()) && askQuestionMatches(s, a.question)).length !== 1) return -1
   return matches[0]
 }
 
-// (The screen may cut a long label short: then only where the start it
-// shows is of that label alone.)
 const flat = (x: string) => x.replace(/\s+/g, ' ').trim()
-// (cut: its words ran to its column's edge, the rest wrapped under it: then
-// it is known by its start, where that is of that label alone.)
-function sameLabel(shown: string, asked: string, all: string[], cut = false): boolean {
-  if (cut) {
-    // (Only its start is known, an ellipsis the screen put at its end not
-    // of it: that start must be of this label alone, even where it is all
-    // of one.)
-    const start = shown.replace(/\s*…$/, '').replace(/\s+/g, '')
-    const of = (l: string) => l.replace(/\s+/g, '').startsWith(start)
-    return !!start && of(asked) && all.filter(of).length === 1
-  }
-  if (sameWords(shown, asked)) return true
-  // (Spaces not counted only where no other label is the same so.)
-  if (sameLoose(shown, asked)) return all.filter((l) => sameLoose(l, asked)).length === 1
-  if (!shown.endsWith('…')) return false
-  const start = flat(shown.slice(0, -1))
-  return !!start && flat(asked).startsWith(start) && all.filter((l) => flat(l).startsWith(start)).length <= 1
-}
 
 // A question of Claude Code's as its screen alone shows it, for where its
 // log does not have it yet: in auto mode Claude Code writes the call (and
@@ -143,7 +110,7 @@ const sameQ = (x: AskScreen, q: Q, log?: AskLog): x is Q =>
       x.multi === q.multi &&
       x.beside === q.beside &&
       x.tabs.length === q.tabs.length &&
-      x.tabs.every((tab, i) => sameWords(tab.label, q.tabs[i].label)) &&
+      x.tabs.every((tab, i) => tab.label.trim() === q.tabs[i].label.trim()) &&
       x.options.length === q.options.length &&
       x.options.every((o, i) => o.n === q.options[i].n && sameWords(o.label, q.options[i].label) && sameWords(o.desc ?? '', q.options[i].desc ?? '')))
 // (Descriptions too: two questions of the same words and first lines are

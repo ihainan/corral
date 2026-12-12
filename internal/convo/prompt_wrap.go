@@ -110,35 +110,6 @@ func (k wrapKind) rowWidths(cols, margin int) []int {
 // whose start scrolled off must still show.
 const wrapClippedMinCover = 12
 
-// wrapRuneWidth is the cells Claude Code counts for r (string-width rules:
-// combining marks and joiners are zero, East Asian wide characters and
-// emoji are two).
-func wrapRuneWidth(r rune) int {
-	if r == 0x200D || (r >= 0xFE00 && r <= 0xFE0F) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
-		return 0
-	}
-	if wrapEmojiWide(r) {
-		return 2
-	}
-	return devinRuneWidth(r)
-}
-
-// wrapEmojiWide reports the emoji below U+10000 that are drawn two cells wide.
-func wrapEmojiWide(r rune) bool {
-	switch {
-	case r == 0x231A, r == 0x231B, r >= 0x23E9 && r <= 0x23EC, r == 0x23F0, r == 0x23F3,
-		r == 0x25FD, r == 0x25FE, r == 0x2614, r == 0x2615, r >= 0x2648 && r <= 0x2653,
-		r == 0x267F, r == 0x2693, r == 0x26A1, r == 0x26AA, r == 0x26AB, r == 0x26BD,
-		r == 0x26BE, r == 0x26C4, r == 0x26C5, r == 0x26CE, r == 0x26D4, r == 0x26EA,
-		r == 0x26F2, r == 0x26F3, r == 0x26F5, r == 0x26FA, r == 0x26FD, r == 0x2705,
-		r == 0x270A, r == 0x270B, r == 0x2728, r == 0x274C, r == 0x274E,
-		r >= 0x2753 && r <= 0x2755, r == 0x2757, r >= 0x2795 && r <= 0x2797,
-		r == 0x27B0, r == 0x27BF, r == 0x2B1B, r == 0x2B1C, r == 0x2B50, r == 0x2B55:
-		return true
-	}
-	return false
-}
-
 // wrapUncertain reports characters whose width Claude Code and the terminal
 // may count differently (flags, joined emoji, skin tones, zero-width spaces
 // and the like). Where a value holding one breaks across rows, the break
@@ -198,8 +169,9 @@ func wrapRows(want string, limit int, rule wrapRule) []string {
 	if limit < 2 {
 		return nil
 	}
+	norm := strings.ReplaceAll(strings.ReplaceAll(want, "\r\n", "\n"), "\r", "\n")
 	var out []string
-	for _, line := range strings.Split(strings.ReplaceAll(want, "\r\n", "\n"), "\n") {
+	for _, line := range strings.Split(norm, "\n") {
 		line = wrapExpandTabs(line)
 		var rows []string
 		switch rule {
@@ -215,6 +187,17 @@ func wrapRows(want string, limit int, rule wrapRule) []string {
 		}
 	}
 	return out
+}
+
+// wrapFirstWidth returns the cell width of the first visible (non-zero-width)
+// rune of s, or 0 if s has no visible runes.
+func wrapFirstWidth(s string) int {
+	for _, r := range s {
+		if cw := wrapRuneWidth(r); cw > 0 {
+			return cw
+		}
+	}
+	return 0
 }
 
 // wrapHard appends word to rows, breaking it at the row's edge; a character
@@ -239,7 +222,7 @@ func wrapLineKeep(line string, limit int) []string {
 		ww := wrapWidth(word)
 		if i > 0 {
 			rl := wrapWidth(rows[len(rows)-1])
-			startsHere := ww > 0 && ww+1 > limit && rl+1 < limit
+			startsHere := ww > 0 && ww+1 > limit && rl+1+wrapFirstWidth(word) <= limit
 			if rl+1+ww > limit && !startsHere {
 				rows = append(rows, " ")
 			} else {
@@ -257,12 +240,15 @@ func wrapLineKeep(line string, limit int) []string {
 
 // wrapLineAnsi is wrap-ansi's word wrap with hard wrapping, trim on or off.
 func wrapLineAnsi(line string, limit int, trim bool) []string {
+	if trim && strings.Trim(line, " \t") == "" {
+		return []string{""}
+	}
 	words := strings.Split(line, " ")
 	rows := []string{""}
 	hidden := map[int]bool{} // rows that start with a space that is not drawn
 	for i, word := range words {
 		if trim {
-			rows[len(rows)-1] = strings.TrimLeft(rows[len(rows)-1], " ")
+			rows[len(rows)-1] = strings.TrimLeft(rows[len(rows)-1], " \t")
 		}
 		rl := wrapWidth(rows[len(rows)-1])
 		if i > 0 {
@@ -278,8 +264,14 @@ func wrapLineAnsi(line string, limit int, trim bool) []string {
 		}
 		ww := wrapWidth(word)
 		if ww > limit {
-			remaining := limit - rl
-			breaksHere := 1 + (ww-remaining-1)/limit
+			remaining := 0
+			if limit > rl {
+				remaining = limit - rl
+			}
+			breaksHere := 1
+			if ww > remaining {
+				breaksHere += (ww - remaining - 1) / limit
+			}
 			breaksNext := (ww - 1) / limit
 			if breaksNext < breaksHere {
 				rows = append(rows, "")
