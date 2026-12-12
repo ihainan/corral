@@ -353,11 +353,12 @@ type cmdProber struct {
 	// so live-pane dedup only suppresses CLIs running on the same server.
 	socket string
 
-	clock     cmdClock
-	hasViewer func() bool
-	wakeFn    func()
-	host      *cmdHostRunner
-	sched     cmdScanSchedule
+	clock       cmdClock
+	hasViewer   func() bool
+	wakeFn      func()
+	host        *cmdHostRunner
+	sched       cmdScanSchedule
+	onScanFound func(map[string][]bgCmd)
 }
 
 type cmdPane struct {
@@ -584,6 +585,15 @@ func (p *cmdProber) setPoke(f func()) {
 func (p *cmdProber) setSocket(socket string) {
 	p.mu.Lock()
 	p.socket = socket
+	p.mu.Unlock()
+}
+
+func (p *cmdProber) setOnScanFound(fn func(map[string][]bgCmd)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onScanFound = fn
 	p.mu.Unlock()
 }
 
@@ -928,6 +938,9 @@ func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, a
 				continue
 			}
 			for _, c := range list {
+				if c.quiet || isSyntheticBgTask(c.Task) {
+					continue
+				}
 				if c.ownerPID == e.pid && c.ownerStart == e.start {
 					sids = append(sids, sk)
 					break
@@ -1296,6 +1309,17 @@ func runBatchedCmdScan(roundCtx context.Context, clk cmdClock, roundDeadline tim
 }
 
 func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, subs map[string][]bgAgent, ids map[string]map[string]bool, whole bool, err error, viewerAware, viewerActive bool) {
+	// Backfill verified task-directory aliases onto every prober receiving a
+	// complete shared host scan (not only the session whose SSH connection ran
+	// the scan) BEFORE locking p.mu so considerProc refreshes pane aliases cleanly.
+	if err == nil && whole && len(found) > 0 {
+		p.mu.Lock()
+		onFound := p.onScanFound
+		p.mu.Unlock()
+		if onFound != nil {
+			onFound(found)
+		}
+	}
 	p.mu.Lock()
 	// (What this look found, in place of the last's: one ended, or of a session no longer at
 	// work, goes with it — review of 11-25.)
@@ -2291,6 +2315,7 @@ pairs=
 _sc_cmd_pids=
 _ow_emitted=" "
 _ow_sids=" "
+_ow_sts=" "
 _ow_pairs=" "
 _sc_emit_owner() {
   _ow_p=$1
@@ -2300,6 +2325,7 @@ _sc_emit_owner() {
   [ -O "/proc/$_ow_p" ] || return 0
   _ow_st=$(sed 's/^.*) //' "/proc/$_ow_p/stat" 2>/dev/null | cut -d' ' -f20)
   case $_ow_st in ''|*[!0-9]*) return 0;; esac
+  _ow_sts="$_ow_sts$_ow_p:$_ow_st "
   _ow_env=$(tr '\0\n' '\n\001' <"/proc/$_ow_p/environ" 2>/dev/null)
   _ow_cfg=$(printf '%s\n' "$_ow_env" | sed -n 's/^CLAUDE_CONFIG_DIR=//p' | head -n 1)
   [ -n "$_ow_cfg" ] || _ow_cfg=$HOME/.claude
@@ -2327,6 +2353,15 @@ _sc_owner_sid() {
   *"$_os_key"*)
     _os_rest=${_ow_sids#*"$_os_key"}
     _os_out=${_os_rest%% *} ;;
+  esac
+}
+_sc_owner_st() {
+  _ost_out=
+  _ost_key=" $1:"
+  case $_ow_sts in
+  *"$_ost_key"*)
+    _ost_rest=${_ow_sts#*"$_ost_key"}
+    _ost_out=${_ost_rest%% *} ;;
   esac
 }
 if command -v pgrep >/dev/null 2>&1; then
@@ -2363,9 +2398,23 @@ for kp in $kpairs; do
     *"&& eval '"*"pwd -P >| "*)
       s=$(tr '\n\0' ' \n' <"/proc/$k/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_SESSION_ID=\([0-9a-fA-F-]*\)$/\1/p' | head -n 1)
       if [ -z "$s" ] && [ -n "$_kown" ]; then
-        _sc_emit_owner "$_kown"
-        _sc_owner_sid "$_kown"
-        s=$_os_out
+        _m_stat=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null)
+        _m_ppid=$(printf '%s' "$_m_stat" | cut -d' ' -f2)
+        _m_st=$(printf '%s' "$_m_stat" | cut -d' ' -f20)
+        if [ "$_m_ppid" = "$_kown" ]; then
+          _sc_emit_owner "$_kown"
+          _sc_owner_st "$_kown"
+          _m_ppid2=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null | cut -d' ' -f2)
+          _m_owst2=$(sed 's/^.*) //' "/proc/$_kown/stat" 2>/dev/null | cut -d' ' -f20)
+          case $_ost_out:$_m_st:$_m_owst2 in
+          ''*:*|*:''*|*:*''|*[!0-9:]*) ;;
+          *)
+            if [ "$_m_ppid2" = "$_kown" ] && [ "$_m_owst2" = "$_ost_out" ] && [ "$_ost_out" -le "$_m_st" ]; then
+              _sc_owner_sid "$_kown"
+              s=$_os_out
+            fi ;;
+          esac
+        fi
       fi
       [ -n "$s" ] || continue
       l="monitor:$s"
@@ -2388,14 +2437,30 @@ for kp in $kpairs; do
   esac
   [ "$n" -lt 256 ] || { echo more; break; }
   n=$((n + 1))
-  st=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null | cut -d' ' -f20)
+  _k_stat=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null)
+  _k_ppid=$(printf '%s' "$_k_stat" | cut -d' ' -f2)
+  st=$(printf '%s' "$_k_stat" | cut -d' ' -f20)
   case $l in
   codex:*|agy:*) t=$(tr '\0\n\t' '   ' <"/proc/$k/cmdline" 2>/dev/null | sed 's/^[^ ]*sh -l\{0,1\}c //' | head -c ` + strconv.Itoa(maxBgCmdMatchBytes+1) + `);; # (a shell's command; else the program itself, run as it is; +1 byte detects >4 KiB cut)
   monitor:*) t=$(tr '\0\n\t' '   ' <"/proc/$k/cmdline" 2>/dev/null | awk -v "m=&& eval '" '` + cmdEvalAwk + `' | head -c ` + strconv.Itoa(maxBgCmdMatchBytes+1) + `);;
   *) t=$(tr '\0\n\t' '   ' <"/proc/$k/cmdline" 2>/dev/null | awk -v "m=&& eval '" '` + cmdEvalAwk + `' | head -c 400);;
   esac
   if [ "$_is_claude_cmd" = 1 ] && [ -n "$_kown" ]; then
-    _sc_emit_owner "$_kown"
+    if [ "$_k_ppid" != "$_kown" ]; then
+      _kown=
+    else
+      _sc_emit_owner "$_kown"
+      _sc_owner_st "$_kown"
+      _k_ppid2=$(sed 's/^.*) //' "/proc/$k/stat" 2>/dev/null | cut -d' ' -f2)
+      _ow_st2=$(sed 's/^.*) //' "/proc/$_kown/stat" 2>/dev/null | cut -d' ' -f20)
+      case $_ost_out:$st:$_ow_st2 in
+      ''*:*|*:''*|*:*''|*[!0-9:]*) _kown= ;;
+      *)
+        if [ "$_k_ppid2" != "$_kown" ] || [ "$_ow_st2" != "$_ost_out" ] || [ "$_ost_out" -gt "$st" ]; then
+          _kown=
+        fi ;;
+      esac
+    fi
   fi
   _sc_line=$(printf 'cmd\t%s\t%s\t%s\t%s' "$k" "$st" "$(printf '%s' "$l" | tr '\t\n' '  ')" "$t")
   if ! _sc_emit "$_sc_line"; then
@@ -2551,6 +2616,8 @@ done
 # carry over.
 {
   _sc_sub_seen=" "
+  _sc_sub_sids=
+  _sc_sub_n=0
   for a in "$@"; do
     _sg=" $(printf '%s' "${a#?:}" | tr ',' ' ') "
     _slist=$_sg
@@ -2569,21 +2636,40 @@ done
     for s in $_slist; do
       case $_sc_sub_seen in *" $s "*) continue;; esac
       _sc_sub_seen="$_sc_sub_seen$s "
-      _sole_claude_log "$s"
-      [ "$_lfound" -eq 1 ] || continue
-      for d in "${_best%.jsonl}/subagents"; do
-        [ -d "$d" ] || continue
-        _sc_find_sub "$d" |
-          awk -v s="$s" -v maxn=` + strconv.Itoa(subCandPerSession) + ` -v maxb=` + strconv.Itoa(subCandBytesPerSession) + ` '{
-            b += length($0) + 1
-            if ($0 == "UNSORTED_CAP" || NR > maxn || b > maxb) {
-              print "CAP\t"
-              exit
-            }
-            print s "\t" $0
-          }'
-        break
-      done
+      _sc_sub_sids="$_sc_sub_sids $s"
+      _sc_sub_n=$((_sc_sub_n + 1))
+    done
+  done
+  _sc_per_n=` + strconv.Itoa(subCandPerSession) + `
+  _sc_per_b=` + strconv.Itoa(subCandBytesPerSession) + `
+  _sc_batch_cap=0
+  if [ "$_sc_sub_n" -gt 1 ]; then
+    if [ $((_sc_sub_n * _sc_per_n)) -gt ` + strconv.Itoa(subCandTotalMax) + ` ]; then
+      _sc_per_n=$((` + strconv.Itoa(subCandTotalMax) + ` / _sc_sub_n))
+      [ "$_sc_per_n" -ge 1 ] || _sc_per_n=1
+      _sc_batch_cap=1
+    fi
+    if [ $((_sc_sub_n * _sc_per_b)) -gt ` + strconv.Itoa(subCandTotalBytes) + ` ]; then
+      _sc_per_b=$((` + strconv.Itoa(subCandTotalBytes) + ` / _sc_sub_n))
+      [ "$_sc_per_b" -ge 512 ] || _sc_per_b=512
+      _sc_batch_cap=1
+    fi
+  fi
+  for s in $_sc_sub_sids; do
+    _sole_claude_log "$s"
+    [ "$_lfound" -eq 1 ] || continue
+    for d in "${_best%.jsonl}/subagents"; do
+      [ -d "$d" ] || continue
+      _sc_find_sub "$d" |
+        awk -v s="$s" -v maxn="$_sc_per_n" -v maxb="$_sc_per_b" -v bcap="$_sc_batch_cap" '{
+          b += length($0) + 1
+          if ($0 == "UNSORTED_CAP" || NR > maxn || b > maxb) {
+            if (bcap != 1) print "CAP\t"
+            exit
+          }
+          print s "\t" $0
+        }'
+      break
     done
   done
 } | {
@@ -2598,7 +2684,8 @@ done
     _sc_tot_c=$((_sc_tot_c + 1))
     _sc_tot_b=$((_sc_tot_b + ${#j} + 1))
     if [ "$_sc_tot_c" -gt ` + strconv.Itoa(subCandTotalMax) + ` ] || [ "$_sc_tot_b" -gt ` + strconv.Itoa(subCandTotalBytes) + ` ]; then
-      _sc_mark_budget
+      # Per-session/batch truncation at total cap: keep already-scanned commands
+      # (including Codex/agy) and subagents intact without marking budget cut.
       break
     fi
     if [ "$s" != "$_sc_cur_s" ]; then _sc_cur_s=$s; _sc_cur_i=0; fi

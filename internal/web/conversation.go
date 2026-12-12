@@ -483,6 +483,9 @@ fi
 # (The host's clock now: when its processes were seen, by the clock they
 # started by.)
 printf 'hostnow=%s\0' "$(date +%s 2>/dev/null)"
+_bid=
+{ IFS= read -r _bid </proc/sys/kernel/random/boot_id; } 2>/dev/null || _bid=
+[ -n "$_bid" ] && printf 'bootid=%s\0' "$_bid"
 nl=$(printf '\nx'); nl=${nl%x}
 btime=$(sed -n 's/^btime \([0-9]*\)$/\1/p' /proc/stat 2>/dev/null); hz=$(getconf CLK_TCK 2>/dev/null)
 case $hz in ''|*[!0-9]*|0) hz=;; esac
@@ -1308,6 +1311,7 @@ type convoLocated struct {
 	noProc                         bool             // the host has no /proc
 	fastIncomplete                 bool             // pane-tree fast locate could not confirm a single candidate
 	hostNow                        int64            // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string           // Linux /proc/sys/kernel/random/boot_id when available
 	resumeOf                       map[int64]string // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
@@ -1389,6 +1393,13 @@ func parseConvoLocate(out string) (l convoLocated) {
 		if v, ok := strings.CutPrefix(rec, "hostnow="); ok {
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n < 1e11 {
 				l.hostNow = n*1000 + 999
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "bootid="); ok {
+			v = strings.TrimSpace(v)
+			if convoUUID.MatchString(v) {
+				l.bootID = strings.ToLower(v)
 			}
 			continue
 		}
@@ -2523,11 +2534,14 @@ func pickConvoProc(procs []convoProc, persistence, pane, herdrSocket, tmuxPID, p
 		}
 		return false
 	}
-	// (Higher first, in that order.)
-	rank := func(p *convoProc) [2]bool {
-		return [2]bool{want != "" && p.sid == want, !under(p)}
+	// (Higher first, in that order:
+	//   1. not started under another agent in this pane (descendant cannot beat parent);
+	//   2. foreground process in the pane (suspended old agent cannot beat foreground agent);
+	//   3. session ID hint only as a tiebreaker among equal (!under, fg) peers.)
+	rank := func(p *convoProc) [3]bool {
+		return [3]bool{!under(p), p.fg, want != "" && p.sid == want}
 	}
-	ahead := func(a, b [2]bool) bool {
+	ahead := func(a, b [3]bool) bool {
 		for k := range a {
 			if a[k] != b[k] {
 				return a[k]
@@ -2536,7 +2550,7 @@ func pickConvoProc(procs []convoProc, persistence, pane, herdrSocket, tmuxPID, p
 		return false
 	}
 	var best *convoProc
-	var bestRank [2]bool
+	var bestRank [3]bool
 	for _, p := range in {
 		if r := rank(p); best == nil || ahead(r, bestRank) || r == bestRank && p.start > best.start {
 			best, bestRank = p, r
@@ -9024,14 +9038,20 @@ func (s *Server) serveSubagentFromRoot(w http.ResponseWriter, r *http.Request, s
 			hp = herdr.Pane{ID: paneID, Agent: "claude"}
 		}
 		info := s.paneClaudeSession(sess, hp)
-		projDir := path.Dir(root)
-		for _, alias := range info.all() {
-			if !convoUUID.MatchString(alias) || strings.EqualFold(alias, mainSID) {
-				continue
-			}
-			cand := projDir + "/" + strings.ToLower(alias)
-			if !slices.Contains(homes, cand) {
-				homes = append(homes, cand)
+		if info.TermMismatch || (info.HasLocated && !info.has(mainSID)) || (!info.HasLocated && info.Current != "" && !info.has(mainSID)) {
+			writeError(w, http.StatusConflict, "session_changed", "the Claude Code session in this pane changed")
+			return
+		}
+		if info.HasLocated && info.has(mainSID) {
+			projDir := path.Dir(root)
+			for _, alias := range info.all() {
+				if !isValidLocatedSID(alias) || strings.EqualFold(alias, mainSID) {
+					continue
+				}
+				cand := projDir + "/" + strings.ToLower(alias)
+				if !slices.Contains(homes, cand) {
+					homes = append(homes, cand)
+				}
 			}
 		}
 	}

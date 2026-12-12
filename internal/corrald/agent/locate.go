@@ -235,6 +235,14 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 	out.WriteString(strconv.FormatInt(now.Unix(), 10))
 	out.WriteByte(0)
 
+	if rawBoot, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, "sys", "kernel", "random", "boot_id")); err == nil {
+		if bid := strings.TrimSpace(string(rawBoot)); bid != "" && !strings.ContainsAny(bid, "\r\n\x00") {
+			out.WriteString("bootid=")
+			out.WriteString(bid)
+			out.WriteByte(0)
+		}
+	}
+
 	btime := l.readBtime()
 	hz := l.readClkTck()
 

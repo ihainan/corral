@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-12",
+		Zh: []string{
+			"主机辅助进程在定位对话进程时会一并上报本机启动标识，让网关重启后仍能准确确认 Claude Code 会话归属同一主机与同一进程，避免误判会话冲突。",
+		},
+		En: []string{
+			"The helper daemon now reports the host kernel boot ID when locating conversation processes so the gateway can confirm a Claude Code session belongs to the same host boot and process after a gateway restart instead of falsely reporting a session conflict.",
+		},
+	},
+	{
 		Version: "2026-12-11",
 		Zh: []string{
 			"在卡片上回答 Claude Code 的审批时，长命令、长路径、网址、搜索词或问题被 Claude Code 在提示框内自动折行，不再被误判为与智能体要执行的内容不一致而拒绝。现在会按绘制该提示的 Claude Code 版本重新排版预期内容，与屏幕逐行一致才放行；内容哪怕只差一个字符仍会拒绝。",

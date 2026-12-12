@@ -193,15 +193,25 @@ func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Ses
 }
 
 func (s *Server) readClaudeInstanceLogTail(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool) {
+	return s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, claudeInstanceTailBytes)
+}
+
+func (s *Server) readClaudeInstanceLogTailBytes(ctx context.Context, sess *term.Session, logPath string, tailBytes int) ([]byte, bool) {
 	if strings.TrimSpace(logPath) == "" || sess == nil || sess.Client() == nil {
 		return nil, false
+	}
+	if tailBytes <= 0 {
+		tailBytes = claudeInstanceTailBytes
+	}
+	if tailBytes > claudeInstanceMaxTailBytes {
+		tailBytes = claudeInstanceMaxTailBytes
 	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	// (The same window corrald checks the instance in before each key: a
 	// question with previews can be one log line far longer than the 16 KiB
 	// the conversation's tails read.)
-	raw, err := sshx.Output(tctx, sess.Client(), claudeInstanceTailCommand(logPath), claudeInstanceTailBytes+64)
+	raw, err := sshx.Output(tctx, sess.Client(), claudeInstanceTailBytesCommand(logPath, tailBytes), tailBytes+64)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil, false
 	}
@@ -494,10 +504,13 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 // (semLogTailBytes): a pending call found here is one it can verify.
 const claudeInstanceTailBytes = 512 << 10
 
-// claudeInstanceTailCommand reads the end of one Claude Code session log,
-// given as an argument (never in the script).
-func claudeInstanceTailCommand(logPath string) string {
-	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && tail -c `+strconv.Itoa(claudeInstanceTailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
+// claudeInstanceTailBytesCommand reads the last tailBytes of one Claude Code
+// session log, given as an argument (never in the script).
+func claudeInstanceTailBytesCommand(logPath string, tailBytes int) string {
+	if tailBytes <= 0 {
+		tailBytes = claudeInstanceTailBytes
+	}
+	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && tail -c `+strconv.Itoa(tailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
 }
 
 // semScreenKey: what a screen read is cached under. Two panes can show the

@@ -24,13 +24,14 @@ const (
 
 // ClaudeInstanceMatch is returned by FindPendingClaudeToolUse.
 type ClaudeInstanceMatch struct {
-	Status     InstanceStatus  `json:"status"`
-	ID         string          `json:"id,omitempty"`
-	ToolName   string          `json:"tool_name,omitempty"`
-	ToolInput  json.RawMessage `json:"tool_input,omitempty"`
-	CWD        string          `json:"cwd,omitempty"`
-	Version    string          `json:"version,omitempty"` // Claude Code version that made the call
-	Candidates []string        `json:"candidates,omitempty"`
+	Status             InstanceStatus  `json:"status"`
+	ID                 string          `json:"id,omitempty"`
+	ToolName           string          `json:"tool_name,omitempty"`
+	ToolInput          json.RawMessage `json:"tool_input,omitempty"`
+	CWD                string          `json:"cwd,omitempty"`
+	Version            string          `json:"version,omitempty"` // Claude Code version that made the call
+	Candidates         []string        `json:"candidates,omitempty"`
+	AllCandidatesMatch bool            `json:"all_candidates_match,omitempty"`
 }
 
 // ClaudeInstanceCheck is returned by VerifyClaudeToolUsePending.
@@ -302,10 +303,21 @@ func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (Claude
 			return m, false
 		default:
 			ids := make([]string, len(matches))
+			allMatch := true
+			anyMatch := false
 			for i, item := range matches {
 				ids[i] = item.id
+				if ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, sem) {
+					anyMatch = true
+				} else {
+					allMatch = false
+				}
 			}
-			return ClaudeInstanceMatch{Status: InstanceAmbiguous, Candidates: ids}, false
+			return ClaudeInstanceMatch{
+				Status:             InstanceAmbiguous,
+				Candidates:         ids,
+				AllCandidatesMatch: allMatch,
+			}, !anyMatch
 		}
 	}
 }

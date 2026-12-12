@@ -1209,6 +1209,17 @@ func sameWrappedText(a, b string) bool {
 	return false
 }
 
+// MenuPromptSameFor reports whether initialScreen and liveScreen still show
+// the same prompt subject (and Claude semantic ContentHash when applicable).
+func MenuPromptSameFor(agent, initialScreen, liveScreen string) bool {
+	initMenu, ok1 := ParseChoiceMenuFor(agent, initialScreen)
+	liveMenu, ok2 := ParseChoiceMenuFor(agent, liveScreen)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return menuPromptSame(agent, initialScreen, initMenu, liveScreen, liveMenu)
+}
+
 // menuPromptSame verifies that initialScreen and liveScreen show the same
 // prompt subject (command/question/tool/approval body) so a re-read showing
 // a different command with identical option labels ("1. Yes") is refused.

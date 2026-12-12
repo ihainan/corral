@@ -652,6 +652,29 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 
 	// 2. Narrow 60-col permanent-allow fixture: choice name mismatch MUST refuse
 	//    with 409 menu_unreadable and send ZERO keys.
+	const narrowSID = "aaaaaaaa-1111-4111-8111-111111111199"
+	const narrowLog = "/home/demo/.claude/projects/-work/" + narrowSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: narrowSID, log: narrowLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/home/demo/projects/corral-gateway","message":{"content":[{"type":"tool_use","id":"toolu_narrow","name":"Bash","input":{"command":"touch /home/demo/projects/corral-gateway/internal/web/\nhandlers/out.txt","description":"Create output file"}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
 	narrowBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "menu-parity", "claude-narrow-60-permanent-allow.txt"))
 	if err != nil {
 		t.Fatal(err)

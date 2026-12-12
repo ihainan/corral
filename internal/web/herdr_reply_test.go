@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/term"
 )
 
 // fakeHerdr is a herdr server on a Unix socket: it answers snapshots and
@@ -186,6 +187,13 @@ func herdrReplyEnv(t *testing.T, h *harness, admin *client, hd *fakeHerdr) (base
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
 		if cmd == herdr.KeysCommand {
 			return noHerdrConfig // (none: herdr's default keys)
+		}
+		if strings.Contains(cmd, "CORRAL_REPLY_PROBE=1") {
+			return func(ch ssh.Channel) {
+				ch.Write([]byte("CORRAL_REPLY_PROBE=1\x00bootid=11111111-1111-4111-8111-111111111111\x00btime=1700000000\x00hz=100\x00otherowns=0\x00"))
+				ch.CloseWrite()
+				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
 		}
 		if cmd != herdr.DiscoverCommand {
 			return nil
@@ -852,16 +860,46 @@ func TestHerdrUnboundRejectsClippedClaudeApproval(t *testing.T) {
 		t.Fatalf("expected 0 keys typed on clipped refusal, got %v", hd.typed())
 	}
 
-	// 2. Complete (unclipped) prompt on unbound herdr endpoint keeps working.
+	// 2. Complete (unclipped) Claude prompt without a verified foreground
+	//    process/log instance MUST also fail closed (Item 2), and succeeds once
+	//    verified against the current session log.
 	fullScreen := makeClaudeBashPromptScreen("echo full-visible-ok")
 	hd.setScreen(fullScreen)
 	rFullScr := admin.do("GET", base+"screen", nil)
 	mustStatus(t, rFullScr, 200, "get full herdr screen")
 	digFull, _ := rFullScr.json()["digest"].(string)
+	rUnverified := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "keys": []string{"enter"}})
+	mustStatus(t, rUnverified, 409, "unverified claude prompt must fail closed")
+	if rUnverified.code() != "cannot_verify" {
+		t.Fatalf("unverified claude reply code = %q, want cannot_verify (%s)", rUnverified.code(), rUnverified.Body)
+	}
+	const fullSID = "aaaaaaaa-1111-4111-8111-111111111111"
+	const fullLog = "/home/user/.claude/projects/-work/" + fullSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: fullSID, log: fullLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_full_ok","name":"Bash","input":{"command":"echo full-visible-ok"}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
 	rFull := admin.do("POST", base+"reply", map[string]any{"digest": digFull, "keys": []string{"enter"}})
-	mustStatus(t, rFull, 200, "full visible prompt on unbound herdr entry")
+	mustStatus(t, rFull, 200, "full visible prompt with verified instance")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
-		t.Fatalf("expected enter typed for full visible prompt, got %v", got)
+		t.Fatalf("expected enter typed for verified full visible prompt, got %v", got)
 	}
 }
 
@@ -984,6 +1022,29 @@ func TestHerdrDigitAndEnterRejectChangedPromptSubjectOrCursor(t *testing.T) {
 	// 3. Digit reply: Read 2 moves cursor onto "Type something." -> 409 menu_changed, 0 keys.
 	askOpt1 := "☐ Pick\nWhich option?\n\n❯ 1. Alpha\n  2. Beta\n  3. Type something.\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
 	askOnOwn := strings.Replace(strings.Replace(askOpt1, "❯ 1. Alpha", "  1. Alpha", 1), "  3. Type something.", "❯ 3. Type something.", 1)
+	const askSID = "dddddddd-4444-4444-8444-444444444455"
+	const askLog = "/home/user/.claude/projects/-work/" + askSID + ".jsonl"
+	notifyTimingMu.Lock()
+	prevAskProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:        true,
+			scanAt:        time.Now(),
+			bootID:        "11111111-1111-4111-8111-111111111111",
+			btime:         1700000000,
+			hz:            100,
+			fgClaudeCount: 1,
+			fgClaude:      &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: askSID, log: askLog, herdrPane: pane, herdrSocket: sock},
+			logBytes:      []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_pick","name":"AskUserQuestion","input":{"questions":[{"header":"Pick","question":"Which option?","options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"),
+			logOK:         true,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevAskProbe
+		notifyTimingMu.Unlock()
+	})
 	hd.mu.Lock()
 	hd.onRead = nil
 	hd.screen = askOpt1

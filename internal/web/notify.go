@@ -2431,7 +2431,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				al.logPath = logPath
 				al.releasedSubagentID = relID
 			}
-		} else if sem != nil && isFileWriteScreenTool(sem.ToolName) {
+		} else if w.kind == waitKindApprove || (sem != nil && (sem.Kind == convo.PromptKindClaudePermission || isFileWriteScreenTool(sem.ToolName) || isBashScreenTool(sem.ToolName))) {
 			allowQuickButtons = false
 		}
 	}

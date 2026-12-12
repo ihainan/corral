@@ -1519,6 +1519,8 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		tmuxTarget = b.Pane
 	}
 	var front *convoProc
+	var frontScanAt time.Time
+	var frontBootID string
 	if sess.CurrentPersistence() == "herdr" {
 		if plan := planHerdrFastLocate(livePI, b.Pane, herdr.Pane{}, false); plan.mode == herdrFastPIDs {
 			tFast := time.Now()
@@ -1536,6 +1538,8 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 				}
 				if p, ok := fastLocateAccept(located, b.Pane, socket, s.herdrWantSID(sess, b.Pane)); ok && !located.noProc && p != nil && p.pid == b.PID && p.start == b.Start && p.sid == b.Session {
 					front = p
+					frontScanAt = tFast
+					frontBootID = located.bootID
 				}
 			}
 		}
@@ -1582,9 +1586,8 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		}
 		s.perfLocate("locate.full", tLoc, nil, len(located.procs), sess.HostID)
 		front = pickConvoProc(located.procs, sess.CurrentPersistence(), b.Pane, socket, located.tmuxPID, located.paneTTY, s.herdrWantSID(sess, b.Pane))
-	}
-	if front != nil && sess.CurrentPersistence() == "herdr" && b.Pane != "" && front.agent == "claude" && convoUUID.MatchString(front.sid) {
-		s.locatedProcEverywhere(sess, b.Pane, front.pid, front.start, front.agent, front.sid, front.log, liveTermID, time.Now())
+		frontScanAt = tLoc
+		frontBootID = located.bootID
 	}
 	herdrSessionMismatch := false
 	if liveHerdrSID != "" && !strings.EqualFold(liveHerdrSID, b.Session) {
@@ -1619,6 +1622,12 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	case liveHerdrStatus == herdr.StatusWorking || liveHerdrStatus == herdr.StatusBlocked:
 		fail(rwErr(http.StatusConflict, "agent_busy", "the agent is busy"))
 		return
+	}
+	// Update locate cache ONLY after PID/SID/foreground/agent checks pass,
+	// stamped with the scan's start time so an older scan never overwrites a
+	// newer locate.
+	if sess.CurrentPersistence() == "herdr" && b.Pane != "" && front.agent == "claude" && isValidLocatedSID(front.sid) && !frontScanAt.IsZero() {
+		s.locatedProcEverywhereWithBoot(sess, b.Pane, front.pid, front.start, front.agent, front.sid, front.log, liveTermID, frontBootID, frontScanAt)
 	}
 	if status := s.convoFreshStatusInteractive(ctx, sess, &convoBind{PID: front.pid, Start: front.start, Session: front.sid}, true); status != "" && status != "idle" {
 		fail(rwErr(http.StatusConflict, "agent_busy", "the agent is busy or waiting for input"))
