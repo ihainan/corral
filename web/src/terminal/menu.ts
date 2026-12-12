@@ -231,6 +231,51 @@ function goesBetween(lines: string[], i: number, nextKey: number): boolean {
   return false
 }
 
+// Whether line i is a column-0 wrapped continuation of the LAST numbered option
+// (when no subsequent numbered option exists below it, e.g. Antigravity CLI
+// narrow pane wrapping a long path on option 2 of 2).
+function goesAfterLast(lines: string[], i: number, hasFooterCue: boolean): boolean {
+  if (i <= 0) return false
+  const raw = lines[i]
+  if (!raw || raw[0] === ' ' || raw[0] === '\t') return false
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    keyHint.test(raw) ||
+    isAskKeyHintLine(trimmed) ||
+    between.test(raw) ||
+    isDecorativeLine(raw) ||
+    isStatusFooterLine(raw) ||
+    isScrollHint(raw) ||
+    submitRowRe.test(raw) ||
+    menuLine.test(raw) ||
+    /^(?:●|⏺|⎿|❯|›)\s/.test(raw) ||
+    /[?？]$/.test(trimmed)
+  ) {
+    return false
+  }
+  const prevRaw = lines[i - 1]
+  if (!prevRaw || prevRaw.endsWith(' ') || prevRaw.endsWith('\t')) return false
+  const prevTrimmed = prevRaw.trim()
+  if (!prevTrimmed || /[?？]$/.test(prevTrimmed)) return false
+  const pathWrap = isSoftWrappedPathJoin(prevTrimmed, trimmed)
+  if (!pathWrap) {
+    if (!hasFooterCue || hintLine.test(raw) || prevTrimmed.length < 16 || /[.!]$/.test(prevTrimmed)) {
+      return false
+    }
+  }
+  for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
+    const m = menuLine.exec(lines[j])
+    if (m) return Number(m[2]) >= 2
+    const t = lines[j].trim()
+    if (!t || keyHint.test(lines[j]) || between.test(lines[j]) || isDecorativeLine(lines[j]) || /[?？]$/.test(t)) return false
+    if (j > 0 && !moreLine.test(lines[j]) && (lines[j][0] === ' ' || lines[j][0] === '\t' || lines[j - 1].endsWith(' ') || lines[j - 1].endsWith('\t'))) {
+      return false
+    }
+  }
+  return false
+}
+
 // A choice of Codex's wrapped: rejoined with the space the line broke at,
 // unless it broke after a hyphen within a word, as Codex wraps ("made-by-"
 // "codex.txt": a file's name). (A break at a space before "-C" is a space.
@@ -354,6 +399,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   let footerLimit = 0
   let totalSkipped = 0
+  let hasFooterCue = beside || !!rawFooter
   const maxFooter = hasAskFooter ? 12 : menuFooterLimit
   const maxSkipped = hasAskFooter ? 48 : menuFooterLimit
   while (
@@ -362,7 +408,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     totalSkipped < maxSkipped &&
     !menuLine.test(lines[end - 1]) &&
     !(hasAskFooter && submitRowRe.test(lines[end - 1])) &&
-    !goesOn(lines, end - 1, beside)
+    !goesOn(lines, end - 1, beside) &&
+    !(!told && goesAfterLast(lines, end - 1, hasFooterCue))
   ) {
     const l = lines[end - 1]
     if (previewOnly?.[end - 1]) {
@@ -446,6 +493,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       }
     }
     if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
+    if (keyHint.test(l) || describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) hasFooterCue = true
     end--
     totalSkipped++
     footerLimit++
@@ -480,6 +528,10 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         const prevRaw = i > 0 ? lines[i - 1] : ''
         const softWrap = rawLine.length > 0 && rawLine[0] !== ' ' && rawLine[0] !== '\t' && !prevRaw.endsWith(' ') && !prevRaw.endsWith('\t')
         more.unshift({ text: rawLine.trim(), softWrap })
+        continue
+      }
+      if (!told && rows.length === 0 && goesAfterLast(lines, i, hasFooterCue)) {
+        more.unshift({ text: lines[i].trim(), softWrap: true })
         continue
       }
       // (A blank or a rule with more choices above it: still the menu.)

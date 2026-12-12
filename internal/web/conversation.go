@@ -6459,10 +6459,54 @@ dv_check_enter() {
   [ -n "$dvs" ] || exit 20
   printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
 }
+reply_check_digit() {
+  _rd_saved_k=$k
+  _rd_digit=$1
+  [ "$dv" != reply ] || exit 21
+  front_or_exit 3
+  k=$_rd_saved_k
+  if [ "$mode" = tmux ]; then
+    lk=$(mktemp) || exit 21
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+    tcmd capture-pane -p -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 21; }
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+  else
+    lk=$(mktemp) || exit 21
+    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 21; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 21; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) rm -f "$lk"; lk=; exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
+  reply:*)
+    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
+    d=$(cat "$lk" | steady_pipe | sha256sum)
+    [ "${d%% *}" = "${gate#reply:}" ] || { rm -f "$lk"; lk=; exit 20; } ;;
+  esac
+  rm -f "$lk"; lk=
+}
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
     front_or_exit 3
+    case $gate in
+    reply:*|replycd:*)
+      _has_digit=0
+      for _dk in "$@"; do
+        case $_dk in [0-9]) _has_digit=1; break ;; esac
+      done
+      if [ "$_has_digit" = 1 ]; then
+        [ $# -eq 1 ] || exit 21
+        case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi ;;
+    esac
     [ $# -gt 0 ] && typing=1
     dv_moved=0
     for k in "$@"; do
@@ -6470,6 +6514,7 @@ if [ "$mode" = tmux ]; then
         sleep 0.3
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
+        case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
         check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
@@ -6519,6 +6564,17 @@ else
   cr=$(printf '\r')
   if [ "$len" = keys ]; then
     front || exit 3
+    case $gate in
+    reply:*|replycd:*)
+      _has_digit=0
+      for _dk in "$@"; do
+        case $_dk in [0-9]) _has_digit=1; break ;; esac
+      done
+      if [ "$_has_digit" = 1 ]; then
+        [ $# -eq 1 ] || exit 21
+        case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi ;;
+    esac
     [ $# -gt 0 ] && typing=1
     dv_moved=0
     for k in "$@"; do
@@ -6545,6 +6601,7 @@ else
         dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
+        case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
         check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
@@ -6600,6 +6657,7 @@ fi`
 	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", replyDigitCheckPipe)  // (see convo_reply.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk)             // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)

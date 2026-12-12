@@ -1208,6 +1208,8 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 			admin := h.admin()
 			hd := newFakeHerdr(t)
 			hd.setScreen(narrow)
+			hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
+			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
 			base, id := herdrReplyEnv(t, h, admin, hd)
 			h.srv.herdrSocks.setServer(id, "k-agy-oldout-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
 				return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
@@ -1399,6 +1401,35 @@ func TestHerdrDialogRefusesStaleIdenticalClaudeInstanceAndMissingInstanceID(t *t
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "1" {
 		t.Fatalf("fresh dialog typed = %v, want [1]", got)
 	}
+
+	// 5. Duplicate submit of the SAME instance (toolu_review4_2) within 10s -> 409 already_answered.
+	rDup := admin.do("POST", base+"reply", map[string]any{"digest": shown2["digest"], "instance_id": inst2, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rDup, 409, "duplicate submit of same instance within 10s")
+	if rDup.code() != "already_answered" || len(hd.typed()) != 1 {
+		t.Fatalf("duplicate same-instance submit = (%q, typed=%v), want already_answered and 1 key total", rDup.code(), hd.typed())
+	}
+
+	// 6. A NEW identical-screen approval (toolu_review4_3) arrives within 10s after
+	//    answering toolu_review4_2 through Corral: submitting with the new instance_id
+	//    MUST succeed and NOT be blocked as already_answered.
+	log3 := log2 +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_review4_2","content":"/work"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_review4_3","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	notifyTimingMu.Lock()
+	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
+		return []byte(log3), true
+	}
+	notifyTimingMu.Unlock()
+	shown3 := admin.do("GET", base+"screen", nil).json()
+	inst3, _ := shown3["instance_id"].(string)
+	if inst3 != "toolu_review4_3" || shown3["digest"] != shown2["digest"] {
+		t.Fatalf("third GET screen = (inst=%q, dig=%v), want toolu_review4_3 with identical digest", inst3, shown3["digest"])
+	}
+	rNext := admin.do("POST", base+"reply", map[string]any{"digest": shown3["digest"], "instance_id": inst3, "keys": []string{"1"}, "choice": "Yes"})
+	mustStatus(t, rNext, 200, "new identical-screen instance within 10s must not be blocked as already_answered")
+	if got := hd.typed(); len(got) != 2 || got[1]["keys"].([]any)[0] != "1" {
+		t.Fatalf("new identical-screen instance typed = %v, want 2 keys", got)
+	}
 }
 
 func TestHerdrAgyNotificationQuickReplyMatchesRecentScrollback(t *testing.T) {
@@ -1485,6 +1516,10 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	admin := h.admin()
 	hd := newFakeHerdr(t)
 	ocPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ocAllowOnceAnsi := strings.Replace(ocPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+	ocAlwaysAnsi := strings.Replace(ocPlain, "Always allow", "\x1b[7mAlways allow\x1b[0m", 1)
+	ocRejectAnsi := strings.Replace(ocPlain, "Reject", "\x1b[7mReject\x1b[0m", 1)
+
 	hd.setScreen(ocPlain)
 	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
 	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
@@ -1494,32 +1529,66 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
 	}, nil)
 
+	// 1. Plain screen with NO ANSI highlight -> GET screen omits focused_choice and POST Enter refuses 409 menu_unreadable, 0 keys.
+	shownPlain := admin.do("GET", base+"screen", nil).json()
+	digPlain, _ := shownPlain["digest"].(string)
+	if fc, _ := shownPlain["focused_choice"].(string); fc != "" {
+		t.Fatalf("plain OpenCode screen must not report focused_choice, got %q", fc)
+	}
+	rPlain := admin.do("POST", base+"reply", map[string]any{"digest": digPlain, "keys": []string{"enter"}})
+	mustStatus(t, rPlain, 409, "OpenCode plain screen without highlight must refuse")
+	if rPlain.code() != "menu_unreadable" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode plain Enter = (%q, typed=%v), want menu_unreadable and 0 keys", rPlain.code(), hd.typed())
+	}
+
+	// 2. Dialog opens when ANSI highlights "Allow once" -> GET screen records focused_choice="Allow once".
+	hd.setScreen(ocAllowOnceAnsi)
 	shown := admin.do("GET", base+"screen", nil).json()
 	dig, _ := shown["digest"].(string)
+	focused, _ := shown["focused_choice"].(string)
+	if focused != "Allow once" {
+		t.Fatalf("GET screen focused_choice = %q, want Allow once (body=%v)", focused, shown)
+	}
 
-	// 1. Highlight shifts in terminal (via ANSI) from Allow once -> Reject before Enter -> 409 menu_changed, 0 keys.
-	ocRejectAnsi := strings.Replace(ocPlain, "Reject", "\x1b[7mReject\x1b[0m", 1)
+	// 3. Bare Enter without choice is refused fail-closed even when ANSI highlight is readable.
+	rNoChoice := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	mustStatus(t, rNoChoice, 409, "OpenCode targetless Enter must refuse")
+	if rNoChoice.code() != "menu_unreadable" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode targetless Enter = (%q, typed=%v), want menu_unreadable and 0 keys", rNoChoice.code(), hd.typed())
+	}
+
+	// 4. User switches focus in terminal from "Allow once" -> "Always allow" AFTER dialog opened
+	//    and BEFORE clicking Enter (plain text & digest stay identical!). Submitting with the
+	//    dialog's recorded target ("Allow once") MUST be refused 409 menu_changed, 0 keys.
+	hd.setScreen(ocAlwaysAnsi)
+	rSwitchedBeforeClick := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
+	mustStatus(t, rSwitchedBeforeClick, 409, "OpenCode focus switched after open and before click")
+	if rSwitchedBeforeClick.code() != "menu_changed" || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode focus switched before click = (%q, typed=%v), want menu_changed and 0 keys", rSwitchedBeforeClick.code(), hd.typed())
+	}
+
+	// 5. Highlight shifts between POST's first read and final read ("Allow once" -> "Reject") -> 409 menu_changed, 0 keys.
 	var reads atomic.Int32
 	hd.mu.Lock()
 	hd.onRead = func(string) string {
 		if reads.Add(1) == 1 {
-			return ocPlain
+			return ocAllowOnceAnsi
 		}
 		return ocRejectAnsi
 	}
 	hd.mu.Unlock()
-	rShift := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	rShift := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
 	mustStatus(t, rShift, 409, "OpenCode highlight moved before Enter")
 	if rShift.code() != "menu_changed" || len(hd.typed()) != 0 {
 		t.Fatalf("OpenCode shifted highlight = (%q, typed=%v), want menu_changed and 0 keys", rShift.code(), hd.typed())
 	}
 
-	// 2. Steady OpenCode horizontal permission menu -> 200 OK and sends Enter.
+	// 6. Steady ANSI-highlighted OpenCode horizontal permission menu with matching choice -> 200 OK and sends Enter.
 	hd.mu.Lock()
 	hd.onRead = nil
-	hd.screen = ocPlain
+	hd.screen = ocAllowOnceAnsi
 	hd.mu.Unlock()
-	rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
 	mustStatus(t, rOK, 200, "OpenCode horizontal permission Enter")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("OpenCode horizontal typed = %v, want [enter]", got)

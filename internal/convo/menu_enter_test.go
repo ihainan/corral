@@ -2103,6 +2103,155 @@ func TestAgyNarrowPathSoftWrapEnterAndDigitParity(t *testing.T) {
 	if err := PressMenuEnterFor(context.Background(), "agy", narrow, target, true, func(context.Context) (string, error) { return wideSelected2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
 		t.Fatalf("PressMenuEnterFor narrow->wide agy = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
+
+	// Column-0 soft-wrap on the LAST numbered option (no option 3 below it).
+	lastWrapped := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/tool --check",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/tool",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	lastJoined := strings.Replace(lastWrapped, "long-direct\nory/", "long-directory/", 1)
+	mLast, ok := ParseChoiceMenuFor("agy", lastWrapped)
+	if !ok || len(mLast.Options) != 2 || mLast.Options[1].Label != "Always allow /work/long-directory/bin/tool" {
+		t.Fatalf("ParseChoiceMenuFor(agy last-option wrap) = (%+v, %v)", mLast, ok)
+	}
+	lastTarget, err := ResolveMenuEnterTarget("agy", lastWrapped, []string{"down", "enter"}, "Always allow /work/long-directory/bin/tool")
+	if err != nil || lastTarget != "2. Always allow /work/long-directory/bin/tool" {
+		t.Fatalf("ResolveMenuEnterTarget(agy last-option wrap) = (%q, %v)", lastTarget, err)
+	}
+	if digTarget, derr := ResolveMenuDigitTarget("agy", lastWrapped, []string{"2"}, "Always allow /work/long-directory/bin/tool"); derr != nil || digTarget != lastTarget {
+		t.Fatalf("ResolveMenuDigitTarget(agy last-option wrap) = (%q, %v), want (%q, nil)", digTarget, derr, lastTarget)
+	}
+	wideLast2 := strings.Replace(strings.Replace(lastJoined, "› 1. Allow once", "  1. Allow once", 1), "  2. Always allow", "› 2. Always allow", 1)
+	sent = 0
+	if err := PressMenuEnterFor(context.Background(), "agy", lastWrapped, lastTarget, true, func(context.Context) (string, error) { return wideLast2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+		t.Fatalf("PressMenuEnterFor(agy last-option wrap) = (err=%v, sent=%d), want (nil, 1)", err, sent)
+	}
+
+	// Path segment containing a hint keyword ("cancel") must NOT be skipped as footer.
+	lastHintWord := strings.Join([]string{
+		"Allow running this command?",
+		"  /work/long-directory/bin/cancel-tool",
+		"",
+		"› 1. Allow once",
+		"  2. Always allow /work/long-direct",
+		"ory/bin/cancel-tool",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	mHint, ok := ParseChoiceMenuFor("agy", lastHintWord)
+	if !ok || len(mHint.Options) != 2 || mHint.Options[1].Label != "Always allow /work/long-directory/bin/cancel-tool" {
+		t.Fatalf("ParseChoiceMenuFor(agy last-option hint word) = (%+v, %v)", mHint, ok)
+	}
+
+	// Negative guard: unrelated output below a stale menu must NOT parse as a last-option wrap.
+	staleMenuOutput := "Do you want to proceed?\n❯ 1. Yes\n  2. No\nRunning command...\n"
+	if mStale, ok := ParseChoiceMenuFor("agy", staleMenuOutput); ok {
+		t.Fatalf("stale menu followed by command output must not parse, got %+v", mStale)
+	}
+}
+
+func TestScrolledOrGappedMenuRefusesCombinedArrowAndEnter(t *testing.T) {
+	// 1. Narrow gapped AskUserQuestion (based on real testdata/screens/ask-narrow-scrolled-partial.txt
+	//    with cursor moved onto option 2): options 1, 2, 5. Chat about this (options 3 & 4 off-screen).
+	//    Sending ["down", "enter"] from option 2 MUST NOT compute option 5 ("Chat about this");
+	//    pre-resolution must refuse ErrMenuUnreadable. Standalone ["enter"] still resolves option 2.
+	gapBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "ask-narrow-scrolled-partial.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapOn2 := strings.Replace(
+		strings.Replace(string(gapBytes), "❯ 1. 接口 + 缓存兜底 (Recommended)", "  1. 接口 + 缓存兜底 (Recommended)", 1),
+		"↓ 2. 只读缓存",
+		"❯ ↓ 2. 只读缓存",
+		1,
+	)
+	if got, err := ResolveMenuEnterTarget("claude", gapOn2, []string{"down", "enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuEnterTarget(gapped, down+enter, empty) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
+	if got, err := ResolveMenuEnterTarget("claude", gapOn2, []string{"down", "enter"}, "Chat about this"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuEnterTarget(gapped, down+enter, Chat) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
+	if got, _, valid := MenuTargetForKeys(gapOn2, []string{"down", "enter"}); valid {
+		t.Fatalf("MenuTargetForKeys(gapped, down+enter) = (%q, valid=true), want valid=false", got)
+	}
+	if got, err := ResolveMenuEnterTarget("claude", gapOn2, []string{"enter"}, "只读缓存"); err != nil || got != "2. 只读缓存" {
+		t.Fatalf("ResolveMenuEnterTarget(gapped, enter) = (%q, %v), want (2. 只读缓存, nil)", got, err)
+	}
+	semGap, ok := ParseClaudePromptSemantic(gapOn2)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(gapOn2) failed")
+	}
+	if got, err := ResolveSemanticEnterTarget(semGap, []string{"down", "enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveSemanticEnterTarget(gapped, down+enter, empty) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
+	if got, err := ResolveSemanticEnterTarget(semGap, []string{"down", "enter"}, "Chat about this"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveSemanticEnterTarget(gapped, down+enter, Chat) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
+	if got, err := ResolveSemanticEnterTarget(semGap, []string{"enter"}, "只读缓存"); err != nil || got != "2. 只读缓存" {
+		t.Fatalf("ResolveSemanticEnterTarget(gapped, enter) = (%q, %v), want (2. 只读缓存, nil)", got, err)
+	}
+
+	// 2. Scrolled multi-select slice (option 1 scrolled off top: 2..4 + Next).
+	scrolledSlice := strings.Join([]string{
+		"────────────────────────────────────────",
+		"  ↑ 1 more line",
+		"❯ 2. [ ] Export",
+		"  3. [ ] Import",
+		"  4. [ ] Audit",
+		"  Next",
+		"",
+		"Enter to select · ↑/↓ to navigate · Space to toggle",
+	}, "\n")
+	for _, keys := range [][]string{{"up", "enter"}, {"down", "enter"}} {
+		if got, err := ResolveMenuEnterTarget("claude", scrolledSlice, keys, ""); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuEnterTarget(scrolled, %v) = (%q, %v), want ErrMenuUnreadable", keys, got, err)
+		}
+		if got, _, valid := MenuTargetForKeys(scrolledSlice, keys); valid {
+			t.Fatalf("MenuTargetForKeys(scrolled, %v) = (%q, valid=true), want valid=false", keys, got)
+		}
+	}
+	if got, err := ResolveMenuEnterTarget("claude", scrolledSlice, []string{"enter"}, "[ ] Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("ResolveMenuEnterTarget(scrolled, enter) = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+	semScrolled, ok := ParseClaudePromptSemantic(scrolledSlice)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(scrolledSlice) failed")
+	}
+	for _, keys := range [][]string{{"up", "enter"}, {"down", "enter"}} {
+		if got, err := ResolveSemanticEnterTarget(semScrolled, keys, ""); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveSemanticEnterTarget(scrolled, %v) = (%q, %v), want ErrMenuUnreadable", keys, got, err)
+		}
+	}
+	if got, err := ResolveSemanticEnterTarget(semScrolled, []string{"enter"}, "[ ] Export"); err != nil || got != "2. [ ] Export" {
+		t.Fatalf("ResolveSemanticEnterTarget(scrolled, enter) = (%q, %v), want (2. [ ] Export, nil)", got, err)
+	}
+
+	// 3. Top-visible scrolled single-select (options 1..2 visible, more options below).
+	bottomScrolled := strings.Join([]string{
+		"────────────────────────────────────────",
+		"←  ☐ Q1  ✔ Submit  →",
+		"",
+		"Choose one?",
+		"  1. Alpha",
+		"❯ 2. Beta",
+		"  ↓ 2 more lines",
+		"",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	if got, err := ResolveMenuEnterTarget("claude", bottomScrolled, []string{"down", "enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveMenuEnterTarget(bottomScrolled, down+enter) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
+	if semBot, ok := ParseClaudePromptSemantic(bottomScrolled); !ok {
+		t.Fatal("ParseClaudePromptSemantic(bottomScrolled) failed")
+	} else if got, err := ResolveSemanticEnterTarget(semBot, []string{"down", "enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("ResolveSemanticEnterTarget(bottomScrolled, down+enter) = (%q, %v), want ErrMenuUnreadable", got, err)
+	}
 }
 
 func TestOpenCodeHorizontalPermissionMenuEnter(t *testing.T) {
@@ -2111,37 +2260,59 @@ func TestOpenCodeHorizontalPermissionMenuEnter(t *testing.T) {
 	defer func() { MenuEnterRepaintPause = origPause }()
 
 	plainOC := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
-	target, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"enter"}, "")
-	if err != nil || target != "Allow once" {
-		t.Fatalf("OpenCode plain Enter = (%q, %v), want (Allow once, nil)", target, err)
+	// Plain text with no ANSI highlight and no explicit text marker MUST fail closed (never default to option 0).
+	if m, ok := ParseChoiceMenuFor("opencode", plainOC); ok {
+		t.Fatalf("OpenCode plain text without highlight must fail closed, got %+v", m)
+	}
+	if target, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"enter"}, "Allow once"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("OpenCode plain Enter = (%q, %v), want ErrMenuUnreadable", target, err)
+	}
+	sent := 0
+	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return plainOC, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuUnreadable) || sent != 0 {
+		t.Fatalf("OpenCode plain PressMenuEnterFor = (err=%v, sent=%d), want (ErrMenuUnreadable, 0)", err, sent)
+	}
+
+	ansiAllowOnce := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   \x1b[7mAllow once\x1b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ansiAlways := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   \x1b[7mAlways allow\x1b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ansiReject := strings.Replace(plainOC, "Reject", "\x1b[48;2;250;178;131mReject\x1b[0m", 1)
+
+	// Bare Enter without wantChoice MUST be refused fail-closed on OpenCode horizontal bars.
+	if target, err := ResolveMenuEnterTarget("opencode", ansiAllowOnce, []string{"enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("OpenCode targetless Enter = (%q, %v), want ErrMenuUnreadable", target, err)
+	}
+	// Matching wantChoice resolves cleanly.
+	if target, err := ResolveMenuEnterTarget("opencode", ansiAllowOnce, []string{"enter"}, "Allow once"); err != nil || target != "Allow once" {
+		t.Fatalf("OpenCode ANSI Allow once Enter = (%q, %v), want (Allow once, nil)", target, err)
 	}
 	// Navigating right to Always allow or Reject resolves the exact horizontal option.
-	if got, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"right", "enter"}, "Always allow"); err != nil || got != "Always allow" {
+	if got, err := ResolveMenuEnterTarget("opencode", ansiAllowOnce, []string{"right", "enter"}, "Always allow"); err != nil || got != "Always allow" {
 		t.Fatalf("OpenCode right+enter = (%q, %v), want (Always allow, nil)", got, err)
 	}
-	if got, err := ResolveMenuEnterTarget("opencode", plainOC, []string{"right", "right", "enter"}, "Reject"); err != nil || got != "Reject" {
+	if got, err := ResolveMenuEnterTarget("opencode", ansiAllowOnce, []string{"right", "right", "enter"}, "Reject"); err != nil || got != "Reject" {
 		t.Fatalf("OpenCode right+right+enter = (%q, %v), want (Reject, nil)", got, err)
 	}
-	// ANSI highlighted "Always allow" is detected as Selected=1.
-	ansiAlways := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   \x1b[7mAlways allow\x1b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
-	if got, err := ResolveMenuEnterTarget("opencode", ansiAlways, []string{"enter"}, ""); err != nil || got != "Always allow" {
+	// Focus shifted from Allow once -> Always allow between dialog open and submit -> ErrMenuChanged.
+	if got, err := ResolveMenuEnterTarget("opencode", ansiAlways, []string{"enter"}, "Allow once"); !errors.Is(err, ErrMenuChanged) {
+		t.Fatalf("OpenCode shifted focus before submit = (%q, %v), want ErrMenuChanged", got, err)
+	}
+	// ANSI highlighted "Always allow" with matching wantChoice resolves cleanly.
+	if got, err := ResolveMenuEnterTarget("opencode", ansiAlways, []string{"enter"}, "Always allow"); err != nil || got != "Always allow" {
 		t.Fatalf("OpenCode ANSI Always allow Enter = (%q, %v), want (Always allow, nil)", got, err)
 	}
 	// Highlight moved from Allow once to Reject before Enter -> ErrMenuChanged, 0 keys.
-	ansiReject := strings.Replace(plainOC, "Reject", "\x1b[48;2;250;178;131mReject\x1b[0m", 1)
-	sent := 0
-	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return ansiReject, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+	sent = 0
+	if err := PressMenuEnterFor(context.Background(), "opencode", ansiAllowOnce, "Allow once", false, func(context.Context) (string, error) { return ansiReject, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
 		t.Fatalf("OpenCode highlight moved to Reject = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
 	}
 	// Command changed ($ echo needs-ok -> $ rm -rf /tmp/x) -> ErrMenuChanged, 0 keys.
-	otherCmd := strings.Replace(plainOC, "$ echo needs-ok", "$ rm -rf /tmp/x", 1)
+	otherCmd := strings.Replace(ansiAllowOnce, "$ echo needs-ok", "$ rm -rf /tmp/x", 1)
 	sent = 0
-	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return otherCmd, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+	if err := PressMenuEnterFor(context.Background(), "opencode", ansiAllowOnce, "Allow once", false, func(context.Context) (string, error) { return otherCmd, nil }, func(context.Context) error { sent++; return nil }); !errors.Is(err, ErrMenuChanged) || sent != 0 {
 		t.Fatalf("OpenCode command changed = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
 	}
-	// Unchanged OpenCode permission prompt -> sends Enter.
+	// Unchanged ANSI-highlighted OpenCode permission prompt -> sends Enter.
 	sent = 0
-	if err := PressMenuEnterFor(context.Background(), "opencode", plainOC, "Allow once", false, func(context.Context) (string, error) { return plainOC, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+	if err := PressMenuEnterFor(context.Background(), "opencode", ansiAllowOnce, "Allow once", false, func(context.Context) (string, error) { return ansiAllowOnce, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
 		t.Fatalf("OpenCode steady Enter = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
 }

@@ -93,11 +93,11 @@ func TestScreenOfDigest(t *testing.T) {
 	}
 }
 
-// The gate is an argument of its own, quoted, before the keys.
+// The gate and host instance arguments are individually quoted before the keys.
 func TestConvoGateArgument(t *testing.T) {
 	cmd := convoGatedCommand("reply:"+strings.Repeat("b", 64), "tmux", "s", "%3", "", 7, 9, sidA, 0, []string{"1"}, 0)
-	if !strings.HasSuffix(cmd, ` 0 'reply:`+strings.Repeat("b", 64)+`' '1'`) {
-		t.Fatalf("%s", cmd[len(cmd)-100:])
+	if !strings.HasSuffix(cmd, ` 0 'reply:`+strings.Repeat("b", 64)+`' '' '' '1'`) {
+		t.Fatalf("%s", cmd[len(cmd)-110:])
 	}
 }
 
@@ -119,7 +119,7 @@ func TestConvoGateOnTheHost(t *testing.T) {
 	title := filepath.Join(dir, "title.json")
 	// (Its screen: screen.txt; a text pasted makes it next.txt, where there is one.)
 	screenFile, nextFile := filepath.Join(dir, "screen.txt"), filepath.Join(dir, "next.txt")
-	asked := "Do you want to proceed?\n 1. Yes\n"
+	asked := "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
 	os.WriteFile(filepath.Join(dir, "herdr"), []byte("#!/bin/sh\nif [ \"$1 $2\" = 'pane read' ]; then cat "+screenFile+"; [ -e "+screenFile+".fails ] && exit 1; exit 0; fi\nif [ \"$1 $2\" = 'pane get' ]; then cat "+title+"; exit 0; fi\nif [ \"$1 $2\" = 'pane send-text' ] && [ -f "+nextFile+" ]; then if [ -f "+nextFile+".delay ]; then (sleep $(cat "+nextFile+".delay); mv "+nextFile+" "+screenFile+") & else mv "+nextFile+" "+screenFile+"; fi; fi\n"+
 		// (As Claude Code: Enter takes what its box shows (next.entered, the
 		// box after); come before a slow paste is shown (next still there:
@@ -137,9 +137,9 @@ func TestConvoGateOnTheHost(t *testing.T) {
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["HERDR_PANE_ID"] = "p1"
-    os.execvp("sleep", ["sleep", "30"])
+    os.execvp("sleep", ["sleep", "120"])
 print(pid, flush=True)
-time.sleep(30)`)
+time.sleep(120)`)
 	out, _ := helper.StdoutPipe()
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ time.sleep(30)`)
 	state := func(status, why string) {
 		os.WriteFile(filepath.Join(dir, ".claude", "sessions", strconv.Itoa(pid)+".json"), []byte(fmt.Sprintf(`{"pid":%d,"sessionId":%q,"status":%q,"waitingFor":%q}`, pid, sidA, status, why)), 0o644)
 	}
-	sum := sha256.Sum256([]byte("Do you want to proceed?\n 1. Yes\n"))
+	sum := sha256.Sum256([]byte(asked))
 	shown := hex.EncodeToString(sum[:])
 	run := func(gate string, keys []string) int {
 		os.Remove(typed)
@@ -182,6 +182,15 @@ time.sleep(30)`)
 	if got := run("reply:"+shown, []string{"1"}); got != 0 || wrote() != "pane send-keys p1 1" {
 		t.Fatalf("the screen answered: exit %d, typed %q", got, wrote())
 	}
+	// An unreadable/cursorless screen must be refused (exit 21) on single-digit reply,
+	// matching corrald's pre-digit menu verification.
+	unreadable := "Do you want to proceed?\n 1. Yes\n"
+	unreadableSum := sha256.Sum256([]byte(unreadable))
+	showing(unreadable)
+	if got := run("reply:"+hex.EncodeToString(unreadableSum[:]), []string{"1"}); got != 21 || wrote() != "" {
+		t.Fatalf("unreadable screen digit reply: exit %d, typed %q, want 21 and empty", got, wrote())
+	}
+	showing(asked)
 	state("waiting", "dialog open")
 	if got := run("reply:"+shown, []string{"1"}); got != 9 || wrote() != "" {
 		t.Fatalf("a dialog of its own is no question: exit %d, typed %q", got, wrote())
@@ -420,9 +429,9 @@ func TestScreenJoinedForAnswer(t *testing.T) {
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["HERDR_PANE_ID"] = "p1"
-    os.execvp("sleep", ["sleep", "30"])
+    os.execvp("sleep", ["sleep", "120"])
 print(pid, flush=True)
-time.sleep(30)`)
+time.sleep(120)`)
 	out, _ := helper.StdoutPipe()
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
@@ -696,9 +705,9 @@ func TestAskUserQuestionFreeInputWithBackgroundTasks(t *testing.T) {
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["HERDR_PANE_ID"] = "p1"
-    os.execvp("sleep", ["sleep", "30"])
+    os.execvp("sleep", ["sleep", "120"])
 print(pid, flush=True)
-time.sleep(30)`)
+time.sleep(120)`)
 	out, _ := helper.StdoutPipe()
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)

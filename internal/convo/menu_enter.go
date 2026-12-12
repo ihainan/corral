@@ -114,11 +114,12 @@ type MenuOption struct {
 
 // ParsedMenu holds the parsed options and cursor index of an on-screen menu.
 type ParsedMenu struct {
-	Kind     string // "devin" | "numbered" | "cursor"
+	Kind     string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
 	Options  []MenuOption
 	Selected int
 	MenuTop  int    // starting line index of the menu block (-1 for non-line menus)
 	Subject  string // normalized multi-line prompt subject above the menu (or Devin approval body)
+	Scrolled bool   // true when options are a scrolled/partial slice or have a numbering gap
 }
 
 // cleanMenuScreen strips NUL, CR, and ANSI SGR escape sequences.
@@ -736,6 +737,66 @@ func menuGoesBetween(lines []string, i int, nextKey int) bool {
 	return false
 }
 
+// menuGoesAfterLast reports whether lines[i] is a column-0 soft-wrapped
+// continuation of the LAST numbered menu option (when no subsequent numbered
+// option appears below it, e.g. Antigravity CLI narrow pane wrapping a long
+// path on the final option).
+func menuGoesAfterLast(lines []string, i int, hasFooterCue bool) bool {
+	if i <= 0 {
+		return false
+	}
+	raw := lines[i]
+	if len(raw) == 0 || raw[0] == ' ' || raw[0] == '\t' {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" ||
+		menuKeyHintRe.MatchString(raw) ||
+		IsAskKeyHintLine(trimmed) ||
+		menuBetweenRuleRe.MatchString(raw) ||
+		IsDecorativeLine(raw) ||
+		IsStatusFooterLine(raw) ||
+		IsScrollHint(raw) ||
+		menuSubmitRowRe.MatchString(raw) ||
+		menuNumberedRowRe.MatchString(raw) ||
+		isMenuTurnBoundary(raw) ||
+		strings.HasSuffix(trimmed, "?") ||
+		strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	prevRaw := lines[i-1]
+	if prevRaw == "" || strings.HasSuffix(prevRaw, " ") || strings.HasSuffix(prevRaw, "\t") {
+		return false
+	}
+	prevTrimmed := strings.TrimSpace(prevRaw)
+	if prevTrimmed == "" || strings.HasSuffix(prevTrimmed, "?") || strings.HasSuffix(prevTrimmed, "？") {
+		return false
+	}
+	pathWrap := isSoftWrappedPathJoin(prevTrimmed, trimmed)
+	if !pathWrap {
+		if !hasFooterCue || menuHintOrBlankRe.MatchString(raw) || len([]rune(prevTrimmed)) < 16 ||
+			strings.HasSuffix(prevTrimmed, ".") || strings.HasSuffix(prevTrimmed, "!") {
+			return false
+		}
+	}
+	for j := i - 1; j >= 0 && i-j <= maxMenuContLines; j-- {
+		if m := menuNumberedRowRe.FindStringSubmatch(lines[j]); m != nil {
+			n, _ := strconv.Atoi(m[2])
+			return n >= 2
+		}
+		t := strings.TrimSpace(lines[j])
+		if t == "" || menuKeyHintRe.MatchString(lines[j]) || menuBetweenRuleRe.MatchString(lines[j]) ||
+			IsDecorativeLine(lines[j]) || strings.HasSuffix(t, "?") || strings.HasSuffix(t, "？") {
+			return false
+		}
+		if j > 0 && !menuMoreLineRe.MatchString(lines[j]) &&
+			(lines[j][0] == ' ' || lines[j][0] == '\t' || strings.HasSuffix(lines[j-1], " ") || strings.HasSuffix(lines[j-1], "\t")) {
+			return false
+		}
+	}
+	return false
+}
+
 func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, allowScrolledSlice bool) (*ParsedMenu, bool) {
 	if !codex {
 		start := len(lines) - 10
@@ -799,7 +860,8 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 	for end > 0 && footerLimit < maxFooter && totalSkipped < maxSkipped &&
 		!menuNumberedRowRe.MatchString(lines[end-1]) &&
 		!(hasAskFooter && menuSubmitRowRe.MatchString(lines[end-1])) &&
-		!menuGoesOnMode(lines, end-1, beside, codex) {
+		!menuGoesOnMode(lines, end-1, beside, codex) &&
+		!(!told && menuGoesAfterLast(lines, end-1, hasFooterCue)) {
 		l := lines[end-1]
 		if previewOnly != nil && previewOnly[end-1] {
 			end--
@@ -947,6 +1009,10 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 				softWrap := len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '\t' &&
 					!strings.HasSuffix(prevRaw, " ") && !strings.HasSuffix(prevRaw, "\t")
 				more = append([]menuContPart{{text: strings.TrimSpace(rawLine), softWrap: softWrap}}, more...)
+				continue
+			}
+			if !told && len(rows) == 0 && menuGoesAfterLast(lines, i, hasFooterCue) {
+				more = append([]menuContPart{{text: strings.TrimSpace(lines[i]), softWrap: true}}, more...)
 				continue
 			}
 			if told && len(rows) > 0 && len(more) == 0 && menuBetweenRuleRe.MatchString(lines[i]) {
@@ -1128,7 +1194,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, allowS
 	if top > 0 {
 		subj = menuSubjectFromLines(menuPromptSubjectSlice(lines, top))
 	}
-	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj}, true
+	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue}, true
 }
 
 func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
@@ -1543,7 +1609,8 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		if !hasBelowHint && !hasPermHeader {
 			continue
 		}
-		// Determine highlighted option: ANSI SGR > explicit text marker > default 0.
+		// Determine highlighted option: ANSI SGR > explicit text marker; refuse
+		// fail-closed when highlight cannot be determined (never default to 0).
 		spans := make([][2]int, len(cands))
 		for i, c := range cands {
 			spans[i] = c.span
@@ -1565,16 +1632,10 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 					markedIdx = i
 				}
 			}
-			if markedCount > 1 {
+			if markedCount != 1 {
 				return nil, false
 			}
-			if markedCount == 1 {
-				selIdx = markedIdx
-			} else {
-				// OpenCode 2.2.6 renders the horizontal bar with the first
-				// option ("Allow once") initially focused when read in plain text.
-				selIdx = 0
-			}
+			selIdx = markedIdx
 		}
 		opts := make([]MenuOption, len(cands))
 		for i, c := range cands {
@@ -1648,13 +1709,52 @@ func MenuChoiceMatchesTarget(choice, target string) bool {
 	return wantLabel == gotLabel
 }
 
+func menuOptionsNonContiguous(opts []MenuOption) bool {
+	prevNum := 0
+	for _, o := range opts {
+		if o.IsSubmit || o.Number == 0 {
+			continue
+		}
+		if prevNum == 0 {
+			if o.Number > 1 {
+				return true
+			}
+		} else if o.Number != prevNum+1 {
+			return true
+		}
+		prevNum = o.Number
+	}
+	return false
+}
+
+func semanticOptionsNonContiguous(opts []PromptOption) bool {
+	prevNum := 0
+	for _, o := range opts {
+		if o.IsSubmit || o.Number == 0 {
+			continue
+		}
+		if prevNum == 0 {
+			if o.Number > 1 {
+				return true
+			}
+		} else if o.Number != prevNum+1 {
+			return true
+		}
+		prevNum = o.Number
+	}
+	return false
+}
+
 // ResolveMenuEnterTarget is the fail-closed pre-key resolver for menu Enter
 // replies. For any key sequence containing Enter, it refuses (returning
 // ErrMenuUnreadable) unless:
 //  1. A recognized menu with a highlighted cursor option is parsed from screen.
-//  2. The requested keys cleanly resolve to an in-bounds, non-empty target.
-//  3. When wantChoice is provided by the frontend, its option name matches the
-//     resolved target option name.
+//  2. The requested keys cleanly resolve to an in-bounds, non-empty target
+//     (and never combine arrow navigation with Enter on scrolled/gapped menus
+//     where array offsets can jump across off-screen options).
+//  3. When wantChoice is provided by the frontend (required for OpenCode
+//     horizontal bars where plain-text digests do not capture ANSI focus), its
+//     option name matches the resolved target option name.
 //
 // For non-Enter keys (e.g. Esc), it returns ("", nil).
 func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice string) (string, error) {
@@ -1670,6 +1770,11 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 	}
 	last := keys[len(keys)-1]
 	if last != "enter" && last != "Enter" {
+		return "", ErrMenuUnreadable
+	}
+	if len(keys) > 1 && (m.Scrolled || menuOptionsNonContiguous(m.Options)) {
+		// Scrolled/gapped menus must be navigated step-by-step before sending
+		// standalone Enter so arrow offsets can never land on a different row.
 		return "", ErrMenuUnreadable
 	}
 	idx := m.Selected
@@ -1700,6 +1805,15 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 	target := strings.TrimSpace(m.Options[idx].Target)
 	if target == "" {
 		return "", ErrMenuUnreadable
+	}
+	if m.Kind == "opencode_horizontal" {
+		if strings.TrimSpace(wantChoice) == "" {
+			return "", ErrMenuUnreadable
+		}
+		if !MenuChoiceMatchesTarget(wantChoice, target) {
+			return "", ErrMenuChanged
+		}
+		return target, nil
 	}
 	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) &&
 		!digitChoiceMatchesOptionInList(wantChoice, idx, digitMatchOptsFromMenu(m)) {
@@ -2415,6 +2529,9 @@ func MenuTargetForKeys(screen string, keys []string) (target string, hasMenu boo
 	if last != "enter" && last != "Enter" {
 		return "", true, false
 	}
+	if len(keys) > 1 && (m.Scrolled || menuOptionsNonContiguous(m.Options)) {
+		return "", true, false
+	}
 	idx := m.Selected
 	for _, k := range keys[:len(keys)-1] {
 		switch k {
@@ -2577,6 +2694,11 @@ func ResolveSemanticEnterTarget(sem *PromptSemantic, keys []string, wantChoice s
 	}
 	last := keys[len(keys)-1]
 	if last != "enter" && last != "Enter" {
+		return "", ErrMenuUnreadable
+	}
+	if len(keys) > 1 && (sem.Scrolled || semanticOptionsNonContiguous(sem.Options)) {
+		// Scrolled/gapped menus must be navigated step-by-step before sending
+		// standalone Enter so arrow offsets can never land on a different row.
 		return "", ErrMenuUnreadable
 	}
 	idx := sem.SelectedIndex

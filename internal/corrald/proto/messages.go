@@ -104,6 +104,12 @@ const (
 	// replies, re-reading before Claude multi-select digit toggles, and parsing
 	// scrolled/gapped Claude menus.
 	FeatureReplyMenuVerify = "reply_menu_verify"
+	// FeatureReplyMenuVerifyPlan indicates the daemon includes the full visible
+	// Codex plan body above "Implement this plan?" in final menu prompt-subject
+	// verification for Enter and digit replies (plus the accompanying narrow-wrap
+	// and scrolled-menu safeguards). Gateways only delegate Codex plan replies to
+	// daemons advertising this feature.
+	FeatureReplyMenuVerifyPlan = "reply_menu_verify_plan"
 	// FeaturePermissionHook indicates the daemon supports structured Claude Code
 	// PermissionRequest hooks (`corrald hook permission-request`,
 	// permission.register / permission.list / permission.decide, and
@@ -126,7 +132,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

@@ -491,6 +491,26 @@ const buildEnv = () => {
   assert.equal(opts.length, 3, 'agy narrow path menu must parse 3 choices')
   assert.equal(opts[1].rawLabel, 'Always allow /work/long-directory/bin/tool', 'agy mid-path soft wrap must join without space')
   assert.deepEqual(opts[1].keys, ['down', 'enter'], 'Esc to cancel menu uses arrow+enter')
+
+  // Column-0 wrap on the LAST numbered option (option 2 of 2), including hint keyword in path.
+  const agyLastWrap = [
+    'Allow running this command?',
+    '  /work/long-directory/bin/cancel-tool',
+    '',
+    '› 1. Allow once',
+    '  2. Always allow /work/long-direct',
+    'ory/bin/cancel-tool',
+    '',
+    'Esc to cancel',
+  ].join('\n')
+  const lastOpts = choices(agyLastWrap, 'agy')
+  assert.equal(lastOpts.length, 2, 'agy last-option wrap must parse 2 choices')
+  assert.equal(lastOpts[1].rawLabel, 'Always allow /work/long-directory/bin/cancel-tool', 'agy last-option wrap must join without space')
+  assert.deepEqual(lastOpts[1].keys, ['down', 'enter'])
+
+  // Stale menu followed by unrelated output must not parse.
+  const staleOut = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nRunning command...\n'
+  assert.equal(choices(staleOut, 'agy').length, 0, 'stale menu followed by output must not parse')
 }
 
 // 12. steadily refuses countdown retry if instance_id changed between reads.

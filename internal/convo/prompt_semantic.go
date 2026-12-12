@@ -1341,7 +1341,7 @@ func classifyAndBuildPrompt(rawLines, workLines []string, searchFloor, headerSta
 			qRows = qRows[:len(qRows)-1]
 		}
 		question := joinSmartWrapped(qLines)
-		scrolled := blk.startNum > 1 || blk.hasChatGap || (blk.hasScrollCue && question == "" && len(tabs) == 0)
+		scrolled := blk.startNum > 1 || blk.hasChatGap || blk.hasScrollCue
 		// Require at least a question or a tab bar so random lists don't match,
 		// EXCEPT on scrolled partial AskUserQuestion screens where header and
 		// question scrolled off the top (guarded by scroll cues + Ask menu features).

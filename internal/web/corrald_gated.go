@@ -582,6 +582,10 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
 			return sshFallback()
 		}
+		if (strings.HasPrefix(req.Gate, "preply:") || strings.HasPrefix(req.Gate, "creply:") || strings.EqualFold(req.Agent, "codex")) &&
+			!hello.HasFeature(proto.FeatureReplyMenuVerifyPlan) {
+			return sshFallback()
+		}
 	}
 
 	if strings.HasPrefix(req.Gate, "replycd:") {

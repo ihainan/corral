@@ -288,6 +288,38 @@ async function runInlineRefusalScenario(errToThrow) {
   assert.equal(alerts.length, 1, 'busy must render reply.busy')
 }
 
+// 2e. useConfirm sends focused_choice with Enter for OpenCode horizontal bars
+//     and requires a second confirmation tap when focused_choice is lasting ("Always allow").
+{
+  const hooks = makeHooks()
+  const sentCalls = []
+  const code = transpileDecl(replyFile, 'useConfirm')
+  const env = {
+    ...hooks,
+    lasting: (s) => (/always/i.test(s) ? 'always' : ''),
+    window: { setTimeout: () => 1, clearTimeout: () => {} },
+  }
+  const useConfirm = new Function(...Object.keys(env), `${code}; return useConfirm;`)(...Object.values(env))
+  const ocAllowOnce = { text: '△ Permission required\nAllow once   Always allow   Reject', digest: 'd-oc-1', focused_choice: 'Allow once' }
+  hooks.reset()
+  const c1 = useConfirm(ocAllowOnce, [], (keys, choice) => sentCalls.push({ keys, choice }))
+  c1.enter()
+  assert.deepEqual(sentCalls, [{ keys: ['enter'], choice: 'Allow once' }], 'Enter must pass focused_choice target')
+
+  // Lasting focused_choice ("Always allow") asks for a second tap first, then sends target.
+  sentCalls.length = 0
+  const ocAlways = { text: '△ Permission required\nAllow once   Always allow   Reject', digest: 'd-oc-1', focused_choice: 'Always allow' }
+  hooks.reset()
+  const c2a = useConfirm(ocAlways, [], (keys, choice) => sentCalls.push({ keys, choice }))
+  c2a.enter()
+  assert.equal(sentCalls.length, 0, 'first tap on lasting focused_choice must ask for confirmation')
+  hooks.reset()
+  const c2b = useConfirm(ocAlways, [], (keys, choice) => sentCalls.push({ keys, choice }))
+  assert.equal(c2b.asked, 'enter', 'asked state must be armed for enter')
+  c2b.enter()
+  assert.deepEqual(sentCalls, [{ keys: ['enter'], choice: 'Always allow' }], 'second tap sends Enter with Always allow target')
+}
+
 // 3. Bilingual i18n check: all new keys present in both ZH and EN; ZH uses no emoji.
 const i18nSrc = readSrc('../src/i18n.ts')
 const requiredKeys = [

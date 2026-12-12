@@ -1016,6 +1016,83 @@ func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
 	}
 }
 
+func TestOldCorraldWithOnlyReplyMenuVerifyFallsBackForCodexPlan(t *testing.T) {
+	// Review #2: An older corrald daemon advertising FeatureReplyMenuVerify but
+	// NOT FeatureReplyMenuVerifyPlan uses the old parser that omits the Codex
+	// plan body above "Implement this plan?". The gateway must fall back to
+	// gateway-side SSH verification instead of delegating to that old corrald.
+	oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != proto.FeatureReplyMenuVerifyPlan {
+			oldFeatures = append(oldFeatures, feat)
+		}
+	}
+	planScreenA := strings.Join([]string{
+		"• Proposed Plan",
+		"  1. Add unit test for feature negotiation",
+		"  2. Keep database schema untouched",
+		"",
+		"Implement this plan?",
+		"",
+		"› 1. Yes, implement this plan  Switch to Default and start coding.",
+		"  2. No, stay in Plan mode     Continue planning with the model.",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	planScreenB := strings.Replace(planScreenA, "Keep database schema untouched", "Drop production database tables", 1)
+	_, planDig, _ := screenOf([]byte(planScreenA))
+
+	runPlan := func(t *testing.T, features []string, keys []string, liveScreen string) (*sshFallbackReplyFixture, error) {
+		t.Helper()
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, features, planScreenA, "")
+		f.mu.Lock()
+		f.liveScreenFn = func() string { return liveScreen }
+		f.mu.Unlock()
+		_, err := f.env.srv.runGated(context.Background(), f.env.sess, gatedReq{
+			Gate:          "preply:" + planDig,
+			Mode:          "tmux",
+			Session:       "s1",
+			Pane:          "%0",
+			Keys:          keys,
+			Agent:         "codex",
+			MenuWant:      "1. Yes, implement this plan Switch to Default and start coding.",
+			InitialScreen: planScreenA,
+			What:          "reply",
+		})
+		return f, err
+	}
+
+	for _, keys := range [][]string{{"enter"}, {"1"}} {
+		// 1. Old corrald (only reply_menu_verify) + unchanged plan -> verified SSH fallback runs.
+		fOldOK, err := runPlan(t, oldFeatures, keys, planScreenA)
+		if err != nil {
+			t.Fatalf("old corrald codex plan (%v) unchanged err = %v, want nil via SSH fallback", keys, err)
+		}
+		if fOldOK.paneSendCalls.Load() != 0 || fOldOK.sshSendCalls.Load() != 1 {
+			t.Fatalf("old corrald codex plan (%v) calls: paneSend=%d sshSend=%d, want 0 and 1", keys, fOldOK.paneSendCalls.Load(), fOldOK.sshSendCalls.Load())
+		}
+
+		// 2. Old corrald (only reply_menu_verify) + changed plan body (identical menu & cursor) ->
+		//    gateway SSH fallback catches plan body change and refuses without sending any key.
+		fOldChanged, err := runPlan(t, oldFeatures, keys, planScreenB)
+		if err == nil {
+			t.Fatalf("old corrald codex plan (%v) with changed plan body must fail, got nil", keys)
+		}
+		if fOldChanged.paneSendCalls.Load() != 0 || fOldChanged.sshSendCalls.Load() != 0 {
+			t.Fatalf("old corrald codex plan (%v) changed must not send: paneSend=%d sshSend=%d", keys, fOldChanged.paneSendCalls.Load(), fOldChanged.sshSendCalls.Load())
+		}
+
+		// 3. New corrald (advertises FeatureReplyMenuVerifyPlan) -> routes directly to corrald.
+		fNewOK, err := runPlan(t, proto.DefaultFeatures(), keys, planScreenA)
+		if err != nil {
+			t.Fatalf("new corrald codex plan (%v) err = %v, want nil", keys, err)
+		}
+		if fNewOK.paneSendCalls.Load() != 1 || fNewOK.sshSendCalls.Load() != 0 {
+			t.Fatalf("new corrald codex plan (%v) calls: paneSend=%d sshSend=%d, want 1 and 0", keys, fNewOK.paneSendCalls.Load(), fNewOK.sshSendCalls.Load())
+		}
+	}
+}
+
 func TestCustomTmuxSocketSSHFallbackAtomicHostInstanceCheck(t *testing.T) {
 	pwdScreen := strings.Join([]string{
 		"────────────────────────────────────────",

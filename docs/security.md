@@ -137,6 +137,10 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - For `corrald` shared-daemon updates, a gateway only checks the hosts attached to it; when several gateways share one host, a host attached to another gateway is not part of the check.
 - A `corrald` scope-update notice can be lost if the gateway stops between committing the consent change and writing or sending the notice.
 - A new `corrald` release that keeps the same version string and capability manifest is not announced again.
+- Without `corrald`, approvals for released subagents can only be re-verified on the gateway; if the prompt is replaced by another subagent approval with an identical screen between that check and the remote keypress, the replacement is not detected.
+- Inline whitespace differences in a plan body are not compared when verifying plan confirmations.
+- Pressing **Esc** (cancel) from an answer card does not perform prompt instance verification; on SSH text replies, if the prompt is replaced by another waiting prompt between pasting the text and pressing Enter, that replacement is not detected.
+- Terminal fallbacks for Codex, Antigravity CLI (`agy`), and OpenCode verify the prompt by screen content and highlighted option, so two prompts with completely identical screens cannot be distinguished.
 
 ## Frequently Asked Questions
 

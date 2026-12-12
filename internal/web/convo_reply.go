@@ -515,6 +515,9 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 	}
 	target, err := convo.ResolveMenuEnterTarget(agent, enterScreen, keys, wantChoice)
 	if err != nil || target == "" {
+		if errors.Is(err, convo.ErrMenuChanged) {
+			return "", "menu_changed", convo.ErrMenuChanged.Error(), false
+		}
 		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
 	}
 	return target, "", "", true
@@ -538,3 +541,167 @@ func claudeInstanceTailBytesCommand(logPath string, tailBytes int) string {
 func semScreenKey(sessionID, pane, digest string) string {
 	return sessionID + "\x00" + pane + "\x00" + digest
 }
+
+// replyDigitCheckPipe verifies on the remote host right before pressing a
+// single digit key (1-9) on reply:/replycd: that the freshly re-read screen
+// still renders a readable numbered choice menu with exactly one cursor row
+// (not on Submit/Next or a free-text input row) and a unique printed option
+// matching $_rd_digit. Mirrors corrald's pre-digit fail-closed check.
+const replyDigitCheckPipe = `tr -d '\000\r' | LC_ALL=C awk -v want="$_rd_digit" '
+function strip_ansi(s) {
+  gsub(/\033\[[0-9;:]*m/, "", s)
+  return s
+}
+function trim(s) {
+  sub(/^[ \t]+/, "", s)
+  sub(/[ \t]+$/, "", s)
+  return s
+}
+function strip_edge(s) {
+  sub(/^[ \t]*(\||│)[ \t]*/, "", s)
+  sub(/[ \t]*(\||│)[ \t]*$/, "", s)
+  return s
+}
+function has_cursor(s) {
+  return (s ~ /^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)/)
+}
+function is_submit_row(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*/, "", t)
+  sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
+  t = tolower(t)
+  return (t == "submit" || t == "next")
+}
+function get_num_row(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*/, "", t)
+  if (t ~ /^[1-9][.)][ \t]+[^ \t]/) {
+    return substr(t, 1, 1) + 0
+  }
+  return 0
+}
+function row_label(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*[1-9][.)][ \t]+/, "", t)
+  sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
+  sub(/^\[[ xX✔✓]\][ \t]+/, "", t)
+  return tolower(trim(t))
+}
+function is_chat_row(s) {
+  return (row_label(s) == "chat about this")
+}
+function is_own_input(s,   t) {
+  t = row_label(s)
+  return (t ~ /^(type something|type your own|enter your own|tell (claude|codex|agy|devin|it) what to do differently|something else)/)
+}
+function is_footer_or_decor(s,   t, tl) {
+  t = trim(s)
+  if (t == "") return 1
+  if (t ~ /^(\||│|╭|╮|╰|╯|─|━|┌|┐|└|┘|├|┤|═|-)+$/) return 1
+  tl = tolower(t)
+  if (tl ~ /(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend|enter|tab|space to toggle|arrow|notes|ctrl\+|shift\+tab|more line|more option|shortcuts|bypass permissions|accept-edits|accept edits|auto mode|plan mode)/) return 1
+  if (t ~ /^(↑|↓|⏵|⏸)/) return 1
+  return 0
+}
+{
+  lines[NR] = strip_ansi($0)
+}
+END {
+  n = NR
+  while (n > 0 && trim(lines[n]) == "") n--
+  if (n <= 0) exit 1
+
+  end = n
+  skipped = 0
+  while (end > 0 && skipped < 24) {
+    l = lines[end]
+    if (get_num_row(l) > 0 || is_submit_row(l)) break
+    if (is_footer_or_decor(l)) {
+      end--
+      skipped++
+      continue
+    }
+    # Allow up to 3 wrapped continuation lines directly below the last numbered option
+    found_prev_num = 0
+    for (j = end - 1; j >= 1 && end - j <= 3; j--) {
+      if (get_num_row(lines[j]) >= 2) {
+        found_prev_num = 1
+        break
+      }
+      if (trim(lines[j]) == "" || is_footer_or_decor(lines[j])) break
+    }
+    if (found_prev_num && skipped > 0) {
+      end--
+      skipped++
+      continue
+    }
+    if (found_prev_num && l !~ /^[ \t]/ && lines[end - 1] ~ /[\/-][^ \t]*$/) {
+      end--
+      skipped++
+      continue
+    }
+    break
+  }
+  if (end <= 0) exit 1
+  if (get_num_row(lines[end]) <= 0 && !is_submit_row(lines[end])) exit 1
+
+  rc = 0
+  marked = 0
+  cont = 0
+  first_num = 0
+  have_chat_last = 0
+  for (i = end; i >= 1; i--) {
+    l = lines[i]
+    if (is_submit_row(l)) {
+      if (rc == 0 || (rc == 1 && have_chat_last)) {
+        rc++
+        r_num[rc] = 0
+        r_sub[rc] = 1
+        r_sel[rc] = has_cursor(l)
+        r_own[rc] = 0
+        if (r_sel[rc]) marked++
+        cont = 0
+        continue
+      }
+      break
+    }
+    num = get_num_row(l)
+    if (num > 0) {
+      if (first_num > 0 && num != first_num - 1) {
+        if (!(rc == 1 && have_chat_last && num < first_num)) break
+      }
+      first_num = num
+      rc++
+      r_num[rc] = num
+      r_sub[rc] = 0
+      r_sel[rc] = has_cursor(l)
+      r_own[rc] = is_own_input(l)
+      if (rc == 1 && is_chat_row(l)) have_chat_last = 1
+      if (r_sel[rc]) marked++
+      cont = 0
+      continue
+    }
+    if (trim(l) == "" || trim(l) ~ /^(─|━|-|═)+$/) {
+      cont++
+      if (cont > 3) break
+      continue
+    }
+    if (l ~ /\?[ \t]*$/ || l ~ /？[ \t]*$/) break
+    cont++
+    if (cont > 12) break
+  }
+  if (rc < 2 || marked != 1) exit 1
+
+  want_ok = 0
+  for (k = 1; k <= rc; k++) {
+    if (r_sel[k] && (r_sub[k] || r_own[k])) exit 1
+    if (!r_sub[k]) {
+      num = r_num[k]
+      if (seen[num]) exit 1
+      seen[num] = 1
+      if (num == want + 0) want_ok = 1
+    }
+  }
+  if (!want_ok) exit 1
+  exit 0
+}'`

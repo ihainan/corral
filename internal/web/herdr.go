@@ -2110,7 +2110,41 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	full, text, digest, cut, err := paneScreenFullFor(ctx, c, pane, agyPane)
+	hp, _ := s.herdrSocks.paneOf(sess.ID, pane)
+	agentKind := canonicalAgentKind(hp.Agent)
+	var full, text, digest string
+	var cut bool
+	var err error
+	var ocFocusedChoice string
+	if agentKind == "opencode" {
+		ansiRaw, aerr := c.ReadPaneANSI(ctx, pane, "visible", 0)
+		if aerr == nil {
+			ansiScreen := strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+			full = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiScreen), ""), " \t\n")
+			sum := sha256.Sum256(steadyScreen([]byte(full)))
+			digest = hex.EncodeToString(sum[:])
+			text = full
+			if len(text) > maxScreenBytes {
+				at := len(text) - maxScreenBytes
+				for at < len(text) && !utf8.RuneStart(text[at]) {
+					at++
+				}
+				text, cut = text[at:], true
+			}
+			if m, ok := convo.ParseChoiceMenuFor("opencode", ansiScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+				ocFocusedChoice = m.Options[m.Selected].Target
+			}
+		} else {
+			if fb, derr := herdr.Dial(ctx, sess.Client(), s.herdrSocks.get(sess.ID)); derr == nil {
+				full, text, digest, cut, err = paneScreenFullFor(ctx, fb, pane, false)
+				_ = fb.Close()
+			} else {
+				err = aerr
+			}
+		}
+	} else {
+		full, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agyPane)
+	}
 	if err != nil {
 		writeHerdrError(w, err)
 		return
@@ -2124,9 +2158,10 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if ocFocusedChoice != "" {
+		resp["focused_choice"] = ocFocusedChoice
+	}
 	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
-		hp, _ := s.herdrSocks.paneOf(sess.ID, pane)
-		agentKind := canonicalAgentKind(hp.Agent)
 		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
 			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
 				resp["prompt_kind"] = sem.Kind
@@ -2617,6 +2652,11 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	}
 	defer reader.Close()
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
+	if readAsOCAnsi && menuInitScreen != "" {
+		if m, ok := convo.ParseChoiceMenuFor("opencode", menuInitScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+			screen["focused_choice"] = m.Options[m.Selected].Target
+		}
+	}
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
 	}
@@ -2627,7 +2667,15 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
-	if lock.digest == digest && time.Since(lock.at) < answeredFor {
+	reqInstID := strings.TrimSpace(wantInstanceID)
+	if reqInstID == "" && alertBind != nil {
+		if alertBind.releasedSubagentID != "" {
+			reqInstID = convo.FormatReleasedSubagentInstanceID(alertBind.releasedSubagentID)
+		} else {
+			reqInstID = strings.TrimSpace(alertBind.instanceID)
+		}
+	}
+	if time.Since(lock.at) < answeredFor && lock.repeats(digest, reqInstID, "") {
 		recordRefusal("pre_submit", "already_answered", 0, []byte(fullShown))
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
@@ -3449,7 +3497,17 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		if verifiedClaude.relSubagentID != "" {
 			s.permHooks.consumeReleasedSubagent(sess.OwnerID, sess.HostID, verifiedClaude.relSubagentID)
 		}
-		lock.digest, lock.at = digest, time.Now()
+		answeredInstID := reqInstID
+		if answeredInstID == "" {
+			if verifiedClaude.relSubagentID != "" {
+				answeredInstID = convo.FormatReleasedSubagentInstanceID(verifiedClaude.relSubagentID)
+			} else if verifiedClaude.instID != "" {
+				answeredInstID = verifiedClaude.instID
+			} else if verifiedClaude.ambiguous && len(verifiedClaude.candidates) > 0 {
+				answeredInstID = herdrAmbiguousInstanceToken(verifiedClaude.candidates)
+			}
+		}
+		lock.digest, lock.instanceID, lock.stateHash, lock.at = digest, answeredInstID, "", time.Now()
 		s.notePaneInput(sess.ID, pane)
 		if devinPane && len(keys) == 1 && keys[0] == "esc" {
 			s.mayMarkRoundInterrupted(sess.ID, pane, roundBeforePress, doneDecisionEvidence{

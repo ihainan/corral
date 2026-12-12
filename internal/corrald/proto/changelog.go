@@ -28,13 +28,13 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-13",
 		Zh: []string{
 			"在卡片上用数字键回答审批或选择题时，主机组件会核对这个数字对应的正是你点的那个选项；勾选多选题的选项前会重新读一次屏幕，确认光标仍在菜单上，避免数字被输入到文本框里。",
-			"主机辅助进程新增对菜单最终核对（数字键提交前重读、多选勾选状态校验以及滚动菜单识别）的能力声明；当网关先于主机组件升级时，需要这项核对的回复会自动走带完整校验的 SSH 路径而不会跳过最终检查，升级主机组件后即切换为本机核对。",
+			"主机辅助进程新增对菜单最终核对（数字键提交前重读、多选勾选状态校验、滚动菜单识别，以及 Codex 计划正文完整核对）的能力声明；当网关先于主机组件升级时，需要对应核对的回复会自动走带完整校验的 SSH 路径而不会跳过检查，升级主机组件后即切换为本机核对。",
 			"主机辅助进程在定位对话进程时会一并上报本机启动标识，让网关重启后仍能准确确认 Claude Code 会话归属同一主机与同一进程，避免误判会话冲突。",
 			"先升级主机辅助进程、后升级网关时，旧版网关发来的不带选项目标的数字键回复也会在发键前重新核对实时菜单（无法识别则拒绝，不再跳过最终校验）；窄窗格里上下翻页浏览 Claude Code 单选/多选选项时，可见范围随光标滚动变化不再误判为题目变化而中断。",
 		},
 		En: []string{
 			"When a card answers an approval or choice with a digit key, the host helper checks that the digit is the option you clicked; before ticking a multi-select choice it reads the screen again to make sure the cursor is still on the menu, so the digit cannot land in a text box.",
-			"The host helper now advertises support for final menu verification (re-reading before digit replies, checking multi-select checkbox state, and recognizing scrolled menus); when the gateway is upgraded ahead of an older host helper, replies requiring these checks automatically use the fully verified SSH path instead of skipping them, and switch back to host-side checks once the helper is updated.",
+			"The host helper now advertises support for final menu verification (re-reading before digit replies, checking multi-select checkbox state, recognizing scrolled menus, and comparing the full Codex plan body); when the gateway is upgraded ahead of an older host helper, replies requiring these checks automatically use the fully verified SSH path instead of skipping them, and switch back to host-side checks once the helper is updated.",
 			"The helper daemon now reports the host kernel boot ID when locating conversation processes so the gateway can confirm a Claude Code session belongs to the same host boot and process after a gateway restart instead of falsely reporting a session conflict.",
 			"When the host helper is upgraded ahead of an older gateway, legacy digit replies that omit the option target still re-verify the live menu before pressing the digit (and refuse fail-closed if unreadable); navigating narrow scrolled Claude Code single-select or multi-select menus across viewport shifts no longer falsely aborts as a prompt change.",
 		},
