@@ -2320,3 +2320,182 @@ func TestSubscriptionsListConsistencyLoop(t *testing.T) {
 		}
 	})
 }
+
+func TestSubscriptionsClaudeRefreshStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	resetFuture := now.Add(48 * time.Hour).UTC().Format(time.RFC3339)
+
+	makeConfig := func(uuid string, weeklyUsed float64, fetchedAt time.Time) string {
+		return fmt.Sprintf(
+			`{"oauthAccount":{"accountUuid":%q},"cachedUsageUtilization":{"fetchedAtMs":%d,"accountUuid":%q,"utilization":{"seven_day":{"utilization":%.1f,"resets_at":%q}}}}`,
+			uuid, fetchedAt.UnixMilli(), uuid, weeklyUsed, resetFuture,
+		)
+	}
+
+	cases := []struct {
+		name           string
+		initialAge     time.Duration
+		usageExitCode  byte
+		updateOnUsage  bool
+		failSecondRead bool
+		wantStatus     int
+		wantCode       string
+		wantUnchanged  bool
+		wantUsageHits  int32
+		wantWeeklyUsed float64
+	}{
+		{
+			name:           "cached_within_15m_returns_unchanged",
+			initialAge:     5 * time.Minute,
+			usageExitCode:  0,
+			updateOnUsage:  true,
+			wantStatus:     http.StatusOK,
+			wantUnchanged:  true,
+			wantUsageHits:  0,
+			wantWeeklyUsed: 40,
+		},
+		{
+			name:           "stale_15m_fetches_new_data",
+			initialAge:     20 * time.Minute,
+			usageExitCode:  0,
+			updateOnUsage:  true,
+			wantStatus:     http.StatusOK,
+			wantUnchanged:  false,
+			wantUsageHits:  1,
+			wantWeeklyUsed: 55,
+		},
+		{
+			name:           "stale_15m_skipped_or_same_timestamp_returns_unchanged",
+			initialAge:     20 * time.Minute,
+			usageExitCode:  0,
+			updateOnUsage:  false,
+			wantStatus:     http.StatusOK,
+			wantUnchanged:  true,
+			wantUsageHits:  1,
+			wantWeeklyUsed: 40,
+		},
+		{
+			name:          "stale_15m_usage_command_error_returns_502",
+			initialAge:    20 * time.Minute,
+			usageExitCode: 1,
+			wantStatus:    http.StatusBadGateway,
+			wantCode:      "refresh_failed",
+			wantUsageHits: 1,
+		},
+		{
+			name:           "stale_15m_post_read_error_returns_502",
+			initialAge:     20 * time.Minute,
+			usageExitCode:  0,
+			updateOnUsage:  true,
+			failSecondRead: true,
+			wantStatus:     http.StatusBadGateway,
+			wantCode:       "refresh_failed",
+			wantUsageHits:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			alice := h.member(admin, "alice")
+			aliceUser, err := h.store.UserByName(context.Background(), "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				mu          sync.Mutex
+				readCalls   int
+				usageHits   atomic.Int32
+				fetchedAt   = now.Add(-tc.initialAge)
+				curConfig   = makeConfig("uuid-claude-c49", 40, fetchedAt)
+				authStatus  = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"c49@example.com","subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}`
+			)
+
+			h.srv.agyQuota.nowFn = func() time.Time { return now }
+
+			srv := h.sshServer(t.TempDir())
+			srv.HandleExec(func(cmd string) func(ssh.Channel) {
+				switch {
+				case strings.Contains(cmd, "cachedUsageUtilization"):
+					return func(ch ssh.Channel) {
+						mu.Lock()
+						readCalls++
+						callNum := readCalls
+						out := curConfig
+						mu.Unlock()
+						if tc.failSecondRead && callNum >= 2 {
+							ch.CloseWrite()
+							ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+							return
+						}
+						ch.Write([]byte(out + "\n"))
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				case strings.Contains(cmd, "claude auth status"):
+					return func(ch ssh.Channel) {
+						ch.Write([]byte(authStatus + "\n"))
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				case strings.Contains(cmd, "claude -p /usage"):
+					usageHits.Add(1)
+					return func(ch ssh.Channel) {
+						if tc.usageExitCode == 0 && tc.updateOnUsage {
+							mu.Lock()
+							curConfig = makeConfig("uuid-claude-c49", 55, now)
+							mu.Unlock()
+						}
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, tc.usageExitCode})
+					}
+				}
+				return nil
+			})
+
+			rHost := alice.do("POST", "/api/hosts", map[string]any{
+				"name": "c49-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+				"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+			})
+			mustStatus(t, rHost, http.StatusCreated, "create host")
+			hostID := int64(rHost.json()["id"].(float64))
+
+			rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+			mustStatus(t, rSess, http.StatusCreated, "open session")
+
+			h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "uuid-claude-c49", "c49@example.com", hostID, "c49-box", quotaInfo{
+				Known:     true,
+				UpdatedAt: fetchedAt.Unix(),
+				Plan:      "Claude Max 5x",
+				Weekly:    &quotaWindow{Used: 40, ResetsAt: now.Add(48 * time.Hour).Unix()},
+			})
+
+			r := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+				"provider":    "claude",
+				"account_key": "uuid-claude-c49",
+			})
+			mustStatus(t, r, tc.wantStatus, tc.name)
+			if usageHits.Load() != tc.wantUsageHits {
+				t.Fatalf("usageHits = %d, want %d", usageHits.Load(), tc.wantUsageHits)
+			}
+			if tc.wantStatus != http.StatusOK {
+				if r.code() != tc.wantCode {
+					t.Fatalf("error code = %q, want %q (body=%s)", r.code(), tc.wantCode, r.Body)
+				}
+				return
+			}
+			var resp subscriptionRefreshResponse
+			if err := json.Unmarshal(r.Body, &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Unchanged != tc.wantUnchanged {
+				t.Fatalf("unchanged = %v, want %v (resp=%+v)", resp.Unchanged, tc.wantUnchanged, resp)
+			}
+			if resp.Item.Quota.Weekly == nil || resp.Item.Quota.Weekly.Used != tc.wantWeeklyUsed {
+				t.Fatalf("weekly used = %+v, want %.1f", resp.Item.Quota.Weekly, tc.wantWeeklyUsed)
+			}
+		})
+	}
+}

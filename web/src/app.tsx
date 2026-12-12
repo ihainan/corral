@@ -259,7 +259,7 @@ function WaitingTitleSync() {
 }
 
 function SettingsModalHost() {
-  const [openCat, setOpenCat] = useState<SettingsCatId | null>(null)
+  const [openState, setOpenState] = useState<{ cat: SettingsCatId; via?: string } | null>(null)
   const path = usePath()
   const pathRef = useRef(path)
   pathRef.current = path
@@ -268,14 +268,14 @@ function SettingsModalHost() {
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
-      const cat = (e as CustomEvent<{ cat?: SettingsCatId }>).detail?.cat
-      setOpenCat(cat ?? defaultCatForPath())
+      const detail = (e as CustomEvent<{ cat?: SettingsCatId; via?: string }>).detail
+      setOpenState({ cat: detail?.cat ?? defaultCatForPath(), via: detail?.via })
     }
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
         if (!isDesktopSettings()) return
         e.preventDefault()
-        setOpenCat((v) => (v ? null : defaultCatForPath()))
+        setOpenState((v) => (v ? null : { cat: defaultCatForPath() }))
       }
     }
     window.addEventListener(OPEN_SETTINGS, onOpen)
@@ -286,10 +286,10 @@ function SettingsModalHost() {
     }
   }, [])
   useEffect(() => {
-    if (path === '/settings' || path.startsWith('/settings/')) setOpenCat(null)
+    if (path === '/settings' || path.startsWith('/settings/')) setOpenState(null)
   }, [path])
-  if (!openCat) return null
-  return <SettingsDialog initialCat={openCat} onClose={() => setOpenCat(null)} />
+  if (!openState) return null
+  return <SettingsDialog initialCat={openState.cat} subscriptionsVia={openState.via} onClose={() => setOpenState(null)} />
 }
 
 // Whoever signs in on this device takes over its notifications. A failure

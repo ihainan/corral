@@ -173,9 +173,11 @@ const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (pointer: fine)'
 export function isDesktopSettings(): boolean {
   return !isCoarse() && window.matchMedia(DESKTOP_SETTINGS_MQ).matches
 }
-export function openSettingsModal(cat?: SettingsCatId) {
-  if (isDesktopSettings()) window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat } }))
-  else navigate(cat === 'subscriptions' ? '/subscriptions' : cat ? buildSettingsPath(cat) : '/settings')
+export function openSettingsModal(cat?: SettingsCatId, opts?: { via?: string }) {
+  const via = opts?.via?.trim() || undefined
+  if (isDesktopSettings()) window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat, via } }))
+  else if (cat === 'subscriptions') navigate(via ? '/subscriptions?via=' + encodeURIComponent(via) : '/subscriptions')
+  else navigate(cat ? buildSettingsPath(cat) : '/settings')
 }
 
 function useDesktopSettings(): boolean {
@@ -2194,6 +2196,7 @@ interface SettingsContentProps {
   onRequestLang: (next: Lang) => void
   onOpenSchemes: () => void
   push: ReturnType<typeof usePushInfo>
+  subscriptionsVia?: string
 }
 
 function SettingsCategoryContent(props: SettingsContentProps) {
@@ -2622,7 +2625,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'subscriptions':
       return (
         <div data-setting-item="subscriptions">
-          <SubscriptionsSection />
+          <SubscriptionsSection via={props.subscriptionsVia} />
         </div>
       )
 
@@ -2768,7 +2771,7 @@ function SettingsSearchResults(props: {
   )
 }
 
-function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+function SettingsWorkbench({ modal, initialCat, subscriptionsVia, onClose, onDirtyChange }: { modal?: boolean; initialCat?: SettingsCatId; subscriptionsVia?: string; onClose?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const { me, boot } = useSession()
   const prefs = usePrefs()
   const path = usePath()
@@ -3070,6 +3073,7 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
               onRequestLang={requestLang}
               onOpenSchemes={() => setSchemesOpen(true)}
               push={push}
+              subscriptionsVia={subscriptionsVia}
             />
           )}
         </div>
@@ -3100,11 +3104,11 @@ function SettingsWorkbench({ modal, initialCat, onClose, onDirtyChange }: { moda
   )
 }
 
-export function SettingsDialog({ initialCat, onClose }: { initialCat?: SettingsCatId; onClose: () => void }) {
+export function SettingsDialog({ initialCat, subscriptionsVia, onClose }: { initialCat?: SettingsCatId; subscriptionsVia?: string; onClose: () => void }) {
   const [dirty, setDirty] = useState(false)
   return (
     <Dialog title={t('settings.title')} onClose={onClose} hideTitle guard={dirty} className="dlg settings-modal">
-      <SettingsWorkbench modal initialCat={initialCat} onClose={onClose} onDirtyChange={setDirty} />
+      <SettingsWorkbench modal initialCat={initialCat} subscriptionsVia={subscriptionsVia} onClose={onClose} onDirtyChange={setDirty} />
     </Dialog>
   )
 }

@@ -308,6 +308,169 @@ export function formatResetCountdown(resetsAt: number, nowSec: number, lang: str
 
 export type WindowTone = '' | 'warn' | 'danger' | 'stale'
 
+export type ForecastWindowKind = 'five_hour' | 'daily' | 'weekly' | 'monthly'
+
+export type ForecastStatus = 'none' | 'plenty' | 'approaching' | 'exhaust'
+
+export interface WindowForecast {
+  status: ForecastStatus
+  projectedPct?: number
+  barEndPct?: number
+  exhaustAt?: number
+  earlySec?: number
+}
+
+export const FORECAST_MIN_ELAPSED_FRAC = 0.15
+export const FORECAST_MIN_USED_PCT = 5
+export const FORECAST_WARN_PCT = 80
+export const FORECAST_EXHAUST_PCT = 100
+
+// Returns the nominal window length in seconds. For monthly windows, uses the
+// actual calendar days between the previous reset and resetsAt (UTC), falling
+// back to 30 days when resetsAt is unknown.
+export function forecastWindowDurationSec(kind: ForecastWindowKind, resetsAt?: number): number {
+  switch (kind) {
+    case 'five_hour':
+      return 5 * 3600
+    case 'daily':
+      return 24 * 3600
+    case 'weekly':
+      return 7 * 24 * 3600
+    case 'monthly': {
+      if (!resetsAt || !Number.isFinite(resetsAt) || resetsAt <= 0) {
+        return 30 * 86400
+      }
+      const next = new Date(resetsAt * 1000)
+      const y = next.getUTCFullYear()
+      const m = next.getUTCMonth()
+      const d = next.getUTCDate()
+      const prevMonthLastDay = new Date(Date.UTC(y, m, 0)).getUTCDate()
+      const prevDay = Math.min(d, prevMonthLastDay)
+      const prev = new Date(
+        Date.UTC(
+          y,
+          m - 1,
+          prevDay,
+          next.getUTCHours(),
+          next.getUTCMinutes(),
+          next.getUTCSeconds(),
+          next.getUTCMilliseconds(),
+        ),
+      )
+      const diff = Math.round((next.getTime() - prev.getTime()) / 1000)
+      return diff > 0 ? diff : 30 * 86400
+    }
+  }
+}
+
+// Extrapolates average usage velocity across the current window to its reset
+// time. Suppresses predictions when data is stale, the window is <15% elapsed,
+// usage is <5%, or usage has already reached 100%.
+export function subscriptionWindowForecast(
+  kind: ForecastWindowKind,
+  used: number,
+  resetsAt: number,
+  nowSec: number,
+  stale: boolean,
+): WindowForecast {
+  if (stale) return { status: 'none' }
+  if (!Number.isFinite(used) || used < FORECAST_MIN_USED_PCT || used >= FORECAST_EXHAUST_PCT) {
+    return { status: 'none' }
+  }
+  if (!Number.isFinite(resetsAt) || resetsAt <= nowSec) {
+    return { status: 'none' }
+  }
+  const durationSec = forecastWindowDurationSec(kind, resetsAt)
+  const remainingSec = resetsAt - nowSec
+  if (remainingSec >= durationSec) {
+    return { status: 'none' }
+  }
+  const elapsedSec = durationSec - remainingSec
+  const elapsedFrac = elapsedSec / durationSec
+  if (elapsedFrac < FORECAST_MIN_ELAPSED_FRAC) {
+    return { status: 'none' }
+  }
+  const rawProjected = used / elapsedFrac
+  const projectedPct = Math.round(rawProjected)
+  if (rawProjected <= FORECAST_WARN_PCT) {
+    return {
+      status: 'plenty',
+      projectedPct,
+      barEndPct: Math.min(100, Math.max(used, rawProjected)),
+    }
+  }
+  if (rawProjected <= FORECAST_EXHAUST_PCT) {
+    return {
+      status: 'approaching',
+      projectedPct: Math.min(100, projectedPct),
+      barEndPct: Math.min(100, Math.max(used, rawProjected)),
+    }
+  }
+  const secToFull = elapsedSec * ((100 - used) / used)
+  const exhaustAt = Math.round(nowSec + secToFull)
+  const earlySec = Math.max(0, resetsAt - exhaustAt)
+  if (earlySec < 60) {
+    return {
+      status: 'approaching',
+      projectedPct: 100,
+      barEndPct: 100,
+    }
+  }
+  return {
+    status: 'exhaust',
+    projectedPct,
+    barEndPct: 100,
+    exhaustAt,
+    earlySec,
+  }
+}
+
+export function effectiveWindowTone(baseTone: WindowTone, fc: WindowForecast): WindowTone {
+  if (baseTone === 'stale' || baseTone === 'danger') return baseTone
+  if (fc.status === 'approaching' || fc.status === 'exhaust') return 'warn'
+  return baseTone
+}
+
+export function formatForecastExhaustTime(exhaustAtSec: number, nowSec: number, lang: string): string {
+  const d = new Date(exhaustAtSec * 1000)
+  const now = new Date(nowSec * 1000)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const time = `${hh}:${mm}`
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return time
+  }
+  const locale = lang === 'zh-CN' ? 'zh-CN' : 'en'
+  if (exhaustAtSec - nowSec < 7 * 86400) {
+    const week = d.toLocaleDateString(locale, { weekday: 'short' })
+    return `${week} ${time}`
+  }
+  const date = d.toLocaleDateString(locale, { month: 'short', day: 'numeric' })
+  return `${date} ${time}`
+}
+
+export function formatForecastSummary(fc: WindowForecast, nowSec: number, lang: string): string | null {
+  if (fc.status === 'approaching' && fc.projectedPct !== undefined) {
+    return lang === 'zh-CN'
+      ? `按目前速度，重置前约用到 ${fc.projectedPct}%`
+      : `At this pace, about ${fc.projectedPct}% used before reset`
+  }
+  if (fc.status === 'exhaust' && fc.exhaustAt !== undefined && fc.earlySec !== undefined) {
+    const at = formatForecastExhaustTime(fc.exhaustAt, nowSec, lang)
+    const early = formatResetCountdown(fc.exhaustAt + fc.earlySec, fc.exhaustAt, lang)
+    if (lang === 'zh-CN') {
+      const sep = /^[0-9]/.test(at) ? ' ' : ''
+      return `按目前速度，约${sep}${at} 用完，比重置早 ${early}`
+    }
+    return `At this pace, runs out around ${at} (${early} before reset)`
+  }
+  return null
+}
+
 export type WindowDetailMode = 'expired' | 'stale' | 'countdown' | 'no_reset'
 
 // Determines how a quota row should display its usage and reset state:
@@ -438,10 +601,45 @@ export function subscriptionSourceCopy(
   return joined ? { key: 'subs.fromHost', host: joined } : null
 }
 
-export type SubscriptionRefreshResultKey = 'subs.devinUnchanged' | 'subs.refreshed'
+export type SubscriptionUpdateModeKey =
+  | 'subs.modeAuto'
+  | 'subs.modeLocalCache'
+  | 'subs.modeManual'
+  | 'subs.modePassive'
+
+export type SubscriptionUpdateModeTipKey =
+  | 'subs.modeAutoTip'
+  | 'subs.modeAutoAgyTip'
+  | 'subs.modeLocalCacheTip'
+  | 'subs.modeManualTip'
+  | 'subs.modePassiveTip'
+
+export function subscriptionUpdateMode(provider: string): {
+  labelKey: SubscriptionUpdateModeKey
+  tipKey: SubscriptionUpdateModeTipKey
+  autoOnOpen: boolean
+} {
+  switch (provider) {
+    case 'agy':
+      return { labelKey: 'subs.modeAuto', tipKey: 'subs.modeAutoAgyTip', autoOnOpen: true }
+    case 'opencode':
+      return { labelKey: 'subs.modeAuto', tipKey: 'subs.modeAutoTip', autoOnOpen: true }
+    case 'devin':
+      return { labelKey: 'subs.modeLocalCache', tipKey: 'subs.modeLocalCacheTip', autoOnOpen: true }
+    case 'claude':
+      return { labelKey: 'subs.modeManual', tipKey: 'subs.modeManualTip', autoOnOpen: false }
+    case 'codex':
+    default:
+      return { labelKey: 'subs.modePassive', tipKey: 'subs.modePassiveTip', autoOnOpen: false }
+  }
+}
+
+export type SubscriptionRefreshResultKey = 'subs.devinUnchanged' | 'subs.unchanged' | 'subs.refreshed'
 
 export function subscriptionRefreshResultToastKey(provider: string, unchanged?: boolean): SubscriptionRefreshResultKey {
-  if (provider === 'devin' && unchanged) return 'subs.devinUnchanged'
+  if (unchanged) {
+    return provider === 'devin' ? 'subs.devinUnchanged' : 'subs.unchanged'
+  }
   return 'subs.refreshed'
 }
 
@@ -491,21 +689,36 @@ export function subscriptionRefreshButtonState(opts: {
   return { disabled, showCooldown, blockedByOther, labelKind, tipKey }
 }
 
-// Fresh accounts appear first, then unfetched refresh-only cards, then stale
-// ones; within each group newest updated_at first.
-export function sortSubscriptions(items: readonly SubscriptionItem[], nowSec: number): SubscriptionItem[] {
-  const rank = (x: SubscriptionItem) => {
-    if (isSubscriptionUnfetched(x)) return 1
-    return isSubscriptionStale(x.updated_at, nowSec) ? 2 : 0
-  }
+export const SUBSCRIPTION_PROVIDER_ORDER = ['claude', 'codex', 'opencode', 'devin', 'agy'] as const
+
+function providerSortRank(provider: string): number {
+  const idx = SUBSCRIPTION_PROVIDER_ORDER.indexOf(provider as (typeof SUBSCRIPTION_PROVIDER_ORDER)[number])
+  return idx >= 0 ? idx : SUBSCRIPTION_PROVIDER_ORDER.length
+}
+
+// Fixed deterministic order: first by agent (Claude Code, Codex, OpenCode,
+// Devin, Antigravity), then by account. Refreshing or becoming stale/unfetched
+// never changes card position.
+export function sortSubscriptions(items: readonly SubscriptionItem[], _nowSec?: number): SubscriptionItem[] {
   return [...items].sort((a, b) => {
-    const ra = rank(a)
-    const rb = rank(b)
-    if (ra !== rb) return ra - rb
-    if (a.updated_at !== b.updated_at) return b.updated_at - a.updated_at
+    const pa = providerSortRank(a.provider)
+    const pb = providerSortRank(b.provider)
+    if (pa !== pb) return pa - pb
     if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1
+    const la = (a.account_label || a.account_key).toLowerCase()
+    const lb = (b.account_label || b.account_key).toLowerCase()
+    if (la !== lb) return la < lb ? -1 : 1
     return a.account_key < b.account_key ? -1 : a.account_key > b.account_key ? 1 : 0
   })
+}
+
+export function refreshableSubscriptions(items: readonly SubscriptionItem[], nowSec: number): SubscriptionItem[] {
+  return items.filter(
+    (item) =>
+      item.can_refresh &&
+      !item.refreshing &&
+      refreshCooldownRemaining(item.next_refresh_at, nowSec) === 0,
+  )
 }
 
 export type SubscriptionRefreshErrorKey =
@@ -513,6 +726,7 @@ export type SubscriptionRefreshErrorKey =
   | 'subs.accountChanged'
   | 'subs.opencodeNotRunning'
   | 'subs.opencodeUnsupported'
+  | 'subs.refreshFailedManual'
 
 // Maps subscription-specific manual refresh error codes to dedicated i18n keys.
 export function subscriptionRefreshErrorKey(code?: string): SubscriptionRefreshErrorKey | null {
@@ -525,6 +739,8 @@ export function subscriptionRefreshErrorKey(code?: string): SubscriptionRefreshE
       return 'subs.opencodeNotRunning'
     case 'opencode_unsupported':
       return 'subs.opencodeUnsupported'
+    case 'refresh_failed':
+      return 'subs.refreshFailedManual'
     default:
       return null
   }
@@ -535,5 +751,6 @@ export type SubscriptionBackgroundErrorKey = SubscriptionRefreshErrorKey | 'subs
 // Maps background refresh error codes recorded on an item to inline status copy.
 export function subscriptionBackgroundErrorKey(code?: string): SubscriptionBackgroundErrorKey | null {
   if (!code) return null
+  if (code === 'refresh_failed') return 'subs.refreshFailed'
   return subscriptionRefreshErrorKey(code) ?? 'subs.refreshFailed'
 }
