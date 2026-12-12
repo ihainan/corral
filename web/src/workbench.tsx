@@ -225,6 +225,16 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
           title={at < 9 ? `${i.label} (${railKeyName(at + 1)})` : i.label}
           aria-keyshortcuts={at < 9 ? `Alt+${at + 1}` : undefined}
           aria-label={i.key === 'agents' && n ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n })) : i.label}
+          onClick={
+            i.key === 'sysconf'
+              ? (e) => {
+                  if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+                    e.preventDefault()
+                    openSettingsModal('sysconf')
+                  }
+                }
+              : undefined
+          }
         >
           {i.icon}
           {held && at < 9 && (

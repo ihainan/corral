@@ -86,3 +86,29 @@ export function paginatePickerSessions<T extends { name: string; display_name?: 
     nextStep: Math.min(PICKER_PAGE_SIZE, remaining),
   }
 }
+
+export interface PickerNewOption {
+  kind: 'herdr_new' | 'tmux_new' | 'shell'
+  recommendedForAgents: boolean
+}
+
+// Orders new-session options by user goal (D16) and marks the recommended
+// option for running coding agents without pushing existing tmux users to
+// install herdr when herdr is absent.
+export function resolvePickerNewOptions(opts: {
+  herdr?: boolean
+  tmux?: boolean
+  unknown?: boolean
+}): PickerNewOption[] {
+  const out: PickerNewOption[] = []
+  const hasHerdr = !!opts.herdr
+  const hasTmux = !!opts.tmux || !!opts.unknown
+  if (hasHerdr) {
+    out.push({ kind: 'herdr_new', recommendedForAgents: true })
+  }
+  if (hasTmux) {
+    out.push({ kind: 'tmux_new', recommendedForAgents: !hasHerdr && !!opts.tmux })
+  }
+  out.push({ kind: 'shell', recommendedForAgents: false })
+  return out
+}

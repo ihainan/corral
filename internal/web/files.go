@@ -341,6 +341,10 @@ func (s *Server) runningSession(w http.ResponseWriter, r *http.Request) (*term.S
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, false
 	}
+	if sess.State() == term.StateReconnecting {
+		writeError(w, http.StatusConflict, "session_reconnecting", "this session is reconnecting")
+		return nil, false
+	}
 	if sess.State() != term.StateRunning {
 		writeError(w, http.StatusConflict, "session_ended", "this session has ended")
 		return nil, false

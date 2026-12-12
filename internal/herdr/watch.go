@@ -90,11 +90,12 @@ type Watcher struct {
 	nowFunc          func() time.Time                               // defaults to time.Now; overridden in tests
 	retryTimerFunc   func(time.Duration) (<-chan time.Time, func()) // defaults to time.NewTimer; overridden in tests
 
-	mu     sync.Mutex
-	last   *Snapshot
-	lastAt time.Time // (when last was read)
-	lostAt time.Time // (when the current failure streak began; zero when healthy)
-	again  chan struct{}
+	mu         sync.Mutex
+	last       *Snapshot
+	lastAt     time.Time // (when last was read)
+	lostAt     time.Time // (when the current failure streak began; zero when healthy)
+	lostReason string    // machine-readable reason for the current failure streak (e.g. "streamlocal_prohibited")
+	again      chan struct{}
 }
 
 func NewWatcher(c *ssh.Client, socketPath string, onChange func(*Snapshot), onTransition func(Transition)) *Watcher {
@@ -130,6 +131,28 @@ func (w *Watcher) LostAt() time.Time {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.lostAt
+}
+
+// LostReason returns a machine-readable hint for the current failure streak
+// (e.g. "streamlocal_prohibited" when sshd rejects direct-streamlocal channels).
+func (w *Watcher) LostReason() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lostReason
+}
+
+func classifyWatchErrReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var oce *ssh.OpenChannelError
+	if errors.As(err, &oce) && (oce.Reason == ssh.Prohibited || oce.Reason == ssh.UnknownChannelType) {
+		return "streamlocal_prohibited"
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "administratively prohibited") {
+		return "streamlocal_prohibited"
+	}
+	return ""
 }
 
 func (w *Watcher) logger() *slog.Logger {
@@ -191,6 +214,7 @@ func (w *Watcher) Run(ctx context.Context) {
 		firstFailAt = time.Time{}
 		w.mu.Lock()
 		w.lostAt = time.Time{}
+		w.lostReason = ""
 		w.mu.Unlock()
 		if w.OnReconnect != nil {
 			w.OnReconnect(downFor, fc)
@@ -220,11 +244,15 @@ func (w *Watcher) Run(ctx context.Context) {
 				step = we.step
 			}
 			busy := errors.Is(err, sshx.ErrBusy)
+			reason := classifyWatchErrReason(err)
+			w.mu.Lock()
+			if failCount == 1 {
+				w.lostAt = now
+			}
+			w.lostReason = reason
+			w.mu.Unlock()
 			if failCount == 1 {
 				firstFailAt = now
-				w.mu.Lock()
-				w.lostAt = now
-				w.mu.Unlock()
 				if w.OnDisconnect != nil {
 					w.OnDisconnect(step, busy)
 				}

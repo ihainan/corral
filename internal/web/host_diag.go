@@ -17,11 +17,24 @@ import (
 // Diagnostic feature identifiers returned in HostDiagnostics.Items.
 const (
 	DiagFeatureAgentsConvo    = "agents_convo"
+	DiagFeatureAgentCLIs      = "agent_clis"
 	DiagFeatureTmuxPanes      = "tmux_panes"
 	DiagFeatureHerdrWorkbench = "herdr_workbench"
 	DiagFeatureSQLiteConvo    = "sqlite_convo"
+	DiagFeatureSFTP           = "sftp"
+	DiagFeatureStreamLocal    = "streamlocal"
 	DiagFeatureCorraldPush    = "corrald_push"
 	DiagFeatureHerdrInstall   = "herdr_install"
+)
+
+// Readiness dimension identifiers returned in HostDiagnostics.Readiness.
+const (
+	ReadinessTerminal    = "terminal"
+	ReadinessFiles       = "files"
+	ReadinessPersistence = "persistence"
+	ReadinessAgentDetect = "agent_detect"
+	ReadinessConvoRead   = "convo_read"
+	ReadinessLiveUpdates = "live_updates"
 )
 
 // HostDiagInput supplies everything needed to evaluate host capability
@@ -29,6 +42,7 @@ const (
 type HostDiagInput struct {
 	Auth                 string
 	CredUnreadable       bool
+	TmuxSocket           string
 	Caps                 *store.HostCapabilities
 	CorraldGatewayAvail  bool
 	CorraldAdminDisabled bool
@@ -49,11 +63,15 @@ func EvaluateHostDiagnostics(in HostDiagInput) *store.HostDiagnostics {
 	}
 
 	herdrInstallItem := evalHerdrInstall(in)
+	canOneClickHerdr := herdrInstallItem.Status == store.DiagAvailable
 	items := []store.HostDiagItem{
-		evalAgentsConvo(in),
+		evalAgentsConvo(in, canOneClickHerdr),
+		evalAgentCLIs(in),
 		evalTmuxPanes(in),
-		evalHerdrWorkbench(in, herdrInstallItem.Status == store.DiagAvailable),
+		evalHerdrWorkbench(in, canOneClickHerdr),
 		evalSQLiteConvo(in),
+		evalSFTP(in),
+		evalStreamLocal(in),
 		evalCorraldPush(in, corraldState),
 		herdrInstallItem,
 	}
@@ -67,7 +85,14 @@ func EvaluateHostDiagnostics(in HostDiagInput) *store.HostDiagnostics {
 			notes = append(notes, store.HostDiagIssue{Code: "is_wsl"})
 		}
 		if caps.Tmux == store.CapInstalled && caps.TmuxSessions == store.TriNo {
-			notes = append(notes, store.HostDiagIssue{Code: "tmux_no_sessions"})
+			if sock := strings.TrimSpace(in.TmuxSocket); sock != "" {
+				notes = append(notes, store.HostDiagIssue{
+					Code:   "tmux_no_sessions_custom_socket",
+					Params: map[string]string{"socket": sock},
+				})
+			} else {
+				notes = append(notes, store.HostDiagIssue{Code: "tmux_no_sessions"})
+			}
 		}
 	}
 
@@ -78,6 +103,7 @@ func EvaluateHostDiagnostics(in HostDiagInput) *store.HostDiagnostics {
 		PrimaryIssue: evalPrimaryIssue(in),
 		Notes:        notes,
 		Items:        items,
+		Readiness:    EvaluateHostReadiness(in, corraldState, canOneClickHerdr),
 	}
 }
 
@@ -236,7 +262,7 @@ func linuxPkgInstallCmd(distro, pkg, archPkg string) string {
 	}
 }
 
-func evalAgentsConvo(in HostDiagInput) store.HostDiagItem {
+func evalAgentsConvo(in HostDiagInput, canOneClickHerdr bool) store.HostDiagItem {
 	caps := in.Caps
 	if isUncheckedCaps(caps) {
 		return uncheckedDiagItem(DiagFeatureAgentsConvo, in.Auth)
@@ -283,17 +309,26 @@ func evalAgentsConvo(in HostDiagInput) store.HostDiagItem {
 			SuggestionCode: "fix_proc_environ",
 		}
 	}
-	if caps.Herdr == store.CapMissing && caps.Tmux == store.CapMissing {
+	noUsableHerdr := caps.Herdr == store.CapMissing || caps.Herdr == store.CapBroken
+	if noUsableHerdr && caps.Tmux == store.CapMissing {
 		item := store.HostDiagItem{
 			Feature:    DiagFeatureAgentsConvo,
 			Status:     store.DiagPartial,
 			ReasonCode: "agents_no_mux",
 		}
 		if cmd := tmuxInstallCmdFor(osNorm, distro); cmd != "" {
-			item.SuggestionCode = "install_herdr_or_tmux_cmd"
+			if canOneClickHerdr {
+				item.SuggestionCode = "install_herdr_or_tmux_cmd"
+			} else {
+				item.SuggestionCode = "install_tmux_or_manual_herdr_cmd"
+			}
 			item.Params = map[string]string{"cmd": cmd}
 		} else {
-			item.SuggestionCode = "install_herdr_or_tmux"
+			if canOneClickHerdr {
+				item.SuggestionCode = "install_herdr_or_tmux"
+			} else {
+				item.SuggestionCode = "install_tmux_or_manual_herdr"
+			}
 		}
 		return item
 	}
@@ -301,6 +336,140 @@ func evalAgentsConvo(in HostDiagInput) store.HostDiagItem {
 		Feature:    DiagFeatureAgentsConvo,
 		Status:     store.DiagAvailable,
 		ReasonCode: "agents_ready",
+	}
+}
+
+func countInstalledAgents(caps *store.HostCapabilities) (known bool, startable []string, piInstalled bool) {
+	if caps == nil || len(caps.Agents) == 0 {
+		return false, nil, false
+	}
+	for _, a := range hostCapAgents {
+		st := caps.Agents[a]
+		if st == store.CapInstalled || st == store.CapMissing {
+			known = true
+		}
+		if st == store.CapInstalled {
+			if a == "pi" {
+				piInstalled = true
+			} else {
+				startable = append(startable, a)
+			}
+		}
+	}
+	return known, startable, piInstalled
+}
+
+func evalAgentCLIs(in HostDiagInput) store.HostDiagItem {
+	caps := in.Caps
+	if isUncheckedCaps(caps) {
+		return uncheckedDiagItem(DiagFeatureAgentCLIs, in.Auth)
+	}
+	known, startable, piInstalled := countInstalledAgents(caps)
+	if !known {
+		return store.HostDiagItem{
+			Feature:        DiagFeatureAgentCLIs,
+			Status:         store.DiagUnknown,
+			ReasonCode:     "legacy_probe",
+			SuggestionCode: "run_check",
+		}
+	}
+	if len(startable) > 0 {
+		all := append([]string(nil), startable...)
+		if piInstalled {
+			all = append(all, "pi")
+		}
+		return store.HostDiagItem{
+			Feature:    DiagFeatureAgentCLIs,
+			Status:     store.DiagAvailable,
+			ReasonCode: "agents_clis_ready",
+			Params:     map[string]string{"agents": strings.Join(all, ", ")},
+		}
+	}
+	if piInstalled {
+		return store.HostDiagItem{
+			Feature:        DiagFeatureAgentCLIs,
+			Status:         store.DiagPartial,
+			ReasonCode:     "agents_pi_only",
+			SuggestionCode: "install_startable_agent_cli",
+		}
+	}
+	return store.HostDiagItem{
+		Feature:        DiagFeatureAgentCLIs,
+		Status:         store.DiagUnavailable,
+		ReasonCode:     "agents_none_installed",
+		SuggestionCode: "install_agent_cli",
+	}
+}
+
+func evalSFTP(in HostDiagInput) store.HostDiagItem {
+	caps := in.Caps
+	if isUncheckedCaps(caps) {
+		return uncheckedDiagItem(DiagFeatureSFTP, in.Auth)
+	}
+	switch caps.SFTP {
+	case store.ProtoAvailable:
+		return store.HostDiagItem{
+			Feature:    DiagFeatureSFTP,
+			Status:     store.DiagAvailable,
+			ReasonCode: "sftp_ready",
+		}
+	case store.ProtoUnavailable:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureSFTP,
+			Status:         store.DiagUnavailable,
+			ReasonCode:     "sftp_unavailable",
+			SuggestionCode: "enable_sftp_subsystem",
+		}
+	case store.ProtoUnknown:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureSFTP,
+			Status:         store.DiagUnknown,
+			ReasonCode:     "sftp_unknown",
+			SuggestionCode: "run_check",
+		}
+	default:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureSFTP,
+			Status:         store.DiagUnknown,
+			ReasonCode:     "legacy_probe",
+			SuggestionCode: "run_check",
+		}
+	}
+}
+
+func evalStreamLocal(in HostDiagInput) store.HostDiagItem {
+	caps := in.Caps
+	if isUncheckedCaps(caps) {
+		return uncheckedDiagItem(DiagFeatureStreamLocal, in.Auth)
+	}
+	switch caps.StreamLocal {
+	case store.ProtoAvailable:
+		return store.HostDiagItem{
+			Feature:    DiagFeatureStreamLocal,
+			Status:     store.DiagAvailable,
+			ReasonCode: "streamlocal_ready",
+		}
+	case store.ProtoUnavailable:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureStreamLocal,
+			Status:         store.DiagUnavailable,
+			ReasonCode:     "streamlocal_unavailable",
+			SuggestionCode: "enable_streamlocal_forwarding",
+		}
+	case store.ProtoUnknown:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureStreamLocal,
+			Status:         store.DiagUnknown,
+			ReasonCode:     "streamlocal_unknown",
+			SuggestionCode: "run_check",
+		}
+	default:
+		return store.HostDiagItem{
+			Feature:        DiagFeatureStreamLocal,
+			Status:         store.DiagUnknown,
+			ReasonCode:     "legacy_probe",
+			SuggestionCode: "run_check",
+		}
 	}
 }
 
@@ -458,6 +627,18 @@ func evalHerdrWorkbench(in HostDiagInput, canOneClickInstall bool) store.HostDia
 			SuggestionCode: sugg,
 		}
 	}
+	if caps.Herdr == store.CapBroken {
+		sugg := "herdr_reinstall_manual"
+		if canOneClickInstall {
+			sugg = "herdr_reinstall"
+		}
+		return store.HostDiagItem{
+			Feature:        DiagFeatureHerdrWorkbench,
+			Status:         store.DiagUnavailable,
+			ReasonCode:     "herdr_broken",
+			SuggestionCode: sugg,
+		}
+	}
 	if caps.Herdr != store.CapInstalled {
 		return store.HostDiagItem{
 			Feature:        DiagFeatureHerdrWorkbench,
@@ -496,18 +677,18 @@ func evalHerdrWorkbench(in HostDiagInput, canOneClickInstall bool) store.HostDia
 			Params:         params,
 		}
 	}
-	if caps.HerdrVersion != "" {
+	if caps.HerdrVersion == "" {
 		return store.HostDiagItem{
 			Feature:    DiagFeatureHerdrWorkbench,
 			Status:     store.DiagAvailable,
-			ReasonCode: "herdr_ready",
-			Params:     map[string]string{"version": caps.HerdrVersion},
+			ReasonCode: "herdr_ready_no_ver",
 		}
 	}
 	return store.HostDiagItem{
 		Feature:    DiagFeatureHerdrWorkbench,
 		Status:     store.DiagAvailable,
-		ReasonCode: "herdr_ready_no_ver",
+		ReasonCode: "herdr_ready",
+		Params:     map[string]string{"version": caps.HerdrVersion},
 	}
 }
 
@@ -700,22 +881,23 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 
 func evalHerdrInstall(in HostDiagInput) store.HostDiagItem {
 	caps := in.Caps
+	herdrBroken := caps != nil && caps.Herdr == store.CapBroken
 	if caps != nil && caps.Herdr == store.CapInstalled {
-		if caps.HerdrVersion == "" || herdr.VersionAtLeast(caps.HerdrVersion, herdr.MinVersion) {
-			if caps.HerdrVersion != "" {
-				return store.HostDiagItem{
-					Feature:    DiagFeatureHerdrInstall,
-					Optional:   true,
-					Status:     store.DiagNotNeeded,
-					ReasonCode: "herdr_already_installed",
-					Params:     map[string]string{"version": caps.HerdrVersion},
-				}
-			}
+		if caps.HerdrVersion == "" {
 			return store.HostDiagItem{
 				Feature:    DiagFeatureHerdrInstall,
 				Optional:   true,
 				Status:     store.DiagNotNeeded,
 				ReasonCode: "herdr_already_installed_no_ver",
+			}
+		}
+		if herdr.VersionAtLeast(caps.HerdrVersion, herdr.MinVersion) {
+			return store.HostDiagItem{
+				Feature:    DiagFeatureHerdrInstall,
+				Optional:   true,
+				Status:     store.DiagNotNeeded,
+				ReasonCode: "herdr_already_installed",
+				Params:     map[string]string{"version": caps.HerdrVersion},
 			}
 		}
 	}
@@ -737,7 +919,9 @@ func evalHerdrInstall(in HostDiagInput) store.HostDiagItem {
 	if _, ok := in.HerdrDist.Binary(osNorm, archNorm); ok {
 		sugg := ""
 		params := map[string]string{"os": friendlyOS, "arch": archNorm}
-		if caps.Herdr == store.CapMissing {
+		if herdrBroken {
+			sugg = "herdr_reinstall"
+		} else if caps.Herdr == store.CapMissing {
 			sugg = "herdr_install_ready_action"
 		} else if caps.Herdr == store.CapInstalled && caps.HerdrVersion != "" && !herdr.VersionAtLeast(caps.HerdrVersion, herdr.MinVersion) {
 			sugg = "upgrade_herdr"
@@ -783,10 +967,20 @@ func evalPrimaryIssue(in HostDiagInput) *store.HostDiagIssue {
 	if caps.ProcEnviron == store.ProcUnreadable {
 		return &store.HostDiagIssue{Code: "proc_environ_unreadable"}
 	}
-	if caps.Herdr == store.CapMissing && caps.Tmux == store.CapMissing {
+	if caps.SFTP == store.ProtoUnavailable {
+		return &store.HostDiagIssue{Code: "sftp_unavailable"}
+	}
+	if caps.StreamLocal == store.ProtoUnavailable {
+		return &store.HostDiagIssue{Code: "streamlocal_unavailable"}
+	}
+	herdrBroken := caps.Herdr == store.CapBroken
+	if (caps.Herdr == store.CapMissing || herdrBroken) && caps.Tmux == store.CapMissing {
+		if herdrBroken {
+			return &store.HostDiagIssue{Code: "herdr_broken"}
+		}
 		return &store.HostDiagIssue{Code: "agents_no_mux"}
 	}
-	if caps.Herdr != store.CapInstalled && caps.Tmux == store.CapInstalled {
+	if !hostCapsHerdrUsable(caps) && caps.Tmux == store.CapInstalled {
 		if ok30, parsed := tmuxVersionAtLeast(caps.TmuxVersion, 3, 0); parsed && !ok30 {
 			return &store.HostDiagIssue{
 				Code: "tmux_too_old",
@@ -797,6 +991,9 @@ func evalPrimaryIssue(in HostDiagInput) *store.HostDiagIssue {
 			}
 		}
 	}
+	if knownAgents, startable, piInstalled := countInstalledAgents(caps); knownAgents && len(startable) == 0 && !piInstalled {
+		return &store.HostDiagIssue{Code: "agents_none_installed"}
+	}
 	if caps.Python3 == store.CapMissing {
 		return &store.HostDiagIssue{Code: "python3_missing"}
 	}
@@ -804,6 +1001,155 @@ func evalPrimaryIssue(in HostDiagInput) *store.HostDiagIssue {
 		return &store.HostDiagIssue{Code: "python3_no_sqlite3"}
 	}
 	return nil
+}
+
+// EvaluateHostReadiness computes the six canonical user-facing readiness
+// dimensions (terminal, files, persistence, agent_detect, convo_read,
+// live_updates) so Host Diagnostics, onboarding checklists, and empty states
+// share one structured readiness model.
+func EvaluateHostReadiness(in HostDiagInput, corraldState string, canOneClickHerdr bool) []store.HostReadinessItem {
+	caps := in.Caps
+	if isUncheckedCaps(caps) {
+		reason := "not_checked"
+		action := "run_check"
+		if in.Auth == store.AuthAsk {
+			reason = "auth_ask_unchecked"
+			action = "open_session_or_switch_key"
+		}
+		return []store.HostReadinessItem{
+			{ID: ReadinessTerminal, Status: store.DiagAvailable, ReasonCode: "terminal_ready"},
+			{ID: ReadinessFiles, Status: store.DiagUnknown, ReasonCode: reason, NextAction: action},
+			{ID: ReadinessPersistence, Status: store.DiagUnknown, ReasonCode: reason, NextAction: action},
+			{ID: ReadinessAgentDetect, Status: store.DiagUnknown, ReasonCode: reason, NextAction: action},
+			{ID: ReadinessConvoRead, Status: store.DiagUnknown, ReasonCode: reason, NextAction: action},
+			{ID: ReadinessLiveUpdates, Status: store.DiagUnknown, ReasonCode: reason, NextAction: action},
+		}
+	}
+
+	osNorm, friendlyOS, _, distro := capsPlatform(caps)
+	tmuxCmd := tmuxInstallCmdFor(osNorm, distro)
+	herdrOK := hostCapsHerdrUsable(caps)
+	herdrBroken := caps.Herdr == store.CapBroken
+	tmuxOK := hostCapsTmuxUsable(caps)
+
+	// 1. Terminal
+	termItem := store.HostReadinessItem{
+		ID:         ReadinessTerminal,
+		Status:     store.DiagAvailable,
+		ReasonCode: "terminal_ready",
+	}
+
+	// 2. Files (SFTP)
+	filesItem := store.HostReadinessItem{ID: ReadinessFiles, Status: store.DiagUnknown, ReasonCode: "sftp_unknown", NextAction: "run_check"}
+	switch caps.SFTP {
+	case store.ProtoAvailable:
+		filesItem = store.HostReadinessItem{ID: ReadinessFiles, Status: store.DiagAvailable, ReasonCode: "sftp_ready"}
+	case store.ProtoUnavailable:
+		filesItem = store.HostReadinessItem{ID: ReadinessFiles, Status: store.DiagUnavailable, ReasonCode: "sftp_unavailable", NextAction: "enable_sftp_subsystem"}
+	}
+
+	// 3. Persistence (keep running across disconnects: herdr or tmux)
+	var persistItem store.HostReadinessItem
+	switch {
+	case herdrOK && caps.StreamLocal != store.ProtoUnavailable:
+		if caps.HerdrVersion != "" {
+			persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagAvailable, ReasonCode: "herdr_ready", Params: map[string]string{"version": caps.HerdrVersion}}
+		} else {
+			persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagAvailable, ReasonCode: "herdr_ready_no_ver"}
+		}
+	case caps.Tmux == store.CapInstalled:
+		persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagAvailable, ReasonCode: "tmux_ready"}
+		if caps.TmuxVersion != "" {
+			persistItem.Params = map[string]string{"version": caps.TmuxVersion}
+		}
+	case herdrBroken && caps.Tmux == store.CapMissing:
+		action := "install_tmux"
+		if canOneClickHerdr {
+			action = "reinstall_herdr"
+		}
+		persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagUnavailable, ReasonCode: "herdr_broken", NextAction: action, Command: tmuxCmd}
+	case caps.Herdr == store.CapMissing && caps.Tmux == store.CapMissing:
+		action := "install_tmux"
+		if canOneClickHerdr {
+			action = "install_herdr"
+		}
+		persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagUnavailable, ReasonCode: "agents_no_mux", NextAction: action, Command: tmuxCmd}
+	default:
+		persistItem = store.HostReadinessItem{ID: ReadinessPersistence, Status: store.DiagUnknown, ReasonCode: "not_checked", NextAction: "run_check"}
+	}
+
+	// 4. Agent detection
+	var agentItem store.HostReadinessItem
+	knownAgents, startable, piInstalled := countInstalledAgents(caps)
+	switch {
+	case osNorm != "" && osNorm != "linux":
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagUnavailable, ReasonCode: "non_linux", Params: map[string]string{"os": friendlyOS}}
+	case caps.ProcStat == store.ProcMissing || caps.ProcStat == store.ProcUnreadable:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagUnavailable, ReasonCode: "proc_stat_unreadable", NextAction: "fix_proc_mount"}
+	case caps.ProcEnviron == store.ProcUnreadable:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagPartial, ReasonCode: "proc_environ_unreadable", NextAction: "fix_proc_environ"}
+	case !herdrOK && !tmuxOK && caps.Tmux == store.CapInstalled:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagPartial, ReasonCode: "tmux_too_old", NextAction: "upgrade_tmux", Command: tmuxCmd, Params: map[string]string{"version": caps.TmuxVersion, "min_version": MinTmuxVersion}}
+	case !herdrOK && caps.Tmux == store.CapMissing:
+		action := "install_tmux"
+		if canOneClickHerdr {
+			action = "install_herdr"
+		}
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagUnavailable, ReasonCode: "agents_no_mux", NextAction: action, Command: tmuxCmd}
+	case knownAgents && len(startable) == 0 && !piInstalled:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagUnavailable, ReasonCode: "agents_none_installed", NextAction: "install_agent_cli"}
+	case knownAgents && len(startable) == 0 && piInstalled:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagPartial, ReasonCode: "agents_pi_only", NextAction: "install_agent_cli"}
+	case caps.ProcStat == store.ProcReadable:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagAvailable, ReasonCode: "agents_ready"}
+	default:
+		agentItem = store.HostReadinessItem{ID: ReadinessAgentDetect, Status: store.DiagUnknown, ReasonCode: "legacy_probe", NextAction: "run_check"}
+	}
+
+	// 5. Conversation reading (relies on /proc and remote python3/sqlite3, not SFTP)
+	var convoItem store.HostReadinessItem
+	switch {
+	case osNorm != "" && osNorm != "linux":
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagUnavailable, ReasonCode: "non_linux", Params: map[string]string{"os": friendlyOS}}
+	case caps.ProcStat == store.ProcMissing || caps.ProcStat == store.ProcUnreadable:
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagUnavailable, ReasonCode: "proc_stat_unreadable", NextAction: "fix_proc_mount"}
+	case caps.Python3 == store.CapMissing:
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagPartial, ReasonCode: "python3_missing", NextAction: "install_python3", Command: python3InstallCmdFor(distro)}
+	case caps.Python3 == store.CapInstalled && caps.Python3SQLite3 == store.CapMissing:
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagPartial, ReasonCode: "python3_no_sqlite3", NextAction: "install_python3_sqlite3", Command: python3SQLiteCmdFor(distro)}
+	case caps.ProcStat == store.ProcReadable:
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagAvailable, ReasonCode: "convo_ready"}
+	default:
+		convoItem = store.HostReadinessItem{ID: ReadinessConvoRead, Status: store.DiagUnknown, ReasonCode: "legacy_probe", NextAction: "run_check"}
+	}
+
+	// 6. Live updates (Unix socket forwarding + optional corrald helper daemon)
+	var liveItem store.HostReadinessItem
+	switch {
+	case caps.StreamLocal == store.ProtoUnavailable:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagUnavailable, ReasonCode: "streamlocal_unavailable", NextAction: "enable_streamlocal_forwarding"}
+	case in.CorraldAdminDisabled:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagNotEnabled, ReasonCode: "corrald_admin_disabled"}
+	case corraldState == store.CorraldDiagRunning:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagAvailable, ReasonCode: "corrald_running"}
+	case corraldState == store.CorraldDiagUnsupported:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagNotEnabled, ReasonCode: "corrald_unsupported_platform"}
+	case in.Auth == store.AuthAsk || in.CredUnreadable:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagNotEnabled, ReasonCode: "corrald_needs_saved_cred", NextAction: "switch_to_key"}
+	case !in.CorraldGatewayAvail:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagNotConfigured, ReasonCode: "corrald_gateway_unavailable"}
+	default:
+		liveItem = store.HostReadinessItem{ID: ReadinessLiveUpdates, Status: store.DiagNotEnabled, ReasonCode: "corrald_not_installed", NextAction: "enable_corrald"}
+	}
+
+	return []store.HostReadinessItem{
+		termItem,
+		filesItem,
+		persistItem,
+		agentItem,
+		convoItem,
+		liveItem,
+	}
 }
 
 func (s *Server) buildHostDiagnostics(h *store.Host, cs store.CorraldHostSummary, hasCorraldRow bool) *store.HostDiagnostics {
@@ -816,6 +1162,7 @@ func (s *Server) buildHostDiagnostics(h *store.Host, cs store.CorraldHostSummary
 	return EvaluateHostDiagnostics(HostDiagInput{
 		Auth:                 h.Auth,
 		CredUnreadable:       h.CredentialUnreadable,
+		TmuxSocket:           h.TmuxSocket,
 		Caps:                 h.Capabilities,
 		CorraldGatewayAvail:  s.corrald != nil && s.corrald.Available(),
 		CorraldAdminDisabled: s.corraldAdminDisabled(),
@@ -848,8 +1195,9 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 		if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
 			triedOpenSession = true
 			startedAt := time.Now()
-			caps := probeHostCapabilities(ctx, rs.Client(), startedAt.Unix(), h.TmuxSocket)
-			if caps != nil && !isUncheckedCaps(caps) {
+			pr := probeHostCapabilitiesWithStatus(ctx, rs.Client(), startedAt.Unix(), h.TmuxSocket)
+			caps := pr.Caps
+			if caps != nil && !isUncheckedCaps(caps) && pr.Status != "failed" {
 				s.maybeCacheHostCapabilities(ctx, u.ID, h.ID, h, caps, startedAt)
 				refreshed, err := s.store.Host(ctx, u.ID, h.ID)
 				if err != nil {
@@ -857,9 +1205,12 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 					refreshed.Capabilities = caps
 				}
 				s.enrichHosts(ctx, u.ID, refreshed)
-				s.audit(r, "host.probe", hostTarget(h), map[string]any{"host": h.ID, "ok": true, "reused": true})
+				s.audit(r, "host.probe", hostTarget(h), map[string]any{"host": h.ID, "ok": true, "reused": true, "probe_status": pr.Status})
 				writeJSON(w, http.StatusOK, map[string]any{
 					"ok":           true,
+					"login_tested": true,
+					"probe_status": pr.Status,
+					"probe_reason": pr.Reason,
 					"host":         refreshed,
 					"capabilities": refreshed.Capabilities,
 					"diagnostics":  refreshed.Diagnostics,
@@ -933,12 +1284,19 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
+	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && c.ProbeStatus != "failed" {
 		s.maybeCacheHostCapabilities(ctx, u.ID, h.ID, h, c.Capabilities, c.probeStartedAt)
 	} else if c.OK {
 		c.OK = false
 		c.Stage = "probe"
-		c.Reason = "failed"
+		if c.ProbeReason != "" {
+			c.Reason = c.ProbeReason
+		} else {
+			c.Reason = "failed"
+		}
+		if c.ProbeStatus == "" {
+			c.ProbeStatus = "failed"
+		}
 		c.Capabilities = nil
 	}
 	refreshed, rerr := s.store.Host(ctx, u.ID, h.ID)

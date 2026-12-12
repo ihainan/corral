@@ -64,6 +64,15 @@ export function corraldFailureText(
         body: t('corrald.err.noSpace'),
         residue: t('corrald.residue.noSpace'),
       }
+    case 'sftp_unavailable':
+      return {
+        body: t('corrald.err.sftpUnavailable'),
+        residue: t('corrald.residue.none'),
+      }
+    case 'streamlocal_unavailable':
+      return {
+        body: t('corrald.err.streamlocalUnavailable'),
+      }
     case 'checksum_mismatch':
       return {
         body: t('corrald.err.checksumMismatch'),

@@ -374,6 +374,7 @@ export async function testTranslateConfig(draft?: {
   base_url?: string
   model?: string
   api_key?: string
+  clear_key?: boolean
 }): Promise<TranslateTestResult> {
   return api<TranslateTestResult>('POST', '/api/me/translate/test', draft ?? {})
 }
@@ -382,6 +383,7 @@ export async function fetchUserTranslateModels(
   draft: {
     base_url?: string
     api_key?: string
+    clear_key?: boolean
   },
   signal?: AbortSignal,
 ): Promise<string[]> {

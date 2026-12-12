@@ -1,9 +1,9 @@
-<!-- i18n-source: docs/configuration.md sha256:2d21f8ed6694 -->
+<!-- i18n-source: docs/configuration.md sha256:6c60270a81f6 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
 
-本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**管理 → 系统设置**中的对应配置项。
+本文档列出 Corral 在运行时读取的全部环境变量，包含默认值、校验规则，以及设置该变量后是否会锁定**设置 → 系统设置**中的对应配置项。
 
 启动网关仅必需 `CORRAL_PUBLIC_URL` 与 `CORRAL_MASTER_KEY`（或 `CORRAL_MASTER_KEY_FILE`）。
 
@@ -12,7 +12,7 @@
 Corral 按严格优先级解析可配置的运行时选项：
 
 1. **环境变量**（`env`）——最高优先级。
-2. **数据库覆盖值**（`db`）——由管理员在**管理 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
+2. **数据库覆盖值**（`db`）——由管理员在**设置 → 系统设置**中保存（常规配置存于 `system_settings` 表，API 密钥经密钥库加密存于 `system_secrets` 表）。
 3. **内置默认值**（`default`）——既无环境变量也无数据库覆盖值时的回退值。
 
 当映射到系统设置项的环境变量在启动时被设为非空值时，Corral 会将该项标记为已锁定（`env_override`）：
@@ -20,7 +20,8 @@ Corral 按严格优先级解析可配置的运行时选项：
 - 管理界面会显示来自环境变量的生效值，并禁止编辑或重置；尝试通过 API 修改或重置已锁定设置项会返回 HTTP `409 Conflict`（`env_override`）。
 - 环境变量存在期间，此前保存在数据库中的覆盖值会被忽略；移除该环境变量并重启网关后，将恢复使用数据库值（若未保存则恢复内置默认值）。
 - **反向布尔映射（`CORRAL_CORRALD_DISABLED`）**：将 `CORRAL_CORRALD_DISABLED` 设为 `on`/`true`/`1` 会将 `corrald_enabled` 锁定为 `false`；显式设为 `off`/`false`/`0` 则将其锁定为 `true`。留空该变量以允许管理员在界面中切换 `corrald` 开关。
-- **API 密钥与基础地址绑定**：通过环境变量设置了 `CORRAL_AUX_LLM_API_KEY` 时，管理员无法在界面中修改或重置 `aux_llm_base_url`（防止将环境变量提供的密钥导向其他端点），此时应一并在环境变量中设置 `CORRAL_AUX_LLM_BASE_URL`。`CORRAL_SPEECH_API_KEY` 与 `speech_base_url` 遵循相同规则。当数据库中已保存 API 密钥且在界面修改基础地址时，必须同时提供新的 API 密钥（或清除）；清空基础地址会原子性地一并清除配对的数据库 API 密钥。
+- **API 密钥与基础地址绑定**：通过环境变量设置了 `CORRAL_AUX_LLM_API_KEY` 时，Corral 会在界面中一并锁定 `aux_llm_base_url`（`key_env_override`），禁止在界面中修改或重置（防止将环境变量提供的密钥导向其他端点），此时应一并在环境变量中设置 `CORRAL_AUX_LLM_BASE_URL`。`CORRAL_SPEECH_API_KEY` 与 `speech_base_url` 遵循相同规则。当数据库中已保存 API 密钥且在界面修改基础地址时，必须同时提供新的 API 密钥（或清除）；清空基础地址会原子性地一并清除配对的数据库 API 密钥。
+- **对现有会话的即时生效**：在**设置 → 系统设置**保存修改后会立即生效；缩短登录超时（`login_idle_timeout`、`login_max_age`）或无人查看会话保留时长（`detach_timeout`）会同时作用于现有登录与无人查看的终端会话。
 - **需重启解锁（`code_server`）**：即使未设置 `CORRAL_CODE_SERVER`，只要 `CORRAL_FORWARD_DOMAIN` 为空或当前 `CORRAL_CODE_SERVER_VERSION` 缺少可信 SHA-256 摘要，`code_server` 在界面中仍处于锁定状态（`restart_required`）。
 - **界面取值范围限制**：部分整数与时长配置在管理界面编辑时采用比环境变量更严格的上下界（详见下表说明）。
 
@@ -28,7 +29,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` URL（例如 `https://ssh.example.com`）。默认端口（`https` 的 `:443`、`http` 的 `:80`）会被去除。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。必须与浏览器里打开的地址完全一致（协议、主机名和端口）；想先在本机试用，可以设为 `http://127.0.0.1:8080`。 | 否 |
+| `CORRAL_PUBLIC_URL` | （必填） | 访问 Corral 使用的绝对 `http://` 或 `https://` 来源 URL（例如 `https://ssh.example.com`）。禁止包含路径、查询参数、片段或内嵌凭据——请使用独立子域名根路径而非子路径部署。主机名与 `CORRAL_EXTRA_URLS` 采用同一套规范化规则：转为小写 ASCII（非 ASCII 须写 `xn--`）、规范化 IPv6 字面量并去除默认端口（`https` 的 `:443`、`http` 的 `:80`）。用于同源校验、会话 Cookie、初始化链接、OIDC 回调及端口转发鉴权。必须与浏览器里打开的地址完全一致（协议、主机名和端口）；想先在本机试用，可以设为 `http://127.0.0.1:8080`。 | 否 |
 | `CORRAL_EXTRA_URLS` | — | 以逗号分隔的同站点附加绝对 URL（例如在外网域名之外同时配置内网主机名）。必须与 `CORRAL_PUBLIC_URL` 使用相同协议，不得包含路径、查询参数、片段或凭据，须使用 ASCII（`xn--`）主机名（禁止 IPv4-in-IPv6 字面量与 IPv6 区域 ID），且不得位于 `CORRAL_FORWARD_DOMAIN` 之下；明文 HTTP 下不能与 `CORRAL_FORWARD_DOMAIN` 同时使用。可通过同源校验；各来源各自持有登录 Cookie，而端口转发与 VS Code 仍归属于 `CORRAL_PUBLIC_URL`。 | 否 |
 | `CORRAL_MASTER_KEY` | （必填，除非设置了 `CORRAL_MASTER_KEY_FILE`） | 32 字节随机密钥的标准 Base64 编码（使用 `corral genkey` 生成）。用于信封加密存储的 SSH 凭据、TOTP 密钥、Web Push VAPID 私钥及订阅密钥（`p256dh`/`auth`）、个人辅助模型/语音识别/通知 Webhook 凭据以及组织级系统密文。缺失或解码后非 32 字节时网关拒绝启动。 | 否 |
 | `CORRAL_MASTER_KEY_FILE` | — | 包含 Base64 编码 32 字节主密钥的文件路径（自动去除首尾空白）。与 `CORRAL_MASTER_KEY` 同时设置时优先使用此文件。 | 否 |
@@ -49,15 +50,15 @@ Corral 按严格优先级解析可配置的运行时选项：
 5. 使用相同的 `CORRAL_DATA_DIR`、`CORRAL_MASTER_KEY`（或 `_FILE`）与 `CORRAL_MASTER_KEY_PREVIOUS`（或 `_FILE`）执行 `corral rekey`。该命令会在各自独立事务中用新密钥重加密每条密文，随后执行校验扫描，输出 `processed`、`rekeyed`、`skipped`、`failed` 与 `remaining` 计数（绝不打印明文或密钥材料）；若 `failed > 0` 或 `remaining > 0` 则返回非零退出码；中途中断后可安全重跑。
 6. 确认 `corral rekey` 输出 `failed=0 remaining=0` 后，移除 `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` 并重启网关。
 
-若存在新旧密钥均无法解密的历史密文，网关仍会正常启动，针对每条不可读记录输出一次警告（包含表名、行 ID、所有者 ID、类别与 `key_id`，不含明文），并在界面中标记受影响主机以提示用户重新录入凭据。
+若存在新旧密钥均无法解密的历史密文，网关仍会正常启动，针对每条不可读记录输出一次警告（包含表名、行 ID、所有者 ID、类别与 `key_id`，不含明文），并在界面中标记受影响主机以提示用户重新录入凭据。若系统级 Web Push VAPID 私钥无法解密，网关会输出错误日志并暂时禁用 Web Push，直至找回原主密钥或执行 `corral reset-vapid`。
 
 ## 网络访问与代理
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_ALLOWED_NETWORKS` | 除回环与始终拒绝网段外的全部地址（`0.0.0.0/0,::/0` 排除 `127.0.0.0/8,::1/128`） | 逗号分隔的允许 SSH 目标解析到的 IP 地址或 CIDR 列表。未设置或留空时，允许除回环地址及始终拒绝列表外的任意地址（包含网关机自身的非回环地址）。配置后仅允许列表中的地址/CIDR；确需连接回环 SSH 目标时请显式加入 `127.0.0.1/32` 或 `::1/128`。 | 否 |
+| `CORRAL_ALLOWED_NETWORKS` | 除回环与始终拒绝网段外的全部地址（`0.0.0.0/0,::/0` 排除 `127.0.0.0/8,::1/128`） | 逗号分隔的允许 SSH 目标解析到的 IP 地址或 CIDR 列表。未设置或留空时，允许除回环地址及始终拒绝列表外的任意地址（包含网关机自身的非回环地址）。配置后仅允许列表中的地址/CIDR；仅在直接运行于宿主机的非 Docker 部署确需连接本机时显式加入 `127.0.0.1/32` 或 `::1/128`（在 Docker 容器里 `127.0.0.1` 指向容器本身，应改填宿主机的局域网/Tailscale IP 或 `host.docker.internal`）。 | 否 |
 | `CORRAL_DENIED_NETWORKS` | 内置始终拒绝网段 | 额外拒绝的逗号分隔 IP 地址或 CIDR。无论 `CORRAL_ALLOWED_NETWORKS` 如何配置，以下网段始终拒绝：`0.0.0.0/8`、`::/128`、链路本地（`169.254.0.0/16`、`fe80::/10`）、阿里云元数据（`100.100.100.200/32`）、Azure WireServer（`168.63.129.16/32`）、AWS IPv6 元数据（`fd00:ec2::254/128`）、组播（`224.0.0.0/4`、`ff00::/8`）、保留地址（`240.0.0.0/4`）与文档保留段（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`2001:db8::/32`、`3fff::/20`）。嵌入 IPv4 地址的 IPv6 地址（NAT64 `64:ff9b::/96` 与 `64:ff9b:1::/48`、SIIT `::ffff:0:0:0/96`、6to4 `2002::/16`、Teredo `2001::/32`、IPv4 兼容 `::/96`）同样会对其嵌入的 IPv4 地址应用规则检查。 | 否 |
-| `CORRAL_TRUSTED_PROXIES` | —（不信任任何代理） | 逗号分隔的反向代理 IP 地址或 CIDR 列表；仅采信来自这些代理的 `X-Forwarded-For` 头以识别真实客户端 IP（用于登录限流与审计日志）。应限定为反向代理精确 IP（如 `127.0.0.1/32`）或小型专用代理子网（如 `/29`）；若包含宽于 `/24`（IPv4）或 `/64`（IPv6）的网段，Corral 会在启动时记录警告。 | 否 |
+| `CORRAL_TRUSTED_PROXIES` | —（不信任任何代理） | 逗号分隔的反向代理 IP 地址或 CIDR 列表；仅采信来自这些代理的 `X-Forwarded-For` 头以识别真实客户端 IP（用于登录限流与审计日志）。应限定为反向代理精确来源 IP（原生/host 网络模式本地代理为 `127.0.0.1/32`，宿主机代理经桥接转发到容器时为 Docker 网桥网关 IP 如 `172.17.0.1/32`，或小型专用代理子网如 `/29`）；若 `CORRAL_PUBLIC_URL` 使用 `https://` 而此项未配置，或包含宽于 `/24`（IPv4）或 `/64`（IPv6）的网段，Corral 会在启动时记录警告。 | 否 |
 
 ## 会话、认证与上传
 
@@ -104,7 +105,7 @@ Corral 按严格优先级解析可配置的运行时选项：
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_FORWARD_DOMAIN` | —（禁用） | 端口转发（`<port>-<id>.<domain>`）与 VS Code（`code-<id>.<domain>`）的父域名，会自动去除前导点。要求 `CORRAL_PUBLIC_URL` 为 `https://`（本地开发时 `CORRAL_PUBLIC_URL` 与 `CORRAL_LISTEN` 均为回环 IP 除外）。 | 否（未设置时会以 `restart_required` 锁定 `code_server`） |
+| `CORRAL_FORWARD_DOMAIN` | —（禁用） | 端口转发（`<port>-<id>.<domain>`）与 VS Code（`code-<id>.<domain>`）的父 DNS 域名，例如 `ports.example.com`。必须为不带通配符（`*`）、协议、端口、路径与 IP 地址的纯 ASCII（`xn--`）域名（会自动去除可选前导点）。要求 `CORRAL_PUBLIC_URL` 为 `https://`（本地开发时 `CORRAL_PUBLIC_URL` 与 `CORRAL_LISTEN` 均为回环 IP 除外）。 | 否（未设置时会以 `restart_required` 锁定 `code_server`） |
 | `CORRAL_CODE_SERVER` | 设置 `CORRAL_FORWARD_DOMAIN` 时为 `on`，否则为 `off` | `on` 或 `off`。启用浏览器端 VS Code（`code-server`）。设为 `on` 时必须同时设置 `CORRAL_FORWARD_DOMAIN`。 | 是（`code_server`） |
 | `CORRAL_CODE_SERVER_VERSION` | `4.138.0` | 安装到目标主机的语义化 `code-server` 版本号（`major.minor.patch`，每段 1–4 位数字）。 | 否 |
 | `CORRAL_CODE_SERVER_URL` | `https://github.com/coder/code-server/releases/download/v{version}/code-server-{version}-linux-{arch}.tar.gz` | HTTPS 下载地址模板，须包含 `{version}` 并可选包含 `{arch}`（`amd64` 或 `arm64`）。禁止包含内嵌凭据、引号、反斜杠、`$`、反引号或空白字符。 | 否 |
@@ -152,7 +153,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 ### Webhook 允许列表的作用范围与限制
 
-`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**管理 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
+`CORRAL_WEBHOOK_PREFIXES` 按协议、主机（含显式端口）与完整路径段前缀匹配每次 Webhook 请求 URL（且禁用 HTTP 重定向）；完整前缀列表仅在**设置 → 系统设置**中对管理员可见（普通用户仅能看到 `scheme://host[:port]` 级别的来源范围）。请注意以下限制：
 
 - **不做 DNS / 解析 IP 校验**：允许列表仅检查 URL 的主机名与路径前缀，不校验 DNS 解析结果或解析后的 IP 地址（例如回环地址、内网地址、链路本地地址或 DNS 重绑定目标）。
 - **路径归一化假设**：路径前缀匹配拒绝 `.` / `..` 路径段，并按完整路径段比对转义后的路径，前提是反向代理与上游接收方对路径执行一致的归一化处理。
@@ -165,7 +166,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 |---|---|---|---|
 | `CORRAL_CORRALD_DIR` | `corral` 可执行文件同级 `corrald/` 目录（容器镜像中为 `/usr/local/share/corral/corrald`） | 存放 `linux-amd64/corrald` 与 `linux-arm64/corrald`（及可选 `manifest.json`）的目录。若缺失或不可读，则无法安装 `corrald`，Corral 直接使用 SSH exec 与 SFTP。 | 否 |
 | `CORRAL_GATEWAY_ID` | `CORRAL_PUBLIC_URL` 的主机名 | 写入各主机 `corrald` 授权绑定的稳定网关标识。若网关公网主机名日后可能变更且希望保留现有主机授权，建议显式设置此项。 | 否 |
-| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**管理 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
+| `CORRAL_CORRALD_DISABLED` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。管理员全局总开关，控制是否允许在所有主机上安装或使用 `corrald`。设置任何非空值都会锁定**设置 → 系统设置**中的**辅助进程总开关**。 | 是（`corrald_enabled`，反向） |
 
 ## 内置 `herdr` 安装器
 

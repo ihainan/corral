@@ -69,6 +69,8 @@ func TestHostTestOutcomes(t *testing.T) {
 			if err != nil {
 				return
 			}
+			var buf [256]byte
+			_, _ = c.Read(buf[:])
 			c.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
 			c.Close()
 		}

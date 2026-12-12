@@ -9,6 +9,8 @@ import {
   buildCodexQuestionAnswersPayload,
   buildElicitationFormPayload,
   classifyCodexPermSubmitError,
+  codexDecisionHintKey,
+  codexDecisionNeedsConfirm,
   codexFileChangeAllowsQuickApprove,
   codexPermDeadlineMs,
   codexQuestionDraftKey,
@@ -23,15 +25,20 @@ import {
   parseCodexPermissionsRequest,
   parseCodexQuestions,
   type CodexDecisionBehavior,
+  type CodexDecisionOption,
 } from './codexPermLogic'
 import {
   buildApprovalField,
   buildQuestionActionView,
   createQuestionDrafts,
+  findInvalidQuestionCustomDraft,
   findNextUnansweredQuestion,
   getQuestionDraft,
+  MAX_OWN_ANSWER_RUNES,
+  MAX_SECRET_ANSWER_RUNES,
   questionTabLabel,
   setQuestionDraft,
+  updateQuestionCustomDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
 
@@ -79,6 +86,7 @@ export function CodexPermissionCard({
   const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
   const [secretDrafts, setSecretDrafts] = useState<Record<number, string>>({})
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
+  const [confirmBehavior, setConfirmBehavior] = useState<CodexDecisionBehavior | null>(null)
   const [formValues, setFormValues] = useState<Record<string, string | boolean>>(() =>
     elicitationView?.simple ? initialElicitationFormValues(elicitationView.fields) : {},
   )
@@ -94,6 +102,7 @@ export function CodexPermissionCard({
     setDrafts(createQuestionDrafts())
     setSecretDrafts({})
     setExpandedKeys(new Set())
+    setConfirmBehavior(null)
     const ev = parseCodexElicitationRequest(request)
     setFormValues(ev?.simple ? initialElicitationFormValues(ev.fields) : {})
     if (alreadyExpired) {
@@ -189,6 +198,37 @@ export function CodexPermissionCard({
     )
   }
 
+  const renderDecisionButtons = (decisions: readonly CodexDecisionOption[]) =>
+    decisions.map((opt, idx) => {
+      const risky = codexDecisionNeedsConfirm(opt.behavior)
+      const armed = risky && confirmBehavior === opt.behavior
+      const hintKey = codexDecisionHintKey(opt.behavior, armed)
+      return (
+        <button
+          key={opt.behavior}
+          type="button"
+          className={'convo-ask-opt' + (armed ? ' is-confirm' : '')}
+          disabled={controlsDisabled}
+          onClick={() => {
+            if (controlsDisabled) return
+            if (risky && !armed) {
+              onAct?.()
+              setConfirmBehavior(opt.behavior)
+              return
+            }
+            setConfirmBehavior(null)
+            void submitDecision({ behavior: opt.behavior })
+          }}
+        >
+          <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
+          <span className="convo-ask-what">
+            <span className="convo-ask-label">{t(opt.labelKey)}</span>
+            {hintKey && <span className="convo-ask-desc is-lasting">{t(hintKey)}</span>}
+          </span>
+        </button>
+      )
+    })
+
   // 1. Command execution approval
   if (commandView) {
     const cmdField = commandView.command ? buildApprovalField('command', t('permHook.field.command'), commandView.command, true) : null
@@ -243,20 +283,7 @@ export function CodexPermissionCard({
           </div>
         </div>
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
-          {commandView.decisions.map((opt, idx) => (
-            <button
-              key={opt.behavior}
-              type="button"
-              className="convo-ask-opt"
-              disabled={controlsDisabled}
-              onClick={() => void submitDecision({ behavior: opt.behavior })}
-            >
-              <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
-              <span className="convo-ask-what">
-                <span className="convo-ask-label">{t(opt.labelKey)}</span>
-              </span>
-            </button>
-          ))}
+          {renderDecisionButtons(commandView.decisions)}
         </div>
         {commandView.fallbackOnly && (
           <div className="convo-ask-more">
@@ -366,20 +393,7 @@ export function CodexPermissionCard({
           </div>
         </div>
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
-          {visibleDecisions.map((opt, idx) => (
-            <button
-              key={opt.behavior}
-              type="button"
-              className="convo-ask-opt"
-              disabled={controlsDisabled}
-              onClick={() => void submitDecision({ behavior: opt.behavior })}
-            >
-              <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
-              <span className="convo-ask-what">
-                <span className="convo-ask-label">{t(opt.labelKey)}</span>
-              </span>
-            </button>
-          ))}
+          {renderDecisionButtons(visibleDecisions)}
         </div>
         {fileChangeView.diffOmitted && (
           <div className="convo-ask-more">
@@ -436,6 +450,12 @@ export function CodexPermissionCard({
       if (controlsDisabled) return
       const clean = text.trim()
       if (!clean) return
+      const maxRunes = curQ.isSecret ? MAX_SECRET_ANSWER_RUNES : MAX_OWN_ANSWER_RUNES
+      if ([...clean].length > maxRunes) {
+        setError(t('own.tooLong'))
+        return
+      }
+      setError('')
       advanceOrSubmit(setQuestionDraft(drafts, safeIdx, { selected: [], text: clean }))
     }
 
@@ -515,25 +535,45 @@ export function CodexPermissionCard({
                 autoComplete="off"
                 onChange={(e) => {
                   const val = e.target.value
+                  setError('')
                   setSecretDrafts((prev) => ({ ...prev, [safeIdx]: val }))
+                  if (multiQuestion) {
+                    setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, val, false))
+                  }
                   if (val.trim()) onAct?.()
                 }}
               />
               <div className="convo-ask-amend-acts">
-                <button type="submit" className="btn btn-primary" disabled={controlsDisabled || !curSecretText.trim()}>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={controlsDisabled || !curSecretText.trim() || [...curSecretText.trim()].length > MAX_SECRET_ANSWER_RUNES}
+                >
                   {multiQuestion ? t('own.useThis') : t('permHook.submitAnswers')}
                 </button>
               </div>
+              {[...curSecretText.trim()].length > MAX_SECRET_ANSWER_RUNES && (
+                <p className="convo-ask-hint is-warn">{t('own.tooLong')}</p>
+              )}
             </form>
           ) : (
             (curQ.isOther || curQ.options.length === 0) && (
               <OwnBox
                 key={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
                 keep={codexQuestionDraftKey(request.id, curQ.id, safeIdx)}
+                defaultValue={curDraft.text}
                 label={t('own.answer')}
                 goLabel={t('own.useThis')}
                 busy={controlsDisabled}
                 onTyped={onAct}
+                onChange={
+                  multiQuestion
+                    ? (v) => {
+                        setError('')
+                        setDrafts((prev) => updateQuestionCustomDraft(prev, safeIdx, v, false))
+                      }
+                    : undefined
+                }
                 onGo={submitOwn}
               />
             )
@@ -554,6 +594,13 @@ export function CodexPermissionCard({
                   return
                 }
                 if (allReady) {
+                  const invalid = findInvalidQuestionCustomDraft(questions, drafts)
+                  if (invalid) {
+                    onAct?.()
+                    setTab(invalid.index)
+                    setError(t('own.tooLong'))
+                    return
+                  }
                   void submitDecision({
                     behavior: 'allow',
                     answers: buildCodexQuestionAnswersPayload(questions, drafts),
@@ -646,20 +693,7 @@ export function CodexPermissionCard({
           </div>
         </div>
         <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
-          {permissionsView.decisions.map((opt, idx) => (
-            <button
-              key={opt.behavior}
-              type="button"
-              className="convo-ask-opt"
-              disabled={controlsDisabled}
-              onClick={() => void submitDecision({ behavior: opt.behavior })}
-            >
-              <span className="convo-ask-key is-num" aria-hidden="true">{idx + 1}</span>
-              <span className="convo-ask-what">
-                <span className="convo-ask-label">{t(opt.labelKey)}</span>
-              </span>
-            </button>
-          ))}
+          {renderDecisionButtons(permissionsView.decisions)}
         </div>
       </div>
     )

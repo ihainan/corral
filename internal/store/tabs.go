@@ -357,3 +357,14 @@ func (s *Store) LogoutTx(ctx context.Context, tokenHash string, r LoginRule) err
 	}
 	return tx.Commit()
 }
+
+// CountUserLogins returns how many active login sessions userID currently holds
+// under r (matching auth.Service.validLogin).
+func (s *Store) CountUserLogins(ctx context.Context, userID int64, r LoginRule) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM login_sessions ls JOIN users u ON u.id = ls.user_id
+		 WHERE ls.user_id = ? AND ls.last_seen_at >= ? AND ls.created_at >= ? AND u.disabled = 0 AND ls.created_at >= u.password_changed_at`+r.methodCond(),
+		userID, r.SeenSince, r.CreatedSince).Scan(&n)
+	return n, err
+}

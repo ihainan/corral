@@ -35,7 +35,10 @@ const (
 	ErrCodeVersionCheckFailed  = "version_check_failed"
 	ErrCodePlaceFailed         = "place_failed"
 	ErrCodeDisconnected        = "disconnected"
+	ErrCodeSFTPUnavailable     = "sftp_unavailable"
 )
+
+var errSFTPSubsystemRefused = errors.New("host refused sftp subsystem")
 
 // InstallError carries structured failure information from herdr installation.
 type InstallError struct {
@@ -385,6 +388,8 @@ func fixedScriptDetail(raw, fallback string) string {
 
 func fixedUploadDetail(code string) string {
 	switch code {
+	case ErrCodeSFTPUnavailable:
+		return "SFTP subsystem is disabled on this host"
 	case ErrCodeNoSpace:
 		return "not enough disk space on host"
 	case ErrCodeHomeReadonly:
@@ -744,8 +749,13 @@ func classifyUploadErr(err error) string {
 	if err == nil {
 		return ErrCodeUploadFailed
 	}
+	if errors.Is(err, errSFTPSubsystemRefused) {
+		return ErrCodeSFTPUnavailable
+	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "refused sftp subsystem") || strings.Contains(msg, "sftp subsystem"):
+		return ErrCodeSFTPUnavailable
 	case strings.Contains(msg, "no space") || strings.Contains(msg, "enospc") || strings.Contains(msg, "quota"):
 		return ErrCodeNoSpace
 	case strings.Contains(msg, "permission denied") || strings.Contains(msg, "read-only"):
@@ -842,7 +852,7 @@ func openInstallSFTP(ctx context.Context, c *ssh.Client) (*sftp.Client, func(), 
 			return nil, nil, ctx.Err()
 		}
 		if err == nil {
-			err = errors.New("host refused sftp subsystem")
+			err = errSFTPSubsystemRefused
 		}
 		return nil, nil, err
 	}

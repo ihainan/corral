@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -82,6 +83,39 @@ func (s *Store) CreateUserWith(ctx context.Context, username, displayName, passw
 	}
 	id, _ := res.LastInsertId()
 	return s.UserByID(ctx, id)
+}
+
+// CreateFirstAdmin atomically creates the first administrator account with a
+// password when no users exist yet. Returns ErrAlreadySetup if any user already
+// exists.
+func (s *Store) CreateFirstAdmin(ctx context.Context, username, displayName, passwordHash string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		return 0, ErrAlreadySetup
+	}
+	now := s.unix()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO users (username, display_name, password_hash, role, created_at, password_changed_at, must_change_password) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		username, displayName, passwordHash, RoleAdmin, now, now)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return 0, ErrUsernameTaken
+		}
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
@@ -180,6 +214,18 @@ func (s *Store) ChangePasswordIf(ctx context.Context, userID int64, verifiedHash
 // one transaction (the admin reset path); mustChange: the account must then
 // choose its own.
 func (s *Store) ResetPasswordTx(ctx context.Context, userID int64, hash string, mustChange bool) error {
+	return s.resetPasswordTx(ctx, userID, hash, mustChange, nil)
+}
+
+// ResetPasswordWithAuditTx sets a new password, revokes every login and
+// personal access token, clears saved tabs, and inserts an audit_log entry in
+// the same SQLite transaction. If audit insertion fails, the entire reset is
+// rolled back.
+func (s *Store) ResetPasswordWithAuditTx(ctx context.Context, userID int64, hash string, mustChange bool, audit AuditRecord) error {
+	return s.resetPasswordTx(ctx, userID, hash, mustChange, &audit)
+}
+
+func (s *Store) resetPasswordTx(ctx context.Context, userID int64, hash string, mustChange bool, audit *AuditRecord) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -199,6 +245,11 @@ func (s *Store) ResetPasswordTx(ctx context.Context, userID int64, hash string, 
 	// (Nothing of theirs opened again after a restart: with the logins, at once.)
 	if err := deleteUserTabs(ctx, tx, userID); err != nil {
 		return err
+	}
+	if audit != nil {
+		if err := insertAudit(ctx, tx, now, audit.UserID, audit.Username, audit.Action, audit.Target, audit.IP, audit.Detail); err != nil {
+			return fmt.Errorf("write audit record: %w", err)
+		}
 	}
 	return tx.Commit()
 }

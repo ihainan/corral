@@ -3,18 +3,92 @@ import { isPlainPrimaryClick } from './linkPolicy'
 
 // A minimal history router: the app has a handful of flat routes.
 
+// safeNextPath extracts a safe same-origin relative path from ?next=...,
+// rejecting protocol-relative URLs, backslashes, and control characters.
+export function safeNextPath(search = location.search): string {
+  const n = new URLSearchParams(search).get('next')
+  if (!n || !n.startsWith('/') || n.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(n)) return '/'
+  return n
+}
+
+// isServerRoute reports whether a path is handled directly by the gateway HTTP
+// server rather than the SPA router (for example forwarded-port auth redirects
+// registered as GET /fwd/{id}).
+export function isServerRoute(to: string): boolean {
+  return /^\/fwd\/[^/?#]+(?:[?#]|$)/.test(to)
+}
+
 const listeners = new Set<() => void>()
+
+// Optional in-app leave guards (e.g., full-page Settings forms with unsaved edits).
+// Returning true intercepts the navigation and takes responsibility for calling proceed().
+type NavGuard = (to: string, proceed: () => void) => boolean
+const navGuards = new Set<NavGuard>()
+
+export function registerNavGuard(guard: NavGuard): () => void {
+  navGuards.add(guard)
+  return () => {
+    navGuards.delete(guard)
+  }
+}
+
+function readCurrentUrl(): string {
+  if (typeof location === 'undefined') return ''
+  return (location.pathname || '') + (location.search || '') + (location.hash || '')
+}
+
+function readHistoryState(): unknown {
+  return typeof history !== 'undefined' ? (history.state ?? null) : null
+}
+
+let currentUrl = readCurrentUrl()
+let currentState: unknown = readHistoryState()
 
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
-export function navigate(to: string, replace = false, state: unknown = null) {
-  if (to === location.pathname + location.search) return
+export function navigate(to: string, replace = false, state: unknown = null, bypassGuard = false) {
+  if (to === readCurrentUrl()) return
+  if (!replace && !bypassGuard && navGuards.size > 0) {
+    const proceed = () => navigate(to, replace, state, true)
+    for (const guard of navGuards) {
+      if (guard(to, proceed)) return
+    }
+  }
   if (replace) history.replaceState(state, '', to)
   else history.pushState(state, '', to)
+  currentUrl = readCurrentUrl()
+  currentState = state
   listeners.forEach((l) => l())
 }
 
-window.addEventListener('popstate', () => listeners.forEach((l) => l()))
+window.addEventListener('popstate', () => {
+  const targetUrl = readCurrentUrl()
+  const targetState: unknown = readHistoryState()
+  const prevUrl = currentUrl
+  const prevState = currentState
+  if (navGuards.size > 0 && targetUrl !== prevUrl) {
+    let blocked = false
+    const proceed = () => {
+      history.replaceState(targetState, '', targetUrl)
+      currentUrl = readCurrentUrl()
+      currentState = targetState
+      listeners.forEach((l) => l())
+    }
+    for (const guard of navGuards) {
+      if (guard(targetUrl, proceed)) {
+        blocked = true
+        break
+      }
+    }
+    if (blocked) {
+      history.pushState(prevState, '', prevUrl)
+      return
+    }
+  }
+  currentUrl = targetUrl
+  currentState = targetState
+  listeners.forEach((l) => l())
+})
 
 // onNavigate calls f after each change of the address (navigate, back and forward).
 export function onNavigate(f: () => void): () => void {

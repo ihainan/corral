@@ -110,6 +110,20 @@ export const CODEX_ALL_DECISIONS: readonly CodexDecisionOption[] = [
   { behavior: 'cancel', labelKey: 'permHook.cancelTurn' },
 ]
 
+// Session-wide approvals last beyond this single request and require a second
+// tap to confirm (matching Claude's structured plan card).
+export function codexDecisionNeedsConfirm(behavior: CodexDecisionBehavior): boolean {
+  return behavior === 'allow_session'
+}
+
+export function codexDecisionHintKey(
+  behavior: CodexDecisionBehavior,
+  armed: boolean,
+): 'convo.askDangerConfirm' | 'permHook.allowForSessionHint' | undefined {
+  if (!codexDecisionNeedsConfirm(behavior)) return undefined
+  return armed ? 'convo.askDangerConfirm' : 'permHook.allowForSessionHint'
+}
+
 const WIRE_TO_OPTION: Record<string, CodexDecisionOption> = {
   accept: { behavior: 'allow', labelKey: 'permHook.allow' },
   acceptForSession: { behavior: 'allow_session', labelKey: 'permHook.allowForSession' },

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,8 @@ var herdrInstallTimeout = 3 * time.Minute
 type herdrInstallStatus struct {
 	Available        bool                    `json:"available"`
 	BundledVersion   string                  `json:"bundled_version,omitempty"`
+	Target           string                  `json:"target,omitempty"`  // actual saved SSH target (user@address[:port])
+	Version          int64                   `json:"version,omitempty"` // saved host record version matching Target
 	State            string                  `json:"state"`
 	Step             string                  `json:"step,omitempty"`
 	OpID             string                  `json:"op_id,omitempty"`
@@ -43,6 +46,7 @@ type herdrInstallStatus struct {
 	CanReplace       bool                    `json:"can_replace,omitempty"`
 	Expected         string                  `json:"expected,omitempty"`
 	Got              string                  `json:"got,omitempty"`
+	CorraldEnabled   bool                    `json:"corrald_enabled,omitempty"`
 	Host             *store.Host             `json:"host,omitempty"`
 	Capabilities     *store.HostCapabilities `json:"capabilities,omitempty"`
 	UpdatedAt        int64                   `json:"updated_at,omitempty"`
@@ -141,10 +145,28 @@ func (s *Server) SetHerdrDist(d *herdr.Dist) {
 	s.herdrDist = d
 }
 
-func (s *Server) herdrInstallBaseStatus() herdrInstallStatus {
+func formatHerdrHostTarget(h *store.Host) string {
+	if h == nil || h.Address == "" {
+		return ""
+	}
+	base := h.Address
+	if h.Port != 0 && h.Port != 22 {
+		base += ":" + strconv.Itoa(h.Port)
+	}
+	if h.Username != "" {
+		return h.Username + "@" + base
+	}
+	return base
+}
+
+func (s *Server) herdrInstallBaseStatus(h *store.Host) herdrInstallStatus {
 	st := herdrInstallStatus{
 		Available: s.herdrDist != nil,
+		Target:    formatHerdrHostTarget(h),
 		State:     herdrInstallIdle,
+	}
+	if h != nil {
+		st.Version = h.Version
 	}
 	if s.herdrDist != nil {
 		st.BundledVersion = s.herdrDist.Version
@@ -179,11 +201,13 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 	if j != nil {
 		st = j.status
 		st.Available = s.herdrDist != nil
+		st.Target = formatHerdrHostTarget(h)
+		st.Version = h.Version
 		if s.herdrDist != nil {
 			st.BundledVersion = s.herdrDist.Version
 		}
 	} else {
-		st = s.herdrInstallBaseStatus()
+		st = s.herdrInstallBaseStatus(h)
 	}
 	s.herdrInstall.mu.Unlock()
 
@@ -193,7 +217,10 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 type installHerdrBody struct {
 	Password          string `json:"password,omitempty"`
 	AcceptFingerprint string `json:"accept_fingerprint,omitempty"`
+	VerifyFirstUse    bool   `json:"verify_first_use,omitempty"`
+	KeepCorrald       *bool  `json:"keep_corrald,omitempty"`
 	Replace           bool   `json:"replace,omitempty"`
+	ExpectedVersion   *int64 `json:"expected_version,omitempty"`
 }
 
 // POST /api/hosts/{id}/install-herdr
@@ -208,6 +235,10 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "the request could not be read")
 			return
 		}
+	}
+	if b.ExpectedVersion != nil && *b.ExpectedVersion != h.Version {
+		writeHostChanged(w)
+		return
 	}
 	dist := s.herdrDist
 	if dist == nil {
@@ -268,6 +299,8 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 	initial := herdrInstallStatus{
 		Available:      true,
 		BundledVersion: dist.Version,
+		Target:         formatHerdrHostTarget(h),
+		Version:        h.Version,
 		State:          herdrInstallRunning,
 		Step:           "connecting",
 		OpID:           opID,
@@ -286,6 +319,8 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 	auditIP := s.clientIP(r)
 	auditTarget := hostTarget(h)
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
+	verifyFirstUse := b.VerifyFirstUse
+	keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
 	replace := b.Replace
 	userID := u.ID
 
@@ -300,7 +335,7 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.herdrInstall.wg.Done()
 		defer cancel()
-		s.runHerdrInstallJob(jobCtx, key, job, &hostCopy, userID, auditIP, auditTarget, target, dist, opID, acceptFP, replace)
+		s.runHerdrInstallJob(jobCtx, key, job, &hostCopy, userID, auditIP, auditTarget, target, dist, opID, acceptFP, verifyFirstUse, keepCorrald, replace)
 	}()
 
 	writeJSON(w, http.StatusAccepted, initial)
@@ -349,7 +384,7 @@ func (s *Server) runHerdrInstallJob(
 	target sshx.Target,
 	dist *herdr.Dist,
 	opID, acceptFP string,
-	replace bool,
+	verifyFirstUse, keepCorrald, replace bool,
 ) {
 	// Resolve jump host if configured.
 	jt, _, err := s.jumpTarget(ctx, h)
@@ -371,7 +406,7 @@ func (s *Server) runHerdrInstallJob(
 	}
 	target.Jump = jt
 	target.Verify = func(seen *sshx.Pinned) error {
-		return s.verifyHostKey(ctx, h, seen, acceptFP)
+		return s.verifyHostKeyWithFirstUse(ctx, h, seen, acceptFP, verifyFirstUse)
 	}
 
 	dialed, err := sshx.Dial(ctx, s.guard, target)
@@ -382,12 +417,14 @@ func (s *Server) runHerdrInstallJob(
 
 	if err != nil {
 		code, detail, expected, got := classifyHerdrDialError(err)
+		corraldOn := code == "host_key_changed" && s.hasActiveCorraldAuth(ctx, userID, h.ID)
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = code
 			st.Detail = detail
 			st.Expected = expected
 			st.Got = got
+			st.CorraldEnabled = corraldOn
 		})
 		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
 			"host": h.ID, "op_id": opID, "phase": "done", "ok": false, "error": code,
@@ -396,22 +433,32 @@ func (s *Server) runHerdrInstallJob(
 	}
 	defer dialed.Client.Close()
 
-	if ok, _, kerr := s.trustHostKey(ctx, h, dialed.SeenKey, acceptFP); kerr != nil || !ok {
+	ok, accepted, kerr := s.trustHostKey(ctx, h, dialed.SeenKey, acceptFP)
+	if kerr != nil || !ok {
 		if kerr == nil {
 			kerr = errHostKeyRejected
 		}
 		code, detail, expected, got := classifyHerdrDialError(kerr)
+		corraldOn := code == "host_key_changed" && s.hasActiveCorraldAuth(ctx, userID, h.ID)
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = code
 			st.Detail = detail
 			st.Expected = expected
 			st.Got = got
+			st.CorraldEnabled = corraldOn
 		})
 		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
 			"host": h.ID, "op_id": opID, "phase": "done", "ok": false, "error": code,
 		})
 		return
+	}
+	if accepted {
+		actx, acancel := context.WithTimeout(context.Background(), 5*time.Second)
+		uid := userID
+		_ = s.store.Audit(actx, &uid, "", "hostkey.accept", auditTarget, auditIP, map[string]any{"fingerprint": dialed.SeenKey.Fingerprint})
+		acancel()
+		s.applyHostKeyRotation(ctx, userID, h.ID, dialed.SeenKey.Fingerprint, keepCorrald)
 	}
 
 	res, ierr := herdr.Install(ctx, dialed.Client, dist, herdr.InstallOptions{
@@ -516,15 +563,22 @@ func (s *Server) runHerdrInstallJob(
 
 func classifyHerdrDialError(err error) (code, detail, expected, got string) {
 	var hk *sshx.HostKeyChangedError
+	var hku *sshx.HostKeyUnknownError
 	var je *sshx.JumpError
 	switch {
 	case errors.As(err, &je):
 		return "jump_failed", jumpReason(err), "", ""
 	case errors.As(err, &hk):
 		return "host_key_changed", "host key changed", hk.Expected, hk.Got
+	case errors.As(err, &hku):
+		return "host_key_unknown", "host key not yet trusted", "", hku.Got
 	case errors.Is(err, netguard.ErrForbidden):
 		return "target_forbidden", "host address is outside allowed networks", "", ""
-	case errors.Is(err, sshx.ErrAuthFailed) || errors.Is(err, sshx.ErrAuthNotOffered):
+	case errors.Is(err, sshx.ErrInteractiveAuthRequired):
+		return "auth_interactive_required", "interactive authentication required", "", ""
+	case errors.Is(err, sshx.ErrAuthNotOffered):
+		return "auth_not_offered", "authentication method not offered", "", ""
+	case errors.Is(err, sshx.ErrAuthFailed):
 		return "auth_failed", "authentication failed", "", ""
 	default:
 		return "connect_failed", failureReason(err), "", ""

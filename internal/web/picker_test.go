@@ -84,7 +84,7 @@ printf '$0\0372\0371\0371001\037/tmp/tmux-picker/default\037work\n$1\0371\0370\0
 	}
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
-	}, "PATH="+sys))
+	}, "PATH="+sys, "SHELL=/nonexistent/shell"))
 	body := map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": auth}
 	if auth == "password" {
 		body["password"] = "alice-pass"

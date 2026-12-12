@@ -926,7 +926,7 @@ const ALL_KEYS = [
   assert.ok(adminSysSrc.includes('<HardDrive') && adminSysSrc.includes('<Terminal') && adminSysSrc.includes('<ShieldCheck') && adminSysSrc.includes('<Sparkles'), 'each settings group has a distinct lucide icon')
   assert.ok(adminSysSrc.includes('AuxThoughtDefaultsDialog') && adminSysSrc.includes('AuxThoughtDefaultsRow'), 'new-user defaults moved into dialog')
   assert.ok(adminSysSrc.includes('admin-sys-savebar') && adminSysSrc.includes('handleDiscard') && adminSysSrc.includes('admin.sysSettings.discard'), 'sticky savebar shows unsaved count + Discard + Save')
-  assert.ok(adminSysSrc.includes('<SecurityPolicyRows onDialog={setSecurityDialog} />'), 'security policy rows embedded in System Settings security group')
+  assert.ok(adminSysSrc.includes('<SecurityPolicyRows') && adminSysSrc.includes('onDialog={handleSecurityDialog}'), 'security policy rows embedded in System Settings security group')
   assert.ok(adminPhase2Src.includes('ForbidPasswordConfirmDialog') && adminPhase2Src.includes('/api/admin/security-policy'), 'security policy keeps existing API and forbid-password confirm dialog')
 
   assert.equal(adminUsersSrc.includes('setAdminCorraldPolicy'), false, 'Users page must not write corrald policy (single writer in System Settings)')

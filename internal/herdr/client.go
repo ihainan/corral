@@ -29,11 +29,13 @@ type SessionInfo struct {
 	SessionDir string `json:"session_dir"`
 }
 
-// DiscoverCommand prints herdr's session list. Fixed text: herdr is often
-// installed in a per-user directory that a non-interactive SSH shell does not
-// have on PATH, so the common locations are added.
-const DiscoverCommand = `sh -c 'PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-	`command -v herdr >/dev/null 2>&1 || { echo "{\"missing\":true}"; exit 0; }; herdr session list --json'`
+// DiscoverCommand prints herdr's session list. Fixed text: uses the same
+// common-dir + login-shell PATH resolution as capability probing and launch so
+// detection, discovery, and startup always agree on PATH.
+var DiscoverCommand = "sh -c " + sshx.QuoteShell(
+	sshx.LoginShellPathSh+
+		`command -v herdr >/dev/null 2>&1 || { printf '{"missing":true}\n'; exit 0; }; herdr session list --json`,
+) + " corral"
 
 type discoverOutput struct {
 	Missing  bool          `json:"missing"`

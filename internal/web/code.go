@@ -306,6 +306,19 @@ func (s *Server) forgetUserCode(owner int64) {
 	s.code.forget(func(k [2]int64) bool { return k[0] == owner })
 }
 
+// countUserCode returns how many active/starting VS Code instances owner has.
+func (s *Server) countUserCode(owner int64) int {
+	s.code.mu.Lock()
+	defer s.code.mu.Unlock()
+	n := 0
+	for k, j := range s.code.jobs {
+		if k[0] == owner && (j.running || j.status.State == codeReady) {
+			n++
+		}
+	}
+	return n
+}
+
 // API ----------------------------------------------------------------------
 
 // codeHost resolves the host for the code routes: owned, code enabled.

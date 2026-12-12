@@ -7,6 +7,7 @@ import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -1981,17 +1982,34 @@ export function ConversationView({
   }, [active, kActive])
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
+  const unqueuedStuckCount = pending.filter((q) => q.unqueued && q.state === 'stuck').length
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
+    const isHideableRemote = p.queued || p.state === 'stuck'
     const meta = (
       <div className="convo-meta">
         <span role="status">{t(p.unknownResult ? 'corrald.unknownResultLabel' : p.opened ? 'convo.sentOnly' : p.state === 'sending' ? 'convo.sending' : went ? 'convo.wentSub' : p.state === 'stuck' ? 'convo.stuck' : 'convo.sent')}</span>
         {(went || p.quiet || p.queued || p.state === 'stuck' || p.unknownResult) && (
-          <button type="button" className="link-btn" onClick={() => onDismiss(p.id)}>{t('common.close')}</button>
+          <button
+            type="button"
+            className="link-btn"
+            title={isHideableRemote ? t('convo.pending.hideHint') : undefined}
+            onClick={() => onDismiss(p.id)}
+          >
+            {t(isHideableRemote ? 'convo.pending.hide' : 'common.close')}
+          </button>
         )}
       </div>
     )
-    const note = <SentNote p={p} onEnter={onEnter && (() => onEnter(p.id))} onResend={onResend && (() => onResend(p.id))} onShowTerminal={onLook ?? onShowTerminal} />
+    const note = (
+      <SentNote
+        p={p}
+        unqueuedCount={p.unqueued && p.state === 'stuck' ? unqueuedStuckCount : undefined}
+        onEnter={onEnter && (() => onEnter(p.id))}
+        onResend={onResend && (() => onResend(p.id))}
+        onShowTerminal={onLook ?? onShowTerminal}
+      />
+    )
     const bangCmd = isClaude ? parsePendingBangCommand(p.shown ?? p.text) : null
     if (bangCmd !== null) {
       return (
@@ -2043,7 +2061,7 @@ export function ConversationView({
           <p role={convo.reason === 'locating' ? 'status' : undefined}>
             {t(noneCopy.key, noneCopy.params)}
           </p>
-          {(convo.reason === 'unsupported' || convo.reason === 'no_reader') && diagHint && (
+          {(convo.reason === 'unsupported' || convo.reason === 'no_reader' || convo.reason === 'no_sqlite3') && diagHint && (
             <p className="convo-diag-hint">
               {diagReasonText && <span>{t('hostDiag.convoReasonLine', { reason: diagReasonText })}</span>}
               <AppLink className="convo-diag-link" href={hostDiagnosticsHref(diagHint.hostId)}>
@@ -5303,7 +5321,17 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {where && (
               <div className="convo-runs-row is-narrow-only is-narrow-via">
                 <span>{t('convo.viaRow')}</span>
-                <span>{where}</span>
+                <button
+                  type="button"
+                  className="convo-runs-via-link"
+                  title={t('convo.viaHint', { host: where })}
+                  onClick={() => {
+                    setOpen(false)
+                    openSettingsModal('subscriptions', { via: where })
+                  }}
+                >
+                  {where}
+                </button>
               </div>
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
@@ -5415,9 +5443,14 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       {/* Where its requests go, when that is somewhere of the person's own
           choosing: the host and nothing else of the address. */}
       {where && !head && (
-        <span className="convo-runs-item convo-runs-via" title={t('convo.viaHint', { host: where })}>
-          {t('convo.via', { host: where })}
-        </span>
+        <button
+          type="button"
+          className="convo-runs-item convo-runs-via"
+          title={t('convo.viaHint', { host: where })}
+          onClick={() => openSettingsModal('subscriptions', { via: where })}
+        >
+          <span className="convo-runs-via-text">{t('convo.via', { host: where })}</span>
+        </button>
       )}
       {showCtxBtn && (
         <button
@@ -5456,15 +5489,15 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
 // across openings. The account's, whichever session says it.
 interface QuotaGroup {
   name: string
-  five_hour?: { used: number; resets_at: number }
-  weekly?: { used: number; resets_at: number }
+  five_hour?: { used: number; resets_at: number; at?: number }
+  weekly?: { used: number; resets_at: number; at?: number }
 }
 interface Quota {
   known: boolean
   updated_at?: number // (unix seconds)
   plan?: string
-  five_hour?: { used: number; resets_at: number }
-  weekly?: { used: number; resets_at: number }
+  five_hour?: { used: number; resets_at: number; at?: number }
+  weekly?: { used: number; resets_at: number; at?: number }
   groups?: QuotaGroup[]
   read_failed?: boolean
 }
@@ -5699,29 +5732,48 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }
   }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
-  const shown = codex ? of.said : !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
+  const rawQuota = !codex && seen ? (seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined) : undefined
+  const shown = codex ? of.said : rawQuota
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
-  const groups = shown && 'groups' in shown ? shown.groups : undefined
+  const groups = rawQuota?.groups
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
     // (One past its reset counts as 0: so said, not left out — 11-23.)
     groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
   const wins = (
     [
-      ['quota.fiveHour', shown?.five_hour ?? most((g) => g.five_hour)],
-      ['quota.weekly', shown?.weekly ?? most((g) => g.weekly)],
+      ['quota.fiveHour', 'five_hour' as ForecastWindowKind, shown?.five_hour ?? most((g) => g.five_hour)],
+      ['quota.weekly', 'weekly' as ForecastWindowKind, shown?.weekly ?? most((g) => g.weekly)],
     ] as const
   )
     // (A window past its reset: 0% now, said so — left out, the bar jumped between panes, 11-23.)
-    .filter(([, w]) => !!w)
-    .map(([name, w]) => [name, w!.resets_at > now ? w!.used : 0, w!.resets_at] as const)
+    .filter(([, , w]) => !!w)
+    .map(([name, kind, w]) => [
+      name,
+      kind,
+      w!.resets_at > now ? w!.used : 0,
+      w!.resets_at,
+      quotaWindowCapturedAt(w!.at, shown?.updated_at),
+    ] as const)
   if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
+  const lang = getLang()
+  const winViews = wins.map(([name, kind, used, end, winAt]) => {
+    const winStale = failed || winAt <= 0 || isSubscriptionStale(winAt, now)
+    const fc = subscriptionWindowForecast(kind, used, end, winAt, now, winStale)
+    const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
+    const tone = effectiveWindowTone(baseTone, fc)
+    const fcText = formatForecastSummary(fc, now, lang)
+    return { name, used, end, tone, fcText }
+  })
   // (Said as Orca's bottom bar says it, as the person asked (11-23): used, whose plan (its agent's mark), each
   // window's part and how long until it resets — "This week 8%" alone read as nothing in particular. More on hover.)
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
-    ...wins.map(([name, used, end]) => t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))),
+    ...winViews.map(({ name, used, end, fcText }) => {
+      const base = t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))
+      return fcText ? `${base} · ${fcText}` : base
+    }),
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
   ].filter(Boolean).join('\n')
   return (
@@ -5731,8 +5783,8 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
           <span className="wb-quota-label-text">{t('wb.quotaLabel')}</span>
           <AgentIcon program={codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'} size={12} bare />
         </span>
-        {wins.map(([name, used, end]) => (
-          <span key={name} className={'wb-quota-win' + quotaTone(used)}>
+        {winViews.map(({ name, used, end, tone }) => (
+          <span key={name} className={'wb-quota-win' + (tone ? ' is-' + tone : '')}>
             {/* (each in its own box: as one run of text there was no gap between them) */}
             <span>{t(name)}</span>
             <span>{Math.round(used)}%</span>
@@ -5805,7 +5857,14 @@ function StatusFacts({ runsRef, of, meta, via, auth, quota }: { runsRef?: (el: H
       )}
       {/* (The pane in front's mode, model, context — buttons and menus: Runs puts them here.) */}
       <span className="wb-status-runs" ref={runsRef} />
-      {where && <StatusItem title={t('convo.viaHint', { host: where })}>{t('convo.via', { host: where })}</StatusItem>}
+      {where && (
+        <StatusItem
+          title={t('convo.viaHint', { host: where })}
+          onClick={() => openSettingsModal('subscriptions', { via: where })}
+        >
+          <span className="wb-via">{t('convo.via', { host: where })}</span>
+        </StatusItem>
+      )}
       {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} />}
     </>
   )
@@ -8831,7 +8890,7 @@ function resetsAt(sec: number): string {
 // for it here is the person's own); or only that the conversation has not
 // caught up, the terminal a tap away. Nothing else is said: not seeing it in
 // the log says nothing of whether it arrived.
-function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
+function SentNote({ p, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: ConvoPending; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
   // (Enter pressed from here: under way, or what became of it.)
   const [entering, setEntering] = useState<'' | 'busy' | 'gone' | 'failed'>('')
   const went = wentOf(p)
@@ -8853,10 +8912,15 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
         )}
       </div>
     )
-  if (p.state === 'stuck')
+  if (p.state === 'stuck') {
+    const batchN = p.unqueued && (unqueuedCount ?? 0) > 1 ? unqueuedCount! : 0
     return (
       <div className="convo-missing">
-        <p>{t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}</p>
+        <p>
+          {batchN > 1
+            ? t('convo.missing.unqueuedMany', { n: batchN })
+            : t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}
+        </p>
         {onEnter && (
           <button
             type="button"
@@ -8870,7 +8934,11 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
               )
             }}
           >
-            {entering === 'busy' ? t('convo.missing.entering') : t('convo.missing.enter')}
+            {entering === 'busy'
+              ? t('convo.missing.entering')
+              : batchN > 1
+                ? t('convo.missing.enterMany', { n: batchN })
+                : t('convo.missing.enter')}
           </button>
         )}
         {entering === 'gone' && <p role="status">{t('convo.missing.enterGone')}</p>}
@@ -8878,6 +8946,7 @@ function SentNote({ p, onEnter, onResend, onShowTerminal }: { p: ConvoPending; o
         <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
       </div>
     )
+  }
   if (p.queued)
     return (
       <div className="convo-missing">

@@ -18,7 +18,7 @@ import {
   type LlmProviderPreset,
   type LlmProviderScope,
 } from '../lib/llmProviders'
-import { Dialog, DialogHead, Field } from './ui'
+import { Confirm, Dialog, DialogHead, Field } from './ui'
 import { LlmProviderIcon } from './LlmProviderIcon'
 
 export interface LlmConnectionValue {
@@ -57,7 +57,8 @@ export interface LlmConnectionDialogProps {
   immediateNote?: string
   onSave: (val: LlmConnectionValue) => Promise<void>
   onTest: (val: LlmConnectionValue) => Promise<LlmConnectionTestResult>
-  onFetchModels: (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => Promise<string[]>
+  onFetchModels: (val: { baseUrl: string; apiKey: string; clearKey?: boolean; signal?: AbortSignal }) => Promise<string[]>
+  onDirty?: (dirty: boolean) => void
   onClose: () => void
 }
 
@@ -81,6 +82,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     onSave,
     onTest,
     onFetchModels,
+    onDirty,
     onClose,
   } = props
 
@@ -97,18 +99,15 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     if (initialIsEmpty) return providers[0]?.id ?? 'custom'
     return 'custom'
   })
-  const [baseUrl, setBaseUrl] = useState<string>(() => {
-    if (initialBaseUrl.trim()) return initialBaseUrl.trim()
-    if (initialIsEmpty && providers[0]) return providers[0].baseUrl
-    return ''
-  })
-  const [model, setModel] = useState<string>(() => {
-    if (initialModel.trim()) return initialModel.trim()
-    if (initialIsEmpty && providers[0]) return providers[0].defaultModel
-    return ''
-  })
+  const [initialForm] = useState(() => ({
+    baseUrl: initialBaseUrl.trim() || (initialIsEmpty && providers[0] ? providers[0].baseUrl : ''),
+    model: initialModel.trim() || (initialIsEmpty && providers[0] ? providers[0].defaultModel : ''),
+  }))
+  const [baseUrl, setBaseUrl] = useState<string>(() => initialForm.baseUrl)
+  const [model, setModel] = useState<string>(() => initialForm.model)
   const [apiKey, setApiKey] = useState('')
   const [clearKeyPending, setClearKeyPending] = useState(false)
+  const [discardAsk, setDiscardAsk] = useState(false)
   const [showKey, setShowKey] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
@@ -220,6 +219,27 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   const trimmedModel = model.trim()
   const trimmedKey = apiKey.trim()
 
+  const normUrl = (raw: string): string => {
+    const s = raw.trim().replace(/\/+$/, '')
+    try {
+      const u = new URL(s)
+      const defaultPort = (u.protocol === 'https:' && u.port === '443') || (u.protocol === 'http:' && u.port === '80')
+      const port = defaultPort ? '' : u.port ? `:${u.port}` : ''
+      const path = (u.pathname || '').replace(/\/+$/, '')
+      return `${u.protocol}//${u.hostname.toLowerCase()}${port}${path}${u.search}`
+    } catch {
+      return s
+    }
+  }
+  const urlChangedWithSavedKey = Boolean(
+    hasSavedKey &&
+      !apiKeyLocked &&
+      !clearKeyPending &&
+      initialBaseUrl.trim() !== '' &&
+      trimmedUrl !== '' &&
+      normUrl(trimmedUrl) !== normUrl(initialBaseUrl),
+  )
+
   const urlCheck = validateLlmBaseUrlInput(trimmedUrl, allowEmptyClear && !trimmedModel && !trimmedKey)
   const canTest = Boolean(
     !testing &&
@@ -230,10 +250,16 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   )
 
   const isDirty =
-    trimmedUrl !== initialBaseUrl.trim() ||
-    trimmedModel !== initialModel.trim() ||
+    trimmedUrl !== initialForm.baseUrl ||
+    trimmedModel !== initialForm.model ||
     trimmedKey !== '' ||
     clearKeyPending
+
+  useEffect(() => {
+    onDirty?.(isDirty)
+  }, [isDirty, onDirty])
+
+  useEffect(() => () => onDirty?.(false), [onDirty])
 
   const canSave = Boolean(
     !saving &&
@@ -264,7 +290,12 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     setFetchingModels(true)
     setModelsError('')
     try {
-      const list = await onFetchModels({ baseUrl: reqUrl, apiKey: trimmedKey, signal: ac.signal })
+      const list = await onFetchModels({
+        baseUrl: reqUrl,
+        apiKey: trimmedKey,
+        clearKey: clearKeyPending && !trimmedKey,
+        signal: ac.signal,
+      })
       if (
         !isModelsFetchResponseCurrent({
           reqSeq: seq,
@@ -313,6 +344,10 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     const check = validateLlmBaseUrlInput(trimmedUrl, false)
     if (!check.ok) {
       setTestState({ ok: false, error: t('llm.conn.errUrl') })
+      return
+    }
+    if (urlChangedWithSavedKey && !trimmedKey) {
+      setTestState({ ok: false, error: t('error.api_key_required') })
       return
     }
     const seq = ++testReqSeqRef.current
@@ -399,6 +434,10 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
         setFormError(t('llm.conn.errTooLong'))
         return
       }
+      if (urlChangedWithSavedKey && !trimmedKey) {
+        setFormError(t('error.api_key_required'))
+        return
+      }
     }
 
     setSaving(true)
@@ -418,21 +457,30 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   }
 
   const close = () => {
-    if (!saving) onClose()
+    if (saving) return
+    if (isDirty) {
+      setDiscardAsk(true)
+      return
+    }
+    onClose()
   }
 
   const keyPlaceholder = clearKeyPending
     ? t('llm.conn.apiKeyPendingClearPlaceholder')
-    : hasSavedKey
-      ? savedKeyHint
-        ? `${t('llm.conn.apiKeySetPlaceholder')} (${savedKeyHint})`
-        : t('llm.conn.apiKeySetPlaceholder')
-      : activePreset?.keyOptional
-        ? t('llm.conn.apiKeyOptionalHint')
-        : t('llm.conn.apiKeyPlaceholder')
+    : urlChangedWithSavedKey
+      ? t('llm.conn.apiKeyReenterPlaceholder')
+      : hasSavedKey
+        ? savedKeyHint
+          ? `${t('llm.conn.apiKeySetPlaceholder')} (${savedKeyHint})`
+          : t('llm.conn.apiKeySetPlaceholder')
+        : activePreset?.keyOptional
+          ? t('llm.conn.apiKeyOptionalHint')
+          : t('llm.conn.apiKeyPlaceholder')
 
   const keyHint = clearKeyPending ? (
     <span className="llm-key-clear-hint">{t('llm.conn.apiKeyPendingClearHint')}</span>
+  ) : urlChangedWithSavedKey ? (
+    <span className="llm-key-clear-hint">{t('llm.conn.apiKeyReenterHint')}</span>
   ) : hasSavedKey ? (
     t('llm.conn.apiKeySavedHint')
   ) : activePreset?.keyOptional ? (
@@ -442,16 +490,18 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   )
 
   return (
-    <Dialog
-      wide
-      hideTitle
-      sheet
-      className="dlg llm-conn-dialog"
-      title={title}
-      guard={isDirty}
-      busy={saving}
-      onClose={close}
-    >
+    <>
+      <Dialog
+        wide
+        hideTitle
+        sheet
+        className="dlg llm-conn-dialog"
+        title={title}
+        guard={isDirty}
+        busy={saving}
+        onClose={close}
+        onGuardedClose={close}
+      >
       <DialogHead
         title={title}
         sub={subtitle}
@@ -766,6 +816,20 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
           </button>
         </div>
       </form>
-    </Dialog>
+      </Dialog>
+      {discardAsk && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('settings.unsavedLeave')}
+          danger
+          onClose={() => setDiscardAsk(false)}
+          onConfirm={() => {
+            setDiscardAsk(false)
+            onClose()
+          }}
+        />
+      )}
+    </>
   )
 }

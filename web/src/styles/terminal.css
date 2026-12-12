@@ -758,15 +758,20 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 .composer-send.is-stop, .composer-send.is-stop:hover { background: var(--term-fg); color: var(--term-bg); }
 .composer-send.is-alt { background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
 .composer-send.is-alt:hover { background: color-mix(in srgb, var(--accent) 22%, var(--term-bg)); }
-.composer-send.is-alt.is-labeled {
+.composer-send.is-labeled {
   width: auto; height: 32px; padding: 0 10px; border-radius: 999px;
-  display: inline-flex; align-items: center; gap: 6px;
+  display: inline-flex; align-items: center; gap: 4px;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
 }
+.composer-send.is-alt.is-labeled {
+  gap: 6px;
+}
 .composer-send-label { white-space: nowrap; }
+.composer-send-label-short { display: none; white-space: nowrap; }
 @media (max-width: 899.98px) {
-  .composer-send-label { display: none; }
-  .composer-send.is-alt.is-labeled { width: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+  .composer-send.is-labeled { padding: 0 8px; gap: 4px; }
+  .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
+  .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
 .composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
 .composer-tip-wrap + .composer-tip-wrap,
@@ -1201,8 +1206,8 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
     font-size: var(--fs-sub); line-height: var(--lh-sub);
   }
 }
-.term-full { height: auto; min-height: 28px; padding: 4px 12px; }
-.term-full span { white-space: normal; }
+.term-full { height: auto; min-height: 28px; padding: 6px 12px; flex-wrap: wrap; row-gap: 4px; }
+.term-full span { white-space: normal; min-width: 0; }
 
 /* Recording player: the terminal's surface, a fixed-size screen, controls below. */
 .player-title { display: flex; flex-direction: column; min-width: 0; padding: 0 4px; }
@@ -1531,7 +1536,17 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
    door: before the context, whose pop-up says there what the subscription's
    use would have stood in. A host's name can be long, so it is cut as the
    branch's name is. */
-.convo-runs-via { display: block; flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-runs-via {
+  display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden;
+  cursor: pointer; text-align: left;
+}
+.convo-runs-via-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.convo-runs-via:hover { background: var(--term-hover); color: var(--term-fg); }
+.convo-runs-via:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
 .convo-runs-ctx { flex: 0 0 auto; cursor: pointer; }
 /* (A touch screen: each 44 high to touch, the row as low as it looks, into the gaps around it) */
 @media (pointer: coarse) {
@@ -1684,6 +1699,17 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-row { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; font-variant-numeric: tabular-nums; }
 .convo-runs-row > :first-child { color: var(--term-fg-3, var(--fg-3)); flex: none; }
 .convo-runs-row > :last-child { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.convo-runs-via-link {
+  position: relative; padding: 0; border: 0; border-radius: var(--r-xs);
+  background: none; color: inherit; font: inherit; text-align: right; cursor: pointer;
+  text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.convo-runs-via-link:hover { color: var(--term-accent-text); }
+.convo-runs-via-link:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-runs-via-link::after { content: ''; position: absolute; inset: -10px -8px; }
+}
 .convo-runs-bar { position: relative; height: 6px; margin: 2px 0 6px; border-radius: 999px; background: var(--term-line, var(--line)); overflow: hidden; }
 .convo-runs-zone { position: absolute; top: 0; right: 0; bottom: 0; background: color-mix(in srgb, var(--term-fg, var(--fg)) 8%, transparent); pointer-events: none; }
 .convo-runs-bar i { position: relative; z-index: 1; display: block; height: 100%; border-radius: 999px; background: var(--term-accent-text, var(--accent-text)); }
@@ -3762,13 +3788,36 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-list.agents-phone > .convo-list-groups { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
 /* Phone list toolbar: four aligned 40px controls in one non-wrapping row (search fills remaining width). */
 .agents-phone .list-toolbar {
-  flex-wrap: nowrap; align-items: center; gap: 6px; min-height: 44px; margin: 0 0 8px; min-width: 0; max-width: 100%;
+  flex-wrap: wrap; align-items: center; gap: 6px; min-height: 44px; margin: 0 0 8px; min-width: 0; max-width: 100%;
 }
 .agents-phone .list-toolbar > .list-search {
-  flex: 1 1 0; min-width: 0; height: 44px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
+  flex: 1 1 140px; min-width: 120px; height: 44px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
   border: 1px solid var(--term-line); border-radius: var(--r);
   background: color-mix(in srgb, var(--term-fg) 5%, transparent);
 }
+.agents-phone-no-agents {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+  margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--term-line); border-radius: var(--r);
+  background: var(--term-surface, color-mix(in srgb, var(--term-fg) 4%, transparent));
+  color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.agents-phone-no-agents p { margin: 0; }
+.agents-phone-no-agents .btn { min-height: 44px; }
+.agents-host-picker-list {
+  display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px;
+  max-height: min(50vh, 320px); overflow-y: auto;
+}
+.agents-host-picker-row {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  min-height: 44px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--surface); color: var(--fg); font: inherit; text-align: left; cursor: pointer;
+  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease);
+}
+.agents-host-picker-row:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--line-strong); }
+.agents-host-picker-row:focus-visible { outline: none; box-shadow: var(--focus); }
+.agents-host-picker-row:disabled { opacity: 0.6; cursor: default; }
+.agents-host-picker-name { font-weight: 500; font-size: var(--fs-ui); line-height: var(--lh-ui); }
+.agents-host-picker-sub { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); font-family: var(--font-mono); }
 .agents-phone .list-toolbar > .list-search:focus-within { border-color: var(--term-accent-text); background: var(--term-bg); }
 .agents-phone .list-search-icon { width: 16px; }
 .agents-phone .list-toolbar > .list-toolbar-end { display: contents; }
@@ -4241,6 +4290,39 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .new-agent-kinds .agent-glyph { flex: none; width: 20px; height: 20px; }
 .new-agent-kind-name { min-width: 0; }
+.new-agent-kind-unchecked {
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); font-weight: 400;
+  padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-subtle);
+}
+.new-agent-session-static {
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--bg-subtle); color: var(--fg); font-size: var(--fs-ui); line-height: var(--lh-ui);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.new-agent-field-err { margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); }
+.new-agent-warn-box {
+  display: flex; flex-direction: column; gap: 4px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn, #b45309) 35%, var(--line));
+  border-radius: var(--r); background: color-mix(in srgb, var(--warn, #b45309) 8%, var(--bg-subtle));
+  color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
+}
+.new-agent-warn-box p { margin: 0; }
+.new-agent-search-err {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px;
+  color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.new-agent-search-err.is-banner {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-subtle));
+}
+.new-agent-search-err p { margin: 0; color: var(--danger); }
+.new-agent-install-cmd {
+  display: block; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-subtle); color: var(--fg); font-family: var(--font-mono); font-size: var(--fs-note);
+  line-height: var(--lh-note); overflow-x: auto; white-space: nowrap;
+}
 .new-agent-kind-check {
   position: absolute;
   top: 6px;
@@ -4254,7 +4336,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-none-box {
   margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r);
   background: var(--bg-subtle); color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  display: flex; flex-direction: column; gap: 8px;
 }
+.new-agent-none-box > p { margin: 0; }
 .new-agent-err {
   margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);

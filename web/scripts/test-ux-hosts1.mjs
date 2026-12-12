@@ -190,16 +190,18 @@ const appCss = readSrc('../src/styles/app.css')
   assert.equal(i18nMod.t('host.switchKeyBtn'), 'Install public key with password')
 }
 
-// 025: Agent CLIs wording mentions PATH and Pi; running agents suppress orange warning dot
+// 025 + B38: Agent CLIs wording mentions PATH; Pi-only note explains terminal launch; running agents suppress orange warning dot
 {
   i18nMod.setLang('zh-CN')
   assert.equal(i18nMod.t('hostCaps.agents'), '智能体命令行')
   assert.match(i18nMod.t('hostCaps.agentsNone'), /PATH/)
-  assert.match(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.doesNotMatch(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.match(i18nMod.t('newAgent.piOnlyInstalled'), /Pi/)
   i18nMod.setLang('en')
   assert.equal(i18nMod.t('hostCaps.agents'), 'Agent CLIs')
   assert.match(i18nMod.t('hostCaps.agentsNone'), /PATH/)
-  assert.match(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.doesNotMatch(i18nMod.t('newAgent.noneInstalled'), /Pi/)
+  assert.match(i18nMod.t('newAgent.piOnlyInstalled'), /Pi/)
   assert.match(badgeSrc, /installed\.length > 0 \? 'ok' : hasRunningAgents \? 'info' : 'missing'/)
 }
 
@@ -342,14 +344,15 @@ const appCss = readSrc('../src/styles/app.css')
     keyId: 5,
     keyName: 'prod-key',
     hosts: [
-      { name: 'h1', auth: 'key', credential_id: 5 },
-      { name: 'h2', auth: 'key', credential_id: 5 },
+      { id: 1, name: 'h1', auth: 'key', credential_id: 5 },
+      { id: 2, name: 'h2', auth: 'key', credential_id: 5 },
     ],
     tr: (k, p) => i18nMod.t(k, p),
   })
   assert.equal(used.title, '删除密钥「prod-key」？')
   assert.equal(used.usedCount, 2)
-  assert.match(used.body, /2 台主机.*h1、h2.*无法登录/)
+  assert.equal(used.usedHosts.length, 2)
+  assert.match(used.body, /2 台主机.*h1、h2.*更换后再删除/)
 
   const unknown = pageText.buildDeleteKeyConfirm({
     keyId: 5,
@@ -358,7 +361,7 @@ const appCss = readSrc('../src/styles/app.css')
     tr: (k, p) => i18nMod.t(k, p),
   })
   assert.equal(unknown.usedCount, null)
-  assert.match(unknown.body, /无法登录/)
+  assert.match(unknown.body, /阻止删除/)
 
   assert.match(keysSrc, /className="hosts-page keys-page"/)
   assert.match(keysSrc, /buildDeleteKeyConfirm/)

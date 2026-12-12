@@ -170,6 +170,7 @@ i18n.setLang('zh-CN')
     export const rememberChoice = () => {}
   `).toString('base64')}`
   const hintStub = `data:text/javascript;base64,${Buffer.from('export const installHintSyncSeq = () => 1').toString('base64')}`
+  const hostKeyDlgStub = `data:text/javascript;base64,${Buffer.from('export const HostKeyDialog = () => null').toString('base64')}`
 
   const connectUrl = loadTs('../src/connect.tsx', {
     react: reactStub,
@@ -179,6 +180,7 @@ i18n.setLang('zh-CN')
     './i18n': i18nUrl,
     './router': routerStub,
     './components/ui': uiStub,
+    './components/HostKeyDialog': hostKeyDlgStub,
     './pages/OpenPicker': pickerStub,
     './connectLogic': connectLogicUrl,
     './terminal/accessHint': hintStub,

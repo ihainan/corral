@@ -63,6 +63,10 @@ export type SettingDraftMap = Record<string, SettingDraftValue>
 export const SETTING_GROUP_ORDER = ['aux_llm', 'speech', 'storage', 'sessions', 'security', 'features'] as const
 export type SettingGroupKey = (typeof SETTING_GROUP_ORDER)[number]
 
+export function isSystemSettingGroup(v: string | null | undefined): v is SettingGroupKey {
+  return Boolean(v && (SETTING_GROUP_ORDER as readonly string[]).includes(v))
+}
+
 const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
   aux_llm: [
     'aux_llm_base_url',
@@ -469,10 +473,20 @@ export function isDifferentFromDefault(item: Pick<AdminSettingItem, 'type' | 'va
   return item.value !== item.default_value
 }
 
+function pairedKeyEnvForURL(key: string): string {
+  if (key === 'aux_llm_base_url') return 'CORRAL_AUX_LLM_API_KEY'
+  if (key === 'speech_base_url') return 'CORRAL_SPEECH_API_KEY'
+  return ''
+}
+
 export function settingLockText(item: AdminSettingItem): string {
   if (!item.locked) return ''
   if (item.lock_reason === 'env') {
     return t('admin.sysSettings.lockedByEnvShort')
+  }
+  if (item.lock_reason === 'key_env_override') {
+    const keyEnv = pairedKeyEnvForURL(item.key)
+    return t('admin.sysSettings.lockedByKeyEnvShort', { keyEnv, urlEnv: item.env })
   }
   if (item.lock_reason === 'restart_required') {
     return t('admin.sysSettings.lockedRestartShort')
@@ -484,6 +498,10 @@ export function settingLockTooltip(item: AdminSettingItem): string {
   if (!item.locked) return ''
   if (item.lock_reason === 'env' && item.env) {
     return t('admin.sysSettings.lockedByEnv', { env: item.env })
+  }
+  if (item.lock_reason === 'key_env_override') {
+    const keyEnv = pairedKeyEnvForURL(item.key)
+    return t('admin.sysSettings.lockedByKeyEnv', { keyEnv, urlEnv: item.env })
   }
   if (item.lock_reason === 'restart_required') {
     return t('admin.sysSettings.lockedRestart')
@@ -497,6 +515,9 @@ export function settingInfoDetails(item: AdminSettingItem): string[] {
   if (range) lines.push(range)
   if (item.locked && item.lock_reason === 'env' && item.env) {
     lines.push(t('admin.sysSettings.envVarInfo', { env: item.env }))
+  } else if (item.locked && item.lock_reason === 'key_env_override') {
+    const keyEnv = pairedKeyEnvForURL(item.key)
+    lines.push(t('admin.sysSettings.lockedByKeyEnv', { keyEnv, urlEnv: item.env }))
   } else if (item.locked && item.lock_reason === 'restart_required') {
     lines.push(t('admin.sysSettings.lockedRestart'))
   } else if (!item.locked && isDifferentFromDefault(item)) {
@@ -767,6 +788,71 @@ export function collectPageSettingsChanges(
   )
 }
 
+export function collectGroupSettingsChanges(
+  items: AdminSettingItem[],
+  group: SettingGroupKey,
+  draft: SettingDraftMap,
+  pendingResets?: ReadonlySet<string>,
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+  dirtyKeys: string[]
+  resetKeys: string[]
+} {
+  return collectPageSettingsChanges(
+    items.filter((x) => normalizeSettingGroup(x) === group),
+    draft,
+    pendingResets,
+  )
+}
+
+export function formatSystemGroupSummary(opts: {
+  group: SettingGroupKey
+  items: AdminSettingItem[]
+  securityPolicy?: { require_totp?: boolean; forbid_saved_password?: boolean } | null
+  speechProvider?: string
+}): string {
+  const byKey = new Map(opts.items.map((x) => [x.key, x]))
+  switch (opts.group) {
+    case 'aux_llm': {
+      const baseUrl = String(byKey.get('aux_llm_base_url')?.value ?? '').trim()
+      const model = String(byKey.get('aux_llm_model')?.value ?? '').trim()
+      if (!baseUrl || !model) return t('admin.sysSettings.summary.unconfigured')
+      return `${t('admin.sysSettings.summary.connected')} · ${model}`
+    }
+    case 'speech': {
+      const baseUrl = String(byKey.get('speech_base_url')?.value ?? '').trim()
+      const model = String(byKey.get('speech_model')?.value ?? '').trim()
+      if (!baseUrl || !model) return t('admin.sysSettings.summary.unconfigured')
+      if (opts.speechProvider) return `${opts.speechProvider} · ${t('admin.sysSettings.summary.enabled')}`
+      return `${t('admin.sysSettings.summary.connected')} · ${model}`
+    }
+    case 'storage': {
+      const recOn = Boolean(byKey.get('recording')?.value)
+      if (!recOn) return t('admin.sysSettings.summary.recordingOff')
+      const days = Number(byKey.get('recording_days')?.value ?? 30)
+      return t('admin.sysSettings.summary.recordingDays', { days })
+    }
+    case 'sessions': {
+      const maxItem = byKey.get('max_sessions_per_user')
+      if (!maxItem) return ''
+      return t('admin.sysSettings.summary.maxSessions', { n: Number(maxItem.value) })
+    }
+    case 'security': {
+      const parts: string[] = []
+      if (opts.securityPolicy?.require_totp) parts.push(t('admin.sysSettings.summary.requireTotp'))
+      if (opts.securityPolicy?.forbid_saved_password) parts.push(t('admin.sysSettings.summary.forbidPw'))
+      return parts.join(' · ')
+    }
+    case 'features': {
+      const parts: string[] = []
+      if (Boolean(byKey.get('code_server')?.value)) parts.push(t('admin.sysSettings.summary.codeServer'))
+      if (Boolean(byKey.get('corrald_enabled')?.value)) parts.push(t('admin.sysSettings.summary.corrald'))
+      return parts.join(' · ')
+    }
+  }
+}
+
 export interface PendingSettingChangeSummary {
   key: string
   label: string
@@ -956,20 +1042,25 @@ export function buildSpeechConnTestPayload(
 export function buildAuxConnTestPayload(
   items: AdminSettingItem[],
   draft: SettingDraftMap,
-  val: { baseUrl: string; model: string; apiKey: string },
+  val: { baseUrl: string; model: string; apiKey: string; clearKey?: boolean },
 ): { canTest: boolean; payload: AuxLLMTestPayload } {
-  return buildAuxLLMTestState(items, {
-    ...draft,
-    aux_llm_base_url: val.baseUrl,
-    aux_llm_model: val.model,
-    aux_llm_api_key: val.apiKey,
-  })
+  return buildAuxLLMTestState(
+    items,
+    {
+      ...draft,
+      aux_llm_base_url: val.baseUrl,
+      aux_llm_model: val.model,
+      aux_llm_api_key: val.apiKey,
+    },
+    val.clearKey,
+  )
 }
 
 export interface AuxLLMTestPayload {
   base_url?: string
   model?: string
   api_key?: string
+  clear_key?: boolean
   mode?: string
   target_lang?: string
 }
@@ -977,6 +1068,7 @@ export interface AuxLLMTestPayload {
 export function buildAuxLLMTestState(
   items: AdminSettingItem[],
   draft: SettingDraftMap,
+  clearKey?: boolean,
 ): { canTest: boolean; payload: AuxLLMTestPayload } {
   const byKey = new Map(items.map((x) => [x.key, x]))
   const urlItem = byKey.get('aux_llm_base_url')
@@ -998,6 +1090,8 @@ export function buildAuxLLMTestState(
   if (modelItem && !modelItem.locked && effectiveModel) payload.model = effectiveModel
   if (keyItem && !keyItem.locked && keyRes.ok && typeof keyRes.value === 'string' && keyRes.value !== '') {
     payload.api_key = keyRes.value
+  } else if (keyItem && !keyItem.locked && clearKey) {
+    payload.clear_key = true
   }
   if (modeItem) {
     const m = modeItem.locked ? String(modeItem.value ?? '') : String(draft[modeItem.key] ?? modeItem.value ?? '')

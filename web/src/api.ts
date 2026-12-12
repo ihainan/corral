@@ -42,12 +42,14 @@ export interface Bootstrap {
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
   herdr_install?: boolean // gateway bundles herdr binaries for one-click install
   herdr_version?: string // bundled herdr version (e.g. "0.9.5")
+  corrald_admin_disabled?: boolean // administrator globally disabled the corrald helper daemon
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
   personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
 }
 
-export type CapState = 'installed' | 'missing' | 'unknown'
+export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'
+export type ProtoState = 'available' | 'unavailable' | 'unknown'
 export type ProcState = 'readable' | 'unreadable' | 'missing' | 'unknown'
 export type TriState = 'yes' | 'no' | 'unknown'
 export type DiagStatus =
@@ -61,11 +63,21 @@ export type DiagStatus =
 export type CorraldDiagState = 'running' | 'stopped' | 'not_installed' | 'unsupported'
 export type DiagFeature =
   | 'agents_convo'
+  | 'agent_clis'
   | 'tmux_panes'
   | 'herdr_workbench'
   | 'sqlite_convo'
+  | 'sftp'
+  | 'streamlocal'
   | 'corrald_push'
   | 'herdr_install'
+export type ReadinessId =
+  | 'terminal'
+  | 'files'
+  | 'persistence'
+  | 'agent_detect'
+  | 'convo_read'
+  | 'live_updates'
 export type AgentCapKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin' | 'pi'
 export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
 
@@ -86,9 +98,20 @@ export interface HostCapabilities {
   python3_sqlite3?: CapState
   in_container?: TriState
   is_wsl?: TriState
+  sftp?: ProtoState
+  streamlocal?: ProtoState
   agents?: Partial<Record<AgentCapKind, CapState>>
   agent_versions?: Partial<Record<AgentCapKind, string>>
   checked_at?: number
+}
+
+export interface HostReadinessItem {
+  id: ReadinessId | string
+  status: DiagStatus
+  reason_code?: string
+  next_action?: string
+  command?: string
+  params?: Record<string, string>
 }
 
 export interface HostDiagIssue {
@@ -112,11 +135,14 @@ export interface HostDiagnostics {
   primary_issue?: HostDiagIssue
   notes?: HostDiagIssue[]
   items: HostDiagItem[]
+  readiness?: HostReadinessItem[]
 }
 
 export interface HerdrInstallStatus {
   available: boolean
   bundled_version?: string
+  target?: string
+  version?: number
   state: 'idle' | 'running' | 'succeeded' | 'failed'
   step?: string
   op_id?: string
@@ -132,6 +158,7 @@ export interface HerdrInstallStatus {
   can_replace?: boolean
   expected?: string
   got?: string
+  corrald_enabled?: boolean
   host?: Host
   capabilities?: HostCapabilities
   updated_at?: number
@@ -158,6 +185,7 @@ export interface Host {
   capabilities?: HostCapabilities
   install_hints_muted?: boolean
   credential_unreadable?: boolean
+  host_key_trusted?: boolean
   corrald_running?: boolean
   experience_level?: ExperienceLevel
   diagnostics?: HostDiagnostics
@@ -221,7 +249,7 @@ export interface SessionPreview {
 
 // What to open on a host (see the picker).
 export interface OpenChoice {
-  kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new'
+  kind: 'shell' | 'tmux' | 'tmux_new' | 'herdr' | 'herdr_new' | 'auto_new'
   name?: string
   session_id?: string
   tmux_socket?: string
@@ -387,6 +415,10 @@ export interface AdminUserDetail {
   host_count: number
   recording_count: number
   open_sessions: number
+  active_logins?: number
+  active_tokens?: number
+  open_forwards?: number
+  open_code?: number
   sessions: AdminSession[]
   recent_audit: AuditEntry[]
 }
@@ -435,6 +467,13 @@ export interface AdminSecurityPolicy {
   cleared?: ClearedPasswordsSummary
 }
 
+export interface AdminSSOLastFailure {
+  at: number
+  reason: string
+  detail?: string
+  link?: boolean
+}
+
 export interface AdminSystemStatus {
   version: string
   commit: string
@@ -448,10 +487,12 @@ export interface AdminSystemStatus {
   corrald_enabled: boolean
   corrald_available: boolean
   webhook_prefixes?: string[]
+  sso_configured?: boolean
+  sso_last_failure?: AdminSSOLastFailure
 }
 
 export type AdminSettingSource = 'env' | 'db' | 'default'
-export type AdminSettingLockReason = '' | 'env' | 'restart_required'
+export type AdminSettingLockReason = '' | 'env' | 'key_env_override' | 'restart_required'
 export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum' | 'string' | 'secret'
 
 export interface AdminSettingItem {
@@ -506,11 +547,29 @@ export class ApiError extends Error {
     if (this.code === 'in_use') return t('error.in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_in_use') return t('error.jump_in_use', { hosts: formatList((this.extra.hosts as string[]) ?? []) })
     if (this.code === 'jump_failed') {
+      const hop = this.extra.hop
+      const base =
+        hop === 'jump'
+          ? t('error.jump_failed_jump')
+          : hop === 'target'
+            ? t('error.jump_failed_target')
+            : t('error.jump_failed')
       const why = 'reason.' + String(this.extra.reason ?? '')
-      return t('error.jump_failed') + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
+      return base + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
+    }
+    if (this.code === 'auth_not_offered') {
+      return t(this.extra.auth === 'key' ? 'error.auth_not_offered_key' : 'error.auth_not_offered_password')
+    }
+    if (this.code === 'invalid_field') {
+      if (this.extra.reason === 'wrong_passphrase') return t('keys.error.wrongPassphrase')
+      if (this.extra.reason === 'missing_passphrase') return t('keys.error.missingPassphrase')
+      if (this.extra.reason === 'invalid_private_key') return t('keys.error.invalidPrivateKey')
     }
     if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
       return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
+    }
+    if (this.code === 'target_forbidden' && this.extra.reason === 'loopback') {
+      return t('error.target_forbidden_loopback')
     }
     if (this.code === 'invalid_session_name') {
       if (this.extra.reason === 'tmux_hash') return t('sessionRename.tmuxNoHash')
@@ -647,7 +706,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
     if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable' && !(method === 'POST' && path === '/api/me/tokens')) mfaRequired(sentAt)
-    throw new ApiError(res.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra)
+    throw new ApiError(res.status, fallbackErrorCode(res.status, data), data?.message ?? '', data?.extra)
   }
   return data as T
 }
@@ -680,7 +739,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
       if (xhr.status === 401) unauthorized(sentAt)
       if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
-      reject(new ApiError(xhr.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra))
+      reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra))
     }
     xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
     xhr.onabort = () => reject(new ApiError(0, 'aborted', ''))
@@ -690,6 +749,10 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
     fd.append('file', file, 'upload')
     xhr.send(fd)
   })
+}
+
+export function fallbackErrorCode(status: number, data: { error?: string; code?: string } | null | undefined): string {
+  return data?.error ?? data?.code ?? (status === 413 ? 'proxy_too_large' : 'internal')
 }
 
 export function errorText(e: unknown): string {
@@ -782,6 +845,7 @@ export interface HerdrSummary {
   fg_input_seq?: number
   lost?: boolean // the gateway lost herdr after this: it is what was so then
   lost_at?: number // (unix ms) when the current disconnect began
+  lost_reason?: string // optional reason (e.g. "streamlocal_prohibited")
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
   keys_unknown?: boolean // not read (yet, or it failed): the panel presses none of herdr's keys
 }

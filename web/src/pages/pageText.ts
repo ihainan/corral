@@ -49,6 +49,72 @@ export function hostFormErrors(v: HostFormValues): [field: string, key: I18nKey]
   return out
 }
 
+// Parse pasted SSH target strings such as "alice@example.com:2222",
+// "ssh://alice@example.com:2222/", "alice@example.com", or "[::1]:2222".
+export interface ParsedHostAddress {
+  changed: boolean
+  address: string
+  username?: string
+  port?: string
+  strippedScheme: boolean
+}
+
+export function parseHostAddressInput(raw: string): ParsedHostAddress {
+  let s = raw.trim()
+  let strippedScheme = false
+  if (/^ssh:\/\//i.test(s)) {
+    s = s.replace(/^ssh:\/\//i, '').replace(/\/+$/, '')
+    strippedScheme = true
+  }
+  const m = s.match(/^(?:([^@\s/]+)@)?(\[[0-9a-fA-F:]+\]|[^:\s/]+)(?::(\d{1,5}))?$/)
+  if (!m) {
+    if (strippedScheme && s) {
+      return { changed: true, address: s.replace(/^\[|\]$/g, ''), strippedScheme }
+    }
+    return { changed: false, address: raw, strippedScheme: false }
+  }
+  const extractedUser = m[1] || undefined
+  const extractedPort = m[3] || undefined
+  if (!strippedScheme && !extractedUser && !extractedPort) {
+    return { changed: false, address: raw, strippedScheme: false }
+  }
+  return {
+    changed: true,
+    address: m[2].replace(/^\[|\]$/g, ''),
+    username: extractedUser,
+    port: extractedPort,
+    strippedScheme,
+  }
+}
+
+export function addressSplitToastKey(
+  parsed: Pick<ParsedHostAddress, 'username' | 'port'>,
+): 'host.addressSplit' | 'host.addressSplitUser' | 'host.addressSplitPort' | null {
+  if (parsed.username && parsed.port) return 'host.addressSplit'
+  if (parsed.username) return 'host.addressSplitUser'
+  if (parsed.port) return 'host.addressSplitPort'
+  return null
+}
+
+// Disambiguate keys with identical names in <select> dropdowns by appending the
+// last 8 characters of their SHA-256 fingerprint (or creation time if missing).
+export function formatKeyOptionLabel(
+  key: { name: string; fingerprint?: string; created_at?: number },
+  allKeys?: { name: string }[],
+): string {
+  const fp = (key.fingerprint ?? '').trim()
+  if (fp) {
+    const body = fp.includes(':') ? fp.slice(fp.indexOf(':') + 1) : fp
+    const suffix = body.length > 8 ? `…${body.slice(-8)}` : body
+    return `${key.name} (${suffix})`
+  }
+  const dup = allKeys ? allKeys.filter((k) => k.name === key.name).length > 1 : false
+  if (dup && key.created_at) {
+    return `${key.name} (${shortDateTime(key.created_at)})`
+  }
+  return key.name
+}
+
 // Remove stale validation errors for the fields just edited or auto-split (048).
 export function clearFieldErrors(
   prev: Record<string, string>,
@@ -67,21 +133,37 @@ export function clearFieldErrors(
   return next
 }
 
-// Build the delete-key confirmation title and impact body (085).
-export function buildDeleteKeyConfirm(opts: {
+// Widening a forwarded port's access scope to all signed-in users requires confirmation (D35).
+export function needsPortShareConfirm(currentSharing: string, nextSharing: string): boolean {
+  return currentSharing !== 'users' && nextSharing === 'users'
+}
+
+// Display name length check matching backend's len([]rune(strings.TrimSpace(s))) <= 64.
+export const DISPLAY_NAME_MAX = 64
+
+export function isDisplayNameTooLong(raw: string): boolean {
+  return Array.from(raw.trim()).length > DISPLAY_NAME_MAX
+}
+
+// Build the delete-key confirmation copy (085 / D37).
+// The frontend host snapshot is only an upfront hint — it must NOT block
+// sending DELETE /api/credentials/:id, because the snapshot can be stale if
+// another tab detached the key. The backend remains authoritative and returns
+// 409 in_use when any host still references the key.
+export function buildDeleteKeyConfirm<H extends { id?: number; name: string; auth: string; credential_id: number | null }>(opts: {
   keyId: number
   keyName: string
-  hosts: { name: string; auth: string; credential_id: number | null }[] | null
+  hosts: H[] | null
   tr: (key: I18nKey, params?: Record<string, string | number>) => string
-}): { title: string; body: string; usedCount: number | null } {
+}): { title: string; body: string; usedCount: number | null; usedHosts: H[] } {
   const { keyId, keyName, hosts, tr } = opts
   const title = tr('keys.deleteTitle', { name: keyName })
   if (hosts === null) {
-    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null }
+    return { title, body: tr('keys.deleteBodyUnknown'), usedCount: null, usedHosts: [] }
   }
   const used = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
   if (used.length === 0) {
-    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0 }
+    return { title, body: tr('keys.deleteBodyUnused'), usedCount: 0, usedHosts: [] }
   }
   const preview = used.slice(0, 3).map((h) => h.name)
   const previewText = formatList(preview)
@@ -96,7 +178,67 @@ export function buildDeleteKeyConfirm(opts: {
       hosts: hostList,
     }),
     usedCount: used.length,
+    usedHosts: used,
   }
+}
+
+// Check whether the cached host list already contains exact host records for
+// the host names returned by a 409 in_use response on key deletion.
+export function snapshotMatchesInUseNames<H extends { id: number; name: string; auth: string; credential_id: number | null }>(
+  keyId: number,
+  returnedNames: readonly string[],
+  hosts: readonly H[] | null,
+): boolean {
+  if (!hosts) return false
+  const linked = hosts.filter((h) => h.auth === 'key' && h.credential_id === keyId)
+  if (returnedNames.length === 0) return linked.length > 0
+  if (linked.length !== returnedNames.length) return false
+  const counts = new Map<string, number>()
+  for (const h of linked) counts.set(h.name, (counts.get(h.name) ?? 0) + 1)
+  for (const name of returnedNames) {
+    const c = counts.get(name) ?? 0
+    if (c <= 0) return false
+    counts.set(name, c - 1)
+  }
+  return true
+}
+
+// Pair a 409 in_use response's host names with actual host objects (for links
+// to /hosts/:id/edit), keeping any unresolved names as plain text fallbacks.
+export function resolveInUseHosts<H extends { id: number; name: string; auth: string; credential_id: number | null }>(
+  keyId: number,
+  returnedNames: readonly string[],
+  hosts: readonly H[] | null,
+): { linked: H[]; unlinkedNames: string[] } {
+  const list = hosts ?? []
+  const byCred = list.filter((h) => h.auth === 'key' && h.credential_id === keyId)
+  if (returnedNames.length === 0) {
+    return { linked: byCred, unlinkedNames: [] }
+  }
+  const linked: H[] = []
+  const usedIds = new Set<number>()
+  const unlinkedNames: string[] = []
+  for (const h of byCred) {
+    linked.push(h)
+    usedIds.add(h.id)
+  }
+  const coveredCounts = new Map<string, number>()
+  for (const h of linked) coveredCounts.set(h.name, (coveredCounts.get(h.name) ?? 0) + 1)
+  for (const name of returnedNames) {
+    const have = coveredCounts.get(name) ?? 0
+    if (have > 0) {
+      coveredCounts.set(name, have - 1)
+      continue
+    }
+    const byName = list.find((h) => h.name === name && !usedIds.has(h.id))
+    if (byName) {
+      linked.push(byName)
+      usedIds.add(byName.id)
+    } else {
+      unlinkedNames.push(name)
+    }
+  }
+  return { linked, unlinkedNames }
 }
 
 // What a connection check found (POST /api/hosts/test, /install-key): see
@@ -107,8 +249,13 @@ export type HostCheck = {
   stage?: string
   reason?: string
   field?: string
+  probe_status?: 'ok' | 'partial' | 'failed'
+  probe_reason?: string
   fingerprint?: string
   expected?: string
+  host_key_token?: string
+  corrald_enabled?: boolean
+  shared_account?: boolean
   login_tested: boolean
   open?: boolean
   installed?: 'added' | 'present'
@@ -116,6 +263,55 @@ export type HostCheck = {
   diagnostics?: HostDiagnostics
   jump_host_id?: number
   jump_host_name?: string
+  jump_hop?: 'jump' | 'target'
+}
+
+export interface SavedHostConnSnapshot {
+  address: string
+  port: string
+  username: string
+  auth: 'password' | 'key' | 'ask'
+  credentialId: number | null
+  jumpId: number | null
+  tmuxSocket?: string
+}
+
+// Reports whether the host edit form has unsaved connection changes compared
+// with the saved host record in the database. Used to prevent Tools-tab remote
+// write actions (herdr install, corrald, hooks) from targeting the old host A
+// while the form displays unsaved host B (B21).
+export function hasUnsavedHostConnectionChanges(
+  saved: SavedHostConnSnapshot | null | undefined,
+  current: SavedHostConnSnapshot & { password?: string },
+): boolean {
+  if (!saved) return false
+  const normPort = (p: string) => (p.trim() === '' ? '22' : p.trim())
+  const normAddr = (a: string) => a.trim().replace(/^\[|\]$/g, '')
+  if (normAddr(saved.address) !== normAddr(current.address)) return true
+  if (normPort(saved.port) !== normPort(current.port)) return true
+  if (saved.username.trim() !== current.username.trim()) return true
+  if (saved.auth !== current.auth) return true
+  if (saved.credentialId !== current.credentialId) return true
+  if (saved.jumpId !== current.jumpId) return true
+  if ((saved.tmuxSocket ?? '').trim() !== (current.tmuxSocket ?? '').trim()) return true
+  if (current.auth === 'password' && !!current.password) return true
+  return false
+}
+
+// Secondary status text for a connection check whose SSH login succeeded but
+// whose remote environment probe timed out, failed, or only completed partially (B23).
+export function probeStatusText(c: HostCheck): string | null {
+  if (!c.ok || !c.login_tested) return null
+  if (c.probe_status === 'failed') {
+    if (c.probe_reason === 'timeout') return t('host.check.probeFailedTimeout')
+    if (c.probe_reason === 'busy') return t('host.check.probeFailedBusy')
+    return t('host.check.probeFailed')
+  }
+  if (c.probe_status === 'partial') {
+    if (c.probe_reason === 'timeout') return t('host.check.probePartialTimeout')
+    return t('host.check.probePartial')
+  }
+  return null
 }
 
 // A check's finding in words. auth: how the form signs in (a refusal is of
@@ -137,7 +333,13 @@ export function checkText(c: HostCheck, auth: 'password' | 'key' | 'ask', detail
   let said = ''
   if (stage === 'auth' && (reason === 'refused' || reason === 'not_offered')) said = k(`host.check.auth.${reason}.${c.field === 'install_password' ? 'password' : auth === 'key' ? 'key' : 'password'}`)
   // (An address the guard refuses: in the words opening a terminal says it in.)
+  if (stage === 'address' && reason === 'forbidden_loopback') said = t('error.target_forbidden_loopback')
   if (stage === 'address' && reason === 'forbidden') said = t('error.target_forbidden')
+  if (!said && stage === 'jump' && c.jump_hop) {
+    // Specific jump-host failure reasons (key_changed, auth_failed, forbidden, etc.) stay generic to the jump host;
+    // transport failures (refused, timeout, dns, unreachable, handshake, etc.) distinguish hop 1 vs hop 2.
+    said = k(`host.check.jump.${c.jump_hop}.${reason}`) || k(`host.check.jump.${reason}`) || k(`host.check.jump.${c.jump_hop}`)
+  }
   if (!said) said = k(`host.check.${stage}.${reason}`) || k(`host.check.${stage}`) || t('host.check.other')
   if (detail && stage === 'hostkey' && c.expected) said += ' ' + t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })
   return verify ? t('host.install.verifyFailed', { why: said }) : said
@@ -466,15 +668,33 @@ export function inviteCountBadgeText(
   return t('admin.invites.allCount', { total: totalCount })
 }
 
-export function userSignInSummary(u: { has_password: boolean; totp?: boolean; sso?: unknown[] }): string {
+export type LocalLoginMode = 'all' | 'admins' | 'off'
+
+export function userPasswordAllowed(
+  u: { has_password: boolean; role?: 'admin' | 'member' },
+  localLogin: LocalLoginMode = 'all',
+): boolean {
+  if (!u.has_password) return false
+  if (localLogin === 'off') return false
+  if (localLogin === 'admins' && u.role !== 'admin') return false
+  return true
+}
+
+export function userSignInSummary(
+  u: { has_password: boolean; role?: 'admin' | 'member'; totp?: boolean; sso?: unknown[] },
+  localLogin: LocalLoginMode = 'all',
+): string {
   const hasSSO = !!u.sso?.length
+  const pwAllowed = userPasswordAllowed(u, localLogin)
   const parts: string[] = []
-  if (u.has_password && hasSSO) {
+  if (pwAllowed && hasSSO) {
     parts.push(t('admin.detail.methodPassword'), 'SSO')
   } else if (hasSSO) {
     parts.push(t('admin.state.ssoOnly'))
-  } else {
+  } else if (pwAllowed) {
     parts.push(t('admin.state.password'))
+  } else {
+    parts.push(t('admin.state.passwordDisabled'))
   }
   if (u.totp) {
     parts.push(t('admin.state.twoStep'))
@@ -489,12 +709,18 @@ export function auditUserLabel(e: { username: string; user_deleted?: boolean }):
   return e.username || '—'
 }
 
-// Human-readable login method summary for a user (password, SSO, or both).
-export function userAuthMethodsText(u: { has_password: boolean; sso?: unknown[] }): string {
+// Human-readable login method summary for a user (password, SSO, or both),
+// taking the active CORRAL_LOCAL_LOGIN policy into account.
+export function userAuthMethodsText(
+  u: { has_password: boolean; role?: 'admin' | 'member'; sso?: unknown[] },
+  localLogin: LocalLoginMode = 'all',
+): string {
   const hasSSO = !!u.sso?.length
-  if (u.has_password && hasSSO) return t('admin.detail.methodBoth')
+  const pwAllowed = userPasswordAllowed(u, localLogin)
+  if (pwAllowed && hasSSO) return t('admin.detail.methodBoth')
   if (hasSSO) return t('admin.detail.methodSSO')
-  return t('admin.detail.methodPassword')
+  if (pwAllowed) return t('admin.detail.methodPassword')
+  return t('admin.detail.methodDisabled')
 }
 
 // Human-readable duration for read-only login timeout policy values.

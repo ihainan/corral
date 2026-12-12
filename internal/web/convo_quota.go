@@ -41,9 +41,12 @@ const (
 )
 
 type quotaWindow struct {
-	Used     float64 `json:"used"`              // percent (0..100)
-	ResetsAt int64   `json:"resets_at"`         // unix seconds
-	Limited  bool    `json:"limited,omitempty"` // whether provider marks this window as limited
+	Used        float64 `json:"used"`                   // percent (0..100)
+	ResetsAt    int64   `json:"resets_at"`              // unix seconds
+	Limited     bool    `json:"limited,omitempty"`      // whether provider marks this window as limited
+	At          int64   `json:"at,omitempty"`           // per-window capture time (unix seconds) when distinct from quota.updated_at
+	StartsAt    int64   `json:"starts_at,omitempty"`    // optional period start time (unix seconds)
+	DurationSec int64   `json:"duration_sec,omitempty"` // optional nominal window length in seconds
 }
 
 type quotaScopedLimit struct {

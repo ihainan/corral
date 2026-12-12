@@ -9,6 +9,13 @@ export interface LeaveGuardInput {
   now: number
   openTerminals: number
   hasDrafts: boolean
+  hasMandatoryDrafts?: boolean
+}
+
+export interface DraftCheckOptions {
+  // Always guard page refresh/tab close regardless of the confirmLeave preference
+  // (which only governs terminal sessions and composer drafts).
+  alwaysConfirm?: boolean
 }
 
 const ACTIVE_TERMINAL_STATUSES = new Set(['connecting', 'open', 'reconnecting', 'offline'])
@@ -18,13 +25,15 @@ export function isActiveTerminalStatus(status: string): boolean {
 }
 
 export function shouldConfirmLeave(input: LeaveGuardInput): boolean {
-  if (!input.enabled) return false
   if (input.now < input.bypassUntil) return false
+  if (input.hasMandatoryDrafts) return true
+  if (!input.enabled) return false
   return input.openTerminals > 0 || input.hasDrafts
 }
 
 const activeTerminals = new Set<symbol>()
 const draftChecks = new Set<() => boolean>()
+const mandatoryDraftChecks = new Set<() => boolean>()
 let bypassUntil = 0
 
 export function setLeaveGuardTerminal(token: symbol, active: boolean) {
@@ -32,13 +41,20 @@ export function setLeaveGuardTerminal(token: symbol, active: boolean) {
   else activeTerminals.delete(token)
 }
 
-export function registerDraftCheck(check: () => boolean): () => void {
-  draftChecks.add(check)
-  return () => draftChecks.delete(check)
+export function registerDraftCheck(check: () => boolean, opts?: DraftCheckOptions): () => void {
+  const target = opts?.alwaysConfirm ? mandatoryDraftChecks : draftChecks
+  target.add(check)
+  return () => target.delete(check)
 }
 
 export function hasTrackedDrafts(): boolean {
   for (const check of draftChecks) if (check()) return true
+  for (const check of mandatoryDraftChecks) if (check()) return true
+  return false
+}
+
+export function hasMandatoryDrafts(): boolean {
+  for (const check of mandatoryDraftChecks) if (check()) return true
   return false
 }
 
@@ -62,6 +78,7 @@ export function installLeaveGuard(isEnabled: () => boolean): () => void {
         now: Date.now(),
         openTerminals: activeTerminals.size,
         hasDrafts: hasTrackedDrafts(),
+        hasMandatoryDrafts: hasMandatoryDrafts(),
       })
     )
       return

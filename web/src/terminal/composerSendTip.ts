@@ -9,14 +9,17 @@ export type ComposerTipAgent = 'claude' | 'agy' | 'codex' | 'other'
 export interface ComposerAltTipSpec {
   kind: 'sendNow' | 'queueAfter'
   labelKey: 'convo.claudeSendNow' | 'convo.agySendNow' | 'convo.queueAfter'
+  shortLabelKey: 'convo.claudeSendNowShort' | 'convo.agySendNowShort' | 'convo.queueAfterShort'
   tipKey: 'convo.sendTip.claudeNow' | 'convo.sendTip.agyNow' | 'convo.sendTip.codexQueueAfter'
   shortcut?: string
   showTextOnWide: boolean
+  showTextOnNarrow: boolean
 }
 
 export interface ComposerSendTipPlan {
-  primaryLabelKey: 'term.send'
-  primaryTipKey: 'convo.sendTip.send' | 'convo.sendTip.queue' | 'convo.sendTip.codexSteer'
+  primaryLabelKey: 'term.send' | 'convo.sendQueue' | 'convo.sendSteer'
+  primaryShowLabel: boolean
+  primaryTipKey: 'convo.sendTip.send' | 'convo.sendTip.queue' | 'convo.sendTip.agyQueue' | 'convo.sendTip.codexSteer'
   primaryShortcut?: string
   alt: ComposerAltTipSpec | null
 }
@@ -58,6 +61,7 @@ export function resolveComposerSendTips(opts: {
   if (!working) {
     return {
       primaryLabelKey: 'term.send',
+      primaryShowLabel: false,
       primaryTipKey: 'convo.sendTip.send',
       primaryShortcut,
       alt: null,
@@ -66,7 +70,8 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'claude') {
     return {
-      primaryLabelKey: 'term.send',
+      primaryLabelKey: 'convo.sendQueue',
+      primaryShowLabel: true,
       primaryTipKey: 'convo.sendTip.queue',
       primaryShortcut,
       alt:
@@ -74,9 +79,11 @@ export function resolveComposerSendTips(opts: {
           ? {
               kind: 'sendNow',
               labelKey: 'convo.claudeSendNow',
+              shortLabelKey: 'convo.claudeSendNowShort',
               tipKey: 'convo.sendTip.claudeNow',
               shortcut: showShortcut ? sendNowKey : undefined,
               showTextOnWide: true,
+              showTextOnNarrow: true,
             }
           : null,
     }
@@ -84,17 +91,20 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'agy') {
     return {
-      primaryLabelKey: 'term.send',
-      primaryTipKey: 'convo.sendTip.queue',
+      primaryLabelKey: 'convo.sendQueue',
+      primaryShowLabel: true,
+      primaryTipKey: 'convo.sendTip.agyQueue',
       primaryShortcut,
       alt:
         canShowAlt && hasDraft
           ? {
               kind: 'sendNow',
               labelKey: 'convo.agySendNow',
+              shortLabelKey: 'convo.agySendNowShort',
               tipKey: 'convo.sendTip.agyNow',
               shortcut: showShortcut ? sendNowKey : undefined,
               showTextOnWide: true,
+              showTextOnNarrow: true,
             }
           : null,
     }
@@ -102,7 +112,8 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'codex') {
     return {
-      primaryLabelKey: 'term.send',
+      primaryLabelKey: 'convo.sendSteer',
+      primaryShowLabel: true,
       primaryTipKey: 'convo.sendTip.codexSteer',
       primaryShortcut,
       alt:
@@ -110,9 +121,11 @@ export function resolveComposerSendTips(opts: {
           ? {
               kind: 'queueAfter',
               labelKey: 'convo.queueAfter',
+              shortLabelKey: 'convo.queueAfterShort',
               tipKey: 'convo.sendTip.codexQueueAfter',
               shortcut: undefined,
-              showTextOnWide: false,
+              showTextOnWide: true,
+              showTextOnNarrow: true,
             }
           : null,
     }
@@ -120,6 +133,7 @@ export function resolveComposerSendTips(opts: {
 
   return {
     primaryLabelKey: 'term.send',
+    primaryShowLabel: false,
     primaryTipKey: 'convo.sendTip.send',
     primaryShortcut,
     alt: null,
