@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   Database,
@@ -186,6 +187,7 @@ export function HostDiagnosticsPanel({
   const showProbingState = probing && (autoProbing || !hasCached || Boolean(diagnostics.needs_probe))
   const summaryMsg = showProbingState ? null : diagSummaryMessage(diagnostics)
   const readinessItems = diagnostics.readiness ?? []
+  const unavailableDetailCount = diagnostics.items.filter((item) => item.status === 'unavailable').length
   const agentAnswer = evaluateHostAgentAnswer({
     id: host.id,
     name: host.name,
@@ -311,19 +313,29 @@ export function HostDiagnosticsPanel({
           )}
 
           <section className="host-diag-section" aria-labelledby="host-diag-features-h">
-            <h2 id="host-diag-features-h" className="host-diag-h2">
-              {t('hostDiag.featuresTitle')}
-            </h2>
-            <div className="host-caps-group host-diag-list">
-              {diagnostics.items.map((item) => (
-                <DiagFeatureRow
-                  key={item.feature}
-                  item={item}
-                  copiedCmd={copiedCmd}
-                  onCopyCommand={onCopyCommand}
-                />
-              ))}
-            </div>
+            <details className="host-caps-group host-diag-details">
+              <summary id="host-diag-features-h" className="host-diag-details-summary">
+                <span className="host-diag-details-title">
+                  <ChevronRight size={16} className="host-diag-details-chev" aria-hidden="true" />
+                  <span>{t('hostDiag.detailsTitle', { count: diagnostics.items.length })}</span>
+                </span>
+                {unavailableDetailCount > 0 && (
+                  <span className="sm-badge is-danger">
+                    {t('hostDiag.detailsUnavailable', { count: unavailableDetailCount })}
+                  </span>
+                )}
+              </summary>
+              <div className="host-diag-details-body">
+                {diagnostics.items.map((item) => (
+                  <DiagFeatureRow
+                    key={item.feature}
+                    item={item}
+                    copiedCmd={copiedCmd}
+                    onCopyCommand={onCopyCommand}
+                  />
+                ))}
+              </div>
+            </details>
           </section>
 
           <section className="host-diag-section" aria-labelledby="host-diag-notes-h">

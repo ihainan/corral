@@ -306,17 +306,21 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   assert.equal(tmuxOnlyPlan.step, 'open_tmux')
   assert.equal(tmuxOnlyPlan.hostId, 7)
 
-  // Hosts empty copy mentions coding agents & phone/browser in both languages.
+  // Hosts empty copy mentions coding agents & phone/browser in both languages, using host terminology consistently.
   i18n.setLang('zh-CN')
   assert.match(i18n.t('hosts.empty.short'), /智能体/)
   assert.match(i18n.t('hosts.empty.short'), /手机/)
-  assert.match(i18n.t('agents.noHosts'), /第一台服务器/)
+  assert.match(i18n.t('agents.noHosts'), /第一台主机/)
+  assert.ok(!i18n.t('agents.noHosts').includes('服务器'))
+  assert.ok(!i18n.t('terms.noneNoHosts').includes('服务器'))
   assert.ok(!i18n.t('agents.noHosts').includes('tmux 或 herdr'))
 
   i18n.setLang('en')
   assert.match(i18n.t('hosts.empty.short'), /coding agents/i)
   assert.match(i18n.t('hosts.empty.short'), /phone/i)
-  assert.match(i18n.t('agents.noHosts'), /first server/i)
+  assert.match(i18n.t('agents.noHosts'), /first host/i)
+  assert.ok(!/server/i.test(i18n.t('agents.noHosts')))
+  assert.ok(!/server/i.test(i18n.t('terms.noneNoHosts')))
 }
 
 // ----------------------------------------------------------------------------
@@ -470,6 +474,41 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   assert.match(diagSrc, /t\('readiness\.sectionTitle'\)/)
   assert.match(diagSrc, /t\('readiness\.question'\)/)
   assert.match(diagSrc, /diagnostics\.readiness/)
+  assert.match(diagSrc, /<details className="host-caps-group host-diag-details">/)
+  assert.match(diagSrc, /t\('hostDiag\.detailsTitle'/)
+  assert.match(diagSrc, /t\('hostDiag\.detailsUnavailable'/)
+
+  // Readiness verdict card uses declarative label in zh & en.
+  i18n.setLang('zh-CN')
+  assert.equal(i18n.t('readiness.question'), '智能体可用性')
+  assert.equal(i18n.t('onboarding.step.add_host.title'), '添加主机')
+  assert.equal(i18n.t('onboarding.step.start_agent.title'), '启动智能体')
+  assert.equal(i18n.t('onboarding.optPush.note'), '可选：开启推送，第一次「等你处理」时提醒你')
+  assert.equal(i18n.t('hostDiag.detailsTitle', { count: 9 }), '详细检查项（9）')
+  assert.equal(i18n.t('hostDiag.detailsUnavailable', { count: 2 }), '2 项不可用')
+
+  i18n.setLang('en')
+  assert.equal(i18n.t('readiness.question'), 'Agent readiness')
+  assert.equal(i18n.t('onboarding.step.add_host.title'), 'Add a host')
+  assert.equal(i18n.t('onboarding.step.readiness.title'), 'Readiness check')
+  assert.equal(i18n.t('onboarding.step.open_session.title'), 'Open session')
+  assert.equal(i18n.t('onboarding.step.start_agent.title'), 'Start an agent')
+  assert.match(i18n.t('onboarding.optPush.note'), /^Optional:/i)
+  assert.equal(i18n.t('hostDiag.detailsTitle', { count: 9 }), 'Detailed checks (9)')
+  assert.equal(i18n.t('hostDiag.detailsUnavailable', { count: 2 }), '2 unavailable')
+
+  // GettingStartedCard renders only the 4 core steps in the grid and puts optional push in a compact footer row.
+  const cardSrc = readSrc('../src/components/GettingStartedCard.tsx')
+  assert.match(cardSrc, /model\.steps\.filter\(\(s\) => !s\.optional\)/)
+  assert.match(cardSrc, /className=\{'onboarding-opt-row'/)
+  assert.match(cardSrc, /t\('onboarding\.optPush\.note'\)/)
+
+  // CSS enforces 4 -> 2 -> 1 columns and single-line step titles.
+  const appCss = readSrc('../src/styles/app.css')
+  assert.match(appCss, /\.onboarding-steps\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/)
+  assert.match(appCss, /\.onboarding-step-title\s*\{[^}]*white-space:\s*nowrap/)
+  assert.match(appCss, /@media \(max-width: 799\.98px\)\s*\{\s*\.onboarding-steps\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/)
+  assert.match(appCss, /\.host-diag-details-summary/)
 
   const agentsSrc = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(agentsSrc, /resolveAgentsEmptyPlan/)

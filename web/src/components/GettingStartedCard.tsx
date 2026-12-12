@@ -1,4 +1,4 @@
-import { Bell, Bot, Check, Download, Plus, SquareTerminal, Stethoscope } from 'lucide-react'
+import { Bot, Check, Download, Plus, SquareTerminal, Stethoscope } from 'lucide-react'
 import { t } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from './AppLink'
@@ -21,6 +21,9 @@ export function GettingStartedCard({
   if (!model.visible) return null
 
   const act = model.nextAction
+  const coreSteps = model.steps.filter((s) => !s.optional)
+  const pushStep = model.steps.find((s) => s.id === 'enable_push')
+  const pushDone = pushStep?.state === 'done'
   const openPushSettings = () => {
     if (isDesktopSettings()) openSettingsModal('notifications')
     else navigate('/settings/notifications')
@@ -96,18 +99,12 @@ export function GettingStartedCard({
             {t('onboarding.act.startAgent')}
           </AppLink>
         )
-      case 'enable_push':
-        return (
-          <button type="button" className="btn" onClick={openPushSettings}>
-            <Bell size={16} aria-hidden="true" />
-            {t('onboarding.act.enablePush')}
-          </button>
-        )
       default:
         return null
     }
   }
 
+  const primaryAction = renderPrimaryAction()
   const showMuxGlossary =
     model.currentStepId === 'readiness' ||
     model.currentStepId === 'open_session' ||
@@ -142,14 +139,13 @@ export function GettingStartedCard({
         </div>
 
         <ol className="onboarding-steps">
-          {model.steps.map((step: OnboardingStep, idx: number) => (
+          {coreSteps.map((step: OnboardingStep, idx: number) => (
             <li
               key={step.id}
               className={
                 'onboarding-step' +
                 (step.state === 'current' ? ' is-current' : '') +
-                (step.state === 'done' ? ' is-done' : '') +
-                (step.optional ? ' is-optional' : '')
+                (step.state === 'done' ? ' is-done' : '')
               }
               aria-current={step.state === 'current' ? 'step' : undefined}
             >
@@ -158,7 +154,6 @@ export function GettingStartedCard({
                   {step.state === 'done' ? <Check size={13} strokeWidth={2.25} /> : idx + 1}
                 </span>
                 <span className="onboarding-step-title">{t(`onboarding.step.${step.id}.title`)}</span>
-                {step.optional && <span className="onboarding-step-opt">{t('onboarding.optionalBadge')}</span>}
               </div>
               <p className="onboarding-step-sub">{t(`onboarding.step.${step.id}.sub`)}</p>
             </li>
@@ -172,9 +167,23 @@ export function GettingStartedCard({
           </div>
         )}
 
-        <div className="onboarding-foot">
-          <div className="onboarding-acts">{renderPrimaryAction()}</div>
-        </div>
+        {primaryAction && (
+          <div className="onboarding-foot">
+            <div className="onboarding-acts">{primaryAction}</div>
+          </div>
+        )}
+
+        {pushStep && (
+          <div className={'onboarding-opt-row' + (pushDone ? ' is-done' : '')}>
+            <span className={'onboarding-opt-icon' + (pushDone ? ' is-done' : '')} aria-hidden="true">
+              <Check size={12} strokeWidth={2.25} />
+            </span>
+            <span className="onboarding-opt-text">{t('onboarding.optPush.note')}</span>
+            <button type="button" className="link-btn onboarding-opt-link" onClick={openPushSettings}>
+              {t(pushDone ? 'onboarding.optPush.manage' : 'onboarding.optPush.enable')}
+            </button>
+          </div>
+        )}
       </div>
     </section>
   )
