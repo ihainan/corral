@@ -794,6 +794,9 @@ export function titleRead(r: AgentRow): string | undefined {
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
 
+const stablePaneTitle = (a: HerdrAgent) =>
+  isCodex(a.agent) ? a.thread_title || (a.bare_title ? '' : paneTitle(a.title)) : paneTitle(a.title)
+
 export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
   return herdrSummaryFingerprint({
     paneId: r.a.pane_id,
@@ -808,7 +811,7 @@ export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
     failed: r.a.failed,
     interrupted: r.a.interrupted,
     waitKind: r.a.wait_kind,
-    paneTitle: paneTitle(r.a.title),
+    paneTitle: stablePaneTitle(r.a),
     label: r.a.label,
     threadTitle: r.a.thread_title,
     bgCmds: r.a.bg_cmds,
@@ -841,7 +844,7 @@ export function currentHerdrSnapshot(sessionId: string, pane: string | undefined
   const { rows } = listAgents(lastList)
   const hit = rows.find((r) => r.key === key)
   if (!hit) return undefined
-  return { gen: herdrRowGen(hit), paneTitle: paneTitle(hit.a.title) }
+  return { gen: herdrRowGen(hit), paneTitle: stablePaneTitle(hit.a) }
 }
 
 export function useRunningSessions(on: boolean, every = 3000): { sessions: SessionInfo[] | null; failed: boolean } {

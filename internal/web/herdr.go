@@ -381,11 +381,11 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) h
 		}
 		cwd := p.WorkCwd()
 		thread, bare := codexTitleParts(p.Agent, p.Title, cwd)
-		if isCodexAgent(p.Agent) && codexTitleWaits(p.Title) {
-			// (Waiting for an answer, a Codex titles its terminal so — a
-			// state, not a name: its thread's name is looked for, as for a
-			// bare title, not the state shown as one.)
-			thread, bare = "", true
+		if isCodexAgent(p.Agent) && thread == "" && codexTitleWaits(p.Title) {
+			// (Waiting for an answer with no parsed thread name: a state, not
+			// a name — look its thread up as for a bare title rather than
+			// showing the state text.)
+			bare = true
 		}
 		if !bare && agyTitleBare(p.Agent, p.Title, cwd) {
 			bare = true

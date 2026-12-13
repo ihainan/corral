@@ -1365,8 +1365,8 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 		}
 		ws.Status = higherAgentStatus(ws.Status, st.status)
 		thread, bare := codexTitleParts(proc.agent, pane.PaneTitle, cwd)
-		if isCodexAgent(proc.agent) && codexTitleWaits(pane.PaneTitle) {
-			thread, bare = "", true
+		if isCodexAgent(proc.agent) && thread == "" && codexTitleWaits(pane.PaneTitle) {
+			bare = true
 		}
 		if !bare && agyTitleBare(proc.agent, pane.PaneTitle, cwd) {
 			bare = true

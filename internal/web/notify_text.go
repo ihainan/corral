@@ -314,10 +314,8 @@ func (s *Server) existingConvoTitle(sessionID string, pane herdr.Pane) string {
 		}
 	}
 	if isCodexAgent(pane.Agent) {
-		if !codexTitleWaits(pane.Title) {
-			if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
-				return thread
-			}
+		if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
+			return thread
 		}
 		if s != nil {
 			if t := strings.TrimSpace(s.herdrSocks.codexTitleOf(sessionID, pane.ID)); t != "" {
@@ -480,8 +478,8 @@ func (s *Server) tmuxPaneTaskName(sessionID string, pane herdr.Pane) (string, st
 		} else {
 			hostShort = hs
 			threadTitle, bareTitle = codexTitleParts(agent, rawTitle, cwd)
-			if isCodexAgent(agent) && codexTitleWaits(rawTitle) {
-				threadTitle, bareTitle = "", true
+			if isCodexAgent(agent) && threadTitle == "" && codexTitleWaits(rawTitle) {
+				bareTitle = true
 			}
 			if !bareTitle && agyTitleBare(agent, rawTitle, cwd) {
 				bareTitle = true
@@ -492,8 +490,8 @@ func (s *Server) tmuxPaneTaskName(sessionID string, pane herdr.Pane) (string, st
 		}
 	} else {
 		threadTitle, bareTitle = codexTitleParts(agent, rawTitle, cwd)
-		if isCodexAgent(agent) && codexTitleWaits(rawTitle) {
-			threadTitle, bareTitle = "", true
+		if isCodexAgent(agent) && threadTitle == "" && codexTitleWaits(rawTitle) {
+			bareTitle = true
 		}
 		if !bareTitle && agyTitleBare(agent, rawTitle, cwd) {
 			bareTitle = true

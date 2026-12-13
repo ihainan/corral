@@ -254,6 +254,49 @@ function makeSession(overrides) {
   assert.ok(snap && snap.gen >= 1)
   assert.equal(snap.paneTitle, 'Approve migration')
 
+  // Codex Action Required blink between "[ ! ] ..." and "[ . ] ..." keeps
+  // herdrRowGen and currentHerdrSnapshot().paneTitle stable.
+  const makeCodexHerdr = (title) =>
+    makeSession({
+      id: 'herdr-codex-blink',
+      persistence: 'herdr',
+      mux_session: 'default',
+      meta: {
+        t: 'herdr',
+        session: 'default',
+        version: '0.9.5',
+        waiting: 1,
+        workspaces: [
+          {
+            id: 'ws-cx',
+            label: 'cxtest',
+            number: 1,
+            status: 'blocked',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'codex',
+                status: 'blocked',
+                title,
+                thread_title: '运行外部 touch 命令',
+                cwd: '/home/alice/cxtest',
+                since: 6000,
+              },
+            ],
+          },
+        ],
+      },
+    })
+  noteSessions([makeCodexHerdr('[ ! ] Action Required | 运行外部 touch 命令 | cxtest')])
+  const cxSnap1 = currentHerdrSnapshot('herdr-codex-blink', 'w1:p1')
+  noteSessions([makeCodexHerdr('[ . ] Action Required | 运行外部 touch 命令 | cxtest')])
+  const cxSnap2 = currentHerdrSnapshot('herdr-codex-blink', 'w1:p1')
+  assert.ok(cxSnap1 && cxSnap2)
+  assert.equal(cxSnap1.paneTitle, '运行外部 touch 命令')
+  assert.equal(cxSnap2.paneTitle, '运行外部 touch 命令')
+  assert.equal(cxSnap2.gen, cxSnap1.gen)
+
   // Grouping via buildAgentGroups places tmux rows in todo / working / idle correctly.
   const groups = buildAgentGroups(
     rows.map((r) => ({

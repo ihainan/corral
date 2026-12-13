@@ -29,6 +29,42 @@ func TestCodexTitleParts(t *testing.T) {
 		{"claude", "AI", "/x/AI", "", false},   // (not a Codex)
 		{"codex", "Z-...", "/x/AB", "", false}, // (cut short, not of it)
 		{"codex", "...", "/x/AB", "", false},
+		// Codex 0.177 status segments (Action Required blink states, spinner frames, run-state words).
+		{"codex", "[ ! ] Action Required | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "[ . ] Action Required | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "[ ! ] Action Required | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "[ . ] Action Required | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "[ ! ] Action Required", "/home/u/cxtest", "", true},
+		{"codex", "[ . ] Action Required", "/home/u/cxtest", "", true},
+		{"codex", "运行外部 touch 命令 | cxtest | [ ! ] Action Required", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "cxtest | [ . ] Action Required", "/home/u/cxtest", "", true},
+		{"codex", "⠋ | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "⠋ | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "运行外部 touch 命令 | cxtest | ⠙", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "◐ | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "· | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "✳ | 调研 | AI", "/x/AI", "调研", false},
+		{"codex", "Ready | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "Working | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "Thinking | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "Working | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "Ready | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "Thinking | cxtest", "/home/u/cxtest", "", true},
+		{"codex", "运行外部 touch 命令 | cxtest | Working", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "cxtest | Ready", "/home/u/cxtest", "", true},
+		{"codex", "[ ! ] Action Required | Working | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "运行外部 touch 命令 | cxtest | Thinking | ⠹", "/home/u/cxtest", "运行外部 touch 命令", false},
+		{"codex", "[ ! ] Action Required | a | b | cxtest", "/home/u/cxtest", "a | b", false},
+		{"codex", "[ . ] Action Required | 修 bug | Acme-Agent-Platform-…", "/home/u/AI/Acme-Agent-Platform-dev2", "修 bug", false},
+		{"codex", "[ ! ] Action Required | Acme-Agent-Platform-...", "/home/u/AI/Acme-Agent-Platform-dev2", "", true},
+		// Conservative: unknown extra segments are not dropped or guessed from.
+		{"codex", "gpt-5 | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "gpt-5 | 运行外部 touch 命令", false},
+		{"codex", "运行外部 touch 命令 | cxtest | main", "/home/u/cxtest", "", false},
+		{"codex", "运行外部 touch 命令 | Working | cxtest", "/home/u/cxtest", "运行外部 touch 命令 | Working", false},
+		{"codex", "[ ! ] Action Required | Other", "/home/u/cxtest", "", false},
+		{"codex", "Working | Other", "/home/u/cxtest", "", false},
+		{"codex", "运行外部 touch 命令 | Working", "/home/u/cxtest", "", false},
+		{"codex", "[ ? ] Action Required | 运行外部 touch 命令 | cxtest", "/home/u/cxtest", "[ ? ] Action Required | 运行外部 touch 命令", false},
 	} {
 		th, b := codexTitleParts(c.agent, c.title, c.cwd)
 		if th != c.thread || b != c.bare {
@@ -117,6 +153,21 @@ func TestCodexTitleAgrees(t *testing.T) {
 		{"新会话 | AI", "/x/AI", "", false},             // (a name where the thread has none)
 		{"调研项目最... | AI", "/x/AI", "调研项目最新进展", true}, // (cut short)
 		{"something else", "/x/AI", "x", false},      // (a title of another form)
+		{"[ ! ] Action Required | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"[ . ] Action Required | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"[ ! ] Action Required | cxtest", "/x/cxtest", "", true},
+		{"[ . ] Action Required | cxtest", "/x/cxtest", "", true},
+		{"[ ! ] Action Required | cxtest", "/x/cxtest", "运行外部 touch 命令", false},
+		{"[ ! ] Action Required | 别的 | cxtest", "/x/cxtest", "运行外部 touch 命令", false},
+		{"[ ! ] Action Required | 运行外部... | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"运行外部 touch 命令 | cxtest | [ ! ] Action Required", "/x/cxtest", "运行外部 touch 命令", true},
+		{"⠋ | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"⠋ | cxtest", "/x/cxtest", "", true},
+		{"Working | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"Ready | cxtest", "/x/cxtest", "", true},
+		{"Thinking | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", true},
+		{"gpt-5 | 运行外部 touch 命令 | cxtest", "/x/cxtest", "运行外部 touch 命令", false},
+		{"运行外部 touch 命令 | cxtest | main", "/x/cxtest", "运行外部 touch 命令", false},
 	} {
 		if got := codexTitleAgrees(c.title, c.cwd, c.name); got != c.want {
 			t.Errorf("%q %q %q: %v", c.title, c.cwd, c.name, got)
@@ -194,6 +245,15 @@ func TestCodexPaneSure(t *testing.T) {
 		{"named, by the folder, its title says it", pane(a, "调研", "db", 0), "调研 | AI", true},
 		{"named, its title another's", pane(a, "调研", "argv", 0), "别的 | AI", false},
 		{"named, others talked in since: its title tells", pane(a, "调研", "fd", 3), "调研 | AI", true},
+		{"named, action required [ ! ] with fd", pane(a, "运行外部 touch 命令", "fd", 0), "[ ! ] Action Required | 运行外部 touch 命令 | AI", true},
+		{"named, action required [ . ] with fd", pane(a, "运行外部 touch 命令", "fd", 0), "[ . ] Action Required | 运行外部 touch 命令 | AI", true},
+		{"named, spinner segment", pane(a, "调研", "fd", 0), "⠋ | 调研 | AI", true},
+		{"named, run-state segment", pane(a, "调研", "db", 0), "Working | 调研 | AI", true},
+		{"named, trailing action required", pane(a, "调研", "fd", 0), "调研 | AI | [ ! ] Action Required", true},
+		{"unnamed, action required [ ! ] with fd", pane(a, "", "fd", 0), "[ ! ] Action Required | AI", true},
+		{"unnamed, action required [ . ] with argv", pane(a, "", "argv", 0), "[ . ] Action Required | AI", true},
+		{"unnamed, action required by folder alone refused", pane(a, "", "db", 0), "[ ! ] Action Required | AI", false},
+		{"named, unknown extra segment refused", pane(a, "调研", "fd", 0), "gpt-5 | 调研 | AI", false},
 		{"no log", codexPane{PID: 1, Start: 2, Cwd: "/x/AI", Thread: a, Src: "argv"}, "AI", false},
 	} {
 		_, got := codexPaneSure(map[string]codexPane{"w1:p1": c.p}, "w1:p1", hp(c.title))
@@ -236,6 +296,18 @@ func TestCodexPressSure(t *testing.T) {
 		}(), false},
 		{"unnamed, by its resume argument", codexPane{Cwd: "/x/AI", Src: "argv", TitleNow: "AI", titleRead: true}, false},
 		{"unnamed, by its folder", codexPane{Cwd: "/x/AI", Src: "db", TitleNow: "AI", titleRead: true}, false},
+		{"named, action required [ ! ]", func() codexPane { p := named; p.TitleNow = "[ ! ] Action Required | 调研 | AI"; return p }(), true},
+		{"named, action required [ . ]", func() codexPane { p := named; p.TitleNow = "[ . ] Action Required | 调研 | AI"; return p }(), true},
+		{"named, spinner segment", func() codexPane { p := named; p.TitleNow = "⠋ | 调研 | AI"; return p }(), true},
+		{"named, run-state segment", func() codexPane { p := named; p.TitleNow = "Working | 调研 | AI"; return p }(), true},
+		{"named, trailing status", func() codexPane { p := named; p.TitleNow = "调研 | AI | Ready"; return p }(), true},
+		{"named, action required cut short refused", func() codexPane {
+			p := named
+			p.Name = "调研项目最新进展"
+			p.TitleNow = "[ ! ] Action Required | 调研项目... | AI"
+			return p
+		}(), false},
+		{"named, unknown extra segment refused", func() codexPane { p := named; p.TitleNow = "gpt-5 | 调研 | AI"; return p }(), false},
 	} {
 		if got := codexPressSure(c.p); got != c.want {
 			t.Errorf("%s: %v", c.why, got)
@@ -264,6 +336,110 @@ func TestResumedWrote(t *testing.T) {
 	for k, v := range want {
 		if at[k] != v {
 			t.Fatalf("got %v, want %v", at, want)
+		}
+	}
+}
+
+func TestCodexStatusTitleCallers(t *testing.T) {
+	const tid = "01a1cd3b-8a27-75f1-ba56-dd9f7f22cd01"
+	const logPath = "/h/.codex/sessions/2026/12/13/rollout-2026-12-13T10-00-00-" + tid + ".jsonl"
+
+	// 1. herdr summary: named thread under Action Required keeps ThreadTitle and BareTitle=false;
+	// unnamed thread and unmatched Action Required stay BareTitle=true.
+	snap := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "cxtest"}},
+		Agents: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Cwd: "/home/u/cxtest", Title: "[ ! ] Action Required | 运行外部 touch 命令 | cxtest"},
+			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Cwd: "/home/u/cxtest", Title: "[ . ] Action Required | cxtest"},
+			{ID: "w1:p3", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Cwd: "/home/u/cxtest", Title: "[ ! ] Action Required | Other"},
+			{ID: "w1:p4", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, Cwd: "/home/u/cxtest", Title: "⠋ | 运行外部 touch 命令 | cxtest"},
+			{ID: "w1:p5", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, Cwd: "/home/u/cxtest", Title: "Working | cxtest"},
+		},
+	}
+	sum := summarize("default", snap, &agentTimes{at: map[string]agentTime{}}, false)
+	got := sum.Workspaces[0].Agents
+	if got[0].ThreadTitle != "运行外部 touch 命令" || got[0].BareTitle {
+		t.Errorf("herdr named Action Required: ThreadTitle=%q BareTitle=%v", got[0].ThreadTitle, got[0].BareTitle)
+	}
+	if got[1].ThreadTitle != "" || !got[1].BareTitle {
+		t.Errorf("herdr unnamed Action Required: ThreadTitle=%q BareTitle=%v", got[1].ThreadTitle, got[1].BareTitle)
+	}
+	if got[2].ThreadTitle != "" || !got[2].BareTitle {
+		t.Errorf("herdr unmatched Action Required: ThreadTitle=%q BareTitle=%v", got[2].ThreadTitle, got[2].BareTitle)
+	}
+	if got[3].ThreadTitle != "运行外部 touch 命令" || got[3].BareTitle {
+		t.Errorf("herdr named spinner: ThreadTitle=%q BareTitle=%v", got[3].ThreadTitle, got[3].BareTitle)
+	}
+	if got[4].ThreadTitle != "" || !got[4].BareTitle {
+		t.Errorf("herdr unnamed Working: ThreadTitle=%q BareTitle=%v", got[4].ThreadTitle, got[4].BareTitle)
+	}
+
+	// 2. tmux summary: named thread under Action Required keeps ThreadTitle and status=blocked.
+	tr := newTmuxSessionTracker()
+	now := time.Now()
+	pNamed := tmuxPaneRecord{ServerPID: "1000", SessionID: "$0", SessionName: "dev", WindowID: "@0", WindowIndex: 0, WindowName: "cxtest", PaneID: "%0", PaneIndex: 0, PanePID: 100, PaneTTY: "/dev/pts/1", CurrentPath: "/home/u/cxtest", PaneTitle: "[ . ] Action Required | 运行外部 touch 命令 | cxtest"}
+	pBare := tmuxPaneRecord{ServerPID: "1000", SessionID: "$0", SessionName: "dev", WindowID: "@0", WindowIndex: 0, WindowName: "cxtest", PaneID: "%1", PaneIndex: 1, PanePID: 101, PaneTTY: "/dev/pts/2", CurrentPath: "/home/u/cxtest", PaneTitle: "[ ! ] Action Required | cxtest"}
+	procs := []convoProc{
+		{pid: 200, start: 10, agent: "codex", sid: tid, cwd: "/home/u/cxtest", tmuxServerPID: "1000", tmuxPane: "%0", tty: "/dev/pts/1"},
+		{pid: 201, start: 11, agent: "codex", sid: tid, cwd: "/home/u/cxtest", tmuxServerPID: "1000", tmuxPane: "%1", tty: "/dev/pts/2"},
+	}
+	tRes := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pNamed, pBare}, matchTmuxPaneProcs([]tmuxPaneRecord{pNamed, pBare}, procs), nil, now.UnixMilli(), now, nil)
+	tAgents := tRes.summary.Workspaces[0].Agents
+	if tAgents[0].Status != herdr.StatusBlocked || tAgents[0].ThreadTitle != "运行外部 touch 命令" || tAgents[0].BareTitle {
+		t.Errorf("tmux named Action Required: %+v", tAgents[0])
+	}
+	if tAgents[1].Status != herdr.StatusBlocked || tAgents[1].ThreadTitle != "" || !tAgents[1].BareTitle {
+		t.Errorf("tmux unnamed Action Required: %+v", tAgents[1])
+	}
+
+	// 3. Notifications (herdr existingConvoTitle & tmux tmuxPaneTaskName).
+	var nilSrv *Server
+	if name := nilSrv.existingConvoTitle("s1", herdr.Pane{ID: "w1:p1", Agent: "codex", Cwd: "/home/u/cxtest", Title: "[ ! ] Action Required | 运行外部 touch 命令 | cxtest"}); name != "运行外部 touch 命令" {
+		t.Errorf("existingConvoTitle named Action Required = %q, want %q", name, "运行外部 touch 命令")
+	}
+	if name := nilSrv.existingConvoTitle("s1", herdr.Pane{ID: "w1:p2", Agent: "codex", Cwd: "/home/u/cxtest", Title: "[ . ] Action Required | cxtest"}); name != "" {
+		t.Errorf("existingConvoTitle unnamed Action Required = %q, want empty", name)
+	}
+	if en, _ := nilSrv.tmuxPaneTaskName("s1", herdr.Pane{ID: "%0", Agent: "codex", Cwd: "/home/u/cxtest", Title: "[ ! ] Action Required | 运行外部 touch 命令 | cxtest"}); en != "运行外部 touch 命令" {
+		t.Errorf("tmuxPaneTaskName named Action Required = %q, want %q", en, "运行外部 touch 命令")
+	}
+	if en, _ := nilSrv.tmuxPaneTaskName("s1", herdr.Pane{ID: "%1", Agent: "codex", Cwd: "/home/u/cxtest", Title: "[ ! ] Action Required | cxtest"}); en != "cxtest" {
+		t.Errorf("tmuxPaneTaskName unnamed Action Required = %q, want cwd fallback %q", en, "cxtest")
+	}
+
+	// 4. Peer / lineage child titles (peerTitleFromHerdr & peerTitleFromTmux).
+	if pt := peerTitleFromHerdr("ParentWs", "", "[ ! ] Action Required | 运行外部 touch 命令 | cxtest", "", "/home/u/cxtest", "codex", true); pt != "运行外部 touch 命令" {
+		t.Errorf("peerTitleFromHerdr lineage named Action Required = %q", pt)
+	}
+	if pt := peerTitleFromHerdr("ParentWs", "", "[ . ] Action Required | cxtest", "", "/home/u/cxtest", "codex", true); pt != "codex" {
+		t.Errorf("peerTitleFromHerdr lineage unnamed Action Required = %q, want %q", pt, "codex")
+	}
+	if pt := peerTitleFromHerdr("~", "", "Working | cxtest", "", "/home/u/cxtest", "codex", false); pt != "cxtest" {
+		t.Errorf("peerTitleFromHerdr ~ unnamed Working = %q, want %q", pt, "cxtest")
+	}
+	if pt := peerTitleFromTmux("[ ! ] Action Required | 运行外部 touch 命令 | cxtest", "devbox", "dev", "codex", "/home/u/cxtest"); pt != "运行外部 touch 命令" {
+		t.Errorf("peerTitleFromTmux named Action Required = %q", pt)
+	}
+	if pt := peerTitleFromTmux("[ . ] Action Required | cxtest", "devbox", "dev", "codex", "/home/u/cxtest"); pt != "devbox" {
+		t.Errorf("peerTitleFromTmux unnamed Action Required = %q, want %q", pt, "devbox")
+	}
+
+	// 5. seen_recheck (codexRecheckLog) and background-command threadOf.
+	for _, title := range []string{
+		"[ ! ] Action Required | 运行外部 touch 命令 | cxtest",
+		"[ . ] Action Required | 运行外部 touch 命令 | cxtest",
+		"⠋ | 运行外部 touch 命令 | cxtest",
+		"Working | 运行外部 touch 命令 | cxtest",
+	} {
+		p := codexPane{Cwd: "/home/u/cxtest", Thread: tid, Path: logPath, Name: "运行外部 touch 命令", Src: "db", TitleNow: title, titleRead: true}
+		if lp := codexRecheckLog(map[string]codexPane{"w1:p1": p}, "w1:p1"); lp != logPath {
+			t.Errorf("codexRecheckLog(%q) = %q, want %q", title, lp, logPath)
+		}
+		done := make(chan struct{})
+		close(done)
+		looks := &codexPaneLooks{by: map[string]*codexPaneLook{"s1": {done: done, at: time.Now(), got: map[string]codexPane{"w1:p1": p}}}}
+		if gotTID, _ := looks.threadOf("s1", "w1:p1", title); gotTID != tid {
+			t.Errorf("threadOf(%q) = %q, want %q", title, gotTID, tid)
 		}
 	}
 }
