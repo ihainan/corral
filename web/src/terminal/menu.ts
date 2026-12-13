@@ -414,39 +414,22 @@ function matchWrapSegmentsInCmd(segs: string[], cmd: string): string {
   for (const seg of segs) {
     if (!seg) return ''
   }
-  let unique = ''
-  let found = false
   const first = segs[0]
-  for (let off = 0; off <= cmd.length - first.length; ) {
-    const idx = cmd.indexOf(first, off)
-    if (idx < 0) break
-    let pos = idx + first.length
-    let ok = true
-    for (let k = 1; k < segs.length; k++) {
-      const next = segs[k]
-      if (cmd.startsWith(next, pos)) {
-        pos += next.length
-      } else if (pos < cmd.length && cmd[pos] === ' ' && cmd.startsWith(next, pos + 1)) {
-        pos += 1 + next.length
-      } else {
-        ok = false
-        break
-      }
+  if (!cmd.startsWith(first)) return ''
+  let pos = first.length
+  for (let k = 1; k < segs.length; k++) {
+    const next = segs[k]
+    if (cmd.startsWith(next, pos)) {
+      pos += next.length
+    } else if (pos < cmd.length && cmd[pos] === ' ' && cmd.startsWith(next, pos + 1)) {
+      pos += 1 + next.length
+    } else {
+      return ''
     }
-    if (ok) {
-      const cand = cmd.slice(idx, pos)
-      if (!/[\r\n\t]/.test(cand)) {
-        if (!found) {
-          unique = cand
-          found = true
-        } else if (unique !== cand) {
-          return ''
-        }
-      }
-    }
-    off = idx + 1
   }
-  return unique
+  const cand = cmd.slice(0, pos)
+  if (/[\r\n\t]/.test(cand)) return ''
+  return cand
 }
 
 // Refine ONLY the display text of a Codex approval option label using the

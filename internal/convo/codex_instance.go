@@ -3,6 +3,8 @@ package convo
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 // Codex rollout JSONL log (~/.codex/sessions/.../rollout-*.jsonl).
 type CodexPendingCall struct {
 	CallID        string
+	TurnID        string
 	Name          string
 	Cmd           string
 	Justification string
@@ -52,7 +55,8 @@ func isCodexPatchToolName(name string) bool {
 }
 
 // extractCodexCallArgs pulls command, justification, workdir, or question texts
-// from a Codex function_call's JSON arguments (mirroring codexFn).
+// from a Codex function_call's JSON arguments (mirroring codexFn), preserving
+// exact decoded command text without stripping characters like '\r'.
 func extractCodexCallArgs(name, args string) (cmd, justification, workdir string, questions []string) {
 	var a map[string]json.RawMessage
 	if json.Unmarshal([]byte(args), &a) != nil {
@@ -82,7 +86,7 @@ func extractCodexCallArgs(name, args string) (cmd, justification, workdir string
 		if wd == "" {
 			wd = str("cwd")
 		}
-		return clean(cmd), clean(str("justification")), clean(wd), nil
+		return cmd, str("justification"), wd, nil
 	}
 	if name == "request_user_input" {
 		var qs []struct {
@@ -99,32 +103,89 @@ func extractCodexCallArgs(name, args string) (cmd, justification, workdir string
 	return "", "", "", nil
 }
 
-func codexCommandExecutionMatches(item *codexItem, wantCmd string) bool {
+// codexExecTerminalOutputRe matches terminal custom_tool_call_output / wait
+// headers for Codex code-mode `exec` calls. Non-terminal outputs such as
+// `Script running with cell ID N` (yielded while still running) or intermediate
+// `notify(...)` outputs do not match and leave the call pending.
+var codexExecTerminalOutputRe = regexp.MustCompile(`^(?:Script (?:completed|failed|error|terminated|cancell?ed|aborted|timed out)|(?:Error|Execution error|Tool error)\s*:)(?:$|[\s:.\n\r])`)
+
+func isCodexExecTerminalOutput(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	return codexExecTerminalOutputRe.MatchString(t)
+}
+
+func normalizeCodexWorkdir(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "file://") {
+		if u, err := url.Parse(s); err == nil && u.Scheme == "file" && u.Path != "" {
+			s = u.Path
+		} else {
+			s = strings.TrimPrefix(s, "file://")
+		}
+	}
+	return path.Clean(s)
+}
+
+func codexCommandExecutionMatchesCmd(item *codexItem, wantCmd string) bool {
 	if item == nil || wantCmd == "" {
 		return false
 	}
-	want := normalizeCodexMultilineForMatch(wantCmd)
-	if want == "" {
-		return false
-	}
-	try := func(s string) bool {
-		s = clean(s)
-		return s != "" && normalizeCodexMultilineForMatch(s) == want
-	}
 	if len(item.Command) > 0 {
-		if try(shellLine(item.Command)) || try(strings.Join(item.Command, " ")) {
-			return true
-		}
 		if n := len(item.Command); n >= 3 && strings.HasPrefix(item.Command[n-2], "-") && strings.HasSuffix(item.Command[n-2], "c") {
-			if try(item.Command[n-1]) {
+			if item.Command[n-1] == wantCmd {
 				return true
 			}
 		}
+		if shellLine(item.Command) == wantCmd || strings.Join(item.Command, " ") == wantCmd {
+			return true
+		}
+		return false
 	}
-	if len(item.Parsed) == 1 && try(item.Parsed[0].Cmd) {
-		return true
+	return len(item.Parsed) == 1 && item.Parsed[0].Cmd == wantCmd
+}
+
+// codexCommandExecutionTiedToCall reports whether an item_completed
+// CommandExecution can be strictly tied to a pending single-call `exec` item:
+// same turn (when turn_id is present), exact same command text, and same
+// workdir (when specified on the call or turn context).
+func codexCommandExecutionTiedToCall(item *codexItem, itemTurn string, call CodexPendingCall, turnCwd string) bool {
+	if item == nil || call.Name != "exec" || call.Cmd == "" {
+		return false
 	}
-	return false
+	if (call.TurnID != "" || itemTurn != "") && call.TurnID != itemTurn {
+		return false
+	}
+	if !codexCommandExecutionMatchesCmd(item, call.Cmd) {
+		return false
+	}
+	gotWD := normalizeCodexWorkdir(item.Cwd)
+	if call.Workdir != "" {
+		wantWD := normalizeCodexWorkdir(call.Workdir)
+		if !path.IsAbs(wantWD) && turnCwd != "" {
+			wantWD = path.Join(normalizeCodexWorkdir(turnCwd), wantWD)
+		}
+		return gotWD != "" && gotWD == wantWD
+	}
+	if turnCwd != "" && gotWD != "" {
+		return gotWD == normalizeCodexWorkdir(turnCwd)
+	}
+	return true
+}
+
+func parseCodexWaitCellID(args string) string {
+	var a struct {
+		CellID string `json:"cell_id"`
+	}
+	if json.Unmarshal([]byte(args), &a) != nil {
+		return ""
+	}
+	return strings.TrimSpace(a.CellID)
 }
 
 // parseCodexPendingCalls scans Codex rollout JSONL bytes (full file or tail
@@ -134,11 +195,16 @@ func codexCommandExecutionMatches(item *codexItem, wantCmd string) bool {
 func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, completed map[string]bool) {
 	completed = make(map[string]bool)
 	seen := make(map[string]int)
+	cellToCall := make(map[string]string)
+	waitToCell := make(map[string]string)
 	var allCalls []CodexPendingCall
+	currentTurnID := ""
+	currentTurnCwd := ""
 
-	resetTurn := func() {
+	resetTurn := func(turnID string) {
 		allCalls = nil
 		seen = make(map[string]int)
+		currentTurnID = turnID
 	}
 
 	lines := bytes.Split(jsonlData, []byte("\n"))
@@ -156,27 +222,53 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 			continue
 		}
 		switch r.Type {
+		case "turn_context":
+			if cwd := strings.TrimSpace(p.Cwd); cwd != "" {
+				currentTurnCwd = cwd
+			}
 		case "event_msg":
 			switch p.Type {
-			case "task_started", "task_complete", "turn_aborted", "thread_rolled_back", "user_message":
-				resetTurn()
+			case "task_started":
+				resetTurn(strings.TrimSpace(p.TurnID))
+			case "task_complete", "turn_aborted", "thread_rolled_back", "user_message":
+				resetTurn("")
 			case "item_completed":
 				if p.Item == nil {
 					continue
 				}
 				if p.Item.Type == "UserMessage" {
-					resetTurn()
+					turnID := strings.TrimSpace(p.TurnID)
+					if turnID == "" {
+						turnID = currentTurnID
+					}
+					resetTurn(turnID)
 					continue
 				}
-				if id := clip(strings.TrimSpace(p.Item.ID), maxID); id != "" && p.Item.Status != "in_progress" {
+				if p.Item.Status == "in_progress" {
+					continue
+				}
+				if id := clip(strings.TrimSpace(p.Item.ID), maxID); id != "" {
 					completed[id] = true
 				}
-				if p.Item.Type == "CommandExecution" && p.Item.Status != "in_progress" {
-					for _, call := range allCalls {
-						if !completed[call.CallID] && call.Name == "exec" && call.Cmd != "" && codexCommandExecutionMatches(p.Item, call.Cmd) {
-							completed[call.CallID] = true
+				if p.Item.Type == "CommandExecution" {
+					itemTurn := strings.TrimSpace(p.TurnID)
+					matchIdx := -1
+					ambiguous := false
+					for idx, call := range allCalls {
+						if completed[call.CallID] {
+							continue
+						}
+						if !codexCommandExecutionTiedToCall(p.Item, itemTurn, call, currentTurnCwd) {
+							continue
+						}
+						if matchIdx >= 0 {
+							ambiguous = true
 							break
 						}
+						matchIdx = idx
+					}
+					if matchIdx >= 0 && !ambiguous {
+						completed[allCalls[matchIdx].CallID] = true
 					}
 				}
 			case "web_search_end", "view_image_tool_call", "mcp_tool_call_end":
@@ -191,6 +283,23 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				if id == "" {
 					continue
 				}
+				if p.Type == "function_call" && p.Name == "wait" {
+					if cellID := parseCodexWaitCellID(p.Arguments); cellID != "" {
+						waitToCell[id] = cellID
+						if execID := cellToCall[cellID]; execID != "" && !completed[execID] {
+							// Waiting on an already-tracked yielded exec cell: do
+							// not mark the pending exec call ambiguous while wait
+							// is merely polling for its completion.
+							continue
+						}
+					}
+				}
+				turnID := currentTurnID
+				if p.MetaPassthrough != nil && strings.TrimSpace(p.MetaPassthrough.TurnID) != "" {
+					turnID = strings.TrimSpace(p.MetaPassthrough.TurnID)
+				} else if strings.TrimSpace(p.TurnID) != "" {
+					turnID = strings.TrimSpace(p.TurnID)
+				}
 				var cmd, just, wd string
 				var qs []string
 				if p.Type == "function_call" {
@@ -204,6 +313,9 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				}
 				if idx, dup := seen[id]; dup {
 					allCalls[idx].Name = p.Name
+					if turnID != "" {
+						allCalls[idx].TurnID = turnID
+					}
 					if cmd != "" {
 						allCalls[idx].Cmd = cmd
 					}
@@ -220,6 +332,7 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					seen[id] = len(allCalls)
 					allCalls = append(allCalls, CodexPendingCall{
 						CallID:        id,
+						TurnID:        turnID,
 						Name:          p.Name,
 						Cmd:           cmd,
 						Justification: just,
@@ -227,9 +340,33 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 						Questions:     qs,
 					})
 				}
-			case "function_call_output", "custom_tool_call_output":
+			case "function_call_output":
 				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
 					completed[id] = true
+					if cellID := waitToCell[id]; cellID != "" {
+						if execID := cellToCall[cellID]; execID != "" && isCodexExecTerminalOutput(rawOutput(p.Output)) {
+							completed[execID] = true
+						}
+					}
+				}
+			case "custom_tool_call_output":
+				id := clip(strings.TrimSpace(p.CallID), maxID)
+				if id == "" {
+					continue
+				}
+				if idx, known := seen[id]; known && allCalls[idx].Name != "exec" {
+					completed[id] = true
+					continue
+				}
+				outText := rawOutput(p.Output)
+				if isCodexExecTerminalOutput(outText) {
+					completed[id] = true
+					continue
+				}
+				if strings.HasPrefix(strings.TrimSpace(outText), "Script running with cell ID ") {
+					if m := cellIDOf.FindStringSubmatch(outText); m != nil {
+						cellToCall[m[1]] = id
+					}
 				}
 			}
 		}

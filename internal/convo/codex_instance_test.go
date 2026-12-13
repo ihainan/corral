@@ -197,25 +197,143 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		}
 	}
 
-	// Multi-command script: completing an earlier non-escalated CommandExecution
-	// must NOT prematurely clear the pending single escalated exec call.
-	t.Run("non_escalated_command_execution_does_not_clear_escalated_call", func(t *testing.T) {
-		multiCall := `{"timestamp":"2026-12-13T09:45:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_multi","name":"exec","input":"await tools.exec_command({cmd:\"pwd\"}); text(await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow.txt\",sandbox_permissions:\"require_escalated\",justification:\"目标文件在工作区外，是否允许执行这条 touch 命令？\"}))"}}`
-		pwdDone := `{"timestamp":"2026-12-13T09:45:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-pwd","command":["/usr/bin/zsh","-lc","pwd"],"status":"completed"}}}`
-		escDone := `{"timestamp":"2026-12-13T09:45:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-touch","command":["/usr/bin/zsh","-lc","touch /srv/outside/outside-cxw-narrow.txt"],"status":"completed"}}}`
+	// Finding 1: multi-call script with same cmd in two workdirs is NOT bindable,
+	// gets empty Cmd, and the first CommandExecution does not falsely mark it answered.
+	t.Run("multi_call_script_not_bindable_and_unmatched_by_command_execution", func(t *testing.T) {
+		multiCall := `{"timestamp":"2026-12-13T09:45:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_multi","name":"exec","input":"await tools.exec_command({cmd:\"pwd\",workdir:\"/tmp/a\"}); await tools.exec_command({cmd:\"pwd\",workdir:\"/tmp/b\",sandbox_permissions:\"require_escalated\"})"}}`
+		pwdADone := `{"timestamp":"2026-12-13T09:45:01Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"01a26ec8-aaa1-7303-9de7-d62b10d26947","item":{"type":"CommandExecution","id":"exec-pwd-a","command":["/usr/bin/zsh","-lc","pwd"],"cwd":"file:///tmp/a","status":"completed"}}}`
 
-		afterPwd := []byte(sampleLines[0] + "\n" + multiCall + "\n" + pwdDone + "\n")
-		m := FindPendingCodexCall(afterPwd)
-		if m.Status != InstanceOK || m.CallID != "call_multi" || m.Cmd != "touch /srv/outside/outside-cxw-narrow.txt" {
-			t.Fatalf("after non-escalated pwd done = %+v, want still pending call_multi", m)
+		raw := []byte(sampleLines[0] + "\n" + multiCall + "\n" + pwdADone + "\n")
+		m := FindPendingCodexCall(raw)
+		if m.Status != InstanceOK || m.CallID != "call_multi" || m.Cmd != "" {
+			t.Fatalf("multi-call script = %+v, want pending call_multi with empty Cmd (not bindable)", m)
+		}
+		if CodexPendingCallMatchesScreen(m, narrow42) {
+			t.Fatal("non-bindable multi-call script must not match screen")
+		}
+		if v := VerifyCodexCallPending(raw, "call_multi"); v.Status != InstanceOK {
+			t.Fatalf("VerifyCodexCallPending after earlier CommandExecution = %+v, want still pending (OK)", v)
+		}
+	})
+
+	// Point 2 (Finding 2): approval pending longer than yield_time_ms emits
+	// `Script running with cell ID N` (NOT terminal), followed later by
+	// `Script completed` (terminal) — directly or via `wait`.
+	t.Run("approval_pending_longer_than_yield_running_then_completed", func(t *testing.T) {
+		runningOut := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script running with cell ID 7\nWall time 30.0 seconds\nOutput:\n"}]}}`
+		completedOut := `{"timestamp":"2026-12-13T09:43:45.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script completed\nWall time 45.0 seconds\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"d23ad5\",\"exit_code\":0,\"output\":\"\"}"}]}}`
+
+		afterYield := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + runningOut + "\n")
+		m := FindPendingCodexCall(afterYield)
+		if m.Status != InstanceOK || m.CallID != call1ID || m.Cmd != "touch /srv/outside/outside-cxw-narrow.txt" {
+			t.Fatalf("after Script running with cell ID 7 = %+v, want still pending %s", m, call1ID)
 		}
 		if !CodexPendingCallMatchesScreen(m, narrow42) {
-			t.Fatalf("expected multi-command single-escalated call to match narrow42")
+			t.Fatal("yielded pending exec call must still match narrow42 approval screen")
+		}
+		if v := VerifyCodexCallPending(afterYield, call1ID); v.Status != InstanceOK {
+			t.Fatalf("VerifyCodexCallPending after yield = %+v, want OK", v)
 		}
 
-		afterEsc := []byte(sampleLines[0] + "\n" + multiCall + "\n" + pwdDone + "\n" + escDone + "\n")
-		if v := VerifyCodexCallPending(afterEsc, "call_multi"); v.Status != InstanceAnswered {
-			t.Fatalf("after escalated CommandExecution done = %+v, want answered", v)
+		// Model polls with wait({cell_id:"7"}) which yields again: call stays pending.
+		waitCall1 := `{"timestamp":"2026-12-13T09:43:31.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_1","arguments":"{\"cell_id\":\"7\",\"yield_time_ms\":10000}"}}`
+		waitOut1 := `{"timestamp":"2026-12-13T09:43:41.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_1","output":[{"type":"input_text","text":"Script running with cell ID 7\nWall time 10.0 seconds\nOutput:\n"}]}}`
+		duringWait := []byte(string(afterYield) + waitCall1 + "\n")
+		if v := VerifyCodexCallPending(duringWait, call1ID); v.Status != InstanceOK {
+			t.Fatalf("VerifyCodexCallPending while wait polls cell 7 = %+v, want OK", v)
+		}
+		afterWaitYield := []byte(string(duringWait) + waitOut1 + "\n")
+		if v := VerifyCodexCallPending(afterWaitYield, call1ID); v.Status != InstanceOK {
+			t.Fatalf("VerifyCodexCallPending after wait re-yielded = %+v, want OK", v)
+		}
+
+		// Terminal completion via wait function_call_output ends the call.
+		waitCall2 := `{"timestamp":"2026-12-13T09:43:42.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_2","arguments":"{\"cell_id\":\"7\"}"}}`
+		waitOut2 := `{"timestamp":"2026-12-13T09:43:45.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_2","output":[{"type":"input_text","text":"Script completed\nWall time 3.0 seconds\nOutput:\n"}]}}`
+		afterWaitDone := []byte(string(afterWaitYield) + waitCall2 + "\n" + waitOut2 + "\n")
+		if v := VerifyCodexCallPending(afterWaitDone, call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after wait Script completed = %+v, want answered", v)
+		}
+
+		// Direct terminal custom_tool_call_output also ends the call.
+		afterDirectDone := []byte(string(afterYield) + completedOut + "\n")
+		if v := VerifyCodexCallPending(afterDirectDone, call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after direct Script completed = %+v, want answered", v)
+		}
+
+		// Terminal failure/error outputs end the call.
+		for _, termText := range []string{
+			`Script failed\nWall time 1.2 seconds\nOutput:\nError: denied`,
+			`Script error: execution aborted`,
+			`Script terminated\nWall time 5.0 seconds\nOutput:\n`,
+			`Script completed\nWall time 0.1 seconds\nOutput:\nScript running with cell ID 7`,
+		} {
+			failOut := `{"timestamp":"2026-12-13T09:43:45.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"` + termText + `"}]}}`
+			if v := VerifyCodexCallPending([]byte(string(afterYield)+failOut+"\n"), call1ID); v.Status != InstanceAnswered {
+				t.Fatalf("VerifyCodexCallPending after %q = %+v, want answered", termText, v)
+			}
+		}
+	})
+
+	// Point 2 (Finding 2): intermediate notify(...) custom_tool_call_output is NOT terminal.
+	t.Run("intermediate_notify_output_is_not_terminal", func(t *testing.T) {
+		notifyOut := `{"timestamp":"2026-12-13T09:43:01.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Requesting approval"}]}}`
+		completedOut := `{"timestamp":"2026-12-13T09:43:08.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script completed\nWall time 8.0 seconds\nOutput:\n"}]}}`
+
+		afterNotify := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + notifyOut + "\n")
+		m := FindPendingCodexCall(afterNotify)
+		if m.Status != InstanceOK || m.CallID != call1ID {
+			t.Fatalf("after intermediate notify output = %+v, want still pending %s", m, call1ID)
+		}
+		if v := VerifyCodexCallPending(afterNotify, call1ID); v.Status != InstanceOK {
+			t.Fatalf("VerifyCodexCallPending after notify = %+v, want OK", v)
+		}
+
+		afterDone := []byte(string(afterNotify) + completedOut + "\n")
+		if v := VerifyCodexCallPending(afterDone, call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after notify + Script completed = %+v, want answered", v)
+		}
+	})
+
+	// Point 2 & Point 3: CommandExecution must tie turn, exact cmd (preserving \r),
+	// and workdir (when present); mismatches must be ignored.
+	t.Run("command_execution_requires_same_turn_exact_cmd_and_workdir", func(t *testing.T) {
+		wdCall := `{"timestamp":"2026-12-13T09:45:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_wd","name":"exec","input":"text(await tools.exec_command({cmd:\"printf 'a\\rb'\",workdir:\"/tmp/b\",sandbox_permissions:\"require_escalated\"}))","internal_chat_message_metadata_passthrough":{"turn_id":"turn-cur"}}}`
+		wrongTurn := `{"timestamp":"2026-12-13T09:45:01Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-old","item":{"type":"CommandExecution","id":"exec-1","command":["/usr/bin/zsh","-lc","printf 'a\rb'"],"cwd":"file:///tmp/b","status":"completed"}}}`
+		wrongWD := `{"timestamp":"2026-12-13T09:45:02Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-cur","item":{"type":"CommandExecution","id":"exec-2","command":["/usr/bin/zsh","-lc","printf 'a\rb'"],"cwd":"file:///tmp/a","status":"completed"}}}`
+		missingWD := `{"timestamp":"2026-12-13T09:45:02Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-cur","item":{"type":"CommandExecution","id":"exec-3","command":["/usr/bin/zsh","-lc","printf 'a\rb'"],"status":"completed"}}}`
+		strippedCRCmd := `{"timestamp":"2026-12-13T09:45:03Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-cur","item":{"type":"CommandExecution","id":"exec-4","command":["/usr/bin/zsh","-lc","printf 'ab'"],"cwd":"file:///tmp/b","status":"completed"}}}`
+		exactMatch := `{"timestamp":"2026-12-13T09:45:04Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-cur","item":{"type":"CommandExecution","id":"exec-5","command":["/usr/bin/zsh","-lc","printf 'a\rb'"],"cwd":"file:///tmp/b","status":"completed"}}}`
+
+		// Exact command text preserves literal '\r' (finding 6).
+		m := FindPendingCodexCall([]byte(wdCall + "\n"))
+		if m.Status != InstanceOK || m.Cmd != "printf 'a\rb'" || m.Workdir != "/tmp/b" {
+			t.Fatalf("FindPendingCodexCall(cr) = %+v, want exact Cmd with \\r and workdir /tmp/b", m)
+		}
+
+		// None of the mismatched CommandExecution items may complete call_wd.
+		for name, ev := range map[string]string{
+			"wrong_turn":  wrongTurn,
+			"wrong_wd":    wrongWD,
+			"missing_wd":  missingWD,
+			"stripped_cr": strippedCRCmd,
+		} {
+			raw := []byte(wdCall + "\n" + ev + "\n")
+			if v := VerifyCodexCallPending(raw, "call_wd"); v.Status != InstanceOK {
+				t.Fatalf("%s: VerifyCodexCallPending = %+v, want still OK", name, v)
+			}
+		}
+
+		// Exact turn + exact cmd + matching workdir completes call_wd.
+		if v := VerifyCodexCallPending([]byte(wdCall+"\n"+exactMatch+"\n"), "call_wd"); v.Status != InstanceAnswered {
+			t.Fatalf("exact match: VerifyCodexCallPending = %+v, want answered", v)
+		}
+
+		// Legacy function_call also preserves exact command text without stripping \r.
+		fnCR := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fn_cr","arguments":"{\"cmd\":\"printf 'a\\rb'\"}"}}`
+		mFn := FindPendingCodexCall([]byte(fnCR + "\n"))
+		if mFn.Status != InstanceOK || mFn.Cmd != "printf 'a\rb'" {
+			t.Fatalf("function_call exact Cmd = %+v, want literal \\r preserved", mFn)
 		}
 	})
 

@@ -8,6 +8,15 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	// maxCodexExecBindBytes caps the size of a custom_tool_call "exec" input
+	// eligible for call-ID approval binding. Larger scripts fail closed and fall
+	// back to exact screen-digest matching.
+	maxCodexExecBindBytes = 16 << 10 // 16 KiB
+	maxJSLitDepth         = 8
+	maxJSUnicodeHexDigits = 16
+)
+
 // codexExecCall holds the statically parsed fields of one tools.<execHelper>({...})
 // call inside a Codex 0.177+ custom_tool_call "exec" JavaScript payload.
 type codexExecCall struct {
@@ -28,48 +37,336 @@ func isCodexExecHelperName(name string) bool {
 }
 
 // extractCodexExecCall parses a Codex custom_tool_call "exec" JavaScript input
-// strictly and returns the single comparable exec call suitable for binding
-// call_id to a terminal approval screen.
+// under a narrow single-call grammar suitable for binding call_id to a terminal
+// approval screen.
 //
-// Fail-closed rules:
-//   - Any dynamic tools access, aliasing of tools, loop/function around an exec
-//     helper call, or unparseable/non-literal argument fails closed (ok=false).
-//   - More than one escalated exec call (sandbox_permissions=="require_escalated")
-//     fails closed.
-//   - If exactly one escalated exec call exists, it is returned.
-//   - If zero escalated exec calls exist and exactly one exec call exists in
-//     total, it is returned (covers approval_policy prompts without explicit
-//     sandbox_permissions).
-//   - Otherwise (zero exec calls, or multiple non-escalated exec calls), fails
-//     closed so the caller falls back to strict exact-digest matching.
+// An input is bindable ONLY if:
+//   - len(src) <= maxCodexExecBindBytes (16 KiB);
+//   - After stripping JS whitespace and comments (including first-line
+//     `// @exec: ...` pragmas) and an optional single trailing `;`, the ENTIRE
+//     input is exactly one of the explicitly enumerated wrapper shapes around a
+//     single `tools.<helper>({...})` call (where `<helper>` is `exec_command`,
+//     `shell_command`, `shell`, or `local_shell`):
+//     1. `tools.<helper>({...})`
+//     2. `await tools.<helper>({...})`
+//     3. `(tools.<helper>({...}))` or `(await tools.<helper>({...}))`
+//     4. `(tools.<helper>({...})).output` or `(await tools.<helper>({...})).output`
+//     (with optional `?.output`)
+//     5. `text(<any of 1..4>)`
+//   - The single argument is a static JS object literal whose keys are all known
+//     static exec properties (no unknown keys, no duplicate/computed/shorthand/
+//     spread properties, no `\u` escapes in identifiers) and whose values are
+//     static literals (no variables, expressions, regexes, or template
+//     interpolations), with a non-empty static string or static string-array
+//     `cmd`/`command`.
+//
+// Everything else returns ok=false (no instance_id, strict screen digest).
+// Runs in a single linear O(len(src)) pass with no backtracking.
 func extractCodexExecCall(src string) (codexExecCall, bool) {
-	calls, ok := parseCodexExecScriptStrict(src)
-	if !ok || len(calls) == 0 {
+	if len(src) == 0 || len(src) > maxCodexExecBindBytes {
 		return codexExecCall{}, false
 	}
-	var escalated []codexExecCall
-	for _, c := range calls {
-		if c.SandboxPermissions == "require_escalated" {
-			escalated = append(escalated, c)
+	p := jsLitParser{src: src, limit: len(src)}
+	if !p.skipWSAndComments() || p.pos >= p.limit {
+		return codexExecCall{}, false
+	}
+	call, ok := p.parseBindableTopExpr()
+	if !ok {
+		return codexExecCall{}, false
+	}
+	if !p.skipWSAndComments() {
+		return codexExecCall{}, false
+	}
+	if p.pos < p.limit && p.src[p.pos] == ';' {
+		p.pos++
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
 		}
 	}
-	if len(escalated) > 1 {
+	if p.pos != p.limit {
 		return codexExecCall{}, false
 	}
-	if len(escalated) == 1 {
-		return escalated[0], true
+	return call, true
+}
+
+func (p *jsLitParser) parseBindableTopExpr() (codexExecCall, bool) {
+	ident, end := readJSIdent(p.src, p.pos, p.limit)
+	if ident == "text" {
+		p.pos = end
+		if !p.skipWSAndComments() || p.pos >= p.limit || p.src[p.pos] != '(' {
+			return codexExecCall{}, false
+		}
+		p.pos++
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+		call, ok := p.parseBindableInnerExpr()
+		if !ok {
+			return codexExecCall{}, false
+		}
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+		if p.pos < p.limit && p.src[p.pos] == ',' {
+			p.pos++
+			if !p.skipWSAndComments() {
+				return codexExecCall{}, false
+			}
+		}
+		if p.pos >= p.limit || p.src[p.pos] != ')' {
+			return codexExecCall{}, false
+		}
+		p.pos++
+		return call, true
 	}
-	if len(calls) == 1 {
-		return calls[0], true
+	return p.parseBindableInnerExpr()
+}
+
+func (p *jsLitParser) parseBindableInnerExpr() (codexExecCall, bool) {
+	if p.pos < p.limit && p.src[p.pos] == '(' {
+		p.pos++
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+		call, ok := p.parseBindableCoreCall()
+		if !ok {
+			return codexExecCall{}, false
+		}
+		if !p.skipWSAndComments() || p.pos >= p.limit || p.src[p.pos] != ')' {
+			return codexExecCall{}, false
+		}
+		p.pos++
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+		// Allow optional `.output` or `?.output` on the parenthesized call.
+		if p.pos < p.limit && p.src[p.pos] == '.' {
+			p.pos++
+			if !p.skipWSAndComments() {
+				return codexExecCall{}, false
+			}
+			prop, end := readJSIdent(p.src, p.pos, p.limit)
+			if prop != "output" {
+				return codexExecCall{}, false
+			}
+			p.pos = end
+		} else if p.pos+1 < p.limit && p.src[p.pos] == '?' && p.src[p.pos+1] == '.' {
+			p.pos += 2
+			if !p.skipWSAndComments() {
+				return codexExecCall{}, false
+			}
+			prop, end := readJSIdent(p.src, p.pos, p.limit)
+			if prop != "output" {
+				return codexExecCall{}, false
+			}
+			p.pos = end
+		}
+		return call, true
 	}
-	return codexExecCall{}, false
+	return p.parseBindableCoreCall()
+}
+
+func (p *jsLitParser) parseBindableCoreCall() (codexExecCall, bool) {
+	ident, end := readJSIdent(p.src, p.pos, p.limit)
+	if ident == "await" {
+		p.pos = end
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+		ident, end = readJSIdent(p.src, p.pos, p.limit)
+	}
+	if ident != "tools" {
+		return codexExecCall{}, false
+	}
+	p.pos = end
+	if !p.skipWSAndComments() || p.pos >= p.limit || p.src[p.pos] != '.' {
+		return codexExecCall{}, false
+	}
+	p.pos++
+	if !p.skipWSAndComments() {
+		return codexExecCall{}, false
+	}
+	helper, end := readJSIdent(p.src, p.pos, p.limit)
+	if !isCodexExecHelperName(helper) {
+		return codexExecCall{}, false
+	}
+	p.pos = end
+	if !p.skipWSAndComments() || p.pos >= p.limit || p.src[p.pos] != '(' {
+		return codexExecCall{}, false
+	}
+	p.pos++
+	if !p.skipWSAndComments() {
+		return codexExecCall{}, false
+	}
+	obj, ok := p.parseObject(0)
+	if !ok {
+		return codexExecCall{}, false
+	}
+	if !p.skipWSAndComments() {
+		return codexExecCall{}, false
+	}
+	if p.pos < p.limit && p.src[p.pos] == ',' {
+		p.pos++
+		if !p.skipWSAndComments() {
+			return codexExecCall{}, false
+		}
+	}
+	if p.pos >= p.limit || p.src[p.pos] != ')' {
+		return codexExecCall{}, false
+	}
+	p.pos++
+	return codexExecCallFromObjectStrict(helper, obj)
+}
+
+func codexExecCallFromObjectStrict(tool string, obj map[string]any) (codexExecCall, bool) {
+	for k := range obj {
+		switch k {
+		case "cmd", "command",
+			"justification", "workdir", "cwd", "sandbox_permissions", "shell",
+			"login", "tty", "with_escalated_permissions",
+			"yield_time_ms", "max_output_tokens", "timeout_ms",
+			"prefix_rule":
+		default:
+			return codexExecCall{}, false
+		}
+	}
+
+	_, hasCmd := obj["cmd"]
+	_, hasCommand := obj["command"]
+	if hasCmd == hasCommand {
+		// Must specify exactly one of cmd or command.
+		return codexExecCall{}, false
+	}
+	var rawCmd any
+	if hasCmd {
+		rawCmd = obj["cmd"]
+	} else {
+		rawCmd = obj["command"]
+	}
+	cmd, ok := extractStaticCmdValue(rawCmd)
+	if !ok || strings.TrimSpace(cmd) == "" {
+		return codexExecCall{}, false
+	}
+
+	_, hasWD := obj["workdir"]
+	_, hasCwd := obj["cwd"]
+	if hasWD && hasCwd {
+		return codexExecCall{}, false
+	}
+
+	optStr := func(key string) (string, bool) {
+		v, exists := obj[key]
+		if !exists || v == nil {
+			return "", true
+		}
+		s, ok := v.(string)
+		if !ok {
+			return "", false
+		}
+		return s, true
+	}
+	optBool := func(key string) bool {
+		v, exists := obj[key]
+		if !exists || v == nil {
+			return true
+		}
+		_, ok := v.(bool)
+		return ok
+	}
+	optNum := func(key string) bool {
+		v, exists := obj[key]
+		if !exists || v == nil {
+			return true
+		}
+		_, ok := v.(float64)
+		return ok
+	}
+	optStrSlice := func(key string) bool {
+		v, exists := obj[key]
+		if !exists || v == nil {
+			return true
+		}
+		arr, ok := v.([]any)
+		if !ok {
+			return false
+		}
+		for _, el := range arr {
+			if _, ok := el.(string); !ok {
+				return false
+			}
+		}
+		return true
+	}
+
+	just, ok := optStr("justification")
+	if !ok {
+		return codexExecCall{}, false
+	}
+	perms, ok := optStr("sandbox_permissions")
+	if !ok {
+		return codexExecCall{}, false
+	}
+	if _, ok := optStr("shell"); !ok {
+		return codexExecCall{}, false
+	}
+	workdir, ok := optStr("workdir")
+	if !ok {
+		return codexExecCall{}, false
+	}
+	if hasCwd {
+		workdir, ok = optStr("cwd")
+		if !ok {
+			return codexExecCall{}, false
+		}
+	}
+	if !optBool("login") || !optBool("tty") || !optBool("with_escalated_permissions") {
+		return codexExecCall{}, false
+	}
+	if !optNum("yield_time_ms") || !optNum("max_output_tokens") || !optNum("timeout_ms") {
+		return codexExecCall{}, false
+	}
+	if !optStrSlice("prefix_rule") {
+		return codexExecCall{}, false
+	}
+
+	return codexExecCall{
+		Tool:               tool,
+		Cmd:                cmd,
+		Justification:      just,
+		SandboxPermissions: perms,
+		Workdir:            workdir,
+	}, true
+}
+
+func extractStaticCmdValue(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case []any:
+		if len(x) == 0 {
+			return "", false
+		}
+		argv := make([]string, len(x))
+		for i, el := range x {
+			s, ok := el.(string)
+			if !ok {
+				return "", false
+			}
+			argv[i] = s
+		}
+		return shellLine(argv), true
+	default:
+		return "", false
+	}
 }
 
 // ExtractCodexExecCommands returns the statically parsed command strings from
 // exec-like tools.*({...}) calls in a Codex code-mode script, for display and
-// lineage extraction. Unparseable individual calls are skipped.
+// herdr lineage bookkeeping. Unrelated dynamic properties (such as
+// `yield_time_ms: ms`) are skipped so static `cmd` values are preserved.
+// Runs in linear O(len(src)) time.
 func ExtractCodexExecCommands(src string) []string {
-	calls := extractCodexExecCallsForDisplay(src, jsCode(src))
+	calls := extractCodexExecCallsForDisplayLimit(src, jsCode(src), 64)
 	if len(calls) == 0 {
 		return nil
 	}
@@ -81,8 +378,16 @@ func ExtractCodexExecCommands(src string) []string {
 }
 
 func extractCodexExecCallsForDisplay(src, code string) []codexExecCall {
+	return extractCodexExecCallsForDisplayLimit(src, code, 16)
+}
+
+func extractCodexExecCallsForDisplayLimit(src, code string, maxCalls int) []codexExecCall {
+	if maxCalls <= 0 || !strings.Contains(code, "tools") {
+		return nil
+	}
+	closeOf := matchJSDelimiters(code)
 	var out []codexExecCall
-	for i := 0; i < len(code) && len(out) < 16; {
+	for i := 0; i < len(code) && len(out) < maxCalls; {
 		at, prop, callOpen, ok := nextToolsExecCall(code, i)
 		if !ok {
 			break
@@ -91,99 +396,187 @@ func extractCodexExecCallsForDisplay(src, code string) []codexExecCall {
 			i = at + len("tools")
 			continue
 		}
-		call, endPos, parsed := parseExecCallArg(src, prop, callOpen)
-		if parsed {
-			out = append(out, call)
-			i = endPos
-		} else {
+		closeParen, hasClose := closeOf[callOpen]
+		if !hasClose {
 			i = callOpen + 1
+			continue
 		}
+		if call, parsed := parseExecCallArgForDisplay(src, code, prop, callOpen, closeParen, closeOf); parsed {
+			out = append(out, call)
+		}
+		i = closeParen + 1
 	}
 	return out
 }
 
-// parseCodexExecScriptStrict strictly parses every exec-like tools.<helper>({...})
-// call in src. Returns ok=false if src contains any dynamic/aliased access to
-// tools, any exec helper call whose argument is not a statically-known JS
-// object literal, or an exec helper call nested inside a loop or function body.
-func parseCodexExecScriptStrict(src string) ([]codexExecCall, bool) {
-	if strings.TrimSpace(src) == "" {
-		return nil, false
+// matchJSDelimiters returns the matching closing index for every balanced
+// '(', '[', and '{' in comment/string/regex-blanked JS code in one O(N) pass.
+func matchJSDelimiters(code string) map[int]int {
+	type openDelim struct {
+		ch  byte
+		pos int
 	}
-	code := jsCode(src)
-	var calls []codexExecCall
+	var stack []openDelim
+	var closeOf map[int]int
+	for i := 0; i < len(code); i++ {
+		switch ch := code[i]; ch {
+		case '(', '[', '{':
+			stack = append(stack, openDelim{ch: ch, pos: i})
+		case ')', ']', '}':
+			var want byte
+			switch ch {
+			case ')':
+				want = '('
+			case ']':
+				want = '['
+			case '}':
+				want = '{'
+			}
+			for len(stack) > 0 && stack[len(stack)-1].ch != want {
+				stack = stack[:len(stack)-1]
+			}
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if closeOf == nil {
+					closeOf = make(map[int]int)
+				}
+				closeOf[top.pos] = i
+			}
+		}
+	}
+	return closeOf
+}
 
-	for i := 0; i < len(code); {
-		rel := strings.Index(code[i:], "tools")
-		if rel < 0 {
+// parseExecCallArgForDisplay leniently extracts static cmd/command and optional
+// justification from `({ ... })` for conversation display and herdr lineage.
+// Unrelated dynamic properties (e.g. `yield_time_ms: ms`, spreads, callbacks)
+// are skipped in O(1) per nested block using closeOf.
+func parseExecCallArgForDisplay(src, code, tool string, openParen, closeParen int, closeOf map[int]int) (codexExecCall, bool) {
+	if openParen < 0 || closeParen > len(src) || closeParen <= openParen || src[openParen] != '(' {
+		return codexExecCall{}, false
+	}
+	p := jsLitParser{src: src, pos: openParen + 1, limit: closeParen}
+	if !p.skipWSAndComments() || p.pos >= closeParen || p.src[p.pos] != '{' {
+		return codexExecCall{}, false
+	}
+	openBrace := p.pos
+	closeBrace, ok := closeOf[openBrace]
+	if !ok || closeBrace >= closeParen {
+		return codexExecCall{}, false
+	}
+
+	p.pos = openBrace + 1
+	p.limit = closeBrace
+
+	var cmd string
+	var just string
+	hasCmd := false
+
+	for p.pos < closeBrace {
+		if !p.skipWSAndComments() {
 			break
 		}
-		at := i + rel
-		afterTools := at + len("tools")
-		// Word boundaries around "tools".
-		if at > 0 && jsWordByte(code[at-1]) {
-			i = afterTools
+		if p.pos >= closeBrace {
+			break
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
 			continue
 		}
-		if afterTools < len(code) && jsWordByte(code[afterTools]) {
-			i = afterTools
+		propStart := p.pos
+		key, ok := p.parseKey()
+		if !ok || !p.skipWSAndComments() || p.pos >= closeBrace || p.src[p.pos] != ':' {
+			p.pos = skipJSPropValue(code, propStart, closeBrace, closeOf)
 			continue
 		}
-		// Property access on another object (e.g. foo.tools) is not global tools.
-		prevIdx := prevNonSpaceByte(code, at)
-		if prevIdx >= 0 && code[prevIdx] == '.' {
-			i = afterTools
-			continue
+		p.pos++ // skip ':'
+		if !p.skipWSAndComments() || p.pos >= closeBrace {
+			break
 		}
-
-		j := skipJSBlank(code, afterTools)
-		// Object property key `{ tools: ... }` is not a reference to global tools.
-		if j < len(code) && code[j] == ':' && prevIdx >= 0 && (code[prevIdx] == '{' || code[prevIdx] == ',') {
-			i = afterTools
-			continue
+		valStart := p.pos
+		switch key {
+		case "cmd", "command":
+			if v, ok := p.parseStaticCmdOrString(); ok && p.skipWSAndComments() && (p.pos == closeBrace || p.src[p.pos] == ',') {
+				if extracted, ok := extractStaticCmdValue(v); ok && strings.TrimSpace(extracted) != "" {
+					cmd = extracted
+					hasCmd = true
+				}
+				if p.pos < closeBrace && p.src[p.pos] == ',' {
+					p.pos++
+				}
+				continue
+			}
+			p.pos = skipJSPropValue(code, valStart, closeBrace, closeOf)
+		case "justification":
+			if v, ok := p.parseStaticString(); ok && p.skipWSAndComments() && (p.pos == closeBrace || p.src[p.pos] == ',') {
+				just = v
+				if p.pos < closeBrace && p.src[p.pos] == ',' {
+					p.pos++
+				}
+				continue
+			}
+			p.pos = skipJSPropValue(code, valStart, closeBrace, closeOf)
+		default:
+			p.pos = skipJSPropValue(code, valStart, closeBrace, closeOf)
 		}
-		// Optional chaining or dot property access on tools.
-		if j >= len(code) {
-			return nil, false
-		}
-		if code[j] == '?' && j+1 < len(code) && code[j+1] == '.' {
-			j = skipJSBlank(code, j+2)
-		} else if code[j] == '.' {
-			j = skipJSBlank(code, j+1)
-		} else {
-			// Bracket access tools[...] or bare reference/aliasing (const t = tools, const { exec_command } = tools).
-			return nil, false
-		}
-
-		prop, propEnd := readJSIdent(code, j)
-		if prop == "" {
-			return nil, false
-		}
-		if !isCodexExecHelperName(prop) {
-			i = propEnd
-			continue
-		}
-
-		k := skipJSBlank(code, propEnd)
-		if k+1 < len(code) && code[k] == '?' && code[k+1] == '.' {
-			k = skipJSBlank(code, k+2)
-		}
-		if k >= len(code) || code[k] != '(' {
-			// Aliased exec helper (e.g. const fn = tools.exec_command).
-			return nil, false
-		}
-		if execCallInLoopOrFn(code, at) {
-			return nil, false
-		}
-		call, endPos, ok := parseExecCallArg(src, prop, k)
-		if !ok {
-			return nil, false
-		}
-		calls = append(calls, call)
-		i = endPos
 	}
 
-	return calls, true
+	if !hasCmd {
+		return codexExecCall{}, false
+	}
+	return codexExecCall{
+		Tool:          tool,
+		Cmd:           cmd,
+		Justification: just,
+	}, true
+}
+
+func (p *jsLitParser) parseStaticString() (string, bool) {
+	if p.pos >= p.limit {
+		return "", false
+	}
+	switch ch := p.src[p.pos]; ch {
+	case '"', '\'':
+		return p.parseQuotedString(ch)
+	case '`':
+		return p.parseTemplateLiteral()
+	default:
+		return "", false
+	}
+}
+
+func (p *jsLitParser) parseStaticCmdOrString() (any, bool) {
+	if p.pos >= p.limit {
+		return nil, false
+	}
+	switch ch := p.src[p.pos]; ch {
+	case '"', '\'':
+		return p.parseQuotedString(ch)
+	case '`':
+		return p.parseTemplateLiteral()
+	case '[':
+		return p.parseArray(0)
+	default:
+		return nil, false
+	}
+}
+
+func skipJSPropValue(code string, pos, limit int, closeOf map[int]int) int {
+	for pos < limit {
+		switch code[pos] {
+		case ',':
+			return pos + 1
+		case '(', '[', '{':
+			if c, ok := closeOf[pos]; ok && c < limit {
+				pos = c + 1
+				continue
+			}
+			return limit
+		}
+		pos++
+	}
+	return limit
 }
 
 // nextToolsExecCall finds the next tools.<execHelper>( occurrence in blanked
@@ -204,23 +597,23 @@ func nextToolsExecCall(code string, from int) (toolsAt int, prop string, callOpe
 			i = afterTools
 			continue
 		}
-		j := skipJSBlank(code, afterTools)
+		j := skipJSBlank(code, afterTools, len(code))
 		if j < len(code) && code[j] == '?' && j+1 < len(code) && code[j+1] == '.' {
-			j = skipJSBlank(code, j+2)
+			j = skipJSBlank(code, j+2, len(code))
 		} else if j < len(code) && code[j] == '.' {
-			j = skipJSBlank(code, j+1)
+			j = skipJSBlank(code, j+1, len(code))
 		} else {
 			i = afterTools
 			continue
 		}
-		p, propEnd := readJSIdent(code, j)
+		p, propEnd := readJSIdent(code, j, len(code))
 		if !isCodexExecHelperName(p) {
 			i = max(propEnd, afterTools)
 			continue
 		}
-		k := skipJSBlank(code, propEnd)
+		k := skipJSBlank(code, propEnd, len(code))
 		if k+1 < len(code) && code[k] == '?' && code[k+1] == '.' {
-			k = skipJSBlank(code, k+2)
+			k = skipJSBlank(code, k+2, len(code))
 		}
 		if k < len(code) && code[k] == '(' {
 			return at, p, k, true
@@ -228,150 +621,6 @@ func nextToolsExecCall(code string, from int) (toolsAt int, prop string, callOpe
 		i = propEnd
 	}
 	return 0, "", -1, false
-}
-
-// execCallInLoopOrFn reports whether callPos in blanked JS code sits inside a
-// loop (for/while/do) or a function/arrow body that could invoke the same call
-// site multiple times under one custom_tool_call id.
-func execCallInLoopOrFn(code string, callPos int) bool {
-	type braceKind int
-	const (
-		braceOther braceKind = iota
-		braceRepeating
-	)
-	var stack []braceKind
-	for i := 0; i < callPos; i++ {
-		switch code[i] {
-		case '{':
-			kind := braceOther
-			if isRepeatingBlockOpen(code, i) {
-				kind = braceRepeating
-			}
-			stack = append(stack, kind)
-		case '}':
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-		}
-	}
-	for _, k := range stack {
-		if k == braceRepeating {
-			return true
-		}
-	}
-	// Also catch braceless single-statement loops or arrows directly preceding
-	// the call, e.g. `for (let i = 0; i < 2; i++) await tools.exec_command(...)`
-	// or `xs.map(async () => await tools.exec_command(...))`.
-	stmtStart := 0
-	for i := callPos - 1; i >= 0; i-- {
-		if code[i] == ';' || code[i] == '{' || code[i] == '}' {
-			stmtStart = i + 1
-			break
-		}
-	}
-	prefix := code[stmtStart:callPos]
-	if strings.Contains(prefix, "=>") {
-		return true
-	}
-	for _, kw := range []string{"for", "while", "do"} {
-		if containsJSKeyword(prefix, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func isRepeatingBlockOpen(code string, braceIdx int) bool {
-	j := prevNonSpaceByte(code, braceIdx)
-	if j < 0 {
-		return false
-	}
-	// Arrow function: `(...) => {` or `x => {`
-	if j >= 1 && code[j] == '>' && code[j-1] == '=' {
-		return true
-	}
-	// `do {`
-	if kw, start := prevJSWord(code, j); kw == "do" {
-		prev := prevNonSpaceByte(code, start)
-		if prev < 0 || code[prev] != '.' {
-			return true
-		}
-	}
-	// `for (...) {`, `while (...) {`, `function [name](...) {`
-	if code[j] == ')' {
-		open := matchOpenParen(code, j)
-		if open < 0 {
-			return false
-		}
-		before := prevNonSpaceByte(code, open)
-		if before < 0 {
-			return false
-		}
-		w, wStart := prevJSWord(code, before)
-		switch w {
-		case "for", "while", "function":
-			prev := prevNonSpaceByte(code, wStart)
-			return prev < 0 || code[prev] != '.'
-		}
-		// Named function: `function foo(...) {` or `async function foo(...) {`
-		if w != "" {
-			beforeName := prevNonSpaceByte(code, wStart)
-			if beforeName >= 0 {
-				w2, w2Start := prevJSWord(code, beforeName)
-				if w2 == "function" {
-					prev := prevNonSpaceByte(code, w2Start)
-					return prev < 0 || code[prev] != '.'
-				}
-			}
-		}
-	}
-	return false
-}
-
-func matchOpenParen(code string, closeIdx int) int {
-	depth := 0
-	for i := closeIdx; i >= 0; i-- {
-		if code[i] == ')' {
-			depth++
-		} else if code[i] == '(' {
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func prevJSWord(s string, endInclusive int) (string, int) {
-	if endInclusive < 0 || !jsWordByte(s[endInclusive]) {
-		return "", endInclusive
-	}
-	start := endInclusive
-	for start > 0 && jsWordByte(s[start-1]) {
-		start--
-	}
-	return s[start : endInclusive+1], start
-}
-
-func containsJSKeyword(s, kw string) bool {
-	for off := 0; off < len(s); {
-		rel := strings.Index(s[off:], kw)
-		if rel < 0 {
-			return false
-		}
-		at := off + rel
-		end := at + len(kw)
-		off = end
-		if at > 0 && (jsWordByte(s[at-1]) || s[at-1] == '.') {
-			continue
-		}
-		if end < len(s) && jsWordByte(s[end]) {
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 func prevNonSpaceByte(s string, before int) int {
@@ -387,14 +636,18 @@ func isASCIIJSBlank(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
-func skipJSBlank(s string, i int) int {
-	for i < len(s) {
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func skipJSBlank(s string, i, limit int) int {
+	for i < limit {
 		if isASCIIJSBlank(s[i]) {
 			i++
 			continue
 		}
 		if s[i] >= 0x80 {
-			r, sz := utf8.DecodeRuneInString(s[i:])
+			r, sz := utf8.DecodeRuneInString(s[i:limit])
 			if r == '\u00a0' || r == '\u2028' || r == '\u2029' || r == '\ufeff' || unicode.IsSpace(r) {
 				i += sz
 				continue
@@ -405,17 +658,18 @@ func skipJSBlank(s string, i int) int {
 	return i
 }
 
-func readJSIdent(s string, i int) (string, int) {
-	if i >= len(s) {
+// readJSIdent reads a plain JS identifier without `\u` escapes.
+func readJSIdent(s string, i, limit int) (string, int) {
+	if i >= limit {
 		return "", i
 	}
-	r, sz := utf8.DecodeRuneInString(s[i:])
+	r, sz := utf8.DecodeRuneInString(s[i:limit])
 	if !(r == '_' || r == '$' || unicode.IsLetter(r)) {
 		return "", i
 	}
 	end := i + sz
-	for end < len(s) {
-		r, sz = utf8.DecodeRuneInString(s[end:])
+	for end < limit {
+		r, sz = utf8.DecodeRuneInString(s[end:limit])
 		if !(r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
 			break
 		}
@@ -424,147 +678,26 @@ func readJSIdent(s string, i int) (string, int) {
 	return s[i:end], end
 }
 
-// parseExecCallArg parses `({ ... })` starting at openParen in src.
-func parseExecCallArg(src, tool string, openParen int) (codexExecCall, int, bool) {
-	if openParen < 0 || openParen >= len(src) || src[openParen] != '(' {
-		return codexExecCall{}, openParen, false
-	}
-	p := jsLitParser{src: src, pos: openParen + 1}
-	if !p.skipWSAndComments() {
-		return codexExecCall{}, openParen, false
-	}
-	obj, ok := p.parseObject(0)
-	if !ok {
-		return codexExecCall{}, openParen, false
-	}
-	if !p.skipWSAndComments() {
-		return codexExecCall{}, openParen, false
-	}
-	// Allow optional ES2017 trailing comma in call arguments.
-	if p.pos < len(p.src) && p.src[p.pos] == ',' {
-		p.pos++
-		if !p.skipWSAndComments() {
-			return codexExecCall{}, openParen, false
-		}
-	}
-	if p.pos >= len(p.src) || p.src[p.pos] != ')' {
-		return codexExecCall{}, openParen, false
-	}
-	p.pos++
-
-	call, ok := codexExecCallFromObject(tool, obj)
-	if !ok {
-		return codexExecCall{}, openParen, false
-	}
-	return call, p.pos, true
-}
-
-func codexExecCallFromObject(tool string, obj map[string]any) (codexExecCall, bool) {
-	extractCmd := func(v any) (string, bool) {
-		switch x := v.(type) {
-		case string:
-			return x, true
-		case []any:
-			if len(x) == 0 {
-				return "", false
-			}
-			argv := make([]string, len(x))
-			for i, el := range x {
-				s, ok := el.(string)
-				if !ok {
-					return "", false
-				}
-				argv[i] = s
-			}
-			return shellLine(argv), true
-		default:
-			return "", false
-		}
-	}
-
-	var cmd string
-	if v, hasCmd := obj["cmd"]; hasCmd {
-		s, ok := extractCmd(v)
-		if !ok {
-			return codexExecCall{}, false
-		}
-		cmd = s
-	} else if v, hasCommand := obj["command"]; hasCommand {
-		s, ok := extractCmd(v)
-		if !ok {
-			return codexExecCall{}, false
-		}
-		cmd = s
-	} else {
-		return codexExecCall{}, false
-	}
-	cmd = clean(cmd)
-	if strings.TrimSpace(cmd) == "" {
-		return codexExecCall{}, false
-	}
-
-	optStr := func(key string) (string, bool) {
-		v, exists := obj[key]
-		if !exists || v == nil {
-			return "", true
-		}
-		s, ok := v.(string)
-		if !ok {
-			return "", false
-		}
-		return clean(s), true
-	}
-
-	just, ok := optStr("justification")
-	if !ok {
-		return codexExecCall{}, false
-	}
-	perms, ok := optStr("sandbox_permissions")
-	if !ok {
-		return codexExecCall{}, false
-	}
-	workdir, ok := optStr("workdir")
-	if !ok {
-		return codexExecCall{}, false
-	}
-	if workdir == "" {
-		if cwd, ok := optStr("cwd"); ok {
-			workdir = cwd
-		} else {
-			return codexExecCall{}, false
-		}
-	}
-
-	return codexExecCall{
-		Tool:               tool,
-		Cmd:                cmd,
-		Justification:      just,
-		SandboxPermissions: perms,
-		Workdir:            workdir,
-	}, true
-}
-
-// jsLitParser is a strict recursive-descent parser for statically-known JS
-// object/array/string/template/number/boolean/null/undefined literals.
+// jsLitParser is a strict linear recursive-descent parser for statically-known
+// JS object/array/string/template/number/boolean/null/undefined literals.
 type jsLitParser struct {
-	src string
-	pos int
+	src   string
+	pos   int
+	limit int
 }
-
-const maxJSLitDepth = 8
 
 func (p *jsLitParser) skipWSAndComments() bool {
-	for p.pos < len(p.src) {
-		p.pos = skipJSBlank(p.src, p.pos)
-		if p.pos+1 < len(p.src) && p.src[p.pos] == '/' {
+	for p.pos < p.limit {
+		p.pos = skipJSBlank(p.src, p.pos, p.limit)
+		if p.pos+1 < p.limit && p.src[p.pos] == '/' {
 			if p.src[p.pos+1] == '/' {
 				p.pos += 2
-				for p.pos < len(p.src) {
+				for p.pos < p.limit {
 					if p.src[p.pos] == '\n' || p.src[p.pos] == '\r' {
 						p.pos++
 						break
 					}
-					if p.src[p.pos] == 0xe2 && p.pos+2 < len(p.src) && p.src[p.pos+1] == 0x80 && (p.src[p.pos+2] == 0xa8 || p.src[p.pos+2] == 0xa9) {
+					if p.src[p.pos] == 0xe2 && p.pos+2 < p.limit && p.src[p.pos+1] == 0x80 && (p.src[p.pos+2] == 0xa8 || p.src[p.pos+2] == 0xa9) {
 						p.pos += 3
 						break
 					}
@@ -575,7 +708,7 @@ func (p *jsLitParser) skipWSAndComments() bool {
 			if p.src[p.pos+1] == '*' {
 				p.pos += 2
 				closed := false
-				for p.pos+1 < len(p.src) {
+				for p.pos+1 < p.limit {
 					if p.src[p.pos] == '*' && p.src[p.pos+1] == '/' {
 						p.pos += 2
 						closed = true
@@ -595,13 +728,13 @@ func (p *jsLitParser) skipWSAndComments() bool {
 }
 
 func (p *jsLitParser) parseObject(depth int) (map[string]any, bool) {
-	if depth > maxJSLitDepth || p.pos >= len(p.src) || p.src[p.pos] != '{' {
+	if depth > maxJSLitDepth || p.pos >= p.limit || p.src[p.pos] != '{' {
 		return nil, false
 	}
 	p.pos++
 	out := make(map[string]any)
 	for {
-		if !p.skipWSAndComments() || p.pos >= len(p.src) {
+		if !p.skipWSAndComments() || p.pos >= p.limit {
 			return nil, false
 		}
 		if p.src[p.pos] == '}' {
@@ -615,7 +748,7 @@ func (p *jsLitParser) parseObject(depth int) (map[string]any, bool) {
 		if _, dup := out[key]; dup {
 			return nil, false
 		}
-		if !p.skipWSAndComments() || p.pos >= len(p.src) || p.src[p.pos] != ':' {
+		if !p.skipWSAndComments() || p.pos >= p.limit || p.src[p.pos] != ':' {
 			return nil, false
 		}
 		p.pos++
@@ -624,7 +757,7 @@ func (p *jsLitParser) parseObject(depth int) (map[string]any, bool) {
 			return nil, false
 		}
 		out[key] = val
-		if !p.skipWSAndComments() || p.pos >= len(p.src) {
+		if !p.skipWSAndComments() || p.pos >= p.limit {
 			return nil, false
 		}
 		switch p.src[p.pos] {
@@ -640,14 +773,14 @@ func (p *jsLitParser) parseObject(depth int) (map[string]any, bool) {
 }
 
 func (p *jsLitParser) parseKey() (string, bool) {
-	if p.pos >= len(p.src) {
+	if p.pos >= p.limit {
 		return "", false
 	}
 	switch p.src[p.pos] {
 	case '"', '\'':
 		return p.parseQuotedString(p.src[p.pos])
 	default:
-		ident, end := readJSIdent(p.src, p.pos)
+		ident, end := readJSIdent(p.src, p.pos, p.limit)
 		if ident == "" {
 			return "", false
 		}
@@ -657,7 +790,7 @@ func (p *jsLitParser) parseKey() (string, bool) {
 }
 
 func (p *jsLitParser) parseValue(depth int) (any, bool) {
-	if depth > maxJSLitDepth || !p.skipWSAndComments() || p.pos >= len(p.src) {
+	if depth > maxJSLitDepth || !p.skipWSAndComments() || p.pos >= p.limit {
 		return nil, false
 	}
 	switch ch := p.src[p.pos]; {
@@ -672,7 +805,7 @@ func (p *jsLitParser) parseValue(depth int) (any, bool) {
 	case ch == '-' || ch == '+' || (ch >= '0' && ch <= '9'):
 		return p.parseNumber()
 	default:
-		ident, end := readJSIdent(p.src, p.pos)
+		ident, end := readJSIdent(p.src, p.pos, p.limit)
 		switch ident {
 		case "true":
 			p.pos = end
@@ -690,13 +823,13 @@ func (p *jsLitParser) parseValue(depth int) (any, bool) {
 }
 
 func (p *jsLitParser) parseArray(depth int) ([]any, bool) {
-	if depth > maxJSLitDepth || p.pos >= len(p.src) || p.src[p.pos] != '[' {
+	if depth > maxJSLitDepth || p.pos >= p.limit || p.src[p.pos] != '[' {
 		return nil, false
 	}
 	p.pos++
 	var out []any
 	for {
-		if !p.skipWSAndComments() || p.pos >= len(p.src) {
+		if !p.skipWSAndComments() || p.pos >= p.limit {
 			return nil, false
 		}
 		if p.src[p.pos] == ']' {
@@ -708,7 +841,7 @@ func (p *jsLitParser) parseArray(depth int) ([]any, bool) {
 			return nil, false
 		}
 		out = append(out, val)
-		if !p.skipWSAndComments() || p.pos >= len(p.src) {
+		if !p.skipWSAndComments() || p.pos >= p.limit {
 			return nil, false
 		}
 		switch p.src[p.pos] {
@@ -725,17 +858,17 @@ func (p *jsLitParser) parseArray(depth int) ([]any, bool) {
 
 func (p *jsLitParser) parseNumber() (float64, bool) {
 	start := p.pos
-	if p.pos < len(p.src) && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
+	if p.pos < p.limit && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
 		p.pos++
 	}
 	digits := 0
-	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+	for p.pos < p.limit && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 		p.pos++
 		digits++
 	}
-	if p.pos < len(p.src) && p.src[p.pos] == '.' {
+	if p.pos < p.limit && p.src[p.pos] == '.' {
 		p.pos++
-		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		for p.pos < p.limit && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
 			digits++
 		}
@@ -743,13 +876,13 @@ func (p *jsLitParser) parseNumber() (float64, bool) {
 	if digits == 0 {
 		return 0, false
 	}
-	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+	if p.pos < p.limit && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
 		p.pos++
-		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+		if p.pos < p.limit && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
 			p.pos++
 		}
 		expDigits := 0
-		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		for p.pos < p.limit && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
 			expDigits++
 		}
@@ -758,7 +891,7 @@ func (p *jsLitParser) parseNumber() (float64, bool) {
 		}
 	}
 	// Reject trailing identifier characters like `10n` (BigInt) or `0x10` or `12abc`.
-	if p.pos < len(p.src) && jsWordByte(p.src[p.pos]) {
+	if p.pos < p.limit && jsWordByte(p.src[p.pos]) {
 		return 0, false
 	}
 	v, err := strconv.ParseFloat(p.src[start:p.pos], 64)
@@ -769,12 +902,12 @@ func (p *jsLitParser) parseNumber() (float64, bool) {
 }
 
 func (p *jsLitParser) parseQuotedString(quote byte) (string, bool) {
-	if p.pos >= len(p.src) || p.src[p.pos] != quote {
+	if p.pos >= p.limit || p.src[p.pos] != quote {
 		return "", false
 	}
 	p.pos++
 	var b strings.Builder
-	for p.pos < len(p.src) {
+	for p.pos < p.limit {
 		ch := p.src[p.pos]
 		if ch == quote {
 			p.pos++
@@ -796,18 +929,18 @@ func (p *jsLitParser) parseQuotedString(quote byte) (string, bool) {
 }
 
 func (p *jsLitParser) parseTemplateLiteral() (string, bool) {
-	if p.pos >= len(p.src) || p.src[p.pos] != '`' {
+	if p.pos >= p.limit || p.src[p.pos] != '`' {
 		return "", false
 	}
 	p.pos++
 	var b strings.Builder
-	for p.pos < len(p.src) {
+	for p.pos < p.limit {
 		ch := p.src[p.pos]
 		if ch == '`' {
 			p.pos++
 			return b.String(), true
 		}
-		if ch == '$' && p.pos+1 < len(p.src) && p.src[p.pos+1] == '{' {
+		if ch == '$' && p.pos+1 < p.limit && p.src[p.pos+1] == '{' {
 			// Dynamic interpolation: cannot determine value statically.
 			return "", false
 		}
@@ -819,7 +952,7 @@ func (p *jsLitParser) parseTemplateLiteral() (string, bool) {
 		}
 		if ch == '\r' {
 			// Per ECMAScript TV normalization, CR and CRLF in template literals become LF.
-			if p.pos+1 < len(p.src) && p.src[p.pos+1] == '\n' {
+			if p.pos+1 < p.limit && p.src[p.pos+1] == '\n' {
 				p.pos += 2
 			} else {
 				p.pos++
@@ -834,11 +967,11 @@ func (p *jsLitParser) parseTemplateLiteral() (string, bool) {
 }
 
 func (p *jsLitParser) parseEscape(b *strings.Builder) bool {
-	if p.pos >= len(p.src) || p.src[p.pos] != '\\' {
+	if p.pos >= p.limit || p.src[p.pos] != '\\' {
 		return false
 	}
 	p.pos++
-	if p.pos >= len(p.src) {
+	if p.pos >= p.limit {
 		return false
 	}
 	ch := p.src[p.pos]
@@ -870,13 +1003,13 @@ func (p *jsLitParser) parseEscape(b *strings.Builder) bool {
 		return true
 	case '\r':
 		// Line continuation: backslash + CR or CRLF produces nothing.
-		if p.pos < len(p.src) && p.src[p.pos] == '\n' {
+		if p.pos < p.limit && p.src[p.pos] == '\n' {
 			p.pos++
 		}
 		return true
 	case '0':
 		// Strict-mode JS allows \0 only when not followed by a decimal digit.
-		if p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		if p.pos < p.limit && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			return false
 		}
 		b.WriteByte(0)
@@ -885,7 +1018,7 @@ func (p *jsLitParser) parseEscape(b *strings.Builder) bool {
 		// Legacy octal or invalid numeric escape in strict mode.
 		return false
 	case 'x':
-		if p.pos+2 > len(p.src) {
+		if p.pos+2 > p.limit {
 			return false
 		}
 		v, err := strconv.ParseUint(p.src[p.pos:p.pos+2], 16, 8)
@@ -904,13 +1037,13 @@ func (p *jsLitParser) parseEscape(b *strings.Builder) bool {
 		return true
 	default:
 		// U+2028 / U+2029 line continuation.
-		if ch == 0xe2 && p.pos+1 < len(p.src) && p.src[p.pos] == 0x80 && (p.src[p.pos+1] == 0xa8 || p.src[p.pos+1] == 0xa9) {
+		if ch == 0xe2 && p.pos+1 < p.limit && p.src[p.pos] == 0x80 && (p.src[p.pos+1] == 0xa8 || p.src[p.pos+1] == 0xa9) {
 			p.pos += 2
 			return true
 		}
 		// Standard JS single-character non-escape (e.g. `\$` in template literal).
 		if ch >= 0x80 {
-			r, sz := utf8.DecodeRuneInString(p.src[p.pos-1:])
+			r, sz := utf8.DecodeRuneInString(p.src[p.pos-1 : p.limit])
 			if r == utf8.RuneError && sz == 1 {
 				return false
 			}
@@ -924,16 +1057,16 @@ func (p *jsLitParser) parseEscape(b *strings.Builder) bool {
 }
 
 func (p *jsLitParser) parseUnicodeEscape() (rune, bool) {
-	if p.pos >= len(p.src) {
+	if p.pos >= p.limit {
 		return 0, false
 	}
 	if p.src[p.pos] == '{' {
 		p.pos++
 		start := p.pos
-		for p.pos < len(p.src) && p.src[p.pos] != '}' {
+		for p.pos < p.limit && p.pos-start < maxJSUnicodeHexDigits && isASCIIHex(p.src[p.pos]) {
 			p.pos++
 		}
-		if p.pos >= len(p.src) || p.pos == start {
+		if p.pos >= p.limit || p.pos == start || p.src[p.pos] != '}' {
 			return 0, false
 		}
 		hexStr := p.src[start:p.pos]
@@ -944,7 +1077,7 @@ func (p *jsLitParser) parseUnicodeEscape() (rune, bool) {
 		}
 		return rune(v), true
 	}
-	if p.pos+4 > len(p.src) {
+	if p.pos+4 > p.limit {
 		return 0, false
 	}
 	v, err := strconv.ParseUint(p.src[p.pos:p.pos+4], 16, 16)
@@ -957,7 +1090,7 @@ func (p *jsLitParser) parseUnicodeEscape() (rune, bool) {
 		if r < 0xd800 || r > 0xdbff {
 			return 0, false
 		}
-		if p.pos+6 > len(p.src) || p.src[p.pos] != '\\' || p.src[p.pos+1] != 'u' {
+		if p.pos+6 > p.limit || p.src[p.pos] != '\\' || p.src[p.pos+1] != 'u' {
 			return 0, false
 		}
 		v2, err2 := strconv.ParseUint(p.src[p.pos+2:p.pos+6], 16, 16)

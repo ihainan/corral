@@ -473,11 +473,12 @@ func codexOptionTruncated(label string, hasOpt1Shortcut bool) bool {
 	return false
 }
 
-// matchWrapSegmentsInCmd searches cmd for every contiguous occurrence of segs
-// where each segment's in-line characters and spacing match literally, and each
-// wrap boundary between segs[i] and segs[i+1] matches ONLY "" or a single ASCII
-// space " " in cmd (never tabs, newlines, or multiple spaces). Returns the
-// unique joined string if every match produces the exact same result, else "".
+// matchWrapSegmentsInCmd checks whether cmd starts with segs (anchored at index
+// 0 so later substrings or shell comments cannot hijack a "commands that start
+// with …" prefix rule), where each segment's in-line characters and spacing
+// match literally and each wrap boundary between segs[i] and segs[i+1] matches
+// ONLY "" or a single ASCII space " " in cmd (never tabs, newlines, or multiple
+// spaces). Returns the joined prefix on match, else "".
 func matchWrapSegmentsInCmd(segs []string, cmd string) string {
 	if len(segs) < 2 || cmd == "" {
 		return ""
@@ -487,45 +488,27 @@ func matchWrapSegmentsInCmd(segs []string, cmd string) string {
 			return ""
 		}
 	}
-	var unique string
-	found := false
 	first := segs[0]
-	for off := 0; off <= len(cmd)-len(first); {
-		idx := strings.Index(cmd[off:], first)
-		if idx < 0 {
-			break
-		}
-		start := off + idx
-		pos := start + len(first)
-		ok := true
-		for k := 1; k < len(segs); k++ {
-			next := segs[k]
-			switch {
-			case strings.HasPrefix(cmd[pos:], next):
-				pos += len(next)
-			case pos < len(cmd) && cmd[pos] == ' ' && strings.HasPrefix(cmd[pos+1:], next):
-				pos += 1 + len(next)
-			default:
-				ok = false
-			}
-			if !ok {
-				break
-			}
-		}
-		if ok {
-			cand := cmd[start:pos]
-			if !strings.ContainsAny(cand, "\r\n\t") {
-				if !found {
-					unique = cand
-					found = true
-				} else if unique != cand {
-					return ""
-				}
-			}
-		}
-		off = start + 1
+	if !strings.HasPrefix(cmd, first) {
+		return ""
 	}
-	return unique
+	pos := len(first)
+	for k := 1; k < len(segs); k++ {
+		next := segs[k]
+		switch {
+		case strings.HasPrefix(cmd[pos:], next):
+			pos += len(next)
+		case pos < len(cmd) && cmd[pos] == ' ' && strings.HasPrefix(cmd[pos+1:], next):
+			pos += 1 + len(next)
+		default:
+			return ""
+		}
+	}
+	cand := cmd[:pos]
+	if strings.ContainsAny(cand, "\r\n\t") {
+		return ""
+	}
+	return cand
 }
 
 // RefineCodexLabelWithCmd refines ONLY the display text of a Codex approval

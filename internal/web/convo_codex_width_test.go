@@ -1011,4 +1011,38 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			t.Fatalf("sent %d keys, want 0", got)
 		}
 	})
+
+	t.Run("yielded_running_output_keeps_bound_exec_id_active", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(wideScreen)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		runningOut := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a62aa6e166604ae2b64f392160999b93","output":[{"type":"input_text","text":"Script running with cell ID 7\nWall time 30.0 seconds\nOutput:\n"}]}}`
+
+		setLog(task1 + "\n" + call1 + "\n")
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "wide screen")
+		digWide, _ := r.json()["digest"].(string)
+		inst, _ := r.json()["instance_id"].(string)
+		if inst != call1ID {
+			t.Fatalf("instance_id = %q, want %q", inst, call1ID)
+		}
+
+		// Yield timer fires while user is still approving and pane resizes to 42 cols.
+		setLog(task1 + "\n" + call1 + "\n" + runningOut + "\n")
+		hd.setScreen(narrow42Screen)
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "reply must still succeed after non-terminal Script running output")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
+		}
+	})
 }

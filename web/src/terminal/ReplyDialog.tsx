@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, refineCodexChoices, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
+import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
@@ -468,8 +468,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       openNow.current = false
     }
   }, [])
-  const codexLogCmd = agent.agent === 'codex' && !!screen?.instance_id ? screen.log_command : undefined
-  const activeOpts = codexLogCmd ? refineCodexChoices(opts, codexLogCmd) : opts
+  // Display the exact screen-derived options that Go verifies and submits
+  // (never rewrite persistent-allow rules to differ from the backend target).
+  const activeOpts = opts
   const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
@@ -1267,11 +1268,9 @@ export function InlineReply({
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(cx?.scrolled || cxMenu?.scrolled)
-  const codexLogCmd =
-    target.agent === 'codex' && !!screen?.instance_id
-      ? screen.log_command || (pending?.name === 'Bash' && pending.id === screen.instance_id ? pending.detail : undefined)
-      : undefined
-  const activeOpts = codexLogCmd ? refineCodexChoices(opts, codexLogCmd) : opts
+  // Display the exact screen-derived options that Go verifies and submits
+  // (never rewrite persistent-allow rules to differ from the backend target).
+  const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })

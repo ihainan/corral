@@ -747,6 +747,7 @@ type codexPayload struct {
 	NumTurns   int             `json:"num_turns"` // (thread_rolled_back)
 	// turn_context, thread_settings_applied
 	Model             string          `json:"model"`
+	Cwd               string          `json:"cwd"`
 	ApprovalPolicy    string          `json:"approval_policy"`
 	ApprovalsReviewer string          `json:"approvals_reviewer"`
 	Effort            json.RawMessage `json:"effort"`
@@ -762,9 +763,12 @@ type codexPayload struct {
 	Git *struct {
 		Branch string `json:"branch"`
 	} `json:"git"`
-	ForkedFrom string `json:"forked_from_id"` // (session_meta: a copy's, "codex fork" — its log has only what came after)
-	CLIVersion string `json:"cli_version"`    // (session_meta: Codex CLI version, e.g. "0.172.0")
-	TurnID     string `json:"turn_id"`        // (item_completed: an imported turn's is "external-import-turn-<n>")
+	ForkedFrom      string `json:"forked_from_id"` // (session_meta: a copy's, "codex fork" — its log has only what came after)
+	CLIVersion      string `json:"cli_version"`    // (session_meta: Codex CLI version, e.g. "0.172.0")
+	TurnID          string `json:"turn_id"`        // (item_completed: an imported turn's is "external-import-turn-<n>")
+	MetaPassthrough *struct {
+		TurnID string `json:"turn_id"`
+	} `json:"internal_chat_message_metadata_passthrough"`
 	// compacted; user_message and error (older Codex)
 	Message string `json:"message"`
 	// web_search_end, view_image_tool_call, mcp_tool_call_end (older Codex)
@@ -1745,7 +1749,7 @@ func codexTools(name, src string) []*Tool {
 		detail, dcut := cut(clean(strings.Join(cmds, "\n")), maxDetail)
 		title := ""
 		if len(execCalls) == 1 && execCalls[0].Justification != "" {
-			title = clip(strings.TrimSpace(execCalls[0].Justification), maxTitle)
+			title = clip(strings.TrimSpace(clean(execCalls[0].Justification)), maxTitle)
 		}
 		out = append(out, &Tool{Name: "Bash", Title: title, Detail: detail, detailCut: dcut || len(cmds) > 1})
 	}
