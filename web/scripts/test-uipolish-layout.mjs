@@ -3322,6 +3322,25 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         })
       }
 
+      const openConvoMenuAndClick = async (pattern, label) => {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await waitFor(`Boolean(document.querySelector('.convo-bar-more'))`, `${label} more btn`)
+          await evalJson(`document.querySelector('.convo-bar-more').click()`)
+          for (let poll = 0; poll < 15; poll++) {
+            const clicked = await evalJson(`(() => {
+              const re = new RegExp(${JSON.stringify(pattern)});
+              const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => re.test(el.textContent || ''));
+              if (!item) return false;
+              item.click();
+              return true;
+            })()`)
+            if (clicked) return
+            await evalJson(`new Promise((r) => setTimeout(r, 25))`)
+          }
+        }
+        throw new Error(`failed to open convo menu and click ${label}`)
+      }
+
       const panelViewports = [
         { w: 390, h: 844, touch: true, label: '390x844', isPhone: true },
         { w: 820, h: 1180, touch: false, label: '820x1180', isPhone: false },
@@ -3335,14 +3354,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             `document.querySelector('.convo-bar-more') && document.querySelectorAll('.convo-user').length >= 1`,
             `R9-1 convo ready (${vp.label} ${theme})`,
           )
-          await evalJson(`document.querySelector('.convo-bar-more').click()`)
-          await waitFor(
-            `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /My messages|我发过的消息/.test(el.textContent || ''))`,
-            `R9-1 turns menu item (${vp.label} ${theme})`,
-          )
-          await evalJson(
-            `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /My messages|我发过的消息/.test(el.textContent || '')).click()`,
-          )
+          await openConvoMenuAndClick('My messages|我发过的消息', `R9-1 turns menu item (${vp.label} ${theme})`)
           await waitFor(
             `document.querySelector('.convo-overlay-panel.convo-turns') && document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn').length === 12`,
             `R9-1 turns panel loaded (${vp.label} ${theme})`,
@@ -3434,14 +3446,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           assert.equal(focusAfterEsc, true, `${ctx} Esc returns focus to header menu button`)
 
           // Reopen and verify click outside (on scrim) closes and returns focus
-          await evalJson(`document.querySelector('.convo-bar-more').click()`)
-          await waitFor(
-            `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /My messages|我发过的消息/.test(el.textContent || ''))`,
-            `${ctx} reopen menu`,
-          )
-          await evalJson(
-            `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /My messages|我发过的消息/.test(el.textContent || '')).click()`,
-          )
+          await openConvoMenuAndClick('My messages|我发过的消息', `${ctx} reopen menu`)
           await waitFor(`document.querySelector('.convo-overlay-panel.convo-turns')`, `${ctx} reopened turns panel`)
           await evalJson(`document.querySelector('.convo-overlay-back').click()`)
           await waitFor(`!document.querySelector('.convo-overlay-panel.convo-turns')`, `${ctx} scrim click closes panel`)
@@ -3451,15 +3456,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       }
 
       // Verify in-conversation search (ConvoSearchPanel) uses the exact same boundary & focus behavior (desktop dark, already mounted)
-      await waitFor(`document.querySelector('.convo-bar-more')`, 'R9-1 search convo ready')
-      await evalJson(`document.querySelector('.convo-bar-more').click()`)
-      await waitFor(
-        `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /Search the conversation|在对话里搜索/.test(el.textContent || ''))`,
-        'R9-1 search menu item',
-      )
-      await evalJson(
-        `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /Search the conversation|在对话里搜索/.test(el.textContent || '')).click()`,
-      )
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1 search menu item')
       await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, 'R9-1 search panel open')
       const searchMetrics = await evalJson(`(() => {
         const convo = document.querySelector('.convo');
@@ -3483,9 +3480,79 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(searchMetrics.hasHead, true, '[R9-1 search] has header row with title and close button')
       assert.equal(searchMetrics.focusInInput, true, '[R9-1 search] focuses search input on open')
       assert.equal(searchMetrics.sameRowHeights, true, '[R9-1 search] input and prev/next buttons have equal height')
-      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      await waitFor(`!document.querySelector('.convo-overlay-panel')`, '[R9-1 search] Esc closes search panel')
+
+      // R9-1b (Fix 3): Esc during IME composition (isComposing or keyCode 229) must NOT close the panel
+      await evalJson(`(() => {
+        const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+        const ev229 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        Object.defineProperty(ev229, 'keyCode', { value: 229 });
+        input.dispatchEvent(ev229);
+      })()`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      assert.equal(
+        await evalJson(`Boolean(document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)'))`),
+        true,
+        '[R9-1b IME] Esc during IME composition must not close search panel',
+      )
+
+      // R9-1c (Fix 2): Picking a search hit closes the panel first, then scrolls unobstructed & highlights
+      await evalJson(`(() => {
+        const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'Hainanese');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1c search hit rendered')
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-hit').click()`)
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1c picking search hit closes panel')
+      await waitFor(`Boolean(document.querySelector('.convo-found'))`, 'R9-1c search target highlighted after panel closes')
+      const searchPickVis = await evalJson(`(() => {
+        const sc = document.querySelector('.convo-scroll');
+        const target = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        return {
+          overlayGone: !document.querySelector('.convo-overlay-panel'),
+          inView: tr.top >= sr.top - 2 && tr.top < sr.bottom - 20,
+        };
+      })()`)
+      assert.equal(searchPickVis.overlayGone, true, '[R9-1c search] overlay closed before highlight')
+      assert.equal(searchPickVis.inView, true, '[R9-1c search] jumped target is unobstructed inside scroll viewport')
+
+      // R9-1d (Fix 2 + Fix 3): My messages IME Esc stays open, and picking an older turn closes panel & highlights target
+      await openConvoMenuAndClick('My messages|我发过的消息', 'R9-1d turns menu item')
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn').length === 12`, 'R9-1d turns loaded')
+      await evalJson(`(() => {
+        const input = document.querySelector('.convo-overlay-panel.convo-turns .convo-search-input');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+      })()`)
+      assert.equal(
+        await evalJson(`Boolean(document.querySelector('.convo-overlay-panel.convo-turns'))`),
+        true,
+        '[R9-1d IME] Esc during IME composition must not close turns panel',
+      )
+      // Click the oldest turn (last row in newest-first list)
+      await evalJson(`(() => {
+        const rows = [...document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn')];
+        rows[rows.length - 1].click();
+      })()`)
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1d picking a turn closes panel')
+      await waitFor(`Boolean(document.querySelector('.convo-found'))`, 'R9-1d turn target highlighted after close')
+      const turnPickVis = await evalJson(`(() => {
+        const sc = document.querySelector('.convo-scroll');
+        const target = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        return {
+          overlayGone: !document.querySelector('.convo-overlay-panel'),
+          inView: tr.top >= sr.top - 2 && tr.top < sr.bottom - 20,
+          text: (target.textContent || '').slice(0, 80),
+        };
+      })()`)
+      assert.equal(turnPickVis.overlayGone, true, '[R9-1d turns] overlay closed before highlight')
+      assert.equal(turnPickVis.inView, true, '[R9-1d turns] jumped older message is visible and unobstructed')
+      assert.match(turnPickVis.text, /Hainanese/, '[R9-1d turns] scrolled to the picked older message')
 
       // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
       await setViewportAndTheme(1024, 768, false, 'light')
@@ -3521,10 +3588,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
       })()`)
       await waitFor(
-        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 1`,
-        'R9-2 first 503 seen attempt sent',
+        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 2`,
+        'R9-2 first retry after 500ms backoff sent (entering 1500ms backoff window)',
       )
-      // Rapidly toggle visibility hidden -> visible 4 times within the 500ms backoff window.
+      // Rapidly toggle visibility hidden -> visible 4 times inside the 1500ms backoff window.
       await evalJson(`(async () => {
         for (let i = 0; i < 4; i++) {
           Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
@@ -3541,20 +3608,24 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       )
       assert.equal(
         duringBackoffReqs.length,
-        1,
-        `[R9-2] rapid tab switches during 500ms backoff must NOT cancel backoff or send immediately (got ${JSON.stringify(duringBackoffReqs)})`,
+        2,
+        `[R9-2] rapid tab switches during 1500ms backoff must NOT cancel backoff or send immediately (got ${JSON.stringify(duringBackoffReqs)})`,
       )
-      // Wait for the scheduled 500ms backoff to fire attempt #2 cleanly.
+      assert.ok(
+        duringBackoffReqs[1].ts - duringBackoffReqs[0].ts >= 450,
+        `[R9-2] second attempt waited for 500ms backoff (${duringBackoffReqs[1].ts - duringBackoffReqs[0].ts}ms)`,
+      )
+      // Wait for the scheduled 1500ms backoff to fire attempt #3 cleanly.
       await waitFor(
-        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 2`,
-        'R9-2 scheduled backoff fires attempt #2',
+        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 3`,
+        'R9-2 scheduled 1500ms backoff fires attempt #3',
       )
       const afterBackoffReqs = await evalJson(
         `(async () => (await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)))()`,
       )
       assert.ok(
-        afterBackoffReqs[1].ts - afterBackoffReqs[0].ts >= 400,
-        `[R9-2] second attempt waited for backoff (${afterBackoffReqs[1].ts - afterBackoffReqs[0].ts}ms)`,
+        afterBackoffReqs[2].ts - afterBackoffReqs[1].ts >= 1350,
+        `[R9-2] third attempt waited for 1500ms backoff (${afterBackoffReqs[2].ts - afterBackoffReqs[1].ts}ms)`,
       )
 
       // R9-3: Same notice in two REAL Chromium tabs -> Tab B sees & marks seen, Tab A must NOT show it
@@ -3618,6 +3689,68 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         0,
         '[R9-3] Tab A must NOT show a notice already seen in Tab B',
       )
+
+      // R9-3b (Fix 4): Partially confirmed grouped success notice rebuilds card text & drops seen IDs
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [
+              { id: 225, host_id: 1, host_name: 'filler-01', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+              { id: 226, host_id: 2, host_name: 'filler-02', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+              { id: 227, host_id: 3, host_name: 'filler-03', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+            ],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-3b 3 filler toasts occupy visible slots')
+      await evalJson(`(async () => {
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [
+              { id: 231, host_id: 11, host_name: 'prod-alpha', old_version: '0.1.9', new_version: '0.2.0', new_release: 2, success: true },
+              { id: 232, host_id: 12, host_name: 'prod-beta', old_version: '0.1.9', new_version: '0.2.0', new_release: 2, success: true },
+            ],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 4`, 'R9-3b grouped 2-host success notice queued behind 3 visible toasts')
+      // Simulate another tab showing host 1 (id 231) only via BroadcastChannel
+      await evalJson(`(() => {
+        const bc = new BroadcastChannel('corral.corrald-notices');
+        bc.postMessage({ type: 'seen', userId: 1, ids: [231] });
+        bc.close();
+      })()`)
+      await evalJson(`new Promise((r) => setTimeout(r, 80))`)
+      // Dismiss one filler toast so the rebuilt queued success notice promotes
+      await evalJson(`document.querySelector('.toasts > .toast .toast-close').click()`)
+      await waitFor(
+        `[...document.querySelectorAll('.toasts > .toast')].some((el) => /updated to 0\.2\.0|已更新到 0\.2\.0/.test(el.textContent || ''))`,
+        'R9-3b rebuilt success notice promoted',
+      )
+      const rebuiltSuccessInfo = await evalJson(`(async () => {
+        const card = [...document.querySelectorAll('.toasts > .toast')].find((el) => /updated to 0\.2\.0|已更新到 0\.2\.0/.test(el.textContent || ''));
+        const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
+        return {
+          body: (card?.querySelector('.toast-body')?.textContent || '').trim(),
+          seenIds: seen.ids,
+        };
+      })()`)
+      assert.equal(rebuiltSuccessInfo.body, 'prod-beta', `[R9-3b] partially confirmed grouped notice must rebuild to remaining host (got ${JSON.stringify(rebuiltSuccessInfo)})`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(232)`, 'R9-3b remaining id 232 marked seen')
+      const finalSeen231 = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-notices')).json()).ids)()`)
+      assert.equal(finalSeen231.includes(231), false, '[R9-3b] already-confirmed id 231 must not be re-submitted when rebuilt card shows')
 
       // R9-4: Very short window widened (1-card and 3-card cases where realH < availableH < fallbackEstimate)
       // Case A: 1 failure card at 390x141 (86px wraps > 71px in en) widened to 480x141 (1-line 66px <= 71px < 76px estimate) -> MUST appear!
@@ -3725,7 +3858,46 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         `[R9-4] 3-card availableH (${r9ThreeAt520.dbg?.availableH}) is below 3*76+16=244 fallback estimate`,
       )
 
+      // Case D (Fix 5): 3 tall wrapped long-hostname notices + 4th short fitting notice;
+      // 390x141 shows "4 notices" pill, widening 390x141 -> 480x141 reveals the 4th short card!
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await setViewport(390, 141, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+      await evalJson(`(async () => {
+        const longPrefix = 'very-long-wrapped-hostname-cluster-eu-central-production-worker-node-alpha-beta-gamma-';
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [
+              { id: 241, host_id: 21, host_name: longPrefix + '01', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+              { id: 242, host_id: 22, host_name: longPrefix + '02', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+              { id: 243, host_id: 23, host_name: longPrefix + '03', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+              { id: 244, host_id: 24, host_name: 'prod-10', old_version: '0.1.9', new_version: '0.2.0', new_release: 0, success: false },
+            ],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 4`, 'R9-4d 4 notices queued at 390x141')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
+      assert.equal(await evalJson(`document.querySelectorAll('.toasts > .toast').length`), 0, '[R9-4d] all 4 cards exceed 71px at 390x141')
+      await setViewport(480, 141, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R9-4d widening 390x141 -> 480x141 reveals fitting 4th short card')
+      const r9Fourth = await evalJson(`({
+        text: (document.querySelector('.toasts > .toast')?.textContent || '').trim(),
+        dbg: window.__corralToastDebug?.() ?? null,
+      })`)
+      assert.match(r9Fourth.text, /prod-10/, `[R9-4d] 4th short notice must appear when leading 3 cannot fit (got ${JSON.stringify(r9Fourth)})`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(244)`, 'R9-4d promoted 4th notice marked seen')
+
       // R9-5: Settings modal open, hash changed in address bar (/admin/settings#security -> #features -> #security)
+      // + R9-5b (Fix 1): browser Back without unsaved changes, Back with "Keep editing", and Back confirming "Discard changes"
       await evalJson(`(async () => {
         for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
         await fetch('/api/_test/clear-corrald-notices');
@@ -3733,7 +3905,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await setViewport(1440, 900, false)
       await navigateLiveApp('/admin/settings#security')
       await waitFor(
-        `document.querySelector('.dialog.settings-modal') && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal')?.textContent || '')`,
+        `document.querySelector('.dialog.settings-modal') && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
         'R9-5 /admin/settings#security opened Security subpage',
       )
       await evalJson(`(() => { location.hash = '#features'; })()`)
@@ -3746,6 +3918,59 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
         'R9-5 modal followed hashchange back to #security',
       )
+
+      // Navigate to #storage, verify clean Back returns to #security while staying in Settings
+      await evalJson(`(() => { location.hash = '#storage'; })()`)
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '') && Boolean(document.querySelector('.dialog.settings-modal .preset-chip'))`,
+        'R9-5b /admin/settings#storage loaded',
+      )
+      await evalJson(`(() => { history.back(); })()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#security' && Boolean(document.querySelector('.dialog.settings-modal')) && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'R9-5b clean Back returns to #security inside open modal',
+      )
+
+      // Go forward to #storage, edit retention days, press Back -> Keep editing -> stays on #storage with edit intact
+      await evalJson(`(() => { history.forward(); })()`)
+      await waitFor(
+        `location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal .preset-chip[aria-expanded]'))`,
+        'R9-5b forward to #storage',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal .preset-chip[aria-expanded]').click()`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal input[type="number"]'))`, 'R9-5b custom retention input opened')
+      await evalJson(`(() => {
+        const inp = document.querySelector('.dialog.settings-modal input[type="number"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, '42');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value === '42'`, 'R9-5b storage input edited')
+      await evalJson(`(() => { history.back(); })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'R9-5b Back with unsaved edits opens discard confirm')
+      // Click Keep editing (non-danger cancel button in confirm dialog)
+      await evalJson(`(() => {
+        const dlg = document.querySelector('.dialog:not(.settings-modal)');
+        const keepBtn = [...dlg.querySelectorAll('button')].find((b) => !b.classList.contains('btn-danger') && !b.classList.contains('icon-btn'));
+        keepBtn.click();
+      })()`)
+      await waitFor(`!document.querySelector('.dialog:not(.settings-modal)')`, 'R9-5b Keep editing closed confirm dialog')
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', '[R9-5b] Keep editing keeps address on /admin/settings#storage')
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', '[R9-5b] Keep editing preserves unsaved value')
+
+      // Press Back again -> confirm Discard changes -> stays in Settings modal on #security (NOT exited to /)
+      await evalJson(`(() => { history.back(); })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'R9-5b second Back opens discard confirm')
+      await evalJson(`document.querySelector('.dialog:not(.settings-modal) .btn-danger').click()`)
+      await waitFor(
+        `!document.querySelector('.dialog:not(.settings-modal)') && location.pathname === '/admin/settings' && location.hash === '#security' && Boolean(document.querySelector('.dialog.settings-modal')) && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'R9-5b confirming discard on Back stays in Settings modal on #security',
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#security', '[R9-5b] Discard on Back must NOT replace /admin/settings#security with /')
+      assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), true, '[R9-5b] Settings modal must stay open after Back discard')
+
       await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R9-5 closed settings modal')

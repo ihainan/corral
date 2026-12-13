@@ -2961,6 +2961,7 @@ function SettingsWorkbench({
   const bodyRef = useRef<HTMLDivElement>(null)
   const handledTargetNonce = useRef(targetNonce ?? 0)
   const handledCloseNonce = useRef(closeRequestNonce ?? 0)
+  const skipDirtyForTargetRef = useRef(false)
   const modalCatRef = useRef(modalCat)
   modalCatRef.current = modalCat
   const modalSubRef = useRef(modalSub)
@@ -2978,9 +2979,17 @@ function SettingsWorkbench({
   useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
   useEffect(() => {
-    return registerNavGuard((_to, proceed) => {
+    return registerNavGuard((to, proceed) => {
       if (!hasDirtyRef.current) return false
+      const targetPath = to.split(/[?#]/)[0]
+      const staysInAdminModal =
+        modal && location.pathname === '/admin/settings' && targetPath === '/admin/settings'
       setLeaveAction(() => () => {
+        if (staysInAdminModal) {
+          skipDirtyForTargetRef.current = true
+          proceed()
+          return
+        }
         if (modal) onCloseRef.current?.()
         proceed()
       })
@@ -3018,7 +3027,9 @@ function SettingsWorkbench({
       setFocusItemId(initialFocusItem ?? null)
       resetScrollTop()
     }
-    if (hasDirtyRef.current) {
+    const skipDirty = skipDirtyForTargetRef.current
+    skipDirtyForTargetRef.current = false
+    if (hasDirtyRef.current && !skipDirty) {
       setLeaveAction(() => applyTarget)
     } else {
       applyTarget()
@@ -3452,6 +3463,7 @@ function SettingsWorkbench({
             setSpeechDirty(false)
             setWebhookDirty(false)
             setSysconfDirty(false)
+            hasDirtyRef.current = false
             run()
           }}
         />

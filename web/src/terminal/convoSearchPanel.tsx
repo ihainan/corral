@@ -108,11 +108,13 @@ export function ConvoSearchPanel({
     later()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [list])
-  const go = (i: number) => {
+  const go = (i: number, closeAfter = false) => {
     if (!hits?.length) return
     const n = (i + hits.length) % hits.length
     setAt(n)
-    setGone(!onGo(hits[n], () => setGone(true)))
+    const ok = onGo(hits[n], () => setGone(true))
+    setGone(!ok)
+    if (ok && closeAfter) onClose()
   }
   // (Kept in view in the list: the one gone to.)
   const listBox = useRef<HTMLDivElement>(null)
@@ -139,7 +141,7 @@ export function ConvoSearchPanel({
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-              if (e.nativeEvent.isComposing) return
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               e.preventDefault()
               go(at < 0 ? (e.shiftKey || e.key === 'ArrowUp' ? -1 : 0) : at + (e.shiftKey || e.key === 'ArrowUp' ? -1 : 1))
             }
@@ -158,7 +160,7 @@ export function ConvoSearchPanel({
       {!!hits?.length && (
         <div className="convo-search-hits" ref={listBox}>
           {hits.map((h, i) => (
-            <button key={h.key + h.field} type="button" className={'convo-search-hit' + (i === at ? ' is-at' : '')} aria-current={i === at || undefined} onClick={() => go(i)}>
+            <button key={h.key + h.field} type="button" className={'convo-search-hit' + (i === at ? ' is-at' : '')} aria-current={i === at || undefined} onClick={() => go(i, true)}>
               <span className="convo-search-field">
                 {t(FIELD[h.field] as Parameters<typeof t>[0])}
                 {h.count > 1 ? ' ×' + h.count : ''}

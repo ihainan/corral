@@ -1702,7 +1702,17 @@ export function ConversationView({
         stuck.current = false
         did.current.glide = false
         setAway(true)
-        el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+        const elRect = el.getBoundingClientRect()
+        const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
+        let topOffset = 8
+        if (overlay) {
+          const ovRect = overlay.getBoundingClientRect()
+          if (ovRect.top < elRect.top + elRect.height / 2) {
+            const cleared = Math.round(ovRect.bottom - elRect.top) + 12
+            if (cleared > topOffset && cleared < elRect.height - 48) topOffset = cleared
+          }
+        }
+        el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
         did.current.set = el.scrollTop
         jumpedTo.current = null
         note()

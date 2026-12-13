@@ -91,6 +91,7 @@ export function ConvoOverlayPanel({
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       const box = boxRef.current
       if (!box) return
       if (hasOtherHigherModal(box)) return

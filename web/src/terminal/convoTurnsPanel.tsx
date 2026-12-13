@@ -96,7 +96,11 @@ export function ConvoTurnsPanel({
     if (key) {
       setWant(null)
       setNote('')
-      if (!onGo({ key, field: 'user' }, () => setNote(t('turns.gone')))) setNote(t('turns.gone'))
+      if (!onGo({ key, field: 'user' }, () => setNote(t('turns.gone')))) {
+        setNote(t('turns.gone'))
+        return
+      }
+      onClose()
       return
     }
     const qs = new URLSearchParams(pane ? { pane } : {})
@@ -152,7 +156,11 @@ export function ConvoTurnsPanel({
     setWant(null) // (the way back to another, if under way, called off: this one now — review520)
     const key = itemOf(listNow.current, turns ?? [], turn)
     if (key) {
-      if (!onGo({ key, field: 'user' }, () => setNote(t('turns.gone')))) setNote(t('turns.gone'))
+      if (!onGo({ key, field: 'user' }, () => setNote(t('turns.gone')))) {
+        setNote(t('turns.gone'))
+        return
+      }
+      onClose()
       return
     }
     setWant({ turn, batches: 0 })

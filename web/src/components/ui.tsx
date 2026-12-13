@@ -1113,6 +1113,56 @@ export function clipToastsToHeight<T extends { id: number }>(
   return { fitted, overflowPillCount, collapsedAllCount: 0 }
 }
 
+// Extends clipToastsToHeight across waiting queue items when leading candidates
+// cannot all fit in availableH: keeps already-fitting leading items first, then
+// promotes sticky-first FIFO waiting items that fit in the remaining height
+// (up to maxVisible) so oversized unshown items never block fitting notices.
+export function selectHeightFittedToasts<T extends { id: number; sticky?: boolean }>(
+  allItems: readonly T[],
+  baseArrival: readonly T[],
+  availableH: number,
+  getHeight: (item: T) => number,
+  focusedId?: number | null,
+  maxVisible = MAX_VISIBLE_TOASTS,
+): { fitted: T[]; overflowPillCount: number; collapsedAllCount: number; promotedWaiting: boolean } {
+  const baseClip = clipToastsToHeight(baseArrival, allItems.length, availableH, getHeight, focusedId)
+  if (
+    !Number.isFinite(availableH) ||
+    baseClip.fitted.length >= maxVisible ||
+    baseClip.fitted.length >= baseArrival.length ||
+    allItems.length <= baseArrival.length
+  ) {
+    return { ...baseClip, promotedWaiting: false }
+  }
+  const heightOf = (list: readonly T[]) =>
+    list.reduce((sum, it, idx) => sum + getHeight(it) + (idx > 0 ? TOAST_STACK_GAP : 0), 0)
+  const baseIds = new Set(baseArrival.map((x) => x.id))
+  const waiting = allItems.filter((x) => !baseIds.has(x.id))
+  const prioritized = [...waiting.filter((x) => x.sticky), ...waiting.filter((x) => !x.sticky)]
+  const chosen = [...baseClip.fitted]
+  let usedH = heightOf(chosen)
+  let promotedWaiting = false
+  for (const item of prioritized) {
+    if (chosen.length >= maxVisible) break
+    const h = getHeight(item)
+    const addH = h + (chosen.length > 0 ? TOAST_STACK_GAP : 0)
+    if (usedH + addH <= availableH) {
+      chosen.push(item)
+      usedH += addH
+      promotedWaiting = true
+    }
+  }
+  if (!promotedWaiting) {
+    return { ...baseClip, promotedWaiting: false }
+  }
+  const chosenSet = new Set(chosen.map((x) => x.id))
+  const fitted = allItems.filter((x) => chosenSet.has(x.id))
+  const hidden = Math.max(0, allItems.length - fitted.length)
+  const overflowPillCount =
+    hidden > 0 && heightOf(fitted) + TOAST_STACK_GAP + TOAST_OVERFLOW_PILL_H <= availableH ? hidden : 0
+  return { fitted, overflowPillCount, collapsedAllCount: 0, promotedWaiting: true }
+}
+
 const toastClearListeners = new Set<() => void>()
 export function onClearToasts(fn: () => void): () => void {
   toastClearListeners.add(fn)
@@ -1508,8 +1558,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     list.reduce((sum, it, idx) => sum + estimateItemH(it) + (idx > 0 ? TOAST_STACK_GAP : 0), 0)
 
   const clipped = awaitingAnchor
-    ? { fitted: [] as ToastItem[], overflowPillCount: 0, collapsedAllCount: 0 }
-    : clipToastsToHeight(baseArrival, items.length, availableH, estimateItemH, focusedToastId)
+    ? { fitted: [] as ToastItem[], overflowPillCount: 0, collapsedAllCount: 0, promotedWaiting: false }
+    : selectHeightFittedToasts(items, baseArrival, availableH, estimateItemH, focusedToastId, MAX_VISIBLE_TOASTS)
   const fittedArrival = clipped.fitted
   const overflowPillCount = clipped.overflowPillCount
   const collapsedAllCount = clipped.collapsedAllCount
@@ -1518,9 +1568,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // Any candidate clipped out by a fallback estimate after width invalidation
   // (or on first mount in a very short window) is measured via an invisible
   // off-flow probe before paint so cards that actually fit never disappear.
+  // When leading items cannot all fit and more items are waiting in the queue,
+  // probe waiting items too so a shorter later notice is never starved behind
+  // oversized never-shown cards.
+  const probeWaiting =
+    clipped.fitted.length < baseArrival.length &&
+    clipped.fitted.length < MAX_VISIBLE_TOASTS &&
+    items.length > baseArrival.length
+  const probePool = probeWaiting ? items : baseArrival
   const unmeasuredToProbe =
     hasDom && !awaitingAnchor && Number.isFinite(availableH)
-      ? baseArrival.filter((item) => {
+      ? probePool.filter((item) => {
           if (visibleIdSetForProbe.has(item.id)) return false
           const measured = itemHeightsRef.current.get(item.id)
           return !measured || measured.wKey !== layoutWKey || measured.h <= 0
@@ -1548,9 +1606,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   })
 
   // Keep prevVisibleIdsRef aligned with the unclamped visible slots so temporary
-  // keyboard height clamping does not evict or reshuffle visible items.
+  // keyboard height clamping does not evict or reshuffle visible items. When a
+  // waiting item is promoted because leading items are too tall to fit, record
+  // the promoted item so it stays visible while active instead of being evicted.
   useLayoutEffect(() => {
-    prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
+    if (clipped.promotedWaiting && fittedArrival.length > 0) {
+      const fittedIds = fittedArrival.map((x) => x.id)
+      const fittedSet = new Set(fittedIds)
+      prevVisibleIdsRef.current = [
+        ...fittedIds,
+        ...baseCandidates.map((x) => x.id).filter((id) => !fittedSet.has(id)),
+      ].slice(0, MAX_VISIBLE_TOASTS)
+    } else {
+      prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
+    }
     const root = toastsRef.current
     if (!root || typeof root.querySelectorAll !== 'function') {
       settledVisibleIdsRef.current = awaitingAnchor ? null : visibleIdsKey
