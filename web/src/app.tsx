@@ -722,7 +722,13 @@ function UpdateNotice({ loaded }: { loaded: string }) {
             reloadPage()
           },
         },
-        { sticky: true, link: { label: t('app.changelog'), href: corralChangelogUrl(getLang()) } },
+        {
+          sticky: true,
+          link: {
+            label: () => t('app.changelog'),
+            href: () => corralChangelogUrl(getLang()),
+          },
+        },
       )
     }
     showToastRef.current = showUpdateToast

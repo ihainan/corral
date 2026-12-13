@@ -26,15 +26,14 @@ tmp_en="$(mktemp)"
 tmp_zh="$(mktemp)"
 trap 'rm -f "$tmp_en" "$tmp_zh"' EXIT
 
-# The section of each changelog for this version: from its heading to the next one
-# (excluding trailing Markdown reference-link definitions such as `[0.1.0]: https://...`).
-awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## / && !/^\[[^]]+\]: /' "$en_changelog" > "$tmp_en"
+# The section of each changelog for this version: from its heading to the next one.
+awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## /' "$en_changelog" > "$tmp_en"
 grep -q '[^[:space:]]' "$tmp_en" || {
   echo "$en_changelog has no notes for $v" >&2
   exit 1
 }
 
-awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## / && !/^\[[^]]+\]: /' "$zh_changelog" > "$tmp_zh"
+awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## /' "$zh_changelog" > "$tmp_zh"
 grep -q '[^[:space:]]' "$tmp_zh" || {
   echo "$zh_changelog has no notes for $v" >&2
   exit 1
@@ -48,6 +47,15 @@ grep -q '[^[:space:]]' "$tmp_zh" || {
 
 # Links in CHANGELOG.md and CHANGELOG.zh-CN.md are relative to the repository; on the
 # release page they would resolve under /releases/tag/. Point them at the files as of this tag.
-sed -i -E "s#\]\(((docs|README|CHANGELOG\.zh-CN|CHANGELOG|LICENSE|SECURITY|CONTRIBUTING)[^)]*)\)#](https://github.com/${repo}/blob/${tag}/\1)#g" "$notes_out"
+# Rewrite both inline links `[text](target)` / `[text](<target>)` and reference-link
+# definitions `[id]: target` / `[id]: <target>`, normalizing optional leading `./`.
+base_url="https://github.com/${repo}/blob/${tag}"
+rel_targets="(docs|README|CHANGELOG\.zh-CN|CHANGELOG|LICENSE|SECURITY|CONTRIBUTING)"
+sed -i -E \
+  -e "s#\]\(<(\./)?(${rel_targets}[^>]*)>([^)]*)\)#](<${base_url}/\2>\4)#g" \
+  -e "s#\]\((\./)?(${rel_targets}[^) \t]*)([ \t][^)]*)?\)#](${base_url}/\2\4)#g" \
+  -e "s#^([ \t]*\[[^]]+\]:[ \t]*)<(\./)?(${rel_targets}[^>]*)>(.*)\$#\1<${base_url}/\3>\5#" \
+  -e "s#^([ \t]*\[[^]]+\]:[ \t]*)(\./)?(${rel_targets}[^ \t]*)(.*)\$#\1${base_url}/\3\5#" \
+  "$notes_out"
 
 printf '%s\n' "$v" > "$version_out"

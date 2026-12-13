@@ -5,8 +5,35 @@ import ts from 'typescript-api'
 
 const readRel = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
-// Load real i18n module to verify both zh-CN and en close labels.
-globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+// Load real i18n module to verify both zh-CN and en close labels and cross-tab storage sync.
+const storageMap = new Map()
+globalThis.localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => {
+    storageMap.set(k, String(v))
+  },
+  removeItem: (k) => {
+    storageMap.delete(k)
+  },
+}
+const winListeners = new Map()
+const origWindow = globalThis.window
+globalThis.window = {
+  addEventListener: (type, fn) => {
+    let set = winListeners.get(type)
+    if (!set) {
+      set = new Set()
+      winListeners.set(type, set)
+    }
+    set.add(fn)
+  },
+  removeEventListener: (type, fn) => {
+    winListeners.get(type)?.delete(fn)
+  },
+  dispatchEvent: (ev) => {
+    for (const fn of [...(winListeners.get(ev.type) ?? [])]) fn(ev)
+  },
+}
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
 const docListeners = new Map()
 globalThis.document = {
@@ -40,7 +67,8 @@ function toDataUrl(tsSource, jsx = false) {
 }
 
 const i18nMod = await import(toDataUrl(readRel('../src/i18n.ts')))
-const { t, setLang } = i18nMod
+const { getLang, setLang, subscribeLang, t } = i18nMod
+const docLinksMod = await import(toDataUrl(readRel('../src/lib/docLinks.ts')))
 
 // Minimal deterministic React runtime + fake timer scheduler for executing ToastProvider directly.
 function createReactHarness() {
@@ -220,14 +248,14 @@ const transformedUi = rawUiSrc
     'const Check = () => null, ChevronLeft = () => null, ChevronRight = () => null, CircleAlert = () => null, CircleCheck = () => null, CircleHelp = () => null, Copy = () => null, Info = () => null, TriangleAlert = () => null, X = () => null;\n',
   )
   .replace(/^import \{ errorText \} from '\.\.\/api'\r?\n/m, 'const errorText = (e) => String(e);\n')
-  .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const { t } = globalThis.__stI18n;\n')
+  .replace(/^import \{ subscribeLang, t \} from '\.\.\/i18n'\r?\n/m, 'const { subscribeLang, t } = globalThis.__stI18n;\n')
   .replace(/^import \{ isPlainPrimaryClick \} from '\.\.\/linkPolicy'\r?\n/m, 'const isPlainPrimaryClick = () => true;\n')
   .replace(/^import \{ refreshChromeColor \} from '\.\.\/prefs'\r?\n/m, 'const refreshChromeColor = () => {};\n')
-  .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, 'const AppLink = () => null;\n')
+  .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, "const AppLink = (props) => React.createElement('a', props, props.children);\n")
 
 const harness = createReactHarness()
 globalThis.__stReact = harness.React
-globalThis.__stI18n = { t }
+globalThis.__stI18n = { subscribeLang, t }
 
 const { ToastProvider, clearAllToasts, clipToastsToHeight } = await import(toDataUrl(transformedUi, true))
 
@@ -732,9 +760,69 @@ try {
     'sticky toasts must enable pointer events so close button is clickable even without an action',
   )
 
+  // 9. Dynamic toast link resolves changelog URL & label from live language,
+  //    including cross-tab language switches via localStorage `storage` events.
+  {
+    setLang('en')
+    let langNotifications = 0
+    const unsub = subscribeLang(() => {
+      langNotifications++
+    })
+    toast(
+      t('app.updated'),
+      false,
+      { label: t('app.reload'), run: () => {} },
+      {
+        sticky: true,
+        link: {
+          label: () => t('app.changelog'),
+          href: () => docLinksMod.corralChangelogUrl(getLang()),
+        },
+      },
+    )
+    toasts = renderToasts()
+    assert.equal(toasts.length, 1)
+    let links = findAll(toasts[0], (n) => n.props?.className === 'toast-link')
+    assert.equal(links.length, 1, 'update toast must render changelog link')
+    assert.equal(links[0].props.href, docLinksMod.CORRAL_CHANGELOG_URL)
+    assert.equal(textOf(links[0]), 'Changelog')
+
+    // Simulate another tab changing the UI language to zh-CN.
+    localStorage.setItem('corral.lang', 'zh-CN')
+    window.dispatchEvent({ type: 'storage', key: 'corral.lang' })
+    assert.equal(getLang(), 'zh-CN')
+    assert.equal(langNotifications, 1, 'cross-tab storage event must notify language subscribers')
+    toasts = renderToasts()
+    links = findAll(toasts[0], (n) => n.props?.className === 'toast-link')
+    assert.equal(links[0].props.href, docLinksMod.CORRAL_CHANGELOG_ZH_URL)
+    assert.equal(textOf(links[0]), '更新日志')
+
+    // Simulate switching back to English from another tab.
+    localStorage.setItem('corral.lang', 'en')
+    window.dispatchEvent({ type: 'storage', key: 'corral.lang' })
+    assert.equal(getLang(), 'en')
+    assert.equal(langNotifications, 2)
+    toasts = renderToasts()
+    links = findAll(toasts[0], (n) => n.props?.className === 'toast-link')
+    assert.equal(links[0].props.href, docLinksMod.CORRAL_CHANGELOG_URL)
+    assert.equal(textOf(links[0]), 'Changelog')
+
+    // Same-tab setLang switch also updates the existing toast link.
+    setLang('zh-CN')
+    toasts = renderToasts()
+    links = findAll(toasts[0], (n) => n.props?.className === 'toast-link')
+    assert.equal(links[0].props.href, docLinksMod.CORRAL_CHANGELOG_ZH_URL)
+    assert.equal(textOf(links[0]), '更新日志')
+
+    unsub()
+    clearAllToasts()
+    assert.equal(renderToasts().length, 0)
+  }
+
   harness.unmount()
   console.log('sticky toast: all tests passed')
 } finally {
+  globalThis.window = origWindow
   delete globalThis.__corralToastHold
   Date.now = origDateNow
   globalThis.setTimeout = origSetTimeout

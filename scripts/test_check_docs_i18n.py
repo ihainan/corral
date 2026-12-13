@@ -203,21 +203,19 @@ class CheckDocsI18nTest(unittest.TestCase):
                 errs,
             )
 
-    def test_changelog_stale_hash_detected_and_update_hash_fixes(self) -> None:
+    def test_changelog_stale_hash_and_missing_translation_fails_even_after_update_hash(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.make_valid_repo(root)
-            write(
-                root / "CHANGELOG.md",
-                (
-                    "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
-                    "# Changelog\n\n"
-                    "## [Unreleased]\n\n"
-                    "### Added\n\n"
-                    "- Something.\n"
-                    "- Another entry.\n"
-                ),
+            en_updated = (
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [Unreleased]\n\n"
+                "### Added\n\n"
+                "- Something.\n"
+                "- Another entry.\n"
             )
+            write(root / "CHANGELOG.md", en_updated)
             errs = mod.run_checks(root)
             self.assertTrue(
                 any(
@@ -227,15 +225,118 @@ class CheckDocsI18nTest(unittest.TestCase):
                 errs,
             )
 
+            # Only bumping the hash without adding the Chinese entry MUST still fail.
             rc = mod.update_hash(root, ["CHANGELOG.zh-CN.md"])
             self.assertEqual(rc, 0)
+            errs_after_hash_only = mod.run_checks(root)
+            self.assertTrue(
+                any("Unreleased" in e and "2" in e and "1" in e for e in errs_after_hash_only),
+                errs_after_hash_only,
+            )
+
+            # Translating the missing entry and updating the hash makes the check pass.
+            zh_updated = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_updated)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [未发布]\n\n"
+                "### 新增\n\n"
+                "- 某项改动。\n"
+                "- 另一项改动。\n"
+            )
+            write(root / "CHANGELOG.zh-CN.md", zh_updated)
+            self.assertEqual(mod.run_checks(root), [])
+
+    def test_changelog_headings_only_zh_section_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cl = (
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [0.5.0] - 2026-12-20\n\n"
+                "### Added\n\n"
+                "- Feature A.\n"
+                "  - Detail A1.\n"
+            )
+            zh_cl = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_cl)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.5.0] - 2026-12-20\n\n"
+                "### 新增\n"
+            )
+            write(root / "CHANGELOG.md", en_cl)
+            write(root / "CHANGELOG.zh-CN.md", zh_cl)
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any("0.5.0" in e and "一级列表项" in e and "1" in e and "0" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("0.5.0" in e and "嵌套列表项" in e and "1" in e and "0" in e for e in errs),
+                errs,
+            )
+
+    def test_changelog_missing_version_in_zh_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cl = (
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [0.5.0] - 2026-12-20\n\n"
+                "### Added\n\n"
+                "- Feature A.\n\n"
+                "## [0.4.0] - 2026-12-09\n\n"
+                "### Added\n\n"
+                "- Feature B.\n"
+            )
+            zh_cl = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_cl)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.4.0] - 2026-12-09\n\n"
+                "### 新增\n\n"
+                "- 功能 B。\n"
+            )
+            write(root / "CHANGELOG.md", en_cl)
+            write(root / "CHANGELOG.zh-CN.md", zh_cl)
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any("0.5.0" in e and "缺少版本" in e for e in errs),
+                errs,
+            )
+
+    def test_changelog_retired_env_var_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cl = (
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [0.1.0] - 2026-10-20\n\n"
+                "### Removed\n\n"
+                "- Removed legacy `CORRAL_RETIRED_OLD_FLAG`.\n"
+            )
+            zh_cl = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_cl)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.1.0] - 2026-10-20\n\n"
+                "### 移除\n\n"
+                "- 移除旧变量 `CORRAL_RETIRED_OLD_FLAG`。\n"
+            )
+            write(root / "CHANGELOG.md", en_cl)
+            write(root / "CHANGELOG.zh-CN.md", zh_cl)
             self.assertEqual(mod.run_checks(root), [])
 
     def test_changelog_missing_switcher_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.make_valid_repo(root)
-            write(root / "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+            en_cl = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Something.\n"
+            write(root / "CHANGELOG.md", en_cl)
             mod.update_hash(root, ["CHANGELOG.zh-CN.md"])
             errs = mod.run_checks(root)
             self.assertTrue(any("语言切换行" in e and "CHANGELOG.md" in e for e in errs), errs)
@@ -275,8 +376,14 @@ class ReleaseNotesTest(unittest.TestCase):
                 "# Changelog\n\n"
                 "## [0.5.0] - 2026-12-20\n\n"
                 "### Added\n\n"
-                "- See [Operations](docs/operations.md), [Chinese](CHANGELOG.zh-CN.md), "
-                "[README](README.md), and [External](https://example.com/x).\n\n"
+                "- See [Operations](docs/operations.md#backup), [DotSlash](./docs/hosts.md#req), "
+                "[License](<LICENSE>), [Chinese](CHANGELOG.zh-CN.md), "
+                "[README](README.md), [RefOps][ops], [RefLic][lic], [RefTab][tabref], "
+                "and [External](https://example.com/x).\n\n"
+                "[ops]: docs/operations.md#restore\n"
+                "  [lic]: <LICENSE>\n"
+                "[tabref]:\t./docs/security.md#threat\n"
+                "[ext]: https://example.com/docs/operations.md\n\n"
                 "## [0.4.1] - 2026-12-09\n\n"
                 "### Fixed\n\n"
                 "- Old item.\n",
@@ -288,8 +395,9 @@ class ReleaseNotesTest(unittest.TestCase):
                 "# 更新日志\n\n"
                 "## [0.5.0] - 2026-12-20\n\n"
                 "### 新增\n\n"
-                "- 详见[运维指南](docs/zh-CN/operations.md)、[英文日志](CHANGELOG.md)、"
-                "[中文日志](CHANGELOG.zh-CN.md#sec)与 [外链](https://example.com/y)。\n\n"
+                "- 详见[运维指南](./docs/zh-CN/operations.md#备份)、[英文日志](CHANGELOG.md)、"
+                "[中文日志](<./CHANGELOG.zh-CN.md#未发布>)、[参考][zhops]与 [外链](https://example.com/y)。\n\n"
+                "   [zhops]:\t<./docs/zh-CN/operations.md#恢复>\n\n"
                 "## [0.4.1] - 2026-12-09\n\n"
                 "### 修复\n\n"
                 "- 旧条目。\n",
@@ -310,12 +418,19 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertNotIn("旧条目。", text)
 
             base = "https://github.com/ihainan/corral/blob/v0.5.0"
-            self.assertIn(f"[Operations]({base}/docs/operations.md)", text)
+            self.assertIn(f"[Operations]({base}/docs/operations.md#backup)", text)
+            self.assertIn(f"[DotSlash]({base}/docs/hosts.md#req)", text)
+            self.assertIn(f"[License](<{base}/LICENSE>)", text)
             self.assertIn(f"[Chinese]({base}/CHANGELOG.zh-CN.md)", text)
             self.assertIn(f"[README]({base}/README.md)", text)
-            self.assertIn(f"[运维指南]({base}/docs/zh-CN/operations.md)", text)
+            self.assertIn(f"[ops]: {base}/docs/operations.md#restore", text)
+            self.assertIn(f"  [lic]: <{base}/LICENSE>", text)
+            self.assertIn(f"[tabref]:\t{base}/docs/security.md#threat", text)
+            self.assertIn("[ext]: https://example.com/docs/operations.md", text)
+            self.assertIn(f"[运维指南]({base}/docs/zh-CN/operations.md#备份)", text)
             self.assertIn(f"[英文日志]({base}/CHANGELOG.md)", text)
-            self.assertIn(f"[中文日志]({base}/CHANGELOG.zh-CN.md#sec)", text)
+            self.assertIn(f"[中文日志](<{base}/CHANGELOG.zh-CN.md#未发布>)", text)
+            self.assertIn(f"   [zhops]:\t<{base}/docs/zh-CN/operations.md#恢复>", text)
             self.assertIn("[External](https://example.com/x)", text)
             self.assertIn("[外链](https://example.com/y)", text)
 
@@ -356,7 +471,13 @@ class ReleaseNotesTest(unittest.TestCase):
                 self.assertEqual(version_path.read_text(encoding="utf-8").strip(), tag[1:])
                 text = notes_path.read_text(encoding="utf-8")
                 self.assertIn("\n---\n\n## 中文\n\n", text)
-                self.assertNotIn("[0.1.0]: https://", text)
+                if tag == "v0.1.0":
+                    # Reference-link definitions at the end of CHANGELOG* are preserved
+                    # with absolute URLs untouched.
+                    self.assertIn(
+                        "[0.1.0]: https://github.com/ihainan/corral/releases/tag/v0.1.0",
+                        text,
+                    )
                 if tag == "v0.4.0":
                     self.assertIn(
                         "https://github.com/ihainan/corral/blob/v0.4.0/docs/operations.md",

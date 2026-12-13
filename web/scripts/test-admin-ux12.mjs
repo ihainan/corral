@@ -324,8 +324,13 @@ const readmeZh = readFileSync(fileURLToPath(new URL('../../README.zh-CN.md', imp
   assert.ok(settingsSrc.includes('settings.about.hostReqs'))
   assert.ok(settingsSrc.includes('settings.about.faq'))
   assert.ok(settingsSrc.includes('settings.about.changelog'))
-  assert.ok(appSrc.includes('corralChangelogUrl(getLang())'))
-  assert.ok(appSrc.includes("t('app.changelog')"))
+  assert.ok(settingsSrc.includes('corralDocLinks(getLang())'))
+  assert.ok(
+    (settingsSrc.match(/subscribeLang\(\(\) => setLangState\(getLang\(\)\)\)/g) ?? []).length >= 2,
+    'SettingsWorkbench and SettingsPage must subscribe to cross-tab language changes',
+  )
+  assert.ok(appSrc.includes('href: () => corralChangelogUrl(getLang())'))
+  assert.ok(appSrc.includes("label: () => t('app.changelog')"))
 }
 
 console.log('test-admin-ux12: ok')
