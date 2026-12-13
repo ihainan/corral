@@ -290,6 +290,25 @@ func samePeerProgram(a, b string) bool {
 	return na != "" && nb != "" && na == nb
 }
 
+func cleanPeerPaneTitleFor(agent, paneTitle, cwd string) string {
+	if isCodexAgent(agent) {
+		thread, bare := codexTitleParts(agent, paneTitle, cwd)
+		if thread != "" {
+			return sanitizePeerLabel(thread, 120)
+		}
+		if codexTitleWaits(paneTitle) {
+			return ""
+		}
+		if bare {
+			// An unnamed thread's title is its project alone: label it with
+			// the folder name, as the raw title did before status segments
+			// were stripped.
+			return peerDirName(cwd)
+		}
+	}
+	return cleanPeerPaneTitle(paneTitle)
+}
+
 // peerTitleFromHerdr mirrors the sidebar's sidebarHerdrTitle rule in
 // web/src/terminal/peerSender.ts (used by AgentsChat.tsx's labelOf):
 //  1. A custom pane label always wins.
@@ -302,7 +321,7 @@ func peerTitleFromHerdr(wsLabel, paneLabel, paneTitle, agentName, cwd, agent str
 		return t
 	}
 	if sameWsParent {
-		if t := cleanPeerPaneTitle(paneTitle); t != "" {
+		if t := cleanPeerPaneTitleFor(agent, paneTitle, cwd); t != "" {
 			return t
 		}
 		if t := sanitizePeerLabel(agentName, 120); t != "" {
@@ -316,7 +335,7 @@ func peerTitleFromHerdr(wsLabel, paneLabel, paneTitle, agentName, cwd, agent str
 	if ws := sanitizePeerLabel(wsLabel, 120); ws != "" && ws != "~" {
 		return ws
 	}
-	if t := cleanPeerPaneTitle(paneTitle); t != "" {
+	if t := cleanPeerPaneTitleFor(agent, paneTitle, cwd); t != "" {
 		return t
 	}
 	if t := sanitizePeerLabel(agentName, 120); t != "" {
@@ -328,8 +347,8 @@ func peerTitleFromHerdr(wsLabel, paneLabel, paneTitle, agentName, cwd, agent str
 	return sanitizePeerLabel(agent, 64)
 }
 
-func peerTitleFromTmux(paneTitle, displayName, muxSession, agent string) string {
-	if t := cleanPeerPaneTitle(paneTitle); t != "" {
+func peerTitleFromTmux(paneTitle, displayName, muxSession, agent, cwd string) string {
+	if t := cleanPeerPaneTitleFor(agent, paneTitle, cwd); t != "" {
 		return t
 	}
 	if t := sanitizePeerLabel(displayName, 120); t != "" {
@@ -591,7 +610,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 		if l.tmuxActive != "" && l.tmuxPID != "" {
 			if p := pickConvoProc(l.procs, "tmux", l.tmuxActive, "", l.tmuxPID, l.tmuxTTY, ""); p != nil && p.pid > 0 && p.start > 0 {
 				info := sess.Info()
-				title := peerTitleFromTmux(l.tmuxTitle, info.DisplayName, info.MuxSession, p.agent)
+				title := peerTitleFromTmux(l.tmuxTitle, info.DisplayName, info.MuxSession, p.agent, p.cwd)
 				if title != "" {
 					slot = &livePaneSlot{
 						has: true,

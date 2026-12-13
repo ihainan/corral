@@ -254,6 +254,92 @@ function makeSession(overrides) {
   assert.ok(snap && snap.gen >= 1)
   assert.equal(snap.paneTitle, 'Approve migration')
 
+  // Codex Action Required blink between "[ ! ] ..." and "[ . ] ..." keeps
+  // herdrRowGen and currentHerdrSnapshot().paneTitle stable while preserving
+  // both thread name and project so switching "Review | proj-a" -> "Review | proj-b"
+  // still advances herdrRowGen (finding 4).
+  const makeCodexHerdr = (id, title, { threadTitle = '运行外部 touch 命令', bareTitle = false, cwd = '/home/alice/cxtest', status = 'blocked' } = {}) =>
+    makeSession({
+      id,
+      persistence: 'herdr',
+      mux_session: 'default',
+      meta: {
+        t: 'herdr',
+        session: 'default',
+        version: '0.9.5',
+        waiting: status === 'blocked' ? 1 : 0,
+        workspaces: [
+          {
+            id: 'ws-cx',
+            label: 'cxtest',
+            number: 1,
+            status,
+            focused: true,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'codex',
+                status,
+                title,
+                thread_title: threadTitle,
+                bare_title: bareTitle,
+                cwd,
+                since: 6000,
+              },
+            ],
+          },
+        ],
+      },
+    })
+  noteSessions([makeCodexHerdr('herdr-codex-blink', '[ ! ] Action Required | 运行外部 touch 命令 | cxtest')])
+  const cxSnap1 = currentHerdrSnapshot('herdr-codex-blink', 'w1:p1')
+  noteSessions([makeCodexHerdr('herdr-codex-blink', '[ . ] Action Required | 运行外部 touch 命令 | cxtest')])
+  const cxSnap2 = currentHerdrSnapshot('herdr-codex-blink', 'w1:p1')
+  assert.ok(cxSnap1 && cxSnap2)
+  assert.equal(cxSnap1.paneTitle, '运行外部 touch 命令 | cxtest')
+  assert.equal(cxSnap2.paneTitle, '运行外部 touch 命令 | cxtest')
+  assert.equal(cxSnap2.gen, cxSnap1.gen)
+
+  // Spinner segment frames also normalize to "<thread> | <project>".
+  noteSessions([makeCodexHerdr('herdr-codex-spin', '⠋ | Review | proj-a', { threadTitle: 'Review', cwd: '/home/alice/proj-a', status: 'working' })])
+  const spinSnap1 = currentHerdrSnapshot('herdr-codex-spin', 'w1:p1')
+  noteSessions([makeCodexHerdr('herdr-codex-spin', '⠙ | Review | proj-a', { threadTitle: 'Review', cwd: '/home/alice/proj-a', status: 'working' })])
+  const spinSnap2 = currentHerdrSnapshot('herdr-codex-spin', 'w1:p1')
+  assert.ok(spinSnap1 && spinSnap2)
+  assert.equal(spinSnap1.paneTitle, 'Review | proj-a')
+  assert.equal(spinSnap2.paneTitle, 'Review | proj-a')
+  assert.equal(spinSnap2.gen, spinSnap1.gen)
+
+  // Finding 4 regression: same thread name across different projects MUST bump generation.
+  noteSessions([makeCodexHerdr('herdr-codex-proj', 'Review | proj-a', { threadTitle: 'Review', cwd: '/home/alice/proj-a', status: 'idle' })])
+  const projSnapA = currentHerdrSnapshot('herdr-codex-proj', 'w1:p1')
+  noteSessions([makeCodexHerdr('herdr-codex-proj', 'Review | proj-b', { threadTitle: 'Review', cwd: '/home/alice/proj-b', status: 'idle' })])
+  const projSnapB = currentHerdrSnapshot('herdr-codex-proj', 'w1:p1')
+  assert.ok(projSnapA && projSnapB)
+  assert.equal(projSnapA.paneTitle, 'Review | proj-a')
+  assert.equal(projSnapB.paneTitle, 'Review | proj-b')
+  assert.ok(projSnapB.gen > projSnapA.gen, `expected gen to bump across projects: ${projSnapA.gen} -> ${projSnapB.gen}`)
+
+  // Unnamed Codex panes keep the project name across blink states and bump generation across projects.
+  noteSessions([makeCodexHerdr('herdr-codex-bare', '[ ! ] Action Required | proj-a', { threadTitle: '', bareTitle: true, cwd: '/home/alice/proj-a' })])
+  const bareSnap1 = currentHerdrSnapshot('herdr-codex-bare', 'w1:p1')
+  noteSessions([makeCodexHerdr('herdr-codex-bare', '[ . ] Action Required | proj-a', { threadTitle: '', bareTitle: true, cwd: '/home/alice/proj-a' })])
+  const bareSnap2 = currentHerdrSnapshot('herdr-codex-bare', 'w1:p1')
+  noteSessions([makeCodexHerdr('herdr-codex-bare', '[ . ] Action Required | proj-b', { threadTitle: '', bareTitle: true, cwd: '/home/alice/proj-b' })])
+  const bareSnap3 = currentHerdrSnapshot('herdr-codex-bare', 'w1:p1')
+  assert.ok(bareSnap1 && bareSnap2 && bareSnap3)
+  assert.equal(bareSnap1.paneTitle, 'proj-a')
+  assert.equal(bareSnap2.paneTitle, 'proj-a')
+  assert.equal(bareSnap2.gen, bareSnap1.gen)
+  assert.equal(bareSnap3.paneTitle, 'proj-b')
+  assert.ok(bareSnap3.gen > bareSnap2.gen, `expected bare gen to bump across projects: ${bareSnap2.gen} -> ${bareSnap3.gen}`)
+
+  // Plain words and extra status segments are not stripped (mirrors Go codexTitleParts).
+  noteSessions([makeCodexHerdr('herdr-codex-plain', 'Working | Review | proj-a', { threadTitle: 'Working | Review', cwd: '/home/alice/proj-a', status: 'idle' })])
+  assert.equal(currentHerdrSnapshot('herdr-codex-plain', 'w1:p1')?.paneTitle, 'Working | Review | proj-a')
+  noteSessions([makeCodexHerdr('herdr-codex-two', '[ ! ] Action Required | [ . ] Action Required | proj-a', { threadTitle: '[ . ] Action Required', cwd: '/home/alice/proj-a', status: 'blocked' })])
+  assert.equal(currentHerdrSnapshot('herdr-codex-two', 'w1:p1')?.paneTitle, '[ . ] Action Required | proj-a')
+
   // Grouping via buildAgentGroups places tmux rows in todo / working / idle correctly.
   const groups = buildAgentGroups(
     rows.map((r) => ({
