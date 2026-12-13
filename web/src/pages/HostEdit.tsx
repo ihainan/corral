@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
+import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, errorText, isActiveSessionState, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate } from '../router'
-import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
+import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
@@ -635,9 +635,7 @@ export function HostEditPage({ id }: { id?: number }) {
   return (
     <main className="page page-form">
       <div className="page-head">
-        <button type="button" className="icon-btn" onClick={requestLeave} aria-label={t('common.back')}>
-          <ChevronLeft size={20} />
-        </button>
+        <BackButton onClick={requestLeave} />
         <h1>{editing ? t('host.editTitle') : t('host.newTitle')}</h1>
       </div>
       {editing && (

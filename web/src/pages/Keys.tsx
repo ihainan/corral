@@ -47,6 +47,15 @@ export function KeysPage() {
   const importKey = () => setDialog(<ImportDialog onClose={() => setDialog(null)} onDone={load} />)
   const keyMenu = (k: KeyCred) => [
     {
+      label: t('keys.copyPublic'),
+      icon: <Copy size={16} />,
+      onSelect: () => {
+        void copyText(k.public_key).then((ok) => {
+          if (ok) toast(t('common.copied'))
+        })
+      },
+    },
+    {
       label: t('common.delete'),
       icon: <Trash2 size={16} />,
       danger: true,
@@ -119,9 +128,15 @@ export function KeysPage() {
             <div className="spacer" />
             {!(keys && keys.length === 0) && (
               <div className="keys-head-acts">
-                <button type="button" className="btn" onClick={importKey}>
+                <button
+                  type="button"
+                  className="btn keys-import-btn"
+                  onClick={importKey}
+                  aria-label={t('keys.import')}
+                  title={t('keys.import')}
+                >
                   <Import size={16} aria-hidden="true" />
-                  {t('keys.import')}
+                  <span className="keys-act-label">{t('keys.import')}</span>
                 </button>
                 <button type="button" className="btn btn-primary" onClick={generate}>
                   <Plus size={16} aria-hidden="true" />
@@ -191,6 +206,9 @@ export function KeysPage() {
                         <span className="hosts-row-body">
                           <span className="hosts-row-title">{k.name}</span>
                           <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
+                          <span className="hosts-row-meta-sub" aria-hidden="true">
+                            {relTime(k.created_at)}
+                          </span>
                         </span>
                         <span className="hosts-row-trail keys-row-trail">
                           <span className="hosts-row-meta" title={formatDateTime(k.created_at * 1000)}>

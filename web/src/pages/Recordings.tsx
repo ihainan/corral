@@ -12,7 +12,7 @@ import { holdTermMode } from '../terminal/chatSend'
 import { remeasureTerminalOnFontLoad } from '../terminal/termFont'
 import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
-import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../components/ui'
+import { Confirm, EmptyState, LoadError, Menu, isCoarse, useMedia, useToast } from '../components/ui'
 import { local } from '../storage'
 import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
 import { byDay, clockText, durationText, spanFrom, type DaySpan } from './pageText'
@@ -661,6 +661,7 @@ class Screen {
 }
 
 export function RecordingPlayerPage({ id }: { id: string }) {
+  const touchPlayer = useMedia('(pointer: coarse), (hover: none), (any-pointer: coarse) and (max-width: 759.98px)') || isCoarse()
   const [meta, setMeta] = useState<Recording | null>(null)
   const [cast, setCast] = useState<Cast | null>(null)
   const [error, setError] = useState('')
@@ -998,7 +999,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
             <button type="button" className="player-start-btn" onClick={toggle} aria-label={t('rec.play')}>
               <Play size={26} />
             </button>
-            <p className="player-note">{t(isCoarse() ? 'rec.startHintTouch' : 'rec.startHint')}</p>
+            <p className="player-note">{t(touchPlayer ? 'rec.startHintTouch' : 'rec.startHint')}</p>
           </div>
         )}
         {marker && <p className="hint player-note">{marker === 'truncated' ? t('rec.truncatedNote') : t('rec.gapsNote')}</p>}

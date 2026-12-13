@@ -76,6 +76,7 @@ const uiStubUrl = `data:text/javascript;base64,${Buffer.from(
   `const React = globalThis.__TEST_REACT__
 export const copyText = async () => true
 export const useToast = () => () => {}
+export function BackButton({ href, onClick, ...rest }) { return React.createElement(href ? 'a' : 'button', { href, onClick, ...rest }) }
 export function LoadError() { return React.createElement('div', null, 'load-error') }
 `,
 ).toString('base64')}`

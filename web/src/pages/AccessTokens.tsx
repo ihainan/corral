@@ -167,7 +167,6 @@ export function AccessTokensSubpage() {
   return (
     <section className="section" data-setting-item="accessTokens">
       <div className="tokens-head">
-        <h2>{t('tokens.title')}</h2>
         {tokens && <span className="desk-n tnum">{t('tokens.activeCount', { n: activeCount })}</span>}
         <div className="spacer" />
         <button

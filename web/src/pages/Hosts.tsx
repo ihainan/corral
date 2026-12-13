@@ -1347,6 +1347,12 @@ function HostRow(props: {
           <span className="hosts-row-sub" id={'hd-' + h.id}>
             {subtitle}
           </span>
+          {meta.text && (
+            <span className="hosts-row-meta-sub" aria-hidden="true">
+              {meta.needsAttention && <span className="hosts-attn-dot" />}
+              <span>{meta.text}</span>
+            </span>
+          )}
           {h.credential_unreadable && (
             <AppLink className="hosts-row-warn" href={`/hosts/${h.id}/edit`}>
               <TriangleAlert size={13} aria-hidden="true" />
