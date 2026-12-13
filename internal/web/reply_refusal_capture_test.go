@@ -2,13 +2,17 @@ package web
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,8 +139,9 @@ func TestRedactRefusalTextAndJSON(t *testing.T) {
 	if strings.Contains(outWrappedURL, "veryLongSecret") || strings.Contains(outWrappedURL, "Pass9988") {
 		t.Fatalf("wrapped URL password leaked fragment:\n%s", outWrappedURL)
 	}
-	if !strings.Contains(outWrappedURL, "[REDACTED]@") {
-		t.Fatalf("expected redacted URL marker:\n%s", outWrappedURL)
+	joinedWrappedURL := strings.ReplaceAll(outWrappedURL, "\n", "")
+	if !strings.Contains(joinedWrappedURL, "https://alice:[REDACTED:") || !strings.Contains(joinedWrappedURL, "]@git.example.com") {
+		t.Fatalf("expected salted redacted URL marker:\n%s", outWrappedURL)
 	}
 
 	// Continuation fragments when cols=0 (cannot rejoin by terminal width):
@@ -171,10 +176,16 @@ func TestRedactRefusalTextAndJSON(t *testing.T) {
 	if err := json.Unmarshal(gotJSON, &parsed); err != nil {
 		t.Fatalf("redacted JSON is invalid: %v (%s)", err, string(gotJSON))
 	}
+	seenPlaceholders := make(map[string]string)
 	for _, k := range []string{"password", "api_key", "Authorization", "db_credentials", "foo_token"} {
-		if parsed[k] != redactedToken {
-			t.Fatalf("sensitive JSON key %q = %#v, want %q", k, parsed[k], redactedToken)
+		sv, ok := parsed[k].(string)
+		if !ok || !isRedactedPlaceholder(sv) || !strings.HasPrefix(sv, redactedPrefix) {
+			t.Fatalf("sensitive JSON key %q = %#v, want salted redacted placeholder", k, parsed[k])
 		}
+		if prevKey, dup := seenPlaceholders[sv]; dup {
+			t.Fatalf("distinct JSON secrets %q and %q collided on placeholder %q", prevKey, k, sv)
+		}
+		seenPlaceholders[sv] = k
 	}
 	cmdStr, _ := parsed["command"].(string)
 	if strings.Contains(cmdStr, bearerTok) || strings.Contains(cmdStr, "p99") {
@@ -828,5 +839,346 @@ func TestCorraldRefusalEvidenceMetaAndSettingsDefault(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("reply_refusal_notify setting missing from GET /api/admin/settings")
+	}
+}
+
+func TestRedactReview2RegressionsAndSaltedMismatchReplay(t *testing.T) {
+	// 1. Authorization header values (including quoted comma-separated Digest)
+	// must be redacted to end of line / end of JSON string, and in HostName + notifications.
+	digestHeader := `Authorization: Digest username="dummy", realm="api", response="synthetic-digest"`
+	if out := redactRefusalText(digestHeader); strings.Contains(out, "dummy") || strings.Contains(out, "synthetic-digest") {
+		t.Fatalf("Digest Authorization header leaked: %q", out)
+	}
+	proxyDigest := `Proxy-Authorization: Digest username="proxy-user", response="synthetic-proxy-digest"`
+	if out := redactRefusalText(proxyDigest); strings.Contains(out, "proxy-user") || strings.Contains(out, "synthetic-proxy-digest") {
+		t.Fatalf("Proxy-Authorization Digest header leaked: %q", out)
+	}
+	curlDigest := `curl -H 'Authorization: Digest username="dummy", response="synthetic-digest"' https://api.example.invalid/v1`
+	outCurlDigest := redactRefusalText(curlDigest)
+	if strings.Contains(outCurlDigest, "synthetic-digest") || strings.Contains(outCurlDigest, "dummy") {
+		t.Fatalf("curl Digest header leaked: %q", outCurlDigest)
+	}
+	if !strings.Contains(outCurlDigest, "https://api.example.invalid/v1") {
+		t.Fatalf("curl Digest redaction damaged URL tail: %q", outCurlDigest)
+	}
+	rawJSONDigest := `{"cmd":"curl -H Authorization: Digest username=\"dummy\", response=\"synthetic-digest\"","cwd":"/work/ok"}`
+	outRawJSONDigest := redactRefusalText(rawJSONDigest)
+	if strings.Contains(outRawJSONDigest, "synthetic-digest") || strings.Contains(outRawJSONDigest, "dummy") {
+		t.Fatalf("raw JSON string Digest header leaked: %q", outRawJSONDigest)
+	}
+	if !strings.Contains(outRawJSONDigest, `,"cwd":"/work/ok"}`) {
+		t.Fatalf("raw JSON string Digest redaction ate past JSON string end: %q", outRawJSONDigest)
+	}
+	jsonDigest := redactRefusalJSON(json.RawMessage(`{"command":"Authorization: Digest username=\"dummy\", response=\"synthetic-digest\"","cwd":"/work/ok"}`))
+	var parsedDigest map[string]any
+	if err := json.Unmarshal(jsonDigest, &parsedDigest); err != nil {
+		t.Fatalf("redacted JSON Digest invalid: %v (%s)", err, string(jsonDigest))
+	}
+	if cmd, _ := parsedDigest["command"].(string); strings.Contains(cmd, "synthetic-digest") || strings.Contains(cmd, "dummy") {
+		t.Fatalf("JSON Digest command leaked: %q", cmd)
+	}
+	if parsedDigest["cwd"] != "/work/ok" {
+		t.Fatalf("JSON Digest altered cwd: %+v", parsedDigest)
+	}
+
+	// 2. Visible -----END ... PRIVATE KEY----- masks all contiguous base64 lines above it
+	// regardless of line count (including 1-line Ed25519 PKCS#8), while 2 unanchored
+	// base64 lines without BEGIN/END remain untouched.
+	der, err := x509.MarshalPKCS8PrivateKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	clippedPEM := strings.TrimPrefix(
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"-----BEGIN PRIVATE KEY-----\n",
+	)
+	edBody := strings.SplitN(clippedPEM, "\n", 2)[0]
+	outClippedPEM := redactRefusalText(clippedPEM)
+	if strings.Contains(outClippedPEM, edBody) || !strings.Contains(outClippedPEM, redactedPrivateKey) {
+		t.Fatalf("clipped 1-line Ed25519 PEM not redacted: %q", outClippedPEM)
+	}
+	// Wrapped Ed25519 key (second line is all 'A's) inside box borders above END.
+	wrappedClippedPEM := strings.Join([]string{
+		"│ echo before",
+		"│ " + edBody[:40],
+		"│ " + edBody[40:],
+		"│ -----END PRIVATE KEY-----",
+		"│ echo after",
+	}, "\n")
+	outWrappedPEM := redactRefusalText(wrappedClippedPEM)
+	if strings.Contains(outWrappedPEM, edBody[:40]) || strings.Contains(outWrappedPEM, edBody[40:]) {
+		t.Fatalf("boxed wrapped clipped PEM leaked: %q", outWrappedPEM)
+	}
+	if !strings.Contains(outWrappedPEM, redactedPrivateKey) || !strings.Contains(outWrappedPEM, "echo before") || !strings.Contains(outWrappedPEM, "echo after") {
+		t.Fatalf("boxed wrapped clipped PEM damaged surrounding lines: %q", outWrappedPEM)
+	}
+
+	// 3a. Soft-wrapped lines with box borders (│, ┃, |, indented Claude/Codex gutters, ANSI borders).
+	boxCases := []struct {
+		name   string
+		screen string
+		cols   int
+	}{
+		{"light_pipe", "│ " + strings.Repeat(" ", 13) + "passw\n│ ord=synthetic-wrapped", 20},
+		{"heavy_pipe", "┃ " + strings.Repeat(" ", 13) + "passw\n┃ ord=synthetic-wrapped", 20},
+		{"ascii_pipe", "| " + strings.Repeat(" ", 13) + "passw\n| ord=synthetic-wrapped", 20},
+		{"indented_box", "  │   " + strings.Repeat(" ", 9) + "passw\n  │   ord=synthetic-wrapped", 20},
+		{"ansi_pipe", "\x1b[2m│\x1b[0m " + strings.Repeat(" ", 13) + "passw\n\x1b[2m│\x1b[0m ord=synthetic-wrapped", 20},
+	}
+	for _, tc := range boxCases {
+		out := redactRefusalTextWithCols(tc.screen, tc.cols)
+		if strings.Contains(out, "synthetic-wrapped") {
+			t.Errorf("%s: boxed soft-wrap leaked secret:\n%s", tc.name, out)
+		}
+		// Re-redacting must be idempotent (export path).
+		if out2 := redactRefusalTextWithCols(out, tc.cols); out2 != out {
+			t.Errorf("%s: boxed soft-wrap redaction not idempotent:\nfirst:\n%s\nsecond:\n%s", tc.name, out, out2)
+		}
+	}
+
+	// 3b. Shell backslash-escaped spaces in unquoted assignments.
+	escLine := `export DB_PASSWORD=first\ synthetic-suffix && echo keep-me`
+	outEsc := redactRefusalText(escLine)
+	if strings.Contains(outEsc, "first") || strings.Contains(outEsc, "synthetic-suffix") {
+		t.Fatalf("escaped space assignment leaked: %q", outEsc)
+	}
+	if !strings.Contains(outEsc, "&& echo keep-me") {
+		t.Fatalf("escaped space redaction ate past unescaped whitespace: %q", outEsc)
+	}
+	// Escaped backslash followed by unescaped space must stop at the unescaped space.
+	escBackslash := `export DB_PASSWORD=foo\\ keep-after`
+	outEscBS := redactRefusalText(escBackslash)
+	if strings.Contains(outEscBS, "foo") || !strings.Contains(outEscBS, " keep-after") {
+		t.Fatalf("escaped backslash + unescaped space misparsed: %q", outEscBS)
+	}
+	// Escaped backslash followed by escaped space continues through the escaped space.
+	escBoth := `export DB_PASSWORD=foo\\\ synthetic-tail keep-after`
+	outEscBoth := redactRefusalText(escBoth)
+	if strings.Contains(outEscBoth, "synthetic-tail") || !strings.Contains(outEscBoth, " keep-after") {
+		t.Fatalf("escaped backslash + escaped space misparsed: %q", outEscBoth)
+	}
+
+	// 4. End-to-end DB persistence + notification + export with Digest HostName
+	// and exact Review #8 mismatch replay: TOKEN=synthetic-screen vs TOKEN=synthetic-log.
+	h := newHarness(t)
+	admin := h.admin()
+	var noteMu sync.Mutex
+	var notes []notify.Note
+	h.srv.replyRefusals.notifyHook = func(_ int64, note notify.Note) {
+		noteMu.Lock()
+		notes = append(notes, note)
+		noteMu.Unlock()
+	}
+
+	mismatchScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Bash command",
+		"   echo TOKEN=synthetic-screen",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+		"────────────────────────────────────────────────────────",
+	}, "\n")
+	if !h.srv.recordReplyRefusal(ReplyRefusalRecord{
+		UserID:       2,
+		HostID:       42,
+		HostName:     digestHeader,
+		Pane:         "%1",
+		Agent:        "claude",
+		AgentVersion: "2.1.346",
+		Cols:         80,
+		Rows:         24,
+		GateType:     "sem",
+		Stage:        "pre_submit",
+		Reason:       "prompt_content_mismatch",
+		ScreenText:   mismatchScreen,
+		LogExpected: &ReplyRefusalLogExpected{
+			Source:     "claude_log",
+			InstanceID: "toolu_mismatch",
+			Kind:       "tool_use",
+			Tool:       "Bash",
+			Input:      json.RawMessage(`{"command":"echo TOKEN=synthetic-log"}`),
+			Cwd:        "/work/demo",
+			Version:    "2.1.346",
+		},
+	}) {
+		t.Fatalf("recordReplyRefusal failed")
+	}
+
+	noteMu.Lock()
+	if len(notes) == 0 {
+		t.Fatalf("expected admin notification")
+	}
+	for _, n := range notes {
+		if strings.Contains(n.Title, "synthetic-digest") || strings.Contains(n.TitleZh, "synthetic-digest") || strings.Contains(n.Host, "synthetic-digest") ||
+			strings.Contains(n.Title, "dummy") || strings.Contains(n.Host, "dummy") {
+			t.Fatalf("Digest HostName leaked into notification: %+v", n)
+		}
+	}
+	noteMu.Unlock()
+
+	rows, err := h.store.ListReplyRefusals(t.Context(), store.ReplyRefusalFilter{Reason: "prompt_content_mismatch"}, 0)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListReplyRefusals = (%d, %v), want 1 row", len(rows), err)
+	}
+	if strings.Contains(rows[0].HostName, "synthetic-digest") || strings.Contains(rows[0].ScreenText, "synthetic-screen") || strings.Contains(rows[0].LogExpected, "synthetic-log") {
+		t.Fatalf("stored DB row leaked secret: host=%q screen=%q log=%q", rows[0].HostName, rows[0].ScreenText, rows[0].LogExpected)
+	}
+
+	expResp := admin.do("GET", fmt.Sprintf("/api/admin/reply-refusals/%d/export", rows[0].ID), nil)
+	mustStatus(t, expResp, http.StatusOK, "export mismatch fixture")
+	if strings.Contains(string(expResp.Body), "synthetic-screen") || strings.Contains(string(expResp.Body), "synthetic-log") || strings.Contains(string(expResp.Body), "synthetic-digest") {
+		t.Fatalf("exported fixture leaked secret: %s", string(expResp.Body))
+	}
+	var fix ReplyRefusalTestFixture
+	if err := json.Unmarshal(expResp.Body, &fix); err != nil {
+		t.Fatalf("unmarshal exported fixture: %v", err)
+	}
+	if fix.Expect != "mismatch" {
+		t.Fatalf("fix.Expect = %q, want mismatch", fix.Expect)
+	}
+	sem, ok := convo.ParseClaudePromptSemantic(fix.Screen)
+	if !ok {
+		t.Fatalf("ParseClaudePromptSemantic failed on exported fixture:\n%s", fix.Screen)
+	}
+	if convo.ClaudeToolInputMatchesPromptVersion(fix.Tool, fix.Input, fix.Cwd, fix.Version, sem) {
+		t.Fatalf("exported expect=mismatch fixture matched after redaction (TOKEN placeholders collided):\nscreen=%s\ninput=%s", fix.Screen, string(fix.Input))
+	}
+
+	// 5. Same secret within one record gets the SAME placeholder across ScreenText,
+	// PromptRegion, PromptStruct, and LogExpected; two separate records use distinct random salts.
+	sameScreen := strings.ReplaceAll(mismatchScreen, "synthetic-screen", "synthetic-same")
+	recA := normalizeAndRedactRefusal(ReplyRefusalRecord{
+		Reason:     "already_answered",
+		Cols:       80,
+		ScreenText: sameScreen,
+		LogExpected: &ReplyRefusalLogExpected{
+			Tool:    "Bash",
+			Input:   json.RawMessage(`{"command":"echo TOKEN=synthetic-same"}`),
+			Cwd:     "/work/demo",
+			Version: "2.1.346",
+		},
+	}, time.Now())
+	semSame, ok := convo.ParseClaudePromptSemantic(recA.ScreenText)
+	if !ok {
+		t.Fatalf("ParseClaudePromptSemantic failed on same-secret screen:\n%s", recA.ScreenText)
+	}
+	if !convo.ClaudeToolInputMatchesPromptVersion("Bash", recA.LogExpected.Input, "/work/demo", "2.1.346", semSame) {
+		t.Fatalf("same secret in one record did not map to identical placeholder:\nscreen=%s\ninput=%s", recA.ScreenText, string(recA.LogExpected.Input))
+	}
+	// Re-running buildReplyRefusalFixture on an already-redacted record preserves placeholders verbatim.
+	fixA := buildReplyRefusalFixture(recA)
+	if fixA.Screen != recA.ScreenText || string(fixA.Input) != string(recA.LogExpected.Input) {
+		t.Fatalf("buildReplyRefusalFixture altered already-redacted placeholders:\nbefore screen=%q\nafter  screen=%q\nbefore input=%s\nafter  input=%s",
+			recA.ScreenText, fixA.Screen, string(recA.LogExpected.Input), string(fixA.Input))
+	}
+	// A second record uses a different per-record salt.
+	recB := normalizeAndRedactRefusal(ReplyRefusalRecord{
+		Reason:     "already_answered",
+		Cols:       80,
+		ScreenText: sameScreen,
+	}, time.Now())
+	if recA.ScreenText == recB.ScreenText {
+		t.Fatalf("two separate records produced identical salted placeholders:\n%s", recA.ScreenText)
+	}
+}
+
+func TestReplyRefusalRedactionRunsInBackgroundWorker(t *testing.T) {
+	h := newHarness(t)
+	h.srv.replyRefusals.shutdown()
+
+	blockCh := make(chan struct{})
+	inWorker := make(chan struct{}, 1)
+	var redactRan atomic.Bool
+	var once sync.Once
+	h.srv.replyRefusals = replyRefusalStore{
+		queueCap:     4,
+		shutdownWait: time.Second,
+		beforeInsert: func() {
+			once.Do(func() {
+				inWorker <- struct{}{}
+				<-blockCh
+			})
+		},
+		afterRedact: func() {
+			redactRan.Store(true)
+		},
+	}
+	h.srv.startReplyRefusalWorker()
+
+	// Oversized screen (>64 KiB) with a secret near the end and mutable pointer/slice fields.
+	secret := "workerSecretToken998877"
+	bigScreen := strings.Repeat("x", replyRefusalMaxScreenBytes+128) + "\nTOKEN=" + secret
+	ps := &convo.PromptSemantic{
+		Version:    1,
+		Kind:       convo.PromptKindClaudePermission,
+		Subject:    "echo TOKEN=" + secret,
+		Options:    []convo.PromptOption{{Number: 1, Label: "Yes", Target: "Yes"}},
+		Tabs:       []convo.PromptTab{{Label: "Tab1"}},
+		CheckedSet: []int{1},
+	}
+	rawInput := json.RawMessage(`{"command":"echo TOKEN=` + secret + `"}`)
+	exp := &ReplyRefusalLogExpected{
+		Source: "claude_log",
+		Tool:   "Bash",
+		Input:  rawInput,
+	}
+
+	if !h.srv.enqueueReplyRefusal(ReplyRefusalRecord{
+		HostID:       7,
+		HostName:     `Authorization: Digest username="u", response="` + secret + `"`,
+		Agent:        "claude",
+		Reason:       "prompt_content_mismatch",
+		ScreenText:   bigScreen,
+		PromptStruct: ps,
+		LogExpected:  exp,
+	}) {
+		t.Fatalf("enqueueReplyRefusal returned false")
+	}
+
+	// Wait until worker is paused BEFORE redaction/insert and verify enqueue
+	// returned without running redaction on the request path.
+	<-inWorker
+	if redactRan.Load() {
+		t.Fatalf("redaction ran before background worker resumed (must not run on request path)")
+	}
+
+	// Mutate caller's original slices/structs concurrently to confirm enqueue
+	// cloned them safely (-race).
+	ps.Subject = "MUTATED-CALLER-SUBJECT"
+	ps.Options[0].Label = "MUTATED-OPTION"
+	ps.CheckedSet[0] = 99
+	rawInput[2] = 'X'
+
+	close(blockCh)
+	h.srv.replyRefusals.shutdown()
+
+	if !redactRan.Load() {
+		t.Fatalf("expected redaction to execute in background worker")
+	}
+	rows, err := h.store.ListReplyRefusals(t.Context(), store.ReplyRefusalFilter{HostID: 7}, 0)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListReplyRefusals = (%d, %v), want 1", len(rows), err)
+	}
+	row := rows[0]
+	if len(row.ScreenText) > replyRefusalMaxScreenBytes {
+		t.Fatalf("stored screen_text exceeded 64 KiB: %d", len(row.ScreenText))
+	}
+	for name, val := range map[string]string{
+		"host_name":     row.HostName,
+		"screen_text":   row.ScreenText,
+		"prompt_struct": row.PromptStruct,
+		"log_expected":  row.LogExpected,
+	} {
+		if strings.Contains(val, secret) {
+			t.Fatalf("stored %s leaked secret: %q", name, val)
+		}
+		if strings.Contains(val, "MUTATED") {
+			t.Fatalf("stored %s saw post-enqueue caller mutation: %q", name, val)
+		}
+	}
+	if !strings.Contains(row.LogExpected, `"command"`) {
+		t.Fatalf("stored log_expected was corrupted by caller byte mutation: %s", row.LogExpected)
 	}
 }

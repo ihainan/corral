@@ -123,6 +123,7 @@ type replyRefusalStore struct {
 	nowFn         func() time.Time                     // test hook; nil uses time.Now
 	notifyHook    func(userID int64, note notify.Note) // test hook; nil in production
 	beforeInsert  func()                               // test hook; nil in production
+	afterRedact   func()                               // test hook; nil in production
 }
 
 func (st *replyRefusalStore) now() time.Time {
@@ -387,7 +388,7 @@ func logExpectedFromPaneSend(p *proto.PaneSendLogExpected) *ReplyRefusalLogExpec
 	}
 }
 
-func redactLogExpected(exp *ReplyRefusalLogExpected) *ReplyRefusalLogExpected {
+func redactLogExpected(exp *ReplyRefusalLogExpected, r *refusalRedactor) *ReplyRefusalLogExpected {
 	if exp == nil {
 		return nil
 	}
@@ -396,10 +397,10 @@ func redactLogExpected(exp *ReplyRefusalLogExpected) *ReplyRefusalLogExpected {
 	cp.InstanceID = truncateUTF8Bytes(strings.TrimSpace(cp.InstanceID), 128)
 	cp.Kind = truncateUTF8Bytes(strings.TrimSpace(cp.Kind), 64)
 	cp.Tool = truncateUTF8Bytes(strings.TrimSpace(cp.Tool), 128)
-	cp.Cwd = truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(cp.Cwd)), 512)
+	cp.Cwd = truncateUTF8Bytes(r.redactText(strings.TrimSpace(cp.Cwd)), 512)
 	cp.Version = truncateUTF8Bytes(strings.TrimSpace(cp.Version), 64)
 	if len(cp.Input) > 0 {
-		redacted := redactRefusalJSON(cp.Input)
+		redacted := r.redactJSON(cp.Input)
 		if len(redacted) > replyRefusalMaxScreenBytes {
 			// Fall back to truncated redacted string wrapped as JSON so JSON stays valid.
 			b, _ := json.Marshal(truncateUTF8Bytes(string(redacted), replyRefusalMaxScreenBytes))
@@ -408,6 +409,51 @@ func redactLogExpected(exp *ReplyRefusalLogExpected) *ReplyRefusalLogExpected {
 		cp.Input = redacted
 	}
 	return &cp
+}
+
+func cloneReplyRefusalRecord(rec ReplyRefusalRecord) ReplyRefusalRecord {
+	if rec.PromptStruct != nil {
+		p := *rec.PromptStruct
+		p.Tabs = append([]convo.PromptTab(nil), p.Tabs...)
+		p.ReviewSummary = append([]string(nil), p.ReviewSummary...)
+		if len(p.Options) > 0 {
+			opts := make([]convo.PromptOption, len(p.Options))
+			for i, o := range p.Options {
+				o.Rows = nil
+				o.RowIndents = nil
+				opts[i] = o
+			}
+			p.Options = opts
+		} else {
+			p.Options = nil
+		}
+		p.CheckedSet = append([]int(nil), p.CheckedSet...)
+		// Drop non-serialized backing slices so the queued copy never shares
+		// mutable slices with request/cache state.
+		p.RegionText = ""
+		p.SubjectBody = ""
+		p.RawSubjectLines = nil
+		p.RawSubjectBody = ""
+		p.RawQuestion = ""
+		p.QuestionLines = nil
+		p.QuestionScreenRows = nil
+		p.RawReviewSummary = nil
+		p.ReviewEntries = nil
+		p.BoxLines = nil
+		p.SubjectScreenLines = nil
+		p.SubjectRuleRows = nil
+		rec.PromptStruct = &p
+	}
+	if rec.LogExpected != nil {
+		exp := *rec.LogExpected
+		if len(exp.Input) > 0 {
+			exp.Input = append(json.RawMessage(nil), exp.Input...)
+		} else {
+			exp.Input = nil
+		}
+		rec.LogExpected = &exp
+	}
+	return rec
 }
 
 func normalizeAndRedactRefusal(rec ReplyRefusalRecord, now time.Time) ReplyRefusalRecord {
@@ -426,21 +472,51 @@ func normalizeAndRedactRefusal(rec ReplyRefusalRecord, now time.Time) ReplyRefus
 	if rec.ParserVersion <= 0 {
 		rec.ParserVersion = convo.PromptSemanticVersion
 	}
+	if rec.ScreenText != "" && (rec.PromptStruct == nil || rec.PromptRegion == "") {
+		region, pstruct := promptRegionOnlyFromScreen([]byte(rec.ScreenText))
+		if rec.PromptStruct == nil && pstruct != nil {
+			rec.PromptStruct = pstruct
+		}
+		if rec.PromptRegion == "" && region != "" {
+			rec.PromptRegion = region
+		}
+	}
+	if rec.PromptStruct != nil && rec.PromptStruct.ScreenCols > 0 {
+		rec.Cols = rec.PromptStruct.ScreenCols
+	}
+	if rec.AgentVersion == "" && rec.LogExpected != nil && rec.LogExpected.Version != "" {
+		rec.AgentVersion = rec.LogExpected.Version
+	}
+	if rec.Agent == "" {
+		switch rec.GateType {
+		case "sem", "reply", "replycd":
+			if rec.PromptStruct != nil {
+				rec.Agent = "claude"
+			}
+		case "creply", "preply":
+			rec.Agent = "codex"
+		case "areply":
+			rec.Agent = "agy"
+		case "dreply":
+			rec.Agent = "devin"
+		}
+	}
+	r := newRefusalRedactor()
 	if rec.ScreenText != "" {
-		rec.ScreenText = truncateUTF8Bytes(redactRefusalTextWithCols(rec.ScreenText, rec.Cols), replyRefusalMaxScreenBytes)
+		rec.ScreenText = truncateUTF8Bytes(r.redactTextWithCols(rec.ScreenText, rec.Cols), replyRefusalMaxScreenBytes)
 	}
 	if rec.PromptRegion != "" {
-		rec.PromptRegion = truncateUTF8Bytes(redactRefusalTextWithCols(rec.PromptRegion, rec.Cols), replyRefusalMaxRegionByte)
+		rec.PromptRegion = truncateUTF8Bytes(r.redactTextWithCols(rec.PromptRegion, rec.Cols), replyRefusalMaxRegionByte)
 	}
-	rec.PromptStruct = boundedPromptStruct(rec.PromptStruct)
-	rec.LogExpected = redactLogExpected(rec.LogExpected)
+	rec.PromptStruct = boundedPromptStruct(rec.PromptStruct, r)
+	rec.LogExpected = redactLogExpected(rec.LogExpected, r)
 	if rec.ErrorMessage != "" {
-		rec.ErrorMessage = truncateUTF8Bytes(redactRefusalText(rec.ErrorMessage), 1024)
+		rec.ErrorMessage = truncateUTF8Bytes(r.redactText(rec.ErrorMessage), 1024)
 	}
 	rec.ErrorCode = truncateUTF8Bytes(strings.TrimSpace(rec.ErrorCode), 128)
 	rec.Agent = truncateUTF8Bytes(strings.TrimSpace(rec.Agent), 64)
 	rec.AgentVersion = truncateUTF8Bytes(strings.TrimSpace(rec.AgentVersion), 64)
-	rec.HostName = truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(rec.HostName)), 255)
+	rec.HostName = truncateUTF8Bytes(r.redactText(strings.TrimSpace(rec.HostName)), 255)
 	rec.Pane = truncateUTF8Bytes(strings.TrimSpace(rec.Pane), 128)
 	rec.ScreenSource = truncateUTF8Bytes(strings.TrimSpace(rec.ScreenSource), 32)
 	return rec
@@ -597,9 +673,9 @@ func (s *Server) permSessionCtxNoConvoLock(sess *term.Session, pane string) perm
 }
 
 // enrichReplyRefusalFromSession fills missing host metadata, cols, rows,
-// prompt_struct, prompt_region, and Codex approval expectations strictly from
-// already-obtained request/session data without acquiring convoState.mu or any
-// lock that can wait on remote operations.
+// agent hints, and Codex approval expectations strictly from already-obtained
+// request/session data without acquiring convoState.mu or running screen
+// parsing/redaction on the request path.
 func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, rec *ReplyRefusalRecord) {
 	if s == nil || rec == nil {
 		return
@@ -618,15 +694,6 @@ func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, 
 			if rec.Rows <= 0 {
 				rec.Rows = info.Rows
 			}
-		}
-	}
-	if rec.ScreenText != "" && (rec.PromptStruct == nil || rec.PromptRegion == "") {
-		region, pstruct := promptRegionOnlyFromScreen([]byte(rec.ScreenText))
-		if rec.PromptStruct == nil && pstruct != nil {
-			rec.PromptStruct = pstruct
-		}
-		if rec.PromptRegion == "" && region != "" {
-			rec.PromptRegion = region
 		}
 	}
 	if rec.PromptStruct != nil && rec.PromptStruct.ScreenCols > 0 {
@@ -675,12 +742,17 @@ func (s *Server) persistAndNotifyReplyRefusal(parentCtx context.Context, rec Rep
 	}
 	s.replyRefusals.mu.Lock()
 	beforeInsert := s.replyRefusals.beforeInsert
+	afterRedact := s.replyRefusals.afterRedact
 	s.replyRefusals.mu.Unlock()
 	if beforeInsert != nil {
 		beforeInsert()
 	}
 	if parentCtx.Err() != nil {
 		return false
+	}
+	rec = normalizeAndRedactRefusal(rec, s.replyRefusals.now())
+	if afterRedact != nil {
+		afterRedact()
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
@@ -875,26 +947,39 @@ func (s *Server) recordReplyRefusal(rec ReplyRefusalRecord) bool {
 	if s == nil || s.store == nil || s.closed.Load() {
 		return false
 	}
-	rec = normalizeAndRedactRefusal(rec, s.replyRefusals.now())
+	if rec.At.IsZero() {
+		rec.At = s.replyRefusals.now()
+	}
+	if rec.Reason == "" {
+		rec.Reason = "refused"
+	}
 	if s.perf != nil {
 		s.perf.Count("reply.refused", rec.Reason, rec.HostID)
 	}
-	return s.persistAndNotifyReplyRefusal(context.Background(), rec)
+	return s.persistAndNotifyReplyRefusal(context.Background(), cloneReplyRefusalRecord(rec))
 }
 
-// enqueueReplyRefusal sanitizes rec and submits it to the single bounded
-// background worker without blocking. Returns true only when capture is active
-// and the record was accepted into the queue; returns false when the DB store
-// is unavailable, the server is shutting down, or the queue is full (in which
-// case the dropped counter is incremented).
+// enqueueReplyRefusal copies raw refusal fields and submits rec to the single
+// bounded background worker without blocking. Normalization, redaction, and
+// truncation all execute in the background worker rather than on the HTTP
+// request path. Returns true only when capture is active and the record was
+// accepted into the queue; returns false when the DB store is unavailable, the
+// server is shutting down, or the queue is full (in which case the dropped
+// counter is incremented).
 func (s *Server) enqueueReplyRefusal(rec ReplyRefusalRecord) bool {
 	if s == nil || s.store == nil || s.closed.Load() {
 		return false
 	}
-	rec = normalizeAndRedactRefusal(rec, s.replyRefusals.now())
+	if rec.At.IsZero() {
+		rec.At = s.replyRefusals.now()
+	}
+	if rec.Reason == "" {
+		rec.Reason = "refused"
+	}
 	if s.perf != nil {
 		s.perf.Count("reply.refused", rec.Reason, rec.HostID)
 	}
+	rec = cloneReplyRefusalRecord(rec)
 	s.replyRefusals.mu.Lock()
 	if s.replyRefusals.closing || s.closed.Load() {
 		s.replyRefusals.mu.Unlock()
@@ -1321,12 +1406,12 @@ const replyRefusalMaxField = 512
 
 // boundedPromptStruct is a redacted copy of p with every text cut to
 // replyRefusalMaxField bytes and at most 16 options, tabs and review lines.
-func boundedPromptStruct(p *convo.PromptSemantic) *convo.PromptSemantic {
+func boundedPromptStruct(p *convo.PromptSemantic, r *refusalRedactor) *convo.PromptSemantic {
 	if p == nil {
 		return nil
 	}
 	cut := func(v string) string {
-		v = redactRefusalTextWithCols(v, p.ScreenCols)
+		v = r.redactTextWithCols(v, p.ScreenCols)
 		if len(v) > replyRefusalMaxField {
 			return truncateUTF8Bytes(v, replyRefusalMaxField)
 		}
