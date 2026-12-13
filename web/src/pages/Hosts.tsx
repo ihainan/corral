@@ -470,7 +470,7 @@ export function HostsPage() {
   }, [prefs.onboardingDismissed])
 
   const openHelpTarget = useCallback((cat: 'general', sub: 'shortcuts' | 'about') => {
-    if (isDesktopSettings()) openSettingsModal(cat)
+    if (isDesktopSettings()) openSettingsModal(cat, sub)
     else navigate(`/settings/${cat}/${sub}`)
   }, [])
 
@@ -1348,8 +1348,10 @@ function HostRow(props: {
             {subtitle}
           </span>
           {meta.text && (
-            <span className="hosts-row-meta-sub" aria-hidden="true">
-              {meta.needsAttention && <span className="hosts-attn-dot" />}
+            <span className="hosts-row-meta-sub">
+              {meta.needsAttention && (
+                <span className="hosts-attn-dot" role="img" aria-label={t('hosts.needsAttention')} />
+              )}
               <span>{meta.text}</span>
             </span>
           )}

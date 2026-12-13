@@ -101,7 +101,7 @@ function WindowRow({
   return (
     <div className="subs-win">
       <div className="subs-win-row">
-        <span className="subs-win-name">{label}</span>
+        <span className="subs-win-name" title={label}>{label}</span>
         <div className={'subs-bar' + toneCls} aria-hidden="true">
           <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : rawUsed}%` }} />
           {showProj && (
@@ -222,7 +222,7 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
   return (
     <div className="subs-win">
       <div className="subs-win-row">
-        <span className="subs-win-name">{t('subs.windowCredits')}</span>
+        <span className="subs-win-name" title={t('subs.windowCredits')}>{t('subs.windowCredits')}</span>
         <div className={'subs-bar' + toneCls} aria-hidden="true">
           <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : st.usedPct}%` }} />
         </div>
@@ -337,6 +337,11 @@ export function SubscriptionCard({
             )}
             {item.can_refresh && (
               <div className="subs-act">
+                {refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0 && (
+                  <span className="subs-cooldown-tag tnum" aria-hidden="true">
+                    {formatRefreshWaitButton(cooldownLeft, lang)}
+                  </span>
+                )}
                 <button
                   type="button"
                   className="icon-btn subs-refresh-btn"

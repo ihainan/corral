@@ -96,14 +96,22 @@ export function useFocusTrap<T extends HTMLElement>(
           'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
         ) ?? []),
       ].filter((el) => el.offsetParent !== null || el === document.activeElement)
-    // Fields marked data-touch-nofocus are skipped on touch screens, where
-    // focusing them would pop the keyboard over the content.
+    // Fields marked data-touch-nofocus (or dialogs marked with it on their root)
+    // skip auto-focusing text inputs on touch screens, where focusing them would
+    // pop the soft keyboard over the content.
     const skip = isCoarse() ? ':not([data-touch-nofocus])' : ''
+    const skipInputs = isCoarse() && !!root?.hasAttribute('data-touch-nofocus')
     // (Not a dialog's close in its corner: Enter there would shut it — 11-14.)
     const first =
       (pinRef.current ? root?.querySelector<HTMLElement>(pinRef.current) : null) ??
-      root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`) ??
-      focusables().find((el) => !el.classList.contains('dialog-x') && !(isCoarse() && el.hasAttribute('data-touch-nofocus')))
+      (skipInputs ? null : root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`)) ??
+      focusables().find(
+        (el) =>
+          !el.classList.contains('dialog-x') &&
+          !el.classList.contains('sm-close') &&
+          !(isCoarse() && el.hasAttribute('data-touch-nofocus')) &&
+          !(skipInputs && isTextEntry(el)),
+      )
     first?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
@@ -976,33 +984,68 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       setToastAnchor(null)
       return
     }
+    let raf = 0
+    let observedTargets: Element[] = []
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
+    const syncObserved = (next: (Element | null | undefined)[]) => {
+      if (!ro) return
+      const filtered: Element[] = []
+      for (const el of next) {
+        if (el && el.isConnected && !filtered.includes(el)) filtered.push(el)
+      }
+      if (filtered.length === observedTargets.length && filtered.every((el, idx) => el === observedTargets[idx])) return
+      ro.disconnect()
+      observedTargets = filtered
+      for (const el of filtered) ro.observe(el)
+    }
     const measure = () => {
+      const vv = window.visualViewport
+      const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const vvTop = vv && !zoomed ? Math.max(0, vv.offsetTop) : 0
+      const vvH = vv && !zoomed ? vv.height : vh
+      const vvBottom = Math.min(vh, vvTop + vvH)
+      const kbInset = Math.max(0, Math.round(vh - vvBottom))
       const root = document.documentElement
       const inTermMode = root?.classList?.contains('term-mode') ?? false
       if (!inTermMode) {
-        setToastAnchor(null)
+        syncObserved([])
+        if (kbInset > 0) {
+          const offset = kbInset + 12
+          setToastAnchor((prev) =>
+            prev?.place === 'bottom' && prev.offset === offset && prev.left === undefined
+              ? prev
+              : { place: 'bottom', offset },
+          )
+        } else {
+          setToastAnchor(null)
+        }
         return
       }
-      const vw = window.innerWidth
-      const vh = window.innerHeight
       const isVis = (el: Element | null): el is HTMLElement => {
         if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
         if (el.closest('[inert], .inactive')) return false
         const cs = getComputedStyle(el)
         if (cs.display === 'none' || cs.visibility === 'hidden') return false
         const r = el.getBoundingClientRect()
-        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh
+        return r.width > 0 && r.height > 0 && r.bottom > vvTop && r.top < vvBottom
       }
       // Inside an active conversation: anchor below every visible top bar / chat header so the
       // toast sits inside the thread and never covers .convo-bar, .agent-tabs, or the composer.
       const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
       if (convoBody) {
+        syncObserved([convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root')])
         const cbRect = convoBody.getBoundingClientRect()
-        let topBottom = Math.max(0, Math.round(cbRect.top))
+        let topBottom = Math.max(Math.round(vvTop), Math.round(cbRect.top))
         for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .agent-tabs, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
           if (!isVis(bar)) continue
           const r = bar.getBoundingClientRect()
-          if (r.top < vh * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+          if (r.top < vvTop + vvH * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
         }
         const halfMax = Math.min(560, vw - 24) / 2
         const centerX =
@@ -1016,11 +1059,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         )
         return
       }
-      // Phone agents list: anchor at the bottom above the tab bar so the top bar and filter toolbar stay clear.
+      // Phone agents list: anchor at the bottom above the tab bar and soft keyboard so the top
+      // bar, filter toolbar, and moved tab bar stay clear.
       const phoneList = [...document.querySelectorAll('.term-root:not(.inactive) .agents-phone')].find(isVis)
       if (phoneList) {
-        let bottomClear = 65
         const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+        syncObserved([phoneList, phoneList.closest('.term-root'), tabbar])
+        let bottomClear = Math.max(65, kbInset + 16)
         if (tabbar) {
           bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
         }
@@ -1034,13 +1079,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       // Active terminal pane: anchor below top terminal chrome so the bottom prompt/keybar stay clear.
       const termPane = [...document.querySelectorAll('.term-root:not(.inactive) :is(.term-host-el, .xterm)')].find(isVis)
       if (termPane) {
-        let topBottom = 0
+        syncObserved([termPane, termPane.closest('.term-root')])
+        let topBottom = Math.round(vvTop)
         for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .term-tabs, .agent-tabs)')) {
           if (!isVis(bar)) continue
           const r = bar.getBoundingClientRect()
-          if (r.top < vh * 0.35 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+          if (r.top < vvTop + vvH * 0.35 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
         }
-        const offset = Math.max(12, topBottom + 8)
+        const offset = Math.max(Math.round(vvTop) + 12, topBottom + 8)
         setToastAnchor((prev) =>
           prev?.place === 'top' && prev.offset === offset && prev.left === undefined
             ? prev
@@ -1048,32 +1094,34 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         )
         return
       }
-      // Empty workbench / fallback in term-mode: sit at bottom above status bar / tab bar.
-      let bottomClear = 16
+      // Empty workbench / fallback in term-mode: sit at bottom above status bar / tab bar / keyboard.
+      let bottomClear = Math.max(16, kbInset + 12)
       const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
       if (status) bottomClear = Math.max(bottomClear, Math.round(vh - status.getBoundingClientRect().top) + 12)
       const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
       if (tabbar && vw < 760) bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+      syncObserved([status, tabbar])
       setToastAnchor((prev) =>
         prev?.place === 'bottom' && prev.offset === bottomClear && prev.left === undefined
           ? prev
           : { place: 'bottom', offset: bottomClear },
       )
     }
-    let raf = 0
-    const schedule = () => {
-      cancelAnimationFrame(raf)
-      raf = requestAnimationFrame(measure)
-    }
     measure()
+    const vv = window.visualViewport
     window.addEventListener('resize', schedule)
     window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    vv?.addEventListener('resize', schedule)
+    vv?.addEventListener('scroll', schedule)
     const mo = new MutationObserver(schedule)
     if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
     return () => {
       cancelAnimationFrame(raf)
       window.removeEventListener('resize', schedule)
       window.removeEventListener('scroll', schedule, true)
+      vv?.removeEventListener('resize', schedule)
+      vv?.removeEventListener('scroll', schedule)
+      ro?.disconnect()
       mo.disconnect()
     }
   }, [hasNormal])
@@ -1081,6 +1129,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     if (!hasCorners || typeof window === 'undefined' || typeof document === 'undefined') {
       setCornerAnchor(null)
       return
+    }
+    let raf = 0
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
     }
     const measure = () => {
       // Keep desktop mouse top-right placement untouched; only relocate on touch devices so
@@ -1090,31 +1143,37 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         setCornerAnchor(null)
         return
       }
+      const vv = window.visualViewport
+      const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
       const vw = window.innerWidth
       const vh = window.innerHeight
+      const vvTop = vv && !zoomed ? Math.max(0, vv.offsetTop) : 0
+      const vvH = vv && !zoomed ? vv.height : vh
+      const vvBottom = Math.min(vh, vvTop + vvH)
+      const kbInset = Math.max(0, Math.round(vh - vvBottom))
       const isVis = (el: Element | null): el is HTMLElement => {
         if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
         if (el.closest('[inert], .inactive')) return false
         const cs = getComputedStyle(el)
         if (cs.display === 'none' || cs.visibility === 'hidden') return false
         const r = el.getBoundingClientRect()
-        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh
+        return r.width > 0 && r.height > 0 && r.bottom > vvTop && r.top < vvBottom
       }
       const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
       if (convoBody) {
         // Inside a conversation (phone or tablet): anchor strictly below header/tab/lineage/nudge bars.
-        let topBottom = Math.max(0, Math.round(convoBody.getBoundingClientRect().top))
+        let topBottom = Math.max(Math.round(vvTop), Math.round(convoBody.getBoundingClientRect().top))
         for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
           if (!isVis(bar)) continue
           const r = bar.getBoundingClientRect()
-          if (r.top < vh * 0.4 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+          if (r.top < vvTop + vvH * 0.4 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
         }
         setCornerAnchor((prev) => (prev?.place === 'top' && prev.offset === topBottom + 8 ? prev : { place: 'top', offset: topBottom + 8 }))
         return
       }
-      // List / Hosts / Admin / Settings pages on touch: anchor at bottom above tabbar or status bar so
-      // top headers ("添加主机", "+", search, filters) and first-row actions are never occluded.
-      let bottomClear = 12
+      // List / Hosts / Admin / Settings pages on touch: anchor at bottom above tabbar, status bar,
+      // or soft keyboard so top headers ("添加主机", "+", search, filters) stay clear.
+      let bottomClear = Math.max(12, kbInset + 12)
       const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
       if (tabbar && vw < 760) {
         bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
@@ -1125,20 +1184,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       }
       setCornerAnchor((prev) => (prev?.place === 'bottom' && prev.offset === bottomClear ? prev : { place: 'bottom', offset: bottomClear }))
     }
-    let raf = 0
-    const schedule = () => {
-      cancelAnimationFrame(raf)
-      raf = requestAnimationFrame(measure)
-    }
     measure()
+    const vv = window.visualViewport
     window.addEventListener('resize', schedule)
     window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    vv?.addEventListener('resize', schedule)
+    vv?.addEventListener('scroll', schedule)
     const mo = new MutationObserver(schedule)
     if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
     return () => {
       cancelAnimationFrame(raf)
       window.removeEventListener('resize', schedule)
       window.removeEventListener('scroll', schedule, true)
+      vv?.removeEventListener('resize', schedule)
+      vv?.removeEventListener('scroll', schedule)
       mo.disconnect()
     }
   }, [hasCorners])

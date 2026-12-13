@@ -211,15 +211,22 @@ export function CustomKeysSection() {
     }
     return keyName(k)
   }
+  const arrowAria = (k: LayoutKey): string | undefined => {
+    if (!isBuiltin(k)) return undefined
+    if (k.k === 'up') return t('keybar.arrowUp')
+    if (k.k === 'down') return t('keybar.arrowDown')
+    if (k.k === 'left') return t('keybar.arrowLeft')
+    if (k.k === 'right') return t('keybar.arrowRight')
+    return undefined
+  }
   const chip = (g: Group) => (k: LayoutKey, i: number) => {
     const on = picked?.at.group === g && picked.at.i === i
-    const isArrow = isBuiltin(k) && (k.k === 'up' || k.k === 'down' || k.k === 'left' || k.k === 'right')
     return (
       <button
         key={g + i}
         type="button"
         className={'kl-chip' + (isBuiltin(k) ? '' : ' own') + (longOf(k) || (isBuiltin(k) && k.k === 'ctrl') ? ' has-long' : '')}
-        aria-label={isArrow ? builtins[k.k].aria : undefined}
+        aria-label={arrowAria(k)}
         aria-pressed={on}
         onClick={() => setSel(on ? null : { at: { group: g, i }, key: k })}
       >

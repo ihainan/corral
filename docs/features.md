@@ -59,7 +59,7 @@ Corral recognizes existing git worktrees across both `herdr` and `tmux` sessions
   <img src="screenshots/phone-reply.png" width="260" alt="Answering a permission prompt on a phone: the command to approve, the agent's choices as buttons, and a box for writing a different answer">
 </p>
 
-- **Mobile-first workbench** — Bottom navigation for Hosts, Agents, Keys, and Settings, full conversation reading, file-change lists, reply sheets, server-side voice dictation in the composer, and notification deep-links directly to waiting agents (install via Add to Home Screen on iOS/iPadOS for Web Push).
+- **Mobile-first workbench** — Bottom navigation for Hosts, Agents, Keys, and Settings on phones, with full-page Settings on phones and the two-column Settings modal over the live workspace on tablets (`>= 820px` wide, portrait or landscape, with touch-sized controls and soft-keyboard handling); full conversation reading, file-change lists, reply sheets, server-side voice dictation in the composer, and notification deep-links directly to waiting agents (install via Add to Home Screen on iOS/iPadOS for Web Push).
 - **Touch terminal and gestures** — Soft keyboard with IME support, customizable touch key bar (Esc, Ctrl, Alt, Tab, arrows, F1–F12, custom macro sequences, long-press actions, and a Ctrl shortcut panel), two-finger swipe to switch sessions or `herdr` workspaces, pinch-to-resize font, and account-synced preferences.
 
 ## Team and Administration

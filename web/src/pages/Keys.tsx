@@ -206,7 +206,7 @@ export function KeysPage() {
                         <span className="hosts-row-body">
                           <span className="hosts-row-title">{k.name}</span>
                           <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
-                          <span className="hosts-row-meta-sub" aria-hidden="true">
+                          <span className="hosts-row-meta-sub" title={formatDateTime(k.created_at * 1000)}>
                             {relTime(k.created_at)}
                           </span>
                         </span>
@@ -354,7 +354,7 @@ function CopyKey({ text, name }: { text: string; name: string }) {
   return (
     <button
       type="button"
-      className="icon-btn hosts-row-more"
+      className="icon-btn hosts-row-more keys-row-copy"
       aria-label={label}
       title={t('keys.copyPublic')}
       onClick={async (e) => {

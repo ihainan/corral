@@ -76,7 +76,7 @@ import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
-import { BackButton, Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useMedia, useToast } from '../components/ui'
+import { BackButton, Confirm, CopyButton, Dialog, Field, LoadError, useMedia, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -104,7 +104,7 @@ import {
   type SettingsVisibility,
 } from './settingsNav'
 import { AdminSystemSettingsContent } from './AdminSystemSettings'
-import { formatVersionWithCommit, isDisplayNameTooLong } from './pageText'
+import { formatVersionInfo, isDisplayNameTooLong } from './pageText'
 import { countActiveTokens } from './tokensLogic'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
@@ -174,12 +174,13 @@ import { SubscriptionsSection } from './Subscriptions'
 import { AccessTokensSubpage } from './AccessTokens'
 import { isBuiltin, layoutIn } from '../terminal/layout'
 
-// Desktop Settings modal event: opens the two-column native-style Settings
-// dialog over the current workspace (preserving live agents & terminals).
+// Settings modal event: opens the two-column native-style Settings dialog over
+// the current workspace (preserving live agents & terminals) on desktop and
+// tablet widths (>= 820px); phones (< 820px) stay full page.
 export const OPEN_SETTINGS = 'corral.openSettings'
-const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (pointer: fine)'
+const DESKTOP_SETTINGS_MQ = '(min-width: 820px)'
 export function isDesktopSettings(): boolean {
-  return !isCoarse() && window.matchMedia(DESKTOP_SETTINGS_MQ).matches
+  return window.matchMedia(DESKTOP_SETTINGS_MQ).matches
 }
 export interface OpenSettingsOptions {
   via?: string
@@ -213,7 +214,8 @@ function useDesktopSettings(): boolean {
   const [ok, setOk] = useState(isDesktopSettings)
   useEffect(() => {
     const mq = window.matchMedia(DESKTOP_SETTINGS_MQ)
-    const on = () => setOk(!isCoarse() && mq.matches)
+    const on = () => setOk(mq.matches)
+    on()
     mq.addEventListener('change', on)
     return () => mq.removeEventListener('change', on)
   }, [])
@@ -2370,7 +2372,11 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         )
       }
       if (sub === 'about') {
-        const versionText = formatVersionWithCommit(boot?.version, boot?.commit)
+        const versionInfo = formatVersionInfo(boot?.version, boot?.commit)
+        const versionText = versionInfo.copy
+        const fullCommitText = versionInfo.fullCommit
+          ? t('settings.about.fullCommit', { commit: versionInfo.fullCommit })
+          : undefined
         const docs = corralDocLinks(lang)
         return (
           <>
@@ -2384,9 +2390,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                     <span className="hint">{t('settings.about.appDesc')}</span>
                   </div>
                 </div>
-                <Setting label={t('settings.about.version')} icon={<Hash {...ROW_ICON} />} itemId="version">
+                <Setting label={t('settings.about.version')} hint={fullCommitText} icon={<Hash {...ROW_ICON} />} itemId="version">
                   <div className="settings-inline">
-                    <span className="sm-version-val mono">{versionText}</span>
+                    <span className="sm-version-val mono" title={fullCommitText}>{versionInfo.display}</span>
                     <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
                   </div>
                 </Setting>
@@ -3152,6 +3158,36 @@ function SettingsWorkbench({
     }
   }
 
+  useEffect(() => {
+    if (!modal || typeof window === 'undefined') return
+    let raf = 0
+    const ensureFocusedVisible = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(() => {
+        const body = bodyRef.current
+        const active = document.activeElement
+        if (!body || !(active instanceof HTMLElement) || !body.contains(active)) return
+        if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
+        const br = body.getBoundingClientRect()
+        const ar = active.getBoundingClientRect()
+        if (ar.bottom > br.bottom - 12 || ar.top < br.top + 12) {
+          active.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+        }
+      })
+    }
+    const body = bodyRef.current
+    const vv = window.visualViewport
+    body?.addEventListener('focusin', ensureFocusedVisible)
+    vv?.addEventListener('resize', ensureFocusedVisible)
+    vv?.addEventListener('scroll', ensureFocusedVisible)
+    return () => {
+      cancelAnimationFrame(raf)
+      body?.removeEventListener('focusin', ensureFocusedVisible)
+      vv?.removeEventListener('resize', ensureFocusedVisible)
+      vv?.removeEventListener('scroll', ensureFocusedVisible)
+    }
+  }, [modal])
+
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
   const renderCatNavBtn = (item: SettingsCatDef) => (
@@ -3201,6 +3237,7 @@ function SettingsWorkbench({
             <input
               ref={searchRef}
               type="text"
+              data-touch-nofocus=""
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -3382,6 +3419,7 @@ export function SettingsDialog({
       hideTitle
       guard={dirty}
       className="dlg settings-modal"
+      dialogProps={{ 'data-touch-nofocus': '' } as React.HTMLAttributes<HTMLDivElement>}
     >
       <SettingsWorkbench
         modal

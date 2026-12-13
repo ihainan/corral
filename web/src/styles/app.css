@@ -701,7 +701,12 @@ textarea.input { height: auto; min-height: var(--h-input); padding: 8px 12px; li
 .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); transition: transform 0.15s var(--ease); }
 .switch:checked { background: var(--accent); }
 .switch:checked::after { transform: translateX(14px); }
-@media (pointer: coarse) { .switch { width: 44px; height: 26px; border-radius: 13px; } .switch::after { width: 22px; height: 22px; } .switch:checked::after { transform: translateX(18px); } }
+@media (pointer: coarse) {
+  .switch { width: 44px; height: 26px; border-radius: 13px; }
+  .switch::before { content: ''; position: absolute; inset: -9px 0; }
+  .switch::after { width: 22px; height: 22px; }
+  .switch:checked::after { transform: translateX(18px); }
+}
 
 /* Stepper */
 .stepper { display: inline-flex; align-items: center; gap: 4px; }
@@ -832,7 +837,7 @@ a.setting:hover { text-decoration: none; background: var(--bg-hover); }
 
 /* Floating layers ------------------------------------------------------------ */
 
-html.modal-open, html.modal-open body { overflow: hidden; }
+html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .overlay { position: fixed; inset: 0; z-index: 100; background: var(--overlay); display: grid; place-items: center; padding: 16px; animation: fade 0.12s var(--ease); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; overscroll-behavior: contain; }
 .dialog {
   width: 100%; max-width: 440px; max-height: calc(100dvh - 32px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
@@ -1876,8 +1881,10 @@ details.adv > .form { margin-top: 16px; }
 .key-acts { display: flex; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 520px) {
   .key-acts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .key-acts > #h-switch-key-btn { grid-column: 1 / -1; }
-  .key-acts > .btn { width: 100%; min-width: 0; }
+  .key-acts > #h-switch-key-btn,
+  .key-acts > #h-key-install,
+  .key-acts > .btn:only-child { grid-column: 1 / -1; }
+  .key-acts > .btn { width: 100%; min-width: 0; white-space: normal; text-align: center; height: auto; min-height: var(--h-btn); padding-block: 6px; }
 }
 /* A list grouped by day (recordings, the audit log: pages-1105 3.x). */
 .day-group + .day-group { margin-top: var(--sp-5); }
@@ -2079,6 +2086,7 @@ details.adv > .form { margin-top: 16px; }
 @media (max-width: 520px) { .tr-actions-spacer { display: none; } }
 
 /* Desktop two-column Settings modal & workbench ------------------------------- */
+.overlay:has(> .dialog.settings-modal) { touch-action: none; }
 .dialog.settings-modal {
   width: min(900px, calc(100vw - 48px)); max-width: 900px;
   height: min(680px, calc(var(--vv-h, 100dvh) - 48px));
@@ -2131,6 +2139,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .sm-nav {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; touch-action: pan-y;
   padding: 8px 8px 16px; display: flex; flex-direction: column; gap: 12px;
 }
 .sm-group { display: flex; flex-direction: column; gap: 2px; }
@@ -2168,7 +2177,8 @@ details.adv > .form { margin-top: 16px; }
 .sm-close { flex: none; width: 28px; height: 28px; border-radius: var(--r-sm); color: var(--fg-2); }
 .sm-body {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
-  scroll-padding-top: 20px;
+  -webkit-overflow-scrolling: touch; touch-action: pan-y;
+  scroll-padding-top: 20px; scroll-padding-bottom: 24px;
   padding: 20px 24px 28px; display: flex; flex-direction: column; gap: 20px;
   font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
@@ -2270,7 +2280,13 @@ details.adv > .form { margin-top: 16px; }
 }
 .sm-select { width: 180px; max-width: 100%; height: 30px; padding: 0 32px 0 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 @media (pointer: coarse) {
-  .sm-select { height: 44px; min-height: 44px; }
+  .sm-select { height: 44px; min-height: 44px; font-size: var(--fs-input-touch); }
+  .sm-search { height: 44px; }
+  .sm-search input { font-size: var(--fs-input-touch); }
+  .sm-search-clear { width: 28px; height: 28px; }
+  .sm-search-clear::after { content: ''; position: absolute; inset: -8px; }
+  .sm-close::after, .sm-sub-back::after { content: ''; position: absolute; inset: -8px; }
+  .sm-field-input { height: 44px; min-height: 44px; font-size: var(--fs-input-touch); }
 }
 .settings-group > .push-device-note { margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .settings-group > .push-denied-banner { border-top: 0; border-bottom: 1px solid var(--line); }
@@ -2287,7 +2303,7 @@ details.adv > .form { margin-top: 16px; }
   .sm-side { width: auto; border-right: 0; border-bottom: 1px solid var(--line); }
   .sm-shell.is-modal .sm-side-top { display: none; }
   .sm-search-wrap { padding: 8px 12px; }
-  .sm-nav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; gap: 4px; padding: 8px 12px; scrollbar-width: none; }
+  .sm-nav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; touch-action: pan-x; gap: 4px; padding: 8px 12px; scrollbar-width: none; }
   .sm-nav::-webkit-scrollbar { display: none; }
   .sm-group { display: contents; }
   .sm-group-label { display: none; }
@@ -2454,6 +2470,26 @@ details.adv > .form { margin-top: 16px; }
   .dialog.settings-modal {
     height: min(680px, calc(var(--vv-h, 100dvh) - 96px));
     max-height: calc(var(--vv-h, 100dvh) - 96px);
+  }
+}
+/* Soft keyboard open while Settings modal is visible (iPad portrait/landscape):
+   use tighter outer padding so the modal keeps maximum scrollable space above the keyboard. */
+:where(html.kb-open) .overlay:has(> .dialog.settings-modal) { padding: 8px; }
+:where(html.kb-open) .dialog.settings-modal {
+  height: min(680px, calc(var(--vv-h, 100dvh) - 16px));
+  max-height: calc(var(--vv-h, 100dvh) - 16px);
+}
+/* Graceful fallback if viewport narrows below 820px while Settings modal is already open
+   (e.g. iPad Split View or Slide Over): keep modal usable without unmounting unsaved edits. */
+@media (max-width: 639.98px) {
+  .dialog.settings-modal { width: min(900px, calc(100vw - 24px)); }
+}
+@media (max-width: 520px) {
+  .overlay.sheet-mode > .dialog.settings-modal {
+    width: 100%; max-width: none;
+    height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px);
+    max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px);
+    border-radius: var(--r-xl) var(--r-xl) 0 0; border-bottom: 0;
   }
 }
 /* Keys, recordings and users as tables too (UI 12, fourth batch). */
@@ -3514,14 +3550,16 @@ details.adv > .form { margin-top: 16px; }
 }
 .subs-badge.is-stale { background: var(--surface); border: 1px solid var(--line-strong); color: var(--warn); }
 .subs-badge.is-unfetched { background: var(--surface); border: 1px solid var(--line); color: var(--fg-3); }
-.subs-card-right { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; }
+.subs-card-right { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; }
 .subs-head-meta {
-  display: inline-flex; align-items: center; gap: 4px; max-width: 150px;
+  display: inline-flex; align-items: center; gap: 4px; max-width: 150px; min-width: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .subs-act { flex: none; display: inline-flex; align-items: center; gap: 4px; }
 .subs-cooldown-tag {
+  padding: 0 6px; border-radius: 999px;
+  background: var(--bg-subtle); border: 1px solid var(--line);
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); white-space: nowrap;
 }
 .subs-refresh-btn {
@@ -3538,18 +3576,43 @@ details.adv > .form { margin-top: 16px; }
 .subs-account {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-3);
 }
-.subs-windows { display: flex; flex-direction: column; gap: 6px; }
-.subs-group { display: flex; flex-direction: column; gap: 4px; }
+.subs-windows {
+  display: grid;
+  grid-template-columns: max-content minmax(48px, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 6px;
+}
+.subs-group {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 4px;
+}
 .subs-group + .subs-group { padding-top: 6px; border-top: 1px dashed var(--line); }
-.subs-group-name { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
-.subs-win { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.subs-win-row { display: grid; grid-template-columns: 48px minmax(48px, 1fr) 128px; align-items: center; gap: 8px; min-width: 0; }
-.subs-win-name {
+.subs-group-name { grid-column: 1 / -1; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
+.subs-win {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 2px;
   min-width: 0;
+}
+.subs-win-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  min-width: 0;
+}
+.subs-win-name {
+  grid-column: 1;
+  min-width: 0;
+  max-width: 112px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2);
 }
 .subs-win-val {
+  grid-column: 3;
   justify-self: end; white-space: nowrap; text-align: right;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
 }
@@ -3557,6 +3620,7 @@ details.adv > .form { margin-top: 16px; }
 .subs-win-val.is-danger { color: var(--danger); font-weight: 500; }
 .subs-win-val.is-stale { color: var(--fg-3); }
 .subs-bar {
+  grid-column: 2;
   position: relative; width: 100%; min-width: 40px; height: 6px;
   border-radius: 999px; background: var(--bg-active); overflow: hidden;
 }
@@ -3577,24 +3641,25 @@ details.adv > .form { margin-top: 16px; }
 .subs-bar.is-stale .subs-bar-used { background: var(--fg-4); }
 .subs-bar.is-stale .subs-bar-proj { display: none; }
 .subs-win-note {
-  padding-left: 56px;
+  grid-column: 2 / -1;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
 }
 .subs-forecast {
-  padding-left: 56px;
+  grid-column: 2 / -1;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--warn);
 }
 .subs-forecast.is-danger { color: var(--danger); }
 .subs-scoped-list {
-  display: flex; flex-direction: column; gap: 4px; padding-left: 10px;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 4px;
+  padding-left: 10px;
   border-left: 1px solid var(--line);
 }
-.subs-scoped-list .subs-win-row { grid-template-columns: calc(48px - 11px) minmax(48px, 1fr) 128px; }
-.subs-scoped-list .subs-win-note,
-.subs-scoped-list .subs-forecast { padding-left: calc(56px - 11px); }
 @container subs-wrap (max-width: 340px) {
-  .subs-win-row { grid-template-columns: 44px minmax(40px, 1fr) 114px; }
-  .subs-scoped-list .subs-win-row { grid-template-columns: calc(44px - 11px) minmax(40px, 1fr) 114px; }
+  .subs-windows { grid-template-columns: max-content minmax(40px, 1fr) auto; }
+  .subs-win-name { max-width: 96px; }
 }
 .subs-win.is-scoped .subs-win-name { color: var(--fg-3); }
 .subs-card-notice {
@@ -4158,7 +4223,8 @@ details.adv > .form { margin-top: 16px; }
   margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600;
   color: var(--fg); overflow-wrap: anywhere;
 }
-.admin-sys-stat-version dd { font-weight: 500; }
+.admin-sys-stat-version dd { display: flex; flex-direction: column; gap: 2px; font-weight: 500; }
+.admin-sys-stat-sub { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400; color: var(--fg-3); }
 .admin-sys-sso-fail {
   margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: var(--r); background: var(--bg-subtle);
@@ -4893,7 +4959,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   .hosts-row-meta-sub { display: inline-flex; }
   .hosts-row-trail > .hosts-row-meta,
   .hosts-row-trail > .hosts-row-chev,
-  .keys-row-trail > .icon-btn:not(.hosts-row-more) { display: none; }
+  .keys-row-trail > .keys-row-copy { display: none; }
 }
 .hosts-row-trail {
   position: relative;

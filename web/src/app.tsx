@@ -296,7 +296,7 @@ function SettingsModalHost() {
     }
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
-        if (!isDesktopSettings()) return
+        if (!openRef.current && !isDesktopSettings()) return
         if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
         e.preventDefault()
         if (openRef.current) {
@@ -569,7 +569,19 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       <div className="content" id="main-content" tabIndex={-1}>{children}</div>
       <nav className="tabbar" aria-label={t('nav.main')}>
         {side.map((i) => (
-          <AppLink key={i.key} className="tab" href={i.href} aria-current={i.key === tabActive ? 'page' : undefined} aria-label={named(i)}>
+          <AppLink
+            key={i.key}
+            className="tab"
+            href={i.href}
+            onClick={(e) => {
+              if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
+                e.preventDefault()
+                openSettingsModal()
+              }
+            }}
+            aria-current={i.key === tabActive ? 'page' : undefined}
+            aria-label={named(i)}
+          >
             <span className="tab-icon">
               {i.icon}
               {badge(i.key, 'tab-badge')}
