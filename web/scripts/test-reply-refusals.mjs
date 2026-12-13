@@ -352,4 +352,15 @@ for (const k of requiredKeys) {
   assert.ok(!/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/u.test(matches[0][1]), `zh key ${k} must not contain emoji`)
 }
 
+// Below the desktop layout (900px) the refusal records render only as a list, and
+// app.css hides .audit-list from 760px up (the audit log has a table there), so the
+// refusal list needs its own always-visible class or tablets show an empty page.
+{
+  const admin = readSrc('../src/pages/Admin.tsx')
+  const css = readSrc('../src/styles/app.css')
+  assert.ok(admin.includes('className="audit-list refusal-list"'), 'refusal list carries refusal-list')
+  assert.match(css, /\.audit-list\.refusal-list\s*\{\s*display:\s*block;?\s*\}/, 'refusal list is shown at every width')
+  assert.ok(css.indexOf('.audit-list.refusal-list') > css.indexOf('.audit-list { display: block; }'), 'refusal-list rule follows the narrow-width rule')
+}
+
 console.log('replyRefusals: all tests passed')
