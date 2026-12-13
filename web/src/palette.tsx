@@ -225,12 +225,11 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     if (!wb) return map
     const order: string[] = ['agents', 'terminals', 'hosts', 'keys']
     if (boot.recordings) order.push('recordings')
-    if (me?.role === 'admin') order.push('users', 'audit', 'sysconf')
     order.forEach((k, idx) => {
       if (idx < 9) map[k] = railKeyName(idx + 1)
     })
     return map
-  }, [wb, boot.recordings, me?.role])
+  }, [wb, boot.recordings])
 
   const { items, totalByGroup } = useMemo(() => {
     const go = (f: () => void) => () => {
@@ -560,8 +559,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 group: 'commands',
                 icon: <Users size={16} strokeWidth={1.75} aria-hidden="true" />,
                 title: t('palette.adminUsers'),
-                shortcut: railShortcut.users,
-                keywords: 'admin users accounts 管理 用户 账号',
+                keywords: 'admin users accounts 管理 用户 用户管理 账号',
                 go: go(() => navigate('/admin/users')),
               },
               {
@@ -569,7 +567,6 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 group: 'commands',
                 icon: <ScrollText size={16} strokeWidth={1.75} aria-hidden="true" />,
                 title: t('palette.adminAudit'),
-                shortcut: railShortcut.audit,
                 keywords: 'admin audit logs 管理 审计 日志',
                 go: go(() => navigate('/admin/audit')),
               },
@@ -578,7 +575,6 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 group: 'commands',
                 icon: <ServerCog size={16} strokeWidth={1.75} aria-hidden="true" />,
                 title: t('palette.adminSettings'),
-                shortcut: railShortcut.sysconf,
                 keywords: 'admin system settings config 管理 系统设置',
                 go: go(() => openSettingsModal('sysconf')),
               },

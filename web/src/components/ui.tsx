@@ -1,4 +1,4 @@
-import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert, X } from 'lucide-react'
 import { errorText } from '../api'
@@ -170,16 +170,17 @@ export function useFocusTrap<T extends HTMLElement>(
     const skip = isCoarse() ? ':not([data-touch-nofocus])' : ''
     const skipInputs = isCoarse() && !!root?.hasAttribute('data-touch-nofocus')
     // (Not a dialog's close in its corner: Enter there would shut it — 11-14.)
+    const eligibleFocus = (el: HTMLElement) =>
+      !el.classList.contains('dialog-x') &&
+      !el.classList.contains('sm-close') &&
+      !(isCoarse() && el.hasAttribute('data-touch-nofocus')) &&
+      !(skipInputs && isTextEntry(el))
+    const allFocusables = focusables()
     const first =
       (pinRef.current ? root?.querySelector<HTMLElement>(pinRef.current) : null) ??
       (skipInputs ? null : root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`)) ??
-      focusables().find(
-        (el) =>
-          !el.classList.contains('dialog-x') &&
-          !el.classList.contains('sm-close') &&
-          !(isCoarse() && el.hasAttribute('data-touch-nofocus')) &&
-          !(skipInputs && isTextEntry(el)),
-      )
+      allFocusables.find((el) => el.getAttribute('aria-current') === 'page' && eligibleFocus(el)) ??
+      allFocusables.find(eligibleFocus)
     first?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
@@ -1783,7 +1784,7 @@ export function BackButton({
   size = 20,
 }: {
   href?: string
-  onClick?: () => void
+  onClick?: (e: ReactMouseEvent<HTMLAnchorElement | HTMLButtonElement>) => void
   label?: string
   title?: string
   className?: string

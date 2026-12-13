@@ -7,7 +7,7 @@ import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
-import { Bot, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
@@ -283,7 +283,13 @@ function SettingsModalHost() {
   const openRef = useRef(false)
   openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId =>
-    pathRef.current === '/agents' ? 'chat' : pathRef.current.startsWith('/t/') || pathRef.current === '/t' ? 'terminal' : 'general'
+    pathRef.current === '/agents'
+      ? 'chat'
+      : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
+        ? 'terminal'
+        : pathRef.current === '/admin' || pathRef.current.startsWith('/admin/')
+          ? 'sysconf'
+          : 'general'
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
@@ -431,15 +437,15 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
-    if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>
-    if ((m = match('/admin/users/:id', path))) return <Shell active="users"><AdminUserDetailPage id={Number(m.id)} /></Shell>
-    if (path === '/admin/audit') return <Shell active="audit"><AdminAuditPage /></Shell>
+    if (path === '/admin/users') return <Shell active="settings"><AdminUsersPage /></Shell>
+    if ((m = match('/admin/users/:id', path))) return <Shell active="settings"><AdminUserDetailPage id={Number(m.id)} /></Shell>
+    if (path === '/admin/audit') return <Shell active="settings"><AdminAuditPage /></Shell>
     if (path === '/admin/settings') return <AdminSettingsRedirect />
   }
   return <Redirect to="/" />
 }
 
-type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
+type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings'
 
 // signOut ends the browser session. The push subscription of this device is
 // removed first, so the next person signing in here does not get the previous
@@ -503,17 +509,11 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   const extra: typeof main = boot.recordings
     ? [{ key: 'recordings', href: '/recordings', label: t('nav.recordings'), icon: <Film size={17} strokeWidth={1.75} /> }]
     : []
-  const admin: typeof main = me?.role === 'admin'
-    ? [
-        { key: 'users', href: '/admin/users', label: t('nav.users'), icon: <Users size={17} strokeWidth={1.75} /> },
-        { key: 'audit', href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={17} strokeWidth={1.75} /> },
-        { key: 'sysconf', href: '/admin/settings', label: t('nav.systemSettings'), icon: <ServerCog size={17} strokeWidth={1.75} /> },
-      ]
-    : []
   // Agents waiting for the user, on the way to them: wherever one is in the
   // app, not only on the hosts page and in a terminal (pages-1105 1.1). The
   // hosts list reads it itself: no second poll there (its forms do not).
   const path = usePath()
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/')
   const waiting = useWaitingCount(path !== '/' && path !== '/hosts')
   const badge = (key: NavKey, cls: string) =>
     key === 'agents' && waiting.n ? (
@@ -532,13 +532,10 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
         const onSettingsPage = path === '/settings' || path.startsWith('/settings/')
         if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
           e.preventDefault()
-          openSettingsModal()
-        } else if (i.key === 'sysconf' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
-          e.preventDefault()
-          openSettingsModal('sysconf')
+          openSettingsModal(isAdminPath ? 'sysconf' : undefined)
         }
       }}
-      aria-current={i.key === active ? 'page' : undefined}
+      aria-current={i.key === (isAdminPath ? 'settings' : active) ? 'page' : undefined}
       title={i.label}
       aria-label={named(i)}
     >
@@ -547,8 +544,8 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       {badge(i.key, 'nav-badge')}
     </AppLink>
   )
-  // On phones the admin pages sit under Settings in the tab bar.
-  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
+  // On phones the recordings and admin pages sit under Settings in the tab bar.
+  const tabActive: NavKey = active === 'recordings' || isAdminPath ? 'settings' : active
   const wb = useWorkbench()
   if (wb)
     return (
@@ -569,8 +566,6 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
         </AppLink>
         {side.map(item)}
         {extra.map(item)}
-        {admin.length > 0 && <div className="nav-group">{t('nav.admin')}</div>}
-        {admin.map(item)}
         <div className="sidebar-foot">
           <span className="sidebar-user">{me?.display_name || me?.username}</span>
           <button className="icon-btn" onClick={() => signOut(setMe, toast)} aria-label={t('nav.signOut')} title={t('nav.signOut')}>
@@ -617,7 +612,9 @@ export function PhoneTabBar({ active }: { active: NavKey }) {
     { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
-  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
+  const path = usePath()
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/')
+  const tabActive: NavKey = active === 'recordings' || isAdminPath ? 'settings' : active
   return (
     <nav className="tabbar agents-phone-tabbar" aria-label={t('nav.main')}>
       {items.map((i) => {
@@ -664,6 +661,28 @@ export function takeSettingsScroll(): number | null {
 }
 export function PhoneBack() {
   return <BackButton className="phone-back" href="/settings" />
+}
+
+// Back button on standalone admin pages (/admin/users, /admin/audit): returns
+// to the Settings modal's Administration section on desktop/tablet, or the
+// full-page Settings home on phones.
+export function AdminBack({ size }: { size?: number }) {
+  const label = t('admin.backToSettings')
+  return (
+    <BackButton
+      className="admin-back"
+      href="/settings"
+      label={label}
+      title={label}
+      size={size}
+      onClick={(e) => {
+        if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+          e.preventDefault()
+          openSettingsModal('sysconf')
+        }
+      }}
+    />
+  )
 }
 
 // A home-screen app comes back from the background without reloading, so

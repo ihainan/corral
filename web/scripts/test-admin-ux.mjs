@@ -166,17 +166,27 @@ const settingsNav = await import(settingsNavUrl)
   )
 }
 
-// 2. Icon consistency across left icon rail, sidebar, Settings modal admin group, and full-page Settings.
+// 2. Rail/sidebar omit admin icons (admins & members share the same rail); Settings highlights on /admin/* and AdminBack returns to Settings.
 {
   const workbenchSrc = readFileSync(fileURLToPath(new URL('../src/workbench.tsx', import.meta.url)), 'utf8')
   const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.url)), 'utf8')
+  const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/Admin.tsx', import.meta.url)), 'utf8')
   const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 
-  assert.match(workbenchSrc, /key:\s*'sysconf'[^}]*href:\s*'\/admin\/settings'[^}]*<ServerCog\b/, 'left icon rail uses ServerCog for System settings')
-  assert.equal(workbenchSrc.includes('SlidersHorizontal'), false, 'workbench rail no longer uses SlidersHorizontal for System settings')
+  assert.equal(workbenchSrc.includes("'/admin/users'") || workbenchSrc.includes("'/admin/audit'") || workbenchSrc.includes("'/admin/settings'"), false, 'left icon rail omits admin routes')
+  assert.match(workbenchSrc, /export type RailKey = 'agents' \| 'terminals' \| 'hosts' \| 'keys' \| 'settings' \| 'recordings'/, 'RailKey drops admin-only keys')
+  assert.equal(workbenchSrc.includes("key: 'users'") || workbenchSrc.includes("key: 'audit'") || workbenchSrc.includes("key: 'sysconf'"), false, 'Rail items omit admin keys')
+  assert.equal(workbenchSrc.includes('SlidersHorizontal') || workbenchSrc.includes('ServerCog') || workbenchSrc.includes('ScrollText'), false, 'workbench rail drops unused admin icons')
+  assert.match(workbenchSrc, /path === '\/admin' \|\| path\.startsWith\('\/admin\/'\)/, 'left icon rail highlights Settings on any /admin/* page')
 
-  assert.match(appSrc, /key:\s*'sysconf'[^}]*href:\s*'\/admin\/settings'[^}]*<ServerCog\b/, 'Shell sidebar uses ServerCog for System settings')
-  assert.equal(appSrc.includes('SlidersHorizontal'), false, 'app Shell no longer uses SlidersHorizontal for System settings')
+  assert.equal(appSrc.includes("key: 'users'") || appSrc.includes("key: 'audit'") || appSrc.includes("key: 'sysconf'"), false, 'Shell sidebar omits admin nav items')
+  assert.equal(appSrc.includes('SlidersHorizontal') || appSrc.includes('ServerCog') || appSrc.includes('ScrollText'), false, 'app Shell drops unused admin icons')
+  assert.match(appSrc, /export function AdminBack\b[\s\S]*?openSettingsModal\('sysconf'\)/, 'AdminBack returns to Settings Administration section on desktop/tablet and /settings on phone')
+  assert.match(adminSrc, /<AdminBack\b/, 'AdminUsersPage and AdminAuditPage wire AdminBack')
+  assert.equal(adminSrc.includes('<PhoneBack'), false, 'AdminUsersPage and AdminAuditPage use AdminBack instead of phone-only PhoneBack')
+  assert.equal(i18nSrc.includes("'nav.admin':"), false, 'dead nav.admin i18n key removed')
+  assert.equal(i18nSrc.match(/'admin\.backToSettings':/g)?.length, 2, 'admin.backToSettings present in zh and en')
 
   assert.match(settingsSrc, /case 'serverCog':\s*return <ServerCog\b/, 'Settings maps serverCog to ServerCog for both modal and full-page views')
   assert.match(settingsSrc, /case 'sliders':\s*return <SlidersHorizontal\b/, 'Settings modal General keeps SlidersHorizontal (distinct from ServerCog)')

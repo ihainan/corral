@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
@@ -17,6 +17,7 @@ const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.le
 const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('--repeat='.length) ?? '1')
 const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
 const onlyB3 = onlyArg === 'b3'
+const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
   ts.transpileModule(code, {
@@ -347,9 +348,9 @@ function createMockApiHandler() {
     },
   ]
   const sysSettings = {
-    items: [
-      { key: 'recording_days', group: 'storage', value: '30', default: '30', source: 'default', locked: false, kind: 'int' },
-      { key: 'max_sessions_per_user', group: 'sessions', value: '20', default: '20', source: 'default', locked: false, kind: 'int' },
+    settings: [
+      { key: 'recording_days', env: 'CORRAL_RECORDING_DAYS', group: 'storage', type: 'int', value: 30, default_value: 30, min: 1, max: 3650, source: 'default', locked: false },
+      { key: 'max_sessions_per_user', env: 'CORRAL_MAX_SESSIONS_PER_USER', group: 'sessions', type: 'int', value: 20, default_value: 20, min: 1, max: 1000, source: 'default', locked: false },
     ],
     status: {
       version: bootstrap.version,
@@ -361,15 +362,79 @@ function createMockApiHandler() {
       corrald_enabled: true,
       corrald_available: true,
     },
-    security_policy: {
-      require_totp: false,
-      forbid_saved_password: false,
-      current_admin_can_require_totp: true,
-      users_without_totp: 0,
-      login_idle_timeout_seconds: 86400,
-      login_max_age_seconds: 604800,
-    },
   }
+  const securityPolicy = {
+    require_totp: false,
+    forbid_saved_password: false,
+    current_admin_can_require_totp: true,
+    users_without_totp: 0,
+    login_idle_timeout_seconds: 86400,
+    login_max_age_seconds: 604800,
+  }
+  let currentRole = 'admin'
+  let currentLang = 'en'
+  let currentTheme = 'light'
+  const currentMe = () =>
+    currentRole === 'admin'
+      ? me
+      : {
+          id: 2,
+          username: 'alex.member',
+          display_name: 'Alex Member',
+          role: 'member',
+          has_password: true,
+          totp: false,
+          must_change_password: false,
+          mfa_required: false,
+        }
+  const adminUsers = [
+    {
+      id: 1,
+      username: 'admin',
+      display_name: 'Admin User',
+      role: 'admin',
+      disabled: false,
+      totp: true,
+      created_at: nowSec - 86400 * 30,
+      open_sessions: 1,
+      last_seen_at: nowSec - 60,
+      has_password: true,
+    },
+    {
+      id: 2,
+      username: 'alex.member',
+      display_name: 'Alex Member With Longer Display Name',
+      role: 'member',
+      disabled: false,
+      totp: false,
+      created_at: nowSec - 86400 * 14,
+      open_sessions: 0,
+      last_seen_at: nowSec - 3600,
+      has_password: true,
+    },
+  ]
+  const adminAuditEntries = [
+    {
+      id: 101,
+      ts: nowSec - 120,
+      user_id: 1,
+      username: 'admin',
+      action: 'login.ok',
+      target: 'admin',
+      ip: '192.0.2.42',
+      detail: { method: 'password' },
+    },
+    {
+      id: 100,
+      ts: nowSec - 600,
+      user_id: 2,
+      username: 'alex.member',
+      action: 'host.create',
+      target: 'prod-server-01',
+      ip: '192.0.2.88',
+      detail: { address: '10.0.0.10' },
+    },
+  ]
   let corraldNoticesPayload = { notices: [], scope_changes: [] }
   let seenNoticeIds = []
   let noticesFetchCount = 0
@@ -442,7 +507,22 @@ function createMockApiHandler() {
     }
     if (p === '/api/_test/reset-auth') {
       signedOut = false
+      currentRole = 'admin'
       return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/set-role') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          if (body?.role === 'admin' || body?.role === 'member') currentRole = body.role
+          if (body?.lang === 'zh-CN' || body?.lang === 'en') currentLang = body.lang
+          if (body?.theme === 'light' || body?.theme === 'dark') currentTheme = body.theme
+        } catch {
+          // ignore
+        }
+        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme })
+      })
+      return
     }
     if (p === '/api/_test/reject-next-prefs') {
       rejectNextSettingsPut = true
@@ -452,14 +532,15 @@ function createMockApiHandler() {
       signedOut = true
       return sendJson(res, { ok: true })
     }
-    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : bootstrap)
-    if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, me)
+    const activeMe = currentMe()
+    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : { ...bootstrap, user: activeMe })
+    if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, activeMe)
     if (p === '/api/me/settings') {
       if (req.method === 'PUT' && rejectNextSettingsPut) {
         rejectNextSettingsPut = false
         return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
       }
-      return sendJson(res, { seq: 1, prefs: { lang: 'en', onboardingDismissed: true } })
+      return sendJson(res, { seq: 1, prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true } })
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
     if (p === '/api/hosts') return sendJson(res, hosts)
@@ -470,7 +551,34 @@ function createMockApiHandler() {
     if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
     if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
-    if (p === '/api/admin/settings') return sendJson(res, sysSettings)
+    if (p.startsWith('/api/admin/')) {
+      if (signedOut) return sendJson(res, { error: 'unauthorized' }, 401)
+      if (activeMe.role !== 'admin') return sendJson(res, { error: 'forbidden' }, 403)
+      if (p === '/api/admin/settings') return sendJson(res, sysSettings)
+      if (p === '/api/admin/security-policy') return sendJson(res, securityPolicy)
+      if (p === '/api/admin/users') return sendJson(res, adminUsers)
+      if (p === '/api/admin/users/2') {
+        return sendJson(res, {
+          ...adminUsers[1],
+          host_count: 2,
+          recording_count: 1,
+          active_logins: 1,
+          active_tokens: 0,
+          open_forwards: 0,
+          open_code: 0,
+          sessions: [],
+          recent_audit: adminAuditEntries.filter((e) => e.user_id === 2),
+        })
+      }
+      if (p === '/api/admin/sessions') return sendJson(res, [])
+      if (p === '/api/admin/invites') return sendJson(res, [])
+      if (p === '/api/admin/tokens') return sendJson(res, [])
+      if (p === '/api/admin/audit') return sendJson(res, adminAuditEntries)
+      if (p === '/api/admin/reply-refusals') {
+        return sendJson(res, { records: [], total: 0, dropped: 0, max_records: 1000, retention_days: 14 })
+      }
+      return sendJson(res, { error: 'not_found' }, 404)
+    }
     if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
     if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
     if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
@@ -2411,6 +2519,281 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
     const deskDraftAfterNarrow = await evalJson(`document.getElementById('s-display')?.value ?? null`)
     assert.equal(deskDraftAfterNarrow, 'Unsaved Desktop Draft', '[1024->500] narrowing full-page desktop settings must not lose unsaved draft')
+
+    // (6b) Round 7: Left rail drops admin icons (admin & member parity), Settings gear/tab highlights
+    //      on /admin/*, command palette keeps admin entries without stale rail shortcuts, deep links
+    //      work, and AdminBack returns to Settings Administration (desktop/tablet) or /settings (phone).
+    const maybeShot = async (name) => {
+      if (!shotsDirArg) return
+      mkdirSync(shotsDirArg, { recursive: true })
+      const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotsDirArg, `${name}.png`), Buffer.from(data, 'base64'))
+    }
+    const setRoleAndPrefs = async (role, lang, theme) => {
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-role', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: ${JSON.stringify(role)}, lang: ${JSON.stringify(lang)}, theme: ${JSON.stringify(theme)} }),
+        });
+        localStorage.setItem('corral.lang', ${JSON.stringify(lang)});
+        localStorage.setItem('corral.theme', ${JSON.stringify(theme)});
+        localStorage.setItem('corral.prefs', JSON.stringify({ theme: ${JSON.stringify(theme)}, onboardingDismissed: true }));
+      })()`)
+      await cdp('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-color-scheme', value: theme }],
+      })
+    }
+
+    // Leave any unsaved desktop settings draft from earlier test cleanly first.
+    await setViewport(1440, 900, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'R7 leave previous draft')
+    if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'R7 confirmed leaving previous draft')
+    }
+
+    const r7RailMatrix = [
+      { label: '1440-light-en', w: 1440, h: 900, touch: false, lang: 'en', theme: 'light' },
+      { label: '1024-dark-zh', w: 1024, h: 768, touch: false, lang: 'zh-CN', theme: 'dark' },
+      { label: '820-touch-light-zh', w: 820, h: 1180, touch: true, lang: 'zh-CN', theme: 'light' },
+    ]
+    for (const cfg of r7RailMatrix) {
+      // Compare admin vs member rail items at this viewport/theme/lang
+      const railsByRole = {}
+      for (const role of ['admin', 'member']) {
+        await setRoleAndPrefs(role, cfg.lang, cfg.theme)
+        await setViewport(cfg.w, cfg.h, cfg.touch)
+        await navigateLiveApp('/')
+        await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `R7 ${cfg.label} ${role} rail`)
+        const railInfo = await evalJson(`(() => {
+          const rail = document.querySelector('.wb-rail');
+          const keyLinks = [...rail.querySelectorAll('a[data-rail-key]')].map((a) => ({
+            href: a.getAttribute('href'),
+            badge: Boolean(a.querySelector('.wb-rail-badge')),
+          }));
+          const allHrefs = [...rail.querySelectorAll('a[href]')].map((a) => a.getAttribute('href'));
+          return { keyLinks, allHrefs };
+        })()`)
+        railsByRole[role] = railInfo
+        assert.deepEqual(
+          railInfo.keyLinks.map((x) => x.href),
+          ['/agents', '/t', '/', '/keys', '/recordings'],
+          `[R7 ${cfg.label} ${role}] rail must only list non-admin navigation links`,
+        )
+        assert.equal(
+          railInfo.allHrefs.some((h) => h && h.startsWith('/admin')),
+          false,
+          `[R7 ${cfg.label} ${role}] rail must not contain any /admin/* link`,
+        )
+        assert.equal(
+          railInfo.keyLinks.filter((x) => x.href !== '/agents' && x.badge).length,
+          0,
+          `[R7 ${cfg.label} ${role}] only /agents carries a rail badge`,
+        )
+        if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
+          await maybeShot(`r7-rail-${cfg.label}-${role}`)
+        }
+
+        // Check command palette admin entries for admin vs member
+        await evalJson(`document.querySelector('.wb-rail button[aria-keyshortcuts]').click()`)
+        await waitFor(`document.querySelector('.dialog.palette input[role="combobox"]')`, `R7 ${cfg.label} ${role} palette`)
+        const searchTerm = cfg.lang === 'zh-CN' ? '管理' : 'Admin:'
+        await evalJson(`(() => {
+          const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(inp, ${JSON.stringify(searchTerm)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const palEntries = await evalJson(`(() => {
+          return [...document.querySelectorAll('.dialog.palette [role="option"]')].map((el) => ({
+            text: (el.textContent || '').trim(),
+            shortcut: (el.querySelector('.palette-kbd')?.textContent || '').trim(),
+          }));
+        })()`)
+        if (role === 'admin') {
+          const expectedTitles =
+            cfg.lang === 'zh-CN'
+              ? ['管理：用户', '管理：审计日志', '管理：系统设置']
+              : ['Admin: Users', 'Admin: Audit log', 'Admin: System settings']
+          for (const title of expectedTitles) {
+            const hit = palEntries.find((e) => e.text.includes(title))
+            assert.ok(hit, `[R7 ${cfg.label} admin] palette must include "${title}" (got ${JSON.stringify(palEntries)})`)
+            assert.equal(hit.shortcut, '', `[R7 ${cfg.label} admin] "${title}" must not show a stale rail shortcut`)
+          }
+          if (cfg.lang === 'zh-CN') {
+            // Confirm typing 用户管理 also finds Users in Chinese
+            await evalJson(`(() => {
+              const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(inp, '用户管理');
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+            })()`)
+            await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+            const zhUsersFound = await evalJson(`[...document.querySelectorAll('.dialog.palette [role="option"]')].some((el) => (el.textContent || '').includes('管理：用户'))`)
+            assert.equal(zhUsersFound, true, `[R7 ${cfg.label} admin] typing "用户管理" must match Users in palette`)
+          }
+          if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
+            await maybeShot(`r7-palette-${cfg.label}-admin`)
+          }
+        } else {
+          assert.equal(
+            palEntries.some((e) => /Admin: Users|Admin: Audit log|Admin: System settings|管理：用户|管理：审计日志|管理：系统设置/.test(e.text)),
+            false,
+            `[R7 ${cfg.label} member] palette must hide admin entries (got ${JSON.stringify(palEntries)})`,
+          )
+        }
+        await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await waitFor(`!document.querySelector('.dialog.palette')`, `R7 ${cfg.label} ${role} palette closed`)
+      }
+      assert.deepEqual(
+        railsByRole.admin.allHrefs,
+        railsByRole.member.allHrefs,
+        `[R7 ${cfg.label}] admin and member must see identical rail links`,
+      )
+
+      // Admin deep links, Settings gear highlight, and AdminBack -> Settings modal Administration section
+      await setRoleAndPrefs('admin', cfg.lang, cfg.theme)
+      await setViewport(cfg.w, cfg.h, cfg.touch)
+      for (const adminPath of ['/admin/users', '/admin/audit']) {
+        await navigateLiveApp(adminPath)
+        await waitFor(`location.pathname === ${JSON.stringify(adminPath)} && document.querySelector('.admin-back')`, `R7 ${cfg.label} ${adminPath}`)
+        const adminState = await evalJson(`(() => {
+          const rail = document.querySelector('.wb-rail');
+          const activeHrefs = [...rail.querySelectorAll('a[aria-current="page"]')].map((a) => a.getAttribute('href'));
+          const back = document.querySelector('.admin-back');
+          const r = back.getBoundingClientRect();
+          const afterCs = getComputedStyle(back, '::after');
+          const topInset = parseFloat(afterCs.top) || 0;
+          const leftInset = parseFloat(afterCs.left) || 0;
+          const bottomInset = parseFloat(afterCs.bottom) || 0;
+          const rightInset = parseFloat(afterCs.right) || 0;
+          return {
+            activeHrefs,
+            backVisible: r.width > 0 && r.height > 0,
+            hitW: r.width - leftInset - rightInset,
+            hitH: r.height - topInset - bottomInset,
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        })()`)
+        assert.deepEqual(adminState.activeHrefs, ['/settings'], `[R7 ${cfg.label} ${adminPath}] rail must highlight Settings gear`)
+        assert.equal(adminState.backVisible, true, `[R7 ${cfg.label} ${adminPath}] AdminBack must be visible`)
+        assert.equal(adminState.overflowX, false, `[R7 ${cfg.label} ${adminPath}] no horizontal overflow`)
+        if (cfg.touch) {
+          assert.ok(adminState.hitW >= 43.5 && adminState.hitH >= 43.5, `[R7 ${cfg.label} ${adminPath}] AdminBack touch target >= 44x44 (got ${adminState.hitW}x${adminState.hitH})`)
+        }
+        await maybeShot(`r7-${adminPath.replace(/\//g, '-').slice(1)}-${cfg.label}`)
+
+        // Click AdminBack -> opens Settings modal on Administration section (sysconf active & visible)
+        await evalJson(`document.querySelector('.admin-back').click()`)
+        await waitFor(`document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"]')`, `R7 ${cfg.label} ${adminPath} back opens Settings modal Administration`)
+        const modalAdmin = await evalJson(`(() => {
+          const modal = document.querySelector('.dialog.settings-modal');
+          const nav = modal.querySelector('.sm-nav');
+          const adminGroup = modal.querySelector('.sm-group[data-settings-group="admin"]');
+          const cur = modal.querySelector('.sm-nav-item[aria-current="page"]');
+          const navR = nav.getBoundingClientRect();
+          const grpR = adminGroup.getBoundingClientRect();
+          const curR = cur ? cur.getBoundingClientRect() : null;
+          return {
+            curInAdmin: Boolean(cur && adminGroup.contains(cur)),
+            curText: (cur?.textContent || '').trim(),
+            adminVisibleInNav: grpR.bottom > navR.top && grpR.top < navR.bottom,
+            curVisibleInNav: Boolean(curR && curR.top >= navR.top - 1 && curR.bottom <= navR.bottom + 1),
+          };
+        })()`)
+        assert.equal(modalAdmin.curInAdmin, true, `[R7 ${cfg.label} ${adminPath}] Back must land in Settings modal Administration section`)
+        assert.equal(modalAdmin.adminVisibleInNav, true, `[R7 ${cfg.label} ${adminPath}] Administration section must be visible in modal nav`)
+        assert.equal(modalAdmin.curVisibleInNav, true, `[R7 ${cfg.label} ${adminPath}] Active System settings nav item must stay scrolled into view`)
+        if (adminPath === '/admin/users') {
+          await maybeShot(`r7-back-modal-${cfg.label}`)
+        }
+        await evalJson(`document.querySelector('.dialog.settings-modal .sm-close')?.click()`)
+        await waitFor(`!document.querySelector('.dialog.settings-modal')`, `R7 ${cfg.label} ${adminPath} modal closed`)
+      }
+
+      // User detail deep link (/admin/users/2) highlights Settings gear and goes back to /admin/users
+      await navigateLiveApp('/admin/users/2')
+      await waitFor(`location.pathname === '/admin/users/2' && document.querySelector('.admin-detail-page .page-head a[href="/admin/users"]')`, `R7 ${cfg.label} /admin/users/2`)
+      const detailActive = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(detailActive, ['/settings'], `[R7 ${cfg.label} /admin/users/2] rail highlights Settings gear on user detail`)
+      await evalJson(`document.querySelector('.admin-detail-page .page-head a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users'`, `R7 ${cfg.label} user detail back returns to /admin/users`)
+    }
+
+    // Verify palette admin actions actually navigate to /admin/users, /admin/audit, and open Settings sysconf
+    await setRoleAndPrefs('admin', 'en', 'light')
+    await setViewport(1440, 900, false)
+    await navigateLiveApp('/')
+    await waitFor(`document.querySelector('.wb-rail')`, 'R7 palette action nav start')
+    const runPaletteAdmin = async (searchText, waitCond, label) => {
+      await evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
+      await waitFor(`document.querySelector('.dialog.palette input[role="combobox"]')`, `${label} open`)
+      await evalJson(`(() => {
+        const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, ${JSON.stringify(searchText)});
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`[...document.querySelectorAll('.dialog.palette [role="option"]')].some((el) => (el.textContent || '').includes(${JSON.stringify(searchText)}))`, `${label} match`)
+      await evalJson(`[...document.querySelectorAll('.dialog.palette [role="option"]')].find((el) => (el.textContent || '').includes(${JSON.stringify(searchText)})).click()`)
+      await waitFor(waitCond, `${label} navigated`)
+    }
+    await runPaletteAdmin('Admin: Users', `location.pathname === '/admin/users'`, 'R7 palette -> Users')
+    await runPaletteAdmin('Admin: Audit log', `location.pathname === '/admin/audit'`, 'R7 palette -> Audit log')
+    await runPaletteAdmin('Admin: System settings', `Boolean(document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"] .sm-nav-item[aria-current="page"]'))`, 'R7 palette -> System settings')
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close')?.click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R7 palette sysconf modal closed')
+
+    // Phone (390 touch, light/dark x zh/en): /admin/users and /admin/audit highlight Settings tab,
+    // AdminBack navigates to /settings full page with Administration section, and member redirects away.
+    for (const pCfg of [
+      { label: '390-light-zh', lang: 'zh-CN', theme: 'light' },
+      { label: '390-dark-en', lang: 'en', theme: 'dark' },
+    ]) {
+      await setRoleAndPrefs('admin', pCfg.lang, pCfg.theme)
+      await setViewport(390, 844, true)
+      for (const adminPath of ['/admin/users', '/admin/audit']) {
+        await navigateLiveApp(adminPath)
+        await waitFor(`location.pathname === ${JSON.stringify(adminPath)} && document.querySelector('.admin-back') && document.querySelector('.tabbar')`, `R7 ${pCfg.label} ${adminPath}`)
+        const phoneState = await evalJson(`(() => {
+          const tabs = [...document.querySelectorAll('.tabbar a[aria-current="page"]')].map((a) => a.getAttribute('href'));
+          const back = document.querySelector('.admin-back');
+          const r = back.getBoundingClientRect();
+          return {
+            activeTabs: tabs,
+            backW: r.width,
+            backH: r.height,
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        })()`)
+        assert.deepEqual(phoneState.activeTabs, ['/settings'], `[R7 ${pCfg.label} ${adminPath}] phone tabbar must highlight Settings tab`)
+        assert.ok(phoneState.backW >= 43.5 && phoneState.backH >= 43.5, `[R7 ${pCfg.label} ${adminPath}] phone AdminBack >= 44x44 (got ${phoneState.backW}x${phoneState.backH})`)
+        assert.equal(phoneState.overflowX, false, `[R7 ${pCfg.label} ${adminPath}] phone no horizontal overflow`)
+        await maybeShot(`r7-${adminPath.replace(/\//g, '-').slice(1)}-${pCfg.label}`)
+
+        await evalJson(`document.querySelector('.admin-back').click()`)
+        await waitFor(`location.pathname === '/settings' && document.querySelector('[data-settings-section="admin"]')`, `R7 ${pCfg.label} ${adminPath} back to phone /settings`)
+        const modalOpenOnPhone = await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`)
+        assert.equal(modalOpenOnPhone, false, `[R7 ${pCfg.label} ${adminPath}] phone back must open full-page /settings, not modal`)
+      }
+      await maybeShot(`r7-phone-settings-${pCfg.label}`)
+    }
+
+    // Member deep-link to /admin/users redirects to /
+    await setRoleAndPrefs('member', 'en', 'light')
+    await setViewport(1024, 768, false)
+    await navigateLiveApp('/admin/users')
+    await waitFor(`location.pathname === '/'`, 'R7 member redirected from /admin/users to /')
+
+    // Restore admin / en / light before (7) B.1 logout test
+    await setRoleAndPrefs('admin', 'en', 'light')
+    await setViewport(1024, 768, false)
+    await navigateLiveApp('/')
+    await waitFor(`document.querySelector('.wb-rail-me')`, 'R7 restored admin before B.1')
 
     // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
     //     host names on /login).

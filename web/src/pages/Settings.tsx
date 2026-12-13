@@ -2956,6 +2956,7 @@ function SettingsWorkbench({
     return null
   })
   const shellRef = useRef<HTMLDivElement>(null)
+  const navRef = useRef<HTMLElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const handledTargetNonce = useRef(targetNonce ?? 0)
@@ -3247,6 +3248,16 @@ function SettingsWorkbench({
 
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
+  useLayoutEffect(() => {
+    if (searching) return
+    const nav = navRef.current
+    if (!nav) return
+    const cur = nav.querySelector<HTMLElement>('.sm-nav-item[aria-current="page"]')
+    if (!cur) return
+    const group = cur.closest<HTMLElement>('.sm-group[data-settings-group="admin"]')
+    ;(group ?? cur).scrollIntoView({ block: 'nearest' })
+  }, [activeCat, searching])
+
   const renderCatNavBtn = (item: SettingsCatDef) => (
     <button
       key={item.id}
@@ -3315,9 +3326,9 @@ function SettingsWorkbench({
             ) : null}
           </label>
         </div>
-        <nav className="sm-nav" aria-label={t('settings.title')}>
+        <nav ref={navRef} className="sm-nav" aria-label={t('settings.title')}>
           {navGroups.map((g) => (
-            <div key={g.id} className="sm-group">
+            <div key={g.id} className="sm-group" data-settings-group={g.id}>
               <div className="sm-group-label">{t(g.labelKey)}</div>
               {g.id === 'admin' ? (
                 <>

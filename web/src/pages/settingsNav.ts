@@ -419,7 +419,7 @@ export const SETTINGS_LINKS: SettingsLinkDef[] = [
     group: 'admin',
     href: '/admin/users',
     labelKey: 'nav.users',
-    keywords: 'admin administration users member role invite security policy totp 2fa corrald 管理 用户 成员 角色 邀请 安全策略 两步验证',
+    keywords: 'admin administration users member role invite security policy totp 2fa corrald 管理 用户 用户管理 成员 角色 邀请 安全策略 两步验证',
     iconKey: 'users',
     requiresAdmin: true,
   },

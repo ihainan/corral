@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareSlash, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Command, Film, Gauge, KeyRound, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
 import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
 import { joinClause, t } from './i18n'
@@ -53,7 +53,7 @@ export const useCoarse = (): boolean => useMedia(COARSE_QUERY)
 export const PHONE_QUERY = '(pointer: coarse) and (max-width: 599px)'
 export const usePhoneScreen = (): boolean => useMedia(PHONE_QUERY)
 
-export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
+export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings'
 
 // Focus-visible skip link placed before the sidebar/rail so keyboard and screen
 // reader users can jump past navigation straight into the main content area.
@@ -192,16 +192,11 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
     { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={19} strokeWidth={1.75} /> },
     { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={19} strokeWidth={1.75} /> },
     ...(boot.recordings ? [{ key: 'recordings' as const, href: '/recordings', label: t('nav.recordings'), icon: <Film size={19} strokeWidth={1.75} /> }] : []),
-    ...(me?.role === 'admin'
-      ? [
-          { key: 'users' as const, href: '/admin/users', label: t('nav.users'), icon: <Users size={19} strokeWidth={1.75} /> },
-          { key: 'audit' as const, href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={19} strokeWidth={1.75} /> },
-          { key: 'sysconf' as const, href: '/admin/settings', label: t('nav.systemSettings'), icon: <ServerCog size={19} strokeWidth={1.75} /> },
-        ]
-      : []),
   ]
   const n = waiting.n ?? 0
   const name = me?.display_name || me?.username || ''
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/')
+  const settingsActive = active === 'settings' || isAdminPath
   return (
     <nav className={'wb-rail' + (held ? ' is-keys' : '')} ref={navRef} aria-label={t('nav.main')}>
       <button
@@ -225,16 +220,6 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
           title={at < 9 ? `${i.label} (${railKeyName(at + 1)})` : i.label}
           aria-keyshortcuts={at < 9 ? `Alt+${at + 1}` : undefined}
           aria-label={i.key === 'agents' && n ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n })) : i.label}
-          onClick={
-            i.key === 'sysconf'
-              ? (e) => {
-                  if (isPlainPrimaryClick(e) && isDesktopSettings()) {
-                    e.preventDefault()
-                    openSettingsModal('sysconf')
-                  }
-                }
-              : undefined
-          }
         >
           {i.icon}
           {held && at < 9 && (
@@ -254,13 +239,13 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
       <AppLink
         className="wb-rail-item"
         href="/settings"
-        aria-current={active === 'settings' ? 'page' : undefined}
+        aria-current={settingsActive ? 'page' : undefined}
         title={t('nav.settings') + ' (' + (/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘,' : 'Ctrl+,') + ')'}
         aria-label={t('nav.settings')}
         onClick={(e) => {
           if (isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings' && !path.startsWith('/settings/')) {
             e.preventDefault()
-            openSettingsModal(active === 'agents' ? 'chat' : undefined) // (from the conversations: their own part)
+            openSettingsModal(active === 'agents' ? 'chat' : isAdminPath ? 'sysconf' : undefined) // (from the conversations: their own part; from admin pages: Administration)
           }
         }}
       >
