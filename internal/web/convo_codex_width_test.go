@@ -1192,13 +1192,16 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 			hd := newFakeHerdr(t)
 			titleBang := "[ ! ] Action Required | " + threadName + " | cxtest"
 			titleDot := "[ . ] Action Required | " + threadName + " | cxtest"
-			hd.agents = []any{map[string]any{
-				"pane_id":                 "w1:p1",
-				"agent":                   "codex",
-				"agent_status":            "blocked",
-				"cwd":                     projCwd,
-				"terminal_title_stripped": titleBang,
-			}}
+			makeAgent := func(title string) []any {
+				return []any{map[string]any{
+					"pane_id":                 "w1:p1",
+					"agent":                   "codex",
+					"agent_status":            "blocked",
+					"cwd":                     projCwd,
+					"terminal_title_stripped": title,
+				}}
+			}
+			hd.setSnapshot(nil, makeAgent(titleBang))
 			hd.setScreen(string(wideBytes))
 
 			var curTitle atomic.Value
@@ -1257,6 +1260,10 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 			mustStatus(t, r, 201, "open herdr session")
 			sessID := r.json()["id"].(string)
 			eventually(t, "herdr session was never discovered", func() bool { return h.srv.herdrSocks.get(sessID) == hd.path })
+			eventually(t, "initial herdr snapshot never loaded [ ! ] title", func() bool {
+				p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+				return ok && p.Title == titleBang
+			})
 			base := "/api/sessions/" + sessID + "/herdr/panes/w1:p1/"
 
 			// 1. Wide screen with "[ ! ] Action Required | <name> | <project>" returns instance_id.
@@ -1268,11 +1275,17 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 				t.Fatalf("screen instance_id = %q, want %q (resp=%v)", inst, callID, rScr.json())
 			}
 
-			// 2. Narrow the pane AND blink the title to "[ . ] Action Required | <name> | <project>".
+			// 2. Narrow the pane AND blink BOTH the herdr snapshot title and the SSH probe title to "[ . ] Action Required | <name> | <project>".
 			hd.setScreen(string(narrowBytes))
 			curTitle.Store(titleDot)
+			hd.setSnapshot(nil, makeAgent(titleDot))
+			h.srv.herdrSocks.poke(sessID)
+			eventually(t, "herdr snapshot never flipped to [ . ] title", func() bool {
+				p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+				return ok && p.Title == titleDot
+			})
 
-			// 3. Reply with the pre-resize digest + instance_id is accepted across resize.
+			// 3. Reply with the pre-resize digest + instance_id is accepted across resize and sends enter to w1:p1.
 			rRep := admin.do("POST", base+"reply", map[string]any{
 				"digest":      digWide,
 				"instance_id": inst,
@@ -1280,8 +1293,13 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 				"choice":      "Yes, proceed (y)",
 			})
 			mustStatus(t, rRep, 200, "resized reply with Action Required title must succeed")
-			if got := len(hd.typed()); got != 1 {
-				t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
+			typed := hd.typed()
+			if len(typed) != 1 || typed[0]["method"] != "pane.send_keys" || typed[0]["pane_id"] != "w1:p1" {
+				t.Fatalf("unexpected key request: %v", typed)
+			}
+			keys, _ := typed[0]["keys"].([]any)
+			if len(keys) != 1 || keys[0] != "enter" {
+				t.Fatalf("keys = %v, want [enter] (req=%v)", keys, typed[0])
 			}
 		})
 	}

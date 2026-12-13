@@ -794,8 +794,29 @@ export function titleRead(r: AgentRow): string | undefined {
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
 
-const stablePaneTitle = (a: HerdrAgent) =>
-  isCodex(a.agent) ? a.thread_title || (a.bare_title ? '' : paneTitle(a.title)) : paneTitle(a.title)
+const CODEX_SPINNER_ONLY = /^[\s·✢✳✶✻✽*⠀-⣿◐◑◒◓○●◌]+$/u
+
+function isCodexStatusSegment(seg: string): boolean {
+  const s = seg.trim()
+  if (!s) return false
+  if (seg === '[ ! ] Action Required' || seg === '[ . ] Action Required') return true
+  return CODEX_SPINNER_ONLY.test(s)
+}
+
+// Drops at most one leading Codex 0.177 blinking status/spinner segment while
+// keeping the rest (thread name AND project) so "[ ! ]" <-> "[ . ]" blink does
+// not churn herdrRowGen while switching "Review | proj-a" -> "Review | proj-b"
+// still advances it.
+function stablePaneTitle(a: HerdrAgent): string {
+  if (!isCodex(a.agent)) return paneTitle(a.title)
+  const sep = a.title.indexOf(' | ')
+  if (sep >= 0) {
+    if (isCodexStatusSegment(a.title.slice(0, sep))) return a.title.slice(sep + 3).trim()
+  } else if (isCodexStatusSegment(a.title)) {
+    return ''
+  }
+  return paneTitle(a.title)
+}
 
 export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
   return herdrSummaryFingerprint({

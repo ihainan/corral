@@ -33,16 +33,15 @@ func isCodexSpinnerRune(r rune) bool {
 	return (r >= 0x2800 && r <= 0x28ff) || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
 }
 
-// isCodexStatusSegment reports whether seg (one " | "-delimited item of a
-// Codex terminal title) is a known status or spinner item rather than a
-// thread name or project name.
+// isCodexStatusSegment reports whether seg (a leading " | "-delimited item of
+// a Codex terminal title) is a Codex 0.177 status segment: exactly
+// "[ ! ] Action Required" or "[ . ] Action Required", or only spinner frames.
 func isCodexStatusSegment(seg string) bool {
 	s := strings.TrimSpace(seg)
 	if s == "" {
 		return false
 	}
-	switch s {
-	case "[ ! ] Action Required", "[ . ] Action Required", "Ready", "Working", "Thinking":
+	if seg == "[ ! ] Action Required" || seg == "[ . ] Action Required" {
 		return true
 	}
 	for _, r := range s {
@@ -61,17 +60,22 @@ func codexTitleParts(agent, title, cwd string) (thread string, bare bool) {
 	if !isCodexAgent(agent) {
 		return "", false
 	}
-	segs := strings.Split(title, " | ")
-	for len(segs) > 0 && isCodexStatusSegment(segs[0]) {
-		segs = segs[1:]
+	t := title
+	stripped := false
+	if head, rest, ok := strings.Cut(t, " | "); ok {
+		if isCodexStatusSegment(head) {
+			t = rest
+			stripped = true
+		}
+	} else if isCodexStatusSegment(t) {
+		t = ""
+		stripped = true
 	}
-	for len(segs) > 0 && isCodexStatusSegment(segs[len(segs)-1]) {
-		segs = segs[:len(segs)-1]
+	if !stripped {
+		t = strings.TrimLeftFunc(t, func(r rune) bool {
+			return unicode.IsSpace(r) || isCodexSpinnerRune(r) // (a spinner Codex may put before it)
+		})
 	}
-	t := strings.Join(segs, " | ")
-	t = strings.TrimLeftFunc(t, func(r rune) bool {
-		return unicode.IsSpace(r) || isCodexSpinnerRune(r) // (a spinner Codex may put before it)
-	})
 	t = strings.TrimSpace(t)
 	project := ""
 	if p := strings.TrimRight(cwd, "/"); p != "" && !homeDir.MatchString(p) {
