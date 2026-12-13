@@ -167,9 +167,17 @@ func TestCodexWidthFixtures(t *testing.T) {
 			if got, err := ResolveMenuEnterTarget("codex", screen, []string{"enter"}, "Yes, proceed (y)"); err != nil || got != "1. Yes, proceed (y)" {
 				t.Errorf("%s: partial Enter on selected opt1 = (%q, %v), want (1. Yes, proceed (y), nil)", tag, got, err)
 			}
-			// Multi-key arrow+Enter on scrolled menu must still fail closed.
-			if _, err := ResolveMenuEnterTarget("codex", screen, []string{"down", "enter"}, m.Options[1].Label); !errors.Is(err, ErrMenuUnreadable) {
-				t.Errorf("%s: partial down+enter err = %v, want ErrMenuUnreadable", tag, err)
+			// On a partial Codex menu, an option whose full text is visible (and
+			// every row between cursor and it is visible) must be answerable via
+			// down+enter; truncated options stay refused fail-closed.
+			if m.Options[1].Truncated {
+				if _, err := ResolveMenuEnterTarget("codex", screen, []string{"down", "enter"}, m.Options[1].Label); !errors.Is(err, ErrMenuUnreadable) {
+					t.Errorf("%s: truncated partial down+enter err = %v, want ErrMenuUnreadable", tag, err)
+				}
+			} else {
+				if got, err := ResolveMenuEnterTarget("codex", screen, []string{"down", "enter"}, m.Options[1].Label); err != nil || got != m.Options[1].Target {
+					t.Errorf("%s: complete visible partial down+enter = (%q, %v), want (%q, nil)", tag, got, err, m.Options[1].Target)
+				}
 			}
 		} else {
 			fullCount++
@@ -304,47 +312,75 @@ func TestCodexWidthFixtures(t *testing.T) {
 
 func TestRefineCodexLabelWithCmd(t *testing.T) {
 	// Ambiguous exact-fill token wrap: screen joined "foo" + "bar" as "foobar"
-	// (or "foo bar"), log cmd disambiguates exact whitespace.
+	// (or "foo bar"), log cmd disambiguates ONLY at '\n' wrap points while
+	// keeping in-line screen spacing authoritative.
 	cases := []struct {
-		name  string
-		label string
-		cmd   string
-		want  string
+		name    string
+		wrapped string
+		label   string
+		cmd     string
+		want    string
 	}{
 		{
-			name:  "exact_fill_missing_space",
-			label: "Yes, and don't ask again for commands that start with `curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaout.bin` (p)",
-			cmd:   "curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaa out.bin",
-			want:  "Yes, and don't ask again for commands that start with `curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaa out.bin` (p)",
+			name:    "exact_fill_missing_space",
+			wrapped: "Yes, and don't ask again for commands that start with `curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nout.bin` (p)",
+			label:   "Yes, and don't ask again for commands that start with `curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaout.bin` (p)",
+			cmd:     "curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaa out.bin",
+			want:    "Yes, and don't ask again for commands that start with `curl https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaa out.bin` (p)",
 		},
 		{
-			name:  "exact_fill_spurious_space",
-			label: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
-			cmd:   "curl https://example.com/aaabbb",
-			want:  "Yes, and don't ask again for commands that start with `curl https://example.com/aaabbb` (p)",
+			name:    "exact_fill_spurious_space",
+			wrapped: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa\nbbb` (p)",
+			label:   "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
+			cmd:     "curl https://example.com/aaabbb",
+			want:    "Yes, and don't ask again for commands that start with `curl https://example.com/aaabbb` (p)",
 		},
 		{
-			name:  "compound_command_prefix_slice",
-			label: "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/ backup` (p)",
-			cmd:   "mkdir -p /home/alice/backup && cp .env /home/alice/backup/env.bak",
-			want:  "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)",
+			name:    "compound_command_prefix_slice",
+			wrapped: "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/\nbackup` (p)",
+			label:   "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/ backup` (p)",
+			cmd:     "mkdir -p /home/alice/backup && cp .env /home/alice/backup/env.bak",
+			want:    "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)",
 		},
 		{
-			name:  "truncated_preserves_ellipsis_never_extends",
-			label: "Yes, and don't ask again for commands that start with `touch /home/alice/ proj…",
-			cmd:   "touch /home/alice/projects/file.txt",
-			want:  "Yes, and don't ask again for commands that start with `touch /home/alice/proj…",
+			name:    "truncated_preserves_ellipsis_never_extends",
+			wrapped: "Yes, and don't ask again for commands that start with `touch /home/alice/\nproj…",
+			label:   "Yes, and don't ask again for commands that start with `touch /home/alice/ proj…",
+			cmd:     "touch /home/alice/projects/file.txt",
+			want:    "Yes, and don't ask again for commands that start with `touch /home/alice/proj…",
 		},
 		{
-			name:  "unrelated_log_cmd_untouched",
-			label: "Yes, and don't ask again for commands that start with `rm -rf /tmp/a` (p)",
-			cmd:   "ls -la /tmp/b",
-			want:  "Yes, and don't ask again for commands that start with `rm -rf /tmp/a` (p)",
+			name:    "unrelated_log_cmd_untouched",
+			wrapped: "Yes, and don't ask again for commands that start with `rm -rf\n/tmp/a` (p)",
+			label:   "Yes, and don't ask again for commands that start with `rm -rf /tmp/a` (p)",
+			cmd:     "ls -la /tmp/b",
+			want:    "Yes, and don't ask again for commands that start with `rm -rf /tmp/a` (p)",
+		},
+		{
+			name:    "single_line_inline_spacing_authoritative",
+			wrapped: "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+			label:   "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+			cmd:     "touch out .txt",
+			want:    "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+		},
+		{
+			name:    "wrapped_inline_spacing_mismatch_rejected",
+			wrapped: "Yes, and don't ask again for commands that start with `touch\nout.txt` (p)",
+			label:   "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+			cmd:     "touch out .txt",
+			want:    "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+		},
+		{
+			name:    "tab_in_log_at_wrap_rejected",
+			wrapped: "Yes, and don't ask again for commands that start with `touch\nout.txt` (p)",
+			label:   "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
+			cmd:     "touch\tout.txt",
+			want:    "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := RefineCodexLabelWithCmd(tc.label, tc.cmd); got != tc.want {
+			if got := RefineCodexLabelWithCmd(tc.wrapped, tc.label, tc.cmd); got != tc.want {
 				t.Fatalf("got  %q\nwant %q", got, tc.want)
 			}
 		})
@@ -416,4 +452,179 @@ func TestCJKWrapJoinAllAgentsAndCodexScrollUp(t *testing.T) {
 	); err != nil || sent != 1 {
 		t.Fatalf("PressMenuEnterFor across resize 142->40 = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
+}
+
+func TestCodexReview2Regressions(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	menu := func(body, opt1, opt2 string) string {
+		return body + "\n› 1. " + opt1 + "\n  2. " + opt2 + "\n  Press enter to confirm or esc to cancel"
+	}
+	cmdHead := "  Would you like to run the following command?\n\n  Environment: local\n\n  $ "
+
+	// Finding 2: command body lines like "write file report" or nested headers
+	// must NEVER be mistaken for the Codex prompt header.
+	t.Run("finding2_header_in_heredoc", func(t *testing.T) {
+		a := menu(cmdHead+"cat <<'EOF'\n  content A\n  write file report\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		b := menu(cmdHead+"cat <<'EOF'\n  content B\n  write file report\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		if MenuPromptSameFor("codex", a, b) {
+			t.Fatalf("MenuPromptSameFor must reject different heredoc bodies containing 'write file report'")
+		}
+		target, err := ResolveMenuEnterTarget("codex", a, []string{"enter"}, "Yes, proceed (y)")
+		if err != nil {
+			t.Fatalf("ResolveMenuEnterTarget(a) err = %v", err)
+		}
+		sent := 0
+		if err := PressMenuEnterFor(context.Background(), "codex", a, target, false,
+			func(context.Context) (string, error) { return b, nil },
+			func(context.Context) error { sent++; return nil },
+		); !errors.Is(err, ErrMenuChanged) || sent != 0 {
+			t.Fatalf("PressMenuEnterFor(heredoc A->B) = (err=%v, sent=%d), want (ErrMenuChanged, 0)", err, sent)
+		}
+		// Even a nested "Would you like to run the following command?" inside a
+		// heredoc must keep the topmost real header and full body.
+		c := menu(cmdHead+"cat <<'EOF'\n  content A\n  Would you like to run the following command?\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		d := menu(cmdHead+"cat <<'EOF'\n  content B\n  Would you like to run the following command?\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		if MenuPromptSameFor("codex", c, d) {
+			t.Fatalf("MenuPromptSameFor must keep topmost Codex header when command body repeats header text")
+		}
+	})
+
+	// Finding 3: whitespace tolerance ONLY at wrap points; alpha\nbeta vs
+	// alpha  beta and single-line "release candidate" vs "releasecandidate"
+	// must NEVER compare equal.
+	t.Run("finding3_whitespace_only_at_wrap_points", func(t *testing.T) {
+		heredocA := menu(cmdHead+"python3 - <<'PY'\n  print('''alpha\n  beta''')\n  PY", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		heredocB := menu(cmdHead+"python3 - <<'PY'\n  print('''alpha  beta''')\n  PY", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		if MenuPromptSameFor("codex", heredocA, heredocB) {
+			t.Fatalf("MenuPromptSameFor equated alpha\\nbeta with alpha  beta")
+		}
+		printfA := menu(cmdHead+"printf '%s' 'hello\n  world'", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		printfB := menu(cmdHead+"printf '%s' 'hello  world'", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		if MenuPromptSameFor("codex", printfA, printfB) {
+			t.Fatalf("MenuPromptSameFor equated hello\\nworld with hello  world")
+		}
+		qHead := "Questions 1/1\nWhich directory?"
+		qA := menu(qHead, "release candidate", "releasecandidate")
+		qB := menu(qHead, "releasecandidate", "release candidate")
+		if MenuPromptSameFor("codex", qA, qB) {
+			t.Fatalf("MenuPromptSameFor equated swapped 'release candidate' and 'releasecandidate' options")
+		}
+		if MenuSelectedSameFor("codex", qA, qB) {
+			t.Fatalf("MenuSelectedSameFor equated 'release candidate' and 'releasecandidate'")
+		}
+		if _, err := ResolveMenuEnterTarget("codex", qB, []string{"enter"}, "release candidate"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuEnterTarget('release candidate' on 'releasecandidate') err = %v, want ErrMenuUnreadable", err)
+		}
+	})
+
+	// Finding 4: backend must reject in-line whitespace mismatch on Codex choice.
+	t.Run("finding4_inline_whitespace_choice_rejected", func(t *testing.T) {
+		const rule = "Yes, and don't ask again for commands that start with `touch out.txt` (p)"
+		shows := cmdHead + "touch out.txt\n› 1. Yes, proceed (y)\n  2. " + rule + "\n  3. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to cancel"
+		if _, err := ResolveMenuEnterTarget("codex", shows, []string{"down", "enter"}, "Yes, and don't ask again for commands that start with `touch out .txt` (p)"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuEnterTarget accepted mismatched inline space 'touch out .txt': err=%v", err)
+		}
+		if _, err := ResolveMenuEnterTarget("codex", shows, []string{"down", "enter"}, "Yes, and don't ask again for commands that start with `touch\tout.txt` (p)"); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuEnterTarget accepted tab 'touch\\tout.txt': err=%v", err)
+		}
+		if got, err := ResolveMenuEnterTarget("codex", shows, []string{"down", "enter"}, rule); err != nil || got != "2. "+rule {
+			t.Fatalf("ResolveMenuEnterTarget exact screen target = (%q, %v), want (2. %s, nil)", got, err, rule)
+		}
+	})
+
+	// Finding 6: partial Codex menu allows down+enter on fully visible option 2
+	// (including when Codex scrolls option 3 into view after down), while still
+	// refusing truncated options.
+	t.Run("finding6_partial_codex_visible_option_answerable", func(t *testing.T) {
+		raw60, err := os.ReadFile(filepath.Join("testdata", "codex-width", "0.177.4-60x14-exec-justify-visible.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s60 := string(raw60)
+		m60, ok := ParseChoiceMenuFor("codex", s60)
+		if !ok || !m60.Scrolled || len(m60.Options) != 2 || m60.Options[1].Truncated {
+			t.Fatalf("60x14-exec-justify parsed = (ok=%v, m=%+v), want scrolled with untruncated opt2", ok, m60)
+		}
+		want2, err := ResolveMenuEnterTarget("codex", s60, []string{"down", "enter"}, m60.Options[1].Label)
+		if err != nil || want2 != m60.Options[1].Target {
+			t.Fatalf("ResolveMenuEnterTarget 60x14 opt2 = (%q, %v), want (%q, nil)", want2, err, m60.Options[1].Target)
+		}
+		// Simulate cursor moved to option 2 AND Codex scrolling option 3 into view.
+		s60Moved := strings.Replace(
+			strings.Replace(s60, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+			"  2. Yes, and don't ask again", "› 2. Yes, and don't ask again", 1,
+		)
+		s60MovedScrolled := strings.Replace(
+			s60Moved,
+			"  Press enter to confirm or esc to cancel",
+			"  3. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to cancel",
+			1,
+		)
+		sent := 0
+		if err := PressMenuEnterFor(context.Background(), "codex", s60, want2, true,
+			func(context.Context) (string, error) { return s60MovedScrolled, nil },
+			func(context.Context) error { sent++; return nil },
+		); err != nil || sent != 1 {
+			t.Fatalf("PressMenuEnterFor 60x14 opt2 scrolled = (err=%v, sent=%d), want (nil, 1)", err, sent)
+		}
+
+		// Truncated option 2 on 40x14-exec-short stays refused.
+		raw40, err := os.ReadFile(filepath.Join("testdata", "codex-width", "0.177.4-40x14-exec-short-visible.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s40 := string(raw40)
+		m40, ok := ParseChoiceMenuFor("codex", s40)
+		if !ok || !m40.Scrolled || len(m40.Options) != 2 || !m40.Options[1].Truncated {
+			t.Fatalf("40x14-exec-short parsed = (ok=%v, m=%+v), want scrolled with truncated opt2", ok, m40)
+		}
+		if _, err := ResolveMenuEnterTarget("codex", s40, []string{"down", "enter"}, m40.Options[1].Label); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("40x14-exec-short truncated opt2 down+enter err = %v, want ErrMenuUnreadable", err)
+		}
+		if _, err := ResolveMenuDigitTarget("codex", s40, []string{"2"}, m40.Options[1].Label); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("40x14-exec-short truncated opt2 digit err = %v, want ErrMenuUnreadable", err)
+		}
+	})
+
+	// Finding 8: ZWJ emoji display width matches tmux 3.5a and TS textCols.
+	t.Run("finding8_zwj_emoji_display_width", func(t *testing.T) {
+		if got := MenuDisplayWidth("👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻 abcdefghij"); got != 21 {
+			t.Fatalf("MenuDisplayWidth(5x ZWJ + ascii) = %d, want 21", got)
+		}
+		if got := MenuDisplayWidth("👨‍👩‍👧‍👦👍🏽☀️🇨🇳"); got != 8 {
+			t.Fatalf("MenuDisplayWidth(family+skintone+sunVS16+flag) = %d, want 8", got)
+		}
+		zwjScreen, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "codex-zwj-emoji-width.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok := ParseChoiceMenuFor("codex", string(zwjScreen))
+		if !ok || len(m.Options) != 2 || m.Options[1].Label != "Yes, for `touch abcdefghijklmnopq` (p)" {
+			t.Fatalf("ZWJ menu parsed = (%v, %+v)", ok, m)
+		}
+	})
+
+	// Finding 9: CJK-to-CJK wrap preserves real spaces when line broke early,
+	// and joins without space only when the wrap was forced at pane width.
+	t.Run("finding9_cjk_early_vs_forced_wrap", func(t *testing.T) {
+		earlyRaw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-cjk-early-wrap-space.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlyM, ok := ParseChoiceMenuFor("claude", string(earlyRaw))
+		if !ok || len(earlyM.Options) != 2 || earlyM.Options[0].Label != "甲 乙" {
+			t.Fatalf("early CJK wrap parsed = (%v, %+v), want '甲 乙'", ok, earlyM)
+		}
+		forcedRaw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-cjk-forced-wrap-join.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		forcedM, ok := ParseChoiceMenuFor("claude", string(forcedRaw))
+		if !ok || len(forcedM.Options) != 2 || forcedM.Options[0].Label != "甲乙丙丁戊己" {
+			t.Fatalf("forced CJK wrap parsed = (%v, %+v), want '甲乙丙丁戊己'", ok, forcedM)
+		}
+	})
 }

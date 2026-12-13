@@ -2049,20 +2049,47 @@ type paneReply struct {
 	turn       chan struct{} // holds a token while an answer is under way
 	users      int           // holding or waiting for the turn
 	digest     string
+	digests    map[string]struct{} // every digest accepted for the last answer (requested + resized live)
 	instanceID string
-	stateHash  string // the prompt (question, tab and interaction state) answered from: its FullHash (sem gate only)
+	stateHash  string // the prompt (question, tab and interaction state) answered from: its FullHash (sem gate / codex dedup)
 	at         time.Time
 }
 
+func (r *paneReply) record(reqDigest, liveDigest, instanceID, stateHash string, at time.Time) {
+	r.digest = reqDigest
+	r.digests = make(map[string]struct{}, 2)
+	if reqDigest != "" {
+		r.digests[reqDigest] = struct{}{}
+	}
+	if liveDigest != "" {
+		r.digests[liveDigest] = struct{}{}
+	}
+	r.instanceID = instanceID
+	r.stateHash = stateHash
+	r.at = at
+}
+
+func (r *paneReply) hasDigest(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	if r.digest == digest {
+		return true
+	}
+	_, ok := r.digests[digest]
+	return ok
+}
+
 // repeats reports whether a reply would answer again what this pane's last
-// answer answered: the same screen, or the same prompt instance showing the
-// same question in the same interaction state. The same instance in another state is the next step of
-// one answer (Enter after a cursor move, the next tab, the review's Submit).
+// answer answered: any digest accepted for that answer, or the same prompt
+// instance showing the same question in the same interaction state. The same
+// instance in another state is the next step of one answer (Enter after a
+// cursor move, the next tab, the review's Submit).
 func (r *paneReply) repeats(digest, instanceID, promptHash string) bool {
 	if instanceID != "" && r.instanceID != "" && instanceID != r.instanceID {
 		return false // (two prompts that read the same: the next one is not a repeat)
 	}
-	if r.digest != "" && r.digest == digest {
+	if r.hasDigest(digest) {
 		return true
 	}
 	return instanceID != "" && r.instanceID == instanceID && promptHash != "" && r.stateHash == promptHash
@@ -2120,7 +2147,19 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	hp, _ := s.herdrSocks.paneOf(sess.ID, pane)
+	hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane)
+	if !hasHP || strings.TrimSpace(hp.Agent) == "" {
+		if socket := s.herdrSocks.get(sess.ID); socket != "" {
+			if snapCli, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+				if snap, serr := snapCli.Snapshot(ctx); serr == nil && snap != nil {
+					if liveP, found := herdrSnapshotPane(snap, pane); found {
+						hp = liveP
+					}
+				}
+				_ = snapCli.Close()
+			}
+		}
+	}
 	agentKind := canonicalAgentKind(hp.Agent)
 	var full, text, digest string
 	var cut bool
@@ -2162,15 +2201,26 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		s.countdowns.remember(digest, []byte(full))
 	}
-	if agentKind == "codex" {
-		s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), full)
-	}
 	// Shown with the lines the terminal wrapped joined (see unwrapScreen);
 	// its digest still that of the screen as shown, as an answer checks it.
 	if !cut {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if agentKind == "codex" {
+		cxLog := s.codexLogPathForHerdrPane(ctx, sess, s.herdrSocks.get(sess.ID), pane)
+		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, cxLog)
+		switch cxMatch.Status {
+		case convo.InstanceOK:
+			if cxMatch.CallID != "" {
+				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cxMatch.CallID)
+				resp["instance_id"] = cxMatch.CallID
+				resp["instance_status"] = cxMatch.Status
+			}
+		case convo.InstanceNotFound:
+			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+		}
+	}
 	if ocFocusedChoice != "" {
 		resp["focused_choice"] = ocFocusedChoice
 	}
@@ -2711,16 +2761,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
 	}
-	verifiedDigest := digest
-	if shownDigest != digest {
-		codexResized := agentKind == "codex" && s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), fullShown)
-		if codexResized {
-			verifiedDigest = shownDigest
-		} else if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
-			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
-			return
-		}
-	}
 	reqInstID := strings.TrimSpace(wantInstanceID)
 	if reqInstID == "" && alertBind != nil {
 		if alertBind.releasedSubagentID != "" {
@@ -2729,7 +2769,58 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			reqInstID = strings.TrimSpace(alertBind.instanceID)
 		}
 	}
-	if time.Since(lock.at) < answeredFor && lock.repeats(digest, reqInstID, "") {
+	liveCodexCallID := ""
+	codexStateHash := ""
+	if agentKind == "codex" {
+		codexStateHash = codexDedupStateHash(fullShown, keys, text)
+		cxLog := s.codexLogPathForHerdrPane(ctx, sess, socket, pane)
+		cxMatch := s.verifyCodexLiveCall(ctx, sess, pane, cxLog, reqInstID)
+		switch cxMatch.Status {
+		case convo.InstanceAnswered:
+			if reqInstID != "" {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				writeErrorExtra(w, http.StatusConflict, "already_answered", "this prompt was already answered", screen)
+				return
+			}
+		case convo.InstanceSuperseded:
+			if reqInstID != "" {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+				return
+			}
+		case convo.InstanceOK:
+			if reqInstID != "" && cxMatch.CallID != reqInstID {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+				return
+			}
+			liveCodexCallID = cxMatch.CallID
+			if liveCodexCallID != "" {
+				screen["instance_id"] = liveCodexCallID
+			}
+		default:
+			if reqInstID != "" && cxMatch.Status != convo.InstanceLogUnreadable {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+			}
+		}
+	}
+	verifiedDigest := digest
+	if shownDigest != digest {
+		codexResized := agentKind == "codex" && reqInstID != "" && liveCodexCallID != "" &&
+			s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), fullShown, reqInstID, liveCodexCallID)
+		if codexResized {
+			verifiedDigest = shownDigest
+		} else if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
+			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
+			return
+		}
+	}
+	dedupInstID := reqInstID
+	if dedupInstID == "" && liveCodexCallID != "" {
+		dedupInstID = liveCodexCallID
+	}
+	if time.Since(lock.at) < answeredFor &&
+		(lock.repeats(digest, dedupInstID, codexStateHash) || lock.repeats(shownDigest, dedupInstID, codexStateHash)) {
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
@@ -3296,14 +3387,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					textChanged = true
 				}
 			} else if _, hasInitMenu := convo.ParseChoiceMenuFor(agentKind, fullShown); hasInitMenu {
-				if !convo.MenuPromptSameFor(agentKind, fullShown, afterFull) {
+				if (agentKind == "codex" && afterDigest != shownDigest && liveCodexCallID == "") ||
+					!convo.MenuPromptSameFor(agentKind, fullShown, afterFull) ||
+					!convo.MenuSelectedSameFor(agentKind, fullShown, afterFull) {
 					textChanged = true
-				} else {
-					initSel, ok1 := convo.MenuSelectedTargetFor(agentKind, fullShown)
-					liveSel, ok2 := convo.MenuSelectedTargetFor(agentKind, afterFull)
-					if !ok1 || !ok2 || !convo.MenuTargetMatchesFor(agentKind, liveSel, initSel) {
-						textChanged = true
-					}
 				}
 			} else if afterDigest != shownDigest {
 				if agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now()) {
@@ -3558,7 +3645,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					spaceChanged = true
 				}
 			} else if afterDigest != shownDigest {
-				codexSame := agentKind == "codex" && convo.MenuPromptSameFor("codex", fullShown, afterFull) && codexCursorSame(fullShown, afterFull)
+				codexSame := agentKind == "codex" && liveCodexCallID != "" && convo.MenuPromptSameFor("codex", fullShown, afterFull) && codexCursorSame(fullShown, afterFull)
 				if !codexSame && (agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now())) {
 					spaceChanged = true
 				}
@@ -3606,9 +3693,17 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				answeredInstID = verifiedClaude.instID
 			} else if verifiedClaude.ambiguous && len(verifiedClaude.candidates) > 0 {
 				answeredInstID = herdrAmbiguousInstanceToken(verifiedClaude.candidates)
+			} else if liveCodexCallID != "" {
+				answeredInstID = liveCodexCallID
 			}
 		}
-		lock.digest, lock.instanceID, lock.stateHash, lock.at = digest, answeredInstID, "", time.Now()
+		lock.record(digest, shownDigest, answeredInstID, codexStateHash, time.Now())
+		if agentKind == "codex" {
+			if answeredInstID != "" {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), answeredInstID)
+			}
+			s.codexScreens.invalidateKey(semScreenKey(sess.ID, pane, digest))
+		}
 		s.notePaneInput(sess.ID, pane)
 		if devinPane && len(keys) == 1 && keys[0] == "esc" {
 			s.mayMarkRoundInterrupted(sess.ID, pane, roundBeforePress, doneDecisionEvidence{

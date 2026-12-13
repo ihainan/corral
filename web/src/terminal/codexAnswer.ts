@@ -1,6 +1,6 @@
 import type { ReplyTarget } from './ReplyDialog'
 
-type Screen = { text: string; digest: string; cut?: boolean }
+type Screen = { text: string; digest: string; cut?: boolean; instance_id?: string }
 import { codexCursor, codexQuestionKey } from './menu'
 import { ApiError } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
@@ -48,7 +48,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
     const keys = [n > cur ? 'down' : 'up']
     const want = cur + (n > cur ? 1 : -1)
     try {
-      await target.reply({ digest: s.digest, keys, once: true })
+      await target.reply({ digest: s.digest, ...(s.instance_id ? { instance_id: s.instance_id } : {}), keys, once: true })
     } catch (e) {
       if (isCorraldUnknownResult(e)) throw e
       if (refused(e)) {
@@ -80,7 +80,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   if (codexCursor(s.text) !== n || qOf(s.text) !== q0) throw pressed ? new Unsure() : new NotAsShown()
   if (!alive()) throw pressed ? new Unsure() : new NotAsShown()
   try {
-    await target.reply({ digest: s.digest, text: clean, once: true })
+    await target.reply({ digest: s.digest, ...(s.instance_id ? { instance_id: s.instance_id } : {}), text: clean, once: true })
   } catch (e) {
     if (isCorraldUnknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e

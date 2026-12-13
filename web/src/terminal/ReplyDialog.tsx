@@ -381,7 +381,7 @@ export function useReply(
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
         const extraInst = typeof e.extra.instance_id === 'string' ? e.extra.instance_id : undefined
         const extraFocused = typeof e.extra.focused_choice === 'string' ? e.extra.focused_choice : undefined
-        const needsInst = targetRef.current.agent === 'claude' || !targetRef.current.agent
+        const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || !targetRef.current.agent
         const needsFocused = targetRef.current.agent === 'opencode'
         if (typeof e.extra.digest === 'string' && (extraInst || !needsInst) && (extraFocused || !needsFocused)) {
           setScreen(
@@ -668,7 +668,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => !busy && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="reply-key" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="reply-what" title={c.original || undefined}>
@@ -755,7 +755,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
 // so it asks as that one does.)
 function useConfirm(
   screen: { text: string; digest: string; instance_id?: string; focused_choice?: string } | null,
-  opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[],
+  opts: { key: string; label: string; rawLabel?: string; keys?: string[]; truncated?: boolean }[],
   send: (keys: string[], choice?: string) => void,
   onStart?: () => void,
   canAct?: () => boolean,
@@ -769,8 +769,9 @@ function useConfirm(
   }, [asked])
   const choose = (key: string, given?: string[]) => {
     if (canAct && !canAct()) return
-    onStart?.()
     const o = opts.find((x) => x.key === key)
+    if (o?.truncated) return
+    onStart?.()
     const keys = given ?? o?.keys ?? [key] // (a row chosen by the arrows: its own keys — cursorMenu)
     if (o && lasting(o.label) && !(asked?.key === key && asked.digest === digest)) return setAsked({ key, digest })
     setAsked(null)
@@ -1261,7 +1262,10 @@ export function InlineReply({
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(cx?.scrolled || cxMenu?.scrolled)
-  const codexLogCmd = target.agent === 'codex' && pending?.name === 'Bash' ? pending.detail : undefined
+  const codexLogCmd =
+    target.agent === 'codex' && pending?.name === 'Bash' && !!screen?.instance_id && pending.id === screen.instance_id
+      ? pending.detail
+      : undefined
   const activeOpts = codexLogCmd ? refineCodexChoices(opts, codexLogCmd) : opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
@@ -1387,7 +1391,7 @@ export function InlineReply({
   useAnswerKeys(
     active && !structured && !shownLive && !settlingAsk,
     ready,
-    opts.map((o) => o.key),
+    opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
     cardRef,
     (k) => {
@@ -1632,7 +1636,7 @@ export function InlineReply({
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => !busy && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>

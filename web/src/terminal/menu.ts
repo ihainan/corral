@@ -306,6 +306,11 @@ function isFullWidthPunct(cp: number): boolean {
   )
 }
 
+const openingFullWidthPunct = new Set([
+  0x3008, 0x300a, 0x300c, 0x300e, 0x3010, 0x3014, 0x3016, 0x3018, 0x301a,
+  0xff08, 0xff3b, 0xff5b, 0x201c, 0x2018,
+])
+
 const closingFullWidthPunct = new Set([
   0x3001, 0x3002, 0x3009, 0x300b, 0x300d, 0x300f, 0x3011, 0x3015, 0x3017, 0x3019, 0x301b,
   0xff0c, 0xff0e, 0xff1a, 0xff1b, 0xff01, 0xff1f, 0xff09, 0xff3d, 0xff5d,
@@ -320,11 +325,37 @@ function firstCodePoint(s: string): number {
   return s.length ? s.codePointAt(0)! : -1
 }
 
-function isCJKWrapJoin(a: string, b: string): boolean {
-  if (!a || !b) return false
+function nextCJKUnitCols(b: string): number {
+  if (!b) return 0
+  const chars = [...b]
+  const first = chars[0].codePointAt(0)!
+  if (openingFullWidthPunct.has(first)) {
+    let end = 1
+    if (end < chars.length) end++
+    while (end < chars.length && closingFullWidthPunct.has(chars[end].codePointAt(0)!)) end++
+    return textCols(chars.slice(0, end).join(''))
+  }
+  if (isCJKOrFullWidth(first)) {
+    let end = 1
+    while (end < chars.length && closingFullWidthPunct.has(chars[end].codePointAt(0)!)) end++
+    return textCols(chars.slice(0, end).join(''))
+  }
+  let end = 0
+  while (end < chars.length && !/\s/.test(chars[end]) && !isCJKOrFullWidth(chars[end].codePointAt(0)!)) end++
+  if (end === 0) end = 1
+  return textCols(chars.slice(0, end).join(''))
+}
+
+function isCJKWrapJoin(a: string, b: string, prevRawCols: number, maxLineCols: number): boolean {
+  if (!a || !b || maxLineCols <= 0 || prevRawCols <= 0) return false
   const last = lastCodePoint(a)
   const first = firstCodePoint(b)
-  return (isCJKOrFullWidth(last) && isCJKOrFullWidth(first)) || isFullWidthPunct(last) || closingFullWidthPunct.has(first)
+  if (!((isCJKOrFullWidth(last) && isCJKOrFullWidth(first)) || isFullWidthPunct(last) || closingFullWidthPunct.has(first))) {
+    return false
+  }
+  let unit = nextCJKUnitCols(b)
+  if (unit < 2 && isCJKOrFullWidth(first)) unit = 2
+  return prevRawCols + unit > maxLineCols
 }
 
 function isCodexPathContStart(next: string): boolean {
@@ -340,11 +371,12 @@ function isCodexScrollArrow(l: string): boolean {
   return t === '↓' || t === '↑'
 }
 
-// A choice of Codex's wrapped: rejoined without spurious spaces at CJK/full-width
-// wraps, mid-hyphen breaks, backtick-span path "/" wraps, closing backticks, or
-// full-width mid-token hard wraps (kept in exact parity with internal/convo/menu_enter.go).
+// A choice of Codex's wrapped: rejoined without spurious spaces at forced
+// CJK/full-width wraps, mid-hyphen breaks, backtick-span path "/" wraps,
+// closing backticks, or full-width mid-token hard wraps (kept in exact parity
+// with internal/convo/menu_enter.go).
 function joinWrappedCodex(acc: string, prevPart: string, b: string, prevRawCols: number, maxLineCols: number): string {
-  if (isCJKWrapJoin(acc, b)) return acc + b
+  if (isCJKWrapJoin(acc, b, prevRawCols, maxLineCols)) return acc + b
   if (/[A-Za-z0-9]-$/.test(acc)) return acc + b
   const ticks = (acc.match(/`/g) ?? []).length
   if (ticks % 2 === 1 && b) {
@@ -377,60 +409,93 @@ function codexOptionTruncated(label: string, hasOpt1Shortcut: boolean): boolean 
   return false
 }
 
-// Replace the backtick-quoted command span inside a Codex approval option label
-// with the exact slice from the rollout log's cmd when non-whitespace chars match.
-// Never extends a truncated label (preserves trailing "…").
-export function refineCodexChoiceLabel(label: string, cmd: string): string {
-  if (!label || !cmd) return label
-  const openIdx = label.indexOf('`')
-  if (openIdx < 0) return label
-  const afterOpen = label.slice(openIdx + 1)
-  let span: string
-  let suffix: string
-  const closeRel = afterOpen.indexOf('`')
-  if (closeRel >= 0) {
-    span = afterOpen.slice(0, closeRel)
-    suffix = afterOpen.slice(closeRel)
-  } else if (afterOpen.endsWith('…')) {
-    span = afterOpen.slice(0, -1)
-    suffix = '…'
+function matchWrapSegmentsInCmd(segs: string[], cmd: string): string {
+  if (segs.length < 2 || !cmd) return ''
+  for (const seg of segs) {
+    if (!seg) return ''
+  }
+  let unique = ''
+  let found = false
+  const first = segs[0]
+  for (let off = 0; off <= cmd.length - first.length; ) {
+    const idx = cmd.indexOf(first, off)
+    if (idx < 0) break
+    let pos = idx + first.length
+    let ok = true
+    for (let k = 1; k < segs.length; k++) {
+      const next = segs[k]
+      if (cmd.startsWith(next, pos)) {
+        pos += next.length
+      } else if (pos < cmd.length && cmd[pos] === ' ' && cmd.startsWith(next, pos + 1)) {
+        pos += 1 + next.length
+      } else {
+        ok = false
+        break
+      }
+    }
+    if (ok) {
+      const cand = cmd.slice(idx, pos)
+      if (!/[\r\n\t]/.test(cand)) {
+        if (!found) {
+          unique = cand
+          found = true
+        } else if (unique !== cand) {
+          return ''
+        }
+      }
+    }
+    off = idx + 1
+  }
+  return unique
+}
+
+// Refine ONLY the display text of a Codex approval option label using the
+// rollout log's cmd. The screen's in-line spacing is authoritative: wrappedLabel
+// carries '\n' at terminal wrap points, and cmd may ONLY choose whether each
+// wrap point inside the backtick span becomes "" or a single " ". Never extends
+// a truncated label (preserves trailing "…") and never rewrites in-line text.
+export function refineCodexChoiceLabel(label: string, cmd: string, wrappedLabel?: string): string {
+  if (!label || !cmd || !wrappedLabel) return label
+  const wOpen = wrappedLabel.indexOf('`')
+  const lOpen = label.indexOf('`')
+  if (wOpen < 0 || lOpen < 0) return label
+  const wAfter = wrappedLabel.slice(wOpen + 1)
+  const lAfter = label.slice(lOpen + 1)
+  let wSpan: string
+  let lSuffix: string
+  const wClose = wAfter.indexOf('`')
+  if (wClose >= 0) {
+    const lClose = lAfter.indexOf('`')
+    if (lClose < 0) return label
+    wSpan = wAfter.slice(0, wClose)
+    lSuffix = lAfter.slice(lClose)
+  } else if (wAfter.endsWith('…') && lAfter.endsWith('…')) {
+    wSpan = wAfter.slice(0, -1)
+    lSuffix = '…'
   } else {
     return label
   }
-  const compactSpan = span.replace(/\s+/g, '')
-  if (!compactSpan) return label
-  let compactCmd = ''
-  const origStarts: number[] = []
-  const origEnds: number[] = []
-  for (let i = 0; i < cmd.length; ) {
-    const cp = cmd.codePointAt(i)!
-    const ch = String.fromCodePoint(cp)
-    const sz = ch.length
-    if (!/\s/.test(ch)) {
-      for (let k = 0; k < sz; k++) {
-        origStarts.push(i)
-        origEnds.push(i + sz)
-      }
-      compactCmd += ch
-    }
-    i += sz
-  }
-  const pos = compactCmd.indexOf(compactSpan)
-  if (pos < 0) return label
-  const slice = cmd.slice(origStarts[pos], origEnds[pos + compactSpan.length - 1])
-  if (/[\r\n]/.test(slice)) return label
-  return label.slice(0, openIdx + 1) + slice + suffix
+  if (!wSpan.includes('\n')) return label
+  const segs = wSpan.split('\n')
+  if (segs.some((s) => !s)) return label
+  const refined = matchWrapSegmentsInCmd(segs, cmd)
+  if (!refined) return label
+  return label.slice(0, lOpen + 1) + refined + lSuffix
 }
 
+// Refine display labels ONLY (never mutate rawLabel, so the choice value
+// submitted to the server stays the screen-derived target).
 export function refineCodexChoices(opts: Choice[], cmd?: string): Choice[] {
   if (!cmd || !opts.length) return opts
   let changed = false
   const out = opts.map((o) => {
-    const nextLabel = refineCodexChoiceLabel(o.label, cmd)
-    const nextRaw = o.rawLabel ? refineCodexChoiceLabel(o.rawLabel, cmd) : o.rawLabel
-    if (nextLabel === o.label && nextRaw === o.rawLabel) return o
+    const base = o.rawLabel ?? o.label
+    const refined = refineCodexChoiceLabel(base, cmd, o.wrappedLabel)
+    if (refined === base) return o
+    const nextLabel = refined.length > maxCodexLabel ? refined.slice(0, maxCodexLabel - 1) + '…' : refined
+    if (nextLabel === o.label) return o
     changed = true
-    return { ...o, label: nextLabel, ...(nextRaw !== undefined ? { rawLabel: nextRaw } : {}) }
+    return { ...o, label: nextLabel }
   })
   return changed ? out : opts
 }
@@ -595,7 +660,7 @@ function hasCueInTail(lines: string[], start: number, end: number, re: RegExp): 
   return false
 }
 
-export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[]; truncated?: boolean } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
+export type Choice = { key: string; label: string; rawLabel?: string; wrappedLabel?: string; desc?: string; keys?: string[]; truncated?: boolean } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification; wrappedLabel: option lines joined with '\n' preserving wrap points)
 
 // footerSupportsDigitKeys reports whether a menu's footer explicitly advertises
 // digit-key selection for its options (e.g. "1-4 to select", "press number to
@@ -692,11 +757,9 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let hasScrollCue = codexScrollBelow
   let hasFooterCue = beside || !!rawFooter
   let maxLineCols = 0
-  if (codex) {
-    for (const l of lines) {
-      const w = textCols(l.trimEnd())
-      if (w > maxLineCols) maxLineCols = w
-    }
+  for (const l of lines) {
+    const w = textCols(l.trimEnd())
+    if (w > maxLineCols) maxLineCols = w
   }
   const maxFooter = hasAskFooter ? 12 : menuFooterLimit
   const maxSkipped = hasAskFooter ? 48 : menuFooterLimit
@@ -818,7 +881,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   const footer = rawFooter ?? lines.slice(end).join(' ')
   const useDigits = footerSupportsDigitKeys(footer)
-  const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean; submit?: boolean; truncated?: boolean }[] = []
+  const rows: { key: string; label: string; rawLabel: string; wrappedLabel: string; desc?: string; selected: boolean; submit?: boolean; truncated?: boolean }[] = []
   let marked = 0
   let top = -1
   let more: { text: string; softWrap: boolean; rawCols: number }[] = [] // (lines going on from the choice above them)
@@ -832,24 +895,24 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
           const selected = !!sm[1]
           if (selected) marked++
           const lbl = sm[2]
-          rows.unshift({ key: '↵', label: lbl, rawLabel: lbl, selected, submit: true })
+          rows.unshift({ key: '↵', label: lbl, rawLabel: lbl, wrappedLabel: lbl, selected, submit: true })
           seenSubmit = true
           continue
         }
       }
       if (goesOn(lines, i, beside, codex)) {
-        more.unshift({ text: moreLine.exec(lines[i])![1], softWrap: false, rawCols: codex ? textCols(lines[i].trimEnd()) : 0 })
+        more.unshift({ text: moreLine.exec(lines[i])![1], softWrap: false, rawCols: textCols(lines[i].trimEnd()) })
         continue
       }
       if (!told && rows.length > 0 && !rows[0].submit && goesBetween(lines, i, Number(rows[0].key))) {
         const rawLine = lines[i]
         const prevRaw = i > 0 ? lines[i - 1] : ''
         const softWrap = rawLine.length > 0 && rawLine[0] !== ' ' && rawLine[0] !== '\t' && !prevRaw.endsWith(' ') && !prevRaw.endsWith('\t')
-        more.unshift({ text: rawLine.trim(), softWrap, rawCols: codex ? textCols(rawLine.trimEnd()) : 0 })
+        more.unshift({ text: rawLine.trim(), softWrap, rawCols: textCols(rawLine.trimEnd()) })
         continue
       }
       if (!told && rows.length === 0 && goesAfterLast(lines, i, hasFooterCue)) {
-        more.unshift({ text: lines[i].trim(), softWrap: true, rawCols: codex ? textCols(lines[i].trimEnd()) : 0 })
+        more.unshift({ text: lines[i].trim(), softWrap: true, rawCols: textCols(lines[i].trimEnd()) })
         continue
       }
       // (A blank or a rule with more choices above it: still the menu.)
@@ -866,13 +929,15 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     const most = codex || wideLabel ? maxCodexLabel : maxLabel
     const clipped = (s: string) => (s.length > most ? s.slice(0, most - 1) + '…' : s)
     let label: string
+    const wrappedLines = [m[3].trim()]
+    let prevCols = textCols(lines[i].trimEnd())
     if (told && !beside) {
       label = m[3]
     } else if (codex) {
       label = m[3]
       let prevPart = m[3]
-      let prevCols = textCols(lines[i].trimEnd())
       for (const p of more) {
+        wrappedLines.push(p.text.trim())
         if (p.softWrap && isSoftWrappedPathJoin(label, p.text)) {
           label += p.text
         } else {
@@ -882,17 +947,23 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         prevCols = p.rawCols
       }
     } else {
-      label = more.reduce(
-        (acc, p) => ((p.softWrap && isSoftWrappedPathJoin(acc, p.text)) || isCJKWrapJoin(acc, p.text) ? acc + p.text : acc + ' ' + p.text),
-        m[3],
-      )
+      label = m[3]
+      for (const p of more) {
+        wrappedLines.push(p.text.trim())
+        if ((p.softWrap && isSoftWrappedPathJoin(label, p.text)) || isCJKWrapJoin(label, p.text, prevCols, maxLineCols)) {
+          label += p.text
+        } else {
+          label += ' ' + p.text
+        }
+        prevCols = p.rawCols
+      }
     }
     const desc = told && !beside && more.length ? clipped(more.map((p) => p.text).join(' ')) : undefined
     more = []
     top = i
     const selected = !!m[1]
     const fullLabel = label.replace(/\s+/g, ' ').trim()
-    rows.unshift({ key: m[2], label: clipped(fullLabel), rawLabel: fullLabel, ...(desc ? { desc } : {}), selected })
+    rows.unshift({ key: m[2], label: clipped(fullLabel), rawLabel: fullLabel, wrappedLabel: wrappedLines.join('\n'), ...(desc ? { desc } : {}), selected })
     if (selected) marked++
   }
   if (top > 0) {
@@ -910,6 +981,9 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         last.rawLabel += '…'
         const most = maxCodexLabel
         last.label = last.rawLabel.length > most ? last.rawLabel.slice(0, most - 1) + '…' : last.rawLabel
+      }
+      if (!last.wrappedLabel.endsWith('…')) {
+        last.wrappedLabel += '…'
       }
       last.truncated = true
       hasScrollCue = true
@@ -957,6 +1031,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     key: r.key,
     label: r.label,
     rawLabel: r.rawLabel,
+    wrappedLabel: r.wrappedLabel,
     ...(r.desc ? { desc: r.desc } : {}),
     ...(r.truncated ? { truncated: true } : {}),
     ...(!useDigits || r.submit ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
@@ -2068,27 +2143,27 @@ export function codexCursor(text: string): number | undefined {
 }
 
 // codexQuestionKey: a Codex question as drawn — its words, which of how
-// many, and its choices (whitespace-normalized across terminal wraps; strict on
-// option count, numbers, and non-whitespace text): one question told from
-// another of the same words. Null: not a question told apart.
+// many, and its choices (preserving in-line whitespace so options like
+// "release candidate" and "releasecandidate" stay distinct): one question told
+// from another of the same words. Null: not a question told apart.
 export function codexQuestionKey(text: string): string | null {
   const a = codexAsk(text)
   if (!a || a.kind !== 'question') return null
   const m = codexMenu(text)
   if (m.top < 0 || !m.out.length) return null
-  const compact = (s: string) => s.replace(/\s+/g, '')
   return [
-    compact(a.question),
+    a.question.trim(),
     a.index,
     a.total,
     m.out.length,
-    ...m.out.map((o) => `${o.key}:${compact(o.rawLabel ?? o.label)}`),
+    ...m.out.map((o) => `${o.key}:${o.rawLabel ?? o.label}`),
   ].join('\n')
 }
 
 // sameWrappedText mirrors internal/convo/menu_enter.go: a '\n' in one multi-line
-// subject may match '\n', '', or horizontal spaces in the other, while spaces
-// not at a line break must still match strictly.
+// text may match '\n', '', or a single ASCII space ' ' in the other, while
+// spaces not at a line break (multiple spaces, tabs, or spaces with no wrap
+// break) must match strictly.
 function sameWrappedText(a: string, b: string): boolean {
   if (a === b) return true
   if (!a || !b) return false
@@ -2110,14 +2185,14 @@ function sameWrappedText(a: string, b: string): boolean {
     if (i < a.length && j < b.length && a[i] === b[j]) stack.push([i + 1, j + 1])
     if (i < a.length && a[i] === '\n') {
       stack.push([i + 1, j])
-      for (let k = j; k < b.length && (b[k] === ' ' || b[k] === '\t'); k++) {
-        stack.push([i + 1, k + 1])
+      if (j < b.length && b[j] === ' ') {
+        stack.push([i + 1, j + 1])
       }
     }
     if (j < b.length && b[j] === '\n') {
       stack.push([i, j + 1])
-      for (let k = i; k < a.length && (a[k] === ' ' || a[k] === '\t'); k++) {
-        stack.push([k + 1, j + 1])
+      if (i < a.length && a[i] === ' ') {
+        stack.push([i + 1, j + 1])
       }
     }
   }
@@ -2127,12 +2202,75 @@ function sameWrappedText(a: string, b: string): boolean {
 const promptHeaderRe =
   /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
 
+const codexKnownHeaderRe =
+  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
+
+const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)/
+
 function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
   let end = top
   if (codex) {
     while (end > 0 && isCodexScrollArrow(lines[end - 1])) end--
+    let turnBound = 0
+    let topHeader = -1
+    let seenContent = false
+    for (let i = end - 1; i >= 0; i--) {
+      const l = lines[i]
+      const trimmed = l.trim()
+      if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
+        if (seenContent) {
+          turnBound = i + 1
+          break
+        }
+        continue
+      }
+      if (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
+        if (seenContent) {
+          turnBound = i + 1
+          break
+        }
+        continue
+      }
+      if (!trimmed || isDecorativeLine(l)) continue
+      seenContent = true
+      const clean = stripBoxLine(l)
+      if (/^implement\s+this\s+plan\?$/i.test(clean)) {
+        turnBound = 0
+        topHeader = -1
+        break
+      }
+      if (codexKnownHeaderRe.test(clean)) {
+        topHeader = i
+        continue
+      }
+      if (i + 1 < end) {
+        const nextClean = stripBoxLine(lines[i + 1])
+        if (nextClean && codexKnownHeaderRe.test(`${clean} ${nextClean}`)) {
+          topHeader = i
+        }
+      }
+    }
+    let start = turnBound
+    if (topHeader >= 0) {
+      let bodyAbove = false
+      for (let j = turnBound; j < topHeader; j++) {
+        if (codexBodyFieldRe.test(stripBoxLine(lines[j]))) {
+          bodyAbove = true
+          break
+        }
+      }
+      if (!bodyAbove) start = topHeader
+    }
+    return lines
+      .slice(start, end)
+      .filter((l) => {
+        const t = l.trim()
+        return t && !isDecorativeLine(l)
+      })
+      .map((l) => stripBoxLine(l))
+      .filter(Boolean)
+      .join('\n')
   }
-  const maxLead = codex ? 2 : 1
   let bound = 0
   let seenContent = false
   for (let i = end - 1; i >= 0; i--) {
@@ -2156,20 +2294,13 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     seenContent = true
     const clean = stripBoxLine(l)
     const leadSpaces = /^ */.exec(l)![0].length
-    if (leadSpaces <= maxLead && /^implement\s+this\s+plan\?$/i.test(clean)) {
+    if (leadSpaces <= 1 && /^implement\s+this\s+plan\?$/i.test(clean)) {
       bound = 0
       break
     }
-    if (leadSpaces <= maxLead && promptHeaderRe.test(clean)) {
+    if (leadSpaces <= 1 && promptHeaderRe.test(clean)) {
       bound = i
       break
-    }
-    if (codex && leadSpaces <= maxLead && i + 1 < end) {
-      const nextClean = stripBoxLine(lines[i + 1])
-      if (nextClean && promptHeaderRe.test(`${clean} ${nextClean}`)) {
-        bound = i
-        break
-      }
     }
   }
   return lines
@@ -2184,8 +2315,9 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
 }
 
 // menuPromptSame mirrors Go's MenuPromptSameFor: compares two screens of the
-// same agent's menu ignoring terminal wrap whitespace inside labels and subject
-// while staying strict on option count, option numbers, and non-whitespace text.
+// same agent's menu allowing whitespace differences ONLY at '\n' wrap points
+// (both subject and option labels), while staying strict on option count,
+// option numbers, truncation state, and all in-line whitespace.
 export function menuPromptSame(a: string, b: string, agent?: string): boolean {
   const codex = agent === 'codex'
   const parse = (text: string) => {
@@ -2204,12 +2336,12 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
   const pa = parse(a)
   const pb = parse(b)
   if (!pa || !pb || pa.opts.length !== pb.opts.length) return false
-  const compact = (s: string) => s.replace(/\s+/g, '')
   for (let i = 0; i < pa.opts.length; i++) {
     if (pa.opts[i].key !== pb.opts[i].key) return false
-    const la = compact(pa.opts[i].rawLabel ?? pa.opts[i].label)
-    const lb = compact(pb.opts[i].rawLabel ?? pb.opts[i].label)
-    if (!la || la !== lb) return false
+    if (!!pa.opts[i].truncated !== !!pb.opts[i].truncated) return false
+    const la = pa.opts[i].wrappedLabel ?? pa.opts[i].rawLabel ?? pa.opts[i].label
+    const lb = pb.opts[i].wrappedLabel ?? pb.opts[i].rawLabel ?? pb.opts[i].label
+    if (!la || !sameWrappedText(la, lb)) return false
   }
   return sameWrappedText(pa.subject, pb.subject)
 }
@@ -2252,9 +2384,10 @@ export function codexOptions(labels: string[]): { label: string; desc?: string }
 // wide and full-width ones and emoji shown as pictures (a flag, two in
 // all), none for a mark put on the one before (not one beside it), else one.
 function cols(ch: string): number {
+  const c = ch.codePointAt(0)!
+  if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0xad) return 0
   if (/[\p{Mn}\p{Me}]/u.test(ch)) return 0 // (not a spacing mark, Mc: that takes its column)
   if (/[\u200b-\u200f\u2060\ufeff]/u.test(ch)) return 0 // (zero-width space, joiners, marks)
-  const c = ch.codePointAt(0)!
   if (c >= 0x1f1e6 && c <= 0x1f1ff) return 1 // (a flag's two halves, two columns between them)
   if (/\p{Emoji_Presentation}/u.test(ch)) return 2
   return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0x303e) || (c >= 0x3041 && c <= 0x33ff) || (c >= 0x3400 && c <= 0x4dbf) ||

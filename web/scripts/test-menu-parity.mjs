@@ -21,7 +21,7 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices, codexAsk, codexMenu, menuPromptSame, refineCodexChoiceLabel } = await import(
+const { choices, codexAsk, codexMenu, codexQuestionKey, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
   `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
 )
 
@@ -66,6 +66,7 @@ for (const tc of cases) {
     refineCodexChoiceLabel(
       "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/ backup` (p)",
       'mkdir -p /home/alice/backup && cp .env /home/alice/backup/env.bak',
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/\nbackup` (p)",
     ),
     "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)",
   )
@@ -73,9 +74,84 @@ for (const tc of cases) {
     refineCodexChoiceLabel(
       "Yes, and don't ask again for commands that start with `touch /home/alice/ proj…",
       'touch /home/alice/projects/file.txt',
+      "Yes, and don't ask again for commands that start with `touch /home/alice/\nproj…",
     ),
     "Yes, and don't ask again for commands that start with `touch /home/alice/proj…",
   )
+
+  // Review 2 regression checks (Findings 2, 3, 4, 6, 8, 9):
+  const mkCodex = (body, opt1, opt2) =>
+    `${body}\n› 1. ${opt1}\n  2. ${opt2}\n  Press enter to confirm or esc to cancel`
+  const cmdHead = '  Would you like to run the following command?\n\n  Environment: local\n\n  $ '
+
+  // Finding 2: heredoc containing "write file report" must not be mistaken for header.
+  assert.equal(
+    menuPromptSame(
+      mkCodex(`${cmdHead}cat <<'EOF'\n  content A\n  write file report\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      mkCodex(`${cmdHead}cat <<'EOF'\n  content B\n  write file report\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      'codex',
+    ),
+    false,
+    'TS menuPromptSame must not mistake command body line for Codex header',
+  )
+
+  // Finding 3: alpha\nbeta vs alpha  beta and swapped "release candidate" vs "releasecandidate".
+  assert.equal(
+    menuPromptSame(
+      mkCodex(`${cmdHead}python3 - <<'PY'\n  print('''alpha\n  beta''')\n  PY`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      mkCodex(`${cmdHead}python3 - <<'PY'\n  print('''alpha  beta''')\n  PY`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      'codex',
+    ),
+    false,
+    'TS menuPromptSame must distinguish alpha\\nbeta from alpha  beta',
+  )
+  const qA = ['Questions 1/1', 'Which directory?', '› 1. release candidate', '  2. releasecandidate', '  3. None of the above', '  tab to add notes | enter to submit answer'].join('\n')
+  const qB = ['Questions 1/1', 'Which directory?', '› 1. releasecandidate', '  2. release candidate', '  3. None of the above', '  tab to add notes | enter to submit answer'].join('\n')
+  assert.equal(menuPromptSame(qA, qB, 'codex'), false, 'TS menuPromptSame must distinguish swapped whitespace options')
+  assert.notEqual(codexQuestionKey(qA), codexQuestionKey(qB), 'TS codexQuestionKey must distinguish swapped whitespace options')
+
+  // Finding 4: lagging log must not rewrite single-line spacing or rawLabel, and tabs at wrap points are rejected.
+  const fullShort = readFileSync(join(parityDir, '../codex-width/0.177.4-142x40-exec-short-visible.txt'), 'utf8')
+  const shortOpts = choices(fullShort, 'codex')
+  for (const staleCmd of ['touch out .txt', 'touch\tout.txt']) {
+    const refined = refineCodexChoices(shortOpts, staleCmd)
+    assert.equal(refined[1].label, shortOpts[1].label, `stale cmd ${JSON.stringify(staleCmd)} must not rewrite single-line label`)
+    assert.equal(refined[1].rawLabel, shortOpts[1].rawLabel, `stale cmd ${JSON.stringify(staleCmd)} must not rewrite rawLabel`)
+  }
+  const wrappedOpt = [
+    {
+      key: '2',
+      label: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
+      rawLabel: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
+      wrappedLabel: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa\nbbb` (p)",
+      keys: ['down', 'enter'],
+    },
+  ]
+  const refinedWrap = refineCodexChoices(wrappedOpt, 'curl https://example.com/aaabbb')
+  assert.equal(
+    refinedWrap[0].label,
+    "Yes, and don't ask again for commands that start with `curl https://example.com/aaabbb` (p)",
+    'refineCodexChoices updates display label at wrap point',
+  )
+  assert.equal(
+    refinedWrap[0].rawLabel,
+    wrappedOpt[0].rawLabel,
+    'refineCodexChoices must keep rawLabel as the screen-derived submission target',
+  )
+
+  // Finding 6: partial Codex menu marks only truncated options as truncated.
+  const justify60 = readFileSync(join(parityDir, '../codex-width/0.177.4-60x14-exec-justify-visible.txt'), 'utf8')
+  const justify60Menu = codexMenu(justify60)
+  assert.equal(justify60Menu.scrolled, true, '60x14-exec-justify must be partial/scrolled')
+  assert.equal(!!justify60Menu.out[1].truncated, false, '60x14-exec-justify opt2 is completely visible and not truncated')
+  const short40 = readFileSync(join(parityDir, '../codex-width/0.177.4-40x14-exec-short-visible.txt'), 'utf8')
+  const short40Menu = codexMenu(short40)
+  assert.equal(short40Menu.scrolled, true, '40x14-exec-short must be partial/scrolled')
+  assert.equal(!!short40Menu.out[1].truncated, true, '40x14-exec-short opt2 is cut and must be marked truncated')
+
+  // Finding 8: ZWJ emoji width parity.
+  assert.equal(textCols('👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻 abcdefghij'), 21, 'textCols(5x ZWJ + ascii) must be 21')
+  assert.equal(textCols('👨‍👩‍👧‍👦👍🏽☀️🇨🇳'), 8, 'textCols(emoji clusters) must be 8')
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.
@@ -96,6 +172,8 @@ const replySrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'ReplyDia
 const askCardSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askCard.tsx'), 'utf8')
 const i18nSrc = readFileSync(join(repoRoot, 'web', 'src', 'i18n.ts'), 'utf8')
 assert.match(replySrc, /choice\?: string/, 'ReplyDialog must include optional choice in reply payload')
+assert.match(replySrc, /pending\.id === screen\.instance_id/, 'InlineReply must gate Codex log refinement on matching call_id')
+assert.match(replySrc, /\|\| !!o\.truncated/, 'ReplyDialog/InlineReply must disable truncated option buttons')
 assert.match(replySrc, /e\.code === 'menu_unreadable'/, 'ReplyDialog must handle 409 menu_unreadable')
 assert.equal(
   (replySrc.match(/\{changed === 'menu' \|\| changed === 'unreadable' \? \(/g) ?? []).length,

@@ -2614,9 +2614,6 @@ func (s *Server) readPaneScreenFor(sess *term.Session, pane string, agyPane bool
 	}
 	if err == nil && !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		s.countdowns.remember(digest, []byte(full))
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && canonicalAgentKind(hp.Agent) == "codex" {
-			s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), full)
-		}
 	}
 	return text, digest, err == nil
 }

@@ -8021,6 +8021,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	codexQueueNow := false
 	menuWant := ""
 	initialReplyScreen := ""
+	liveReplyDigest := b.Digest
+	codexDedupState := ""
 	semLogPath := ""
 	semPromptKind := ""
 	semPromptTool := ""
@@ -8323,6 +8325,52 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 				}
 			}
+			liveCodexCallID := ""
+			if front.agent == "codex" {
+				wantCallID := strings.TrimSpace(b.InstanceID)
+				cxMatch := s.verifyCodexLiveCall(ctx, sess, b.Pane, front.log, wantCallID)
+				switch cxMatch.Status {
+				case convo.InstanceAnswered:
+					if wantCallID != "" {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+						return
+					}
+				case convo.InstanceSuperseded:
+					if wantCallID != "" {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return
+					}
+				case convo.InstanceOK:
+					if wantCallID != "" && cxMatch.CallID != wantCallID {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return
+					}
+					liveCodexCallID = cxMatch.CallID
+					semInstanceID = cxMatch.CallID
+				default:
+					if wantCallID != "" && cxMatch.Status != convo.InstanceLogUnreadable {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
+					}
+				}
+				if answer != nil && time.Since(answer.at) < answeredFor && semInstanceID != "" {
+					candState := codexDedupStateHash(replyScreenText, b.Keys, text)
+					if answer.repeats(b.Digest, semInstanceID, candState) {
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
+						return
+					}
+				}
+			}
 			gate = "reply:" + b.Digest
 			if front.agent == "claude" {
 				if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
@@ -8414,7 +8462,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 				}
 				initialReplyScreen = string(res.Out)
-				wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, b.Digest, b.Keys, b.Choice)
+				wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, b.Digest, b.Keys, b.Choice, strings.TrimSpace(b.InstanceID), liveCodexCallID)
 				if !ok {
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
 					ended.Done()
@@ -8426,15 +8474,28 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, status, code, msg)
 					return
 				}
-				if front.agent == "codex" && liveDigest != "" && liveDigest != b.Digest {
-					gate = replyGateWithDigest(gate, liveDigest)
+				if front.agent == "codex" {
+					if liveDigest != "" {
+						liveReplyDigest = liveDigest
+					}
+					codexDedupState = codexDedupStateHash(initialReplyScreen, b.Keys, text)
+					if answer != nil && time.Since(answer.at) < answeredFor &&
+						(answer.repeats(b.Digest, semInstanceID, codexDedupState) || answer.repeats(liveReplyDigest, semInstanceID, codexDedupState)) {
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
+						return
+					}
+					if liveDigest != "" && liveDigest != b.Digest {
+						gate = replyGateWithDigest(gate, liveDigest)
+					}
 				}
 				if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}
 			}
-			if wantInst != "" && !verifiedInstance {
+			if front.agent == "claude" && wantInst != "" && !verifiedInstance {
 				ended.Done()
 				detail := "instance_not_found"
 				if !hadSemCache {
@@ -9190,10 +9251,21 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		outcome = "unknown" // (typed in part, or all of it but Enter, or it is not known)
 	}
 	if answer != nil && outcome != "refused" {
-		answer.digest, answer.instanceID, answer.at = b.Digest, semInstanceID, time.Now()
-		answer.stateHash = ""
+		dedupState := ""
 		if semExpected != nil && semInstanceID != "" {
-			answer.stateHash = semExpected.FullHash
+			dedupState = semExpected.FullHash
+		} else if front.agent == "codex" {
+			if codexDedupState == "" {
+				codexDedupState = codexDedupStateHash(initialReplyScreen, b.Keys, text)
+			}
+			dedupState = codexDedupState
+		}
+		answer.record(b.Digest, liveReplyDigest, semInstanceID, dedupState, time.Now())
+		if front.agent == "codex" {
+			if semInstanceID != "" {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), semInstanceID)
+			}
+			s.codexScreens.invalidateKey(semScreenKey(sess.ID, b.Pane, b.Digest))
 		}
 	}
 	switch {

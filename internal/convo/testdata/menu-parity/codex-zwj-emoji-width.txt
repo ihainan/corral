@@ -1,0 +1,6 @@
+👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻 abcdefghij
+› 1. Run
+  2. Yes, for `touch
+     abcdefghijklmno
+     pq` (p)
+  Press enter to confirm or esc to cancel

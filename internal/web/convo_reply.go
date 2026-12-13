@@ -76,11 +76,21 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
 	s.countdowns.remember(digest, shown)
-	if agent == "codex" {
-		s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), string(shown))
-	}
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if agent == "codex" {
+		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
+		switch cxMatch.Status {
+		case convo.InstanceOK:
+			if cxMatch.CallID != "" {
+				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
+				resp["instance_id"] = cxMatch.CallID
+				resp["instance_status"] = cxMatch.Status
+			}
+		case convo.InstanceNotFound:
+			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+		}
+	}
 	if agent == "claude" {
 		if sem, ok := convo.ParseClaudePromptSemanticWithJoined(string(shown), joined); ok {
 			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
@@ -463,15 +473,15 @@ func (s *Server) replyMenuTargetForScreen(agent string, rawScreen []byte, wantDi
 	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd, nil)
 }
 
-func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, curDigest, code, msg string, ok bool) {
+func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice, wantCallID, liveCallID string) (wantTarget, curDigest, code, msg string, ok bool) {
 	var cd *screenCountdowns
 	var codexResizeOK func(livePlain string) bool
 	if s != nil {
 		cd = &s.countdowns
-		if agent == "codex" && sessID != "" && pane != "" && wantDigest != "" {
+		if agent == "codex" && sessID != "" && pane != "" && wantDigest != "" && wantCallID != "" && liveCallID != "" {
 			key := semScreenKey(sessID, pane, wantDigest)
 			codexResizeOK = func(livePlain string) bool {
-				return s.codexScreens.matchesResize(key, livePlain)
+				return s.codexScreens.matchesResize(key, livePlain, wantCallID, liveCallID)
 			}
 		}
 	}

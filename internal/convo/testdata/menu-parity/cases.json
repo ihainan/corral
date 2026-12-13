@@ -258,5 +258,46 @@
       "Yes, proceed (y)",
       "Yes, and don't ask again for commands that start with `rsync -a --delete ./dist/ /var/www/dashboard/releases/current/` (p)"
     ]
+  },
+  {
+    "name": "codex-width-60x14-exec-justify-scrolled",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-60x14-exec-justify-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)"
+    ]
+  },
+  {
+    "name": "codex-zwj-emoji-width",
+    "agent": "codex",
+    "file": "codex-zwj-emoji-width.txt",
+    "selected": 0,
+    "labels": [
+      "Run",
+      "Yes, for `touch abcdefghijklmnopq` (p)"
+    ]
+  },
+  {
+    "name": "claude-cjk-early-wrap-space",
+    "agent": "claude",
+    "file": "claude-cjk-early-wrap-space.txt",
+    "selected": 0,
+    "labels": [
+      "甲 乙",
+      "取消"
+    ]
+  },
+  {
+    "name": "claude-cjk-forced-wrap-join",
+    "agent": "claude",
+    "file": "claude-cjk-forced-wrap-join.txt",
+    "selected": 0,
+    "labels": [
+      "甲乙丙丁戊己",
+      "取消"
+    ]
   }
 ]
