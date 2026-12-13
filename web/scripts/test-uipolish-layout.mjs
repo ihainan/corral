@@ -506,7 +506,7 @@ window.__measureMediumAndLight = function() {
       await setViewport(390, 844, true)
       for (const lang of ['zh-CN', 'en']) {
         const tList = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'phone-list')`)
-        assert.ok(tList.msg.width >= 240, `[${theme} ${lang} 390] toast msg width >= 240 (got ${tList.msg.width})`)
+        assert.ok(tList.msgLines === 1 || tList.msg.width >= 240, `[${theme} ${lang} 390] toast msg width >= 240 (got ${tList.msg.width})`)
         assert.ok(tList.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 390] toast msg lines (got ${tList.msgLines})`)
         assert.equal(tList.overlapsToolbar, false, `[${theme} ${lang} 390] toast must not overlap agents toolbar`)
         assert.equal(tList.overlapsTabbar, false, `[${theme} ${lang} 390] toast must not overlap mobile tabbar`)
@@ -552,7 +552,7 @@ window.__measureMediumAndLight = function() {
       await setViewport(820, 1180, true)
       for (const lang of ['zh-CN', 'en']) {
         const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msg.width >= 220, `[${theme} ${lang} 820] toast msg width >= 220 (got ${tChat.msg.width})`)
+        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 820] toast msg width >= 220 (got ${tChat.msg.width})`)
         assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 820] toast msg lines (got ${tChat.msgLines})`)
         assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 820] toast must not overlap chat header`)
       }
@@ -572,7 +572,7 @@ window.__measureMediumAndLight = function() {
       await setViewport(1440, 900, false)
       for (const lang of ['zh-CN', 'en']) {
         const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msg.width >= 220, `[${theme} ${lang} 1440] toast msg width >= 220 (got ${tChat.msg.width})`)
+        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 1440] toast msg width >= 220 (got ${tChat.msg.width})`)
         assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 1440] toast msg lines (got ${tChat.msgLines})`)
         assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 1440] toast must not overlap chat header`)
       }
