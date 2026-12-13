@@ -68,8 +68,8 @@ assert.match(chatSrc, /const dropping = \(e: React\.DragEvent\) => !pi &&/, 'fil
 // 5. i18n strings (zh & en) match specification.
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 assert.match(i18nSrc, /'convo\.piReadOnly':\s*'pi 目前只能查看，请在终端里输入'/)
-assert.match(i18nSrc, /'convo\.piNoLog':\s*'这个 pi 会话还没有消息'/)
-assert.match(i18nSrc, /'convo\.piAmbiguous':\s*'同一目录有多个 pi，无法确定对应的会话，请在终端里查看'/)
+assert.match(i18nSrc, /'convo\.piNoLog':\s*'这个 pi 会话还没有消息。'/)
+assert.match(i18nSrc, /'convo\.piAmbiguous':\s*'同一目录有多个 pi，无法确定对应的会话，请在终端里查看。'/)
 assert.match(i18nSrc, /'convo\.openTerminal':\s*'打开终端'/)
 assert.match(i18nSrc, /'convo\.effort\.off':\s*'关'/)
 assert.match(i18nSrc, /'convo\.piReadOnly':\s*'pi is read-only here; please type in the terminal\.'/)

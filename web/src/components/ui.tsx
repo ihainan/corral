@@ -1148,7 +1148,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const itemHeightsRef = useRef<Map<number, number>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
-  const needsReclipRef = useRef(false)
+  const settledVisibleIdsRef = useRef<string | null>(null)
 
   const clear = useCallback(() => {
     for (const st of timerStateRef.current.values()) {
@@ -1158,7 +1158,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     shownIdsRef.current.clear()
     itemHeightsRef.current.clear()
     prevVisibleIdsRef.current = []
-    needsReclipRef.current = false
+    settledVisibleIdsRef.current = null
     setHovered(false)
     setFocused(false)
     setFocusedToastId(null)
@@ -1488,7 +1488,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
     const root = toastsRef.current
     if (!root || typeof root.querySelectorAll !== 'function') {
-      needsReclipRef.current = false
+      settledVisibleIdsRef.current = awaitingAnchor ? null : visibleIdsKey
       return
     }
     let changed = false
@@ -1508,9 +1508,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       Number.isFinite(availableH) &&
       fittedArrival.length > 0 &&
       heightOfList(fittedArrival) > availableH
-    needsReclipRef.current = needsReclip
+    settledVisibleIdsRef.current = awaitingAnchor || needsReclip ? null : visibleIdsKey
     if (changed || needsReclip) setHeightTick((n) => n + 1)
-  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor])
+  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId])
 
   // Clear focused flag if the focused toast was dismissed/unmounted.
   useEffect(() => {
@@ -1527,7 +1527,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // remaining time on hover, focus, hold hook, or temporary height clamping.
   useEffect(() => {
     const activeItemIds = new Set(items.map((x) => x.id))
-    const clippingPending = awaitingAnchor || needsReclipRef.current
+    const clippingPending = awaitingAnchor || settledVisibleIdsRef.current !== visibleIdsKey
     const visibleIdSet = clippingPending ? new Set<number>() : new Set(visible.map((x) => x.id))
     const timers = timerStateRef.current
 
@@ -1608,6 +1608,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <div
         ref={toastsRef}
         className={'toasts' + (anchorPlace === 'top' ? ' is-top' : '')}
+        data-toast-count={items.length}
         aria-live="polite"
         style={toastStyle}
         onMouseEnter={() => setHovered(true)}

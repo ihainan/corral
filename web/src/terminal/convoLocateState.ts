@@ -37,6 +37,34 @@ export function convoNoneCopy(
 }
 
 /**
+ * Picks the short title key for each convoNoneCopy() empty/status state.
+ */
+export function convoNoneTitleKey(copyKey: I18nKey): I18nKey {
+  switch (copyKey) {
+    case 'convo.noLog':
+    case 'convo.piNoLog':
+      return 'convo.state.newTitle'
+    case 'convo.locating':
+      return 'convo.state.locatingTitle'
+    case 'convo.claudeStarting':
+      return 'convo.state.claudeStartingTitle'
+    case 'convo.notFound':
+      return 'convo.state.notFoundTitle'
+    case 'convo.notTold':
+    case 'convo.piAmbiguous':
+      return 'convo.state.ambiguousTitle'
+    case 'convo.unsupported':
+    case 'convo.noReader':
+    case 'convo.noSqlite3':
+      return 'convo.state.unavailableTitle'
+    case 'convo.otherAgent':
+      return 'convo.state.otherAgentTitle'
+    default:
+      return 'convo.state.noAgentTitle'
+  }
+}
+
+/**
  * Picks the composer blocked-hint copy key when the conversation is not bound yet.
  */
 export function composerUnboundCopyKey(

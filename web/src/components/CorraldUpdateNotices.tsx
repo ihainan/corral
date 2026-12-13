@@ -217,7 +217,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     if (!userId) return
     void check()
 
-    const onRefresh = () => void check()
+    const onRefresh = () => void check(true)
     const onVis = () => {
       if (document.visibilityState === 'visible') {
         void check()

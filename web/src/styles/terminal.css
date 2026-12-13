@@ -1808,20 +1808,98 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   padding: 16px max(16px, env(safe-area-inset-right, 0px)) 28px max(16px, env(safe-area-inset-left, 0px));
   font-family: var(--font-ui); font-size: var(--fs-body); line-height: var(--lh-body); overflow-wrap: anywhere;
 }
-.convo-state { display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; max-width: 100%; box-sizing: border-box; padding: 48px 8px; color: var(--term-fg-2); text-align: center; }
-.convo-state p { margin: 0; max-width: min(32em, 100%); overflow-wrap: anywhere; }
+/* Empty and status states inside the conversation canvas: optically centered
+   between header and composer (margin: auto 0 degrades cleanly to top-aligned
+   scrolling on short viewports and when pending messages sit underneath). */
+.convo-col:has(> .convo-state) {
+  min-height: 100%;
+  box-sizing: border-box;
+}
+.convo-state {
+  margin: auto 0;
+  display: flex; flex-direction: column; align-items: center; gap: 16px;
+  width: 100%; max-width: 100%; box-sizing: border-box;
+  padding: 20px 8px 32px;
+  color: var(--term-fg-2); text-align: center;
+}
+.convo-state.has-pending { margin: 0; gap: 20px; padding-top: 24px; padding-bottom: 12px; }
+.convo-state-body {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  width: 100%; max-width: min(480px, 100%); box-sizing: border-box;
+  padding: 24px 20px; border-radius: var(--r-lg);
+}
+.convo-state-icon { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 4px; }
+.convo-state-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--term-fg) 7%, var(--term-bg));
+  color: var(--term-fg-2);
+}
+.convo-state-badge.is-danger {
+  background: color-mix(in srgb, var(--term-danger-text) 12%, var(--term-bg));
+  color: var(--term-danger-text);
+}
+.convo-state-spin { animation: spin 1.1s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .convo-state-spin { animation: reduced-pulse 2.4s ease-in-out infinite; }
+}
+.convo-state-title {
+  margin: 0; max-width: 100%;
+  font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600;
+  color: var(--term-fg); overflow-wrap: anywhere;
+}
+.convo-state p {
+  margin: 0; max-width: min(44ch, 100%);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--term-fg-2); overflow-wrap: anywhere; text-wrap: balance;
+}
 .convo-diag-hint {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 8px;
+  margin-top: 4px;
   font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3);
 }
 .convo-diag-link {
-  color: var(--term-accent-text); font-weight: 500; text-decoration: none;
-  display: inline-flex; align-items: center; min-height: 32px;
+  position: relative;
+  color: var(--term-accent-text); font-weight: 500;
+  text-decoration: underline; text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--term-accent-text) 45%, transparent);
+  display: inline-flex; align-items: center; min-height: 28px;
 }
-.convo-diag-link:hover { text-decoration: underline; }
-.convo-state .btn { height: auto; min-height: 44px; min-width: 44px; max-width: 100%; padding: 8px 16px; white-space: normal; }
+@media (hover: hover) { .convo-diag-link:hover { text-decoration-color: currentColor; } }
+.convo-diag-link:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--term-bg), 0 0 0 4px var(--term-accent-text); border-radius: var(--r-sm); }
+.convo-state .btn {
+  position: relative;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: auto; min-height: 34px; min-width: 44px; max-width: 100%;
+  margin-top: 8px; padding: 6px 14px;
+  border-radius: var(--r);
+  border: 1px solid var(--term-line-strong);
+  background: transparent;
+  color: var(--term-fg-2);
+  font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
+  white-space: normal;
+  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+.convo-state .btn svg { flex: none; color: var(--term-fg-3); transition: color 0.12s var(--ease); }
+@media (hover: hover) {
+  .convo-state .btn:hover {
+    background: var(--term-hover);
+    border-color: color-mix(in srgb, var(--term-fg) 26%, transparent);
+    color: var(--term-fg);
+  }
+  .convo-state .btn:hover svg { color: var(--term-fg-2); }
+}
+.convo-state .btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--term-bg), 0 0 0 4px var(--term-accent-text); }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-state .btn::after { content: ''; position: absolute; inset: -6px -4px; }
+  .convo-diag-link::after { content: ''; position: absolute; inset: -8px -4px; }
+}
+@media (max-width: 520px) {
+  .convo-state { padding: 16px 4px 28px; }
+  .convo-state-body { padding: 20px 12px; }
+}
 /* (A new conversation: what was sent waits under its note, as it would in the thread.) */
-.convo-state-pending { align-self: stretch; display: flex; flex-direction: column; gap: 14px; text-align: start; color: var(--term-fg); margin-top: 12px; }
+.convo-state-pending { align-self: stretch; display: flex; flex-direction: column; gap: 14px; text-align: start; color: var(--term-fg); margin-top: 4px; }
 .convo-older { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-way); text-align: center; }
 .convo-cut { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-way); }
 .convo-working, .convo-note { margin: 0; padding-left: 24px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); }

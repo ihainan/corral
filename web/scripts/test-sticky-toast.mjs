@@ -608,6 +608,21 @@ try {
     /onShown\s*:/,
     'CorraldUpdateNotices must mark standard notices seen only when onShown fires',
   )
+  assert.match(
+    noticesSrc,
+    /const onRefresh = \(\) => void check\(true\)/,
+    'CorraldUpdateNotices explicit refresh events must force-recheck rather than dropping while another check is in flight',
+  )
+  assert.match(
+    rawUiSrc,
+    /settledVisibleIdsRef\.current = awaitingAnchor \|\| needsReclip \? null : visibleIdsKey/,
+    'ToastProvider must bind settled visibility to the committed visibleIdsKey',
+  )
+  assert.match(
+    rawUiSrc,
+    /\[baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId\]/,
+    'ToastProvider measurement layout effect must re-run on heightTick and focusedToastId',
+  )
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

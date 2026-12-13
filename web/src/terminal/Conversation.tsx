@@ -50,7 +50,7 @@ import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
-import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
+import { convoNoneCopy, convoNoneTitleKey, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
@@ -2041,22 +2041,63 @@ export function ConversationView({
       </div>
     )
   })
+  const stateProgram = convo.bind?.agent || agent?.program || tabProgram || selfRow?.program || undefined
+  const switchToTerminal = canTermView && !splitShown ? () => showTermView(true) : onShowTerminal
+  const terminalAction = { label: t('convo.switchToTerminal'), onClick: switchToTerminal }
   let body: ReactNode
   if (starting && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)))
     body = (
-      <div className="convo-state">
-        <p role="status">{t('convo.startingAgent')}</p>
-        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
-        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
-      </div>
+      <ConvoEmptyState
+        icon={<AgentIcon program={stateProgram} size={40} />}
+        title={t('convo.state.startingTitle')}
+        body={t('convo.startingAgent')}
+        statusRole
+        action={terminalAction}
+        pending={pending.length > 0 ? pendingList : undefined}
+      />
     )
-  else if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
-  else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
+  else if (convo.status === 'loading')
+    body = (
+      <ConvoEmptyState
+        icon={
+          stateProgram ? (
+            <AgentIcon program={stateProgram} size={40} />
+          ) : (
+            <span className="convo-state-badge">
+              <Loader size={20} strokeWidth={1.75} className="convo-state-spin" />
+            </span>
+          )
+        }
+        title={t('convo.loading')}
+        statusRole
+      />
+    )
+  else if (convo.status === 'error')
+    body = (
+      <ConvoEmptyState
+        icon={
+          <span className="convo-state-badge is-danger">
+            <TriangleAlert size={20} strokeWidth={1.75} />
+          </span>
+        }
+        title={t('convo.state.errorTitle')}
+        body={t('convo.error')}
+        action={terminalAction}
+      />
+    )
   else if (convo.status === 'none') {
     if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
       body = null
     } else {
       const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
+      const noneTitleKey = convoNoneTitleKey(noneCopy.key)
+      const noneProgram =
+        stateProgram ||
+        (noneCopy.key === 'convo.claudeStarting'
+          ? 'claude'
+          : noneCopy.key === 'convo.piNoLog' || noneCopy.key === 'convo.piAmbiguous'
+            ? 'pi'
+            : undefined)
       const diagTextKey =
         diagHint?.code && diagHint.textKind
           ? diagHint.textKind === 'reason'
@@ -2064,22 +2105,25 @@ export function ConversationView({
             : diagIssueKey(diagHint.code)
           : ''
       const diagReasonText = diagTextKey && hasKey(diagTextKey) ? t(diagTextKey as I18nKey, diagHint?.params) : ''
-      body = (
-        <div className="convo-state">
-          <p role={convo.reason === 'locating' ? 'status' : undefined}>
-            {t(noneCopy.key, noneCopy.params)}
+      const diagExtra =
+        (convo.reason === 'unsupported' || convo.reason === 'no_reader' || convo.reason === 'no_sqlite3') && diagHint ? (
+          <p className="convo-diag-hint">
+            {diagReasonText && <span>{t('hostDiag.convoReasonLine', { reason: diagReasonText })}</span>}
+            <AppLink className="convo-diag-link" href={hostDiagnosticsHref(diagHint.hostId)}>
+              {t('hostDiag.viewLink')}
+            </AppLink>
           </p>
-          {(convo.reason === 'unsupported' || convo.reason === 'no_reader' || convo.reason === 'no_sqlite3') && diagHint && (
-            <p className="convo-diag-hint">
-              {diagReasonText && <span>{t('hostDiag.convoReasonLine', { reason: diagReasonText })}</span>}
-              <AppLink className="convo-diag-link" href={hostDiagnosticsHref(diagHint.hostId)}>
-                {t('hostDiag.viewLink')}
-              </AppLink>
-            </p>
-          )}
-          <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
-          {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
-        </div>
+        ) : undefined
+      body = (
+        <ConvoEmptyState
+          icon={<AgentIcon program={noneProgram} size={40} />}
+          title={t(noneTitleKey, noneCopy.params)}
+          body={t(noneCopy.key, noneCopy.params)}
+          statusRole={convo.reason === 'locating'}
+          extra={diagExtra}
+          action={terminalAction}
+          pending={convo.reason === 'no_log' && pending.length > 0 ? pendingList : undefined}
+        />
       )
     }
   } else if (list.length === 0 && !convo.older) {
@@ -2087,11 +2131,13 @@ export function ConversationView({
     // reports status === 'ready' with zero entries: show the same new-conversation
     // prompt and terminal shortcut instead of a blank screen.
     body = (
-      <div className="convo-state">
-        <p>{t('convo.noLog')}</p>
-        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
-        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
-      </div>
+      <ConvoEmptyState
+        icon={<AgentIcon program={stateProgram} size={40} />}
+        title={t('convo.state.newTitle')}
+        body={t('convo.noLog')}
+        action={terminalAction}
+        pending={pending.length > 0 ? pendingList : undefined}
+      />
     )
   } else
     body = (
@@ -8939,6 +8985,53 @@ function resetsAt(sec: number): string {
   const d = new Date(sec * 1000)
   const time = hhmm(d)
   return d.toDateString() === new Date().toDateString() ? time : d.toLocaleDateString(getLang(), { month: 'short', day: 'numeric' }) + ' ' + time
+}
+
+// Composed empty / status state inside the conversation canvas (agent mark,
+// short heading, one-line help, optional diagnostics link, and secondary
+// switch-to-terminal outline button only where it helps).
+function ConvoEmptyState({
+  icon,
+  title,
+  body,
+  statusRole,
+  extra,
+  action,
+  pending,
+}: {
+  icon: ReactNode
+  title: string
+  body?: string
+  statusRole?: boolean
+  extra?: ReactNode
+  action?: { label: string; onClick: () => void }
+  pending?: ReactNode
+}) {
+  return (
+    <div className={'convo-state' + (pending ? ' has-pending' : '')}>
+      <div className="convo-state-body">
+        <div className="convo-state-icon" aria-hidden="true">
+          {icon}
+        </div>
+        <h2 className="convo-state-title" role={statusRole && !body ? 'status' : undefined}>
+          {title}
+        </h2>
+        {body && (
+          <p className="convo-state-desc" role={statusRole ? 'status' : undefined}>
+            {body}
+          </p>
+        )}
+        {extra}
+        {action && (
+          <button type="button" className="btn convo-state-action" onClick={action.onClick}>
+            <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>{action.label}</span>
+          </button>
+        )}
+      </div>
+      {pending && <div className="convo-state-pending">{pending}</div>}
+    </div>
+  )
 }
 
 // What is known of a message sent that has not turned up in the log, where

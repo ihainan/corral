@@ -12,6 +12,11 @@ import { build as viteBuild } from 'vite'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
+const cliArgs = process.argv.slice(2)
+const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? ''
+const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('--repeat='.length) ?? '1')
+const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
+const onlyB3 = onlyArg === 'b3'
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
   ts.transpileModule(code, {
@@ -123,10 +128,30 @@ export const t = (k) => k`,
   assert.match(customKeysSrc, /t\('keybar\.arrowDown'\)/)
   assert.match(customKeysSrc, /t\('keybar\.arrowLeft'\)/)
   assert.match(customKeysSrc, /t\('keybar\.arrowRight'\)/)
-  for (const key of ['keybar.arrowUp', 'keybar.arrowDown', 'keybar.arrowLeft', 'keybar.arrowRight', 'settings.about.fullCommit']) {
+  for (const key of [
+    'keybar.arrowUp',
+    'keybar.arrowDown',
+    'keybar.arrowLeft',
+    'keybar.arrowRight',
+    'settings.about.fullCommit',
+    'convo.switchToTerminal',
+    'convo.state.newTitle',
+    'convo.state.startingTitle',
+    'convo.state.claudeStartingTitle',
+    'convo.state.locatingTitle',
+    'convo.state.notFoundTitle',
+    'convo.state.ambiguousTitle',
+    'convo.state.unavailableTitle',
+    'convo.state.noAgentTitle',
+    'convo.state.otherAgentTitle',
+    'convo.state.errorTitle',
+  ]) {
     const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
     assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
   }
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convoSrc, /convo\.switchToTerminal/)
+  assert.match(convoSrc, /const switchToTerminal = canTermView && !splitShown \? \(\) => showTermView\(true\) : onShowTerminal/)
 }
 
 // ============================================================================
@@ -987,6 +1012,131 @@ window.__measureMediumAndLight = function() {
     roleColWidth: Math.round(rect(roleCell).width),
   };
 };
+
+window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
+  document.documentElement.lang = lang;
+  document.documentElement.classList.add('term-mode');
+  const isZh = lang === 'zh-CN';
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const actionLabel = isZh ? '切换到终端视图' : 'Switch to terminal view';
+  let title = isZh ? '新对话' : 'New conversation';
+  let body = isZh ? '在下方输入第一条消息，对话会显示在这里。' : 'Send a message below to start the conversation.';
+  let extra = '';
+  let pendingHtml = '';
+  if (variant === 'unavailable') {
+    title = isZh ? '无法显示对话' : 'Conversation unavailable';
+    body = isZh
+      ? '主机上的 python3 缺少 sqlite3 模块，无法读取 OpenCode 或 Devin 的对话数据库。请安装 python3-sqlite3（例如 Alpine 运行 apk add py3-sqlite3），或切到终端直接看。'
+      : 'python3 on this host is missing the sqlite3 module, so OpenCode and Devin conversations cannot be read. Install python3-sqlite3 (for example, apk add py3-sqlite3 on Alpine) or view them in the terminal.';
+    extra =
+      '<p class="convo-diag-hint">' +
+        '<span>' + (isZh ? '诊断原因：python3 缺少 sqlite3 模块' : 'Cause: python3 is missing sqlite3') + '</span>' +
+        '<a class="convo-diag-link" href="/hosts/1/diagnostics">' + (isZh ? '查看主机诊断' : 'View host diagnostics') + '</a>' +
+      '</p>';
+  } else if (variant === 'pending') {
+    pendingHtml =
+      '<div class="convo-state-pending">' +
+        '<div class="convo-user convo-pending"><div class="convo-user-text">' +
+          (isZh ? '帮我检查今天的部署状态' : 'Check today’s deployment status') +
+        '</div></div>' +
+      '</div>';
+  }
+  const paneStyle = narrowSplit ? 'width:340px;max-width:100%;border-right:1px solid var(--term-line);' : 'width:100%;';
+  document.body.innerHTML =
+    '<div class="term-root ' + theme + '" style="position:fixed;inset:0;display:flex;flex-direction:column;">' +
+      '<div class="convo" style="flex:1;min-height:0;display:flex;flex-direction:column;' + paneStyle + '">' +
+        '<header class="convo-bar" style="height:44px;flex:none;display:flex;align-items:center;padding:0 12px;border-bottom:1px solid var(--term-line);">' +
+          '<span class="convo-bar-name">AI</span>' +
+        '</header>' +
+        '<div class="convo-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">' +
+          '<div class="convo-scroll-wrap">' +
+            '<div class="convo-scroll">' +
+              '<div class="convo-col">' +
+                '<div class="convo-state' + (pendingHtml ? ' has-pending' : '') + '">' +
+                  '<div class="convo-state-body">' +
+                    '<div class="convo-state-icon" aria-hidden="true">' +
+                      '<span class="agent-icon" style="width:40px;height:40px;--agent-color:#D97757;">' + SVG_SM + '</span>' +
+                    '</div>' +
+                    '<h2 class="convo-state-title">' + title + '</h2>' +
+                    '<p class="convo-state-desc">' + body + '</p>' +
+                    extra +
+                    '<button type="button" class="btn convo-state-action">' + SVG_SM + '<span>' + actionLabel + '</span></button>' +
+                  '</div>' +
+                  pendingHtml +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="convo-dock" style="flex:none;padding:8px 16px 14px;">' +
+            '<div class="composer" style="min-height:76px;border:1px solid var(--term-line-strong);border-radius:14px;padding:12px;">' +
+              (isZh ? '输入消息…' : 'Message, / commands, @ files') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  const header = document.querySelector('.convo-bar');
+  const scroll = document.querySelector('.convo-scroll');
+  const col = document.querySelector('.convo-col');
+  const stateBody = document.querySelector('.convo-state-body');
+  const icon = document.querySelector('.convo-state-icon');
+  const action = document.querySelector('.convo-state-action');
+  const diagLink = document.querySelector('.convo-diag-link');
+  const pendingEl = document.querySelector('.convo-state-pending');
+  const dock = document.querySelector('.convo-dock');
+  const hr = rect(header);
+  const sr = rect(scroll);
+  const cr = rect(col);
+  const br = rect(stateBody);
+  const ir = rect(icon);
+  const ar = rect(action);
+  const dr = rect(dock);
+  const aCs = getComputedStyle(action);
+  const aAfter = getComputedStyle(action, '::after');
+  const afterTop = parseFloat(aAfter.top) || 0;
+  const afterBottom = parseFloat(aAfter.bottom) || 0;
+  const afterLeft = parseFloat(aAfter.left) || 0;
+  const afterRight = parseFloat(aAfter.right) || 0;
+  const hasAfterBox = aAfter.content && aAfter.content !== 'none';
+  const hitH = hasAfterBox ? ar.height - afterTop - afterBottom : ar.height;
+  const hitW = hasAfterBox ? ar.width - afterLeft - afterRight : ar.width;
+  const availTop = hr.bottom;
+  const availBottom = dr.top;
+  const availH = availBottom - availTop;
+  const stateCenterY = (br.top + br.bottom) / 2;
+  const availMidY = (availTop + availBottom) / 2;
+  return {
+    scrollOverflowX: scroll.scrollWidth > scroll.clientWidth + 1,
+    bodyInsideScrollX: br.left >= sr.left - 1 && br.right <= sr.right + 1,
+    bodyInsideAvailY: br.top >= availTop - 1 && br.bottom <= availBottom + 1,
+    horizCenterDelta: Math.abs((br.left + br.right) / 2 - (sr.left + sr.right) / 2),
+    topGap: Math.round(br.top - availTop),
+    bottomGap: Math.round(availBottom - br.bottom),
+    vertOffsetRatio: availH > 0 ? Math.abs(stateCenterY - availMidY) / availH : 1,
+    iconW: Math.round(ir.width),
+    iconH: Math.round(ir.height),
+    actionName: (action.getAttribute('aria-label') || action.textContent || '').trim(),
+    actionW: Math.round(ar.width),
+    actionH: Math.round(ar.height),
+    actionHitW: Math.round(hitW),
+    actionHitH: Math.round(hitH),
+    actionInsideBody: ar.left >= br.left - 1 && ar.right <= br.right + 1,
+    actionBorderW: parseFloat(aCs.borderTopWidth) || 0,
+    actionBorderColor: aCs.borderTopColor,
+    diagLink: diagLink
+      ? {
+          visible: rect(diagLink).width > 0 && rect(diagLink).height > 0,
+          insideBody: rect(diagLink).left >= br.left - 1 && rect(diagLink).right <= br.right + 1,
+          underline: getComputedStyle(diagLink).textDecorationLine.includes('underline'),
+        }
+      : null,
+    pendingBelow: pendingEl
+      ? rect(pendingEl).top >= br.bottom - 1 &&
+        rect(pendingEl).left >= cr.left - 1 &&
+        rect(pendingEl).right <= cr.right + 1
+      : null,
+  };
+};
 </script>
 </head>
 <body></body>
@@ -1248,7 +1398,7 @@ window.__measureMediumAndLight = function() {
     // Part 2A: CSS + DOM geometry across light & dark themes (390, 820, 1024, 1440)
     //          including 1, 2, and 3 mixed toast/notice items in both zh-CN and en
     // ------------------------------------------------------------------------
-    for (const theme of ['light', 'dark']) {
+    if (!onlyB3) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
       // --- Phone 390x844 (touch) ---
@@ -1316,6 +1466,37 @@ window.__measureMediumAndLight = function() {
         assert.equal(ch.h, mlPhone.chips[0].h, `[${theme} 390] webhook preset chips have equal height`)
       }
 
+      const assertConvoState = (res, ctx, variant, touch) => {
+        assert.equal(res.scrollOverflowX, false, `${ctx} no horizontal overflow`)
+        assert.equal(res.bodyInsideScrollX, true, `${ctx} state fits horizontally inside scroll area`)
+        assert.equal(res.bodyInsideAvailY, true, `${ctx} state sits strictly between header and composer`)
+        assert.ok(res.horizCenterDelta <= 2, `${ctx} state horizontally centered (delta=${res.horizCenterDelta})`)
+        assert.ok(res.iconW >= 32 && res.iconH >= 32, `${ctx} icon mark visible (${res.iconW}x${res.iconH})`)
+        assert.ok(res.actionName.length > 0 && res.actionName !== 'Terminal' && res.actionName !== '终端', `${ctx} action has self-explanatory accessible name (got "${res.actionName}")`)
+        assert.equal(res.actionInsideBody, true, `${ctx} action stays inside state body`)
+        assert.ok(res.actionBorderW >= 1 && res.actionBorderColor !== 'rgba(0, 0, 0, 0)', `${ctx} action renders visible outline border`)
+        if (touch) {
+          assert.ok(res.actionHitW >= 44 && res.actionHitH >= 44, `${ctx} coarse touch hit target >= 44x44 (got ${res.actionHitW}x${res.actionHitH})`)
+        }
+        if (variant !== 'pending') {
+          assert.ok(res.topGap > 24 && res.bottomGap > 24, `${ctx} state optically centered with clear margins (top=${res.topGap}, bottom=${res.bottomGap})`)
+          assert.ok(res.vertOffsetRatio <= 0.12, `${ctx} state vertically centered between header and composer (offsetRatio=${res.vertOffsetRatio.toFixed(3)})`)
+        } else {
+          assert.equal(res.pendingBelow, true, `${ctx} pending messages render below empty state inside column`)
+        }
+        if (variant === 'unavailable') {
+          assert.equal(res.diagLink?.visible, true, `${ctx} diagnostics link visible`)
+          assert.equal(res.diagLink?.insideBody, true, `${ctx} diagnostics link fits inside state body`)
+          assert.equal(res.diagLink?.underline, true, `${ctx} diagnostics link styled as a link`)
+        }
+      }
+      for (const lang of ['zh-CN', 'en']) {
+        for (const variant of ['new', 'unavailable', 'pending']) {
+          const cs390 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, ${JSON.stringify(variant)}, false)`)
+          assertConvoState(cs390, `[${theme} ${lang} 390 convo-state ${variant}]`, variant, true)
+        }
+      }
+
       // --- Tablet 820x1180 (touch) ---
       await setViewport(820, 1180, true)
       for (const lang of ['zh-CN', 'en']) {
@@ -1347,6 +1528,10 @@ window.__measureMediumAndLight = function() {
 
       const mlTab = await evalJson(`window.__measureMediumAndLight()`)
       assert.ok(mlTab.saveBtnWidth <= 190, `[${theme} 820] tablet Save button capped (got ${mlTab.saveBtnWidth})`)
+      for (const lang of ['zh-CN', 'en']) {
+        const cs820 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, 'new', false)`)
+        assertConvoState(cs820, `[${theme} ${lang} 820 convo-state new]`, 'new', true)
+      }
 
       // --- Desktop 1024x768 (mouse) ---
       await setViewport(1024, 768, false)
@@ -1379,6 +1564,14 @@ window.__measureMediumAndLight = function() {
       assert.ok(Math.abs(mlDesk.formLeftMargin - mlDesk.formRightMargin) <= 2, `[${theme} 1440] page-form centered (${mlDesk.formLeftMargin} vs ${mlDesk.formRightMargin})`)
       assert.ok(mlDesk.ipColWidth >= 130, `[${theme} 1440] audit IP column keeps >= 130px width (got ${mlDesk.ipColWidth})`)
       assert.ok(mlDesk.roleColWidth >= 110, `[${theme} 1440] role column keeps >= 110px width (got ${mlDesk.roleColWidth})`)
+      for (const lang of ['zh-CN', 'en']) {
+        for (const variant of ['new', 'unavailable', 'pending']) {
+          const cs1440 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, ${JSON.stringify(variant)}, false)`)
+          assertConvoState(cs1440, `[${theme} ${lang} 1440 convo-state ${variant}]`, variant, false)
+        }
+        const csSplit = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, 'new', true)`)
+        assertConvoState(csSplit, `[${theme} ${lang} 1440-split convo-state new]`, 'new', false)
+      }
     }
 
     // ------------------------------------------------------------------------
@@ -1393,8 +1586,13 @@ window.__measureMediumAndLight = function() {
     // ------------------------------------------------------------------------
 
     // (1) Phone 390x844 touch: warm up live Vite app once on /agents
+    for (let b3Iter = 0; b3Iter < (onlyB3 ? repeatCount : 1); b3Iter++) {
     await setViewport(390, 844, true)
-    await navigateLiveApp('/agents', { warmup: true })
+    await evalJson(`(async () => {
+      await fetch('/api/_test/clear-corrald-notices').catch(() => {});
+      await fetch('/api/_test/reset-seen-corrald-notices').catch(() => {});
+    })()`).catch(() => {})
+    await navigateLiveApp('/agents', { warmup: b3Iter === 0 })
     await waitFor(`document.querySelector('.agents-phone') && document.querySelector('.agents-phone-tabbar')`, 'phone agents list')
 
     // Install a controllable visualViewport proxy (restorable) and trigger real UpdateNotice + CorraldUpdateNotices
@@ -1572,7 +1770,8 @@ window.__measureMediumAndLight = function() {
       window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
     })()`)
     await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b2FetchBefore}`, 'B.2 notices fetch completed')
-    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+    await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'B.2 notice queued in ToastProvider while clipped')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))))`)
     const seenAt160 = await evalJson(`(async () => {
       const r = await (await fetch('/api/_test/seen-corrald-notices')).json();
       return {
@@ -1606,7 +1805,13 @@ window.__measureMediumAndLight = function() {
       const targetAvail = failH + 6;
       const targetVvH = Math.round(topBottom + 8 + targetAvail + tabH + 12);
       window.__simVisualViewport(targetVvH, 0);
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return { failH, targetVvH, targetAvail };
+    })()`)
+    await waitFor(
+      `parseFloat(document.querySelector('.toasts')?.style.maxHeight || '9999') <= ${b3Setup.targetAvail + 2}`,
+      'B.3 tight corridor maxHeight settled',
+    )
+    await evalJson(`(async () => {
       await fetch('/api/_test/set-corrald-notices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1624,10 +1829,10 @@ window.__measureMediumAndLight = function() {
         }),
       });
       window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
-      return { failH, targetVvH, targetAvail };
     })()`)
     await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b3FetchBefore}`, 'B.3 notices fetch completed')
-    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+    await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 2`, 'B.3 newer notice queued in ToastProvider while clipped')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))))`)
     const b3Res = await evalJson(`(async () => {
       const visCards = [...document.querySelectorAll('.toasts > .toast')];
       const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
@@ -1661,6 +1866,8 @@ window.__measureMediumAndLight = function() {
       window.__restoreVisualViewport();
       await fetch('/api/_test/clear-corrald-notices');
     })()`)
+    }
+    if (onlyB3) return
 
     // (2) Desktop 1440x900 mouse: reuse warmed page, verify real mixed stack follows split-pane drag
     //     and clears visible .inpage-alerts without overlapping.
