@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ChevronLeft, ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
+import { ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
 import {
   api,
   errorText,
@@ -14,7 +14,7 @@ import { useSession } from '../app'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
 import { Avatar } from '../components/Avatar'
-import { Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
+import { BackButton, Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
 import { Switch } from '../components/SettingsControls'
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 import {
@@ -900,9 +900,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
   return (
     <main className="page admin-detail-page">
       <div className="page-head">
-        <AppLink className="icon-btn" href="/admin/users" aria-label={t('admin.detail.back')} title={t('admin.detail.back')}>
-          <ChevronLeft size={20} />
-        </AppLink>
+        <BackButton href="/admin/users" label={t('admin.detail.back')} title={t('admin.detail.back')} />
         <h1>{detail ? detail.display_name || detail.username : t('admin.detail.title')}</h1>
         {canDelete && (
           <button type="button" className="btn btn-danger-ghost" onClick={openDelete}>

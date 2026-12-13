@@ -3806,15 +3806,20 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-list.agents-phone { display: flex; flex-direction: column; overflow: hidden; padding: 8px max(12px, env(safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left, 0px)); }
 .agents-list.agents-phone > * { flex-shrink: 0; }
 .agents-list.agents-phone > .convo-list-groups { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
-/* Phone list toolbar: four aligned 40px controls in one non-wrapping row (search fills remaining width). */
+/* Phone list toolbar: aligned controls in one non-wrapping row (search fills remaining width). */
 .agents-phone .list-toolbar {
-  flex-wrap: wrap; align-items: center; gap: 6px; min-height: 44px; margin: 0 0 8px; min-width: 0; max-width: 100%;
+  flex-wrap: nowrap; align-items: center; gap: 4px; min-height: 44px; margin: 0 0 8px; min-width: 0; max-width: 100%;
 }
 .agents-phone .list-toolbar > .list-search {
-  flex: 1 1 140px; min-width: 120px; height: 44px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
+  flex: 1 1 0; min-width: 0; height: 44px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
   border: 1px solid var(--term-line); border-radius: var(--r);
   background: color-mix(in srgb, var(--term-fg) 5%, transparent);
 }
+.agents-phone-filters {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0 0 8px;
+  overflow-x: auto; scrollbar-width: none;
+}
+.agents-phone-filters::-webkit-scrollbar { display: none; }
 .agents-phone-no-agents {
   display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
   margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--term-line); border-radius: var(--r);
@@ -3843,7 +3848,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-phone .list-toolbar > .list-toolbar-end { display: contents; }
 .agents-phone .agents-phone-mine {
   position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;
-  height: 44px; padding: 0 10px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
+  height: 44px; padding: 0 8px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
   background: transparent; color: var(--term-fg-2); font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub);
   font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
@@ -4587,11 +4592,13 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 @media (max-width: 520px) {
   .new-agent-dir-row { flex-direction: column; }
+  .new-agent-dir-row > .input { flex: none; width: 100%; }
   .new-agent-dir-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
   .new-agent-dir-btns > .new-agent-dir-browse { width: 100%; min-width: 0; }
 }
 @container new-agent (max-width: 459.98px) {
   .new-agent-dir-row { flex-direction: column; }
+  .new-agent-dir-row > .input { flex: none; width: 100%; }
   .new-agent-dir-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
   .new-agent-dir-btns > .new-agent-dir-browse { width: 100%; min-width: 0; }
   .new-agent-kinds {

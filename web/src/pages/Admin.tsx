@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
+import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, Plus, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord } from '../api'
 import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
@@ -10,7 +10,7 @@ import { navigate } from '../router'
 import { saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useMedia, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
@@ -176,6 +176,7 @@ function SecurityPolicyMovedLink({ desk }: { desk?: boolean }) {
 export function AdminUsersPage() {
   const { me, boot, setMe } = useSession()
   const toast = useToast()
+  const narrowHead = useMedia('(max-width: 599.98px)')
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [sessions, setSessions] = useState<AdminSession[] | null>(null)
@@ -840,14 +841,39 @@ export function AdminUsersPage() {
         >
           <RotateCw size={16} />
         </button>
-        <button className="btn" onClick={create}>
-          <UserPlus size={16} />
-          {t('admin.create')}
-        </button>
-        <button className="btn" onClick={invite}>
-          <Send size={16} />
-          {t('admin.invite')}
-        </button>
+        {narrowHead ? (
+          <Menu
+            label={t('admin.users')}
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className="hosts-add-btn"
+                aria-label={t('admin.create')}
+                title={t('admin.create')}
+                aria-expanded={open}
+                aria-haspopup="menu"
+                onClick={toggle}
+              >
+                <Plus size={20} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+            items={() => [
+              { label: t('admin.create'), icon: <UserPlus size={16} />, onSelect: create },
+              { label: t('admin.invite'), icon: <Send size={16} />, onSelect: invite },
+            ]}
+          />
+        ) : (
+          <>
+            <button className="btn" onClick={create}>
+              <UserPlus size={16} />
+              {t('admin.create')}
+            </button>
+            <button className="btn" onClick={invite}>
+              <Send size={16} />
+              {t('admin.invite')}
+            </button>
+          </>
+        )}
       </div>
       {renderTabs(false)}
       {activeTab === 'users' && (
@@ -1023,7 +1049,9 @@ function OnlineSessionsPanel({
       ) : sessions === null ? (
         <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
       ) : sessions.length === 0 ? (
-        <p className={desk ? 'hint admin-desk-body' : 'hint'}>{t('admin.sessions.empty')}</p>
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <EmptyState icon={<KeySquare size={20} strokeWidth={1.75} />} title={t('admin.sessions.empty')} />
+        </div>
       ) : desk ? (
         <table className="desk-table admin-desk-table admin-sessions-table" aria-label={t('admin.sessions.title')}>
           <thead>
@@ -1221,9 +1249,12 @@ function InvitesPanel({
       ) : invites === null ? (
         <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
       ) : shown.length === 0 ? (
-        <p className={desk ? 'hint admin-desk-body' : 'hint'}>
-          {showAll ? t('admin.invites.empty') : t('admin.invites.emptyUnused')}
-        </p>
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <EmptyState
+            icon={<Send size={20} strokeWidth={1.75} />}
+            title={showAll ? t('admin.invites.empty') : t('admin.invites.emptyUnused')}
+          />
+        </div>
       ) : desk ? (
         <>
           <table className="desk-table admin-desk-table admin-invites-table" aria-label={t('admin.invites.title')}>
@@ -1438,9 +1469,12 @@ function TokensPanel({
       ) : tokens === null ? (
         <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
       ) : shown.length === 0 ? (
-        <p className={desk ? 'hint admin-desk-body' : 'hint'}>
-          {showAll ? t('admin.tokens.empty') : t('admin.tokens.emptyActive')}
-        </p>
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <EmptyState
+            icon={<KeyRound size={20} strokeWidth={1.75} />}
+            title={showAll ? t('admin.tokens.empty') : t('admin.tokens.emptyActive')}
+          />
+        </div>
       ) : desk ? (
         <table className="desk-table admin-desk-table admin-tokens-table" aria-label={t('admin.tokens.title')}>
           <thead>
@@ -2578,18 +2612,27 @@ export function AdminAuditPage() {
           <h1>{t('admin.auditTabRefusals')}</h1>
           <div className="spacer" />
           <div className="refusal-head-actions">
-            <button type="button" className="btn btn-sm" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
+            <button
+              type="button"
+              className="btn btn-sm refusal-head-btn"
+              disabled={refusalsLoading}
+              aria-label={t('admin.refusals.refresh')}
+              title={t('admin.refusals.refresh')}
+              onClick={() => void loadRefusals()}
+            >
               <RotateCw size={15} />
-              {t('admin.refusals.refresh')}
+              <span className="refusal-head-label">{t('admin.refusals.refresh')}</span>
             </button>
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm refusal-head-btn"
               disabled={refusalsLoading || !refusals || (refusals.total ?? recs.length) === 0}
+              aria-label={t('admin.refusals.clear')}
+              title={t('admin.refusals.clear')}
               onClick={() => setConfirmClearRefusals(true)}
             >
               <Trash2 size={15} />
-              {t('admin.refusals.clear')}
+              <span className="refusal-head-label">{t('admin.refusals.clear')}</span>
             </button>
           </div>
         </div>
@@ -2683,7 +2726,7 @@ export function AdminAuditPage() {
               <col style={{ width: '12%' }} />
               <col style={{ width: '20%' }} />
               <col />
-              <col style={{ width: '14%' }} />
+              <col style={{ width: '140px' }} />
             </colgroup>
             <thead>
               <tr>

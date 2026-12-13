@@ -823,6 +823,8 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   const routerStubUrl = toModUrl(`export const navigate = () => {}`)
   const uiStubUrl = toModUrl(`
     const React = globalThis.__SUBS_TEST_REACT__
+    export const BackButton = (props) => React.createElement('button', { type: 'button', ...props })
+    export const EmptyState = ({ title, body, action }) => React.createElement('div', { className: 'empty' }, title, body, action)
     export const LoadError = ({ text }) => React.createElement('div', { className: 'load-error' }, text)
     export const useToast = () => globalThis.__SUBS_TEST_TOAST__
   `)
@@ -831,6 +833,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
     export const AlertTriangle = icon('AlertTriangle')
     export const ChevronLeft = icon('ChevronLeft')
+    export const Gauge = icon('Gauge')
     export const Info = icon('Info')
     export const RefreshCw = icon('RefreshCw')
   `)

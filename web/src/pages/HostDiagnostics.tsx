@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bot,
   Check,
-  ChevronLeft,
   ChevronRight,
   Columns2,
   Copy,
@@ -26,7 +25,7 @@ import {
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
-import { copyText, LoadError, useToast } from '../components/ui'
+import { BackButton, copyText, LoadError, useToast } from '../components/ui'
 import { checkText, type HostCheck } from './pageText'
 import {
   diagBadgeTone,
@@ -583,9 +582,7 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
   return (
     <main className="page page-form host-diag-page">
       <div className="page-head">
-        <AppLink className="icon-btn" href={`/hosts/${id}/edit`} aria-label={t('common.back')}>
-          <ChevronLeft size={20} />
-        </AppLink>
+        <BackButton href={`/hosts/${id}/edit`} />
         <h1>{t('hostDiag.pageTitle')}</h1>
       </div>
       {failed && !host ? (
