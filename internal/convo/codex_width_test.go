@@ -377,6 +377,13 @@ func TestRefineCodexLabelWithCmd(t *testing.T) {
 			cmd:     "touch\tout.txt",
 			want:    "Yes, and don't ask again for commands that start with `touch out.txt` (p)",
 		},
+		{
+			name:    "comment_in_cmd_must_not_hijack_prefix_rule",
+			wrapped: "Yes, and don't ask again for commands that start with `touch /tmp/file-\nname` (p)",
+			label:   "Yes, and don't ask again for commands that start with `touch /tmp/file-name` (p)",
+			cmd:     `touch /tmp/file-"name" # touch /tmp/file- name`,
+			want:    "Yes, and don't ask again for commands that start with `touch /tmp/file-name` (p)",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

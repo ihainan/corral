@@ -747,6 +747,7 @@ type codexPayload struct {
 	NumTurns   int             `json:"num_turns"` // (thread_rolled_back)
 	// turn_context, thread_settings_applied
 	Model             string          `json:"model"`
+	Cwd               string          `json:"cwd"`
 	ApprovalPolicy    string          `json:"approval_policy"`
 	ApprovalsReviewer string          `json:"approvals_reviewer"`
 	Effort            json.RawMessage `json:"effort"`
@@ -762,9 +763,12 @@ type codexPayload struct {
 	Git *struct {
 		Branch string `json:"branch"`
 	} `json:"git"`
-	ForkedFrom string `json:"forked_from_id"` // (session_meta: a copy's, "codex fork" — its log has only what came after)
-	CLIVersion string `json:"cli_version"`    // (session_meta: Codex CLI version, e.g. "0.172.0")
-	TurnID     string `json:"turn_id"`        // (item_completed: an imported turn's is "external-import-turn-<n>")
+	ForkedFrom      string `json:"forked_from_id"` // (session_meta: a copy's, "codex fork" — its log has only what came after)
+	CLIVersion      string `json:"cli_version"`    // (session_meta: Codex CLI version, e.g. "0.172.0")
+	TurnID          string `json:"turn_id"`        // (item_completed: an imported turn's is "external-import-turn-<n>")
+	MetaPassthrough *struct {
+		TurnID string `json:"turn_id"`
+	} `json:"internal_chat_message_metadata_passthrough"`
 	// compacted; user_message and error (older Codex)
 	Message string `json:"message"`
 	// web_search_end, view_image_tool_call, mcp_tool_call_end (older Codex)
@@ -1653,8 +1657,6 @@ var (
 )
 
 var (
-	jsString   = `"((?:[^"\\]|\\.)*)"`
-	execCmd    = regexp.MustCompile(`tools\.exec_command\(\{\s*"?cmd"?\s*:\s*` + jsString)
 	patchStr   = regexp.MustCompile(`"\*\*\* Begin Patch(?:[^"\\]|\\.)*"`)
 	patchTmpl  = regexp.MustCompile("`\\*\\*\\* Begin Patch(?:[^`\\\\]|\\\\.)*`")
 	patchFile  = regexp.MustCompile(`(?m)^\*\*\* (Update|Add|Delete) File: (.+)$`)
@@ -1738,18 +1740,18 @@ func codexTools(name, src string) []*Tool {
 		}
 	}
 	// (Its commands, one line each, as one: what came back is of them all.)
+	execCalls := extractCodexExecCallsForDisplay(src, code)
 	var cmds []string
-	for _, m := range execCmd.FindAllStringSubmatchIndex(src, -1) {
-		if len(cmds) >= 16 || !readable(m[0]) || !readable(m[2]-1) {
-			continue // (a call written in a string or a comment)
-		}
-		if cmd, ok := jsUnquote(`"` + src[m[2]:m[3]] + `"`); ok {
-			cmds = append(cmds, cmd)
-		}
+	for _, c := range execCalls {
+		cmds = append(cmds, c.Cmd)
 	}
 	if len(cmds) > 0 {
 		detail, dcut := cut(clean(strings.Join(cmds, "\n")), maxDetail)
-		out = append(out, &Tool{Name: "Bash", Detail: detail, detailCut: dcut || len(cmds) > 1})
+		title := ""
+		if len(execCalls) == 1 && execCalls[0].Justification != "" {
+			title = clip(strings.TrimSpace(clean(execCalls[0].Justification)), maxTitle)
+		}
+		out = append(out, &Tool{Name: "Bash", Title: title, Detail: detail, detailCut: dcut || len(cmds) > 1})
 	}
 	// The rest of what it calls, by name (its arguments are code, not read
 	// here: what each did is told of on its own, in a newer Codex). Not the
@@ -1758,7 +1760,7 @@ func codexTools(name, src string) []*Tool {
 	asks := scriptCalls(code, "request_user_input") // (called, wherever it is among however many calls)
 	for _, m := range toolCalled.FindAllStringSubmatch(code, 64) {
 		n := m[1]
-		if seen[n] || (n == "exec_command" && len(cmds) > 0) || (n == "apply_patch" && len(out) > 0) || strings.HasPrefix(n, "request_user_input") {
+		if seen[n] || (isCodexExecHelperName(n) && len(cmds) > 0) || (n == "apply_patch" && len(out) > 0) || strings.HasPrefix(n, "request_user_input") {
 			continue
 		}
 		seen[n] = true
@@ -1782,7 +1784,7 @@ func codexTools(name, src string) []*Tool {
 // knows that does the same (its arguments not read: they are code).
 func scriptTool(name, src, code string, readable func(int) bool) *Tool {
 	switch name {
-	case "exec_command":
+	case "exec_command", "shell_command", "shell", "local_shell":
 		return &Tool{Name: "Bash"}
 	case "write_stdin", "wait":
 		return &Tool{Name: "BashOutput"}

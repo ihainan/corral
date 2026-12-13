@@ -151,6 +151,16 @@ func TestLineageExtractorCodexCodeModeCreation(t *testing.T) {
 	if got3 := ex.Feed([]byte(rawFail)); len(got3) != 0 {
 		t.Fatalf("non-zero exit_code wrapper must be rejected, got %+v", got3)
 	}
+
+	// Finding 8: unrelated dynamic properties (e.g. yield_time_ms: ms) must not
+	// drop a static `cmd` in legacy logs without independent CommandExecution items.
+	rawDynProp := "" +
+		`{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_cm_dynprop","name":"exec","input":"const ms=1000; text((await tools.exec_command({cmd:\"herdr pane split --direction right\",yield_time_ms:ms})).output)"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_cm_dynprop","output":[{"type":"input_text","text":"Script completed\nWall time 0 seconds\nOutput:\n{\"result\":{\"type\":\"pane_info\",\"pane\":{\"pane_id\":\"w1:p4\",\"terminal_id\":\"term-4\"}}}"}]}}` + "\n"
+	got4 := ex.Feed([]byte(rawDynProp))
+	if len(got4) != 1 || got4[0].ChildPane != "w1:p4" || got4[0].ChildTermID != "term-4" {
+		t.Fatalf("static cmd with dynamic unrelated prop lost lineage: %+v", got4)
+	}
 }
 
 func TestLineageExtractorRealWorldCompoundScripts(t *testing.T) {

@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, refineCodexChoices, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
+import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
@@ -49,6 +49,7 @@ interface Screen {
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
+  log_command?: string
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -380,6 +381,7 @@ export function useReply(
                   : 'changed'
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
         const extraInst = typeof e.extra.instance_id === 'string' ? e.extra.instance_id : undefined
+        const extraLogCmd = typeof e.extra.log_command === 'string' ? e.extra.log_command : undefined
         const extraFocused = typeof e.extra.focused_choice === 'string' ? e.extra.focused_choice : undefined
         const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || !targetRef.current.agent
         const needsFocused = targetRef.current.agent === 'opencode'
@@ -390,6 +392,7 @@ export function useReply(
               digest: e.extra.digest,
               cut: e.extra.cut === true,
               ...(extraInst ? { instance_id: extraInst } : {}),
+              ...(extraLogCmd ? { log_command: extraLogCmd } : {}),
               ...(extraFocused ? { focused_choice: extraFocused } : {}),
             }),
           )
@@ -465,7 +468,10 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       openNow.current = false
     }
   }, [])
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
+  // Display the exact screen-derived options that Go verifies and submits
+  // (never rewrite persistent-allow rules to differ from the backend target).
+  const activeOpts = opts
+  const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
   // The end of the screen is where the question is; where the screen is
@@ -661,9 +667,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 {own.error || error}
               </p>
             ))}
-          {opts.length > 0 && (
+          {activeOpts.length > 0 && (
             <div className="reply-choices" role="group" aria-label={t('reply.choices')}>
-              {opts.map((o) => {
+              {activeOpts.map((o) => {
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
@@ -1262,11 +1268,9 @@ export function InlineReply({
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(cx?.scrolled || cxMenu?.scrolled)
-  const codexLogCmd =
-    target.agent === 'codex' && pending?.name === 'Bash' && !!screen?.instance_id && pending.id === screen.instance_id
-      ? pending.detail
-      : undefined
-  const activeOpts = codexLogCmd ? refineCodexChoices(opts, codexLogCmd) : opts
+  // Display the exact screen-derived options that Go verifies and submits
+  // (never rewrite persistent-allow rules to differ from the backend target).
+  const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })

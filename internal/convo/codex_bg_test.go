@@ -320,6 +320,20 @@ func TestCodexProcPolledEnded(t *testing.T) {
 	}
 }
 
+func TestCodexProcPolledEndedColonCellID(t *testing.T) {
+	poll := `{"timestamp":"2026-11-15T04:15:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"call_q_colon","name":"exec","input":"// @exec: {\"yield_time_ms\": 1000}\ntext(await tools.write_stdin({session_id:37552,chars:\"\",\"yield_time_ms\":40000}));"}}` + "\n"
+	pollOut := `{"timestamp":"2026-11-15T04:15:01.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_q_colon","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 1.0 seconds\nOutput:\n"}]}}` + "\n"
+	wait := `{"timestamp":"2026-11-15T04:15:02.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_w_colon","arguments":"{\"cell_id\":\"g4:1\",\"yield_time_ms\":40000}"}}` + "\n"
+	waitEnded := `{"timestamp":"2026-11-15T04:15:42.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_w_colon","output":[{"type":"input_text","text":"Script completed\nWall time 40 seconds\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"a\",\"wall_time_seconds\":40.0,\"exit_code\":0,\"output\":\"\"}"}]}}` + "\n"
+	c := feedAll(bgItemBefore, bgUser, bgCall, bgOut, bgSaid, bgDone, bgUser2, poll, pollOut, wait, waitEnded)
+	if got := runningIDs(c); got != "" {
+		t.Fatalf("ended with colon cell ID g4:1, still running: %q", got)
+	}
+	if _, tl := entryOf(c, "proc:37552@2026-11-15T04:14:12.050Z"); tl == nil || !tl.Done {
+		t.Errorf("its step ended: %+v", tl)
+	}
+}
+
 // Review cxreal1: a poll whose result is not printed, another command's
 // is; a poll of several: not taken for the end of what was polled.
 func TestCodexProcPolledNotEnded(t *testing.T) {
