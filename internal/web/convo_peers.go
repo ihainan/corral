@@ -296,8 +296,14 @@ func cleanPeerPaneTitleFor(agent, paneTitle, cwd string) string {
 		if thread != "" {
 			return sanitizePeerLabel(thread, 120)
 		}
-		if bare || codexTitleWaits(paneTitle) {
+		if codexTitleWaits(paneTitle) {
 			return ""
+		}
+		if bare {
+			// An unnamed thread's title is its project alone: label it with
+			// the folder name, as the raw title did before status segments
+			// were stripped.
+			return peerDirName(cwd)
 		}
 	}
 	return cleanPeerPaneTitle(paneTitle)

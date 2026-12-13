@@ -459,6 +459,12 @@ func TestCodexStatusTitleCallers(t *testing.T) {
 	}
 
 	// 4. Peer / lineage child titles (peerTitleFromHerdr & peerTitleFromTmux).
+	if pt := peerTitleFromHerdr("ParentWs", "", "cxtest", "", "/home/u/cxtest", "codex", true); pt != "cxtest" {
+		t.Errorf("peerTitleFromHerdr lineage unnamed idle = %q, want project name %q", pt, "cxtest")
+	}
+	if pt := peerTitleFromTmux("cxtest", "Display", "mux", "codex", "/home/u/cxtest"); pt != "cxtest" {
+		t.Errorf("peerTitleFromTmux unnamed idle = %q, want project name %q", pt, "cxtest")
+	}
 	if pt := peerTitleFromHerdr("ParentWs", "", "[ ! ] Action Required | 运行外部 touch 命令 | cxtest", "", "/home/u/cxtest", "codex", true); pt != "运行外部 touch 命令" {
 		t.Errorf("peerTitleFromHerdr lineage named Action Required = %q", pt)
 	}
