@@ -1,14 +1,23 @@
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
+import { build as viteBuild } from 'vite'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
+const cliArgs = process.argv.slice(2)
+const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? ''
+const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('--repeat='.length) ?? '1')
+const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
+const onlyB3 = onlyArg === 'b3'
+const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
   ts.transpileModule(code, {
@@ -17,7 +26,7 @@ const transpile = (code) =>
 const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
 
 // ============================================================================
-// 1. Unit tests for version/commit deduplication (S3) & source contracts
+// 1. Unit tests for version/commit formatting & source contracts
 // ============================================================================
 {
   const i18nStub = toDataUrl(
@@ -30,45 +39,125 @@ export const t = (k) => k`,
   const pageTextSrc = readSrc('../src/pages/pageText.ts')
     .replace(/from '\.\.\/i18n'/, `from '${i18nStub}'`)
     .replace(/import type \{[^}]*\} from '\.\.\/api'\r?\n?/, '')
-  const { formatVersionWithCommit } = await import(toDataUrl(transpile(pageTextSrc)))
+  const { formatVersionInfo, formatVersionWithCommit } = await import(toDataUrl(transpile(pageTextSrc)))
 
-  assert.equal(
-    formatVersionWithCommit('v0.2.0-workbench-20261213-115350-a7447430', 'a7447430'),
-    'v0.2.0-workbench-20261213-115350-a7447430',
-    'must not duplicate commit already embedded in version',
+  assert.deepEqual(
+    formatVersionInfo('v0.2.0-workbench-20261213-115350-a7447430', 'a7447430'),
+    {
+      display: 'v0.2.0-workbench-20261213-115350-a7447430',
+      copy: 'v0.2.0-workbench-20261213-115350-a7447430',
+      fullCommit: null,
+    },
+    'must not duplicate commit already embedded in full in version',
   )
-  assert.equal(
-    formatVersionWithCommit('v0.2.0-workbench-20261213-115350-a7447430', 'a74474301234'),
-    'v0.2.0-workbench-20261213-115350-a7447430',
-    'must not duplicate longer commit whose short prefix is already embedded',
+  assert.deepEqual(
+    formatVersionInfo('v0.2.0-workbench-20261213-115350-56f2206b', '56f2206b9230'),
+    {
+      display: 'v0.2.0-workbench-20261213-115350-56f2206b',
+      copy: 'v0.2.0-workbench-20261213-115350-56f2206b (56f2206b9230)',
+      fullCommit: '56f2206b9230',
+    },
+    'must preserve longer build commit in copy and fullCommit without duplicating display',
   )
-  assert.equal(
-    formatVersionWithCommit('v0.2.0', 'a7447430'),
-    'v0.2.0 (a7447430)',
+  assert.deepEqual(
+    formatVersionInfo('v0.2.0', 'a7447430'),
+    {
+      display: 'v0.2.0 (a7447430)',
+      copy: 'v0.2.0 (a7447430)',
+      fullCommit: null,
+    },
     'must append commit when version does not include it',
   )
   assert.equal(formatVersionWithCommit('v0.2.0', 'unknown'), 'v0.2.0')
   assert.equal(formatVersionWithCommit('', ''), 'dev')
 
-  // Both SystemStatusPanel and Settings About use formatVersionWithCommit.
-  assert.match(readSrc('../src/pages/AdminSystemSettings.tsx'), /formatVersionWithCommit\(status\.version,\s*status\.commit\)/)
-  assert.match(readSrc('../src/pages/Settings.tsx'), /formatVersionWithCommit\(boot\?\.version,\s*boot\?\.commit\)/)
+  const adminSysSrc = readSrc('../src/pages/AdminSystemSettings.tsx')
+  const settingsSrc = readSrc('../src/pages/Settings.tsx')
+  const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+  const keysSrc = readSrc('../src/pages/Keys.tsx')
+  const subsSrc = readSrc('../src/pages/Subscriptions.tsx')
+  const customKeysSrc = readSrc('../src/pages/CustomKeys.tsx')
+  const uiSrc = readSrc('../src/components/ui.tsx')
+  const i18nSrc = readSrc('../src/i18n.ts')
+
+  // SystemStatusPanel and Settings About use formatVersionInfo and preserve fullCommit.
+  assert.match(adminSysSrc, /formatVersionInfo\(status\.version,\s*status\.commit\)/)
+  assert.match(adminSysSrc, /admin-sys-stat-sub/)
+  assert.match(settingsSrc, /formatVersionInfo\(boot\?\.version,\s*boot\?\.commit\)/)
+  assert.match(settingsSrc, /const versionText = versionInfo\.copy/)
+  assert.match(settingsSrc, /<CopyButton text=\{versionText\}/)
+
+  // Settings modal gating requires both width >= 820px and height >= 600px (keeps phone landscape full-page).
+  assert.match(settingsSrc, /const DESKTOP_SETTINGS_MQ = '\(min-width: 820px\) and \(min-height: 600px\)'/)
+  assert.doesNotMatch(settingsSrc, /!isCoarse\(\)\s*&&\s*window\.matchMedia\(DESKTOP_SETTINGS_MQ\)/)
+  assert.match(settingsSrc, /data-touch-nofocus/)
+  assert.match(settingsSrc, /vv\?\.addEventListener\('resize', ensureFocusedVisible\)/)
+
+  // ToastProvider uses one unified floating stack (.toasts) with cap=3, visualViewport, ResizeObserver,
+  // and no separate colliding .toasts-corner container.
+  assert.match(uiSrc, /export const MAX_VISIBLE_TOASTS = 3/)
+  assert.match(uiSrc, /export function selectVisibleToasts/)
+  assert.doesNotMatch(uiSrc, /toasts-corner|cornerAnchor/)
+  assert.match(uiSrc, /corrald-global-banners/)
+  assert.match(uiSrc, /inpage-alerts/)
+  assert.match(uiSrc, /vv\?\.addEventListener\('resize', schedule\)/)
+  assert.match(uiSrc, /vv\?\.addEventListener\('scroll', schedule\)/)
+  assert.match(uiSrc, /new ResizeObserver\(schedule\)/)
+  const appCssSrc = readSrc('../src/styles/app.css')
+  assert.doesNotMatch(appCssSrc, /\.toasts-corner\b|\.toast-note\b/)
 
   // M7: Settings.tsx uses BackButton (ChevronLeft), not ArrowLeft.
-  assert.doesNotMatch(readSrc('../src/pages/Settings.tsx'), /<ArrowLeft\b/)
-  assert.match(readSrc('../src/pages/Settings.tsx'), /<BackButton\b/)
+  assert.doesNotMatch(settingsSrc, /<ArrowLeft\b/)
+  assert.match(settingsSrc, /<BackButton\b/)
 
   // M8: Settings subpages do not repeat the page heading.
   assert.doesNotMatch(readSrc('../src/pages/AccessTokens.tsx'), /<h2>\{t\('tokens\.title'\)\}<\/h2>/)
-  assert.doesNotMatch(readSrc('../src/pages/CustomKeys.tsx'), /<h2>\{t\('keybar\.customizeTitle'\)\}<\/h2>/)
-  assert.match(readSrc('../src/pages/Settings.tsx'), /<SubscriptionsSection via=\{props\.subscriptionsVia\} heading=\{false\} \/>/)
+  assert.doesNotMatch(customKeysSrc, /<h2>\{t\('keybar\.customizeTitle'\)\}<\/h2>/)
+  assert.match(settingsSrc, /<SubscriptionsSection via=\{props\.subscriptionsVia\} heading=\{false\} \/>/)
 
-  // L8: SubscriptionCard does not place raw cooldown duration beside updated timestamp.
-  assert.doesNotMatch(readSrc('../src/pages/Subscriptions.tsx'), /subs-cooldown-tag/)
+  // A2: Phone metadata copies on Hosts & Keys are NOT aria-hidden.
+  assert.doesNotMatch(hostsSrc, /hosts-row-meta-sub[^>]*aria-hidden="true"/)
+  assert.doesNotMatch(keysSrc, /hosts-row-meta-sub[^>]*aria-hidden="true"/)
+  // A8: Keys CopyKey has dedicated class for phone hiding.
+  assert.match(keysSrc, /keys-row-copy/)
+
+  // A3: Subscriptions renders labeled cooldown tag only while cooling down.
+  assert.match(subsSrc, /refreshBtn\.labelKind === 'cooldown'[\s\S]*?subs-cooldown-tag[\s\S]*?formatRefreshWaitButton/)
+
+  // A9: CustomKeys arrow icon buttons use localized i18n keys in both zh-CN and en.
+  assert.match(customKeysSrc, /t\('keybar\.arrowUp'\)/)
+  assert.match(customKeysSrc, /t\('keybar\.arrowDown'\)/)
+  assert.match(customKeysSrc, /t\('keybar\.arrowLeft'\)/)
+  assert.match(customKeysSrc, /t\('keybar\.arrowRight'\)/)
+  for (const key of [
+    'keybar.arrowUp',
+    'keybar.arrowDown',
+    'keybar.arrowLeft',
+    'keybar.arrowRight',
+    'settings.about.fullCommit',
+    'convo.switchToTerminal',
+    'convo.state.newTitle',
+    'convo.state.startingTitle',
+    'convo.state.claudeStartingTitle',
+    'convo.state.locatingTitle',
+    'convo.state.notFoundTitle',
+    'convo.state.ambiguousTitle',
+    'convo.state.unavailableTitle',
+    'convo.state.noAgentTitle',
+    'convo.state.otherAgentTitle',
+    'convo.state.errorTitle',
+    'convo.readOnlyNoLog',
+  ]) {
+    const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
+    assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
+  }
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convoSrc, /convo\.switchToTerminal/)
+  assert.match(convoSrc, /const switchToTerminal = canTermView && !splitShown \? \(\) => showTermView\(true\) : onShowTerminal/)
 }
 
 // ============================================================================
-// 2. Real headless Chromium geometry checks across 390, 820, 1024, 1440 (light & dark)
+// 2. Real headless Chromium geometry + live app checks (390, 820, 1024, 1180, 1440)
 // ============================================================================
 function findChromium() {
   const candidates = [
@@ -93,6 +182,539 @@ function findChromium() {
     }
   }
   return candidates.find((p) => existsSync(p))
+}
+
+function createSpeechWorkletPlugin(rootDir) {
+  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
+  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
+  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
+  let assetFileName = ''
+  return {
+    name: 'speech-worklet-asset',
+    buildStart() {
+      const source = readFileSync(workletPath, 'utf8')
+      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+      assetFileName = `assets/pcm-worklet-${hash}.js`
+      this.emitFile({ type: 'asset', fileName: assetFileName, source })
+    },
+    resolveId(id) {
+      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
+    },
+    load(id) {
+      if (id !== WORKLET_RESOLVED) return
+      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
+    },
+  }
+}
+
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+}
+
+function createStaticAppServer(distDir, handleMockApi) {
+  const resolvedDist = resolve(distDir)
+  const indexHtml = readFileSync(join(resolvedDist, 'index.html'))
+  const srv = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+    if (p.startsWith('/api/')) {
+      handleMockApi(req, res, url)
+      return
+    }
+    let decoded = p
+    try {
+      decoded = decodeURIComponent(p)
+    } catch {
+      res.writeHead(400)
+      res.end('Bad Request')
+      return
+    }
+    const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '')
+    const abs = resolve(resolvedDist, rel)
+    if (abs.startsWith(resolvedDist + '/') && existsSync(abs) && statSync(abs).isFile()) {
+      const mime = STATIC_MIME[extname(abs).toLowerCase()] || 'application/octet-stream'
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Cache-Control': p.startsWith('/assets/') ? 'public, max-age=3600' : 'no-store',
+      })
+      res.end(readFileSync(abs))
+      return
+    }
+    if (p.startsWith('/assets/')) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Not Found')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(indexHtml)
+  })
+  srv.on('upgrade', (_req, socket) => {
+    socket.destroy()
+  })
+  return srv
+}
+
+function createMockApiHandler() {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const me = {
+    id: 1,
+    username: 'admin',
+    display_name: 'Admin User',
+    role: 'admin',
+    has_password: true,
+    totp: true,
+    must_change_password: false,
+    mfa_required: false,
+  }
+  const bootstrap = {
+    version: 'v0.2.0-workbench-20261213-115350-56f2206b',
+    commit: '56f2206b9230',
+    setup_needed: false,
+    user: me,
+    recordings: true,
+    local_login: 'all',
+    default_language: 'en',
+  }
+  const hosts = Array.from({ length: 18 }, (_, i) => ({
+    id: i + 1,
+    name: `prod-server-${String(i + 1).padStart(2, '0')}`,
+    address: `10.0.0.${i + 10}`,
+    port: 22,
+    username: 'deploy',
+    auth: 'key',
+    credential_id: 1,
+    host_key_trusted: true,
+    last_connected_at: nowSec - 600,
+    ...(i === 0
+      ? {
+          diagnostics: {
+            checked_at: nowSec - 60,
+            corrald_state: 'running',
+            items: [{ feature: 'sqlite_convo', status: 'unavailable', reason_code: 'missing_python3_sqlite3' }],
+            readiness: [{ id: 'convo_read', status: 'partial', reason_code: 'missing_python3_sqlite3' }],
+          },
+        }
+      : {}),
+  }))
+  const sessions = [
+    {
+      id: 'sess-1',
+      host_id: 1,
+      host_name: 'prod-server-01',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'default',
+      created_at: nowSec - 300,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'corral',
+      meta: {
+        t: 'herdr',
+        session: 'default',
+        version: '0.1.0',
+        waiting: 1,
+        workspaces: [
+          {
+            id: 'ws-1',
+            label: 'corral',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'pane-1',
+                agent: 'claude',
+                status: 'blocked',
+                title: 'Fix mobile toast layout',
+                cwd: '/srv/corral',
+                since: Date.now() - 15000,
+              },
+              {
+                pane_id: 'pane-2',
+                agent: 'codex',
+                status: 'running',
+                title: 'Run geometry checks',
+                cwd: '/srv/corral',
+                since: Date.now() - 5000,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: 'a1b2c3d4',
+      host_id: 1,
+      host_name: 'prod-server-01',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'r8',
+      created_at: nowSec - 200,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'r8-check',
+      meta: {
+        t: 'herdr',
+        session: 'r8',
+        version: '0.1.0',
+        waiting: 0,
+        workspaces: [
+          {
+            id: 'ws-r8',
+            label: 'r8-check',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'pane-sqlite',
+                agent: 'opencode',
+                status: 'idle',
+                title: 'Missing sqlite3 session',
+                cwd: '/srv/corral',
+                since: Date.now() - 4000,
+              },
+              {
+                pane_id: 'pane-pi',
+                agent: 'pi',
+                status: 'idle',
+                title: 'Empty pi session',
+                cwd: '/srv/corral',
+                since: Date.now() - 2000,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+  const sysSettings = {
+    settings: [
+      { key: 'recording_days', env: 'CORRAL_RECORDING_DAYS', group: 'storage', type: 'int', value: 30, default_value: 30, min: 1, max: 3650, source: 'default', locked: false },
+      { key: 'max_sessions_per_user', env: 'CORRAL_MAX_SESSIONS_PER_USER', group: 'sessions', type: 'int', value: 20, default_value: 20, min: 1, max: 1000, source: 'default', locked: false },
+    ],
+    status: {
+      version: bootstrap.version,
+      commit: bootstrap.commit,
+      uptime_seconds: 1440,
+      data_dir_bytes: 380 * 1024 * 1024,
+      recordings_dir_bytes: 369 * 1024 * 1024,
+      online_sessions: 4,
+      corrald_enabled: true,
+      corrald_available: true,
+    },
+  }
+  const securityPolicy = {
+    require_totp: false,
+    forbid_saved_password: false,
+    current_admin_can_require_totp: true,
+    users_without_totp: 0,
+    login_idle_timeout_seconds: 86400,
+    login_max_age_seconds: 604800,
+  }
+  let currentRole = 'admin'
+  let currentLang = 'en'
+  let currentTheme = 'light'
+  const currentMe = () =>
+    currentRole === 'admin'
+      ? me
+      : {
+          id: 2,
+          username: 'alex.member',
+          display_name: 'Alex Member',
+          role: 'member',
+          has_password: true,
+          totp: false,
+          must_change_password: false,
+          mfa_required: false,
+        }
+  const adminUsers = [
+    {
+      id: 1,
+      username: 'admin',
+      display_name: 'Admin User',
+      role: 'admin',
+      disabled: false,
+      totp: true,
+      created_at: nowSec - 86400 * 30,
+      open_sessions: 1,
+      last_seen_at: nowSec - 60,
+      has_password: true,
+    },
+    {
+      id: 2,
+      username: 'alex.member',
+      display_name: 'Alex Member With Longer Display Name',
+      role: 'member',
+      disabled: false,
+      totp: false,
+      created_at: nowSec - 86400 * 14,
+      open_sessions: 0,
+      last_seen_at: nowSec - 3600,
+      has_password: true,
+    },
+  ]
+  const adminAuditEntries = [
+    {
+      id: 101,
+      ts: nowSec - 120,
+      user_id: 1,
+      username: 'admin',
+      action: 'login.ok',
+      target: 'admin',
+      ip: '192.0.2.42',
+      detail: { method: 'password' },
+    },
+    {
+      id: 100,
+      ts: nowSec - 600,
+      user_id: 2,
+      username: 'alex.member',
+      action: 'host.create',
+      target: 'prod-server-01',
+      ip: '192.0.2.88',
+      detail: { address: '10.0.0.10' },
+    },
+  ]
+  let corraldNoticesPayload = { notices: [], scope_changes: [] }
+  let seenNoticeIds = []
+  let seenNoticeRequests = []
+  let failNextSeenCount = 0
+  let failNextSeenStatus = 503
+  let noticesFetchCount = 0
+  let rejectNextSettingsPut = false
+  let signedOut = false
+  const sendJson = (res, data, status = 200) => {
+    res.statusCode = status
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.end(JSON.stringify(data))
+  }
+  const readBody = (req) =>
+    new Promise((resolveBody) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
+      req.on('error', () => resolveBody(''))
+    })
+  return (req, res, url) => {
+    const p = url.pathname
+    if (p === '/api/_test/emit-corrald-notices') {
+      corraldNoticesPayload = {
+        notices: [
+          {
+            id: 101,
+            host_id: 1,
+            host_name: 'prod-server-01',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 2,
+            success: true,
+          },
+          {
+            id: 102,
+            host_id: 2,
+            host_name: 'prod-server-02',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          },
+        ],
+        scope_changes: [],
+      }
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/set-corrald-notices') {
+      void readBody(req).then((raw) => {
+        try {
+          corraldNoticesPayload = JSON.parse(raw)
+        } catch {
+          corraldNoticesPayload = { notices: [], scope_changes: [] }
+        }
+        sendJson(res, { ok: true })
+      })
+      return
+    }
+    if (p === '/api/_test/clear-corrald-notices') {
+      corraldNoticesPayload = { notices: [], scope_changes: [] }
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/seen-corrald-notices') {
+      return sendJson(res, { ids: seenNoticeIds })
+    }
+    if (p === '/api/_test/seen-corrald-requests') {
+      return sendJson(res, { requests: seenNoticeRequests, ids: seenNoticeIds })
+    }
+    if (p === '/api/_test/fail-next-seen') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          failNextSeenCount = Math.max(0, Number(body?.count ?? 1) || 0)
+          failNextSeenStatus = Number(body?.status ?? 503) || 503
+        } catch {
+          failNextSeenCount = 1
+          failNextSeenStatus = 503
+        }
+        sendJson(res, { ok: true, count: failNextSeenCount, status: failNextSeenStatus })
+      })
+      return
+    }
+    if (p === '/api/_test/notices-fetch-count') {
+      return sendJson(res, { count: noticesFetchCount })
+    }
+    if (p === '/api/_test/reset-seen-corrald-notices') {
+      seenNoticeIds = []
+      seenNoticeRequests = []
+      failNextSeenCount = 0
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/reset-auth') {
+      signedOut = false
+      currentRole = 'admin'
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/set-role') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          if (body?.role === 'admin' || body?.role === 'member') currentRole = body.role
+          if (body?.lang === 'zh-CN' || body?.lang === 'en') currentLang = body.lang
+          if (body?.theme === 'light' || body?.theme === 'dark') currentTheme = body.theme
+        } catch {
+          // ignore
+        }
+        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme })
+      })
+      return
+    }
+    if (p === '/api/_test/reject-next-prefs') {
+      rejectNextSettingsPut = true
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/logout') {
+      signedOut = true
+      return sendJson(res, { ok: true })
+    }
+    const activeMe = currentMe()
+    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : { ...bootstrap, user: activeMe })
+    if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, activeMe)
+    if (p === '/api/me/settings') {
+      if (req.method === 'PUT' && rejectNextSettingsPut) {
+        rejectNextSettingsPut = false
+        return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
+      }
+      return sendJson(res, { seq: 1, prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true } })
+    }
+    if (p === '/api/me/tokens') return sendJson(res, [])
+    if (p === '/api/hosts') return sendJson(res, hosts)
+    if (p === '/api/hosts/1') return sendJson(res, hosts[0])
+    if (p === '/api/shared') return sendJson(res, [])
+    if (p === '/api/sessions') return sendJson(res, sessions)
+    if (p === '/api/sessions/sess-1') return sendJson(res, sessions[0])
+    if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions[1])
+    if (p.endsWith('/screen')) return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
+    if (p === '/api/sessions/a1b2c3d4/conversation' || p === '/api/sessions/sess-1/conversation') {
+      const pane = url.searchParams.get('pane') || 'pane-1'
+      if (pane === 'pane-sqlite') {
+        return sendJson(res, { available: false, reason: 'no_sqlite3', gen: 1, rev: 1, entries: [] })
+      }
+      if (pane === 'pane-pi') {
+        return sendJson(res, {
+          available: true,
+          bind: { pane: 'pane-pi', pid: 4242, start: 100, session: 'pi-empty-1', agent: 'pi' },
+          entries: [],
+          gen: 1,
+          rev: 1,
+          older: false,
+        })
+      }
+      return sendJson(res, {
+        available: true,
+        bind: { pane: 'pane-1', pid: 4100, start: 100, session: 'claude-1', agent: 'claude' },
+        entries: [],
+        gen: 1,
+        rev: 1,
+        older: false,
+      })
+    }
+    if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
+    if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
+    if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+    if (p.startsWith('/api/admin/')) {
+      if (signedOut) return sendJson(res, { error: 'unauthorized' }, 401)
+      if (activeMe.role !== 'admin') return sendJson(res, { error: 'forbidden' }, 403)
+      if (p === '/api/admin/settings') return sendJson(res, sysSettings)
+      if (p === '/api/admin/security-policy') return sendJson(res, securityPolicy)
+      if (p === '/api/admin/users') return sendJson(res, adminUsers)
+      if (p === '/api/admin/users/2') {
+        return sendJson(res, {
+          ...adminUsers[1],
+          host_count: 2,
+          recording_count: 1,
+          active_logins: 1,
+          active_tokens: 0,
+          open_forwards: 0,
+          open_code: 0,
+          sessions: [],
+          recent_audit: adminAuditEntries.filter((e) => e.user_id === 2),
+        })
+      }
+      if (p === '/api/admin/sessions') return sendJson(res, [])
+      if (p === '/api/admin/invites') return sendJson(res, [])
+      if (p === '/api/admin/tokens') return sendJson(res, [])
+      if (p === '/api/admin/audit') return sendJson(res, adminAuditEntries)
+      if (p === '/api/admin/reply-refusals') {
+        return sendJson(res, { records: [], total: 0, dropped: 0, max_records: 1000, retention_days: 14 })
+      }
+      return sendJson(res, { error: 'not_found' }, 404)
+    }
+    if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
+    if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
+    if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
+    if (p === '/api/corrald/notices') {
+      noticesFetchCount++
+      return sendJson(res, corraldNoticesPayload)
+    }
+    if (p === '/api/corrald/notices/seen') {
+      void readBody(req).then((raw) => {
+        let ids = []
+        try {
+          const body = JSON.parse(raw)
+          if (Array.isArray(body?.ids)) ids = body.ids
+        } catch {
+          // ignore
+        }
+        if (failNextSeenCount > 0) {
+          failNextSeenCount--
+          const status = failNextSeenStatus
+          seenNoticeRequests.push({ ts: Date.now(), ids, status })
+          sendJson(res, { error: 'service_unavailable', message: 'injected seen failure' }, status)
+          return
+        }
+        seenNoticeIds.push(...ids)
+        seenNoticeRequests.push({ ts: Date.now(), ids, status: 200 })
+        sendJson(res, { ok: true })
+      })
+      return
+    }
+    return sendJson(res, {})
+  }
 }
 
 async function runBrowserChecks(bin) {
@@ -137,7 +759,7 @@ window.__setTheme = function(theme) {
   document.documentElement.setAttribute('data-theme', theme);
 };
 
-window.__measureToast = function(lang, mode) {
+window.__measureToastStack = function(lang, mode, count) {
   document.documentElement.lang = lang;
   document.documentElement.classList.toggle('term-mode', mode !== 'page');
   const msg = lang === 'en'
@@ -145,6 +767,10 @@ window.__measureToast = function(lang, mode) {
     : 'Corral 已更新，刷新后使用新版本。';
   const linkTxt = lang === 'en' ? 'Changelog' : '更新日志';
   const actTxt = lang === 'en' ? 'Reload' : '刷新';
+  const noticeTitle = lang === 'en' ? 'Helper updated to 0.2.0' : '辅助进程已更新到 0.2.0';
+  const noticeBody = lang === 'en' ? '1 host' : '1 台主机';
+  const noticeAct = lang === 'en' ? "What's new" : '更新内容';
+  const plainMsg = lang === 'en' ? 'Copied to clipboard' : '已复制到剪贴板';
 
   let bgHtml = '';
   if (mode === 'phone-list') {
@@ -162,7 +788,7 @@ window.__measureToast = function(lang, mode) {
             '</div>' +
           '</div>' +
         '</div>' +
-        '<nav class="tabbar" style="position:fixed;left:0;right:0;bottom:0;height:49px;"></nav>' +
+        '<nav class="tabbar agents-phone-tabbar" style="height:49px;"></nav>' +
       '</div>';
   } else if (mode === 'chat') {
     bgHtml =
@@ -171,22 +797,47 @@ window.__measureToast = function(lang, mode) {
         '<div class="convo-bar" style="height:44px;flex:none;"><span>Chat Header</span></div>' +
         '<div class="convo-body" style="flex:1;min-height:0;"></div>' +
       '</div>';
+  } else {
+    bgHtml = '<nav class="tabbar" style="height:49px;"></nav>';
   }
 
-  document.body.innerHTML = bgHtml +
-    '<div class="toasts" aria-live="polite">' +
-      '<div class="toast has-action has-link has-acts is-sticky" role="status">' +
-        '<span class="toast-ic">' + SVG_SM + '</span>' +
-        '<span class="toast-msg">' + msg + '</span>' +
-        '<div class="toast-acts">' +
-          '<a class="toast-link" href="#">' + linkTxt + '</a>' +
-          '<button type="button" class="toast-action">' + actTxt + '</button>' +
-        '</div>' +
-        '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+  const updateHtml =
+    '<div class="toast has-action has-link has-acts is-sticky is-dismissible" data-kind="update" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<span class="toast-msg">' + msg + '</span>' +
+      '<div class="toast-acts">' +
+        '<a class="toast-link" href="#">' + linkTxt + '</a>' +
+        '<button type="button" class="toast-action">' + actTxt + '</button>' +
       '</div>' +
+      '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+    '</div>';
+  const noticeHtml =
+    '<div class="toast is-notice has-action has-acts is-dismissible" data-kind="notice" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<div class="toast-copy">' +
+        '<strong class="toast-title">' + noticeTitle + '</strong>' +
+        '<span class="toast-body">' + noticeBody + '</span>' +
+      '</div>' +
+      '<div class="toast-acts">' +
+        '<button type="button" class="toast-action">' + noticeAct + '</button>' +
+      '</div>' +
+      '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+    '</div>';
+  const plainHtml =
+    '<div class="toast" data-kind="plain" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<span class="toast-msg">' + plainMsg + '</span>' +
     '</div>';
 
-  // Mirror ToastProvider's term-mode dynamic placement for chat mode.
+  const chosen = count === 1 ? [updateHtml] : count === 2 ? [updateHtml, noticeHtml] : [updateHtml, noticeHtml, plainHtml];
+  const isTop = mode === 'chat';
+  const ordered = isTop ? [...chosen].reverse() : chosen;
+
+  document.body.innerHTML = bgHtml +
+    '<div class="toasts' + (isTop ? ' is-top' : '') + '" aria-live="polite">' +
+      ordered.join('') +
+    '</div>';
+
   const toastsEl = document.querySelector('.toasts');
   if (mode === 'chat') {
     const convoBody = document.querySelector('.convo-body');
@@ -200,25 +851,80 @@ window.__measureToast = function(lang, mode) {
     toastsEl.style.bottom = 'auto';
   }
 
-  const toastRect = rect(document.querySelector('.toast'));
-  const msgEl = document.querySelector('.toast-msg');
-  const linkEl = document.querySelector('.toast-link');
-  const actEl = document.querySelector('.toast-action');
-  const closeEl = document.querySelector('.toast-close');
+  const els = [...document.querySelectorAll('.toasts > .toast')];
+  const rects = els.map((el) => ({ kind: el.dataset.kind, ...rect(el) }));
+  let anyOverlap = false;
+  let minGap = Infinity;
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      if (intersects(rects[i], rects[j])) anyOverlap = true;
+    }
+    if (i > 0) {
+      minGap = Math.min(minGap, rects[i].top - rects[i - 1].bottom);
+    }
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const allInsideViewport = rects.every((r) => r.left >= -0.5 && r.right <= vw + 0.5 && r.top >= -0.5 && r.bottom <= vh + 0.5);
+
   const toolbarEl = document.querySelector('.agents-phone .list-toolbar');
   const convoBarEl = document.querySelector('.convo-bar');
   const tabbarEl = document.querySelector('.tabbar');
+  const tabbarVis = tabbarEl && getComputedStyle(tabbarEl).display !== 'none' && tabbarEl.getBoundingClientRect().height > 0;
+  const overlapsToolbar = toolbarEl ? rects.some((r) => intersects(r, rect(toolbarEl))) : false;
+  const overlapsConvoBar = convoBarEl ? rects.some((r) => intersects(r, rect(convoBarEl))) : false;
+  const overlapsTabbar = tabbarVis ? rects.some((r) => intersects(r, rect(tabbarEl))) : false;
+  const aboveTabbar = tabbarVis ? rects.every((r) => r.bottom <= rect(tabbarEl).top - 4) : true;
+
+  const updateEl = document.querySelector('.toast[data-kind="update"]');
+  const noticeEl = document.querySelector('.toast[data-kind="notice"]');
+  const msgEl = updateEl.querySelector('.toast-msg');
+  const linkEl = updateEl.querySelector('.toast-link');
+  const actEl = updateEl.querySelector('.toast-action');
+  const closeEl = updateEl.querySelector('.toast-close');
+  const updateCs = getComputedStyle(updateEl);
+  const updateActCs = getComputedStyle(actEl);
+  let styleParity = null;
+  if (noticeEl) {
+    const noticeCs = getComputedStyle(noticeEl);
+    const noticeActEl = noticeEl.querySelector('.toast-action');
+    const noticeActCs = getComputedStyle(noticeActEl);
+    const titleEl = noticeEl.querySelector('.toast-title');
+    const bodyEl = noticeEl.querySelector('.toast-body');
+    const nRect = rect(noticeEl);
+    styleParity = {
+      sameBg: updateCs.backgroundColor === noticeCs.backgroundColor,
+      sameRadius: updateCs.borderRadius === noticeCs.borderRadius,
+      sameShadow: updateCs.boxShadow === noticeCs.boxShadow,
+      sameActBg: updateActCs.backgroundColor === noticeActCs.backgroundColor,
+      sameActColor: updateActCs.color === noticeActCs.color,
+      sameActHeight: Math.round(rect(actEl).height) === Math.round(rect(noticeActEl).height),
+      titleInside: rect(titleEl).right <= nRect.right + 1,
+      bodyInside: rect(bodyEl).right <= nRect.right + 1,
+    };
+  }
   return {
-    toast: toastRect,
+    count: rects.length,
+    rects,
+    anyOverlap,
+    minGap: Number.isFinite(minGap) ? Math.round(minGap) : null,
+    allInsideViewport,
+    overlapsToolbar,
+    overlapsConvoBar,
+    overlapsTabbar,
+    aboveTabbar,
+    toast: rect(updateEl),
     msg: rect(msgEl),
     msgLines: linesOf(msgEl),
     link: rect(linkEl),
     action: rect(actEl),
     close: rect(closeEl),
-    overlapsToolbar: toolbarEl ? intersects(toastRect, rect(toolbarEl)) : false,
-    overlapsConvoBar: convoBarEl ? intersects(toastRect, rect(convoBarEl)) : false,
-    overlapsTabbar: tabbarEl ? intersects(toastRect, rect(tabbarEl)) : false,
+    styleParity,
   };
+};
+
+window.__measureToast = function(lang, mode) {
+  return window.__measureToastStack(lang, mode, 1);
 };
 
 window.__measurePhoneToolbar = function(lang) {
@@ -257,7 +963,7 @@ window.__measureVersionGrid = function(inModal) {
   document.documentElement.classList.remove('term-mode');
   const gridHtml =
     '<dl class="admin-sys-status-grid">' +
-      '<div class="admin-sys-stat admin-sys-stat-version"><dt>版本与提交</dt><dd class="mono">v0.2.0-workbench-20261213-115350-a7447430</dd></div>' +
+      '<div class="admin-sys-stat admin-sys-stat-version"><dt>版本与提交</dt><dd class="mono"><span>v0.2.0-workbench-20261213-115350-56f2206b</span></dd></div>' +
       '<div class="admin-sys-stat"><dt>运行时长</dt><dd class="tnum">24 分钟</dd></div>' +
       '<div class="admin-sys-stat"><dt>数据目录占用</dt><dd class="tnum">380 MB</dd></div>' +
       '<div class="admin-sys-stat"><dt>录像目录占用</dt><dd class="tnum">369 MB</dd></div>' +
@@ -269,11 +975,13 @@ window.__measureVersionGrid = function(inModal) {
     : '<main class="page">' + gridHtml + '</main>';
   const grid = document.querySelector('.admin-sys-status-grid');
   const cards = [...document.querySelectorAll('.admin-sys-stat')];
-  const verDd = cards[0].querySelector('dd');
+  const verSpan = cards[0].querySelector('dd > span');
+  const card0R = rect(cards[0]);
+  const verR = rect(verSpan);
   return {
     gridWidth: rect(grid).width,
-    versionCardWidth: rect(cards[0]).width,
-    versionLines: linesOf(verDd),
+    versionCardWidth: card0R.width,
+    verInsideCard: verR.left >= card0R.left - 1 && verR.right <= card0R.right + 1,
     cardHeights: cards.map((c) => Math.round(rect(c).height)),
   };
 };
@@ -328,13 +1036,133 @@ window.__measureEnHeads = function() {
   const keysActs = document.querySelector('.keys-head-acts');
   const usersH1 = document.querySelector('#users-page h1');
   const usersHead = document.querySelector('#users-page .page-head');
+  const usersAdd = document.querySelector('#users-page .hosts-add-btn');
   return {
     keysH1Rect: rect(keysH1),
     keysH1Lines: linesOf(keysH1),
     keysActsRect: rect(keysActs),
     usersH1Rect: rect(usersH1),
-    usersH1Lines: linesOf(usersH1),
+    usersAddRect: rect(usersAdd),
     usersHeadHeight: Math.round(rect(usersHead).height),
+  };
+};
+
+window.__measureHostInstallAndRows = function() {
+  document.documentElement.lang = 'en';
+  document.documentElement.classList.remove('term-mode');
+  document.body.innerHTML =
+    '<main class="page page-form" id="host-edit-page">' +
+      '<div class="field">' +
+        '<div class="key-acts" id="install-acts">' +
+          '<button type="button" id="h-key-install" class="btn">' + SVG_SM + 'Install public key with password</button>' +
+        '</div>' +
+      '</div>' +
+      '<ul class="hosts-list">' +
+        '<li class="hosts-item keys-item">' +
+          '<div class="hosts-row-shell keys-row-shell">' +
+            '<span class="hosts-row-body">' +
+              '<span class="hosts-row-title">production-deploy-key</span>' +
+              '<span class="hosts-row-sub keys-row-sub">SHA256:abcdef123456 · 2 hosts</span>' +
+              '<span class="hosts-row-meta-sub" id="key-meta-sub">2h ago</span>' +
+            '</span>' +
+            '<span class="hosts-row-trail keys-row-trail">' +
+              '<span class="hosts-row-meta" id="key-meta-trail">2h ago</span>' +
+              '<button type="button" class="icon-btn hosts-row-more keys-row-copy" id="key-copy-inline">' + SVG_SM + '</button>' +
+              '<button type="button" class="icon-btn hosts-row-more" id="key-more-btn">' + SVG_SM + '</button>' +
+            '</span>' +
+          '</div>' +
+        '</li>' +
+      '</ul>' +
+    '</main>';
+  const acts = document.getElementById('install-acts');
+  const btn = document.getElementById('h-key-install');
+  const actsR = rect(acts);
+  const btnR = rect(btn);
+  const metaSub = document.getElementById('key-meta-sub');
+  const metaTrail = document.getElementById('key-meta-trail');
+  const copyInline = document.getElementById('key-copy-inline');
+  const moreBtn = document.getElementById('key-more-btn');
+  return {
+    actsWidth: Math.round(actsR.width),
+    btnWidth: Math.round(btnR.width),
+    btnRight: btnR.right,
+    actsRight: actsR.right,
+    btnOverflow: btn.scrollWidth > btn.clientWidth + 1,
+    metaSubVisible: getComputedStyle(metaSub).display !== 'none',
+    metaTrailVisible: getComputedStyle(metaTrail).display !== 'none',
+    copyInlineVisible: getComputedStyle(copyInline).display !== 'none',
+    moreVisible: getComputedStyle(moreBtn).display !== 'none',
+  };
+};
+
+window.__measureSubscriptionsEn = function() {
+  document.documentElement.lang = 'en';
+  document.documentElement.classList.remove('term-mode');
+  document.body.innerHTML =
+    '<main class="page page-form page-subscriptions">' +
+      '<section class="subs-section">' +
+        '<div class="subs-list">' +
+          '<article class="subs-card" id="sub-card-1">' +
+            '<header class="subs-card-head">' +
+              '<div class="subs-card-top">' +
+                '<div class="subs-id"><span class="subs-provider">Claude Code</span><span class="subs-plan">Max</span></div>' +
+                '<div class="subs-card-right">' +
+                  '<span class="subs-head-meta">dev-1 · just now</span>' +
+                  '<div class="subs-act">' +
+                    '<span class="subs-cooldown-tag tnum" id="cd-tag">Wait 4m 12s</span>' +
+                    '<button type="button" class="icon-btn subs-refresh-btn" disabled>' + SVG_SM + '</button>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+            '</header>' +
+            '<div class="subs-windows">' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">5h</span><div class="subs-bar" id="sb1"></div><span class="subs-win-val tnum">42% · 2h 10m</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Today</span><div class="subs-bar" id="sb2"></div><span class="subs-win-val tnum">30% · 12h</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This week</span><div class="subs-bar" id="sb3"></div><span class="subs-win-val tnum">87% · 10h 39m</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This month</span><div class="subs-bar" id="sb4"></div><span class="subs-win-val tnum">65% · 14d</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Credits</span><div class="subs-bar" id="sb5"></div><span class="subs-win-val tnum">$12.50</span></div></div>' +
+              '<div class="subs-scoped-list">' +
+                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name">Sonnet</span><div class="subs-bar is-scoped" id="sb6"></div><span class="subs-win-val tnum">18%</span></div></div>' +
+                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name">Opus 4.5</span><div class="subs-bar is-scoped" id="sb7"></div><span class="subs-win-val tnum">5%</span></div></div>' +
+              '</div>' +
+            '</div>' +
+          '</article>' +
+          '<article class="subs-card" id="sub-card-2">' +
+            '<div class="subs-windows">' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This week</span><div class="subs-bar"></div><span class="subs-win-val tnum">14% · 5d 23h</span></div></div>' +
+            '</div>' +
+          '</article>' +
+        '</div>' +
+      '</section>' +
+    '</main>';
+  const card = document.getElementById('sub-card-1');
+  const cardR = rect(card);
+  const cdTag = document.getElementById('cd-tag');
+  const cdR = rect(cdTag);
+  const labels = [...card.querySelectorAll('.subs-win-row')].map((row) => {
+    const el = row.querySelector('.subs-win-name');
+    const bar = row.querySelector('.subs-bar');
+    const r = rect(el);
+    const br = rect(bar);
+    return {
+      text: el.textContent,
+      width: Math.round(r.width),
+      noOverlapBar: r.right <= br.left + 1,
+    };
+  });
+  const bars = ['sb1', 'sb2', 'sb3', 'sb4', 'sb5', 'sb6', 'sb7'].map((id) => rect(document.getElementById(id)));
+  const minLeft = Math.min(...bars.map((b) => b.left));
+  const maxLeft = Math.max(...bars.map((b) => b.left));
+  const minRight = Math.min(...bars.map((b) => b.right));
+  const maxRight = Math.max(...bars.map((b) => b.right));
+  const minBarW = Math.min(...bars.map((b) => b.width));
+  return {
+    labels,
+    barDeltaLeft: maxLeft - minLeft,
+    barDeltaRight: maxRight - minRight,
+    minBarW,
+    cdVisible: cdR.width > 20 && cdR.right <= cardR.right + 1 && cdR.bottom <= cardR.bottom + 1,
+    cardHeightDelta: Math.abs(rect(card).height - rect(document.getElementById('sub-card-2')).height),
   };
 };
 
@@ -345,21 +1173,6 @@ window.__measureMediumAndLight = function() {
     '<main class="page page-form" id="form-page"><div class="page-head"><h1>Add host</h1></div>' +
       '<div class="form-actions"><button class="btn">Cancel</button><button class="btn">Test</button><button class="btn btn-primary">Save</button></div>' +
     '</main>' +
-    '<section class="subs-section" style="padding:12px;">' +
-      '<div class="subs-list">' +
-        '<article class="subs-card" id="sc1">' +
-          '<div class="subs-windows">' +
-            '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Weekly</span><div class="subs-bar" id="b1"></div><span class="subs-win-val tnum">87% · 10h 39m</span></div></div>' +
-            '<div class="subs-scoped-list"><div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name">Fable</span><div class="subs-bar is-scoped" id="b2"></div><span class="subs-win-val tnum">0%</span></div></div></div>' +
-          '</div>' +
-        '</article>' +
-        '<article class="subs-card" id="sc2">' +
-          '<div class="subs-windows">' +
-            '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Weekly</span><div class="subs-bar" id="b3"></div><span class="subs-win-val tnum">14% · 5d 23h</span></div></div>' +
-          '</div>' +
-        '</article>' +
-      '</div>' +
-    '</section>' +
     '<div class="settings-group" style="margin:12px;">' +
       '<button type="button" class="setting setting-link setting-nav-row" id="nav-sess">' +
         '<span class="setting-row-ic">' + SVG_SM + '</span>' +
@@ -385,38 +1198,166 @@ window.__measureMediumAndLight = function() {
 
   const formRect = rect(document.getElementById('form-page'));
   const saveBtn = rect(document.querySelector('#form-page .btn-primary'));
-  const b1 = rect(document.getElementById('b1'));
-  const b2 = rect(document.getElementById('b2'));
-  const sc1 = rect(document.getElementById('sc1'));
-  const sc2 = rect(document.getElementById('sc2'));
   const navSess = document.getElementById('nav-sess');
   const navLabel = navSess.querySelector('.setting-label');
   const navSum = navSess.querySelector('.setting-nav-summary');
   const hintLink = document.getElementById('hint-link');
   const hintChev = hintLink.querySelector('.chev');
-  const chips = [...document.querySelectorAll('.admin-sys-presets > .preset-chip')].map((c) => ({
-    h: Math.round(rect(c).height),
-    lines: linesOf(c),
-  }));
+  const chipsWrap = document.querySelector('.admin-sys-presets');
+  const chipsWrapR = rect(chipsWrap);
+  const chips = [...document.querySelectorAll('.admin-sys-presets > .preset-chip')].map((c) => {
+    const r = rect(c);
+    return {
+      h: Math.round(r.height),
+      insideWrap: r.left >= chipsWrapR.left - 1 && r.right <= chipsWrapR.right + 1,
+      whiteSpace: getComputedStyle(c).whiteSpace,
+    };
+  });
   const ipCell = document.getElementById('audit-ip');
   const roleCell = document.getElementById('user-role');
+  const navSessR = rect(navSess);
+  const navLabelR = rect(navLabel);
+  const navSumR = rect(navSum);
   return {
     formLeftMargin: Math.round(formRect.left),
     formRightMargin: Math.round(window.innerWidth - formRect.right),
     saveBtnWidth: Math.round(saveBtn.width),
-    barDeltaLeft: Math.abs(b1.left - b2.left),
-    barDeltaRight: Math.abs(b1.right - b2.right),
-    cardHeightDelta: Math.abs(sc1.height - sc2.height),
-    navLabelLines: linesOf(navLabel),
-    navLabelBottom: rect(navLabel).bottom,
-    navSumTop: rect(navSum).top,
-    navSumOverflow: navSum.scrollWidth > navSum.clientWidth + 1,
+    navLabelWidth: Math.round(navLabelR.width),
+    navLabelBottom: navLabelR.bottom,
+    navSumTop: navSumR.top,
+    navSumWidth: Math.round(navSumR.width),
+    navSumInsideRow: navSumR.right <= navSessR.right + 1,
     hintChevCenterDelta: Math.abs(
       (rect(hintChev).top + rect(hintChev).bottom) / 2 - (rect(hintLink).top + rect(hintLink).bottom) / 2,
     ),
     chips,
-    ipOverflow: ipCell.scrollWidth > ipCell.clientWidth + 1,
-    roleOverflow: roleCell.scrollWidth > roleCell.clientWidth + 1,
+    ipColWidth: Math.round(rect(ipCell).width),
+    roleColWidth: Math.round(rect(roleCell).width),
+  };
+};
+
+window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
+  document.documentElement.lang = lang;
+  document.documentElement.classList.add('term-mode');
+  const isZh = lang === 'zh-CN';
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const actionLabel = isZh ? '切换到终端视图' : 'Switch to terminal view';
+  let title = isZh ? '新对话' : 'New conversation';
+  let body = isZh ? '在下方输入第一条消息，对话会显示在这里。' : 'Send a message below to start the conversation.';
+  let extra = '';
+  let pendingHtml = '';
+  if (variant === 'unavailable') {
+    title = isZh ? '无法显示对话' : 'Conversation unavailable';
+    body = isZh
+      ? '主机上的 python3 缺少 sqlite3 模块，无法读取 OpenCode 或 Devin 的对话数据库。请安装 python3-sqlite3（例如 Alpine 运行 apk add py3-sqlite3），或切到终端直接看。'
+      : 'python3 on this host is missing the sqlite3 module, so OpenCode and Devin conversations cannot be read. Install python3-sqlite3 (for example, apk add py3-sqlite3 on Alpine) or view them in the terminal.';
+    extra =
+      '<p class="convo-diag-hint">' +
+        '<span>' + (isZh ? '诊断原因：python3 缺少 sqlite3 模块' : 'Cause: python3 is missing sqlite3') + '</span>' +
+        '<a class="convo-diag-link" href="/hosts/1/diagnostics">' + (isZh ? '查看主机诊断' : 'View host diagnostics') + '</a>' +
+      '</p>';
+  } else if (variant === 'pending') {
+    pendingHtml =
+      '<div class="convo-state-pending">' +
+        '<div class="convo-user convo-pending"><div class="convo-user-text">' +
+          (isZh ? '帮我检查今天的部署状态' : 'Check today’s deployment status') +
+        '</div></div>' +
+      '</div>';
+  }
+  const paneStyle = narrowSplit ? 'width:340px;max-width:100%;border-right:1px solid var(--term-line);' : 'width:100%;';
+  document.body.innerHTML =
+    '<div class="term-root ' + theme + '" style="position:fixed;inset:0;display:flex;flex-direction:column;">' +
+      '<div class="convo" style="flex:1;min-height:0;display:flex;flex-direction:column;' + paneStyle + '">' +
+        '<header class="convo-bar" style="height:44px;flex:none;display:flex;align-items:center;padding:0 12px;border-bottom:1px solid var(--term-line);">' +
+          '<span class="convo-bar-name">AI</span>' +
+        '</header>' +
+        '<div class="convo-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">' +
+          '<div class="convo-scroll-wrap">' +
+            '<div class="convo-scroll">' +
+              '<div class="convo-col">' +
+                '<div class="convo-state' + (pendingHtml ? ' has-pending' : '') + '">' +
+                  '<div class="convo-state-body">' +
+                    '<div class="convo-state-icon" aria-hidden="true">' +
+                      '<span class="agent-icon" style="width:40px;height:40px;--agent-color:#D97757;">' + SVG_SM + '</span>' +
+                    '</div>' +
+                    '<h2 class="convo-state-title">' + title + '</h2>' +
+                    '<p class="convo-state-desc">' + body + '</p>' +
+                    extra +
+                    '<button type="button" class="btn convo-state-action">' + SVG_SM + '<span>' + actionLabel + '</span></button>' +
+                  '</div>' +
+                  pendingHtml +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="convo-dock" style="flex:none;padding:8px 16px 14px;">' +
+            '<div class="composer" style="min-height:76px;border:1px solid var(--term-line-strong);border-radius:14px;padding:12px;">' +
+              (isZh ? '输入消息…' : 'Message, / commands, @ files') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  const header = document.querySelector('.convo-bar');
+  const scroll = document.querySelector('.convo-scroll');
+  const col = document.querySelector('.convo-col');
+  const stateBody = document.querySelector('.convo-state-body');
+  const icon = document.querySelector('.convo-state-icon');
+  const action = document.querySelector('.convo-state-action');
+  const diagLink = document.querySelector('.convo-diag-link');
+  const pendingEl = document.querySelector('.convo-state-pending');
+  const dock = document.querySelector('.convo-dock');
+  const hr = rect(header);
+  const sr = rect(scroll);
+  const cr = rect(col);
+  const br = rect(stateBody);
+  const ir = rect(icon);
+  const ar = rect(action);
+  const dr = rect(dock);
+  const aCs = getComputedStyle(action);
+  const aAfter = getComputedStyle(action, '::after');
+  const afterTop = parseFloat(aAfter.top) || 0;
+  const afterBottom = parseFloat(aAfter.bottom) || 0;
+  const afterLeft = parseFloat(aAfter.left) || 0;
+  const afterRight = parseFloat(aAfter.right) || 0;
+  const hasAfterBox = aAfter.content && aAfter.content !== 'none';
+  const hitH = hasAfterBox ? ar.height - afterTop - afterBottom : ar.height;
+  const hitW = hasAfterBox ? ar.width - afterLeft - afterRight : ar.width;
+  const availTop = hr.bottom;
+  const availBottom = dr.top;
+  const availH = availBottom - availTop;
+  const stateCenterY = (br.top + br.bottom) / 2;
+  const availMidY = (availTop + availBottom) / 2;
+  return {
+    scrollOverflowX: scroll.scrollWidth > scroll.clientWidth + 1,
+    bodyInsideScrollX: br.left >= sr.left - 1 && br.right <= sr.right + 1,
+    bodyInsideAvailY: br.top >= availTop - 1 && br.bottom <= availBottom + 1,
+    horizCenterDelta: Math.abs((br.left + br.right) / 2 - (sr.left + sr.right) / 2),
+    topGap: Math.round(br.top - availTop),
+    bottomGap: Math.round(availBottom - br.bottom),
+    vertOffsetRatio: availH > 0 ? Math.abs(stateCenterY - availMidY) / availH : 1,
+    iconW: Math.round(ir.width),
+    iconH: Math.round(ir.height),
+    actionName: (action.getAttribute('aria-label') || action.textContent || '').trim(),
+    actionW: Math.round(ar.width),
+    actionH: Math.round(ar.height),
+    actionHitW: Math.round(hitW),
+    actionHitH: Math.round(hitH),
+    actionInsideBody: ar.left >= br.left - 1 && ar.right <= br.right + 1,
+    actionBorderW: parseFloat(aCs.borderTopWidth) || 0,
+    actionBorderColor: aCs.borderTopColor,
+    diagLink: diagLink
+      ? {
+          visible: rect(diagLink).width > 0 && rect(diagLink).height > 0,
+          insideBody: rect(diagLink).left >= br.left - 1 && rect(diagLink).right <= br.right + 1,
+          underline: getComputedStyle(diagLink).textDecorationLine.includes('underline'),
+        }
+      : null,
+    pendingBelow: pendingEl
+      ? rect(pendingEl).top >= br.bottom - 1 &&
+        rect(pendingEl).left >= cr.left - 1 &&
+        rect(pendingEl).right <= cr.right + 1
+      : null,
   };
 };
 </script>
@@ -431,42 +1372,125 @@ window.__measureMediumAndLight = function() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
+  // Build once into an isolated directory under web/node_modules/.cache/uipolish-build
+  // (no os.tmpdir() dependency and no on-demand Vite dev transforms during page loads).
+  const cacheBase = join(webDir, 'node_modules', '.cache', 'uipolish-build')
+  mkdirSync(cacheBase, { recursive: true })
+  const buildOutDir = mkdtempSync(join(cacheBase, 'dist-'))
+  const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
+
+  const BUILD_TIMEOUT_MS = 180000
+  let buildTimer = null
+  try {
+    await Promise.race([
+      viteBuild({
+        root: webDir,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [react(), createSpeechWorkletPlugin(webDir)],
+        build: {
+          outDir: buildOutDir,
+          emptyOutDir: true,
+          target: 'es2022',
+          minify: false,
+          reportCompressedSize: false,
+          chunkSizeWarningLimit: 900,
+        },
+      }),
+      new Promise((_, reject) => {
+        buildTimer = setTimeout(
+          () => reject(new Error(`Timed out building web bundle after ${BUILD_TIMEOUT_MS}ms`)),
+          BUILD_TIMEOUT_MS,
+        )
+      }),
+    ])
+  } catch (err) {
+    rmSync(buildOutDir, { recursive: true, force: true })
+    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    await new Promise((resolveClose) => server.close(() => resolveClose()))
+    throw err
+  } finally {
+    if (buildTimer) clearTimeout(buildTimer)
+  }
+
+  // Serve the prebuilt static bundle with SPA fallback and the same mocked /api/* routes.
+  const appServer = createStaticAppServer(buildOutDir, createMockApiHandler())
+  await new Promise((r) => appServer.listen(0, '127.0.0.1', r))
+  const appAddr = appServer.address()
+  const appBaseUrl = `http://127.0.0.1:${appAddr.port}`
+
   const proc = spawn(
     bin,
-    ['--headless', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', 'about:blank'],
+    [
+      '--headless',
+      '--disable-gpu',
+      '--no-sandbox',
+      `--user-data-dir=${chromeUserDataDir}`,
+      '--remote-debugging-port=0',
+      'about:blank',
+    ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
 
+  let chromeStderr = ''
+  const appendStderr = (s) => {
+    chromeStderr = (chromeStderr + s).slice(-4096)
+  }
+
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 60000)
     proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
+      appendStderr(chunk.toString())
+      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chromeStderr)
       if (m) {
         clearTimeout(timer)
         resolveWs(m[1])
       }
     })
-    proc.on('exit', (code) => {
+    proc.on('exit', (code, sig) => {
       clearTimeout(timer)
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
+      rejectWs(new Error(`Chromium exited early (code=${code} sig=${sig}): ${chromeStderr}`))
     })
   })
 
+  let ws = null
   try {
     const cdpPort = new URL(wsUrl).port
     const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()
     const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       ws.addEventListener('open', res, { once: true })
-      ws.addEventListener('error', rej, { once: true })
+      ws.addEventListener('error', (ev) => rej(new Error(`CDP WebSocket failed to open: ${ev?.message ?? 'error'}`)), { once: true })
     })
     let nextId = 1
+    let wsClosedReason = null
     const pending = new Map()
+    const pageErrors = []
+    const rejectAllPending = (reason) => {
+      if (!wsClosedReason) wsClosedReason = reason
+      for (const { rej } of pending.values()) rej(new Error(reason))
+      pending.clear()
+    }
+    ws.addEventListener('close', (ev) => {
+      rejectAllPending(`CDP WebSocket closed (code=${ev.code} reason=${ev.reason || 'none'})`)
+    })
+    ws.addEventListener('error', (ev) => {
+      rejectAllPending(`CDP WebSocket error (${ev?.message ?? 'unknown'})`)
+    })
     ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data)
+      let msg
+      try {
+        msg = JSON.parse(ev.data)
+      } catch {
+        return
+      }
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const desc = msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || 'exception'
+        pageErrors.push(String(desc).slice(0, 300))
+        if (pageErrors.length > 20) pageErrors.shift()
+        return
+      }
       if (msg.id && pending.has(msg.id)) {
         const { res, rej } = pending.get(msg.id)
         pending.delete(msg.id)
@@ -476,41 +1500,158 @@ window.__measureMediumAndLight = function() {
     })
     const cdp = (method, params = {}) =>
       new Promise((res, rej) => {
+        if (wsClosedReason || ws.readyState !== WebSocket.OPEN) {
+          rej(new Error(`CDP call ${method} failed: ${wsClosedReason ?? 'socket not open'}`))
+          return
+        }
         const id = nextId++
         pending.set(id, { res, rej })
-        ws.send(JSON.stringify({ id, method, params }))
+        try {
+          ws.send(JSON.stringify({ id, method, params }))
+        } catch (e) {
+          pending.delete(id)
+          rej(e)
+        }
       })
     const evalJson = async (expr) => {
-      const r = await cdp('Runtime.evaluate', { expression: expr, returnByValue: true })
+      const r = await cdp('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true })
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
       return r.result.value
     }
-    const setViewport = async (width, height, mobile) => {
+    const setViewport = async (width, height, touch) => {
       await cdp('Emulation.setDeviceMetricsOverride', {
         width,
         height,
-        deviceScaleFactor: mobile ? 2 : 1,
-        mobile,
+        deviceScaleFactor: touch ? 2 : 1,
+        mobile: touch,
       })
-      await cdp('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+      await cdp('Emulation.setTouchEmulationEnabled', touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+      await cdp('Emulation.setEmulatedMedia', {
+        features: touch
+          ? [
+              { name: 'pointer', value: 'coarse' },
+              { name: 'any-pointer', value: 'coarse' },
+              { name: 'hover', value: 'none' },
+            ]
+          : [
+              { name: 'pointer', value: 'fine' },
+              { name: 'any-pointer', value: 'fine' },
+              { name: 'hover', value: 'hover' },
+            ],
+      })
+    }
+    const WARMUP_TIMEOUT_MS = 60000
+    const CHECK_TIMEOUT_MS = 30000
+    const APP_MOUNTED_EXPR =
+      "Boolean(document.querySelector('#root')?.childElementCount > 0 && document.querySelector('.toasts') && document.querySelector('.wb-rail, .agents-phone, .convo, .shell, .page, .dialog'))"
+
+    const waitFor = async (jsCond, label, timeoutMs = CHECK_TIMEOUT_MS) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        try {
+          if (await evalJson(`(async () => Boolean(${jsCond}))()`)) return
+        } catch {
+          // Transient execution-context destruction while a navigation commits; keep polling.
+        }
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      const diag = await evalJson(
+        `(async () => {
+          const toasts = [...document.querySelectorAll('.toasts > .toast, .toasts > .toast-overflow')].map((el) => ({
+            id: el.getAttribute('data-toast-id'),
+            cls: el.className,
+            text: (el.textContent || '').slice(0, 80),
+          }));
+          const seenReqs = await fetch('/api/_test/seen-corrald-requests').then((r) => r.json()).catch(() => null);
+          return {
+            href: location.href,
+            readyState: document.readyState,
+            visibilityState: document.visibilityState,
+            cls: document.documentElement.className,
+            rootChildren: document.querySelector('#root')?.childElementCount ?? -1,
+            toastStack: toasts,
+            toastDebug: window.__corralToastDebug?.() ?? null,
+            noticesDebug: window.__corralNoticesDebug?.() ?? null,
+            seenRequests: seenReqs,
+            html: document.body.innerHTML.slice(0, 500),
+          };
+        })()`,
+      ).catch(() => null)
+      throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)}, errors=${JSON.stringify(pageErrors.slice(-5))})`)
+    }
+
+    // Navigate to the prebuilt static SPA bundle and wait for React to mount (#root populated).
+    const navigateLiveApp = async (path, { warmup = false } = {}) => {
+      const url = `${appBaseUrl}${path}`
+      const timeoutMs = warmup ? WARMUP_TIMEOUT_MS : CHECK_TIMEOUT_MS
+      await cdp('Page.navigate', { url })
+      try {
+        await waitFor(APP_MOUNTED_EXPR, `app mounted (${path})`, timeoutMs)
+        return
+      } catch (err) {
+        const rootChildren = await evalJson(`document.querySelector('#root')?.childElementCount ?? -1`).catch(() => -1)
+        if (rootChildren !== 0) throw err
+        console.warn(`[uipolish] #root still empty after navigating to ${path}; retrying navigation once`)
+        await cdp('Page.navigate', { url })
+        await waitFor(APP_MOUNTED_EXPR, `app mounted retry (${path})`, timeoutMs)
+      }
+    }
+
+    // In-app SPA navigation reusing the already-mounted React document.
+    const spaNavigate = async (path) => {
+      await evalJson(`(() => {
+        window.history.pushState(null, '', ${JSON.stringify(path)});
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
     }
 
     await cdp('Page.enable')
+    await cdp('Runtime.enable')
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })
-    await new Promise((r) => setTimeout(r, 250))
+    await waitFor(`typeof window.__measureToastStack === 'function'`, 'harness page ready', CHECK_TIMEOUT_MS)
 
-    for (const theme of ['light', 'dark']) {
+    const assertStack = (res, ctx, expectedCount, mode) => {
+      assert.equal(res.count, expectedCount, `${ctx} renders ${expectedCount} stacked toast(s)`)
+      assert.equal(res.anyOverlap, false, `${ctx} no two toast items overlap`)
+      if (expectedCount >= 2) {
+        assert.ok(res.minGap !== null && res.minGap >= 6, `${ctx} stacked items have >=6px gap (got ${res.minGap})`)
+      }
+      assert.equal(res.allInsideViewport, true, `${ctx} all items stay inside viewport`)
+      assert.equal(res.overlapsToolbar, false, `${ctx} stack must not overlap agents toolbar`)
+      assert.equal(res.overlapsConvoBar, false, `${ctx} stack must not overlap chat header`)
+      assert.equal(res.overlapsTabbar, false, `${ctx} stack must not overlap mobile tabbar`)
+      assert.equal(res.aboveTabbar, true, `${ctx} stack stays strictly above mobile tabbar`)
+      assert.equal(Math.round(res.link.height), Math.round(res.action.height), `${ctx} toast link & action heights match`)
+      assert.ok(res.msg.width > 0, `${ctx} toast msg has positive width (got ${res.msg.width})`)
+      assert.ok(res.msg.left >= res.toast.left - 1 && res.msg.right <= res.toast.right + 1, `${ctx} toast msg stays inside toast box`)
+      if (expectedCount >= 2 && res.styleParity) {
+        assert.equal(res.styleParity.sameBg, true, `${ctx} notice card & update toast share surface background`)
+        assert.equal(res.styleParity.sameRadius, true, `${ctx} notice card & update toast share border radius`)
+        assert.equal(res.styleParity.sameShadow, true, `${ctx} notice card & update toast share elevation shadow`)
+        assert.equal(res.styleParity.sameActBg, true, `${ctx} notice action & update action share tinted primary background`)
+        assert.equal(res.styleParity.sameActColor, true, `${ctx} notice action & update action share accent text color`)
+        assert.equal(res.styleParity.sameActHeight, true, `${ctx} notice action & update action share height`)
+        assert.equal(res.styleParity.titleInside, true, `${ctx} notice title stays inside card`)
+        assert.equal(res.styleParity.bodyInside, true, `${ctx} notice body stays inside card`)
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2A: CSS + DOM geometry across light & dark themes (390, 820, 1024, 1440)
+    //          including 1, 2, and 3 mixed toast/notice items in both zh-CN and en
+    // ------------------------------------------------------------------------
+    if (!onlyB3) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
       // --- Phone 390x844 (touch) ---
       await setViewport(390, 844, true)
       for (const lang of ['zh-CN', 'en']) {
-        const tList = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'phone-list')`)
-        assert.ok(tList.msgLines === 1 || tList.msg.width >= 240, `[${theme} ${lang} 390] toast msg width >= 240 (got ${tList.msg.width})`)
-        assert.ok(tList.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 390] toast msg lines (got ${tList.msgLines})`)
-        assert.equal(tList.overlapsToolbar, false, `[${theme} ${lang} 390] toast must not overlap agents toolbar`)
-        assert.equal(tList.overlapsTabbar, false, `[${theme} ${lang} 390] toast must not overlap mobile tabbar`)
-        assert.equal(Math.round(tList.link.height), Math.round(tList.action.height), `[${theme} ${lang} 390] toast link & action heights match`)
+        for (const mode of ['phone-list', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 390 ${mode} n=${count}]`, count, mode)
+          }
+        }
 
         const tb = await evalJson(`window.__measurePhoneToolbar(${JSON.stringify(lang)})`)
         assert.ok(tb.scrollW <= tb.clientW + 1, `[${theme} ${lang} 390] phone toolbar no horizontal overflow`)
@@ -523,7 +1664,7 @@ window.__measureMediumAndLight = function() {
 
       const vPhone = await evalJson(`window.__measureVersionGrid(false)`)
       assert.ok(vPhone.versionCardWidth >= vPhone.gridWidth - 2, `[${theme} 390] version card spans full row`)
-      assert.equal(vPhone.versionLines, 1, `[${theme} 390] version text fits on one line`)
+      assert.equal(vPhone.verInsideCard, true, `[${theme} 390] version text stays inside full-row card`)
       assert.equal(vPhone.cardHeights[1], vPhone.cardHeights[2], `[${theme} 390] row 2 status cards equal height`)
       assert.equal(vPhone.cardHeights[3], vPhone.cardHeights[4], `[${theme} 390] row 3 status cards equal height`)
 
@@ -531,72 +1672,1588 @@ window.__measureMediumAndLight = function() {
       assert.equal(dir.dirInputH, dir.selectH, `[${theme} 390] Directory input height (${dir.dirInputH}) must equal other inputs (${dir.selectH})`)
 
       const heads = await evalJson(`window.__measureEnHeads()`)
-      assert.equal(heads.keysH1Lines, 1, `[${theme} 390 en] Keys h1 must not break mid-word`)
       assert.ok(heads.keysH1Rect.width >= 40, `[${theme} 390 en] Keys h1 must not be crushed`)
       assert.ok(Math.abs(heads.keysH1Rect.top - heads.keysActsRect.top) <= 12, `[${theme} 390 en] Keys head stays on one row`)
-      assert.equal(heads.usersH1Lines, 1, `[${theme} 390 en] Users h1 stays on one line`)
-      assert.ok(heads.usersHeadHeight <= 56, `[${theme} 390 en] Users page-head does not wrap to 2 rows (got ${heads.usersHeadHeight})`)
+      assert.ok(heads.usersH1Rect.width >= 40, `[${theme} 390 en] Users h1 must not be crushed`)
+      assert.ok(Math.abs(heads.usersH1Rect.top - heads.usersAddRect.top) <= 16, `[${theme} 390 en] Users page-head keeps title and actions on one row`)
+
+      // A5 (Install public key with password inside its box) & A2/A8 (phone Keys single copy + visible meta-sub)
+      const hostRowsPhone = await evalJson(`window.__measureHostInstallAndRows()`)
+      assert.equal(hostRowsPhone.btnOverflow, false, `[${theme} 390 en] Install public key with password must not overflow its button box`)
+      assert.ok(hostRowsPhone.btnRight <= hostRowsPhone.actsRight + 1, `[${theme} 390 en] Install button stays inside its container`)
+      assert.ok(hostRowsPhone.btnWidth >= hostRowsPhone.actsWidth - 2, `[${theme} 390 en] Install button spans full row on phone`)
+      assert.equal(hostRowsPhone.metaSubVisible, true, `[${theme} 390] phone row meta-sub is visible & accessible`)
+      assert.equal(hostRowsPhone.metaTrailVisible, false, `[${theme} 390] phone row trail meta is hidden (no duplicate)`)
+      assert.equal(hostRowsPhone.copyInlineVisible, false, `[${theme} 390] phone Keys hides duplicate inline copy button`)
+      assert.equal(hostRowsPhone.moreVisible, true, `[${theme} 390] phone Keys keeps overflow menu button`)
+
+      // A3 & A4: Subscriptions geometry (visible labels, no bar overlap, bars aligned, cooldown inside card)
+      const subs390 = await evalJson(`window.__measureSubscriptionsEn()`)
+      for (const lbl of subs390.labels) {
+        assert.ok(lbl.width > 0, `[${theme} 390 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
+        assert.equal(lbl.noOverlapBar, true, `[${theme} 390 en] subscription label "${lbl.text}" does not overlap bar`)
+      }
+      assert.ok(subs390.barDeltaLeft <= 1.5 && subs390.barDeltaRight <= 1.5, `[${theme} 390 en] subscription bars align start & end (dL=${subs390.barDeltaLeft}, dR=${subs390.barDeltaRight})`)
+      assert.ok(subs390.minBarW >= 40, `[${theme} 390 en] subscription bars keep >= 40px width (got ${subs390.minBarW})`)
+      assert.equal(subs390.cdVisible, true, `[${theme} 390 en] cooldown tag visible inside card`)
 
       const mlPhone = await evalJson(`window.__measureMediumAndLight()`)
-      assert.ok(mlPhone.barDeltaLeft <= 1.5 && mlPhone.barDeltaRight <= 1.5, `[${theme} 390] subscription bars align start and end`)
-      assert.equal(mlPhone.navLabelLines, 1, `[${theme} 390 en] Sessions & connections does not wrap`)
+      assert.ok(mlPhone.navLabelWidth >= 140, `[${theme} 390 en] Sessions & connections label is not crushed (got ${mlPhone.navLabelWidth})`)
       assert.ok(mlPhone.navSumTop >= mlPhone.navLabelBottom - 1, `[${theme} 390 en] nav summary sits cleanly below label`)
-      assert.equal(mlPhone.navSumOverflow, false, `[${theme} 390 en] nav summary not truncated`)
+      assert.equal(mlPhone.navSumInsideRow, true, `[${theme} 390 en] nav summary stays inside row`)
       assert.ok(mlPhone.hintChevCenterDelta <= 2, `[${theme} 390] setting-link chevron vertically centered`)
       for (const ch of mlPhone.chips) {
-        assert.equal(ch.lines, 1, `[${theme} 390] webhook preset chip text does not wrap`)
+        assert.equal(ch.insideWrap, true, `[${theme} 390] webhook preset chip stays inside container`)
+        assert.equal(ch.whiteSpace, 'nowrap', `[${theme} 390] webhook preset chip keeps nowrap styling`)
         assert.equal(ch.h, mlPhone.chips[0].h, `[${theme} 390] webhook preset chips have equal height`)
+      }
+
+      const assertConvoState = (res, ctx, variant, touch) => {
+        assert.equal(res.scrollOverflowX, false, `${ctx} no horizontal overflow`)
+        assert.equal(res.bodyInsideScrollX, true, `${ctx} state fits horizontally inside scroll area`)
+        assert.equal(res.bodyInsideAvailY, true, `${ctx} state sits strictly between header and composer`)
+        assert.ok(res.horizCenterDelta <= 2, `${ctx} state horizontally centered (delta=${res.horizCenterDelta})`)
+        assert.ok(res.iconW >= 32 && res.iconH >= 32, `${ctx} icon mark visible (${res.iconW}x${res.iconH})`)
+        assert.ok(res.actionName.length > 0 && res.actionName !== 'Terminal' && res.actionName !== '终端', `${ctx} action has self-explanatory accessible name (got "${res.actionName}")`)
+        assert.equal(res.actionInsideBody, true, `${ctx} action stays inside state body`)
+        assert.ok(res.actionBorderW >= 1 && res.actionBorderColor !== 'rgba(0, 0, 0, 0)', `${ctx} action renders visible outline border`)
+        if (touch) {
+          assert.ok(res.actionHitW >= 44 && res.actionHitH >= 44, `${ctx} coarse touch hit target >= 44x44 (got ${res.actionHitW}x${res.actionHitH})`)
+        }
+        if (variant !== 'pending') {
+          assert.ok(res.topGap > 24 && res.bottomGap > 24, `${ctx} state optically centered with clear margins (top=${res.topGap}, bottom=${res.bottomGap})`)
+          assert.ok(res.vertOffsetRatio <= 0.12, `${ctx} state vertically centered between header and composer (offsetRatio=${res.vertOffsetRatio.toFixed(3)})`)
+        } else {
+          assert.equal(res.pendingBelow, true, `${ctx} pending messages render below empty state inside column`)
+        }
+        if (variant === 'unavailable') {
+          assert.equal(res.diagLink?.visible, true, `${ctx} diagnostics link visible`)
+          assert.equal(res.diagLink?.insideBody, true, `${ctx} diagnostics link fits inside state body`)
+          assert.equal(res.diagLink?.underline, true, `${ctx} diagnostics link styled as a link`)
+        }
+      }
+      for (const lang of ['zh-CN', 'en']) {
+        for (const variant of ['new', 'unavailable', 'pending']) {
+          const cs390 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, ${JSON.stringify(variant)}, false)`)
+          assertConvoState(cs390, `[${theme} ${lang} 390 convo-state ${variant}]`, variant, true)
+        }
       }
 
       // --- Tablet 820x1180 (touch) ---
       await setViewport(820, 1180, true)
       for (const lang of ['zh-CN', 'en']) {
-        const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 820] toast msg width >= 220 (got ${tChat.msg.width})`)
-        assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 820] toast msg lines (got ${tChat.msgLines})`)
-        assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 820] toast must not overlap chat header`)
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 820 ${mode} n=${count}]`, count, mode)
+          }
+        }
       }
       const vTab = await evalJson(`window.__measureVersionGrid(true)`)
       assert.ok(vTab.versionCardWidth >= vTab.gridWidth - 2, `[${theme} 820] modal version card spans full row`)
-      assert.equal(vTab.versionLines, 1, `[${theme} 820] modal version text fits on one line`)
+      assert.equal(vTab.verInsideCard, true, `[${theme} 820] modal version text stays inside card`)
+
+      // A4: Subscriptions geometry at 820 (2-col grid) & bars aligned
+      const subs820 = await evalJson(`window.__measureSubscriptionsEn()`)
+      for (const lbl of subs820.labels) {
+        assert.ok(lbl.width > 0, `[${theme} 820 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
+        assert.equal(lbl.noOverlapBar, true, `[${theme} 820 en] subscription label "${lbl.text}" does not overlap bar`)
+      }
+      assert.ok(subs820.barDeltaLeft <= 1.5 && subs820.barDeltaRight <= 1.5, `[${theme} 820 en] subscription bars align start & end`)
+      assert.ok(subs820.cardHeightDelta <= 1, `[${theme} 820 en] subscription row cards equal height`)
+
+      // A2/A8 at 820: trail meta + inline copy visible, meta-sub hidden
+      const hostRows820 = await evalJson(`window.__measureHostInstallAndRows()`)
+      assert.equal(hostRows820.metaSubVisible, false, `[${theme} 820] wide row hides meta-sub (no duplicate)`)
+      assert.equal(hostRows820.metaTrailVisible, true, `[${theme} 820] wide row shows trail meta`)
+      assert.equal(hostRows820.copyInlineVisible, true, `[${theme} 820] wide Keys shows inline copy button`)
+
       const mlTab = await evalJson(`window.__measureMediumAndLight()`)
       assert.ok(mlTab.saveBtnWidth <= 190, `[${theme} 820] tablet Save button capped (got ${mlTab.saveBtnWidth})`)
+      for (const lang of ['zh-CN', 'en']) {
+        const cs820 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, 'new', false)`)
+        assertConvoState(cs820, `[${theme} ${lang} 820 convo-state new]`, 'new', true)
+      }
 
       // --- Desktop 1024x768 (mouse) ---
       await setViewport(1024, 768, false)
+      for (const lang of ['zh-CN', 'en']) {
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 1024 ${mode} n=${count}]`, count, mode)
+          }
+        }
+      }
       const ml1024 = await evalJson(`window.__measureMediumAndLight()`)
-      assert.equal(ml1024.ipOverflow, false, `[${theme} 1024] audit IP 192.168.100.101 not truncated`)
-      assert.equal(ml1024.roleOverflow, false, `[${theme} 1024] Administrator role not truncated`)
+      assert.ok(ml1024.ipColWidth >= 130, `[${theme} 1024] audit IP column keeps >= 130px width (got ${ml1024.ipColWidth})`)
+      assert.ok(ml1024.roleColWidth >= 110, `[${theme} 1024] role column keeps >= 110px width (got ${ml1024.roleColWidth})`)
 
       // --- Desktop 1440x900 (mouse) ---
       await setViewport(1440, 900, false)
       for (const lang of ['zh-CN', 'en']) {
-        const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 1440] toast msg width >= 220 (got ${tChat.msg.width})`)
-        assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 1440] toast msg lines (got ${tChat.msgLines})`)
-        assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 1440] toast must not overlap chat header`)
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 1440 ${mode} n=${count}]`, count, mode)
+          }
+        }
       }
       const vDesk = await evalJson(`window.__measureVersionGrid(false)`)
       assert.ok(vDesk.versionCardWidth >= vDesk.gridWidth - 2, `[${theme} 1440] desktop version card spans full row`)
-      assert.equal(vDesk.versionLines, 1, `[${theme} 1440] desktop version fits on one line`)
+      assert.equal(vDesk.verInsideCard, true, `[${theme} 1440] desktop version text stays inside card`)
       const mlDesk = await evalJson(`window.__measureMediumAndLight()`)
       assert.ok(Math.abs(mlDesk.formLeftMargin - mlDesk.formRightMargin) <= 2, `[${theme} 1440] page-form centered (${mlDesk.formLeftMargin} vs ${mlDesk.formRightMargin})`)
-      assert.ok(mlDesk.cardHeightDelta <= 1, `[${theme} 1440] subscription row cards equal height`)
-      assert.equal(mlDesk.ipOverflow, false, `[${theme} 1440] audit IP not truncated`)
-      assert.equal(mlDesk.roleOverflow, false, `[${theme} 1440] Administrator role not truncated`)
+      assert.ok(mlDesk.ipColWidth >= 130, `[${theme} 1440] audit IP column keeps >= 130px width (got ${mlDesk.ipColWidth})`)
+      assert.ok(mlDesk.roleColWidth >= 110, `[${theme} 1440] role column keeps >= 110px width (got ${mlDesk.roleColWidth})`)
+      for (const lang of ['zh-CN', 'en']) {
+        for (const variant of ['new', 'unavailable', 'pending']) {
+          const cs1440 = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, ${JSON.stringify(variant)}, false)`)
+          assertConvoState(cs1440, `[${theme} ${lang} 1440 convo-state ${variant}]`, variant, false)
+        }
+        const csSplit = await evalJson(`window.__measureConvoEmptyState(${JSON.stringify(lang)}, 'new', true)`)
+        assertConvoState(csSplit, `[${theme} ${lang} 1440-split convo-state new]`, 'new', false)
+      }
     }
 
-    ws.close()
+    // ------------------------------------------------------------------------
+    // Part 2B: Live React app checks in headless Chromium (one warmed SPA page)
+    //   1) Phone 390x844: real ToastProvider + CorraldUpdateNotices + UpdateNotice
+    //      mixed 3-item stack, zero overlap, above tabbar & visualViewport keyboard
+    //   2) Desktop 1440x900: real mixed stack follows split-pane drag (ResizeObserver)
+    //      and clears visible .inpage-alerts without overlapping
+    //   3) Tablet 820x1180 & 1180x820 (touch/coarse): real Settings modal opened
+    //      from Rail & deep link (/admin/settings#storage), >= 44px hit areas,
+    //      no page-behind scroll, soft keyboard visualViewport, rotation & split-view
+    // ------------------------------------------------------------------------
+
+    // (1) Phone 390x844 touch: warm up live Vite app once on /agents
+    for (let b3Iter = 0; b3Iter < (onlyB3 ? repeatCount : 1); b3Iter++) {
+    await setViewport(390, 844, true)
+    await evalJson(`(async () => {
+      await fetch('/api/_test/clear-corrald-notices').catch(() => {});
+      await fetch('/api/_test/reset-seen-corrald-notices').catch(() => {});
+    })()`).catch(() => {})
+    await navigateLiveApp('/agents', { warmup: b3Iter === 0 })
+    await waitFor(`document.querySelector('.agents-phone') && document.querySelector('.agents-phone-tabbar')`, 'phone agents list')
+
+    // Install a controllable visualViewport proxy (restorable) and trigger real UpdateNotice + CorraldUpdateNotices
+    await evalJson(`(async () => {
+      const realVV = window.visualViewport;
+      const origDesc = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+      const listeners = { resize: new Set(), scroll: new Set() };
+      const state = { height: window.innerHeight, width: window.innerWidth, offsetTop: 0, offsetLeft: 0, scale: 1 };
+      const fakeVV = {
+        get height() { return state.height; },
+        get width() { return state.width; },
+        get offsetTop() { return state.offsetTop; },
+        get offsetLeft() { return state.offsetLeft; },
+        get scale() { return state.scale; },
+        addEventListener(type, fn) { listeners[type]?.add(fn); realVV?.addEventListener(type, fn); },
+        removeEventListener(type, fn) { listeners[type]?.delete(fn); realVV?.removeEventListener(type, fn); },
+      };
+      Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => fakeVV });
+      window.__simVisualViewport = (h, offsetTop = 0) => {
+        state.height = h;
+        state.offsetTop = offsetTop;
+        const root = document.querySelector('.term-root');
+        if (root) {
+          root.style.height = h + 'px';
+          root.style.transform = offsetTop ? 'translateY(' + offsetTop + 'px)' : '';
+        }
+        document.documentElement.style.setProperty('--vv-h', h + 'px');
+        document.documentElement.style.setProperty('--vv-top', offsetTop + 'px');
+        document.documentElement.classList.toggle('kb-open', window.innerHeight - h > 120);
+        for (const fn of [...listeners.resize]) fn(new Event('resize'));
+      };
+      window.__restoreVisualViewport = () => {
+        const root = document.querySelector('.term-root');
+        if (root) {
+          root.style.height = '';
+          root.style.transform = '';
+        }
+        document.documentElement.style.removeProperty('--vv-h');
+        document.documentElement.style.removeProperty('--vv-top');
+        document.documentElement.classList.remove('kb-open');
+        if (origDesc) Object.defineProperty(window, 'visualViewport', origDesc);
+        else delete window.visualViewport;
+      };
+      // Hold auto-dismiss timers deterministically so live 3-item layout assertions
+      // never race against real 6s notice timers under CI load (Item 7).
+      window.__corralToastHold = true;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
+      // 1) Real sticky UpdateNotice toast
+      window.dispatchEvent(new CustomEvent('corral.gatewayVersion', { detail: 'v9.9.9-new' }));
+      // 2) Real CorraldUpdateNotices notices (merged success notice + per-host failure notice -> 3 items total)
+      await fetch('/api/_test/emit-corrald-notices');
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'phone 3-item mixed toast+notice stack')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+
+    const measureLiveStack = () =>
+      evalJson(`(() => {
+        const els = [...document.querySelectorAll('.toasts > .toast, .toasts > .toast-overflow')];
+        const cardEls = [...document.querySelectorAll('.toasts > .toast')];
+        const rects = els.map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            cls: el.className,
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          };
+        });
+        let anyOverlap = false;
+        let minGap = Infinity;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i], b = rects[j];
+            if (!(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1)) {
+              anyOverlap = true;
+            }
+          }
+          if (i > 0) minGap = Math.min(minGap, rects[i].top - rects[i - 1].bottom);
+        }
+        const tab = document.querySelector('.agents-phone-tabbar')?.getBoundingClientRect() ?? null;
+        const tb = document.querySelector('.agents-phone .list-toolbar')?.getBoundingClientRect() ?? null;
+        const tbar = document.querySelector('.term-bar')?.getBoundingClientRect() ?? null;
+        const topObstacleBottom = Math.max(tb ? tb.bottom : 0, tbar ? tbar.bottom : 0);
+        return {
+          count: cardEls.length,
+          totalEls: rects.length,
+          hasOverflowPill: !!document.querySelector('.toasts > .toast-overflow'),
+          hasCornerContainer: !!document.querySelector('.toasts-corner'),
+          hasSticky: rects.some((r) => r.cls.includes('is-sticky')),
+          hasNotice: rects.some((r) => r.cls.includes('is-notice')),
+          anyOverlap,
+          minGap: Number.isFinite(minGap) ? Math.round(minGap) : null,
+          minLeft: rects.length ? Math.min(...rects.map((r) => r.left)) : 0,
+          maxRight: rects.length ? Math.max(...rects.map((r) => r.right)) : 0,
+          minTop: rects.length ? Math.min(...rects.map((r) => r.top)) : 0,
+          maxBottom: rects.length ? Math.max(...rects.map((r) => r.bottom)) : 0,
+          tabTop: tab ? tab.top : null,
+          toolbarBottom: topObstacleBottom,
+        };
+      })()`)
+
+    const beforeKb = await measureLiveStack()
+    assert.equal(beforeKb.count, 3, `[390 live] renders 3 mixed items (got ${beforeKb.count})`)
+    assert.equal(beforeKb.hasCornerContainer, false, '[390 live] no separate .toasts-corner container exists')
+    assert.equal(beforeKb.hasSticky, true, '[390 live] sticky update toast present in unified stack')
+    assert.equal(beforeKb.hasNotice, true, '[390 live] corrald notice card present in unified stack')
+    assert.equal(beforeKb.anyOverlap, false, '[390 live] no two items in live stack overlap')
+    assert.ok(beforeKb.minGap >= 6, `[390 live] >=6px vertical gap between stacked items (got ${beforeKb.minGap})`)
+    assert.ok(beforeKb.minLeft >= 0 && beforeKb.maxRight <= 390.5, `[390 live] stack stays horizontally inside 390px`)
+    assert.ok(beforeKb.minTop >= beforeKb.toolbarBottom, `[390 live] stack does not overlap agents toolbar (${beforeKb.minTop} >= ${beforeKb.toolbarBottom})`)
+    assert.ok(beforeKb.maxBottom <= beforeKb.tabTop - 4, `[390 live] whole stack sits strictly above tabbar (${beforeKb.maxBottom} <= ${beforeKb.tabTop})`)
+
+    // Shrink visualViewport to 500px (344px soft keyboard)
+    await evalJson(`window.__simVisualViewport(500, 0)`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const afterKb = await measureLiveStack()
+    assert.equal(afterKb.anyOverlap, false, '[390 kb] stacked items stay non-overlapping with keyboard open')
+    assert.ok(afterKb.tabTop <= 460, `[390 kb] tabbar moved up with visualViewport (${afterKb.tabTop})`)
+    assert.ok(afterKb.maxBottom <= afterKb.tabTop - 4, `[390 kb] whole stack moved above moved tabbar (${afterKb.maxBottom} <= ${afterKb.tabTop})`)
+    assert.ok(afterKb.maxBottom < 500, `[390 kb] whole stack stays strictly above soft keyboard (${afterKb.maxBottom} < 500)`)
+    assert.ok(afterKb.minTop >= afterKb.toolbarBottom - 1, `[390 kb] whole stack stays below toolbar (${afterKb.minTop} >= ${afterKb.toolbarBottom})`)
+    assert.ok(afterKb.minTop >= 0, `[390 kb] whole stack never has negative top (${afterKb.minTop} >= 0)`)
+
+    // Item 2: Extreme soft keyboard leaving only 250px visualViewport height.
+    // Stack must clamp between toolbar and tabbar/keyboard (never negative top, never covering toolbar).
+    await evalJson(`window.__simVisualViewport(250, 0)`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))`)
+    const tightKb = await measureLiveStack()
+    assert.equal(tightKb.anyOverlap, false, '[390 kb-250] clamped items stay non-overlapping')
+    assert.ok(tightKb.totalEls >= 1, `[390 kb-250] renders clamped subset or collapsed pill (got ${tightKb.totalEls})`)
+    assert.ok(tightKb.count < 3, `[390 kb-250] clamps fewer than 3 cards when 3 do not fit (got ${tightKb.count})`)
+    assert.ok(tightKb.minTop >= 0, `[390 kb-250] stack top is never negative (got ${tightKb.minTop})`)
+    assert.ok(tightKb.minTop >= tightKb.toolbarBottom - 1, `[390 kb-250] stack stays strictly below toolbar (${tightKb.minTop} >= ${tightKb.toolbarBottom})`)
+    assert.ok(tightKb.maxBottom <= tightKb.tabTop - 4, `[390 kb-250] stack stays strictly above tabbar (${tightKb.maxBottom} <= ${tightKb.tabTop})`)
+    assert.ok(tightKb.maxBottom <= 250, `[390 kb-250] stack stays strictly above keyboard (${tightKb.maxBottom} <= 250)`)
+
+    // Restore visualViewport to full height -> all 3 items return intact
+    await evalJson(`window.__simVisualViewport(844, 0)`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, '3-item stack restores after keyboard closes')
+
+    // Round 5 B.2 & B.3 live checks on 390x844 phone Agents list:
+    // First clear existing toasts so we start from an empty ToastProvider (testing first-render clipping).
+    await evalJson(`(async () => {
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      await fetch('/api/_test/clear-corrald-notices');
+      await fetch('/api/_test/reset-seen-corrald-notices');
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'empty toast stack before B.2')
+
+    // B.2: Shrink keyboard to 160px BEFORE a new notice arrives -> 0 cards rendered, MUST NOT mark notice seen!
+    await evalJson(`window.__simVisualViewport(160, 0)`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const b2FetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+    await evalJson(`(async () => {
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [{
+            id: 201,
+            host_id: 3,
+            host_name: 'prod-server-03',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          }],
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b2FetchBefore}`, 'B.2 notices fetch completed')
+    await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'B.2 notice queued in ToastProvider while clipped')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))))`)
+    const seenAt160 = await evalJson(`(async () => {
+      const r = await (await fetch('/api/_test/seen-corrald-notices')).json();
+      return {
+        cards: document.querySelectorAll('.toasts > .toast').length,
+        seenIds: r.ids,
+      };
+    })()`)
+    assert.equal(seenAt160.cards, 0, '[390 B.2] 0 cards rendered when visualViewport=160px')
+    assert.equal(seenAt160.seenIds.includes(201), false, '[390 B.2] clipped unseen notice MUST NOT be marked seen before visible')
+
+    // Restore visualViewport to 844px -> card becomes visible AND only NOW gets marked seen
+    await evalJson(`window.__simVisualViewport(844, 0)`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'B.2 notice becomes visible after keyboard closes')
+    await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(201)`, 'B.2 notice marked seen once visible')
+
+    // B.3: Older shorter failure card (201) stays visible & focused when a newer taller success card (202) arrives
+    //      in a tight corridor that fits 201 (and neither 2 cards nor taller 202).
+    const b3FetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+    const b3Setup = await evalJson(`(async () => {
+      const failEl = document.querySelector('.toasts > .toast.error');
+      const failClose = failEl.querySelector('.toast-close');
+      const failH = Math.ceil(failEl.getBoundingClientRect().height);
+      window.__b3FailClose = failClose;
+      failClose.focus();
+      const tb = document.querySelector('.agents-phone .list-toolbar')?.getBoundingClientRect();
+      const tbar = document.querySelector('.term-bar')?.getBoundingClientRect();
+      const topBottom = Math.max(tb ? tb.bottom : 0, tbar ? tbar.bottom : 0);
+      const tab = document.querySelector('.agents-phone-tabbar')?.getBoundingClientRect();
+      const tabH = tab ? tab.height : 49;
+      // Leave room for failCard (+6px margin) so failCard fits, while 2 cards (and taller action card) do not.
+      const targetAvail = failH + 6;
+      const targetVvH = Math.round(topBottom + 8 + targetAvail + tabH + 12);
+      window.__simVisualViewport(targetVvH, 0);
+      return { failH, targetVvH, targetAvail };
+    })()`)
+    await waitFor(
+      `parseFloat(document.querySelector('.toasts')?.style.maxHeight || '9999') <= ${b3Setup.targetAvail + 2}`,
+      'B.3 tight corridor maxHeight settled',
+    )
+    await evalJson(`(async () => {
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [{
+            id: 202,
+            host_id: 4,
+            host_name: 'prod-server-04',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 2,
+            success: true,
+          }],
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b3FetchBefore}`, 'B.3 notices fetch completed')
+    await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 2`, 'B.3 newer notice queued in ToastProvider while clipped')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))))`)
+    const b3Res = await evalJson(`(async () => {
+      const visCards = [...document.querySelectorAll('.toasts > .toast')];
+      const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
+      const focusKept = document.activeElement === window.__b3FailClose;
+      delete window.__b3FailClose;
+      return {
+        ...${JSON.stringify(b3Setup)},
+        visCount: visCards.length,
+        failStillVisible: visCards.some((el) => el.classList.contains('error')),
+        succVisible: visCards.some((el) => el.classList.contains('has-action')),
+        focusKept,
+        seen202WhileClipped: seen.ids.includes(202),
+      };
+    })()`)
+    assert.equal(b3Res.visCount, 1, `[390 B.3] keeps older fitting card instead of collapsing all (${JSON.stringify(b3Res)})`)
+    assert.equal(b3Res.failStillVisible, true, '[390 B.3] older shorter failure card stays visible when newer taller notice arrives')
+    assert.equal(b3Res.succVisible, false, '[390 B.3] newer taller success card waits while it does not fit')
+    assert.equal(b3Res.focusKept, true, '[390 B.3] keeps focus on the surviving focused card')
+    assert.equal(b3Res.seen202WhileClipped, false, '[390 B.3] clipped newer notice is not marked seen while hidden')
+
+    // Restore 844px -> both B.3 cards become visible and 202 is now marked seen.
+    await evalJson(`(async () => {
+      window.__simVisualViewport(844, 0);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 2`, 'restore 2-item stack before split drag test')
+    await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(202)`, 'B.3 queued notice marked seen once visible')
+
+    // Restore visualViewport & clear mock notices so the warmed page can be reused cleanly
+    await evalJson(`(async () => {
+      window.__restoreVisualViewport();
+      await fetch('/api/_test/clear-corrald-notices');
+    })()`)
+    }
+    if (onlyB3) return
+
+    // (2) Desktop 1440x900 mouse: reuse warmed page, verify real mixed stack follows split-pane drag
+    //     and clears visible .inpage-alerts without overlapping.
+    //     Navigate away from /agents to / BEFORE widening to desktop so AgentsChat does not mount a live pane.
+    await spaNavigate('/')
+    await waitFor(`!document.querySelector('.agents-phone')`, 'left phone agents list')
+    await setViewport(1440, 900, false)
+    await waitFor(`document.querySelector('.wb-rail')`, 'desktop workbench rail')
+    const splitRes = await evalJson(`(async () => {
+      document.documentElement.classList.add('term-mode');
+      const wrap = document.createElement('div');
+      wrap.className = 'term-root light';
+      wrap.id = 'test-split-root';
+      wrap.style.cssText = 'position:fixed;inset:0;z-index:50;display:flex;background:var(--bg);';
+      wrap.innerHTML =
+        '<div class="agent-groups is-split" style="--split-pct:35%;display:flex;width:100%;height:100%;">' +
+          '<div class="agent-group" style="flex:0 0 var(--split-pct);display:flex;flex-direction:column;min-width:0;">' +
+            '<div class="convo-bar" style="height:44px;flex:none;"></div>' +
+            '<div class="convo-body" style="flex:1;min-height:0;"></div>' +
+          '</div>' +
+          '<div class="agent-group" style="flex:1 1 0;min-width:0;"></div>' +
+        '</div>';
+      document.body.appendChild(wrap);
+      const waitFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))));
+      await waitFrames();
+      const cb1 = wrap.querySelector('.convo-body').getBoundingClientRect();
+      const stack1 = [...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect());
+      const c1 = stack1[0].left + stack1[0].width / 2;
+
+      // Simulate split drag by mutating only inline --split-pct (no window.resize!)
+      wrap.querySelector('.agent-groups').style.setProperty('--split-pct', '68%');
+      await waitFrames();
+      const cb2 = wrap.querySelector('.convo-body').getBoundingClientRect();
+      const stack2 = [...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect());
+      const c2 = stack2[0].left + stack2[0].width / 2;
+      const expected2 = cb2.left + cb2.width / 2;
+      const bar2 = wrap.querySelector('.convo-bar').getBoundingClientRect();
+      let overlap2 = false;
+      for (let i = 0; i < stack2.length; i++) {
+        for (let j = i + 1; j < stack2.length; j++) {
+          const a = stack2[i], b = stack2[j];
+          if (!(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1)) overlap2 = true;
+        }
+      }
+
+      // Also verify an overlapping .inpage-alerts card pushes the top-anchored toast stack strictly below it
+      const fakeAlert = document.createElement('div');
+      fakeAlert.className = 'inpage-alerts';
+      fakeAlert.style.cssText = 'position:fixed;top:52px;left:0;right:0;height:68px;z-index:310;';
+      document.body.appendChild(fakeAlert);
+      await waitFrames();
+      const alertRect = fakeAlert.getBoundingClientRect();
+      const stack3Top = Math.min(...[...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect().top));
+      fakeAlert.remove();
+
+      // Close all visible toasts & release timer hold so workspace is clean for tablet Settings modal checks
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      window.__corralToastHold = false;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
+      wrap.remove();
+      document.documentElement.classList.remove('term-mode');
+      return {
+        count: stack2.length,
+        overlap2,
+        belowBar: Math.min(...stack2.map((r) => r.top)) >= bar2.bottom + 4,
+        belowInpageAlert: stack3Top >= alertRect.bottom + 4,
+        cb1W: cb1.width,
+        cb2W: cb2.width,
+        c1,
+        c2,
+        expected2,
+      };
+    })()`)
+    assert.ok(splitRes.count >= 1, '[1440 split] toast stack present during split drag')
+    assert.equal(splitRes.overlap2, false, '[1440 split] stacked items do not overlap after split drag')
+    assert.equal(splitRes.belowBar, true, '[1440 split] stack stays below chat header')
+    assert.equal(splitRes.belowInpageAlert, true, '[1440 split] top-anchored stack clears overlapping .inpage-alerts')
+    assert.ok(splitRes.cb2W - splitRes.cb1W > 200, `[1440 split] pane grew by >200px (${splitRes.cb1W} -> ${splitRes.cb2W})`)
+    assert.ok(splitRes.c2 - splitRes.c1 > 100, `[1440 split] toast followed split drag (${splitRes.c1} -> ${splitRes.c2})`)
+    assert.ok(Math.abs(splitRes.c2 - splitRes.expected2) <= 4, `[1440 split] toast re-centered over resized pane (${splitRes.c2} vs ${splitRes.expected2})`)
+
+    // (3) Tablet Settings modal at 820x1180 AND 1180x820 with hasTouch / coarse pointer
+    //     Reusing the warmed SPA page, plus one real direct-load deep link check on portrait.
+    for (const [vw, vh, label, directDeepLink] of [
+      [820, 1180, 'tablet-portrait-820x1180', true],
+      [1180, 820, 'tablet-landscape-1180x820', false],
+    ]) {
+      await setViewport(vw, vh, true)
+      await spaNavigate('/')
+      await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `${label} rail settings icon`)
+
+      // Scroll background page first so we can verify no page-behind scroll while modal is open
+      await evalJson(`(() => {
+        const content = document.getElementById('main-content');
+        if (content) content.style.minHeight = '2400px';
+        window.scrollTo(0, 140);
+      })()`)
+      const bgScrollBefore = await evalJson(`window.scrollY`)
+
+      // Open Settings modal from the Rail icon
+      await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
+      await waitFor(`document.querySelector('.dialog.settings-modal')`, `${label} modal opened from rail`)
+      await new Promise((r) => setTimeout(r, 80))
+
+      const modalInfo = await evalJson(`(() => {
+        const dlg = document.querySelector('.dialog.settings-modal');
+        const overlay = dlg.closest('.overlay');
+        const side = dlg.querySelector('.sm-side');
+        const main = dlg.querySelector('.sm-main');
+        const body = dlg.querySelector('.sm-body');
+        const kbd = dlg.querySelector('.sm-search-kbd');
+        const search = dlg.querySelector('.sm-search');
+        const searchInput = dlg.querySelector('.sm-search input');
+        const closeBtn = dlg.querySelector('.sm-close');
+        const navItems = [...dlg.querySelectorAll('.sm-nav-item')];
+        const hitBox = (el) => {
+          const r = el.getBoundingClientRect();
+          let w = r.width, h = r.height;
+          for (const pseudo of ['::before', '::after']) {
+            const ps = getComputedStyle(el, pseudo);
+            if (ps.content && ps.content !== 'none') {
+              const pw = parseFloat(ps.width);
+              const ph = parseFloat(ps.height);
+              if (Number.isFinite(pw) && pw > w) w = pw;
+              if (Number.isFinite(ph) && ph > h) h = ph;
+            }
+          }
+          return { w: Math.round(w), h: Math.round(h) };
+        };
+        const activeIsTextInput = document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+        return {
+          pathname: location.pathname,
+          dlgRect: dlg.getBoundingClientRect().toJSON(),
+          sideRect: side.getBoundingClientRect().toJSON(),
+          mainRect: main.getBoundingClientRect().toJSON(),
+          kbdHidden: !kbd || getComputedStyle(kbd).display === 'none',
+          activeIsTextInput: !!activeIsTextInput,
+          modalOpenClass: document.documentElement.classList.contains('modal-open'),
+          htmlOverflow: getComputedStyle(document.documentElement).overflow,
+          bodyOverflow: getComputedStyle(document.body).overflow,
+          overlayOverscroll: getComputedStyle(overlay).overscrollBehavior,
+          overlayTouchAction: getComputedStyle(overlay).touchAction,
+          smBodyOverscroll: getComputedStyle(body).overscrollBehavior,
+          searchHit: hitBox(search),
+          searchFontPx: parseFloat(getComputedStyle(searchInput).fontSize),
+          closeHit: hitBox(closeBtn),
+          minNavHitH: Math.min(...navItems.map((el) => hitBox(el).h)),
+          navCount: navItems.length,
+        };
+      })()`)
+
+      assert.equal(modalInfo.pathname, '/', `[${label}] Rail settings opens modal without navigating away from /`)
+      assert.ok(modalInfo.sideRect.right <= modalInfo.mainRect.left + 1, `[${label}] two-column layout: side beside main`)
+      assert.equal(modalInfo.kbdHidden, true, `[${label}] keyboard-only Ctrl+F / ⌘F hint hidden on coarse pointer`)
+      assert.equal(modalInfo.activeIsTextInput, false, `[${label}] opening modal on touch does not auto-focus text input`)
+      assert.equal(modalInfo.modalOpenClass, true, `[${label}] html.modal-open locks background scroll`)
+      assert.equal(modalInfo.htmlOverflow, 'hidden', `[${label}] html overflow hidden while modal open`)
+      assert.equal(modalInfo.overlayOverscroll, 'contain', `[${label}] overlay prevents overscroll chaining`)
+      assert.equal(modalInfo.overlayTouchAction, 'none', `[${label}] overlay blocks touch-drag scrolling page behind`)
+      assert.equal(modalInfo.smBodyOverscroll, 'contain', `[${label}] modal body contains scrolling`)
+      assert.ok(modalInfo.searchHit.h >= 44, `[${label}] search hit height >= 44 (got ${modalInfo.searchHit.h})`)
+      assert.ok(modalInfo.searchFontPx >= 16, `[${label}] search input font >= 16px to prevent iOS zoom (got ${modalInfo.searchFontPx})`)
+      assert.ok(modalInfo.closeHit.w >= 44 && modalInfo.closeHit.h >= 44, `[${label}] close button hit area >= 44x44 (got ${modalInfo.closeHit.w}x${modalInfo.closeHit.h})`)
+      assert.ok(modalInfo.navCount >= 5 && modalInfo.minNavHitH >= 44, `[${label}] all left nav items >= 44px tall (min ${modalInfo.minNavHitH})`)
+
+      // Switch to Account tab, verify controls >= 44px, internal scroll leaves window.scrollY untouched
+      await evalJson(`(() => {
+        const navs = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item')];
+        const acct = navs.find((b) => /Account|账户/.test(b.textContent || ''));
+        acct?.click();
+      })()`)
+      await waitFor(`document.querySelector('.dialog.settings-modal #s-display')`, `${label} Account display name input`)
+      const acctChecks = await evalJson(`(() => {
+        const body = document.querySelector('.dialog.settings-modal .sm-body');
+        body.scrollTop = 60;
+        const inp = document.getElementById('s-display');
+        const btn = document.querySelector('.dialog.settings-modal .sm-body .btn');
+        return {
+          inputH: Math.round(inp.getBoundingClientRect().height),
+          btnH: btn ? Math.round(btn.getBoundingClientRect().height) : 44,
+          bgScrollAfter: window.scrollY,
+        };
+      })()`)
+      assert.ok(acctChecks.inputH >= 44, `[${label}] settings text input height >= 44 (got ${acctChecks.inputH})`)
+      assert.ok(acctChecks.btnH >= 44, `[${label}] settings button height >= 44 (got ${acctChecks.btnH})`)
+      assert.equal(acctChecks.bgScrollAfter, bgScrollBefore, `[${label}] scrolling modal does not scroll background page`)
+
+      // Soft keyboard inside Settings modal: shrink visualViewport.height so main.tsx
+      // updates --vv-h / html.kb-open and SettingsWorkbench scrolls focused input into view.
+      const kbCheck = await evalJson(`(async () => {
+        const inp = document.getElementById('s-display');
+        inp.focus();
+        const kbH = 420;
+        const vv = window.visualViewport;
+        const hDesc = Object.getOwnPropertyDescriptor(vv, 'height');
+        Object.defineProperty(vv, 'height', { configurable: true, get: () => kbH });
+        vv.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
+        const dlgR = document.querySelector('.dialog.settings-modal').getBoundingClientRect();
+        const bodyR = document.querySelector('.dialog.settings-modal .sm-body').getBoundingClientRect();
+        const inpR = inp.getBoundingClientRect();
+        const hasKbClass = document.documentElement.classList.contains('kb-open');
+        const vvHVar = document.documentElement.style.getPropertyValue('--vv-h');
+        if (hDesc) Object.defineProperty(vv, 'height', hDesc);
+        else delete vv.height;
+        vv.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+        return { dlgBottom: dlgR.bottom, bodyBottom: bodyR.bottom, inpBottom: inpR.bottom, inpTop: inpR.top, kbH, hasKbClass, vvHVar };
+      })()`)
+      assert.equal(kbCheck.hasKbClass, true, `[${label} kb] main.tsx sets html.kb-open on visualViewport shrink`)
+      assert.equal(kbCheck.vvHVar, '420px', `[${label} kb] main.tsx updates --vv-h to 420px`)
+      assert.ok(kbCheck.dlgBottom <= kbCheck.kbH + 2, `[${label} kb] settings modal shrinks above keyboard (${kbCheck.dlgBottom} <= ${kbCheck.kbH})`)
+      assert.ok(kbCheck.inpBottom <= kbCheck.bodyBottom + 2 && kbCheck.inpBottom <= kbCheck.kbH, `[${label} kb] focused input stays visible above keyboard (${kbCheck.inpBottom} <= ${kbCheck.kbH})`)
+
+      // Close modal via close button -> returns to workspace at preserved scroll position
+      await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal')`, `${label} modal closed`)
+      assert.equal(await evalJson(`location.pathname`), '/', `[${label}] closing modal stays on /`)
+      assert.equal(await evalJson(`window.scrollY`), bgScrollBefore, `[${label}] closing modal preserves background scroll position`)
+
+      // Deep link (/admin/settings#storage) on tablet keeps URL at /admin/settings,
+      // highlights Settings gear (not Hosts), and returns to / once closed.
+      if (directDeepLink) {
+        await navigateLiveApp('/admin/settings#storage')
+      } else {
+        await spaNavigate('/admin/settings#storage')
+      }
+      await waitFor(`document.querySelector('.dialog.settings-modal .sm-sub-back')`, `${label} deep-link modal with subpage back`)
+      const deepInfo = await evalJson(`(() => {
+        const dlg = document.querySelector('.dialog.settings-modal');
+        const back = dlg.querySelector('.sm-sub-back');
+        const ps = getComputedStyle(back, '::after');
+        const backW = Math.max(back.getBoundingClientRect().width, parseFloat(ps.width) || 0);
+        const backH = Math.max(back.getBoundingClientRect().height, parseFloat(ps.height) || 0);
+        const activeRail = [...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'));
+        return {
+          pathname: location.pathname,
+          activeRail,
+          crumb: dlg.querySelector('.sm-crumb')?.textContent || '',
+          backW: Math.round(backW),
+          backH: Math.round(backH),
+        };
+      })()`)
+      assert.equal(deepInfo.pathname, '/admin/settings', `[${label}] /admin/settings#storage keeps sensible URL while modal is open`)
+      assert.deepEqual(deepInfo.activeRail, ['/settings'], `[${label}] /admin/settings#storage highlights Settings gear, not Hosts`)
+      assert.match(deepInfo.crumb, /Storage|存储/, `[${label}] deep link opens Storage subpage (got "${deepInfo.crumb}")`)
+      assert.ok(deepInfo.backW >= 44 && deepInfo.backH >= 44, `[${label}] sub-back hit area >= 44x44 (got ${deepInfo.backW}x${deepInfo.backH})`)
+      // Close deep-link modal -> returns cleanly to / with Hosts highlighted
+      await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, `${label} deep-link modal closed back to /`)
+      const railAfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(railAfterClose, ['/'], `[${label}] closing /admin/settings modal returns to Hosts highlight`)
+    }
+
+    // (4) Rotation (820x1180 -> 1180x820) & Split View (< 820px -> 500x820) preserve open modal + unsaved edits
+    //     Reuses the already-warmed SPA page without an unnecessary full Vite reload.
+    await setViewport(820, 1180, true)
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'rotation rail')
+    await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'rotation modal')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal #s-display')`, 'rotation display input')
+    await evalJson(`(() => {
+      const inp = document.getElementById('s-display');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'Unsaved Tablet Draft');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+
+    // Rotate portrait -> landscape
+    await setViewport(1180, 820, true)
+    await new Promise((r) => setTimeout(r, 80))
+    const afterRotate = await evalJson(`({
+      modalOpen: !!document.querySelector('.dialog.settings-modal'),
+      val: document.getElementById('s-display')?.value,
+      pathname: location.pathname,
+    })`)
+    assert.equal(afterRotate.modalOpen, true, 'rotation keeps Settings modal open')
+    assert.equal(afterRotate.val, 'Unsaved Tablet Draft', 'rotation preserves unsaved input')
+    assert.equal(afterRotate.pathname, '/', 'rotation does not jump to /settings full page')
+
+    // Narrow below 820px (iPad Split View 500x820)
+    await setViewport(500, 820, true)
+    await new Promise((r) => setTimeout(r, 80))
+    const afterSplitView = await evalJson(`(() => {
+      const dlg = document.querySelector('.dialog.settings-modal');
+      const side = dlg?.querySelector('.sm-side');
+      const main = dlg?.querySelector('.sm-main');
+      return {
+        modalOpen: !!dlg,
+        val: document.getElementById('s-display')?.value,
+        dlgW: dlg ? Math.round(dlg.getBoundingClientRect().width) : 0,
+        stacked: side && main ? side.getBoundingClientRect().bottom <= main.getBoundingClientRect().top + 1 : false,
+      };
+    })()`)
+    assert.equal(afterSplitView.modalOpen, true, 'split view (<820px) keeps open Settings modal until closed')
+    assert.equal(afterSplitView.val, 'Unsaved Tablet Draft', 'split view (<820px) preserves unsaved input')
+    assert.ok(afterSplitView.dlgW <= 500, `split view modal fits within 500px (got ${afterSplitView.dlgW})`)
+    assert.equal(afterSplitView.stacked, true, 'split view modal collapses sidebar above main via container query')
+
+    // (4b) Item 4: Narrow modal (500x820) above a 170px soft keyboard uses the full visual viewport
+    //      (no outer margins, compact header, search not pinned) so the focused field is fully visible.
+    const narrowKb = await evalJson(`(async () => {
+      const inp = document.getElementById('s-display');
+      inp.focus();
+      const kbH = 170;
+      const vv = window.visualViewport;
+      const hDesc = Object.getOwnPropertyDescriptor(vv, 'height');
+      Object.defineProperty(vv, 'height', { configurable: true, get: () => kbH });
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
+      const dlgR = document.querySelector('.dialog.settings-modal').getBoundingClientRect();
+      const headR = document.querySelector('.dialog.settings-modal .sm-head').getBoundingClientRect();
+      const inpR = inp.getBoundingClientRect();
+      if (hDesc) Object.defineProperty(vv, 'height', hDesc);
+      else delete vv.height;
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+      return {
+        kbH,
+        dlgTop: Math.round(dlgR.top),
+        dlgBottom: Math.round(dlgR.bottom),
+        dlgH: Math.round(dlgR.height),
+        headH: Math.round(headR.height),
+        headBottom: Math.round(headR.bottom),
+        inpTop: Math.round(inpR.top),
+        inpBottom: Math.round(inpR.bottom),
+        inpH: Math.round(inpR.height),
+      };
+    })()`)
+    assert.ok(narrowKb.dlgTop <= 2, `[500 kb-170] narrow modal uses full visual viewport top (got ${narrowKb.dlgTop})`)
+    assert.ok(narrowKb.dlgBottom <= narrowKb.kbH + 2 && narrowKb.dlgH >= narrowKb.kbH - 4, `[500 kb-170] narrow modal fills 170px visual viewport (h=${narrowKb.dlgH})`)
+    assert.ok(narrowKb.headH <= 40, `[500 kb-170] header is compact (got ${narrowKb.headH})`)
+    assert.ok(narrowKb.inpH >= 40, `[500 kb-170] focused input keeps full height (got ${narrowKb.inpH})`)
+    assert.ok(narrowKb.inpTop >= narrowKb.headBottom - 1 && narrowKb.inpBottom <= narrowKb.kbH + 1, `[500 kb-170] focused input is completely visible & unclipped (${narrowKb.inpTop}..${narrowKb.inpBottom} inside ${narrowKb.headBottom}..${narrowKb.kbH})`)
+
+    // Close the dirty modal via close + discard confirmation before next checks
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+    await waitFor(`document.querySelector('.dialog .btn-danger')`, 'discard unsaved confirm dialog')
+    await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'narrow modal closed after discard')
+
+    // (4c) Round 5 B.5: Short modal (500x170) resets .sm-shell scrollTop to 0 on subpage change & back.
+    await setViewport(820, 1180, true)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'B.5 rail settings')
+    await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'B.5 modal opened')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal #s-display')`, 'B.5 Account open')
+    await setViewport(500, 170, true)
+    await waitFor(`document.querySelector('.dialog.settings-modal .sm-shell.is-short-vv')`, 'B.5 short modal active')
+    const shortModalScroll = await evalJson(`(async () => {
+      const shell = document.querySelector('.dialog.settings-modal .sm-shell');
+      const tokenBtn = [...shell.querySelectorAll('button, a')].find((el) => /Access tokens|访问令牌/.test(el.textContent || ''));
+      if (!tokenBtn) return { error: 'no token button' };
+      shell.scrollTop = shell.scrollHeight;
+      const beforeEnter = shell.scrollTop;
+      tokenBtn.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const afterEnter = shell.scrollTop;
+      shell.scrollTop = Math.min(120, shell.scrollHeight);
+      const backBtn = shell.querySelector('.sm-sub-back');
+      backBtn?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const afterBack = shell.scrollTop;
+      return { beforeEnter, afterEnter, afterBack };
+    })()`)
+    assert.ok(!shortModalScroll.error, `[B.5] found Access tokens subpage (${JSON.stringify(shortModalScroll)})`)
+    assert.ok(shortModalScroll.beforeEnter > 50, `[B.5] .sm-shell scrolled down before entering subpage (got ${shortModalScroll.beforeEnter})`)
+    assert.equal(shortModalScroll.afterEnter, 0, `[B.5] entering subpage in short modal resets .sm-shell.scrollTop to 0 (got ${shortModalScroll.afterEnter})`)
+    assert.equal(shortModalScroll.afterBack, 0, `[B.5] returning from subpage in short modal resets .sm-shell.scrollTop to 0 (got ${shortModalScroll.afterBack})`)
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'B.5 modal closed')
+
+    // (5) Item 6: Closing Settings modal via Escape after shrinking from 820px to 500px
+    //     restores focus to a visible fallback (tabbar settings entry, never document.body).
+    await setViewport(820, 1180, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'focus-restore rail settings')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'focus-restore modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.tabbar a[href="/settings"]')`, 'phone tabbar mounted after shrink')
+    await evalJson(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'focus-restore modal closed via Escape')
+    const afterEscFocus = await evalJson(`(() => {
+      const a = document.activeElement;
+      return {
+        isBody: a === document.body,
+        matchesTabSettings: Boolean(a && a.matches('.tabbar a[href="/settings"]')),
+        tag: a?.tagName || '',
+        cls: a?.className || '',
+      };
+    })()`)
+    assert.equal(afterEscFocus.isBody, false, '[focus-restore] Escape after shrink must not drop focus to document.body')
+    assert.equal(afterEscFocus.matchesTabSettings, true, `[focus-restore] focus falls back to current layout settings entry (got ${afterEscFocus.tag}.${afterEscFocus.cls})`)
+
+    // Tier-2 fallback: when no visible settings entry exists after shrink, focus falls back to #main-content
+    await setViewport(820, 1180, false)
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'focus-restore-main rail')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'focus-restore-main modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.tabbar')`, 'focus-restore-main shrunk')
+    await evalJson(`(() => {
+      const tb = document.querySelector('.tabbar');
+      if (tb) tb.style.display = 'none';
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    })()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'focus-restore-main modal closed')
+    const afterEscMain = await evalJson(`(() => {
+      const tb = document.querySelector('.tabbar');
+      const a = document.activeElement;
+      const res = { isBody: a === document.body, id: a?.id || '', tag: a?.tagName || '' };
+      if (tb) tb.style.display = '';
+      return res;
+    })()`)
+    assert.equal(afterEscMain.isBody, false, '[focus-restore-main] must not drop focus to document.body')
+    assert.equal(afterEscMain.id, 'main-content', `[focus-restore-main] falls back to #main-content when settings entry is absent (got ${afterEscMain.tag}#${afterEscMain.id})`)
+
+    // (5b) Round 5 B.7: Focus fallback on terminal page (/t/:id) when rail opener disappears after shrink.
+    await setViewport(820, 1180, false)
+    await spaNavigate('/t/sess-1')
+    await waitFor(`document.querySelector('.term-root') && document.querySelector('.wb-rail a[href="/settings"]')`, 'B.7 terminal page with rail')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'B.7 terminal settings modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.term-root .term-bar')`, 'B.7 terminal shrunk to phone layout')
+    await evalJson(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'B.7 terminal settings modal closed')
+    const afterTermEsc = await evalJson(`(() => {
+      const a = document.activeElement;
+      const inTerm = Boolean(a && a.closest('.term-root'));
+      return {
+        isBody: a === document.body,
+        inTerm,
+        tag: a?.tagName || '',
+        cls: a?.className || '',
+      };
+    })()`)
+    assert.equal(afterTermEsc.isBody, false, '[B.7 terminal focus-restore] Escape after shrink on /t/:id must not drop focus to document.body')
+    assert.equal(afterTermEsc.inTerm, true, `[B.7 terminal focus-restore] focus lands inside active .term-root (got ${afterTermEsc.tag}.${afterTermEsc.cls})`)
+
+    // (6) Item 3 + Round 5 B.6: Phone landscape (844x390) stays full page (not modal), Ctrl+,/Cmd+,
+    //     opens settings in whichever presentation applies, AND crossing 820px locks only while dirty.
+    await setViewport(844, 390, true)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry')
+    // B.6: Ctrl+, at 844x390 must open full-page settings (never do nothing)
+    await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }))`)
+    await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Ctrl+, opens full-page settings in landscape phone')
+    assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Ctrl+, in landscape phone opens full-page, not modal')
+    // Also Cmd+, at 844x390
+    await spaNavigate('/')
+    await waitFor(`location.pathname === '/'`, 'B.6 returned to / for Cmd+, check')
+    await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true }))`)
+    await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Cmd+, opens full-page settings in landscape phone')
+    assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Cmd+, in landscape phone opens full-page, not modal')
+
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry click')
+    await evalJson(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]').click()`)
+    await waitFor(`location.pathname === '/settings'`, 'phone landscape navigates to full-page /settings')
+    const landscapeModal = await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`)
+    assert.equal(landscapeModal, false, '[844x390 landscape] phone landscape must open full-page Settings, not modal')
+
+    // Round 5 B.4: Full-page settings with NO draft immediately follows viewport across threshold.
+    await setViewport(1024, 768, false)
+    await spaNavigate('/settings')
+    await waitFor(`document.querySelector('.page-settings-desktop .sm-nav-item')`, 'B.4 desktop full-page settings')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.page-settings-desktop .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'B.4 desktop Account without draft')
+    await setViewport(390, 350, false)
+    await waitFor(`!document.querySelector('.page-settings-desktop') && document.querySelector('.page-settings #s-display')`, 'B.4 clean full-page settings switches immediately to mobile layout on shrink')
+    await setViewport(1024, 768, false)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'B.4 clean full-page settings switches immediately back to desktop layout on widen')
+
+    // Crossing 390x844 -> 820x1180 on /settings/account preserves unsaved display name draft
+    await setViewport(390, 844, true)
+    await spaNavigate('/')
+    await waitFor(`location.pathname === '/'`, 'left settings before phone draft check')
+    await spaNavigate('/settings/account')
+    await waitFor(`document.querySelector('.page-settings #s-display')`, 'phone full-page account display input')
+    await evalJson(`(() => {
+      const inp = document.getElementById('s-display');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'Unsaved Phone Draft');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await setViewport(820, 1180, true)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const phoneDraftAfterWiden = await evalJson(`({
+      val: document.getElementById('s-display')?.value ?? null,
+      modalOpen: Boolean(document.querySelector('.dialog.settings-modal')),
+    })`)
+    assert.equal(phoneDraftAfterWiden.modalOpen, false, '[390->820] widening while on full-page settings keeps full-page presentation')
+    assert.equal(phoneDraftAfterWiden.val, 'Unsaved Phone Draft', '[390->820] crossing 820px must not lose unsaved full-page settings draft')
+
+    // Reverse direction: desktop full-page /settings (1024x768) -> narrow (500x820) preserves unsaved draft
+    await setViewport(1024, 768, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'leave phone draft check')
+    const hasLeaveConfirm = await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)
+    if (hasLeaveConfirm) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'confirmed leaving unsaved phone settings')
+    }
+    await spaNavigate('/settings')
+    await waitFor(`document.querySelector('.page-settings-desktop .sm-nav-item')`, 'desktop full-page settings workbench')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.page-settings-desktop .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'desktop full-page account input')
+    await evalJson(`(() => {
+      const inp = document.getElementById('s-display');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'Unsaved Desktop Draft');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await setViewport(500, 820, false)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const deskDraftAfterNarrow = await evalJson(`document.getElementById('s-display')?.value ?? null`)
+    assert.equal(deskDraftAfterNarrow, 'Unsaved Desktop Draft', '[1024->500] narrowing full-page desktop settings must not lose unsaved draft')
+
+    // (6b) Round 7: Left rail drops admin icons (admin & member parity), Settings gear/tab highlights
+    //      on /admin/*, command palette keeps admin entries without stale rail shortcuts, deep links
+    //      work, and AdminBack returns to Settings Administration (desktop/tablet) or /settings (phone).
+    const maybeShot = async (name) => {
+      if (!shotsDirArg) return
+      mkdirSync(shotsDirArg, { recursive: true })
+      const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotsDirArg, `${name}.png`), Buffer.from(data, 'base64'))
+    }
+    const setRoleAndPrefs = async (role, lang, theme) => {
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-role', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: ${JSON.stringify(role)}, lang: ${JSON.stringify(lang)}, theme: ${JSON.stringify(theme)} }),
+        });
+        localStorage.setItem('corral.lang', ${JSON.stringify(lang)});
+        localStorage.setItem('corral.theme', ${JSON.stringify(theme)});
+        localStorage.setItem('corral.prefs', JSON.stringify({ theme: ${JSON.stringify(theme)}, onboardingDismissed: true }));
+      })()`)
+      await cdp('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-color-scheme', value: theme }],
+      })
+    }
+
+    // Leave any unsaved desktop settings draft from earlier test cleanly first.
+    await setViewport(1440, 900, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'R7 leave previous draft')
+    if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'R7 confirmed leaving previous draft')
+    }
+
+    const r7RailMatrix = [
+      { label: '1440-light-en', w: 1440, h: 900, touch: false, lang: 'en', theme: 'light' },
+      { label: '1024-dark-zh', w: 1024, h: 768, touch: false, lang: 'zh-CN', theme: 'dark' },
+      { label: '820-touch-light-zh', w: 820, h: 1180, touch: true, lang: 'zh-CN', theme: 'light' },
+    ]
+    for (const cfg of r7RailMatrix) {
+      // Compare admin vs member rail items at this viewport/theme/lang
+      const railsByRole = {}
+      for (const role of ['admin', 'member']) {
+        await setRoleAndPrefs(role, cfg.lang, cfg.theme)
+        await setViewport(cfg.w, cfg.h, cfg.touch)
+        await navigateLiveApp('/')
+        await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `R7 ${cfg.label} ${role} rail`)
+        const railInfo = await evalJson(`(() => {
+          const rail = document.querySelector('.wb-rail');
+          const keyLinks = [...rail.querySelectorAll('a[data-rail-key]')].map((a) => ({
+            href: a.getAttribute('href'),
+            badge: Boolean(a.querySelector('.wb-rail-badge')),
+          }));
+          const allHrefs = [...rail.querySelectorAll('a[href]')].map((a) => a.getAttribute('href'));
+          return { keyLinks, allHrefs };
+        })()`)
+        railsByRole[role] = railInfo
+        assert.deepEqual(
+          railInfo.keyLinks.map((x) => x.href),
+          ['/agents', '/t', '/', '/keys', '/recordings'],
+          `[R7 ${cfg.label} ${role}] rail must only list non-admin navigation links`,
+        )
+        assert.equal(
+          railInfo.allHrefs.some((h) => h && h.startsWith('/admin')),
+          false,
+          `[R7 ${cfg.label} ${role}] rail must not contain any /admin/* link`,
+        )
+        assert.equal(
+          railInfo.keyLinks.filter((x) => x.href !== '/agents' && x.badge).length,
+          0,
+          `[R7 ${cfg.label} ${role}] only /agents carries a rail badge`,
+        )
+        if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
+          await maybeShot(`r7-rail-${cfg.label}-${role}`)
+        }
+
+        // Check command palette admin entries for admin vs member
+        await evalJson(`document.querySelector('.wb-rail button[aria-keyshortcuts]').click()`)
+        await waitFor(`document.querySelector('.dialog.palette input[role="combobox"]')`, `R7 ${cfg.label} ${role} palette`)
+        const searchTerm = cfg.lang === 'zh-CN' ? '管理' : 'Admin:'
+        await evalJson(`(() => {
+          const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(inp, ${JSON.stringify(searchTerm)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const palEntries = await evalJson(`(() => {
+          return [...document.querySelectorAll('.dialog.palette [role="option"]')].map((el) => ({
+            text: (el.textContent || '').trim(),
+            shortcut: (el.querySelector('.palette-kbd')?.textContent || '').trim(),
+          }));
+        })()`)
+        if (role === 'admin') {
+          const expectedTitles =
+            cfg.lang === 'zh-CN'
+              ? ['管理：用户', '管理：审计日志', '管理：系统设置']
+              : ['Admin: Users', 'Admin: Audit log', 'Admin: System settings']
+          for (const title of expectedTitles) {
+            const hit = palEntries.find((e) => e.text.includes(title))
+            assert.ok(hit, `[R7 ${cfg.label} admin] palette must include "${title}" (got ${JSON.stringify(palEntries)})`)
+            assert.equal(hit.shortcut, '', `[R7 ${cfg.label} admin] "${title}" must not show a stale rail shortcut`)
+          }
+          if (cfg.lang === 'zh-CN') {
+            // Confirm typing 用户管理 also finds Users in Chinese
+            await evalJson(`(() => {
+              const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(inp, '用户管理');
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+            })()`)
+            await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+            const zhUsersFound = await evalJson(`[...document.querySelectorAll('.dialog.palette [role="option"]')].some((el) => (el.textContent || '').includes('管理：用户'))`)
+            assert.equal(zhUsersFound, true, `[R7 ${cfg.label} admin] typing "用户管理" must match Users in palette`)
+          }
+          if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
+            await maybeShot(`r7-palette-${cfg.label}-admin`)
+          }
+        } else {
+          assert.equal(
+            palEntries.some((e) => /Admin: Users|Admin: Audit log|Admin: System settings|管理：用户|管理：审计日志|管理：系统设置/.test(e.text)),
+            false,
+            `[R7 ${cfg.label} member] palette must hide admin entries (got ${JSON.stringify(palEntries)})`,
+          )
+        }
+        await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await waitFor(`!document.querySelector('.dialog.palette')`, `R7 ${cfg.label} ${role} palette closed`)
+      }
+      assert.deepEqual(
+        railsByRole.admin.allHrefs,
+        railsByRole.member.allHrefs,
+        `[R7 ${cfg.label}] admin and member must see identical rail links`,
+      )
+
+      // Admin deep links, Settings gear highlight, and AdminBack -> Settings modal Administration section
+      await setRoleAndPrefs('admin', cfg.lang, cfg.theme)
+      await setViewport(cfg.w, cfg.h, cfg.touch)
+      for (const adminPath of ['/admin/users', '/admin/audit']) {
+        await navigateLiveApp(adminPath)
+        await waitFor(`location.pathname === ${JSON.stringify(adminPath)} && document.querySelector('.admin-back')`, `R7 ${cfg.label} ${adminPath}`)
+        const adminState = await evalJson(`(() => {
+          const rail = document.querySelector('.wb-rail');
+          const activeHrefs = [...rail.querySelectorAll('a[aria-current="page"]')].map((a) => a.getAttribute('href'));
+          const back = document.querySelector('.admin-back');
+          const r = back.getBoundingClientRect();
+          const afterCs = getComputedStyle(back, '::after');
+          const topInset = parseFloat(afterCs.top) || 0;
+          const leftInset = parseFloat(afterCs.left) || 0;
+          const bottomInset = parseFloat(afterCs.bottom) || 0;
+          const rightInset = parseFloat(afterCs.right) || 0;
+          return {
+            activeHrefs,
+            backVisible: r.width > 0 && r.height > 0,
+            hitW: r.width - leftInset - rightInset,
+            hitH: r.height - topInset - bottomInset,
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        })()`)
+        assert.deepEqual(adminState.activeHrefs, ['/settings'], `[R7 ${cfg.label} ${adminPath}] rail must highlight Settings gear`)
+        assert.equal(adminState.backVisible, true, `[R7 ${cfg.label} ${adminPath}] AdminBack must be visible`)
+        assert.equal(adminState.overflowX, false, `[R7 ${cfg.label} ${adminPath}] no horizontal overflow`)
+        if (cfg.touch) {
+          assert.ok(adminState.hitW >= 43.5 && adminState.hitH >= 43.5, `[R7 ${cfg.label} ${adminPath}] AdminBack touch target >= 44x44 (got ${adminState.hitW}x${adminState.hitH})`)
+        }
+        await maybeShot(`r7-${adminPath.replace(/\//g, '-').slice(1)}-${cfg.label}`)
+
+        // Click AdminBack -> opens Settings modal on Administration section (sysconf active & visible)
+        await evalJson(`document.querySelector('.admin-back').click()`)
+        await waitFor(`document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"]')`, `R7 ${cfg.label} ${adminPath} back opens Settings modal Administration`)
+        const modalAdmin = await evalJson(`(() => {
+          const modal = document.querySelector('.dialog.settings-modal');
+          const nav = modal.querySelector('.sm-nav');
+          const adminGroup = modal.querySelector('.sm-group[data-settings-group="admin"]');
+          const cur = modal.querySelector('.sm-nav-item[aria-current="page"]');
+          const navR = nav.getBoundingClientRect();
+          const grpR = adminGroup.getBoundingClientRect();
+          const curR = cur ? cur.getBoundingClientRect() : null;
+          return {
+            curInAdmin: Boolean(cur && adminGroup.contains(cur)),
+            curText: (cur?.textContent || '').trim(),
+            adminVisibleInNav: grpR.bottom > navR.top && grpR.top < navR.bottom,
+            curVisibleInNav: Boolean(curR && curR.top >= navR.top - 1 && curR.bottom <= navR.bottom + 1),
+          };
+        })()`)
+        assert.equal(modalAdmin.curInAdmin, true, `[R7 ${cfg.label} ${adminPath}] Back must land in Settings modal Administration section`)
+        assert.equal(modalAdmin.adminVisibleInNav, true, `[R7 ${cfg.label} ${adminPath}] Administration section must be visible in modal nav`)
+        assert.equal(modalAdmin.curVisibleInNav, true, `[R7 ${cfg.label} ${adminPath}] Active System settings nav item must stay scrolled into view`)
+        if (adminPath === '/admin/users') {
+          await maybeShot(`r7-back-modal-${cfg.label}`)
+        }
+        await evalJson(`document.querySelector('.dialog.settings-modal .sm-close')?.click()`)
+        await waitFor(`!document.querySelector('.dialog.settings-modal')`, `R7 ${cfg.label} ${adminPath} modal closed`)
+      }
+
+      // User detail deep link (/admin/users/2) highlights Settings gear and goes back to /admin/users
+      await navigateLiveApp('/admin/users/2')
+      await waitFor(`location.pathname === '/admin/users/2' && document.querySelector('.admin-detail-page .page-head a[href="/admin/users"]')`, `R7 ${cfg.label} /admin/users/2`)
+      const detailActive = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(detailActive, ['/settings'], `[R7 ${cfg.label} /admin/users/2] rail highlights Settings gear on user detail`)
+      await evalJson(`document.querySelector('.admin-detail-page .page-head a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users'`, `R7 ${cfg.label} user detail back returns to /admin/users`)
+    }
+
+    // Verify palette admin actions actually navigate to /admin/users, /admin/audit, and open Settings sysconf
+    await setRoleAndPrefs('admin', 'en', 'light')
+    await setViewport(1440, 900, false)
+    await navigateLiveApp('/')
+    await waitFor(`document.querySelector('.wb-rail')`, 'R7 palette action nav start')
+    const runPaletteAdmin = async (searchText, waitCond, label) => {
+      await evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
+      await waitFor(`document.querySelector('.dialog.palette input[role="combobox"]')`, `${label} open`)
+      await evalJson(`(() => {
+        const inp = document.querySelector('.dialog.palette input[role="combobox"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, ${JSON.stringify(searchText)});
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`[...document.querySelectorAll('.dialog.palette [role="option"]')].some((el) => (el.textContent || '').includes(${JSON.stringify(searchText)}))`, `${label} match`)
+      await evalJson(`[...document.querySelectorAll('.dialog.palette [role="option"]')].find((el) => (el.textContent || '').includes(${JSON.stringify(searchText)})).click()`)
+      await waitFor(waitCond, `${label} navigated`)
+    }
+    await runPaletteAdmin('Admin: Users', `location.pathname === '/admin/users'`, 'R7 palette -> Users')
+    await runPaletteAdmin('Admin: Audit log', `location.pathname === '/admin/audit'`, 'R7 palette -> Audit log')
+    await runPaletteAdmin('Admin: System settings', `Boolean(document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"] .sm-nav-item[aria-current="page"]'))`, 'R7 palette -> System settings')
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close')?.click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R7 palette sysconf modal closed')
+
+    // Phone (390 touch, light/dark x zh/en): /admin/users and /admin/audit highlight Settings tab,
+    // AdminBack navigates to /settings full page with Administration section, and member redirects away.
+    for (const pCfg of [
+      { label: '390-light-zh', lang: 'zh-CN', theme: 'light' },
+      { label: '390-dark-en', lang: 'en', theme: 'dark' },
+    ]) {
+      await setRoleAndPrefs('admin', pCfg.lang, pCfg.theme)
+      await setViewport(390, 844, true)
+      for (const adminPath of ['/admin/users', '/admin/audit']) {
+        await navigateLiveApp(adminPath)
+        await waitFor(`location.pathname === ${JSON.stringify(adminPath)} && document.querySelector('.admin-back') && document.querySelector('.tabbar')`, `R7 ${pCfg.label} ${adminPath}`)
+        const phoneState = await evalJson(`(() => {
+          const tabs = [...document.querySelectorAll('.tabbar a[aria-current="page"]')].map((a) => a.getAttribute('href'));
+          const back = document.querySelector('.admin-back');
+          const r = back.getBoundingClientRect();
+          return {
+            activeTabs: tabs,
+            backW: r.width,
+            backH: r.height,
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        })()`)
+        assert.deepEqual(phoneState.activeTabs, ['/settings'], `[R7 ${pCfg.label} ${adminPath}] phone tabbar must highlight Settings tab`)
+        assert.ok(phoneState.backW >= 43.5 && phoneState.backH >= 43.5, `[R7 ${pCfg.label} ${adminPath}] phone AdminBack >= 44x44 (got ${phoneState.backW}x${phoneState.backH})`)
+        assert.equal(phoneState.overflowX, false, `[R7 ${pCfg.label} ${adminPath}] phone no horizontal overflow`)
+        await maybeShot(`r7-${adminPath.replace(/\//g, '-').slice(1)}-${pCfg.label}`)
+
+        await evalJson(`document.querySelector('.admin-back').click()`)
+        await waitFor(`location.pathname === '/settings' && document.querySelector('[data-settings-section="admin"]')`, `R7 ${pCfg.label} ${adminPath} back to phone /settings`)
+        const modalOpenOnPhone = await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`)
+        assert.equal(modalOpenOnPhone, false, `[R7 ${pCfg.label} ${adminPath}] phone back must open full-page /settings, not modal`)
+      }
+      await maybeShot(`r7-phone-settings-${pCfg.label}`)
+    }
+
+    // Member deep-link to /admin/users redirects to /
+    await setRoleAndPrefs('member', 'en', 'light')
+    await setViewport(1024, 768, false)
+    await navigateLiveApp('/admin/users')
+    await waitFor(`location.pathname === '/'`, 'R7 member redirected from /admin/users to /')
+
+    // Restore admin / en / light before Round 8 review4 checks & (7) B.1 logout test
+    await setRoleAndPrefs('admin', 'en', 'light')
+    await setViewport(1440, 900, false)
+    await navigateLiveApp('/')
+    await waitFor(`document.querySelector('.wb-rail-me')`, 'R7 restored admin before R8')
+
+    // (6c) Round 8 (review4 findings 1-6) live Chromium checks:
+    //   1) Hidden tab does NOT fire onShown / mark seen while document.visibilityState === 'hidden'
+    //   2) Widening viewport invalidates cached toast heights so a card that now fits appears
+    //   3) Short screen (390x380) no_sqlite3 conversation shows status title from top (never scrolled off)
+    //   4) Desktop /admin/settings deep link highlights Settings gear (not Hosts), keeps sensible URL,
+    //      and navigating to /admin/users from inside modal does not get overwritten by /
+    //   5) Read-only pi agent with status=ready & 0 entries uses read-only copy (not "Send a message below")
+    //   6) Failed mark-seen POST retries with bounded backoff and re-poll recovers without duplicating toast
+    {
+      // R8-4: Desktop 1440x900 /admin/settings deep link
+      await setViewport(1440, 900, false)
+      await navigateLiveApp('/admin/settings')
+      await waitFor(`document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"]')`, 'R8-4 desktop /admin/settings modal')
+      const r8Deep = await evalJson(`({
+        pathname: location.pathname,
+        activeRail: [...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href')),
+      })`)
+      assert.equal(r8Deep.pathname, '/admin/settings', '[R8-4] desktop /admin/settings keeps sensible URL while modal is open')
+      assert.deepEqual(r8Deep.activeRail, ['/settings'], '[R8-4] desktop /admin/settings highlights Settings gear, not Hosts')
+      await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, 'R8-4 desktop /admin/settings closes to /')
+      const r8AfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(r8AfterClose, ['/'], '[R8-4] closing /admin/settings modal returns rail highlight to Hosts')
+
+      // Navigating from /admin/settings modal to Users (/admin/users) must not be clobbered by /
+      await spaNavigate('/admin/settings')
+      await waitFor(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]')`, 'R8-4 /admin/settings Users link')
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/admin/users'`, 'R8-4 modal link lands on /admin/users')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(await evalJson(`location.pathname`), '/admin/users', '[R8-4] modal link to /admin/users is not overwritten by /')
+
+      // R8-1: Hidden tab suppresses onShown / mark-seen until tab becomes visible
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail')`, 'R8-1 hosts page ready')
+      await evalJson(`(async () => {
+        window.__corralToastHold = true;
+        window.dispatchEvent(new Event('corral.toastHoldChange'));
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R8-1 clean toast stack')
+      const r8VisFetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      await evalJson(`(async () => {
+        window.__r8VisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') || Object.getOwnPropertyDescriptor(document, 'visibilityState');
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 203,
+              host_id: 5,
+              host_name: 'prod-server-05',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r8VisFetchBefore}`, 'R8-1 hidden notice fetched')
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'R8-1 hidden notice queued')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
+      const seenWhileHidden = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-notices')).json()).ids)()`)
+      assert.equal(seenWhileHidden.includes(203), false, '[R8-1] notice arriving while tab is hidden MUST NOT be marked seen')
+      await evalJson(`(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        if (window.__r8VisDesc) {
+          delete document.visibilityState;
+        }
+        delete window.__r8VisDesc;
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(203)`, 'R8-1 notice marked seen once tab becomes visible')
+
+      // R8-2: Widening viewport invalidates cached toast height so a card that now fits appears
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R8-2 clean toast stack')
+      // At 390x300 (mouse/desktop-like short window), a very long hostname wraps taller than availableH (~220px)
+      await setViewport(390, 300, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))))`)
+      const r8WideFetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      const longHost =
+        'prod-cluster-eu-west-super-long-hostname-node-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-' +
+        'iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma-tau-upsilon-phi-chi-psi-omega-' +
+        '001-002-003-004-005-006-007-008-009-010-011-012-013-014-015-016-017-018-019-020-' +
+        '021-022-023-024-025-026-027-028-029-030-031-032-033-034-035-036-037-038-039-040'
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 204,
+              host_id: 6,
+              host_name: ${JSON.stringify(longHost)},
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r8WideFetchBefore}`, 'R8-2 long-host notice fetched')
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'R8-2 long-host notice queued')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100))))`)
+      const at390x300 = await evalJson(`(async () => {
+        const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
+        return {
+          cards: document.querySelectorAll('.toasts > .toast').length,
+          seen204: seen.ids.includes(204),
+          dbg: window.__corralToastDebug?.() ?? null,
+        };
+      })()`)
+      assert.equal(at390x300.cards, 0, `[R8-2] long-host notice overflows 390x300 and stays clipped (got ${JSON.stringify(at390x300)})`)
+      assert.equal(at390x300.seen204, false, '[R8-2] clipped long-host notice must not be marked seen at 390x300')
+      // Widen ONLY width to 600px while keeping height identical (300px) -> cached height invalidated, card now fits & appears!
+      await setViewport(600, 300, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R8-2 widened 600x300 reveals fitting card')
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(204)`, 'R8-2 widened card marked seen once visible')
+
+      // R8-6: Failed mark-seen POST retries with bounded backoff, and re-poll recovers without duplicating toast
+      await setViewport(1024, 768, false)
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/fail-next-seen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 2, status: 503 }),
+        });
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 205,
+              host_id: 7,
+              host_name: 'prod-server-07',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R8-6 retry notice visible')
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(205)`, 'R8-6 mark-seen succeeded after 503 retries')
+      const retryReqs = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-requests')).json()).requests)()`)
+      const reqs205 = retryReqs.filter((r) => Array.isArray(r.ids) && r.ids.includes(205))
+      assert.equal(reqs205.filter((r) => r.status === 503).length, 2, `[R8-6] expected 2 injected 503 failures before retry success (got ${JSON.stringify(reqs205)})`)
+      assert.equal(reqs205.filter((r) => r.status === 200).length, 1, `[R8-6] expected retry to succeed with 200 (got ${JSON.stringify(reqs205)})`)
+
+      // Re-poll while server still reports already-displayed notice 205 as unseen -> re-submits seen without spawning duplicate toast
+      await evalJson(`(async () => {
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(205)`, 'R8-6 re-poll re-submits seen for already-displayed notice')
+      assert.equal(
+        await evalJson(`document.querySelectorAll('.toasts > .toast').length`),
+        1,
+        '[R8-6] re-poll must not duplicate an already-enqueued toast',
+      )
+
+      // R8-3: Short screen (390x380) no_sqlite3 conversation shows status title & start of body from top
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+      })()`)
+      await setViewport(390, 380, true)
+      await navigateLiveApp('/agents?s=a1b2c3d4&pane=pane-sqlite')
+      await waitFor(`document.querySelector('.convo-body .convo-state-title')`, 'R8-3 short-screen no_sqlite3 state')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+      const shortConvo = await evalJson(`(() => {
+        const body = document.querySelector('.convo-body');
+        const state = body.querySelector('.convo-state');
+        const title = body.querySelector('.convo-state-title');
+        const desc = body.querySelector('.convo-state-desc');
+        const bR = body.getBoundingClientRect();
+        const tR = title.getBoundingClientRect();
+        const dR = desc.getBoundingClientRect();
+        return {
+          scrollTop: Math.round(body.scrollTop),
+          scrollHeight: Math.round(body.scrollHeight),
+          clientHeight: Math.round(body.clientHeight),
+          stateH: Math.round(state.getBoundingClientRect().height),
+          bodyTop: Math.round(bR.top),
+          titleTop: Math.round(tR.top),
+          titleBottom: Math.round(tR.bottom),
+          descTop: Math.round(dR.top),
+          titleText: (title.textContent || '').trim(),
+          descText: (desc.textContent || '').trim(),
+        };
+      })()`)
+      assert.equal(shortConvo.scrollTop, 0, `[R8-3] short-screen no_sqlite3 must start at scrollTop=0 (got ${JSON.stringify(shortConvo)})`)
+      assert.ok(shortConvo.titleTop >= shortConvo.bodyTop - 1, `[R8-3] status title must not be scrolled above .convo-body (${shortConvo.titleTop} >= ${shortConvo.bodyTop})`)
+      assert.ok(shortConvo.descTop >= shortConvo.bodyTop - 1, `[R8-3] status description start must be visible (${shortConvo.descTop} >= ${shortConvo.bodyTop})`)
+      assert.match(shortConvo.descText, /sqlite3/i, '[R8-3] rendered no_sqlite3 state copy')
+
+      // R8-5: Read-only pi agent with status=ready and 0 entries uses read-only wording (not "Send a message below")
+      await setViewport(1024, 768, false)
+      await navigateLiveApp('/agents?s=a1b2c3d4&pane=pane-pi')
+      await waitFor(`document.querySelector('.convo-body .convo-state-desc') && document.querySelector('.composer-readonly')`, 'R8-5 empty ready pi session')
+      const piEmpty = await evalJson(`({
+        title: (document.querySelector('.convo-body .convo-state-title')?.textContent || '').trim(),
+        desc: (document.querySelector('.convo-body .convo-state-desc')?.textContent || '').trim(),
+        composerReadonly: (document.querySelector('.composer-readonly-text')?.textContent || '').trim(),
+        hasTextarea: Boolean(document.querySelector('.composer textarea')),
+      })`)
+      assert.doesNotMatch(piEmpty.desc, /Send a message below|在下方输入第一条消息/i, `[R8-5] read-only pi empty state must not tell user to type below (got "${piEmpty.desc}")`)
+      assert.match(piEmpty.desc, /This pi session has no messages yet|这个 pi 会话还没有消息/i, `[R8-5] pi empty state uses pi read-only copy (got "${piEmpty.desc}")`)
+      assert.equal(piEmpty.hasTextarea, false, '[R8-5] pi session has no message textarea below')
+      assert.ok(piEmpty.composerReadonly.length > 0, '[R8-5] pi read-only bar rendered below')
+
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
+    }
+
+    // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
+    //     host names on /login).
+    await setViewport(1024, 768, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'B.1 leave desktop draft')
+    if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'B.1 confirmed leaving desktop draft')
+    }
+    await waitFor(`document.querySelector('.wb-rail-me')`, 'B.1 desktop rail account button')
+    await evalJson(`(async () => {
+      window.__corralToastHold = false;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [1, 2, 3, 4].map((n) => ({
+            id: 300 + n,
+            host_id: 10 + n,
+            host_name: 'secret-prev-host-' + n,
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          })),
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'B.1 3 of 4 failure notices visible before logout')
+    // Sign out via Rail account menu
+    await evalJson(`document.querySelector('.wb-rail-me').click()`)
+    await waitFor(`[...document.querySelectorAll('[role="menuitem"]')].some((el) => /Sign out|退出登录/.test(el.textContent || ''))`, 'B.1 sign out menu item')
+    await evalJson(`[...document.querySelectorAll('[role="menuitem"]')].find((el) => /Sign out|退出登录/.test(el.textContent || '')).click()`)
+    await waitFor(`location.pathname === '/login'`, 'B.1 navigated to /login after logout')
+    const afterLogoutTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => el.textContent || '')`)
+    assert.equal(
+      afterLogoutTexts.some((s) => s.includes('secret-prev-host-')),
+      false,
+      `[B.1 logout] previous account host notices must be cleared immediately on /login (got ${JSON.stringify(afterLogoutTexts)})`,
+    )
+    // Dismiss any "Signed out" toast and verify no queued 4th notice ever promotes on /login
+    await evalJson(`for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click()`)
+    await new Promise((r) => setTimeout(r, 200))
+    const afterDismissLogoutTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => el.textContent || '')`)
+    assert.equal(
+      afterDismissLogoutTexts.some((s) => s.includes('secret-prev-host-')),
+      false,
+      `[B.1 logout] queued 4th host notice must never appear on /login (got ${JSON.stringify(afterDismissLogoutTexts)})`,
+    )
   } finally {
-    proc.kill('SIGKILL')
-    server.close()
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+    }
+    const exitDone = new Promise((resolveExit) => {
+      if (proc.exitCode !== null || proc.killed) return resolveExit()
+      proc.once('exit', resolveExit)
+      setTimeout(resolveExit, 2000)
+    })
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+    await exitDone
+    await new Promise((resolveClose) => server.close(() => resolveClose()))
+    await new Promise((resolveClose) => appServer.close(() => resolveClose()))
+    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    rmSync(buildOutDir, { recursive: true, force: true })
   }
 }
 
 const bin = findChromium()
 if (bin && typeof WebSocket === 'function') {
   await runBrowserChecks(bin)
-  console.log('uipolish browser geometry checks: passed (390/820/1024/1440 x light/dark x zh/en)')
+  console.log('uipolish browser geometry & live modal checks: passed (390/500/820/1024/1180/1440 x light/dark x zh/en)')
 } else {
   console.log('uipolish browser geometry checks: skipped (no headless Chromium available)')
 }

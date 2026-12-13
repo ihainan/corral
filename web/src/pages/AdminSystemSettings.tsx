@@ -90,7 +90,7 @@ import {
   type SettingDraftValue,
   type SettingGroupKey,
 } from './adminSettingsLogic'
-import { formatVersionWithCommit, whenText } from './pageText'
+import { formatVersionInfo, whenText } from './pageText'
 
 export const SYSCONF_SAVED_EVENT = 'corral:sysconf-saved'
 
@@ -122,7 +122,10 @@ function renderGroupIcon(group: string): ReactNode {
 }
 
 function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: boolean }) {
-  const versionText = formatVersionWithCommit(status.version, status.commit)
+  const versionInfo = formatVersionInfo(status.version, status.commit)
+  const fullCommitText = versionInfo.fullCommit
+    ? t('settings.about.fullCommit', { commit: versionInfo.fullCommit })
+    : undefined
   const corraldText = !status.corrald_enabled
     ? t('admin.sysSettings.status.corraldDisabled')
     : status.corrald_available
@@ -148,7 +151,10 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
       <dl className="admin-sys-status-grid">
         <div className="admin-sys-stat admin-sys-stat-version">
           <dt>{t('admin.sysSettings.status.version')}</dt>
-          <dd className="mono">{versionText}</dd>
+          <dd className="mono" title={fullCommitText}>
+            <span>{versionInfo.display}</span>
+            {fullCommitText && <span className="admin-sys-stat-sub">{fullCommitText}</span>}
+          </dd>
         </div>
         <div className="admin-sys-stat">
           <dt>{t('admin.sysSettings.status.uptime')}</dt>

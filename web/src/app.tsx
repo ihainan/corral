@@ -7,13 +7,13 @@ import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
-import { Bot, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
-import { BackButton, BrandMark, Confirm, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink } from './components/AppLink'
@@ -77,6 +77,7 @@ export function App() {
     if (nextId !== prevId) {
       bumpAuthGen(!booted.current)
       if (prevId !== null) {
+        clearAllToasts()
         void clearUserStorage(prevId)
         clearPlainHintMemory()
       }
@@ -88,6 +89,8 @@ export function App() {
       } catch {
         /* ignore */
       }
+    } else if (prevId !== null && (m?.must_change_password || m?.mfa_required)) {
+      clearAllToasts()
     }
     meRef.current = m
     setMeState(m)
@@ -271,6 +274,7 @@ function SettingsModalHost() {
     sub: SettingsSubId | null
     focusItem: string | null
     via?: string
+    fromAdminSettings?: boolean
     nonce: number
   } | null>(null)
   const [closeReqNonce, setCloseReqNonce] = useState(0)
@@ -280,7 +284,13 @@ function SettingsModalHost() {
   const openRef = useRef(false)
   openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId =>
-    pathRef.current === '/agents' ? 'chat' : pathRef.current.startsWith('/t/') || pathRef.current === '/t' ? 'terminal' : 'general'
+    pathRef.current === '/agents'
+      ? 'chat'
+      : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
+        ? 'terminal'
+        : pathRef.current === '/admin' || pathRef.current.startsWith('/admin/')
+          ? 'sysconf'
+          : 'general'
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
@@ -291,24 +301,33 @@ function SettingsModalHost() {
         sub: detail?.sub ?? null,
         focusItem: detail?.focusItem ?? null,
         via: detail?.via,
+        fromAdminSettings: pathRef.current === '/admin/settings',
         nonce: (prev?.nonce ?? 0) + 1,
       }))
     }
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
-        if (!isDesktopSettings()) return
         if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
         e.preventDefault()
         if (openRef.current) {
           setCloseReqNonce((n) => n + 1)
-        } else {
+        } else if (isDesktopSettings()) {
           setOpenTarget((prev) => ({
             cat: defaultCatForPath(),
             sub: null,
             focusItem: null,
             via: undefined,
+            fromAdminSettings: pathRef.current === '/admin/settings',
             nonce: (prev?.nonce ?? 0) + 1,
           }))
+        } else {
+          const cat =
+            pathRef.current === '/agents'
+              ? 'chat'
+              : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
+                ? 'terminal'
+                : undefined
+          navigate(cat ? buildSettingsPath(cat, null) : '/settings')
         }
       }
     }
@@ -320,8 +339,12 @@ function SettingsModalHost() {
     }
   }, [])
   useEffect(() => {
-    if (path === '/settings' || path.startsWith('/settings/')) setOpenTarget(null)
-  }, [path])
+    if (path === '/settings' || path.startsWith('/settings/')) {
+      setOpenTarget(null)
+    } else if (openTarget?.fromAdminSettings && path !== '/admin/settings') {
+      setOpenTarget(null)
+    }
+  }, [path, openTarget?.fromAdminSettings])
   if (!openTarget) return null
   return (
     <SettingsDialog
@@ -331,16 +354,21 @@ function SettingsModalHost() {
       subscriptionsVia={openTarget.via}
       targetNonce={openTarget.nonce}
       closeRequestNonce={closeReqNonce}
-      onClose={() => setOpenTarget(null)}
+      onClose={() => {
+        setOpenTarget(null)
+        queueMicrotask(() => {
+          if (location.pathname === '/admin/settings') navigate('/', true)
+        })
+      }}
     />
   )
 }
 
 function AdminSettingsRedirect() {
   const [target] = useState(() => parseLegacyAdminSettingsTarget(location.hash))
+  const [desktop] = useState(isDesktopSettings)
   useEffect(() => {
     if (isDesktopSettings()) {
-      navigate('/', true)
       openSettingsModal('sysconf', target.sub, target.focusItem)
     } else {
       const base = buildSettingsPath('sysconf', target.sub)
@@ -348,7 +376,7 @@ function AdminSettingsRedirect() {
       navigate(dest, true)
     }
   }, [target])
-  return null
+  return desktop ? <Shell active="settings"><HostsPage /></Shell> : null
 }
 
 // Whoever signs in on this device takes over its notifications. A failure
@@ -421,15 +449,15 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
-    if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>
-    if ((m = match('/admin/users/:id', path))) return <Shell active="users"><AdminUserDetailPage id={Number(m.id)} /></Shell>
-    if (path === '/admin/audit') return <Shell active="audit"><AdminAuditPage /></Shell>
+    if (path === '/admin/users') return <Shell active="settings"><AdminUsersPage /></Shell>
+    if ((m = match('/admin/users/:id', path))) return <Shell active="settings"><AdminUserDetailPage id={Number(m.id)} /></Shell>
+    if (path === '/admin/audit') return <Shell active="settings"><AdminAuditPage /></Shell>
     if (path === '/admin/settings') return <AdminSettingsRedirect />
   }
   return <Redirect to="/" />
 }
 
-type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
+type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings'
 
 // signOut ends the browser session. The push subscription of this device is
 // removed first, so the next person signing in here does not get the previous
@@ -464,6 +492,7 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
   freezePrefs(false)
   clearPlainHintMemory()
   const storageCleared = clearUserStorage(prevUid)
+  clearAllToasts()
   setStorageUser(null)
   setMe(null)
   // (A login single sign-on made: signed out at the provider too, where so set; back to /login after.)
@@ -492,17 +521,11 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   const extra: typeof main = boot.recordings
     ? [{ key: 'recordings', href: '/recordings', label: t('nav.recordings'), icon: <Film size={17} strokeWidth={1.75} /> }]
     : []
-  const admin: typeof main = me?.role === 'admin'
-    ? [
-        { key: 'users', href: '/admin/users', label: t('nav.users'), icon: <Users size={17} strokeWidth={1.75} /> },
-        { key: 'audit', href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={17} strokeWidth={1.75} /> },
-        { key: 'sysconf', href: '/admin/settings', label: t('nav.systemSettings'), icon: <ServerCog size={17} strokeWidth={1.75} /> },
-      ]
-    : []
   // Agents waiting for the user, on the way to them: wherever one is in the
   // app, not only on the hosts page and in a terminal (pages-1105 1.1). The
   // hosts list reads it itself: no second poll there (its forms do not).
   const path = usePath()
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/')
   const waiting = useWaitingCount(path !== '/' && path !== '/hosts')
   const badge = (key: NavKey, cls: string) =>
     key === 'agents' && waiting.n ? (
@@ -518,15 +541,13 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       className="nav-item"
       href={i.href}
       onClick={(e) => {
-        if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
+        const onSettingsPage = path === '/settings' || path.startsWith('/settings/')
+        if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
           e.preventDefault()
-          openSettingsModal()
-        } else if (i.key === 'sysconf' && isPlainPrimaryClick(e) && isDesktopSettings()) {
-          e.preventDefault()
-          openSettingsModal('sysconf')
+          openSettingsModal(isAdminPath ? 'sysconf' : undefined)
         }
       }}
-      aria-current={i.key === active ? 'page' : undefined}
+      aria-current={i.key === (isAdminPath ? 'settings' : active) ? 'page' : undefined}
       title={i.label}
       aria-label={named(i)}
     >
@@ -535,8 +556,8 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       {badge(i.key, 'nav-badge')}
     </AppLink>
   )
-  // On phones the admin pages sit under Settings in the tab bar.
-  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
+  // On phones the recordings and admin pages sit under Settings in the tab bar.
+  const tabActive: NavKey = active === 'recordings' || isAdminPath ? 'settings' : active
   const wb = useWorkbench()
   if (wb)
     return (
@@ -557,8 +578,6 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
         </AppLink>
         {side.map(item)}
         {extra.map(item)}
-        {admin.length > 0 && <div className="nav-group">{t('nav.admin')}</div>}
-        {admin.map(item)}
         <div className="sidebar-foot">
           <span className="sidebar-user">{me?.display_name || me?.username}</span>
           <button className="icon-btn" onClick={() => signOut(setMe, toast)} aria-label={t('nav.signOut')} title={t('nav.signOut')}>
@@ -569,7 +588,20 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       <div className="content" id="main-content" tabIndex={-1}>{children}</div>
       <nav className="tabbar" aria-label={t('nav.main')}>
         {side.map((i) => (
-          <AppLink key={i.key} className="tab" href={i.href} aria-current={i.key === tabActive ? 'page' : undefined} aria-label={named(i)}>
+          <AppLink
+            key={i.key}
+            className="tab"
+            href={i.href}
+            onClick={(e) => {
+              const onSettingsPage = path === '/settings' || path.startsWith('/settings/')
+              if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
+                e.preventDefault()
+                openSettingsModal()
+              }
+            }}
+            aria-current={i.key === tabActive ? 'page' : undefined}
+            aria-label={named(i)}
+          >
             <span className="tab-icon">
               {i.icon}
               {badge(i.key, 'tab-badge')}
@@ -592,7 +624,9 @@ export function PhoneTabBar({ active }: { active: NavKey }) {
     { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
-  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
+  const path = usePath()
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/')
+  const tabActive: NavKey = active === 'recordings' || isAdminPath ? 'settings' : active
   return (
     <nav className="tabbar agents-phone-tabbar" aria-label={t('nav.main')}>
       {items.map((i) => {
@@ -639,6 +673,28 @@ export function takeSettingsScroll(): number | null {
 }
 export function PhoneBack() {
   return <BackButton className="phone-back" href="/settings" />
+}
+
+// Back button on standalone admin pages (/admin/users, /admin/audit): returns
+// to the Settings modal's Administration section on desktop/tablet, or the
+// full-page Settings home on phones.
+export function AdminBack({ size }: { size?: number }) {
+  const label = t('admin.backToSettings')
+  return (
+    <BackButton
+      className="admin-back"
+      href="/settings"
+      label={label}
+      title={label}
+      size={size}
+      onClick={(e) => {
+        if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+          e.preventDefault()
+          openSettingsModal('sysconf')
+        }
+      }}
+    />
+  )
 }
 
 // A home-screen app comes back from the background without reloading, so

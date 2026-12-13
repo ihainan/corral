@@ -76,7 +76,7 @@ import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
-import { BackButton, Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useMedia, useToast } from '../components/ui'
+import { BackButton, Confirm, CopyButton, Dialog, Field, LoadError, useMedia, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -104,7 +104,7 @@ import {
   type SettingsVisibility,
 } from './settingsNav'
 import { AdminSystemSettingsContent } from './AdminSystemSettings'
-import { formatVersionWithCommit, isDisplayNameTooLong } from './pageText'
+import { formatVersionInfo, isDisplayNameTooLong } from './pageText'
 import { countActiveTokens } from './tokensLogic'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
@@ -174,12 +174,25 @@ import { SubscriptionsSection } from './Subscriptions'
 import { AccessTokensSubpage } from './AccessTokens'
 import { isBuiltin, layoutIn } from '../terminal/layout'
 
-// Desktop Settings modal event: opens the two-column native-style Settings
-// dialog over the current workspace (preserving live agents & terminals).
+// Settings modal event: opens the two-column native-style Settings dialog over
+// the current workspace (preserving live agents & terminals) when the viewport
+// has room in both dimensions (>= 820px wide and >= 600px tall); narrow screens
+// and landscape phones (e.g. 844x390) stay on the full page.
 export const OPEN_SETTINGS = 'corral.openSettings'
-const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (pointer: fine)'
+const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (min-height: 600px)'
 export function isDesktopSettings(): boolean {
-  return !isCoarse() && window.matchMedia(DESKTOP_SETTINGS_MQ).matches
+  return window.matchMedia(DESKTOP_SETTINGS_MQ).matches
+}
+function useDesktopSettings(): boolean {
+  const [matches, setMatches] = useState(isDesktopSettings)
+  useEffect(() => {
+    const mq = window.matchMedia(DESKTOP_SETTINGS_MQ)
+    const sync = () => setMatches(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+  return matches
 }
 export interface OpenSettingsOptions {
   via?: string
@@ -207,17 +220,6 @@ export function openSettingsModal(
     const dest = focus ? base + '?focus=' + encodeURIComponent(focus) : base
     navigate(dest)
   }
-}
-
-function useDesktopSettings(): boolean {
-  const [ok, setOk] = useState(isDesktopSettings)
-  useEffect(() => {
-    const mq = window.matchMedia(DESKTOP_SETTINGS_MQ)
-    const on = () => setOk(!isCoarse() && mq.matches)
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-  return ok
 }
 
 export type { SettingsCatId, SettingsSubId } from './settingsNav'
@@ -2370,7 +2372,11 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         )
       }
       if (sub === 'about') {
-        const versionText = formatVersionWithCommit(boot?.version, boot?.commit)
+        const versionInfo = formatVersionInfo(boot?.version, boot?.commit)
+        const versionText = versionInfo.copy
+        const fullCommitText = versionInfo.fullCommit
+          ? t('settings.about.fullCommit', { commit: versionInfo.fullCommit })
+          : undefined
         const docs = corralDocLinks(lang)
         return (
           <>
@@ -2384,9 +2390,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                     <span className="hint">{t('settings.about.appDesc')}</span>
                   </div>
                 </div>
-                <Setting label={t('settings.about.version')} icon={<Hash {...ROW_ICON} />} itemId="version">
+                <Setting label={t('settings.about.version')} hint={fullCommitText} icon={<Hash {...ROW_ICON} />} itemId="version">
                   <div className="settings-inline">
-                    <span className="sm-version-val mono">{versionText}</span>
+                    <span className="sm-version-val mono" title={fullCommitText}>{versionInfo.display}</span>
                     <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
                   </div>
                 </Setting>
@@ -2950,6 +2956,7 @@ function SettingsWorkbench({
     return null
   })
   const shellRef = useRef<HTMLDivElement>(null)
+  const navRef = useRef<HTMLElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const handledTargetNonce = useRef(targetNonce ?? 0)
@@ -2987,6 +2994,11 @@ function SettingsWorkbench({
     if (f) setFocusItemId(f)
   }, [modal, path])
 
+  const resetScrollTop = useCallback(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+    if (shellRef.current) shellRef.current.scrollTop = 0
+  }, [])
+
   useEffect(() => {
     if (!modal || !initialCat) return
     const nextNonce = targetNonce ?? 0
@@ -3004,14 +3016,14 @@ function SettingsWorkbench({
       setModalSub(safeSub)
       setQuery('')
       setFocusItemId(initialFocusItem ?? null)
-      bodyRef.current?.scrollTo({ top: 0 })
+      resetScrollTop()
     }
     if (hasDirtyRef.current) {
       setLeaveAction(() => applyTarget)
     } else {
       applyTarget()
     }
-  }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin])
+  }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin, resetScrollTop])
 
   useEffect(() => {
     if (!modal || !onClose || !closeRequestNonce || closeRequestNonce === handledCloseNonce.current) return
@@ -3104,7 +3116,7 @@ function SettingsWorkbench({
     } else {
       navigate(buildSettingsPath(id, nextSub), false, null, true)
     }
-    bodyRef.current?.scrollTo({ top: 0 })
+    resetScrollTop()
   }
 
   const guardNavigation = (run: () => void) => {
@@ -3152,7 +3164,99 @@ function SettingsWorkbench({
     }
   }
 
+  const [shortViewport, setShortViewport] = useState(false)
+
+  const scrollFocusedFieldIntoView = useCallback(() => {
+    const shell = shellRef.current
+    const body = bodyRef.current
+    const active = document.activeElement
+    if (!shell || !(active instanceof HTMLElement) || !shell.contains(active)) return
+    if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
+    const vv = window.visualViewport
+    const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
+    const vvTop = vv && !zoomed ? Math.max(0, vv.offsetTop) : 0
+    const vvBottom = vv && !zoomed ? vvTop + vv.height : window.innerHeight
+    const shellOverflow = getComputedStyle(shell).overflowY
+    const shellScrolls =
+      (shellOverflow === 'auto' || shellOverflow === 'scroll') && shell.scrollHeight > shell.clientHeight
+    const scroller = shellScrolls ? shell : body
+    if (!scroller) return
+    const sr = scroller.getBoundingClientRect()
+    const head = shell.querySelector<HTMLElement>('.sm-head')
+    const inBody = Boolean(body && body.contains(active))
+    const topBound =
+      Math.max(sr.top, vvTop) +
+      (shellScrolls && inBody && head ? Math.ceil(head.getBoundingClientRect().height) : 0)
+    const bottomBound = Math.min(sr.bottom, vvBottom)
+    const ar = active.getBoundingClientRect()
+    const avail = Math.max(0, bottomBound - topBound)
+    const pad = Math.min(8, Math.max(0, Math.floor((avail - ar.height) / 2)))
+    if (ar.bottom > bottomBound - pad) {
+      scroller.scrollTop += ar.bottom - (bottomBound - pad)
+    } else if (ar.top < topBound + pad) {
+      scroller.scrollTop -= topBound + pad - ar.top
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!modal || typeof window === 'undefined') {
+      setShortViewport(false)
+      return
+    }
+    let raf = 0
+    const syncShort = () => {
+      const vv = window.visualViewport
+      const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
+      const effH = vv && !zoomed ? vv.height : window.innerHeight
+      setShortViewport(effH <= 420)
+    }
+    const ensureFocusedVisible = () => {
+      syncShort()
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(scrollFocusedFieldIntoView)
+    }
+    syncShort()
+    const shell = shellRef.current
+    const vv = window.visualViewport
+    shell?.addEventListener('focusin', ensureFocusedVisible)
+    window.addEventListener('resize', ensureFocusedVisible)
+    vv?.addEventListener('resize', ensureFocusedVisible)
+    vv?.addEventListener('scroll', ensureFocusedVisible)
+    return () => {
+      cancelAnimationFrame(raf)
+      shell?.removeEventListener('focusin', ensureFocusedVisible)
+      window.removeEventListener('resize', ensureFocusedVisible)
+      vv?.removeEventListener('resize', ensureFocusedVisible)
+      vv?.removeEventListener('scroll', ensureFocusedVisible)
+    }
+  }, [modal, scrollFocusedFieldIntoView])
+
+  useLayoutEffect(() => {
+    if (!modal || !shortViewport) return
+    scrollFocusedFieldIntoView()
+  }, [modal, shortViewport, scrollFocusedFieldIntoView])
+
+  const prevViewRef = useRef<string | null>(null)
+  const activeSubId = activeSubDef?.id ?? null
+  useLayoutEffect(() => {
+    const viewKey = `${activeCat}:${activeSubId ?? ''}`
+    if (prevViewRef.current !== null && prevViewRef.current !== viewKey) {
+      resetScrollTop()
+    }
+    prevViewRef.current = viewKey
+  }, [activeCat, activeSubId, resetScrollTop])
+
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
+
+  useLayoutEffect(() => {
+    if (searching) return
+    const nav = navRef.current
+    if (!nav) return
+    const cur = nav.querySelector<HTMLElement>('.sm-nav-item[aria-current="page"]')
+    if (!cur) return
+    const group = cur.closest<HTMLElement>('.sm-group[data-settings-group="admin"]')
+    ;(group ?? cur).scrollIntoView({ block: 'nearest' })
+  }, [activeCat, searching])
 
   const renderCatNavBtn = (item: SettingsCatDef) => (
     <button
@@ -3190,7 +3294,7 @@ function SettingsWorkbench({
   )
 
   return (
-    <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
+    <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page') + (modal && shortViewport ? ' is-short-vv' : '')}>
       <aside className="sm-side" aria-label={t('settings.title')}>
         <div className="sm-side-top">
           <span className="sm-brand">{t('settings.title')}</span>
@@ -3201,6 +3305,7 @@ function SettingsWorkbench({
             <input
               ref={searchRef}
               type="text"
+              data-touch-nofocus=""
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -3221,9 +3326,9 @@ function SettingsWorkbench({
             ) : null}
           </label>
         </div>
-        <nav className="sm-nav" aria-label={t('settings.title')}>
+        <nav ref={navRef} className="sm-nav" aria-label={t('settings.title')}>
           {navGroups.map((g) => (
-            <div key={g.id} className="sm-group">
+            <div key={g.id} className="sm-group" data-settings-group={g.id}>
               <div className="sm-group-label">{t(g.labelKey)}</div>
               {g.id === 'admin' ? (
                 <>
@@ -3355,6 +3460,20 @@ function SettingsWorkbench({
   )
 }
 
+function findVisibleSettingsEntry(): HTMLElement | null {
+  const candidates = document.querySelectorAll<HTMLElement>(
+    '.wb-rail a[href="/settings"], .tabbar a[href="/settings"], .sidebar a[href="/settings"]',
+  )
+  for (const el of candidates) {
+    if (!el.isConnected || el.closest('[inert], .inactive, [hidden]')) continue
+    const cs = getComputedStyle(el)
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 && r.height > 0) return el
+  }
+  return null
+}
+
 export function SettingsDialog({
   initialCat,
   initialSub,
@@ -3381,7 +3500,9 @@ export function SettingsDialog({
       onGuardedClose={() => setGuardedCloseNonce((n) => n + 1)}
       hideTitle
       guard={dirty}
+      fallbackFocus={findVisibleSettingsEntry}
       className="dlg settings-modal"
+      dialogProps={{ 'data-touch-nofocus': '' } as React.HTMLAttributes<HTMLDivElement>}
     >
       <SettingsWorkbench
         modal
@@ -3460,7 +3581,12 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 }
 
 export function SettingsPage() {
-  const desktop = useDesktopSettings()
+  // Follow the live viewport presentation immediately when there is no unsaved
+  // draft; lock the current presentation while a draft is dirty so resizing or
+  // rotating across the threshold never remounts forms and drops edits.
+  const liveDesktop = useDesktopSettings()
+  const [desktop, setDesktop] = useState(liveDesktop)
+  const [workbenchDirty, setWorkbenchDirty] = useState(false)
   const path = usePath()
   const { me, setMe, boot } = useSession()
   const toast = useToast()
@@ -3482,6 +3608,12 @@ export function SettingsPage() {
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
   const hasDirtyRef = useRef(hasDirty)
   hasDirtyRef.current = hasDirty
+  const anyDirty = desktop ? workbenchDirty : hasDirty
+  useEffect(() => {
+    if (!anyDirty && desktop !== liveDesktop) {
+      setDesktop(liveDesktop)
+    }
+  }, [anyDirty, desktop, liveDesktop])
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
 
@@ -3568,7 +3700,7 @@ export function SettingsPage() {
   if (desktop) {
     return (
       <main className="page page-settings-desktop">
-        <SettingsWorkbench />
+        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
       </main>
     )
   }

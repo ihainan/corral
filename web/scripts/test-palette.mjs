@@ -232,6 +232,12 @@ assert.match(paletteSrc, /className="palette-close-btn"\s+tabIndex=\{-1\}/)
 assert.match(paletteSrc, /e\.key === 'Tab'[\s\S]*e\.preventDefault\(\)/)
 // "N more" is rendered as an aria-selected listbox option
 assert.match(paletteSrc, /it\.kind === 'more'[\s\S]*role="option"[\s\S]*className="palette-more"/)
+// Admin commands remain in palette for admins without stale rail shortcuts
+assert.doesNotMatch(paletteSrc, /order\.push\('users',\s*'audit',\s*'sysconf'\)/)
+assert.doesNotMatch(paletteSrc, /shortcut:\s*railShortcut\.(users|audit|sysconf)/)
+assert.match(paletteSrc, /key:\s*'c admin-users'[\s\S]*?用户管理[\s\S]*?navigate\('\/admin\/users'\)/)
+assert.match(paletteSrc, /key:\s*'c admin-audit'[\s\S]*?navigate\('\/admin\/audit'\)/)
+assert.match(paletteSrc, /key:\s*'c admin-settings'[\s\S]*?openSettingsModal\('sysconf'\)/)
 
 const uiSrc = readFileSync(fileURLToPath(new URL('../src/components/ui.tsx', import.meta.url)), 'utf8')
 assert.match(uiSrc, /button:not\(\[disabled\]\):not\(\[tabindex="-1"\]\)/)

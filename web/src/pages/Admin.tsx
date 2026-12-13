@@ -4,7 +4,7 @@ import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type
 import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { formatDateTime, formatParen, joinLabel, t } from '../i18n'
-import { PhoneBack, useSession } from '../app'
+import { AdminBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
@@ -587,6 +587,7 @@ export function AdminUsersPage() {
     return (
       <main className="page page-desk" ref={pageEl}>
         <div className="desk-bar">
+          <AdminBack size={16} />
           <h1>{t('admin.users')}</h1>
           {activeTab === 'users' && users && (
             <span className="desk-n">{filtering ? t('admin.shownOfShort', { n: shownUsers.length, all: users.length }) : users.length}</span>
@@ -824,7 +825,7 @@ export function AdminUsersPage() {
   return (
     <main className="page">
       <div className="page-head">
-        <PhoneBack />
+        <AdminBack />
         <h1>{t('admin.users')}</h1>
         <div className="spacer" />
         <button
@@ -2345,6 +2346,7 @@ export function AdminAuditPage() {
       return (
         <main className="page page-desk" ref={pageEl}>
           <div className="desk-bar audit-desk-bar">
+            <AdminBack size={16} />
             <h1>{t('admin.auditTabRefusals')}</h1>
             <div className="spacer" />
             <div className="desk-filters">{refusalFilterControls}</div>
@@ -2495,6 +2497,7 @@ export function AdminAuditPage() {
     return (
       <main className="page page-desk" ref={pageEl}>
         <div className="desk-bar audit-desk-bar">
+          <AdminBack size={16} />
           <h1>{t('admin.audit')}</h1>
           <div className="spacer" />
           <div className="desk-filters">{filters}</div>
@@ -2608,7 +2611,7 @@ export function AdminAuditPage() {
     return (
       <main className="page">
         <div className="page-head">
-          <PhoneBack />
+          <AdminBack />
           <h1>{t('admin.auditTabRefusals')}</h1>
           <div className="spacer" />
           <div className="refusal-head-actions">
@@ -2694,7 +2697,7 @@ export function AdminAuditPage() {
   return (
     <main className="page">
       <div className="page-head">
-        <PhoneBack />
+        <AdminBack />
         <h1>{t('admin.audit')}</h1>
         <div className="spacer" />
         <button type="button" className="btn" disabled={exporting} onClick={() => void exportCsv()}>

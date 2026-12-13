@@ -21,17 +21,34 @@ function hostTmuxSocketErrorKey(raw: string): I18nKey | null {
   return null
 }
 
-// Join version and short commit without duplicating the commit when the version
+export interface FormattedVersionInfo {
+  display: string
+  copy: string
+  fullCommit: string | null
+}
+
+// Join version and commit without duplicating the commit when the version
 // string already embeds it (e.g. "v0.2.0-workbench-20261213-115350-a7447430").
-export function formatVersionWithCommit(version?: string, commit?: string): string {
+// When the build provides a longer commit than the prefix embedded in the
+// version string (e.g. 8-char prefix in version vs 12-char commit), keep
+// display deduplicated while preserving the full commit in copy & fullCommit.
+export function formatVersionInfo(version?: string, commit?: string): FormattedVersionInfo {
   const v = (version || '').trim() || 'dev'
   const c = (commit || '').trim()
-  if (!c || c === 'unknown') return v
+  if (!c || c === 'unknown') return { display: v, copy: v, fullCommit: null }
   const vLow = v.toLowerCase()
   const cLow = c.toLowerCase()
+  if (vLow.includes(cLow)) return { display: v, copy: v, fullCommit: null }
   const short = cLow.slice(0, 7)
-  if (vLow.includes(cLow) || (short.length >= 7 && vLow.includes(short))) return v
-  return `${v} (${c})`
+  if (short.length >= 7 && vLow.includes(short)) {
+    return { display: v, copy: `${v} (${c})`, fullCommit: c }
+  }
+  const joined = `${v} (${c})`
+  return { display: joined, copy: joined, fullCommit: null }
+}
+
+export function formatVersionWithCommit(version?: string, commit?: string): string {
+  return formatVersionInfo(version, commit).display
 }
 
 // The host form, as the server checks it (internal/web/api_hosts.go

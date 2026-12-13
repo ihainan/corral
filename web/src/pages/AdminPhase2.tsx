@@ -13,6 +13,8 @@ import { formatDateTime, formatList, t } from '../i18n'
 import { useSession } from '../app'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
+import { isPlainPrimaryClick } from '../linkPolicy'
+import { isDesktopSettings, openSettingsModal } from './Settings'
 import { Avatar } from '../components/Avatar'
 import { BackButton, Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
 import { Switch } from '../components/SettingsControls'
@@ -534,7 +536,16 @@ export function SecurityPolicyPanel({
               {!policy.require_totp && !policy.current_admin_can_require_totp && (
                 <p className="admin-security-warn" role="status">
                   <span>{t('admin.security.requireTotpSelfNeed')}</span>{' '}
-                  <AppLink className="link-btn admin-security-link" href="/settings/account">
+                  <AppLink
+                    className="link-btn admin-security-link"
+                    href="/settings/account"
+                    onClick={(e) => {
+                      if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+                        e.preventDefault()
+                        openSettingsModal('account')
+                      }
+                    }}
+                  >
                     {t('admin.security.requireTotpOpenSettings')}
                   </AppLink>
                 </p>
@@ -597,7 +608,16 @@ export function SecurityPolicyPanel({
               </p>
               {!(policy.login_idle_timeout_locked && policy.login_max_age_locked) && (
                 <p className="admin-security-meta">
-                  <AppLink className="link-btn admin-security-link" href="/admin/settings">
+                  <AppLink
+                    className="link-btn admin-security-link"
+                    href="/admin/settings"
+                    onClick={(e) => {
+                      if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+                        e.preventDefault()
+                        openSettingsModal('sysconf', 'security')
+                      }
+                    }}
+                  >
                     {t('admin.security.timeoutsOpenSettings')}
                   </AppLink>
                 </p>

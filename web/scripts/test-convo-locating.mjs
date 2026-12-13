@@ -11,6 +11,8 @@ const { outputText } = ts.transpileModule(src, {
 const {
   isActiveHerdrStatus,
   convoNoneCopy,
+  convoNoneTitleKey,
+  convoReadyEmptyCopy,
   composerUnboundCopyKey,
   convoNonePollDelay,
   shouldHideConvoNoneForAsk,
@@ -62,6 +64,26 @@ assert.deepEqual(convoNoneCopy('no_agent', { other: 'Gemini CLI', status: 'worki
   key: 'convo.otherAgent',
   params: { agent: 'Gemini CLI' },
 })
+assert.equal(convoNoneTitleKey('convo.noLog'), 'convo.state.newTitle')
+assert.equal(convoNoneTitleKey('convo.piNoLog'), 'convo.state.newTitle')
+assert.equal(convoNoneTitleKey('convo.readOnlyNoLog'), 'convo.state.newTitle')
+assert.deepEqual(convoReadyEmptyCopy({ program: 'pi' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy(null, 'pi'), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy({ program: 'custom' }, undefined, true), {
+  titleKey: 'convo.state.newTitle',
+  bodyKey: 'convo.readOnlyNoLog',
+})
+assert.deepEqual(convoReadyEmptyCopy({ program: 'devin' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.noLog' })
+assert.equal(convoNoneTitleKey('convo.locating'), 'convo.state.locatingTitle')
+assert.equal(convoNoneTitleKey('convo.claudeStarting'), 'convo.state.claudeStartingTitle')
+assert.equal(convoNoneTitleKey('convo.notFound'), 'convo.state.notFoundTitle')
+assert.equal(convoNoneTitleKey('convo.notTold'), 'convo.state.ambiguousTitle')
+assert.equal(convoNoneTitleKey('convo.piAmbiguous'), 'convo.state.ambiguousTitle')
+assert.equal(convoNoneTitleKey('convo.unsupported'), 'convo.state.unavailableTitle')
+assert.equal(convoNoneTitleKey('convo.noReader'), 'convo.state.unavailableTitle')
+assert.equal(convoNoneTitleKey('convo.noSqlite3'), 'convo.state.unavailableTitle')
+assert.equal(convoNoneTitleKey('convo.otherAgent'), 'convo.state.otherAgentTitle')
+assert.equal(convoNoneTitleKey('convo.noAgent'), 'convo.state.noAgentTitle')
 
 // 3. Composer blocked hint selection (AgentsChat.tsx).
 assert.equal(composerUnboundCopyKey('none', 'locating', { program: 'claude', status: 'working' }), 'agents.locatingSend')
@@ -116,6 +138,8 @@ assert.match(i18nSrc, /'agents\.notFoundSend':\s*'Could not find the Claude Code
 
 const convoViewSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
 assert.match(convoViewSrc, /convoNoneCopy\(convo\.reason,\s*agent(?:,\s*convo\.bind\?\.agent)?\)/)
+assert.match(convoViewSrc, /convoReadyEmptyCopy\(/)
+assert.match(convoViewSrc, /:scope > \.convo-state:not\(\.has-pending\)/, 'pin() must keep standalone empty/status cards scrolled to top on short screens')
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
 assert.match(agentsChatSrc, /composerUnboundCopyKey\(convo\.status,\s*convo\.reason,\s*agent\)/)
@@ -123,11 +147,13 @@ assert.match(agentsChatSrc, /composerUnboundCopyKey\(convo\.status,\s*convo\.rea
 const convoHookSrc = readFileSync(fileURLToPath(new URL('../src/terminal/conversation.ts', import.meta.url)), 'utf8')
 assert.match(convoHookSrc, /convoNonePollDelay\(a\.reason,\s*covered,\s*POLL,\s*CONVO_POLL_COVERED\)/)
 
-// 6. Verify responsive centering, overflow protection, and >= 44x44 touch target for "Show the terminal".
+// 6. Verify responsive centering, overflow protection, and >= 44x44 touch target for "Switch to terminal view".
 const css = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+assert.match(css, /\.convo-col:has\(> \.convo-state\)\s*\{[^}]*min-height:\s*100%;/)
 assert.match(css, /\.convo-state\s*\{[^}]*align-items:\s*center;[^}]*text-align:\s*center;/)
 assert.match(css, /\.convo-state p\s*\{[^}]*overflow-wrap:\s*anywhere;/)
-assert.match(css, /\.convo-state \.btn\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
+assert.match(css, /\.convo-state \.btn\s*\{[^}]*min-height:\s*34px;[^}]*min-width:\s*44px;/)
+assert.match(css, /\.convo-state \.btn::after\s*\{[^}]*inset:\s*-6px -4px;/)
 assert.match(css, /\.term-root \.agents-chat-why\s*\{[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;/)
 
 console.log('convo-locating: all tests passed')

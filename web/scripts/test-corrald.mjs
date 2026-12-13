@@ -1890,7 +1890,10 @@ function baseStatus(overrides = {}) {
   assert.ok(noticesCompSrc.includes('href="/hosts"'), 'collapsed multi-host banner must link to /hosts')
   assert.ok(noticesCompSrc.includes('item.can_consent'), 'CorraldUpdateNotices must gate consent button on can_consent')
   assert.ok(noticesCompSrc.includes('<CorraldScopeAlert'), 'CorraldUpdateNotices must open existing CorraldScopeAlert dialog')
-  assert.ok(noticesCompSrc.includes('markCorraldNoticesSeen(ids)'), 'dismissing auto-scope banner must mark all collapsed notice ids seen')
+  assert.ok(
+    noticesCompSrc.includes('markCorraldNoticesSeen(ids)') || noticesCompSrc.includes('scheduleMarkSeen(ids,'),
+    'dismissing auto-scope banner must mark all collapsed notice ids seen',
+  )
   const appCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
   const termCssSrc = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
   assert.ok(appCssSrc.includes('-webkit-line-clamp: 2'), 'banner text must be clamped to at most 2 lines on desktop')
