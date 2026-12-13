@@ -42,7 +42,9 @@ const codexAnswerJS = ts
   .replace(/from ['"]\.\.\/api['"]/g, `from ${JSON.stringify(apiURL)}`)
   .replace(/from ['"]\.\.\/corraldLogic['"]/g, `from ${JSON.stringify(corraldURL)}`)
   .replace(/from ['"]\.\/sendText['"]/g, `from ${JSON.stringify(sendTextURL)}`)
-const { codexAnswerWith, Unsure } = await import(`data:text/javascript;base64,${Buffer.from(codexAnswerJS).toString('base64')}`)
+const { codexAnswerWith, NotAsShown: CodexNotAsShown, Unsure } = await import(
+  `data:text/javascript;base64,${Buffer.from(codexAnswerJS).toString('base64')}`
+)
 const { ApiError } = await import(apiURL)
 
 const busyCodePath = fileURLToPath(new URL('../src/terminal/busyCode.ts', import.meta.url))
@@ -247,6 +249,91 @@ for (const key of [
   // (A 4xx is a refusal: nothing was sent, so input unlocks; a 5xx may have been sent and keeps it locked.)
   const textErrMatches = [...replySrc.matchAll(/e instanceof ApiError && e\.status >= 400 && e\.status < 500\)/g)]
   assert.equal(textErrMatches.length, 3, 'ReplyDialog codexOwn, InlineReply amend, and InlineReply codexOwn must unlock input on 4xx refusals (text_invalid, text_too_long, menu_unreadable) only')
+
+  // 6e. Review 3 Finding 4: codexAnswerWith must abort with NotAsShown ("screen
+  //     changed, reload") if instance_id changes after the intermediate arrow key,
+  //     and codexQuestionKey must not collapse internal whitespace so swapped
+  //     "release candidate" / "release  candidate" options never share a key.
+  {
+    const screenA = [
+      'Questions 1/1',
+      'Which release?',
+      '› 1. release candidate',
+      '  2. release  candidate',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const screenBSwapped = [
+      'Questions 1/1',
+      'Which release?',
+      '  1. release  candidate',
+      '› 2. release candidate',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const screenBSameText = [
+      'Questions 1/1',
+      'Which release?',
+      '  1. release candidate',
+      '› 2. release  candidate',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+
+    for (const [label, afterScreen] of [
+      ['swapped_spaces_new_id', screenBSwapped],
+      ['same_text_new_id', screenBSameText],
+    ]) {
+      const sentBodies = []
+      const target = {
+        key: `cx-r3-f4-${label}`,
+        agent: 'codex',
+        screen: async () => ({ text: afterScreen, digest: 'dB', instance_id: 'call_B' }),
+        reply: async (body) => {
+          sentBodies.push(body)
+        },
+      }
+      await assert.rejects(
+        () => codexAnswerWith(target, { text: screenA, digest: 'dA', instance_id: 'call_A' }, 2, 'ship it', () => true),
+        (err) => err instanceof CodexNotAsShown,
+        `${label}: codexAnswerWith must abort with NotAsShown when instance_id changes from call_A to call_B`,
+      )
+      assert.equal(sentBodies.length, 1, `${label}: must NOT submit text after instance_id changed`)
+      assert.equal(sentBodies[0].instance_id, 'call_A')
+      assert.deepEqual(sentBodies[0].keys, ['down'])
+    }
+  }
+
+  // 6f. Review 4 regression 1: codexAnswerWith must succeed when the same
+  //     question rewraps after `down` (e.g. pane narrowed so "directory" wraps
+  //     onto the next line while call_A and cursor position remain valid).
+  {
+    const wideScreen = [
+      'Questions 1/1',
+      'Which destination?',
+      '› 1. Archive to the staging directory',
+      '  2. None of the above',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const narrowAfterDown = [
+      'Questions 1/1',
+      'Which destination?',
+      '  1. Archive to the staging',
+      '     directory',
+      '› 2. None of the above',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const sentBodies = []
+    const target = {
+      key: 'cx-r4-rewrap-note',
+      agent: 'codex',
+      screen: async () => ({ text: narrowAfterDown, digest: 'dNarrow', instance_id: 'call_A' }),
+      reply: async (body) => {
+        sentBodies.push(body)
+      },
+    }
+    await codexAnswerWith(target, { text: wideScreen, digest: 'dWide', instance_id: 'call_A' }, 2, 'archive note', () => true)
+    assert.equal(sentBodies.length, 2, 'rewrapped same question must send down and then submit note text')
+    assert.deepEqual(sentBodies[0], { digest: 'dWide', instance_id: 'call_A', keys: ['down'], once: true })
+    assert.deepEqual(sentBodies[1], { digest: 'dNarrow', instance_id: 'call_A', text: 'archive note', once: true })
+  }
 }
 
 console.log(`sendText: ${cases.length} shared cases + unit/refusal/i18n/boundary/codex-reply tests passed`)

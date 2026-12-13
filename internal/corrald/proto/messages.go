@@ -110,6 +110,14 @@ const (
 	// and scrolled-menu safeguards). Gateways only delegate Codex plan replies to
 	// daemons advertising this feature.
 	FeatureReplyMenuVerifyPlan = "reply_menu_verify_plan"
+	// FeatureReplyMenuVerifyCodexPartial indicates the daemon supports Codex
+	// short-pane/partial menu parsing (scroll arrows, truncated options,
+	// narrow-width header/wrap joining, visible-option arrow navigation, and
+	// wrap-point-only identity comparison) in final menu verification before
+	// Enter and digit replies. Gateways fall back to gateway-side SSH
+	// verification when delegating Codex replies to older daemons lacking this
+	// feature.
+	FeatureReplyMenuVerifyCodexPartial = "reply_menu_verify_codex_partial"
 	// FeaturePermissionHook indicates the daemon supports structured Claude Code
 	// PermissionRequest hooks (`corrald hook permission-request`,
 	// permission.register / permission.list / permission.decide, and
@@ -132,7 +140,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

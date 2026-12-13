@@ -1143,6 +1143,106 @@ func TestOldCorraldWithOnlyReplyMenuVerifyFallsBackForCodexPlan(t *testing.T) {
 	}
 }
 
+func TestOldCorraldWithoutCodexPartialFallsBackToSSH(t *testing.T) {
+	// Finding 7: An upgraded gateway talking to an older corrald daemon that
+	// advertises FeatureReplyMenuVerifyPlan (origin/main) but NOT
+	// FeatureReplyMenuVerifyCodexPartial must NOT delegate short/partial Codex
+	// approval menus to the old daemon (which would fail with menu_unreadable on
+	// an unchanged screen). Instead it falls back to gateway-side verified SSH.
+	oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != proto.FeatureReplyMenuVerifyCodexPartial {
+			oldFeatures = append(oldFeatures, feat)
+		}
+	}
+
+	shortBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-40x14-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortScreen := string(shortBytes)
+	_, shortDig, _ := screenOf(shortBytes)
+
+	justifyBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-60x14-exec-justify-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	justifyScreen := string(justifyBytes)
+	justifyMoved := strings.Replace(
+		strings.Replace(justifyScreen, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  2. Yes, and don't ask again", "› 2. Yes, and don't ask again", 1,
+	)
+	_, justifyDig, _ := screenOf(justifyBytes)
+	justifyOpt2Want := "2. Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)"
+
+	for _, tc := range []struct {
+		name     string
+		initScr  string
+		liveScr  string
+		dig      string
+		keys     []string
+		menuWant string
+	}{
+		{
+			name:     "40x14_exec_short_opt1",
+			initScr:  shortScreen,
+			liveScr:  shortScreen,
+			dig:      shortDig,
+			keys:     []string{"enter"},
+			menuWant: "1. Yes, proceed (y)",
+		},
+		{
+			name:     "60x14_exec_justify_opt2",
+			initScr:  justifyScreen,
+			liveScr:  justifyMoved,
+			dig:      justifyDig,
+			keys:     []string{"down", "enter"},
+			menuWant: justifyOpt2Want,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(features []string) (*sshFallbackReplyFixture, error) {
+				f := newSSHFallbackReplyFixtureWithFeatures(t, true, features, tc.initScr, "")
+				f.mu.Lock()
+				f.liveScreenFn = func() string { return tc.liveScr }
+				f.mu.Unlock()
+				_, rerr := f.env.srv.runGated(context.Background(), f.env.sess, gatedReq{
+					Gate:          "creply:" + tc.dig,
+					Mode:          "tmux",
+					Session:       "s1",
+					Pane:          "%0",
+					Keys:          tc.keys,
+					Agent:         "codex",
+					MenuWant:      tc.menuWant,
+					InitialScreen: tc.initScr,
+					What:          "reply",
+				})
+				return f, rerr
+			}
+
+			// 1. Old corrald (lacks FeatureReplyMenuVerifyCodexPartial) -> gateway SSH fallback succeeds.
+			//    Multi-key ["down", "enter"] sends navigation then re-verifies before Enter (2 SSH sends).
+			fOld, err := run(oldFeatures)
+			if err != nil {
+				t.Fatalf("old corrald %s err = %v, want nil via SSH fallback", tc.name, err)
+			}
+			wantSSH := int32(len(tc.keys))
+			if fOld.paneSendCalls.Load() != 0 || fOld.sshSendCalls.Load() != wantSSH {
+				t.Fatalf("old corrald %s calls: paneSend=%d sshSend=%d, want 0 and %d", tc.name, fOld.paneSendCalls.Load(), fOld.sshSendCalls.Load(), wantSSH)
+			}
+
+			// 2. New corrald (advertises FeatureReplyMenuVerifyCodexPartial) -> delegates to corrald.
+			fNew, err := run(proto.DefaultFeatures())
+			if err != nil {
+				t.Fatalf("new corrald %s err = %v, want nil", tc.name, err)
+			}
+			if fNew.paneSendCalls.Load() != 1 || fNew.sshSendCalls.Load() != 0 {
+				t.Fatalf("new corrald %s calls: paneSend=%d sshSend=%d, want 1 and 0", tc.name, fNew.paneSendCalls.Load(), fNew.sshSendCalls.Load())
+			}
+		})
+	}
+}
+
 func TestCustomTmuxSocketSSHFallbackAtomicHostInstanceCheck(t *testing.T) {
 	pwdScreen := strings.Join([]string{
 		"────────────────────────────────────────",

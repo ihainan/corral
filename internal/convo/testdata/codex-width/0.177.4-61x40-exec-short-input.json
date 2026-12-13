@@ -1,0 +1,1 @@
+{"case": {"name": "exec-short", "turn": [{"call": "exec_command", "args": {"cmd": "touch out.txt", "workdir": "/home/alice/cxsweep1/work", "yield_time_ms": 1000, "sandbox_permissions": "require_escalated"}}]}, "cols": 61, "rows": 40, "version": "0.177.4", "cwd": "/home/alice/cxsweep1/work"}

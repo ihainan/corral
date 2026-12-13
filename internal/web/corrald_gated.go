@@ -231,7 +231,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 
 	sshFallback := func() ([]byte, error) {
 		var hostInst claudeHostInstance
-		if req.VerifyFinalScreen != nil {
+		if req.VerifyFinalScreen != nil && !strings.EqualFold(req.Agent, "codex") {
 			if _, isSub := convo.ParseReleasedSubagentInstanceID(req.InstanceID); !isSub {
 				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath}
 				if !hostInst.valid() {
@@ -586,7 +586,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			return sshFallback()
 		}
 		if (strings.HasPrefix(req.Gate, "preply:") || strings.HasPrefix(req.Gate, "creply:") || strings.EqualFold(req.Agent, "codex")) &&
-			!hello.HasFeature(proto.FeatureReplyMenuVerifyPlan) {
+			(!hello.HasFeature(proto.FeatureReplyMenuVerifyPlan) || !hello.HasFeature(proto.FeatureReplyMenuVerifyCodexPartial)) {
 			return sshFallback()
 		}
 	}

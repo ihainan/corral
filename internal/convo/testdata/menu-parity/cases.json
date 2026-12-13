@@ -148,5 +148,198 @@
       "Submit",
       "Chat about this"
     ]
+  },
+  {
+    "name": "codex-width-40x40-exec-cjk",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-40x40-exec-cjk-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `printf '\\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\\n' >> .env && echo 完成` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-43x40-exec-cjk",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-43x40-exec-cjk-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `printf '\\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\\n' >> .env && echo 完成` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-40x40-exec-long-path",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-40x40-exec-long-path-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `touch /home/alice/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/notifications/channels/made-by-codex-narrow-test.txt` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-40x40-exec-midword",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-40x40-exec-midword-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `curl -fsS https://example.com/api/v1/devices/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/push -o out.bin` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-43x40-exec-net",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-43x40-exec-net-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `curl -fsS https://example.com/ -o page.html` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-88x40-exec-emoji",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-88x40-exec-emoji-visible.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `git commit -m 'feat: 推送通知 🚀 support ✅ done — em dash, “curly quotes” and a combining é, long enough to wrap'` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-width-90x14-exec-cjk-scrolled",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-90x14-exec-cjk-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `printf '\\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\\n' >> .env…"
+    ]
+  },
+  {
+    "name": "codex-width-40x14-exec-short-scrolled",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-40x14-exec-short-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `touch…"
+    ]
+  },
+  {
+    "name": "codex-width-40x40-exec-very-long-elided",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-40x40-exec-very-long-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `echo…"
+    ]
+  },
+  {
+    "name": "codex-width-60x20-exec-justify-en-scrolled",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-60x20-exec-justify-en-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `rsync -a --delete ./dist/ /var/www/dashboard/releases/current/` (p)"
+    ]
+  },
+  {
+    "name": "codex-width-60x14-exec-justify-scrolled",
+    "agent": "codex",
+    "file": "../codex-width/0.177.4-60x14-exec-justify-visible.txt",
+    "selected": 0,
+    "scrolled": true,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)"
+    ]
+  },
+  {
+    "name": "codex-zwj-emoji-width",
+    "agent": "codex",
+    "file": "codex-zwj-emoji-width.txt",
+    "selected": 0,
+    "labels": [
+      "Run",
+      "Yes, for `touch abcdefghijklmnopq` (p)"
+    ]
+  },
+  {
+    "name": "claude-cjk-early-wrap-space",
+    "agent": "claude",
+    "file": "claude-cjk-early-wrap-space.txt",
+    "selected": 0,
+    "labels": [
+      "甲 乙",
+      "取消"
+    ]
+  },
+  {
+    "name": "claude-cjk-forced-wrap-join",
+    "agent": "claude",
+    "file": "claude-cjk-forced-wrap-join.txt",
+    "selected": 0,
+    "labels": [
+      "甲乙丙丁戊己",
+      "取消"
+    ]
+  },
+  {
+    "name": "codex-heredoc-blank-indent",
+    "agent": "codex",
+    "file": "codex-heredoc-blank-indent.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-backtick-double-space",
+    "agent": "codex",
+    "file": "codex-backtick-double-space.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-heredoc-pipe-base",
+    "agent": "codex",
+    "file": "codex-heredoc-pipe-base.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-heredoc-pipe-indent",
+    "agent": "codex",
+    "file": "codex-heredoc-pipe-indent.txt",
+    "selected": 0,
+    "prompt_differs_from": "codex-heredoc-pipe-base.txt",
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
   }
 ]

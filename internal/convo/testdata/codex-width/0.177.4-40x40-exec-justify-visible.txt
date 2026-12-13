@@ -1,0 +1,40 @@
+› #exec-multiline go
+✗ You canceled the request to run
+  python3 - <<'PY' ...
+    ▸ Ran python3 - <<'PY' …
+
+■ Conversation interrupted - use /
+feedback if something went wrong
+
+
+› #exec-justify go
+
+
+    ▸ Running mkdir -p /home/alice/backu
+
+
+  Would you like to run the following
+  command?
+
+  Environment: local
+
+  Reason: 需要把 .env
+  备份到工作区外的目录，沙箱默认不允许
+  写那里；备份后再修改配置，出问题可以
+  还原。
+
+  $ mkdir -p /home/alice/backup && cp
+  .env
+  /home/alice/backup/env-before-change
+  .bak
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for
+     commands that start with `mkdir
+     -p /home/alice/backup` (p)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to
+  cancel

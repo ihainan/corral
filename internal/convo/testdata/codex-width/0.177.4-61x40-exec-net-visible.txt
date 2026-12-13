@@ -1,0 +1,40 @@
+
+
+✗ You canceled the request to run git commit -m 'feat: 推送通
+  知 🚀 support ✅ done — em dash, “curly quotes” and a co...
+    ▸ Ran git commit -m 'feat: 推送通知 🚀 support ✅ done —
+
+■ Conversation interrupted - use /feedback if something went
+wrong
+
+
+› #exec-very-long go
+
+
+✗ You canceled the request to run echo "line 01: some text to
+  make the command tall, with words that wrap at na...
+    ▸ Ran echo "line 01: some text to make the command tall,
+
+■ Conversation interrupted - use /feedback if something went
+wrong
+
+
+› #exec-net go
+
+
+    ▸ Running curl -fsS https://example.com/ -o page.html
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  $ curl -fsS https://example.com/ -o page.html
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with
+     `curl -fsS https://example.com/ -o page.html` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
