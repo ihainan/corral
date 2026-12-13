@@ -6,8 +6,10 @@ import { Dialog } from '../components/ui'
 import { expectSession, readSessionsNow, renamedHerdr } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
 import {
+  buildForkTmuxOpen,
   isUncertainNewAgentError,
   reconcileUncertainNewAgent,
+  shouldPreserveNewAgentKey,
   type NewAgentCheckResult,
   type UncertainNewAgentRef,
 } from './newAgentPolicy'
@@ -87,20 +89,21 @@ export function ForkDialog({
     else if (err.code === 'bad_message') setError(t('fork.badMessage'))
     else if (err.code === 'ssh_channels_busy' || err.code === 'herdr_busy') setError(t('newAgent.sshBusy'))
     else if (err.code === 'start_failed') {
-      if (err.extra.closed === true) keyFor.sig = ''
+      if (typeof err.extra.closed === 'boolean') keyFor.sig = ''
       setError(t('newAgent.failed', { why: err.message }) + (err.extra.closed === false ? ' ' + t('newAgent.notClosed') : ''))
     } else if (err.code === 'busy' || err.code === 'in_progress') setError(t('newAgent.busy'))
-    else if (err.code === 'unknown') setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+    else if (err.code === 'gone') setError(t('newAgent.paneGone'))
+    else if (err.code === 'unknown' || err.code === 'uncertain') setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
     else setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
   }
   const finishFork = async (
     r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean },
     rw?: CodexRewind,
-    fromDupCheck = false,
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
   ) => {
     setUncertainRec(null)
     setDupConfirmRec(null)
-    const said = fromDupCheck ? '' : first.trim()
+    const said = opts?.fromDupCheck ? '' : first.trim()
     if (r.tmux) {
       // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)
       let opened: SessionInfo
@@ -109,12 +112,7 @@ export function ForkDialog({
           host_id: hostId,
           cols: 160,
           rows: 50,
-          open: {
-            kind: 'tmux',
-            name: r.tmux,
-            ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
-            ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
-          },
+          open: buildForkTmuxOpen({ tmux: r.tmux, tmux_session_id: r.tmux_session_id, tmux_socket: r.tmux_socket }, !!opts?.fromCheck),
         })
       } catch (e) {
         setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
@@ -142,12 +140,12 @@ export function ForkDialog({
             'POST',
             `/api/sessions/${rec.sessionId}/agents/check`,
             { key: rec.key },
-            { timeoutMs: 12000 },
+            { timeoutMs: rewind ? 35000 : 12000 },
           ),
       })
       if (!mountedRef.current) return
       if (reconciled.outcome === 'found') {
-        await finishFork(reconciled.result, fromDup ? undefined : lastRwRef.current, fromDup)
+        await finishFork(reconciled.result, fromDup ? undefined : lastRwRef.current, { fromCheck: true, fromDupCheck: fromDup })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -158,7 +156,9 @@ export function ForkDialog({
         return
       }
       if (reconciled.outcome === 'failed') {
-        keyFor.sig = ''
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
         setUncertainRec(null)
         setDupConfirmRec(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} })
@@ -231,7 +231,7 @@ export function ForkDialog({
       }
       const errCode = err instanceof ApiError ? err.code : undefined
       const uncertain = isUncertainNewAgentError(errCode)
-      if (!uncertain && !(err instanceof ApiError && err.code === 'start_failed' && err.extra.closed !== true)) {
+      if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
         keyFor.sig = ''
       }
       if (!uncertain) {
@@ -256,14 +256,14 @@ export function ForkDialog({
             'POST',
             `/api/sessions/${sessionId}/agents/check`,
             { key: reqKey },
-            { timeoutMs: 12000 },
+            { timeoutMs: rw ? 35000 : 12000 },
           ),
       })
       if (!mountedRef.current) return
       setCheckingUncertain(false)
 
       if (reconciled.outcome === 'found') {
-        await finishFork(reconciled.result, rw)
+        await finishFork(reconciled.result, rw, { fromCheck: true })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -275,7 +275,7 @@ export function ForkDialog({
         return
       }
       if (reconciled.outcome === 'failed') {
-        if (reconciled.error !== 'start_failed' || reconciled.extra?.closed === true) {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
           keyFor.sig = ''
         }
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} })

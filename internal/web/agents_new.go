@@ -88,32 +88,46 @@ const (
 )
 
 var (
-	newAgentConfirmTries = 3
-	newAgentConfirmStep  = 600 * time.Millisecond
-	newAgentCheckWait    = 3 * time.Second
-	newAgentUncertainTTL = 3 * time.Minute
-	newAgentHomeFailTTL  = 1 * time.Minute
+	newAgentConfirmTries      = 3
+	newAgentConfirmStep       = 600 * time.Millisecond
+	newAgentCheckWait         = 3 * time.Second
+	newAgentCodexAfterTimeout = 30 * time.Second
+	newAgentDirStatLimit      = convoReadLimit
+	newAgentUncertainTTL      = 3 * time.Minute
+	newAgentHomeFailTTL       = 1 * time.Minute
 )
 
 type newAgentRun struct {
-	done         chan struct{}
-	status       int
-	body         []byte
-	at           time.Time
-	sessionID    string
-	userID       int64
-	reqKey       string
-	kind         string
-	dir          string
-	workspace    string
-	pane         string
-	termID       string
-	startName    string
-	wtPath       string
-	wtBranch     string
-	prompt       string
-	confirmedKey string
-	isTmux       bool
+	done            chan struct{}
+	status          int
+	body            []byte
+	at              time.Time
+	sessionID       string
+	userID          int64
+	reqKey          string
+	kind            string
+	dir             string
+	workspace       string
+	pane            string
+	termID          string
+	startName       string
+	wtPath          string
+	wtBranch        string
+	prompt          string
+	confirmedKey    string
+	isTmux          bool
+	paneAttempted   bool
+	definiteFail    bool
+	codexFork       bool
+	resume          string
+	label           string
+	rewindBack      int
+	rewindAtText    string
+	rewindClear     bool
+	codexAfterState int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
+	codexAfterCh    chan struct{} // closed when codexAfterState becomes 2
+	rewound         bool          // guarded by newAgents.mu once run.done closes
+	named           bool          // guarded by newAgents.mu once run.done closes
 }
 
 type uncertainLaunch struct {
@@ -235,14 +249,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
 			return
 		}
-		select {
-		case <-existing.done:
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(existing.status)
-			_, _ = w.Write(existing.body)
-		default:
-			writeError(w, http.StatusConflict, "in_progress", "this agent is still being started")
-		}
+		s.replayNewAgentRun(w, r, sess, who, key, existing)
 		return
 	}
 	var forkSrc string
@@ -279,6 +286,11 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		prompt:           devinPrompt,
 		isTmux:           socket == "",
 		confirmDuplicate: b.ConfirmDuplicate,
+		codexFork:        b.Kind == "codex" && b.Fork,
+		resume:           b.Resume,
+		rewindBack:       b.Back,
+		rewindAtText:     b.AtText,
+		rewindClear:      b.Clear,
 	})
 	switch {
 	case busy:
@@ -295,14 +307,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		writeErrorExtra(w, http.StatusConflict, "recent_uncertain", "a recent launch for this folder and agent has an uncertain outcome", extra)
 		return
 	case !first:
-		select {
-		case <-run.done:
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(run.status)
-			_, _ = w.Write(run.body)
-		default:
-			writeError(w, http.StatusConflict, "in_progress", "this agent is still being started")
-		}
+		s.replayNewAgentRun(w, r, sess, who, key, run)
 		return
 	}
 	// (Not the asking request's: once begun, it is seen through, what it
@@ -378,7 +383,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	// physical CLAUDE_CONFIG_DIR (including default ~/.claude) so an inherited
 	// CLAUDE_CONFIG_DIR in the target shell/herdr cannot redirect resume.
 	var claudeCfgDir string
-	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
+	err := s.withSFTP(ctx, sess, newAgentDirStatLimit, func(c *sftplite.Client) error {
 		if strings.HasPrefix(dir, "~") {
 			home, rerr := c.RealPath(".")
 			if rerr != nil {
@@ -421,6 +426,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	s.newAgents.setRunDir(run, dir)
 	rawLabel := cleanAgentLabel(label)
 	label = agentLabel(label, dir)
+	s.newAgents.setRunLabel(run, label)
 	// Claude Code's: its log (up to a message, where one is named) a
 	// session of its own, taken up as one. (Gone again where no agent was
 	// started on it.)
@@ -485,11 +491,13 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				how.permHookLaunch = tok
 			}
 		}
+		s.newAgents.markPaneAttempted(run)
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
 			s.permHooks.removeLaunch(how.permHookLaunch)
+			s.newAgents.markDefiniteFail(run)
 			writeSSHChannelsBusy(w)
 			return
 		}
@@ -516,6 +524,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 			}
 			if extra != nil {
+				s.newAgents.markDefiniteFail(run)
 				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600), extra)
 			} else {
 				writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
@@ -539,6 +548,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			// (Its Codex, started as the copy — review fork6-1, fork7-2.)
 			ok = ok && tmuxCopyCodex(ctx, &tp, how.resume)
 			s.codexForkAfter(ctx, out2, tp, ok, how, label, dir)
+			rwDone, _ := out2["rewound"].(bool)
+			nmDone, _ := out2["named"].(bool)
+			s.newAgents.setCodexAfterResult(run, rwDone, nmDone)
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
@@ -592,6 +604,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	}
 	var ws, pane, termID, wtPath, wtBranch string
 	useHerdrWorktree := how.worktree && how.placement != "split" && (worktreeFlag[kind] == "" || how.worktreeBranch != "")
+	s.newAgents.markPaneAttempted(run)
 	if how.placement == "split" {
 		ws, pane, termID, err = c.SplitPaneWithEnv(ctx, how.parentPane, "right", dir, spawnEnv)
 		if err == nil && rawLabel != "" && herdrPaneID.MatchString(pane) {
@@ -610,6 +623,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	switch {
 	case errors.As(err, &apiErr):
 		keep = false
+		s.newAgents.markDefiniteFail(run)
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true})
 		return
 	case err != nil || ws == "" || !herdrPaneID.MatchString(pane):
@@ -642,6 +656,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	case busy:
 		keep = false
 		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.newAgents.markDefiniteFail(run)
 		if how.placement == "split" {
 			_ = s.closePane(sess, socket, pane)
 		} else if how.herdrWorktree {
@@ -656,6 +671,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	case failed:
 		keep = false
 		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.newAgents.markDefiniteFail(run)
 		var closed bool
 		if how.placement == "split" {
 			closed = s.closePane(sess, socket, pane) == nil
@@ -718,6 +734,9 @@ startedOK:
 	if kind == "codex" && how.fork {
 		hp, found := s.herdrRewindPaneOf(ctx, sess, socket, pane, how.resume)
 		s.codexForkAfter(ctx, out, hp, found, how, label, dir)
+		rwDone, _ := out["rewound"].(bool)
+		nmDone, _ := out["named"].(bool)
+		s.newAgents.setCodexAfterResult(run, rwDone, nmDone)
 	}
 	if kind == "devin" && how.resume == "" && how.prompt != "" {
 		sent := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
@@ -1211,6 +1230,11 @@ type newAgentTakeOpts struct {
 	prompt           string
 	isTmux           bool
 	confirmDuplicate bool
+	codexFork        bool
+	resume           string
+	rewindBack       int
+	rewindAtText     string
+	rewindClear      bool
 }
 
 func (a *newAgents) pruneLocked(now time.Time) {
@@ -1306,6 +1330,11 @@ func (a *newAgents) takeWithOpts(key, who string, opts newAgentTakeOpts) (run *n
 		prompt:       opts.prompt,
 		confirmedKey: confirmedKey,
 		isTmux:       opts.isTmux,
+		codexFork:    opts.codexFork,
+		resume:       opts.resume,
+		rewindBack:   opts.rewindBack,
+		rewindAtText: opts.rewindAtText,
+		rewindClear:  opts.rewindClear,
 	}
 	a.runs[key], a.busy[who] = r, true
 	return r, true, false, nil
@@ -1431,6 +1460,17 @@ func (a *newAgents) forgetSession(sessionID string) {
 	}
 }
 
+func (a *newAgents) deleteRun(key string, r *newAgentRun) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runs[key] == r {
+		delete(a.runs, key)
+	}
+}
+
 func (a *newAgents) setRunDir(r *newAgentRun, dir string) {
 	if r == nil || dir == "" {
 		return
@@ -1438,6 +1478,44 @@ func (a *newAgents) setRunDir(r *newAgentRun, dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r.dir = normalizeLaunchDir(dir, a.homes[r.sessionID].dir)
+}
+
+func (a *newAgents) setRunLabel(r *newAgentRun, label string) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.label = label
+}
+
+func (a *newAgents) markPaneAttempted(r *newAgentRun) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.paneAttempted = true
+}
+
+func (a *newAgents) markDefiniteFail(r *newAgentRun) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.definiteFail = true
+}
+
+func (a *newAgents) setCodexAfterResult(r *newAgentRun, rewound, named bool) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.rewound = rewound
+	r.named = named
+	r.codexAfterState = 2
 }
 
 func (a *newAgents) setRunTarget(r *newAgentRun, ws, pane, termID, startName, wtPath, wtBranch string) {
@@ -1468,7 +1546,19 @@ func (a *newAgents) recordUncertainLocked(who string, r *newAgentRun, now time.T
 	if normDir == "" {
 		return
 	}
-	for _, d := range uncertainDirAliases(normDir, home) {
+	aliases := uncertainDirAliases(normDir, home)
+	// When a confirm_duplicate retry ends uncertain without obtaining a pane
+	// (e.g. workspace.create transport error), never overwrite an active guard
+	// record for the prior launch; only replace it once the new launch has a pane.
+	hasLaunchTarget := r.pane != "" || (r.isTmux && r.status == http.StatusOK)
+	if r.confirmedKey != "" && !hasLaunchTarget {
+		for _, d := range aliases {
+			if prev, ok := a.uncertain[uncertainMapKey(who, d, r.kind)]; ok && now.Before(prev.expiresAt) && prev.key == r.confirmedKey {
+				return
+			}
+		}
+	}
+	for _, d := range aliases {
 		delete(a.uncertain, uncertainMapKey(who, d, r.kind))
 	}
 	a.uncertain[uncertainMapKey(who, normDir, r.kind)] = &uncertainLaunch{
@@ -1517,14 +1607,19 @@ func (a *newAgents) finishRun(key, who string, r *newAgentRun, status int, body 
 	defer a.mu.Unlock()
 	now := time.Now()
 	r.status, r.body, r.at = status, append([]byte(nil), body...), now
+	if status >= 400 && !r.paneAttempted {
+		r.definiteFail = true
+	}
 	switch {
-	case status >= 500 || (status == http.StatusOK && clientLost):
+	case status == http.StatusOK && clientLost:
 		a.recordUncertainLocked(who, r, now)
 	case status == http.StatusOK:
 		a.clearUncertainByKeyLocked(who, r.reqKey)
 		if r.confirmedKey != "" {
 			a.clearUncertainByKeyLocked(who, r.confirmedKey)
 		}
+	case status >= 500 && !r.definiteFail:
+		a.recordUncertainLocked(who, r, now)
 	case status >= 400 && status < 500:
 		a.clearUncertainByKeyLocked(who, r.reqKey)
 	}

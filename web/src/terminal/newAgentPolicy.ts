@@ -630,15 +630,25 @@ export function resolveProvisionalEntry<S extends ProvisionalSessionRef>(
 
 const DEFINITE_NEW_AGENT_ERROR_CODES = new Set([
   'bad_folder',
+  'not_a_folder',
+  'file_not_found',
+  'file_exists',
+  'not_a_file',
+  'permission_denied',
   'sftp_unavailable',
+  'sftp_timeout',
+  'sftp_failed',
+  'herdr_unavailable',
   'invalid_model',
   'read_only_agent',
   'no_session',
+  'bad_message',
   'ssh_channels_busy',
   'herdr_busy',
   'start_failed',
   'busy',
   'recent_uncertain',
+  'gone',
   'bad_request',
   'not_found',
   'unsupported',
@@ -649,11 +659,68 @@ const DEFINITE_NEW_AGENT_ERROR_CODES = new Set([
 
 // Reports whether an error from POST /api/sessions/{id}/agents leaves the
 // launch outcome uncertain (network/frontend timeout, reverse proxy 502/504,
-// 502 unknown, in_progress, etc.) so the client should reconcile via
-// POST /api/sessions/{id}/agents/check using the launch idempotency key.
+// 502 unknown, 502 uncertain, in_progress, etc.) so the client should reconcile
+// via POST /api/sessions/{id}/agents/check using the launch idempotency key.
 export function isUncertainNewAgentError(code: string | undefined): boolean {
   if (!code) return true
   return !DEFINITE_NEW_AGENT_ERROR_CODES.has(code)
+}
+
+// Reports whether the client should preserve the original idempotency key so
+// retrying Start/Fork replays or checks the prior attempt. Only uncertain
+// outcomes keep the key; definite failures (pre-pane errors like
+// herdr_unavailable / sftp_timeout, confirmed start_failed with closed bool,
+// or gone) discard the key so the next click starts fresh with a new key.
+export function shouldPreserveNewAgentKey(err?: { code?: string; extra?: Record<string, unknown> }): boolean {
+  if (!err || !err.code) return true
+  if (err.code === 'start_failed') {
+    return typeof err.extra?.closed !== 'boolean'
+  }
+  return isUncertainNewAgentError(err.code)
+}
+
+// Builds the POST /api/sessions open payload for a forked tmux session.
+// Normal forks omit session_id so opening does not trigger an extra remote
+// display-message SSH probe; uncertain/reconciled paths include session_id
+// to verify session identity before attaching.
+export function buildForkTmuxOpen(
+  r: { tmux: string; tmux_session_id?: string; tmux_socket?: string },
+  fromCheck = false,
+): { kind: 'tmux'; name: string; session_id?: string; tmux_socket?: string } {
+  return {
+    kind: 'tmux',
+    name: r.tmux,
+    ...(fromCheck && r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
+    ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+  }
+}
+
+export type CodexForkToastKey = 'fork.notRewound' | 'fork.rewoundAlike' | 'fork.leftInTerminal' | 'fork.notNamed'
+
+// Resolves post-fork warning/info toasts for Codex forks. When a rewind to a
+// chosen turn was requested (or the server explicitly returned rewound=false),
+// never claim the copy was rewound unless rewound === true.
+export function resolveCodexForkToasts(opts: {
+  kind: string
+  rewindRequested: boolean
+  rewindAlike?: boolean
+  rewindClear?: boolean
+  rewound?: boolean
+  named?: boolean
+}): { key: CodexForkToastKey; error: boolean }[] {
+  const notRewound = opts.rewound === false || (opts.rewindRequested && opts.rewound !== true)
+  if (notRewound) {
+    return [{ key: 'fork.notRewound', error: true }]
+  }
+  const out: { key: CodexForkToastKey; error: boolean }[] = []
+  if (opts.kind === 'codex' && opts.named === false) {
+    out.push({ key: 'fork.notNamed', error: true })
+  }
+  if (opts.rewindRequested) {
+    if (opts.rewindAlike) out.push({ key: 'fork.rewoundAlike', error: true })
+    else if (!opts.rewindClear) out.push({ key: 'fork.leftInTerminal', error: false })
+  }
+  return out
 }
 
 export interface UncertainNewAgentRef {

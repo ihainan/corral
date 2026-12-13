@@ -36,6 +36,7 @@ import {
   resolveHostAgentKinds,
   resolveNewAgentDraft,
   shouldAutoFetchAgentModels,
+  shouldPreserveNewAgentKey,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   writeRecentDirForHost,
@@ -802,7 +803,7 @@ export function NewAgentDialog({
     else if (err.code === 'no_session') setError(t('fork.noSession'))
     else if (err.code === 'ssh_channels_busy' || err.code === 'herdr_busy') setError(t('newAgent.sshBusy'))
     else if (err.code === 'start_failed') {
-      if (err.extra.closed === true) keyFor.sig = ''
+      if (typeof err.extra.closed === 'boolean') keyFor.sig = ''
       const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
       const why = err.message || t('error.start_failed')
       const suffix =
@@ -814,8 +815,12 @@ export function NewAgentDialog({
       setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
     } else if (err.code === 'busy' || err.code === 'in_progress') {
       setError(t('newAgent.busy'))
-    } else {
+    } else if (err.code === 'gone') {
+      setError(t('newAgent.paneGone'))
+    } else if (err.code === 'unknown' || err.code === 'uncertain') {
       setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+    } else {
+      setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
     }
   }
 
@@ -910,7 +915,9 @@ export function NewAgentDialog({
         return
       }
       if (reconciled.outcome === 'failed') {
-        keyFor.sig = ''
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
         setUncertainRec(null)
         setDupConfirmRec(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, rec.dir)
@@ -1005,7 +1012,7 @@ export function NewAgentDialog({
       }
       const errCode = err instanceof ApiError ? err.code : undefined
       const uncertain = isUncertainNewAgentError(errCode)
-      if (!uncertain && !(err instanceof ApiError && err.code === 'start_failed' && err.extra.closed !== true)) {
+      if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
         keyFor.sig = ''
       }
       if (!uncertain && err instanceof ApiError) {
@@ -1047,7 +1054,7 @@ export function NewAgentDialog({
         return
       }
       if (reconciled.outcome === 'failed') {
-        if (reconciled.error !== 'start_failed' || reconciled.extra?.closed === true) {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
           keyFor.sig = ''
         }
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, useDir)

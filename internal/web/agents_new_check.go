@@ -242,6 +242,203 @@ func (s *Server) confirmHerdrPaneStarted(sess *term.Session, socket, pane, wantT
 	return "", "", false
 }
 
+// verifyCompletedNewAgentRun live-verifies a completed 200 OK launch record
+// against herdr (pane ID, terminal_id, foreground agent kind) or tmux.
+// Returns ("found", payload), ("gone", gonePayload), ("uncertain", nil), or
+// ("not_found", nil) if the recorded response body is unusable.
+func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Session, who string, run *newAgentRun) (string, map[string]any) {
+	var out map[string]any
+	if json.Unmarshal(run.body, &out) != nil || out == nil {
+		return "not_found", nil
+	}
+	if run.isTmux {
+		tmuxName, _ := out["tmux"].(string)
+		tmuxSID, _ := out["tmux_session_id"].(string)
+		tmuxSock, _ := out["tmux_socket"].(string)
+		switch s.checkTmuxSessionLive(ctx, sess, tmuxName, tmuxSID, tmuxSock) {
+		case "gone":
+			s.newAgents.clearUncertainForRun(who, run)
+			res := map[string]any{"tmux": tmuxName}
+			if tmuxSID != "" {
+				res["tmux_session_id"] = tmuxSID
+			}
+			return "gone", res
+		case "found":
+			s.newAgents.clearUncertainForRun(who, run)
+			if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+				out["prompt"] = run.prompt
+			}
+			if run.rewindBack > 0 {
+				if rw, ok := out["rewound"].(bool); !ok || !rw {
+					out["rewound"] = false
+				}
+			}
+			return "found", out
+		default:
+			return "uncertain", nil
+		}
+	}
+	paneID, _ := out["pane"].(string)
+	if paneID == "" {
+		paneID = run.pane
+	}
+	if paneID == "" {
+		return "not_found", nil
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return "uncertain", nil
+	}
+	snap := s.liveSnapshotForNewAgentCheck(ctx, sess, socket)
+	if snap == nil {
+		return "uncertain", nil
+	}
+	ws, _ := out["workspace"].(string)
+	if ws == "" {
+		ws = run.workspace
+	}
+	p, exists := findExactHerdrPaneInSnap(snap, paneID)
+	if !exists || p.AgentStatus == herdr.StatusGone {
+		s.newAgents.clearUncertainForRun(who, run)
+		return "gone", map[string]any{
+			"workspace": ws,
+			"pane":      paneID,
+		}
+	}
+	termOK, termKnown := herdrPaneMatchesTerminal(p, run.termID)
+	if !termKnown {
+		return "uncertain", nil
+	}
+	if !termOK || !herdrPaneMatchesKind(p, run.kind) {
+		s.newAgents.clearUncertainForRun(who, run)
+		return "gone", map[string]any{
+			"workspace": ws,
+			"pane":      paneID,
+		}
+	}
+	s.newAgents.clearUncertainForRun(who, run)
+	s.herdrSocks.poke(sess.ID)
+	if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+		out["prompt"] = run.prompt
+	}
+	if run.rewindBack > 0 {
+		if rw, ok := out["rewound"].(bool); !ok || !rw {
+			out["rewound"] = false
+		}
+	}
+	return "found", out
+}
+
+// replayNewAgentRun handles a repeated POST /api/sessions/{id}/agents with the
+// same idempotency key. For completed 200 OK records, it runs the same live
+// verification as /agents/check before replaying 200, returning 410 gone (and
+// clearing the stale record) if the agent is gone or 502 uncertain if a live
+// snapshot/probe cannot be read.
+func (s *Server) replayNewAgentRun(w http.ResponseWriter, r *http.Request, sess *term.Session, who, runKey string, existing *newAgentRun) {
+	select {
+	case <-existing.done:
+	default:
+		writeError(w, http.StatusConflict, "in_progress", "this agent is still being started")
+		return
+	}
+	if existing.status == http.StatusOK {
+		st, payload := s.verifyCompletedNewAgentRun(r.Context(), sess, who, existing)
+		switch st {
+		case "found":
+			writeJSON(w, http.StatusOK, payload)
+		case "gone", "not_found":
+			s.newAgents.deleteRun(runKey, existing)
+			extra := payload
+			if extra == nil {
+				extra = map[string]any{}
+			}
+			writeErrorExtra(w, http.StatusGone, "gone", "the previously started agent is no longer running", extra)
+		default:
+			extra := map[string]any{}
+			if existing.workspace != "" {
+				extra["workspace"] = existing.workspace
+			}
+			if existing.pane != "" {
+				extra["pane"] = existing.pane
+			}
+			writeErrorExtra(w, http.StatusBadGateway, "uncertain", "cannot verify whether the previously started agent is still running", extra)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(existing.status)
+	_, _ = w.Write(existing.body)
+}
+
+// reconcileCodexForkAfter runs at most one catch-up Codex rename/rewind for a
+// herdr Codex fork that originally returned 502 unknown before codexForkAfter
+// ran, using the exact same herdrRewindPaneOf + codexForkOf + codexForkAfter
+// verification path as a normal fork.
+func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session, socket, pane, agentStatus string, run *newAgentRun) (state string, rewound, named bool) {
+	s.newAgents.mu.Lock()
+	switch run.codexAfterState {
+	case 2:
+		rw, nm := run.rewound, run.named
+		s.newAgents.mu.Unlock()
+		return "done", rw, nm
+	case 1:
+		ch := run.codexAfterCh
+		s.newAgents.mu.Unlock()
+		waitCtx, cancel := context.WithTimeout(ctx, newAgentCheckWait)
+		defer cancel()
+		select {
+		case <-ch:
+			s.newAgents.mu.Lock()
+			rw, nm := run.rewound, run.named
+			s.newAgents.mu.Unlock()
+			return "done", rw, nm
+		case <-waitCtx.Done():
+			return "in_progress", false, false
+		}
+	}
+	run.codexAfterState = 1
+	ch := make(chan struct{})
+	run.codexAfterCh = ch
+	s.newAgents.mu.Unlock()
+
+	var rwDone, nmDone bool
+	defer func() {
+		s.newAgents.mu.Lock()
+		run.rewound = rwDone
+		run.named = nmDone
+		run.codexAfterState = 2
+		close(ch)
+		s.newAgents.mu.Unlock()
+	}()
+
+	// Only attempt catch-up when Codex is idle and we have the source session
+	// UUID so herdrRewindPaneOf/codexForkOf can verify `codex fork <src>`.
+	if run.resume == "" || (agentStatus != "" && agentStatus != herdr.StatusIdle) {
+		return "done", false, false
+	}
+	how := agentStart{
+		resume: run.resume,
+		fork:   true,
+		back:   run.rewindBack,
+		atText: run.rewindAtText,
+		clear:  run.rewindClear,
+	}
+	label := run.label
+	if label == "" {
+		label = agentLabel("", run.dir)
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), newAgentCodexAfterTimeout)
+	defer cancel()
+	hp, found := s.herdrRewindPaneOf(cctx, sess, socket, pane, run.resume)
+	out := map[string]any{}
+	s.codexForkAfter(cctx, out, hp, found, how, label, run.dir)
+	nmDone, _ = out["named"].(bool)
+	if run.rewindBack > 0 {
+		rwDone, _ = out["rewound"].(bool)
+	}
+	return "done", rwDone, nmDone
+}
+
 // POST /api/sessions/{id}/agents/check
 // Reconciles an uncertain new-agent start strictly by its server-recorded
 // idempotency key. Never accepts an arbitrary client-supplied pane or guesses
@@ -291,8 +488,9 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Definite failure recorded for this launch.
-	if run.status >= 400 && run.status < 500 && run.status != http.StatusConflict {
+	// Definite failure recorded for this launch (including pre-pane 5xx errors
+	// like herdr_unavailable or sftp_timeout).
+	if run.definiteFail || (run.status >= 400 && run.status < 500 && run.status != http.StatusConflict) {
 		s.newAgents.clearUncertainForRun(who, run)
 		var errBody struct {
 			Error   string         `json:"error"`
@@ -318,90 +516,19 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 
 	// Completed 200 OK: verify live existence before returning found.
 	if run.status == http.StatusOK {
-		var out map[string]any
-		if json.Unmarshal(run.body, &out) != nil || out == nil {
+		st, payload := s.verifyCompletedNewAgentRun(r.Context(), sess, who, run)
+		switch st {
+		case "found":
+			payload["status"] = "found"
+			writeJSON(w, http.StatusOK, payload)
+		case "gone":
+			payload["status"] = "gone"
+			writeJSON(w, http.StatusOK, payload)
+		case "uncertain":
+			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
+		default:
 			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
-			return
 		}
-		if run.isTmux {
-			tmuxName, _ := out["tmux"].(string)
-			tmuxSID, _ := out["tmux_session_id"].(string)
-			tmuxSock, _ := out["tmux_socket"].(string)
-			switch s.checkTmuxSessionLive(r.Context(), sess, tmuxName, tmuxSID, tmuxSock) {
-			case "gone":
-				s.newAgents.clearUncertainForRun(who, run)
-				res := map[string]any{"status": "gone", "tmux": tmuxName}
-				if tmuxSID != "" {
-					res["tmux_session_id"] = tmuxSID
-				}
-				writeJSON(w, http.StatusOK, res)
-				return
-			case "found":
-				s.newAgents.clearUncertainForRun(who, run)
-				if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
-					out["prompt"] = run.prompt
-				}
-				out["status"] = "found"
-				writeJSON(w, http.StatusOK, out)
-				return
-			default:
-				writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
-				return
-			}
-		}
-		paneID, _ := out["pane"].(string)
-		if paneID == "" {
-			paneID = run.pane
-		}
-		if paneID == "" {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
-			return
-		}
-		socket := s.herdrSocks.get(sess.ID)
-		if socket == "" {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
-			return
-		}
-		snap := s.liveSnapshotForNewAgentCheck(r.Context(), sess, socket)
-		if snap == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
-			return
-		}
-		ws, _ := out["workspace"].(string)
-		if ws == "" {
-			ws = run.workspace
-		}
-		p, exists := findExactHerdrPaneInSnap(snap, paneID)
-		if !exists || p.AgentStatus == herdr.StatusGone {
-			s.newAgents.clearUncertainForRun(who, run)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"status":    "gone",
-				"workspace": ws,
-				"pane":      paneID,
-			})
-			return
-		}
-		termOK, termKnown := herdrPaneMatchesTerminal(p, run.termID)
-		if !termKnown {
-			writeJSON(w, http.StatusOK, map[string]any{"status": "uncertain"})
-			return
-		}
-		if !termOK || !herdrPaneMatchesKind(p, run.kind) {
-			s.newAgents.clearUncertainForRun(who, run)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"status":    "gone",
-				"workspace": ws,
-				"pane":      paneID,
-			})
-			return
-		}
-		s.newAgents.clearUncertainForRun(who, run)
-		s.herdrSocks.poke(sess.ID)
-		if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
-			out["prompt"] = run.prompt
-		}
-		out["status"] = "found"
-		writeJSON(w, http.StatusOK, out)
 		return
 	}
 
@@ -450,8 +577,6 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "not_found"})
 		return
 	}
-	s.newAgents.clearUncertainForRun(who, run)
-	s.herdrSocks.poke(sess.ID)
 	ws := p.WorkspaceID
 	if ws == "" {
 		ws = run.workspace
@@ -461,6 +586,19 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		"workspace": ws,
 		"pane":      p.ID,
 	}
+	if run.codexFork && !run.isTmux {
+		st, rewound, named := s.reconcileCodexForkAfter(r.Context(), sess, socket, p.ID, p.AgentStatus, run)
+		if st == "in_progress" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "in_progress"})
+			return
+		}
+		res["named"] = named
+		if run.rewindBack > 0 {
+			res["rewound"] = rewound
+		}
+	}
+	s.newAgents.clearUncertainForRun(who, run)
+	s.herdrSocks.poke(sess.ID)
 	if run.wtPath != "" {
 		res["worktree_path"] = run.wtPath
 	}

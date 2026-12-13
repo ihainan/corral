@@ -4,11 +4,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/herdr"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -1035,4 +1038,591 @@ func TestNewAgentsConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestAPICheckNewAgentReview3Fixes(t *testing.T) {
+	origStep := newAgentConfirmStep
+	origRewindStep := codexRewindStep
+	origPaneStep := herdrRewindPaneStep
+	origDirStat := newAgentDirStatLimit
+	newAgentConfirmStep = 15 * time.Millisecond
+	codexRewindStep = 10 * time.Millisecond
+	herdrRewindPaneStep = 15 * time.Millisecond
+	t.Cleanup(func() {
+		newAgentConfirmStep = origStep
+		codexRewindStep = origRewindStep
+		herdrRewindPaneStep = origPaneStep
+		newAgentDirStatLimit = origDirStat
+	})
+
+	t.Run("pre-pane herdr_unavailable 502 is definite failure: no guard and immediate retry with new key succeeds", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				hd.setSnapshot(nil, []any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+				})
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		// Simulate herdr unreachable before workspace.create (502 herdr_unavailable).
+		h.srv.herdrSocks.set(sessID, filepath.Join(t.TempDir(), "missing.sock"))
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-fail-0001",
+		})
+		mustStatus(t, r1, http.StatusBadGateway, "unreachable herdr returns 502")
+		if r1.json()["error"] != "herdr_unavailable" {
+			t.Fatalf("got error=%v, want herdr_unavailable", r1.json()["error"])
+		}
+
+		// /agents/check on that key reports definite failed (not not_found/uncertain).
+		chk := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "prepane-fail-0001",
+		})
+		mustStatus(t, chk, http.StatusOK, "check pre-pane fail")
+		if chk.json()["status"] != "failed" || chk.json()["error"] != "herdr_unavailable" {
+			t.Fatalf("got %+v, want status=failed error=herdr_unavailable", chk.json())
+		}
+
+		// Restore herdr and retry with a fresh key (no confirm_duplicate): must succeed without 409 recent_uncertain.
+		h.srv.herdrSocks.set(sessID, hd.path)
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-retry-0002",
+		})
+		mustStatus(t, r2, http.StatusOK, "retry with new key succeeds immediately")
+		if r2.json()["pane"] != "w9:p1" {
+			t.Fatalf("got %+v, want pane=w9:p1", r2.json())
+		}
+	})
+
+	t.Run("replaying cached 200 verifies live herdr pane: alive replays 200, snapshot error returns uncertain, closed returns gone and clears record", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		var startCalls atomic.Int32
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				startCalls.Add(1)
+				hd.setSnapshot(nil, []any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+				})
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		// Initial launch succeeds (200 OK).
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "replay-live-0001",
+		})
+		mustStatus(t, r1, http.StatusOK, "initial launch 200")
+		if startCalls.Load() != 1 {
+			t.Fatalf("startCalls=%d, want 1", startCalls.Load())
+		}
+
+		// 1. Replay same key while pane/terminal/agent still live -> replays 200 without starting a second agent.
+		rAlive := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "replay-live-0001",
+		})
+		mustStatus(t, rAlive, http.StatusOK, "replay while live returns 200")
+		if rAlive.json()["pane"] != "w9:p1" || startCalls.Load() != 1 {
+			t.Fatalf("got %+v startCalls=%d, want pane=w9:p1 startCalls=1", rAlive.json(), startCalls.Load())
+		}
+
+		// 2. Replay same key when live snapshot fails -> 502 uncertain (record kept, no second start).
+		hd.mu.Lock()
+		hd.failSnapshot = true
+		hd.mu.Unlock()
+		rUnc := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "replay-live-0001",
+		})
+		mustStatus(t, rUnc, http.StatusBadGateway, "replay with failed live snapshot returns 502")
+		if rUnc.json()["error"] != "uncertain" || startCalls.Load() != 1 {
+			t.Fatalf("got %+v startCalls=%d, want error=uncertain startCalls=1", rUnc.json(), startCalls.Load())
+		}
+
+		// 3. Pane replaced by different terminal_id -> replay returns 410 gone and deletes cached record.
+		hd.mu.Lock()
+		hd.failSnapshot = false
+		hd.mu.Unlock()
+		hd.setSnapshot(nil, []any{
+			map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t99", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+		})
+		rGone := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "replay-live-0001",
+		})
+		mustStatus(t, rGone, http.StatusGone, "replay after terminal_id changed returns 410 gone")
+		if rGone.json()["error"] != "gone" {
+			t.Fatalf("got %+v, want error=gone", rGone.json())
+		}
+		if startCalls.Load() != 1 {
+			t.Fatalf("must not launch a second agent when returning gone, startCalls=%d", startCalls.Load())
+		}
+
+		// Cached record must have been deleted: /agents/check now returns not_found.
+		chkAfterGone := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "replay-live-0001",
+		})
+		mustStatus(t, chkAfterGone, http.StatusOK, "check after gone cleared record")
+		if chkAfterGone.json()["status"] != "not_found" {
+			t.Fatalf("expected cached record cleared after replay gone, got %+v", chkAfterGone.json())
+		}
+	})
+
+	t.Run("replaying cached 200 tmux verifies live session: alive 200, error uncertain, missing 410 gone", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		projDir := t.TempDir()
+
+		tmuxState := "alive"
+		var startCalls atomic.Int32
+		srv := h.sshServer(projDir)
+		resolveCmd := tmuxResolveSessionByIDCommandWithSocket("$8", "")
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "new-session -d -P") {
+				startCalls.Add(1)
+				return sshExecReply("session $8\npane %12 4322\nstarted\n", 0)
+			}
+			if cmd == resolveCmd {
+				switch tmuxState {
+				case "alive":
+					return sshExecReply("$8 999 /tmp/tmux-1000/default\nproj-abcde\n", 0)
+				case "gone":
+					return sshExecReply("missing\n", 11)
+				case "error":
+					return sshExecReply("no_tmux\n", 13)
+				}
+			}
+			return nil
+		})
+		hostResp := adm.do("POST", "/api/hosts", map[string]any{
+			"name": "tmux-replay-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux",
+		})
+		mustStatus(t, hostResp, 201, "create tmux host")
+		sessResp := adm.do("POST", "/api/sessions", map[string]any{"host_id": int64(hostResp.json()["id"].(float64))})
+		mustStatus(t, sessResp, 201, "open tmux session")
+		sessID := sessResp.json()["id"].(string)
+
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "tmux-replay-key-0001",
+		})
+		mustStatus(t, r1, http.StatusOK, "tmux launch ok")
+
+		// Alive -> replays 200 without re-running new-session.
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "tmux-replay-key-0001",
+		})
+		mustStatus(t, r2, http.StatusOK, "tmux replay alive")
+		if startCalls.Load() != 1 {
+			t.Fatalf("startCalls=%d, want 1", startCalls.Load())
+		}
+
+		// Probe error -> 502 uncertain.
+		tmuxState = "error"
+		r3 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "tmux-replay-key-0001",
+		})
+		mustStatus(t, r3, http.StatusBadGateway, "tmux replay uncertain")
+		if r3.json()["error"] != "uncertain" {
+			t.Fatalf("got %+v, want error=uncertain", r3.json())
+		}
+
+		// Missing -> 410 gone and record cleared.
+		tmuxState = "gone"
+		r4 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "tmux-replay-key-0001",
+		})
+		mustStatus(t, r4, http.StatusGone, "tmux replay gone")
+		if r4.json()["error"] != "gone" {
+			t.Fatalf("got %+v, want error=gone", r4.json())
+		}
+		chk := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "tmux-replay-key-0001",
+		})
+		if chk.json()["status"] != "not_found" {
+			t.Fatalf("expected cleared record after tmux replay gone, got %+v", chk.json())
+		}
+	})
+
+	t.Run("codex fork-at-turn reconciled via /agents/check reports rewound=false when unsafe and safely catches up when verifiable", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		rootDir := t.TempDir()
+		projDir := filepath.Join(rootDir, "work")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sid := "11111111-2222-4333-8444-555555555577"
+		logDir := filepath.Join(rootDir, ".codex", "sessions", "2026", "12", "13")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(logDir, "rollout-2026-12-13T00-00-00-"+sid+".jsonl")
+		metaLine := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":"` + projDir + `"}}` + "\n"
+		if err := os.WriteFile(logPath, []byte(metaLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ansi := regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+		emptyBytes, err := os.ReadFile("testdata/codex-shapes/default.empty.ansi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		draftBytes, err := os.ReadFile("testdata/codex-shapes/default.draft.ansi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyScreen := ansi.ReplaceAllString(string(emptyBytes), "")
+		draftBase := ansi.ReplaceAllString(string(draftBytes), "")
+
+		var (
+			codexForkCmdOK atomic.Bool
+			sendCount      atomic.Int32
+			stageMu        sync.Mutex
+			screenText     = emptyScreen
+			paneTitle      = "work"
+			renameTarget   string
+			escCount       int
+		)
+
+		sessID := herdrExecEnv(t, h, adm, hd, rootDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, sid) && strings.Contains(cmd, "find ") {
+				return sshExecReply(logPath+"\n", 0)
+			}
+			if strings.Contains(cmd, "herdr agent start") {
+				// Return timeout before codexForkAfter runs; pane still shell initially.
+				hd.setSnapshot([]any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "", "cwd": projDir},
+				}, nil)
+				return sshExecReply(`{"error":{"code":"timeout","message":"timed out waiting for codex"}}`+"\n", 1)
+			}
+			if strings.Contains(cmd, "exec python3 -I -c") && strings.Contains(cmd, "HERDR_SOCKET_PATH") {
+				// codexPanesCommand response (17 \x1f-separated fields).
+				rec := strings.Join([]string{
+					"w9:p1", "4321", "98765", "1700000000", projDir, "", "", "", "", "", "1", "1", "", "0", "", "0", "\x02",
+				}, "\x1f")
+				return sshExecReply(rec+"\x00", 0)
+			}
+			if strings.Contains(cmd, "awk -v want=fork") {
+				if codexForkCmdOK.Load() {
+					return sshExecReply(sid+"\n", 0)
+				}
+				return sshExecReply("\n", 0)
+			}
+			if strings.Contains(cmd, "herdr pane send-text") || strings.Contains(cmd, "herdr pane send-keys") {
+				sendCount.Add(1)
+				stageMu.Lock()
+				switch {
+				case strings.Contains(cmd, "herdr pane send-text"):
+					// Extract the "/rename <name>" argument from the single-quoted command.
+					if idx := strings.Index(cmd, "/rename "); idx >= 0 {
+						rest := cmd[idx:]
+						if end := strings.IndexByte(rest, '\''); end > 0 {
+							typed := rest[:end]
+							renameTarget = strings.TrimPrefix(typed, "/rename ")
+							screenText = strings.Replace(draftBase, "half typed draft", typed, 1)
+						}
+					}
+				case strings.Contains(cmd, "herdr pane send-keys") && strings.Contains(cmd, "'enter'"):
+					if renameTarget != "" && paneTitle == "work" {
+						paneTitle = renameTarget + " | work"
+						screenText = emptyScreen
+					} else {
+						screenText = strings.Replace(draftBase, "half typed draft", "fix the broken check", 1)
+					}
+				case strings.Contains(cmd, "herdr pane send-keys") && strings.Contains(cmd, "'esc'"):
+					escCount++
+					if escCount == 1 {
+						screenText = emptyScreen + "\nesc again to edit previous message\n"
+					} else {
+						screenText = "Browsing transcript\n" + emptyScreen
+					}
+				case strings.Contains(cmd, "herdr pane send-keys") && strings.Contains(cmd, "'left'"):
+					screenText = "Browsing transcript\n" + emptyScreen
+				case strings.Contains(cmd, "herdr pane send-keys") && strings.Contains(cmd, "'ctrl+c'"):
+					screenText = emptyScreen
+				}
+				curScreen := screenText
+				curTitle := paneTitle
+				stageMu.Unlock()
+				hd.setScreen(curScreen)
+				hd.setSnapshot(
+					[]any{map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "terminal_title_stripped": curTitle, "agent": "codex", "agent_status": "idle", "cwd": projDir}},
+					[]any{map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "terminal_title_stripped": curTitle, "agent": "codex", "agent_status": "idle", "cwd": projDir}},
+				)
+				return sshExecReply("ok\n", 0)
+			}
+			return nil
+		})
+
+		// Subcase A: Codex fork-at-turn times out -> later pane appears as working (not safe to send keys) -> rewound: false.
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":     projDir,
+			"kind":    "codex",
+			"label":   "branch-a",
+			"resume":  sid,
+			"fork":    true,
+			"back":    2,
+			"at_text": "fix the broken check",
+			"clear":   true,
+			"key":     "codex-fork-unsafe-01",
+		})
+		mustStatus(t, r1, http.StatusBadGateway, "codex fork timeout returns 502 unknown")
+
+		hd.setSnapshot(nil, []any{
+			map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": herdr.StatusWorking, "cwd": projDir},
+		})
+		chkA := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "codex-fork-unsafe-01",
+		})
+		mustStatus(t, chkA, http.StatusOK, "check unsafe working codex")
+		bodyA := chkA.json()
+		if bodyA["status"] != "found" || bodyA["rewound"] != false {
+			t.Fatalf("working codex must report status=found rewound=false, got %+v", bodyA)
+		}
+		if sendCount.Load() != 0 {
+			t.Fatalf("must not send keys to working codex, sendCount=%d", sendCount.Load())
+		}
+
+		// Subcase B: Codex fork-at-turn times out -> later pane appears idle with matching `codex fork <sid>` -> catch-up succeeds!
+		codexForkCmdOK.Store(true)
+		hd.setScreen(emptyScreen)
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":     projDir,
+			"kind":    "codex",
+			"label":   "branch-b",
+			"resume":  sid,
+			"fork":    true,
+			"back":    2,
+			"at_text": "fix the broken check",
+			"clear":   true,
+			"key":     "codex-fork-catchup-02",
+		})
+		mustStatus(t, r2, http.StatusBadGateway, "second codex fork timeout returns 502 unknown")
+
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "terminal_title_stripped": "work", "agent": "codex", "agent_status": herdr.StatusIdle, "cwd": projDir}},
+			[]any{map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "terminal_title_stripped": "work", "agent": "codex", "agent_status": herdr.StatusIdle, "cwd": projDir}},
+		)
+		chkB1 := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "codex-fork-catchup-02",
+		})
+		mustStatus(t, chkB1, http.StatusOK, "catch-up check succeeds")
+		bodyB1 := chkB1.json()
+		if bodyB1["status"] != "found" || bodyB1["rewound"] != true || bodyB1["named"] != true {
+			t.Fatalf("safe catch-up must return status=found rewound=true named=true, got %+v", bodyB1)
+		}
+		afterFirst := sendCount.Load()
+		if afterFirst == 0 {
+			t.Fatal("expected catch-up rewind/rename to send gated keys")
+		}
+
+		// Repeating /agents/check must not send keys again and must still report rewound=true.
+		chkB2 := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "codex-fork-catchup-02",
+		})
+		mustStatus(t, chkB2, http.StatusOK, "second check after catch-up")
+		if chkB2.json()["rewound"] != true || sendCount.Load() != afterFirst {
+			t.Fatalf("second check must reuse result without re-sending keys: body=%+v sends=%d vs %d", chkB2.json(), sendCount.Load(), afterFirst)
+		}
+	})
+
+	t.Run("confirm_duplicate SFTP timeout 5xx and pane-less 502 do not overwrite existing guard record", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		var hangSFTP atomic.Bool
+		srv := h.sshServer(projDir)
+		srv.HandleChannel(func(nc ssh.NewChannel) bool {
+			if nc.ChannelType() != "session" || !hangSFTP.Load() {
+				return false
+			}
+			ch, reqs, err := nc.Accept()
+			if err != nil {
+				return true
+			}
+			go func() {
+				defer ch.Close()
+				for r := range reqs {
+					if r.Type == "subsystem" && strings.Contains(string(r.Payload), "sftp") {
+						if r.WantReply {
+							_ = r.Reply(true, nil)
+						}
+						// Answer SSH_FXP_INIT with SSH_FXP_VERSION (v3) so sftplite.New
+						// succeeds immediately, then hold open without answering Stat
+						// so withSFTP hits errFileTimeout (504 sftp_timeout).
+						buf := make([]byte, 256)
+						if _, err := ch.Read(buf); err == nil {
+							_, _ = ch.Write([]byte{0, 0, 0, 5, 2, 0, 0, 0, 3})
+						}
+						for {
+							if _, err := ch.Read(buf); err != nil {
+								return
+							}
+						}
+					}
+					if r.WantReply {
+						_ = r.Reply(false, nil)
+					}
+				}
+			}()
+			return true
+		})
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			if cmd == herdr.KeysCommand {
+				return noHerdrConfig
+			}
+			if cmd == herdr.DiscoverCommand {
+				return func(ch ssh.Channel) {
+					b := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + hd.path + `"}]}`
+					_, _ = ch.Write([]byte(b))
+					_ = ch.CloseWrite()
+					time.Sleep(30 * time.Millisecond)
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			}
+			if strings.Contains(cmd, "herdr agent start") {
+				return sshExecReply(`{"error":{"code":"timeout","message":"timed out"}}`+"\n", 1)
+			}
+			return nil
+		})
+		hostResp := adm.do("POST", "/api/hosts", map[string]any{
+			"name": "sftp-guard-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "herdr",
+		})
+		mustStatus(t, hostResp, 201, "create host")
+		sessResp := adm.do("POST", "/api/sessions", map[string]any{"host_id": int64(hostResp.json()["id"].(float64))})
+		mustStatus(t, sessResp, 201, "open herdr session")
+		sessID := sessResp.json()["id"].(string)
+		eventually(t, "herdr discovered", func() bool { return h.srv.herdrSocks.get(sessID) == hd.path })
+
+		// 1. Launch A creates w9:p1/t9 and ends 502 unknown -> guard = {key: A, pane: w9:p1}.
+		hd.mu.Lock()
+		hd.createWSID, hd.createPaneID, hd.createTermID = "w9", "w9:p1", "t9"
+		hd.mu.Unlock()
+		hd.setSnapshot([]any{
+			map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "", "cwd": projDir},
+		}, nil)
+		rA := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "sftp-guard-aaaa-0001",
+		})
+		mustStatus(t, rA, http.StatusBadGateway, "launch A uncertain")
+
+		// 2. Launch B with confirm_duplicate hits SFTP timeout (504 sftp_timeout) during dir check.
+		h.srv.files.shutdown()
+		newAgentDirStatLimit = 120 * time.Millisecond
+		hangSFTP.Store(true)
+		rB := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":               projDir,
+			"kind":              "codex",
+			"key":               "sftp-guard-sftp-0002",
+			"confirm_duplicate": true,
+		})
+		hangSFTP.Store(false)
+		h.srv.files.shutdown()
+		newAgentDirStatLimit = origDirStat
+		mustStatus(t, rB, http.StatusGatewayTimeout, "SFTP timeout returns 504")
+		if rB.json()["error"] != "sftp_timeout" {
+			t.Fatalf("got %+v, want sftp_timeout", rB.json())
+		}
+
+		// Guard MUST STILL be launch A with pane w9:p1 (not overwritten by pane-less B!).
+		rProbe1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "sftp-guard-probe-0003",
+		})
+		mustStatus(t, rProbe1, http.StatusConflict, "guard A preserved after SFTP timeout 504")
+		extra1, _ := rProbe1.json()["extra"].(map[string]any)
+		if extra1["key"] != "sftp-guard-aaaa-0001" || extra1["pane"] != "w9:p1" {
+			t.Fatalf("guard A overwritten after SFTP timeout! got extra=%+v", extra1)
+		}
+
+		// 3. Launch C with confirm_duplicate drops workspace.create (502 unknown, no pane).
+		hd.mu.Lock()
+		hd.dropCreate = true
+		hd.mu.Unlock()
+		rC := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":               projDir,
+			"kind":              "codex",
+			"key":               "sftp-guard-drop-0004",
+			"confirm_duplicate": true,
+		})
+		hd.mu.Lock()
+		hd.dropCreate = false
+		hd.mu.Unlock()
+		mustStatus(t, rC, http.StatusBadGateway, "dropped workspace.create returns 502 unknown")
+
+		// Guard MUST STILL be launch A with pane w9:p1!
+		rProbe2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "sftp-guard-probe-0005",
+		})
+		mustStatus(t, rProbe2, http.StatusConflict, "guard A preserved after pane-less 502")
+		extra2, _ := rProbe2.json()["extra"].(map[string]any)
+		if extra2["key"] != "sftp-guard-aaaa-0001" || extra2["pane"] != "w9:p1" {
+			t.Fatalf("guard A overwritten after pane-less 502! got extra=%+v", extra2)
+		}
+
+		// 4. Launch D with confirm_duplicate DOES create w10:p1/t10 and ends 502 unknown -> NOW replaces guard with D.
+		hd.mu.Lock()
+		hd.createWSID, hd.createPaneID, hd.createTermID = "w10", "w10:p1", "t10"
+		hd.mu.Unlock()
+		hd.setSnapshot([]any{
+			map[string]any{"pane_id": "w10:p1", "workspace_id": "w10", "terminal_id": "t10", "agent": "", "cwd": projDir},
+		}, nil)
+		rD := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":               projDir,
+			"kind":              "codex",
+			"key":               "sftp-guard-dddd-0006",
+			"confirm_duplicate": true,
+		})
+		mustStatus(t, rD, http.StatusBadGateway, "launch D with pane returns 502 unknown")
+
+		rProbe3 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "sftp-guard-probe-0007",
+		})
+		mustStatus(t, rProbe3, http.StatusConflict, "guard updated once new launch has a pane")
+		extra3, _ := rProbe3.json()["extra"].(map[string]any)
+		if extra3["key"] != "sftp-guard-dddd-0006" || extra3["pane"] != "w10:p1" {
+			t.Fatalf("expected guard D with pane w10:p1, got extra=%+v", extra3)
+		}
+	})
 }

@@ -9,9 +9,12 @@ const { outputText: policyJs } = ts.transpileModule(policySrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
 const {
+  buildForkTmuxOpen,
   isUncertainNewAgentError,
   reconcileUncertainNewAgent,
+  resolveCodexForkToasts,
   resolveNewAgentDraft,
+  shouldPreserveNewAgentKey,
 } = await import(`data:text/javascript;base64,${Buffer.from(policyJs).toString('base64')}`)
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
@@ -21,12 +24,85 @@ const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsCha
 const storageSrc = readFileSync(fileURLToPath(new URL('../src/storage.ts', import.meta.url)), 'utf8')
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 
-// 1. Error classification: uncertain vs definite (including server-side recent_uncertain)
-for (const code of ['network', 'aborted', 'unknown', 'in_progress', 'server', 'bad_gateway', 'gateway_timeout', 'timeout', 'herdr_unavailable', undefined]) {
+// 1. Error classification: uncertain vs definite (including pre-pane 5xx, gone, recent_uncertain)
+for (const code of ['network', 'aborted', 'unknown', 'uncertain', 'in_progress', 'internal', 'server', 'bad_gateway', 'gateway_timeout', 'timeout', undefined]) {
   assert.equal(isUncertainNewAgentError(code), true, `code ${String(code)} must be treated as uncertain`)
 }
-for (const code of ['bad_folder', 'sftp_unavailable', 'invalid_model', 'read_only_agent', 'no_session', 'ssh_channels_busy', 'herdr_busy', 'start_failed', 'busy', 'recent_uncertain', 'bad_request']) {
+for (const code of [
+  'bad_folder',
+  'not_a_folder',
+  'file_not_found',
+  'permission_denied',
+  'sftp_unavailable',
+  'sftp_timeout',
+  'sftp_failed',
+  'herdr_unavailable',
+  'invalid_model',
+  'read_only_agent',
+  'no_session',
+  'bad_message',
+  'ssh_channels_busy',
+  'herdr_busy',
+  'start_failed',
+  'busy',
+  'recent_uncertain',
+  'gone',
+  'bad_request',
+]) {
   assert.equal(isUncertainNewAgentError(code), false, `code ${code} must be treated as definite failure`)
+}
+
+// 1b. Idempotency key preservation: only uncertain outcomes keep the key; definite failures discard it
+assert.equal(shouldPreserveNewAgentKey({ code: 'unknown' }), true, 'unknown keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'uncertain' }), true, 'uncertain keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'network' }), true, 'network keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'internal' }), true, 'proxy 5xx keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'in_progress' }), true, 'in_progress keeps key')
+assert.equal(shouldPreserveNewAgentKey(undefined), true, 'undefined error keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: {} }), true, 'tmux start_failed without closed bool keeps key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'herdr_unavailable' }), false, 'pre-pane 502 herdr_unavailable discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'sftp_timeout' }), false, 'pre-pane 504 sftp_timeout discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'sftp_failed' }), false, 'pre-pane 502 sftp_failed discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'gone' }), false, '410 gone discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: true } }), false, 'start_failed closed=true discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: false } }), false, 'start_failed closed=false (confirmed not running) discards key')
+assert.equal(shouldPreserveNewAgentKey({ code: 'bad_folder' }), false, 'bad_folder discards key')
+
+// 1c. Tmux fork open payload: normal fork omits session_id (no extra display-message SSH probe);
+//     reconciled/uncertain path includes session_id for verification.
+{
+  const normalOpen = buildForkTmuxOpen({ tmux: 'proj-abcde', tmux_session_id: '$7', tmux_socket: '' }, false)
+  assert.equal(normalOpen.kind, 'tmux')
+  assert.equal(normalOpen.name, 'proj-abcde')
+  assert.equal('session_id' in normalOpen, false, 'normal tmux fork must omit session_id so it does not trigger display-message probe')
+  assert.equal(normalOpen.tmux_socket, '')
+
+  const checkedOpen = buildForkTmuxOpen({ tmux: 'proj-abcde', tmux_session_id: '$7', tmux_socket: 'sockA' }, true)
+  assert.equal(checkedOpen.kind, 'tmux')
+  assert.equal(checkedOpen.name, 'proj-abcde')
+  assert.equal(checkedOpen.session_id, '$7', 'reconciled tmux fork must pass session_id for verification')
+  assert.equal(checkedOpen.tmux_socket, 'sockA')
+}
+
+// 1d. Codex fork-at-turn toast policy: never claim rewound when rewound is false or omitted.
+{
+  const t1 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: true, rewindClear: false, rewound: false, named: false })
+  assert.deepEqual(t1, [{ key: 'fork.notRewound', error: true }], 'rewound=false must warn notRewound and never claim rewoundAlike/leftInTerminal')
+
+  const t2 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: true, rewindClear: false, rewound: undefined })
+  assert.deepEqual(t2, [{ key: 'fork.notRewound', error: true }], 'omitted rewound when rewind was requested must fail closed to notRewound')
+
+  const t3 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: false, rewound: false })
+  assert.deepEqual(t3, [{ key: 'fork.notRewound', error: true }], 'explicit server rewound=false always warns even on dup-check')
+
+  const t4 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: true, rewindClear: true, rewound: true, named: true })
+  assert.deepEqual(t4, [{ key: 'fork.rewoundAlike', error: true }], 'confirmed rewound=true with alike shows rewoundAlike')
+
+  const t5 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: false, rewindClear: false, rewound: true, named: true })
+  assert.deepEqual(t5, [{ key: 'fork.leftInTerminal', error: false }], 'confirmed rewound=true with !clear shows leftInTerminal')
+
+  const t6 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: false, rewindClear: true, rewound: true, named: true })
+  assert.deepEqual(t6, [], 'confirmed clean rewind shows no warning toast')
 }
 
 // 2. Reconciliation: slow response (in_progress -> found) jumps straight to new pane
@@ -221,7 +297,15 @@ assert.match(agentOpsSrc, /\/api\/sessions\/\$\{.*\}\/agents\/check/, 'ForkDialo
 assert.match(agentOpsSrc, /newAgent\.checkAgain/, 'ForkDialog must offer Check again')
 assert.match(agentOpsSrc, /newAgent\.viewList/, 'ForkDialog must offer View agent list')
 assert.match(agentOpsSrc, /newAgent\.startAnyway/, 'ForkDialog must offer Start anyway')
+assert.match(agentOpsSrc, /buildForkTmuxOpen\(/, 'ForkDialog must use buildForkTmuxOpen so normal tmux forks omit session_id')
+assert.match(agentOpsSrc, /shouldPreserveNewAgentKey\(/, 'ForkDialog must use shouldPreserveNewAgentKey to discard keys on definite failure')
+assert.match(agentOpsSrc, /err\.code === 'gone'/, 'ForkDialog must handle 410 gone on replayed 200')
+assert.match(dialogSrc, /shouldPreserveNewAgentKey\(/, 'NewAgentDialog must use shouldPreserveNewAgentKey to discard keys on definite failure')
+assert.match(dialogSrc, /err\.code === 'gone'/, 'NewAgentDialog must handle 410 gone on replayed 200')
 assert.match(agentsChatSrc, /<ForkDialog[\s\S]*?onViewList=/, 'AgentsChat must pass onViewList to ForkDialog for phone/tablet/desktop')
+assert.match(agentsChatSrc, /resolveCodexForkToasts\(/, 'AgentsChat must use resolveCodexForkToasts for Codex rewind warnings')
+assert.match(i18nSrc, /'fork\.notRewound':\s*'[^']*没有回退到所选那一轮[^']*仍含后面的轮次[^']*重新分叉/, 'zh-CN fork.notRewound must clearly warn later turns remain and suggest re-forking')
+assert.match(i18nSrc, /'fork\.notRewound':\s*'[^']*not rewound to the selected turn[^']*later turns[^']*fork again/, 'en fork.notRewound must clearly warn later turns remain and suggest re-forking')
 
 // 8. Bilingual i18n keys, list action, duplicate warning, and narrow-screen wrap CSS
 for (const key of [

@@ -156,7 +156,7 @@ import {
   type SplitDirection,
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
-import { findArrivingEntry, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
 import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -7461,14 +7461,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             originFocusedKey: f.key,
             originOnPhoneList: false,
           })
-          // (A Codex's copy is told by its name: one not given it may not be shown here.)
-          if (f.kind === 'codex' && named === false && rewound !== false) toast(t('fork.notNamed'), true)
           // (As counted when it was sent, not when the dialog opened — review fork5-3.)
           const sent = rw ?? f.rewind
-          if (sent) {
-            if (rewound === false) toast(t('fork.notRewound'), true)
-            else if (sent.alike) toast(t('fork.rewoundAlike'), true)
-            else if (!sent.clear) toast(t('fork.leftInTerminal'))
+          for (const notice of resolveCodexForkToasts({
+            kind: f.kind,
+            rewindRequested: !!sent,
+            rewindAlike: sent?.alike,
+            rewindClear: sent?.clear,
+            rewound,
+            named,
+          })) {
+            toast(t(notice.key), notice.error)
           }
         }}
         onViewList={() => {
