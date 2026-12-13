@@ -83,6 +83,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
 			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
 				sem:                sem,
+				screenText:         string(shown),
 				instanceID:         match.ID,
 				instanceStatus:     match.Status,
 				toolName:           match.ToolName,

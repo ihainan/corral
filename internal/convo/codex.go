@@ -536,6 +536,9 @@ func (c *Codex) Prepend(other Parser) {
 	if c.meta.Branch == "" {
 		c.meta.Branch = o.meta.Branch
 	}
+	if c.meta.Version == "" {
+		c.meta.Version = o.meta.Version
+	}
 	if !c.ctxSaid {
 		c.meta.Context, c.ctxSaid = o.meta.Context, o.ctxSaid
 	}
@@ -760,6 +763,7 @@ type codexPayload struct {
 		Branch string `json:"branch"`
 	} `json:"git"`
 	ForkedFrom string `json:"forked_from_id"` // (session_meta: a copy's, "codex fork" — its log has only what came after)
+	CLIVersion string `json:"cli_version"`    // (session_meta: Codex CLI version, e.g. "0.172.0")
 	TurnID     string `json:"turn_id"`        // (item_completed: an imported turn's is "external-import-turn-<n>")
 	// compacted; user_message and error (older Codex)
 	Message string `json:"message"`
@@ -796,6 +800,9 @@ func (c *Codex) line(b []byte) {
 	case "session_meta":
 		if p.Git != nil && p.Git.Branch != "" {
 			c.meta.Branch = clip(p.Git.Branch, maxMeta)
+		}
+		if v := strings.TrimSpace(p.CLIVersion); v != "" {
+			c.meta.Version = clip(v, maxMeta)
 		}
 		if p.ForkedFrom != "" {
 			c.meta.Forked = true

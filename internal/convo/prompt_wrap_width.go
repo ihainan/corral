@@ -49,6 +49,18 @@ func wrapRuneWidth(r rune) int {
 	return 1
 }
 
+// RuneDisplayWidth returns the terminal cell width (0, 1, or 2) of r.
+func RuneDisplayWidth(r rune) int { return wrapRuneWidth(r) }
+
+// StringDisplayWidth returns the sum of terminal cell widths for all runes in s.
+func StringDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += wrapRuneWidth(r)
+	}
+	return w
+}
+
 // wrapZeroWidthRanges lists all non-Latin-1 codepoints with column width 0 in
 // Bun visibleCodepointWidth (combining marks Mn/Me, format controls Cf, Hangul
 // Jamo medial/trailing vowels, Default_Ignorable_Code_Point, Indic zero-width

@@ -2531,6 +2531,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	defer cancelStep()
 	untrack := s.trackPending(currentUser(r).ID, &liveSocket{loginHash: loginHash(r), hostID: sess.HostID, cancel: cancel})
 	defer untrack()
+	replyRW := newReplyRefusalWriter(w)
+	w = replyRW
 	refAgent := ""
 	if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
 		refAgent = hp.Agent
@@ -2540,24 +2542,57 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	} else if s.isAgyHerdrPane(sess.ID, pane) && refAgent == "" {
 		refAgent = "agy"
 	}
-	recordRefusal := func(stage, reason string, keysSent int, rawScreen []byte) {
-		region, pstruct := promptRegionOnlyFromScreen(rawScreen)
-		s.recordReplyRefusal(ReplyRefusalRecord{
-			HostID:       sess.HostID,
-			HostName:     sess.HostName,
-			Pane:         pane,
-			Agent:        refAgent,
-			GateType:     "herdr",
-			Stage:        stage,
-			Reason:       reason,
-			KeysSent:     keysSent,
-			PromptStruct: pstruct,
-			PromptRegion: region,
-		})
-	}
+	refStage := "pre_submit"
+	refKeysSent := 0
+	refReason := ""
+	refScreenText := ""
+	refAgentVersion := ""
+	var refLogExpected *ReplyRefusalLogExpected
+	defer func() {
+		status, errCode, errMsg, errDetail := replyRW.parsedError()
+		if status >= 400 && status != http.StatusUnauthorized && status != http.StatusBadRequest {
+			reason := refReason
+			if reason == "" {
+				reason = errDetail
+			}
+			if reason == "" {
+				reason = errCode
+			}
+			if reason == "herdr_busy" {
+				reason = "busy"
+			}
+			if reason != "" {
+				var uid int64
+				if u := currentUser(r); u != nil {
+					uid = u.ID
+				}
+				rec := ReplyRefusalRecord{
+					UserID:        uid,
+					HostID:        sess.HostID,
+					HostName:      sess.HostName,
+					Pane:          pane,
+					Agent:         refAgent,
+					AgentVersion:  refAgentVersion,
+					GateType:      "herdr",
+					Stage:         refStage,
+					Reason:        reason,
+					ErrorCode:     errCode,
+					ErrorMessage:  errMsg,
+					ParserVersion: convo.PromptSemanticVersion,
+					KeysSent:      refKeysSent,
+					ScreenText:    refScreenText,
+					LogExpected:   refLogExpected,
+				}
+				s.enrichReplyRefusalFromSession(sess, pane, &rec)
+				if s.enqueueReplyRefusal(rec) {
+					replyRW.markRefusalRecorded()
+				}
+			}
+		}
+		replyRW.writeResponse()
+	}()
 	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, pane)) // (the pane's, whichever connection: as the conversation's answer)
 	if err != nil {
-		recordRefusal("pre_submit", "busy", 0, nil)
 		writeError(w, http.StatusTooManyRequests, "herdr_busy", "an earlier answer to this pane is still under way")
 		return
 	}
@@ -2574,7 +2609,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	// answer's Enter.)
 	turn, ok := convoSending.take(ctx, convoTurnKey(sess.ID, pane))
 	if !ok {
-		recordRefusal("pre_submit", "busy", 0, nil)
 		writeError(w, http.StatusTooManyRequests, "herdr_busy", "an earlier answer to this pane is still under way")
 		return
 	}
@@ -2621,6 +2655,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if agyPane {
 		agentKind = "agy"
 	}
+	if agentKind != "" {
+		refAgent = agentKind
+	}
 	cachedAgyHint := false
 	if !agyPane && !devinPane && agentKind == "" {
 		if v, ok := s.agyPanes.Load(sess.ID + "\x00" + pane); ok && v.(bool) {
@@ -2660,6 +2697,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		writeHerdrError(w, err)
 		return
 	}
+	refScreenText = fullShown
 	defer reader.Close()
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
 	if readAsOCAnsi && menuInitScreen != "" {
@@ -2672,7 +2710,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	}
 	if shownDigest != digest {
 		if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
-			recordRefusal("pre_submit", "screen_changed", 0, []byte(fullShown))
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 			return
 		}
@@ -2686,7 +2723,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	if time.Since(lock.at) < answeredFor && lock.repeats(digest, reqInstID, "") {
-		recordRefusal("pre_submit", "already_answered", 0, []byte(fullShown))
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
@@ -2701,7 +2737,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	var menuWant string
 	_ = reader.Close()
 	if text == "" && convo.KeysHaveDigit(keys) && !convo.IsMenuDigitKeys(keys) {
-		recordRefusal("pre_submit", "bad_request", 0, []byte(fullShown))
 		writeErrorExtra(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone", screen)
 		return
 	}
@@ -2715,7 +2750,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		if !isNonToolMenu {
 			liveSem, semParsed = convo.ParseClaudePromptSemantic(fullShown)
 			if semParsed && liveSem.TopClipped && !isEscOnly {
-				recordRefusal("pre_submit", "clipped_unverifiable", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -2735,7 +2769,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			// the page, so >64 KiB truncated screens do not fail digest re-checking.
 			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(menuInitScreen), digest, keys, wantChoice)
 			if !ok {
-				recordRefusal("pre_submit", code, 0, []byte(fullShown))
 				writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 				return false
 			}
@@ -2818,11 +2851,13 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				}
 			}
 		}
+		if agentKind != "" {
+			refAgent = agentKind
+		}
 
 		looksLikeClaude := semParsed || isNonToolMenu || isClaudeLikePromptScreen(fullShown) || (probed && probe.claudeUnreadable)
 		needClaudeVerify := agentKind == "claude" || semParsed || (agentKind == "" && probed && looksLikeClaude)
 		if !needClaudeVerify && agentKind == "" && !probed {
-			recordRefusal("pre_submit", "agent_unverified", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "cannot_verify",
@@ -2835,7 +2870,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 
 		if needClaudeVerify && isNonToolMenu {
 			if !probed {
-				recordRefusal("pre_submit", "locate_unreadable", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -2849,7 +2883,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				pi := s.herdrPaneProcessInfoForReply(ctx, sess, socket, pane)
 				fgPID, ok := findNoProcForegroundClaudePID(pi)
 				if !ok {
-					recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
 					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 						status: http.StatusConflict,
 						code:   "cannot_verify",
@@ -2870,7 +2903,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			} else {
 				fg := probe.foregroundClaudeProc()
 				if fg == nil {
-					recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
 					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 						status: http.StatusConflict,
 						code:   "cannot_verify",
@@ -2893,7 +2925,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		} else if needClaudeVerify {
 			if probed && !probe.noProc && probe.fgClaude == nil {
-				recordRefusal("pre_submit", "no_claude_process", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -2904,7 +2935,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				return
 			}
 			if !semParsed {
-				recordRefusal("pre_submit", "prompt_unverifiable", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -2915,7 +2945,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				return
 			}
 			if !probed && !hasLogHook {
-				recordRefusal("pre_submit", "locate_unreadable", 0, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -2935,11 +2964,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if !(probed && probe.noProc) {
 					if _, conflict := s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve); conflict != "" {
 						if alertBind != nil && alertBind.instanceID != "" {
-							recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
 							writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 							return
 						}
-						recordRefusal("pre_submit", conflict, 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 							status: http.StatusConflict,
 							code:   "cannot_verify",
@@ -2961,7 +2988,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				match := s.permHooks.matchReleasedSubagent(pctx, liveSem)
 				if alertBind != nil && alertBind.instanceID != "" {
 					if match.Status != convo.InstanceOK || match.ID != alertBind.instanceID {
-						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
 						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 						return
 					}
@@ -2975,7 +3001,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						msgEn = "Multiple pending subagent permission requests match this prompt; check and answer in the terminal."
 						msgZh = "存在多个匹配的子代理权限请求，无法唯一确认此卡片，请到终端查看并回复"
 					}
-					recordRefusal("pre_submit", detail, 0, []byte(fullShown))
 					writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 						status: http.StatusConflict,
 						code:   "cannot_verify",
@@ -2987,7 +3012,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				}
 				if still == nil && (alertBind == nil || alertBind.instanceID == "") {
 					if wantInstanceID == "" {
-						recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 							status: http.StatusConflict,
 							code:   "cannot_verify",
@@ -2998,7 +3022,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						return
 					}
 					if wantInstanceID != match.ID {
-						recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 							status: http.StatusConflict,
 							code:   "cannot_verify",
@@ -3047,11 +3070,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					}
 					if conflict != "" {
 						if alertBind != nil && alertBind.instanceID != "" {
-							recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
 							writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 							return
 						}
-						recordRefusal("pre_submit", conflict, 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 							status: http.StatusConflict,
 							code:   "cannot_verify",
@@ -3070,7 +3091,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					// log tail directly (zero extra SSH calls) and return 410
 					// alert_gone if the bound instance is no longer pending.
 					if strings.TrimSpace(logPath) == "" {
-						recordRefusal("pre_submit", "log_unavailable", 0, []byte(fullShown))
 						writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 							status:    http.StatusConflict,
 							code:      "cannot_verify",
@@ -3086,7 +3106,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						raw, ok = s.readClaudeLogTailForAlert(ctx, sess, logPath)
 					}
 					if !ok {
-						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
 						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 						return
 					}
@@ -3099,20 +3118,26 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 							chk = convo.VerifyClaudeToolUsePending(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
 						}
 					}
+					if exp := logExpectedFromClaudeCheck(chk); exp != nil {
+						refLogExpected = exp
+					}
+					if chk.Version != "" {
+						refAgentVersion = chk.Version
+					}
 					if !chk.OK() || !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, liveSem) {
-						recordRefusal("pre_submit", "alert_gone", 0, []byte(fullShown))
 						writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 						return
 					}
 					vc := verifiedClaudeReply{
-						required:  true,
-						verified:  true,
-						noProc:    probed && probe.noProc,
-						instID:    alertBind.instanceID,
-						logPath:   logPath,
-						tailBytes: usedTail,
-						termID:    sanitizeTermID(hp.TerminalID),
-						sem:       liveSem,
+						required:    true,
+						verified:    true,
+						noProc:      probed && probe.noProc,
+						instID:      alertBind.instanceID,
+						logPath:     logPath,
+						tailBytes:   usedTail,
+						termID:      sanitizeTermID(hp.TerminalID),
+						sem:         liveSem,
+						logExpected: logExpectedFromClaudeCheck(chk),
 					}
 					if probed && probe.noProc {
 						vc.sid = probe.noProcSID
@@ -3126,9 +3151,23 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				} else {
 					vc, ref := s.verifyClaudePromptLogInstance(ctx, sess, pane, logPath, initRaw, initOK, initSize, liveSem)
 					if ref != nil {
-						recordRefusal("pre_submit", ref.refusalAs, 0, []byte(fullShown))
+						if ref.refusalAs != "" {
+							refReason = ref.refusalAs
+						}
+						if ref.logExpected != nil {
+							refLogExpected = ref.logExpected
+							if ref.logExpected.Version != "" {
+								refAgentVersion = ref.logExpected.Version
+							}
+						}
 						writeHerdrReplyRefusal(w, ref)
 						return
+					}
+					if vc.logExpected != nil {
+						refLogExpected = vc.logExpected
+						if vc.logExpected.Version != "" {
+							refAgentVersion = vc.logExpected.Version
+						}
 					}
 					liveInstToken := vc.instID
 					if liveInstToken == "" && vc.ambiguous && len(vc.candidates) > 0 {
@@ -3136,7 +3175,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					}
 					if still == nil {
 						if wantInstanceID == "" {
-							recordRefusal("pre_submit", "missing_instance_id", 0, []byte(fullShown))
 							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 								status: http.StatusConflict,
 								code:   "cannot_verify",
@@ -3147,7 +3185,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 							return
 						}
 						if liveInstToken == "" || wantInstanceID != liveInstToken {
-							recordRefusal("pre_submit", "instance_changed", 0, []byte(fullShown))
 							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 								status: http.StatusConflict,
 								code:   "cannot_verify",
@@ -3200,12 +3237,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		return nil
 	}
 	if text != "" {
+		refStage = "before_text"
 		// Re-read the live screen right before sending text + Enter and verify
 		// the prompt subject / semantic state / screen digest and bound Claude
 		// instance did not change while checking or dialing.
 		reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
 		if rerr != nil {
-			recordRefusal("before_text", "menu_unreadable", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "menu_unreadable",
@@ -3218,7 +3255,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		afterFull, _, afterDigest, _, rerr := paneScreenFullFor(ctx, reReader, pane, readAsAgy)
 		if rerr != nil {
 			reReader.Close()
-			recordRefusal("before_text", "menu_unreadable", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "menu_unreadable",
@@ -3228,15 +3264,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			})
 			return
 		}
+		refScreenText = afterFull
 		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
-			recordRefusal("before_text", "alert_gone", 0, []byte(fullShown))
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 			return
 		}
 		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {
-			recordRefusal("before_text", "instance_changed", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "cannot_verify",
@@ -3270,7 +3305,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		if textChanged {
-			recordRefusal("before_text", "screen_changed", 0, []byte(fullShown))
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", map[string]any{
 				"text":       shown,
 				"digest":     shownDigest,
@@ -3281,6 +3315,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if keysHasEnter(keys) {
+		refStage = "before_enter"
 		// All approval/choice-menu Enter replies go through the single unified
 		// convo.PressMenuEnterFor verifier (never allowing an empty target):
 		// send arrow keys first (if any), pause briefly for repaint, dial the
@@ -3291,6 +3326,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		if moved {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
 			typer.Close()
+			if err == nil {
+				refKeysSent = len(keys) - 1
+			}
 		}
 		if err == nil {
 			var enterTyper *herdr.Client
@@ -3340,6 +3378,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						}
 						return "", convo.ErrMenuUnreadable
 					}
+					refScreenText = afterFull
 					verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
 					reReader.Close()
 					if verr != nil {
@@ -3367,20 +3406,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if devinPane {
 					s.devinPressed(sess, pane)
 				}
-				sentN := 0
-				if moved {
-					sentN = len(keys) - 1
-				}
-				recordRefusal("before_enter", "alert_gone", sentN, []byte(fullShown))
 				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 				return
 			}
 			if errors.Is(err, errClaudeFinalVerifyFailed) {
-				sentN := 0
-				if moved {
-					sentN = len(keys) - 1
-				}
-				recordRefusal("before_enter", "instance_changed", sentN, []byte(fullShown))
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
 					code:   "cannot_verify",
@@ -3394,11 +3423,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if devinPane {
 					s.devinPressed(sess, pane)
 				}
-				sentN := 0
-				if moved {
-					sentN = len(keys) - 1
-				}
-				recordRefusal("before_enter", "menu_unreadable", sentN, []byte(fullShown))
 				writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 				return
 			}
@@ -3406,16 +3430,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if devinPane {
 					s.devinPressed(sess, pane)
 				}
-				sentN := 0
-				if moved {
-					sentN = len(keys) - 1
-				}
-				recordRefusal("before_enter", "menu_changed", sentN, []byte(fullShown))
 				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 				return
 			}
 		}
 	} else if convo.IsMenuDigitKeys(keys) {
+		refStage = "before_key"
 		// Re-read the live screen right before pressing a single digit key and
 		// verify the prompt subject, cursor state, printed digit option and the
 		// pending (or released-subagent) instance still match fullShown/menuWant.
@@ -3435,6 +3455,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					reReader.Close()
 					return "", convo.ErrMenuUnreadable
 				}
+				refScreenText = afterFull
 				verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
 				reReader.Close()
 				if verr != nil {
@@ -3450,12 +3471,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			if devinPane {
 				s.devinPressed(sess, pane)
 			}
-			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 			return
 		}
 		if errors.Is(err, errClaudeFinalVerifyFailed) {
-			recordRefusal("before_key", "instance_changed", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "cannot_verify",
@@ -3469,7 +3488,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			if devinPane {
 				s.devinPressed(sess, pane)
 			}
-			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
 			writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 			return
 		}
@@ -3477,17 +3495,16 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			if devinPane {
 				s.devinPressed(sess, pane)
 			}
-			recordRefusal("before_key", "menu_changed", 0, []byte(fullShown))
 			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 			return
 		}
 	} else if keysHasSpace(keys) && (verifiedClaude.required || still != nil) {
+		refStage = "before_key"
 		// Re-read the live screen right before sending Space (e.g. toggling a
 		// Claude AskUserQuestion multi-select checkbox) and re-verify the
 		// prompt state and bound pending instance.
 		reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
 		if rerr != nil {
-			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "menu_unreadable",
@@ -3500,7 +3517,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		afterFull, _, afterDigest, _, rerr := paneScreenFullFor(ctx, reReader, pane, readAsAgy)
 		if rerr != nil {
 			reReader.Close()
-			recordRefusal("before_key", "menu_unreadable", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "menu_unreadable",
@@ -3510,15 +3526,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			})
 			return
 		}
+		refScreenText = afterFull
 		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
-			recordRefusal("before_key", "alert_gone", 0, []byte(fullShown))
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 			return
 		}
 		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {
-			recordRefusal("before_key", "instance_changed", 0, []byte(fullShown))
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
 				code:   "cannot_verify",
@@ -3542,7 +3557,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		if spaceChanged {
-			recordRefusal("before_key", "screen_changed", 0, []byte(fullShown))
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", map[string]any{
 				"text":       shown,
 				"digest":     shownDigest,

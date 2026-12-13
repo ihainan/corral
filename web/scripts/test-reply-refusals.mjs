@@ -81,9 +81,9 @@ const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
 
 const fmtT = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k)
 
-const { askRefusalText, refusalNeedsTerminal } = new Function(
+const { askRefusalText, refusalNeedsTerminal, isRefusalRecorded, appendRefusalRecorded } = new Function(
   'env',
-  `with (env) {\n${transpileDecl(askCardFile, 'refusalNeedsTerminal')}\n${transpileDecl(askCardFile, 'askRefusalText')}\nreturn { askRefusalText, refusalNeedsTerminal }\n}`,
+  `with (env) {\n${transpileDecl(askCardFile, 'refusalNeedsTerminal')}\n${transpileDecl(askCardFile, 'isRefusalRecorded')}\n${transpileDecl(askCardFile, 'appendRefusalRecorded')}\n${transpileDecl(askCardFile, 'askRefusalText')}\nreturn { askRefusalText, refusalNeedsTerminal, isRefusalRecorded, appendRefusalRecorded }\n}`,
 )({
   t: fmtT,
   ApiError,
@@ -211,6 +211,8 @@ async function runInlineRefusalScenario(errToThrow) {
     shownLines: 40,
     normalizeInlineText: (s) => s,
     askRefusalText,
+    isRefusalRecorded,
+    appendRefusalRecorded,
     isCorraldUnknownResult: (e) => e instanceof ApiError && e.code === 'corrald_unknown_result',
     isPaneOwnershipErrorCode: () => false,
     isAskCooldownActive: () => false,

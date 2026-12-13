@@ -7270,6 +7270,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	}
 	// Every attempt is audited, with what it was for and what became of it
 	// ("typed", "refused" or "unknown"; why, when nothing was pressed).
+	var replyRW *replyRefusalResponseWriter
+	if what == "reply" {
+		replyRW = newReplyRefusalWriter(w)
+		w = replyRW
+	}
 	perfStart := time.Now()
 	modelsFastKept := false
 	outcome, reason := "refused", ""
@@ -7279,25 +7284,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	replyKeysSent := 0
 	replyPromptRegion := ""
 	var replyPromptStruct *convo.PromptSemantic
+	replyScreenText := ""
+	replyScreenFromCache := false
 	replyAgentName := ""
+	replyAgentVersion := ""
+	var replyLogExpected *ReplyRefusalLogExpected
 	defer func() {
 		s.perfRecordPress(what, perfStart, outcome, reason, modelsFastKept, sess.HostID)
-		if what == "reply" && outcome != "typed" && reason != "" && reason != "signed_out" && reason != "bad_request" {
-			s.recordReplyRefusal(ReplyRefusalRecord{
-				HostID:        sess.HostID,
-				HostName:      sess.HostName,
-				Pane:          b.Pane,
-				Agent:         replyAgentName,
-				GateType:      gateTypeOf(replyGateForLog),
-				Stage:         replyStage,
-				KeyIndex:      replyKeyIndex,
-				Reason:        reason,
-				ParserVersion: convo.PromptSemanticVersion,
-				KeysSent:      replyKeysSent,
-				PromptStruct:  replyPromptStruct,
-				PromptRegion:  replyPromptRegion,
-			})
-		}
 		// (Another process found in the pane, by whichever check — this
 		// one's, or a mode's, model's or effort's own on the host: the
 		// conversation looked for again before its next answer. Made before
@@ -7317,29 +7310,64 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				s.nudgeTmuxWatch(sess)
 			}
 		}
-		// (The suggestion is looked for by the page itself, at each turn's end:
-		// only a screen that could not be read is noted, not each look, nor
-		// one not made, the agent gone from the pane say.)
-		if what == "suggest" && reason != "no_screen" {
-			return
+		// Run audit before enqueuing the async refusal record so the background
+		// refusal worker never contends with this request's SQLite audit write.
+		if !(what == "suggest" && reason != "no_screen") && !(what == "panel_screen" && reason != "no_screen") {
+			actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer acancel()
+			detail := map[string]any{"session": sess.ID, "pane": b.Pane, "pid": b.PID, "start": b.Start, "claude_session": b.Session, "outcome": outcome}
+			if what == "send" {
+				detail["length"] = len(text) // (what was said is not kept)
+			}
+			if what == "command" {
+				detail["command"] = strings.Fields(text)[0] // (its words, a name say, are not kept)
+			}
+			if reason != "" {
+				detail["reason"] = reason
+			}
+			s.audit(r.WithContext(actx), keys.audit, sess.HostName, detail)
 		}
-		// (Likewise each look at a panel, read over and over while it is open; each key is noted.)
-		if what == "panel_screen" && reason != "no_screen" {
-			return
+		if replyRW != nil {
+			if what == "reply" && outcome != "typed" && reason != "" && reason != "signed_out" && reason != "bad_request" {
+				status, errCode, errMsg, _ := replyRW.parsedError()
+				if status != http.StatusUnauthorized && status != http.StatusBadRequest {
+					var uid int64
+					if u := currentUser(r); u != nil {
+						uid = u.ID
+					}
+					screenSource := ""
+					if replyScreenFromCache && replyScreenText != "" {
+						screenSource = replyRefusalScreenSourceCache
+					}
+					rec := ReplyRefusalRecord{
+						UserID:        uid,
+						HostID:        sess.HostID,
+						HostName:      sess.HostName,
+						Pane:          b.Pane,
+						Agent:         replyAgentName,
+						AgentVersion:  replyAgentVersion,
+						GateType:      gateTypeOf(replyGateForLog),
+						Stage:         replyStage,
+						KeyIndex:      replyKeyIndex,
+						Reason:        reason,
+						ErrorCode:     errCode,
+						ErrorMessage:  errMsg,
+						ParserVersion: convo.PromptSemanticVersion,
+						KeysSent:      replyKeysSent,
+						PromptStruct:  replyPromptStruct,
+						PromptRegion:  replyPromptRegion,
+						ScreenText:    replyScreenText,
+						ScreenSource:  screenSource,
+						LogExpected:   replyLogExpected,
+					}
+					s.enrichReplyRefusalFromSession(sess, b.Pane, &rec)
+					if s.enqueueReplyRefusal(rec) {
+						replyRW.markRefusalRecorded()
+					}
+				}
+			}
+			replyRW.writeResponse()
 		}
-		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-		defer acancel()
-		detail := map[string]any{"session": sess.ID, "pane": b.Pane, "pid": b.PID, "start": b.Start, "claude_session": b.Session, "outcome": outcome}
-		if what == "send" {
-			detail["length"] = len(text) // (what was said is not kept)
-		}
-		if what == "command" {
-			detail["command"] = strings.Fields(text)[0] // (its words, a name say, are not kept)
-		}
-		if reason != "" {
-			detail["reason"] = reason
-		}
-		s.audit(r.WithContext(actx), keys.audit, sess.HostName, detail)
 	}()
 	expiry, err := s.requestAuthDeadline(r)
 	if err != nil {
@@ -7422,6 +7450,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			wantInst := strings.TrimSpace(b.InstanceID)
 			wantState := ""
 			if se, ok := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); ok {
+				if se.screenText != "" && replyScreenText == "" {
+					replyScreenText = se.screenText
+					replyScreenFromCache = true
+				}
+				if replyLogExpected == nil {
+					replyLogExpected = logExpectedFromSemEntry(se)
+				}
+				if se.toolVersion != "" && replyAgentVersion == "" {
+					replyAgentVersion = se.toolVersion
+				}
 				if wantInst == "" {
 					wantInst = se.instanceID
 				}
@@ -8011,6 +8049,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				replyGateForLog = "sem"
 				replyPromptStruct = semEntry.sem
 				replyPromptRegion = semEntry.sem.RegionText
+				if semEntry.screenText != "" {
+					replyScreenText = semEntry.screenText
+					replyScreenFromCache = true
+				}
+				if exp := logExpectedFromSemEntry(semEntry); exp != nil {
+					replyLogExpected = exp
+				}
+				if semEntry.toolVersion != "" {
+					replyAgentVersion = semEntry.toolVersion
+				}
 				logPath := front.log
 				if logPath == "" {
 					logPath = semEntry.logPath
@@ -8042,6 +8090,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					instToolCWD = fresh.CWD
 					instToolVersion = fresh.Version
 					instMismatch = freshMismatch
+					if exp := logExpectedFromClaudeMatch(fresh); exp != nil {
+						replyLogExpected = exp
+					}
+					if fresh.Version != "" {
+						replyAgentVersion = fresh.Version
+					}
 				}
 				wantInst := strings.TrimSpace(b.InstanceID)
 				if wantInst != "" && instID != "" && wantInst != instID {
@@ -8132,6 +8186,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			}
 			setFallbackPromptRefusal := func(sem *convo.PromptSemantic, liveScreen []byte) {
 				if len(liveScreen) > 0 {
+					replyScreenText = string(liveScreen)
+					replyScreenFromCache = false
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
 				} else if sem != nil {
 					replyPromptStruct = sem
@@ -8192,6 +8248,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					return "", false
 				}
 				logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, sem, targetInst)
+				if exp := logExpectedFromClaudeMatch(logMatch); exp != nil {
+					replyLogExpected = exp
+				}
+				if logMatch.Version != "" {
+					replyAgentVersion = logMatch.Version
+				}
 				if targetInst != "" && logMatch.ID != "" && logMatch.ID != targetInst {
 					setFallbackPromptRefusal(sem, liveScreen)
 					ended.Done()
@@ -8238,6 +8300,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			verifiedInstance := false
 			if front.agent == "claude" && !b.Fill {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
+					if semEntry.screenText != "" && replyScreenText == "" {
+						replyScreenText = semEntry.screenText
+						replyScreenFromCache = true
+					}
+					if exp := logExpectedFromSemEntry(semEntry); exp != nil {
+						replyLogExpected = exp
+					}
+					if semEntry.toolVersion != "" && replyAgentVersion == "" {
+						replyAgentVersion = semEntry.toolVersion
+					}
 					if fallbackLogPath == "" {
 						fallbackLogPath = semEntry.logPath
 					}
@@ -8299,6 +8371,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return
 				}
+				replyScreenText = string(res.Out)
+				replyScreenFromCache = false
 				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
 					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
 						// Recognized non-tool Claude menu (trust, login, update,
@@ -8390,6 +8464,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					expectedLiveSem := verifiedLiveSem
 					expectedLogPath := fallbackLogPath
 					sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
+						replyScreenText = string(finalRaw)
+						replyScreenFromCache = false
 						finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
 						if !parsed {
 							if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
@@ -8411,6 +8487,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							}
 						} else {
 							logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, finalSem, expectedInstID)
+							if exp := logExpectedFromClaudeMatch(logMatch); exp != nil {
+								replyLogExpected = exp
+							}
+							if logMatch.Version != "" {
+								replyAgentVersion = logMatch.Version
+							}
 							if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
 								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 							}
@@ -8895,6 +8977,8 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					scancel()
 					if err == nil {
 						retryScreen = res.Out
+						replyScreenText = string(retryScreen)
+						replyScreenFromCache = false
 					}
 				}
 				if len(retryScreen) > 0 {
@@ -8918,8 +9002,24 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		if refusalMeta.PromptRegion != "" {
 			replyPromptRegion = refusalMeta.PromptRegion
 		}
+		if refusalMeta.ScreenText != "" {
+			replyScreenText = refusalMeta.ScreenText
+			replyScreenFromCache = false
+		} else if refusalMeta.PromptRegion != "" && replyScreenFromCache {
+			// corrald returned its refusal-time prompt region without a full
+			// screen (e.g. older daemon): drop the stale gateway-cached screen
+			// so only refusal-time evidence is recorded.
+			replyScreenText = ""
+			replyScreenFromCache = false
+		}
 		if ps := parsePromptStructFromSummary(refusalMeta.PromptSummary); ps != nil {
 			replyPromptStruct = ps
+		}
+		if refusalMeta.LogExpected != nil {
+			replyLogExpected = refusalMeta.LogExpected
+			if refusalMeta.LogExpected.Version != "" {
+				replyAgentVersion = refusalMeta.LogExpected.Version
+			}
 		}
 	}
 	if releasedSubagentID != "" && (err == nil || replyKeysSent > 0 || errors.Is(err, gw.ErrUnknownResult)) {

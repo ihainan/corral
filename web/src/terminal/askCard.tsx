@@ -192,34 +192,62 @@ export function refusalNeedsTerminal(code: string): boolean {
   }
 }
 
+export function isRefusalRecorded(e: unknown): boolean {
+  return e instanceof ApiError && e.extra?.refusal_recorded === true
+}
+
+// Append the transparency notice when the gateway confirms refusal evidence was
+// captured, matching sentence punctuation cleanly in both Chinese and English.
+export function appendRefusalRecorded(text: string, recorded: boolean): string {
+  if (!recorded || !text) return text
+  const note = t('reply.refusalRecorded')
+  if (text.includes(note)) return text
+  const trimmed = text.trimEnd()
+  if (/[。！？.!?]$/.test(trimmed)) {
+    const sep = /[。！？]$/.test(trimmed) ? '' : ' '
+    return `${trimmed}${sep}${note}`
+  }
+  return `${trimmed}${t('reply.refusalRecordedSep')}${note}`
+}
+
 // Map a pre-send or mid-sequence refusal ApiError to its specific user-facing
 // message. Only a genuine `screen_changed` refusal shows `reply.changed`; every
 // other error code explains specifically what happened and what the user can do.
 export function askRefusalText(e: ApiError): string {
+  let base: string
   switch (e.code) {
     case 'screen_changed':
-      return t('reply.changed')
+      base = t('reply.changed')
+      break
     case 'prompt_changed':
-      return t('reply.promptChanged')
+      base = t('reply.promptChanged')
+      break
     case 'instance_changed':
-      return t('reply.instanceChanged')
+      base = t('reply.instanceChanged')
+      break
     case 'state_changed':
-      return t('reply.stateChanged')
+      base = t('reply.stateChanged')
+      break
     case 'menu_unreadable':
-      return t('error.menu_unreadable')
+      base = t('error.menu_unreadable')
+      break
     case 'menu_changed':
-      return t('reply.menuChanged')
+      base = t('reply.menuChanged')
+      break
     case 'already_answered':
-      return t('reply.answered')
+      base = t('reply.answered')
+      break
     case 'not_waiting':
-      return t('reply.notWaiting')
+      base = t('reply.notWaiting')
+      break
     case 'cannot_verify': {
       const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
-      if (detail === 'clipped_unverifiable') return t('reply.cannotVerifyClipped')
-      if (detail === 'multiple_candidates') return t('reply.cannotVerifyMultiple')
-      if (detail === 'log_unreadable') return t('reply.cannotVerifyLogUnreadable')
-      if (detail === 'instance_not_found') return t('reply.cannotVerifyNoInstance')
-      return t('error.cannot_verify')
+      if (detail === 'clipped_unverifiable') base = t('reply.cannotVerifyClipped')
+      else if (detail === 'multiple_candidates') base = t('reply.cannotVerifyMultiple')
+      else if (detail === 'log_unreadable') base = t('reply.cannotVerifyLogUnreadable')
+      else if (detail === 'instance_not_found') base = t('reply.cannotVerifyNoInstance')
+      else base = t('error.cannot_verify')
+      break
     }
     case 'partial_sent': {
       const n = typeof e.extra?.keys_sent === 'number' && e.extra.keys_sent > 0 ? e.extra.keys_sent : 1
@@ -229,18 +257,24 @@ export function askRefusalText(e: ApiError): string {
       if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
       else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
       else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
-      return t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      break
     }
     case 'typed_not_sent':
-      return t('reply.typedNotSent')
+      base = t('reply.typedNotSent')
+      break
     case 'corrald_unknown_result':
-      return t('corrald.unknownResult')
+      base = t('corrald.unknownResult')
+      break
     case 'herdr_busy':
     case 'busy':
-      return t('herdr.busy')
+      base = t('herdr.busy')
+      break
     default:
-      return errorText(e)
+      base = errorText(e)
+      break
   }
+  return appendRefusalRecorded(base, isRefusalRecorded(e))
 }
 
 // The steps of an answer, one at a time; a refusal (the screen changed,

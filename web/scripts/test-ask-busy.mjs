@@ -116,6 +116,8 @@ function loadAskCardRuntime(hooks) {
     transpileDecl(askCardFile, 'refused'),
     transpileDecl(askCardFile, 'within'),
     transpileDecl(askCardFile, 'step'),
+    transpileDecl(askCardFile, 'isRefusalRecorded'),
+    transpileDecl(askCardFile, 'appendRefusalRecorded'),
     transpileDecl(askCardFile, 'askRefusalText'),
     transpileDecl(askCardFile, 'useDrive'),
     transpileDecl(askCardFile, 'at'),
@@ -165,7 +167,7 @@ function loadAskCardRuntime(hooks) {
   }
   return new Function(
     'env',
-    `with (env) {\n${code}\nreturn { useDrive, AskPanel, OwnBox, AmendBox, Choices, ReviewPanel, PlanPanel, toggleTick, submitMulti, pickWithEnter, askOn, askRefusalText }\n}`,
+    `with (env) {\n${code}\nreturn { useDrive, AskPanel, OwnBox, AmendBox, Choices, ReviewPanel, PlanPanel, toggleTick, submitMulti, pickWithEnter, askOn, askRefusalText, isRefusalRecorded, appendRefusalRecorded }\n}`,
   )(env)
 }
 
@@ -192,6 +194,8 @@ function loadInlineReplyRuntime(replyHooks, askHooks, { opts = [], onPaneRefresh
     readAskScreen,
     askOn: ask.askOn,
     askRefusalText: ask.askRefusalText,
+    isRefusalRecorded: ask.isRefusalRecorded,
+    appendRefusalRecorded: ask.appendRefusalRecorded,
     planOn: () => false,
     screenCall: () => undefined,
     reviewAsDrawn: () => false,
@@ -777,6 +781,8 @@ await run('replyDialogDisablesWhilePendingAndRecoversOnError', async () => {
     codexAnswerWith: () => new Promise(() => {}),
     normalizeInlineText: (s) => s.replace(/[\r\n\t]+/g, ' '),
     askRefusalText: (e) => `refused:${e.code}`,
+    isRefusalRecorded: (e) => e instanceof ApiError && e.extra?.refusal_recorded === true,
+    appendRefusalRecorded: (text, recorded) => (recorded ? `${text} [recorded]` : text),
     isCorraldUnknownResult: () => false,
     isPaneOwnershipErrorCode,
     isAskCooldownActive,

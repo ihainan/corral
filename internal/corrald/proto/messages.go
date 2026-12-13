@@ -506,20 +506,32 @@ type PaneSendParams struct {
 	PromptTool string   `json:"prompt_tool,omitempty"`
 }
 
+// PaneSendLogExpected carries the log-side pending tool_use call that corrald
+// observed on the host when verifying a semantic answer-card gate.
+type PaneSendLogExpected struct {
+	InstanceID string          `json:"instance_id,omitempty"`
+	Tool       string          `json:"tool,omitempty"`
+	Input      json.RawMessage `json:"input,omitempty"`
+	Cwd        string          `json:"cwd,omitempty"`
+	Version    string          `json:"version,omitempty"`
+}
+
 // PaneSendResult is returned by pane.send.
 // Exit matches convoGated's shell exit codes (0-24) and Out holds the exact
 // stdout bytes (base64-encoded in JSON). Refusal evidence fields are populated
-// on gate/step refusals so the gateway can record structured evidence without
-// storing full-screen text.
+// on gate/step refusals so the gateway can record the exact verification screen,
+// prompt region, and log expectation observed at refusal time.
 type PaneSendResult struct {
-	Exit          int    `json:"exit"`
-	Out           []byte `json:"out,omitempty"`
-	Stage         string `json:"stage,omitempty"`
-	KeyIndex      int    `json:"key_index,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	KeysSent      int    `json:"keys_sent,omitempty"`
-	PromptRegion  string `json:"prompt_region,omitempty"`
-	ParserVersion int    `json:"parser_version,omitempty"`
-	PromptSummary string `json:"prompt_summary,omitempty"`
-	Retried       bool   `json:"retried,omitempty"`
+	Exit          int                  `json:"exit"`
+	Out           []byte               `json:"out,omitempty"`
+	Stage         string               `json:"stage,omitempty"`
+	KeyIndex      int                  `json:"key_index,omitempty"`
+	Reason        string               `json:"reason,omitempty"`
+	KeysSent      int                  `json:"keys_sent,omitempty"`
+	PromptRegion  string               `json:"prompt_region,omitempty"`
+	ScreenText    string               `json:"screen_text,omitempty"`
+	ParserVersion int                  `json:"parser_version,omitempty"`
+	PromptSummary string               `json:"prompt_summary,omitempty"`
+	LogExpected   *PaneSendLogExpected `json:"log_expected,omitempty"`
+	Retried       bool                 `json:"retried,omitempty"`
 }

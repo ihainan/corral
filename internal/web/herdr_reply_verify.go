@@ -75,12 +75,13 @@ type herdrClaudeProbeResult struct {
 }
 
 type herdrReplyRefusal struct {
-	status    int
-	code      string
-	detail    string
-	msgEn     string
-	msgZh     string
-	refusalAs string
+	status      int
+	code        string
+	detail      string
+	msgEn       string
+	msgZh       string
+	refusalAs   string
+	logExpected *ReplyRefusalLogExpected
 }
 
 type verifiedClaudeReply struct {
@@ -100,6 +101,7 @@ type verifiedClaudeReply struct {
 	bootID        string
 	termID        string
 	sem           *convo.PromptSemantic
+	logExpected   *ReplyRefusalLogExpected
 }
 
 // herdrReplyClaudeProbeCommand builds a single POSIX shell command that
@@ -989,12 +991,13 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 
 	if mismatch {
 		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:    http.StatusConflict,
-			code:      "prompt_content_mismatch",
-			detail:    "prompt_content_mismatch",
-			msgEn:     "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
-			msgZh:     "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-			refusalAs: "prompt_content_mismatch",
+			status:      http.StatusConflict,
+			code:        "prompt_content_mismatch",
+			detail:      "prompt_content_mismatch",
+			msgEn:       "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
+			msgZh:       "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+			refusalAs:   "prompt_content_mismatch",
+			logExpected: logExpectedFromClaudeMatch(m),
 		}
 	}
 
@@ -1002,21 +1005,23 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 	case convo.InstanceOK:
 		if !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem) {
 			return verifiedClaudeReply{}, &herdrReplyRefusal{
-				status:    http.StatusConflict,
-				code:      "prompt_content_mismatch",
-				detail:    "prompt_content_mismatch",
-				msgEn:     "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
-				msgZh:     "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-				refusalAs: "prompt_content_mismatch",
+				status:      http.StatusConflict,
+				code:        "prompt_content_mismatch",
+				detail:      "prompt_content_mismatch",
+				msgEn:       "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
+				msgZh:       "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
+				refusalAs:   "prompt_content_mismatch",
+				logExpected: logExpectedFromClaudeMatch(m),
 			}
 		}
 		return verifiedClaudeReply{
-			required:  true,
-			verified:  true,
-			instID:    m.ID,
-			logPath:   logPath,
-			tailBytes: usedTail,
-			sem:       liveSem,
+			required:    true,
+			verified:    true,
+			instID:      m.ID,
+			logPath:     logPath,
+			tailBytes:   usedTail,
+			sem:         liveSem,
+			logExpected: logExpectedFromClaudeMatch(m),
 		}, nil
 	case convo.InstanceAmbiguous:
 		if m.AllCandidatesMatch && len(m.Candidates) > 0 {

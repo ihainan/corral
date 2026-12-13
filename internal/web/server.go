@@ -92,7 +92,7 @@ type Server struct {
 	codexPerms               codexPermWatcher   // active Corral-known Codex threads synced to corrald
 	ocBridgeNudge            openCodeBridgeNudger
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
-	replyRefusals            replyRefusalStore                                                         // bounded in-memory answer-card refusal evidence (admin only)
+	replyRefusals            replyRefusalStore                                                         // bounded async worker for DB-backed answer-card refusal evidence (admin only)
 	screenFallbacks          screenFallbackTracker                                                     // rate-limited, shape-deduped screen fallback telemetry logger
 	badOrigins               badOriginLog                                                              // rate-limited WARN log for mismatched Origin headers
 	rewinds                  rewindStore                                                               // pending Claude Code in-place rewinds (lost on gateway restart)
@@ -250,6 +250,7 @@ func New(d Deps) *Server {
 		s.diskUsage = newDiskUsageCache(s.cfg.DataDir, s.recordingsDir(), diskUsageDefaultTTL)
 	}
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
+	s.startReplyRefusalWorker()
 	s.initReconnects()
 	s.events = newEventHub(s)
 	s.herdrCmds.setViewer(s.events.HasActiveHostViewer)
@@ -603,6 +604,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/audit/export", AdminOnly, s.apiAdminAuditExport)
 	s.handle("GET /api/admin/perf", AdminOnly, s.apiAdminPerf)
 	s.handle("GET /api/admin/reply-refusals", AdminOnly, s.apiAdminReplyRefusals)
+	s.handle("DELETE /api/admin/reply-refusals", AdminOnly, s.apiAdminClearReplyRefusals)
+	s.handle("GET /api/admin/reply-refusals/{id}/export", AdminOnly, s.apiAdminExportReplyRefusal)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)

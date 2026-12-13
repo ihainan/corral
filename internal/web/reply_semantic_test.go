@@ -29,12 +29,25 @@ import (
 )
 
 func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	st := &replyRefusalStore{nowFn: func() time.Time { return now }}
+	ctx := t.Context()
+	db, err := store.OpenMemory()
+	if err != nil {
+		t.Fatalf("OpenMemory: %v", err)
+	}
+	defer db.Close()
 
-	// Push 230 entries (30 over the 200-entry cap).
-	for i := 1; i <= 230; i++ {
-		st.record(ReplyRefusalRecord{
+	now := time.Now().UTC().Truncate(time.Second)
+	srv := &Server{
+		store: db,
+		replyRefusals: replyRefusalStore{
+			nowFn: func() time.Time { return now },
+		},
+	}
+
+	// Push 1030 entries (30 over the 1000-entry cap) and prune.
+	for i := 1; i <= 1030; i++ {
+		if !srv.recordReplyRefusal(ReplyRefusalRecord{
+			At:           now.Add(time.Duration(i) * time.Millisecond),
 			HostID:       1,
 			HostName:     "box",
 			Pane:         "%1",
@@ -43,28 +56,27 @@ func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
 			Stage:        "pre_submit",
 			Reason:       "screen_changed",
 			PromptRegion: "Do you want to proceed?\n❯ 1. Yes\n  2. No",
-		})
+		}) {
+			t.Fatalf("recordReplyRefusal %d failed", i)
+		}
 	}
-	recs, byReason := st.list()
+	srv.pruneReplyRefusalsOnce(ctx)
+	recs, err := srv.listAllReplyRefusals(ctx)
+	if err != nil {
+		t.Fatalf("listAllReplyRefusals: %v", err)
+	}
 	if len(recs) != replyRefusalMaxEntries {
 		t.Fatalf("len(recs) = %d, want %d", len(recs), replyRefusalMaxEntries)
 	}
-	if recs[0].ID != 230 || recs[len(recs)-1].ID != 31 {
-		t.Fatalf("newest/oldest IDs = (%d, %d), want (230, 31)", recs[0].ID, recs[len(recs)-1].ID)
-	}
-	if byReason["screen_changed"] != replyRefusalMaxEntries {
-		t.Fatalf("byReason[screen_changed] = %d, want %d", byReason["screen_changed"], replyRefusalMaxEntries)
+	if recs[0].ID != 1030 || recs[len(recs)-1].ID != 31 {
+		t.Fatalf("newest/oldest IDs = (%d, %d), want (1030, 31)", recs[0].ID, recs[len(recs)-1].ID)
 	}
 
-	// Advance clock by 23h -> all 200 records still present.
-	now = now.Add(23 * time.Hour)
-	recs, _ = st.list()
-	if len(recs) != replyRefusalMaxEntries {
-		t.Fatalf("after 23h len(recs) = %d, want %d", len(recs), replyRefusalMaxEntries)
-	}
-
-	// Add one fresh record at +23h, then advance 2 more hours (+25h from original).
-	st.record(ReplyRefusalRecord{
+	// Add one fresh record at +13d, then prune at +15d from original -> only the fresh one survives.
+	freshAt := now.Add(13 * 24 * time.Hour)
+	now = freshAt
+	if !srv.recordReplyRefusal(ReplyRefusalRecord{
+		At:       freshAt,
 		HostID:   2,
 		HostName: "box2",
 		Pane:     "%2",
@@ -73,14 +85,17 @@ func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
 		Stage:    "before_enter",
 		Reason:   "menu_changed",
 		KeysSent: 1,
-	})
-	now = now.Add(2 * time.Hour)
-	recs, byReason = st.list()
-	if len(recs) != 1 || recs[0].Reason != "menu_changed" || recs[0].Agent != "codex" {
-		t.Fatalf("after 25h expected only 1 fresh record, got %+v", recs)
+	}) {
+		t.Fatalf("recordReplyRefusal fresh failed")
 	}
-	if byReason["menu_changed"] != 1 || byReason["screen_changed"] != 0 {
-		t.Fatalf("unexpected byReason after expiry: %+v", byReason)
+	now = now.Add(2 * 24 * time.Hour)
+	srv.pruneReplyRefusalsOnce(ctx)
+	recs, err = srv.listAllReplyRefusals(ctx)
+	if err != nil {
+		t.Fatalf("listAllReplyRefusals after prune: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Reason != "menu_changed" || recs[0].Agent != "codex" {
+		t.Fatalf("after 15d expected only 1 fresh record, got %+v", recs)
 	}
 
 	// Verify promptRegionOnlyFromScreen strips status bar / full-screen chrome.
@@ -159,7 +174,7 @@ func TestAdminReplyRefusalsAuthAndPerfBreakdown(t *testing.T) {
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		t.Fatalf("unmarshal reply-refusals: %v", err)
 	}
-	if len(body.Records) != 3 || body.RetentionHours != 24 || body.MaxRecords != 200 {
+	if len(body.Records) != 3 || body.RetentionHours != 14*24 || body.MaxRecords != 1000 {
 		t.Fatalf("unexpected reply-refusals response: %+v", body)
 	}
 	if body.Records[0].Reason != "menu_changed" || body.Records[2].Reason != "partial_sent" || body.Records[2].KeysSent != 1 {
@@ -518,18 +533,19 @@ func TestPaneReplyRepeatsOnlySameInstanceAndState(t *testing.T) {
 }
 
 func TestReplyRefusalBoundsPromptStruct(t *testing.T) {
-	var st replyRefusalStore
 	long := strings.Repeat("x", 5000)
 	opts := make([]convo.PromptOption, 40)
 	for i := range opts {
 		opts[i] = convo.PromptOption{Number: i + 1, Label: long, Description: long}
 	}
-	st.record(ReplyRefusalRecord{Reason: "state_changed", PromptStruct: &convo.PromptSemantic{Question: long, Options: opts}})
-	recs, _ := st.list()
-	if len(recs) != 1 || recs[0].PromptStruct == nil {
-		t.Fatalf("record not kept: %+v", recs)
+	rec := normalizeAndRedactRefusal(ReplyRefusalRecord{
+		Reason:       "state_changed",
+		PromptStruct: &convo.PromptSemantic{Question: long, Options: opts},
+	}, time.Now())
+	if rec.PromptStruct == nil {
+		t.Fatalf("PromptStruct dropped")
 	}
-	p := recs[0].PromptStruct
+	p := rec.PromptStruct
 	if len(p.Question) != replyRefusalMaxField || len(p.Options) != 16 || len(p.Options[0].Description) != replyRefusalMaxField {
 		t.Fatalf("not bounded: q=%d opts=%d desc=%d", len(p.Question), len(p.Options), len(p.Options[0].Description))
 	}

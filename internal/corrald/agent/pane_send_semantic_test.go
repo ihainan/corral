@@ -264,6 +264,12 @@ func TestPaneSendSemPromptChangesMidKeyStopsWithPartialSent(t *testing.T) {
 	if !strings.Contains(res.PromptRegion, "rm -rf /important") || strings.Contains(res.PromptRegion, "Opus 5.5") {
 		t.Fatalf("PromptRegion should contain only prompt region, got:\n%s", res.PromptRegion)
 	}
+	if !strings.Contains(res.ScreenText, "rm -rf /important") {
+		t.Fatalf("ScreenText should carry the live refusal-time screen, got:\n%s", res.ScreenText)
+	}
+	if res.LogExpected == nil || res.LogExpected.InstanceID != "toolu_bash_1" || res.LogExpected.Tool != "Bash" {
+		t.Fatalf("LogExpected should carry verified tool_use metadata, got: %+v", res.LogExpected)
+	}
 	env.mu.Lock()
 	gotSent := append([]string(nil), (*env.sent)...)
 	env.mu.Unlock()
