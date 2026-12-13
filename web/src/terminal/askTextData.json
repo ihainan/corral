@@ -2,6 +2,7 @@
   "choices": [
     { "pattern": "^Yes,? proceed(?: \\(y\\))?$", "zh": "允许这一次" },
     { "pattern": "^Yes,? and don['’]t ask again for commands that start with `(.+)`(?: \\(p\\))?$", "zh": "允许，以后以 $1 开头的命令不再问" },
+    { "pattern": "^Yes,? and don['’]t ask again for commands that start with `(.+?)…$", "zh": "允许，以后以 $1… 开头的命令不再问" },
     { "pattern": "^Yes,? and don['’]t ask again for these files(?: \\(a\\))?$", "zh": "允许，这些文件以后不再问" },
     { "pattern": "^No,? and tell Codex what to do differently(?: \\(esc\\))?$", "zh": "拒绝，并告诉 Codex 怎么做" },
     { "pattern": "^None of the above$", "zh": "都不是" },

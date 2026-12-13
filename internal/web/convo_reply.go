@@ -76,6 +76,9 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
 	s.countdowns.remember(digest, shown)
+	if agent == "codex" {
+		s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), string(shown))
+	}
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
 	if agent == "claude" {
@@ -452,19 +455,36 @@ func stripReplyGateTarget(gate string) string {
 // ("1"-"9") across all agents: if the cursor option or target option cannot be
 // read, or if wantChoice from the frontend disagrees with the backend target,
 // refuses with 409 menu_unreadable without sending any keys.
-func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
-	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, nil)
-}
-
 func (s *Server) replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
 	var cd *screenCountdowns
 	if s != nil {
 		cd = &s.countdowns
 	}
-	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd)
+	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd, nil)
 }
 
-func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string, cd *screenCountdowns) (wantTarget, code, msg string, ok bool) {
+func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, curDigest, code, msg string, ok bool) {
+	var cd *screenCountdowns
+	var codexResizeOK func(livePlain string) bool
+	if s != nil {
+		cd = &s.countdowns
+		if agent == "codex" && sessID != "" && pane != "" && wantDigest != "" {
+			key := semScreenKey(sessID, pane, wantDigest)
+			codexResizeOK = func(livePlain string) bool {
+				return s.codexScreens.matchesResize(key, livePlain)
+			}
+		}
+	}
+	_, curDigest, _ = screenOf(rawScreen)
+	wantTarget, code, msg, ok = replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd, codexResizeOK)
+	return wantTarget, curDigest, code, msg, ok
+}
+
+func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
+	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, nil, nil)
+}
+
+func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string, cd *screenCountdowns, codexResizeOK func(livePlain string) bool) (wantTarget, code, msg string, ok bool) {
 	if agent == "devin" {
 		target, c, m, matched := devinReplyMatchesScreen(rawScreen, wantDigest, keys)
 		if !matched {
@@ -490,7 +510,8 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 			_, plainDigest, _ := screenOf([]byte(plainTrimmed))
 			matchedPlain = plainDigest == wantDigest
 		}
-		if !matchedPlain && (agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now())) {
+		matchedCodexResize := agent == "codex" && codexResizeOK != nil && codexResizeOK(plain)
+		if !matchedPlain && !matchedCodexResize && (agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now())) {
 			return "", "screen_changed", "the screen changed; look again before answering", false
 		}
 	}

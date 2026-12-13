@@ -21,7 +21,9 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices } = await import(`data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`)
+const { choices, codexAsk, codexMenu, menuPromptSame, refineCodexChoiceLabel } = await import(
+  `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
+)
 
 const cases = JSON.parse(readFileSync(join(parityDir, 'cases.json'), 'utf8'))
 assert.ok(cases.length >= 6, `expected >= 6 shared parity cases, got ${cases.length}`)
@@ -41,6 +43,39 @@ for (const tc of cases) {
   }
   // Verify the selected option has keys = ['enter'] (0 arrow steps).
   assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  if (tc.agent === 'codex') {
+    const cm = codexMenu(screen)
+    assert.equal(cm.scrolled, !!tc.scrolled, `${tc.name}: codexMenu.scrolled mismatch`)
+  }
+}
+
+// Verify Codex cross-width prompt identity, wrapped 40-col codexAsk, commandClipped, and log refinement.
+{
+  const wideCJK = readFileSync(join(parityDir, '../codex-width/0.177.4-142x40-exec-cjk-visible.txt'), 'utf8')
+  const narrowCJK = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-cjk-visible.txt'), 'utf8')
+  const narrowPath = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-long-path-visible.txt'), 'utf8')
+  const veryLong40 = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-very-long-visible.txt'), 'utf8')
+  assert.equal(menuPromptSame(wideCJK, narrowCJK, 'codex'), true, 'TS menuPromptSame must match same Codex prompt across widths')
+  assert.equal(menuPromptSame(wideCJK, narrowPath, 'codex'), false, 'TS menuPromptSame must reject different Codex commands')
+  const cx40 = codexAsk(narrowCJK)
+  assert.ok(cx40 && cx40.kind === 'run', 'codexAsk must parse 40-col wrapped Would you like to run header')
+  assert.equal(cx40.question, 'Would you like to run the following command?')
+  const cxLong = codexAsk(veryLong40)
+  assert.ok(cxLong && cxLong.kind === 'run' && cxLong.scrolled && cxLong.commandClipped, 'codexAsk must mark elided 40x40 very-long as scrolled + commandClipped')
+  assert.equal(
+    refineCodexChoiceLabel(
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/ backup` (p)",
+      'mkdir -p /home/alice/backup && cp .env /home/alice/backup/env.bak',
+    ),
+    "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)",
+  )
+  assert.equal(
+    refineCodexChoiceLabel(
+      "Yes, and don't ask again for commands that start with `touch /home/alice/ proj…",
+      'touch /home/alice/projects/file.txt',
+    ),
+    "Yes, and don't ask again for commands that start with `touch /home/alice/proj…",
+  )
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.

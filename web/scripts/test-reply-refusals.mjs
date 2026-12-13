@@ -188,6 +188,8 @@ async function runInlineRefusalScenario(errToThrow) {
       { key: '2', label: 'No', keys: ['down', 'enter'] },
     ],
     codexAsk: () => null,
+    codexMenu: () => ({ out: [], top: -1, scrolled: false }),
+    refineCodexChoices: (opts) => opts,
     isNonToolStartupMenu: () => false,
     terminalOnlyStartupReason: () => null,
     escActionOf: () => 'reject',

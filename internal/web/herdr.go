@@ -2162,6 +2162,9 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		s.countdowns.remember(digest, []byte(full))
 	}
+	if agentKind == "codex" {
+		s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), full)
+	}
 	// Shown with the lines the terminal wrapped joined (see unwrapScreen);
 	// its digest still that of the screen as shown, as an answer checks it.
 	if !cut {
@@ -2708,8 +2711,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
 	}
+	verifiedDigest := digest
 	if shownDigest != digest {
-		if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
+		codexResized := agentKind == "codex" && s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), fullShown)
+		if codexResized {
+			verifiedDigest = shownDigest
+		} else if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 			return
 		}
@@ -2767,7 +2774,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			var ok bool
 			// Verify against the same full screen input whose digest was served to
 			// the page, so >64 KiB truncated screens do not fail digest re-checking.
-			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(menuInitScreen), digest, keys, wantChoice)
+			menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(menuInitScreen), verifiedDigest, keys, wantChoice)
 			if !ok {
 				writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 				return false
@@ -3294,7 +3301,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				} else {
 					initSel, ok1 := convo.MenuSelectedTargetFor(agentKind, fullShown)
 					liveSel, ok2 := convo.MenuSelectedTargetFor(agentKind, afterFull)
-					if !ok1 || !ok2 || !convo.MenuTargetMatches(liveSel, initSel) {
+					if !ok1 || !ok2 || !convo.MenuTargetMatchesFor(agentKind, liveSel, initSel) {
 						textChanged = true
 					}
 				}
@@ -3551,7 +3558,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					spaceChanged = true
 				}
 			} else if afterDigest != shownDigest {
-				if agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now()) {
+				codexSame := agentKind == "codex" && convo.MenuPromptSameFor("codex", fullShown, afterFull) && codexCursorSame(fullShown, afterFull)
+				if !codexSame && (agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now())) {
 					spaceChanged = true
 				}
 			}

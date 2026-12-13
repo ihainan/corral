@@ -246,6 +246,7 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 		Agent    string   `json:"agent"`
 		File     string   `json:"file"`
 		Selected int      `json:"selected"`
+		Scrolled bool     `json:"scrolled"`
 		Labels   []string `json:"labels"`
 	}
 	raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "cases.json"))
@@ -271,6 +272,9 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 			}
 			if m.Selected != tc.Selected {
 				t.Fatalf("selected = %d, want %d", m.Selected, tc.Selected)
+			}
+			if m.Scrolled != tc.Scrolled {
+				t.Fatalf("scrolled = %v, want %v", m.Scrolled, tc.Scrolled)
 			}
 			if len(m.Options) != len(tc.Labels) {
 				t.Fatalf("options len = %d (%+v), want %d (%v)", len(m.Options), m.Options, len(tc.Labels), tc.Labels)

@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
+import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, refineCodexChoices, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
@@ -475,6 +475,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   }, [screen, screenOpen])
 
   const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
+  const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
+  const codexPartial = !!(asked?.scrolled || askedMenu?.scrolled)
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
   const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
   // (Only the prompt as the terminal draws it, without the input box and status bar under it.)
@@ -562,7 +564,19 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
-          {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} />}
+          {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
+          {opts.length > 0 && codexPartial && (
+            <div className="convo-ask-conflict" role="note">
+              <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
+              {openTerminal && (
+                <div className="convo-ask-conflict-actions">
+                  <button type="button" className="btn btn-sm convo-ask-act" onClick={openTerminal}>
+                    {t('panel.full')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
           {termOnlyReason && (
             <div className="convo-ask-conflict" role="note">
@@ -1245,6 +1259,10 @@ export function InlineReply({
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
+  const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
+  const codexPartial = !!(cx?.scrolled || cxMenu?.scrolled)
+  const codexLogCmd = target.agent === 'codex' && pending?.name === 'Bash' ? pending.detail : undefined
+  const activeOpts = codexLogCmd ? refineCodexChoices(opts, codexLogCmd) : opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })
@@ -1352,7 +1370,7 @@ export function InlineReply({
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
+  const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1534,13 +1552,13 @@ export function InlineReply({
   const cxKey = screen && target.agent === 'codex' ? codexQuestionKey(screen.text) : null
   const cxStuck = !!codexStuck && (cxKey === null || cxKey === codexStuck)
   const cxq = cx?.kind === 'question' || cxStuck
-  const cxOther = cxq ? opts.find((o) => /^None of the above\b/i.test(o.label)) : undefined
+  const cxOther = cxq ? activeOpts.find((o) => /^None of the above\b/i.test(o.label)) : undefined
   const cleanText = normalizeInlineText(text).trim()
   const cxWords = cxq && !cxStuck ? cleanText : ''
   const shownOpts =
     cx?.kind === 'question'
-      ? codexOptions(opts.map((o) => o.label)).map((c, i) => ({ ...opts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
-      : opts
+      ? codexOptions(activeOpts.map((o) => o.label)).map((c, i) => ({ ...activeOpts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
+      : activeOpts
   return (
     <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} aria-busy={busy} onPointerDown={arm} onFocus={arm}>
       {errorBanner}
@@ -1554,7 +1572,19 @@ export function InlineReply({
           <pre className="convo-ask-block">{logged.what}</pre>
         </div>
       )}
-      {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
+      {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
+      {codexPartial && opts.length > 0 && (
+        <div className="convo-ask-conflict" role="note">
+          <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
+          {showTerminal && (
+            <div className="convo-ask-conflict-actions">
+              <button type="button" className="btn btn-sm convo-ask-act" onClick={() => showTerminal()}>
+                {t('panel.full')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {dv && dv.lines.length > 0 && <Asked lines={dv.lines} />}
       {termOnlyReason && (
         <div className="convo-ask-conflict" role="note">
@@ -1699,8 +1729,8 @@ export function InlineReply({
                   {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'convo.pressEnter')}
                 </button>
               )}
-              {opts.length === 0 && !termOnlyReason && escAction !== 'none' && (
-                // (With choices, the last one says no, and Esc does too; without choices, label Esc by the menu footer's real meaning.)
+              {(opts.length === 0 || (codexPartial && !opts.some((o) => /^No\b/i.test(o.label)))) && !termOnlyReason && escAction !== 'none' && (
+                // (With choices, the last one says no, and Esc does too; without choices or when the No option fell off a short Codex pane, keep Esc available.)
                 <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
                   {t(escLabelKey(escAction))}
                 </button>

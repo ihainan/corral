@@ -8414,7 +8414,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 				}
 				initialReplyScreen = string(res.Out)
-				wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
+				wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 				if !ok {
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
 					ended.Done()
@@ -8425,6 +8425,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					}
 					writeError(w, status, code, msg)
 					return
+				}
+				if front.agent == "codex" && liveDigest != "" && liveDigest != b.Digest {
+					gate = replyGateWithDigest(gate, liveDigest)
 				}
 				if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
 					menuWant = wantTarget

@@ -282,6 +282,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     asksFromScreen: () => false,
     promptBlock: () => null,
     codexAsk: () => null,
+    codexMenu: () => ({ out: [], top: -1, scrolled: false }),
+    refineCodexChoices: (opts) => opts,
     devinAsk: () => null,
     isNonToolStartupMenu: () => false,
     terminalOnlyStartupReason: () => null,

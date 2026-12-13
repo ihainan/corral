@@ -142,7 +142,10 @@ func (s *Server) codexPlanAsked(ctx context.Context, sess *term.Session, pane, s
 		return false
 	}
 	text, d, _ := screenOf(res.Out)
-	return d == digest && codexPlanPrompt(text)
+	if !codexPlanPrompt(text) {
+		return false
+	}
+	return d == digest || s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), text)
 }
 
 // codexGoalOnScreen: what Codex's footer says of its goal (0.167, at the
