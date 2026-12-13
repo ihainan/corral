@@ -48,6 +48,14 @@ for (const tc of cases) {
     const cm = codexMenu(screen)
     assert.equal(cm.scrolled, !!tc.scrolled, `${tc.name}: codexMenu.scrolled mismatch`)
   }
+  if (tc.prompt_differs_from) {
+    const other = readFileSync(join(parityDir, tc.prompt_differs_from), 'utf8')
+    assert.equal(
+      menuPromptSame(screen, other, tc.agent),
+      false,
+      `${tc.name}: TS menuPromptSame(${tc.file}, ${tc.prompt_differs_from}) must be false`,
+    )
+  }
 }
 
 // Verify Codex cross-width prompt identity, wrapped 40-col codexAsk, commandClipped, and log refinement.
@@ -162,6 +170,55 @@ for (const tc of cases) {
     codexQuestionKey(qSpaceA),
     codexQuestionKey(qSpaceB),
     'TS codexQuestionKey must distinguish single-space vs double-space options',
+  )
+
+  // Review 4 regression 1: codexQuestionKey must stay stable when the same
+  // question rewraps (e.g. "Archive to the staging directory" wrapping onto a
+  // second line), while still keeping non-wrap double spaces distinct.
+  const qWrapWide = [
+    'Questions 1/1',
+    'Which destination?',
+    '› 1. Archive to the staging directory',
+    '  2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const qWrapNarrow = [
+    'Questions 1/1',
+    'Which destination?',
+    '  1. Archive to the staging',
+    '     directory',
+    '› 2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  assert.equal(
+    codexQuestionKey(qWrapWide),
+    codexQuestionKey(qWrapNarrow),
+    'TS codexQuestionKey must remain equal when the same option label rewraps across lines',
+  )
+  const qWrapDblWide = [
+    'Questions 1/1',
+    'Which destination?',
+    '› 1. Archive  to the staging directory',
+    '  2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const qWrapDblNarrow = [
+    'Questions 1/1',
+    'Which destination?',
+    '  1. Archive  to the staging',
+    '     directory',
+    '› 2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  assert.equal(
+    codexQuestionKey(qWrapDblWide),
+    codexQuestionKey(qWrapDblNarrow),
+    'TS codexQuestionKey must match across rewrap while preserving in-line double space',
+  )
+  assert.notEqual(
+    codexQuestionKey(qWrapNarrow),
+    codexQuestionKey(qWrapDblNarrow),
+    'TS codexQuestionKey must still distinguish non-wrap double space when wrapped elsewhere',
   )
 
   // Finding 5: heredoc blank lines and leading indentation inside command body.

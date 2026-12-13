@@ -320,5 +320,26 @@
       "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)",
       "No, and tell Codex what to do differently (esc)"
     ]
+  },
+  {
+    "name": "codex-heredoc-pipe-base",
+    "agent": "codex",
+    "file": "codex-heredoc-pipe-base.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-heredoc-pipe-indent",
+    "agent": "codex",
+    "file": "codex-heredoc-pipe-indent.txt",
+    "selected": 0,
+    "prompt_differs_from": "codex-heredoc-pipe-base.txt",
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
   }
 ]

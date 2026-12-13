@@ -8515,14 +8515,38 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					menuWant = wantTarget
 					gate += ":" + hex.EncodeToString([]byte(wantTarget))
 				}
-				if front.agent == "codex" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && liveCodexCallID != "" {
-					expectedCodexID := liveCodexCallID
+				if front.agent == "codex" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && (liveCodexCallID != "" || strings.TrimSpace(b.InstanceID) != "") {
+					expectedCodexID := strings.TrimSpace(b.InstanceID)
+					if expectedCodexID == "" {
+						expectedCodexID = liveCodexCallID
+					}
 					expectedCodexLog := front.log
+					expectedDigest := liveReplyDigest
+					if expectedDigest == "" {
+						expectedDigest = b.Digest
+					}
+					expectedInitScreen := initialReplyScreen
+					moved := keysHasEnter(b.Keys) && len(b.Keys) > 1
 					sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
 						replyScreenText = string(finalRaw)
 						replyScreenFromCache = false
 						cxFinal := s.verifyCodexLiveCall(vctx, sess, b.Pane, expectedCodexLog, expectedCodexID)
-						if cxFinal.Status != convo.InstanceOK || cxFinal.CallID != expectedCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, string(finalRaw)) {
+						switch cxFinal.Status {
+						case convo.InstanceOK:
+							if cxFinal.CallID != expectedCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, string(finalRaw)) {
+								s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedCodexID)
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+						case convo.InstanceLogUnreadable:
+							_, finalDigest, _ := screenOf(finalRaw)
+							if !moved {
+								if finalDigest != expectedDigest {
+									return &sshFinalRefusal{Status: 10, Reason: "menu_changed", Screen: finalRaw}
+								}
+							} else if !codexCursorOnlyDiff(expectedInitScreen, string(finalRaw)) {
+								return &sshFinalRefusal{Status: 10, Reason: "menu_changed", Screen: finalRaw}
+							}
+						default:
 							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedCodexID)
 							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 						}

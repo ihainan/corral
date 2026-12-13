@@ -255,3 +255,22 @@ func (s *Server) codexLogPathForHerdrPane(ctx context.Context, sess *term.Sessio
 	}
 	return ""
 }
+
+var codexMenuCursorRe = regexp.MustCompile(`^([ \t]*)›([ \t]+[1-9][.)][ \t])`)
+
+// codexCursorOnlyDiff reports whether screens a and b are byte-for-byte
+// identical (modulo steadyScreen blink normalization) once the leading Codex
+// menu cursor glyph ("›") on numbered option rows is replaced with a space.
+// Used when the rollout log is temporarily unreadable at the final check after
+// arrow keys moved the cursor: exact layout/bytes only, no resize tolerance.
+func codexCursorOnlyDiff(a, b string) bool {
+	norm := func(s string) string {
+		clean := strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", ""), " \t\n")
+		lines := strings.Split(clean, "\n")
+		for i, l := range lines {
+			lines[i] = codexMenuCursorRe.ReplaceAllString(l, "${1} ${2}")
+		}
+		return string(steadyScreen([]byte(strings.Join(lines, "\n"))))
+	}
+	return norm(a) == norm(b)
+}

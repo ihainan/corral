@@ -660,7 +660,7 @@ function hasCueInTail(lines: string[], start: number, end: number, re: RegExp): 
   return false
 }
 
-export type Choice = { key: string; label: string; rawLabel?: string; wrappedLabel?: string; desc?: string; keys?: string[]; truncated?: boolean } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification; wrappedLabel: option lines joined with '\n' preserving wrap points)
+export type Choice = { key: string; label: string; rawLabel?: string; wrappedLabel?: string; exactLabel?: string; desc?: string; keys?: string[]; truncated?: boolean } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification; wrappedLabel: option lines joined with '\n' preserving wrap points; exactLabel: wrap-joined option text preserving all in-line whitespace)
 
 // footerSupportsDigitKeys reports whether a menu's footer explicitly advertises
 // digit-key selection for its options (e.g. "1-4 to select", "press number to
@@ -881,7 +881,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   }
   const footer = rawFooter ?? lines.slice(end).join(' ')
   const useDigits = footerSupportsDigitKeys(footer)
-  const rows: { key: string; label: string; rawLabel: string; wrappedLabel: string; desc?: string; selected: boolean; submit?: boolean; truncated?: boolean }[] = []
+  const rows: { key: string; label: string; rawLabel: string; wrappedLabel: string; exactLabel: string; desc?: string; selected: boolean; submit?: boolean; truncated?: boolean }[] = []
   let marked = 0
   let top = -1
   let more: { text: string; softWrap: boolean; rawCols: number }[] = [] // (lines going on from the choice above them)
@@ -895,7 +895,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
           const selected = !!sm[1]
           if (selected) marked++
           const lbl = sm[2]
-          rows.unshift({ key: '↵', label: lbl, rawLabel: lbl, wrappedLabel: lbl, selected, submit: true })
+          rows.unshift({ key: '↵', label: lbl, rawLabel: lbl, wrappedLabel: lbl, exactLabel: lbl, selected, submit: true })
           seenSubmit = true
           continue
         }
@@ -993,7 +993,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       return out
     }
     const fullLabel = codex ? normCodexLabel(label) : label.replace(/\s+/g, ' ').trim()
-    rows.unshift({ key: m[2], label: clipped(fullLabel), rawLabel: fullLabel, wrappedLabel: wrappedLines.join('\n'), ...(desc ? { desc } : {}), selected })
+    rows.unshift({ key: m[2], label: clipped(fullLabel), rawLabel: fullLabel, wrappedLabel: wrappedLines.join('\n'), exactLabel: label.trim(), ...(desc ? { desc } : {}), selected })
     if (selected) marked++
   }
   if (top > 0) {
@@ -1014,6 +1014,9 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       }
       if (!last.wrappedLabel.endsWith('…')) {
         last.wrappedLabel += '…'
+      }
+      if (!last.exactLabel.endsWith('…')) {
+        last.exactLabel += '…'
       }
       last.truncated = true
       hasScrollCue = true
@@ -1062,6 +1065,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     label: r.label,
     rawLabel: r.rawLabel,
     wrappedLabel: r.wrappedLabel,
+    exactLabel: r.exactLabel,
     ...(r.desc ? { desc: r.desc } : {}),
     ...(r.truncated ? { truncated: true } : {}),
     ...(!useDigits || r.submit ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
@@ -2173,9 +2177,11 @@ export function codexCursor(text: string): number | undefined {
 }
 
 // codexQuestionKey: a Codex question as drawn — its words, which of how
-// many, and its choices (preserving in-line whitespace so options like
-// "release candidate" and "releasecandidate" stay distinct): one question told
-// from another of the same words. Null: not a question told apart.
+// many, and its choices (normalizing only wrap points the same way Codex menu
+// joining does, while preserving in-line whitespace so options like
+// "release candidate", "release  candidate", and "releasecandidate" stay
+// distinct): one question told from another of the same words. Null: not a
+// question told apart.
 export function codexQuestionKey(text: string): string | null {
   const a = codexAsk(text)
   if (!a || a.kind !== 'question') return null
@@ -2186,8 +2192,20 @@ export function codexQuestionKey(text: string): string | null {
     a.index,
     a.total,
     m.out.length,
-    ...m.out.map((o) => `${o.key}:${o.wrappedLabel ?? o.rawLabel ?? o.label}`),
+    ...m.out.map((o) => `${o.key}:${o.exactLabel ?? o.rawLabel ?? o.label}`),
   ].join('\n')
+}
+
+// codexSameQuestion reports whether screens a and b show the same Codex
+// request_user_input question, tolerating wrap-point differences (including
+// mid-word wraps) via menuPromptSame/sameWrappedText while keeping index/total,
+// option keys/truncation, and all in-line whitespace strict.
+export function codexSameQuestion(a: string, b: string): boolean {
+  const qa = codexAsk(a)
+  const qb = codexAsk(b)
+  if (!qa || !qb || qa.kind !== 'question' || qb.kind !== 'question') return false
+  if (qa.index !== qb.index || qa.total !== qb.total) return false
+  return menuPromptSame(a, b, 'codex')
 }
 
 // isSoftWrapNewline mirrors internal/convo/menu_enter.go: a '\n' that could
@@ -2306,7 +2324,7 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       if (!bodyAbove) start = topHeader
     }
     const stripBoxSides = (l: string): string => {
-      const m = /^\s*[│|](.*)[│|]\s*$/.exec(l)
+      const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
       return m ? m[1] : l
     }
     const leadingSpaces = (s: string): number => {

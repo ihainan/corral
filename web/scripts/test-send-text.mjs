@@ -300,6 +300,40 @@ for (const key of [
       assert.deepEqual(sentBodies[0].keys, ['down'])
     }
   }
+
+  // 6f. Review 4 regression 1: codexAnswerWith must succeed when the same
+  //     question rewraps after `down` (e.g. pane narrowed so "directory" wraps
+  //     onto the next line while call_A and cursor position remain valid).
+  {
+    const wideScreen = [
+      'Questions 1/1',
+      'Which destination?',
+      '› 1. Archive to the staging directory',
+      '  2. None of the above',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const narrowAfterDown = [
+      'Questions 1/1',
+      'Which destination?',
+      '  1. Archive to the staging',
+      '     directory',
+      '› 2. None of the above',
+      '  tab to add notes | enter to submit answer',
+    ].join('\n')
+    const sentBodies = []
+    const target = {
+      key: 'cx-r4-rewrap-note',
+      agent: 'codex',
+      screen: async () => ({ text: narrowAfterDown, digest: 'dNarrow', instance_id: 'call_A' }),
+      reply: async (body) => {
+        sentBodies.push(body)
+      },
+    }
+    await codexAnswerWith(target, { text: wideScreen, digest: 'dWide', instance_id: 'call_A' }, 2, 'archive note', () => true)
+    assert.equal(sentBodies.length, 2, 'rewrapped same question must send down and then submit note text')
+    assert.deepEqual(sentBodies[0], { digest: 'dWide', instance_id: 'call_A', keys: ['down'], once: true })
+    assert.deepEqual(sentBodies[1], { digest: 'dNarrow', instance_id: 'call_A', text: 'archive note', once: true })
+  }
 }
 
 console.log(`sendText: ${cases.length} shared cases + unit/refusal/i18n/boundary/codex-reply tests passed`)

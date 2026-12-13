@@ -593,3 +593,215 @@ func TestCodexReview3Bindings(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexReview4FinalUnreadableLog(t *testing.T) {
+	wideBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-142x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-40x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wideMoved := strings.Replace(
+		strings.Replace(string(wideBytes), "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  2. Yes, and don't ask again",
+		"› 2. Yes, and don't ask again",
+		1,
+	)
+	narrowMoved := strings.Replace(
+		strings.Replace(string(narrowBytes), "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  2. Yes, and don't ask again",
+		"› 2. Yes, and don't ask again",
+		1,
+	)
+	const opt2Choice = "Yes, and don't ask again for commands that start with `touch out.txt` (p)"
+	callA := `{"timestamp":"2026-12-13T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_A","arguments":"{\"cmd\":\"touch out.txt\",\"workdir\":\"/home/alice/cxsweep1/work\"}"}}`
+
+	var logMu sync.Mutex
+	var logHookFn func() ([]byte, bool)
+	codexInstanceLogMu.Lock()
+	prevHook := codexInstanceLogHook
+	codexInstanceLogHook = func(_ context.Context, _ *term.Session, _, _ string) ([]byte, bool) {
+		logMu.Lock()
+		fn := logHookFn
+		logMu.Unlock()
+		if fn == nil {
+			return nil, false
+		}
+		return fn()
+	}
+	codexInstanceLogMu.Unlock()
+	t.Cleanup(func() {
+		codexInstanceLogMu.Lock()
+		codexInstanceLogHook = prevHook
+		codexInstanceLogMu.Unlock()
+	})
+	setLogFn := func(fn func() ([]byte, bool)) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logHookFn = fn
+	}
+	setLog := func(data string, ok bool) {
+		setLogFn(func() ([]byte, bool) {
+			if !ok {
+				return nil, false
+			}
+			return []byte(data), true
+		})
+	}
+
+	// Reviewer's exact sequence: load A while log is readable (gets call_A),
+	// then make log temporarily unreadable while screen A and its digest stay
+	// unchanged, and press Enter. Must succeed (exact digest fallback), NOT 409.
+	t.Run("unreadable_both_checks_same_digest_allowed", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(callA+"\n", true)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "load call_A")
+		digA, _ := r.json()["digest"].(string)
+		instA, _ := r.json()["instance_id"].(string)
+		if instA != "call_A" {
+			t.Fatalf("instance_id = %q, want call_A", instA)
+		}
+
+		// Log becomes temporarily unreadable; screen bytes remain identical.
+		setLog("", false)
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": instA,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "same-digest reply with temporarily unreadable log must succeed")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("sent = %d, want 1", got)
+		}
+	})
+
+	// Initial check reads call_A cleanly, then log becomes unreadable before the
+	// final check while screen bytes remain identical: must succeed.
+	t.Run("unreadable_final_check_same_digest_allowed", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(callA+"\n", true)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "load call_A")
+		digA, _ := r.json()["digest"].(string)
+		instA, _ := r.json()["instance_id"].(string)
+
+		var reads int
+		setLogFn(func() ([]byte, bool) {
+			reads++
+			if reads == 1 {
+				return []byte(callA + "\n"), true
+			}
+			return nil, false
+		})
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": instA,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "same-digest reply when log turns unreadable at final check must succeed")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("sent = %d, want 1", got)
+		}
+	})
+
+	// Initial check reads call_A cleanly, then before the final check the pane
+	// resizes to 40 cols AND the log becomes unreadable: without a readable log
+	// confirming call_A, strict digest applies (no resize tolerance) -> 409, 0 keys.
+	t.Run("unreadable_final_check_resized_refused", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(callA+"\n", true)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "load call_A")
+		digA, _ := r.json()["digest"].(string)
+		instA, _ := r.json()["instance_id"].(string)
+
+		var reads int
+		setLogFn(func() ([]byte, bool) {
+			reads++
+			if reads == 1 {
+				hd.setScreen(string(narrowBytes))
+				return []byte(callA + "\n"), true
+			}
+			return nil, false
+		})
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": instA,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 409, "resized screen when log is unreadable at final check must refuse")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent = %d keys on resized unreadable-log final check, want 0", got)
+		}
+	})
+
+	// Arrow move + Enter with temporarily unreadable log: allowed when only the
+	// cursor moved on the exact same screen, refused if the screen resized.
+	t.Run("unreadable_down_enter_same_width_allowed_and_resize_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			afterScreen string
+			wantStatus  int
+			wantTyped   int
+		}{
+			{name: "same_width_cursor_moved", afterScreen: wideMoved, wantStatus: 200, wantTyped: 2},
+			{name: "resized_after_down", afterScreen: narrowMoved, wantStatus: 409, wantTyped: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t)
+				admin := h.admin()
+				hd := newFakeHerdr(t)
+				hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+				hd.setScreen(string(wideBytes))
+				hd.onKeys = func(keys []any) {
+					if len(keys) == 1 && keys[0] == "down" {
+						hd.screen = tc.afterScreen
+					}
+				}
+				base, _ := herdrReplyEnv(t, h, admin, hd)
+
+				setLog(callA+"\n", true)
+				r := admin.do("GET", base+"screen", nil)
+				mustStatus(t, r, 200, "load call_A")
+				digA, _ := r.json()["digest"].(string)
+				instA, _ := r.json()["instance_id"].(string)
+
+				setLog("", false)
+				rRep := admin.do("POST", base+"reply", map[string]any{
+					"digest":      digA,
+					"instance_id": instA,
+					"keys":        []string{"down", "enter"},
+					"choice":      opt2Choice,
+				})
+				mustStatus(t, rRep, tc.wantStatus, tc.name)
+				if got := len(hd.typed()); got != tc.wantTyped {
+					t.Fatalf("%s: sent = %d, want %d", tc.name, got, tc.wantTyped)
+				}
+			})
+		}
+	})
+}

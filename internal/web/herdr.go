@@ -3344,7 +3344,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	// the bound Codex rollout call_id + screen command, and the initially-bound
 	// Claude process + pending instance on the final live screen right before
 	// sending Enter, digit, text, or Space.
-	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull string) error {
+	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull, afterDigest string, moved bool) error {
 		if still != nil && !still(pctx, reReader, afterFull) {
 			return errHerdrAlertGone
 		}
@@ -3355,7 +3355,27 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 			if wantCodexID != "" {
 				cxFinal := s.verifyCodexLiveCall(pctx, sess, pane, codexLogPath, wantCodexID)
-				if cxFinal.Status != convo.InstanceOK || cxFinal.CallID != wantCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, afterFull) {
+				switch cxFinal.Status {
+				case convo.InstanceOK:
+					if cxFinal.CallID != wantCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, afterFull) {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), wantCodexID)
+						return errCodexFinalInstanceChanged
+					}
+				case convo.InstanceLogUnreadable:
+					// Unreadable or absent log at final check: match initial
+					// check's rule — strict exact-digest only (no resize
+					// tolerance), no refusal just because the id cannot be
+					// confirmed.
+					if !moved {
+						if afterDigest != shownDigest {
+							return convo.ErrMenuChanged
+						}
+					} else if !codexCursorOnlyDiff(fullShown, afterFull) {
+						return convo.ErrMenuChanged
+					}
+				default:
+					// Readable log returned InstanceAnswered, InstanceSuperseded,
+					// InstanceAmbiguous, or InstanceNotFound: never fall back to digest.
 					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), wantCodexID)
 					return errCodexFinalInstanceChanged
 				}
@@ -3401,7 +3421,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		refScreenText = afterFull
-		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
+		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull, afterDigest, false)
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
@@ -3496,18 +3516,19 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						}
 						return "", convo.ErrMenuUnreadable
 					}
-					var afterFull, afterMenu string
+					var afterFull, afterMenu, afterDigest string
 					if readAsOCAnsi {
 						ansiRaw, aerr := reReader.ReadPaneANSI(pctx, pane, "visible", 0)
 						if aerr != nil {
-							afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, false)
+							afterFull, _, afterDigest, _, rerr = paneScreenFullFor(pctx, reReader, pane, false)
 							afterMenu = afterFull
 						} else {
 							afterMenu = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
 							afterFull = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(afterMenu), ""), " \t\n")
+							_, afterDigest, _ = screenOf([]byte(afterFull))
 						}
 					} else {
-						afterFull, _, _, _, rerr = paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+						afterFull, _, afterDigest, _, rerr = paneScreenFullFor(pctx, reReader, pane, readAsAgy)
 						afterMenu = afterFull
 					}
 					if rerr != nil {
@@ -3519,7 +3540,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						return "", convo.ErrMenuUnreadable
 					}
 					refScreenText = afterFull
-					verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
+					verr := verifyFinalHerdrInstance(pctx, reReader, afterFull, afterDigest, moved)
 					reReader.Close()
 					if verr != nil {
 						if moved && enterTyper != nil {
@@ -3598,13 +3619,13 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if rerr != nil {
 					return "", convo.ErrMenuUnreadable
 				}
-				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, readAsAgy)
+				afterFull, _, afterDigest, _, rerr := paneScreenFullFor(pctx, reReader, pane, readAsAgy)
 				if rerr != nil {
 					reReader.Close()
 					return "", convo.ErrMenuUnreadable
 				}
 				refScreenText = afterFull
-				verr := verifyFinalHerdrInstance(pctx, reReader, afterFull)
+				verr := verifyFinalHerdrInstance(pctx, reReader, afterFull, afterDigest, false)
 				reReader.Close()
 				if verr != nil {
 					return "", verr
@@ -3683,7 +3704,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		refScreenText = afterFull
-		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull)
+		finalErr := verifyFinalHerdrInstance(ctx, reReader, afterFull, afterDigest, false)
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
