@@ -805,3 +805,210 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 		}
 	})
 }
+
+func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
+	// Wide (142-col) and narrow (42-col, from live Codex 0.177 capture) views
+	// of the exact same approval prompt for Turn 1's custom_tool_call "exec".
+	wideScreen := "› Run exactly this shell command and nothing else: touch /home/user/tmp/corral/ux114/outside-cxw-narrow.txt (it is outside the workspace, request approval).\n" +
+		"\n" +
+		"• 我会按要求申请工作区外的写入权限，只执行这条命令。\n" +
+		"\n" +
+		"    ▸ Running touch /home/user/tmp/corral/ux114/outside-cxw-narrow.txt\n" +
+		"\n" +
+		"  Would you like to run the following command?\n" +
+		"\n" +
+		"  Environment: local\n" +
+		"\n" +
+		"  Reason: 目标文件在工作区外，是否允许执行这条 touch 命令？\n" +
+		"\n" +
+		"  $ touch /srv/outside/outside-cxw-narrow.txt\n" +
+		"\n" +
+		"› 1. Yes, proceed (y)\n" +
+		"  2. Yes, and don't ask again for commands that start with `touch /home/user/tmp/corral/ux114/outside-cxw-narrow.txt` (p)\n" +
+		"  3. No, and tell Codex what to do differently (esc)\n" +
+		"\n" +
+		"  Press enter to confirm or esc to cancel"
+
+	narrow42Screen := "› Run exactly this shell command and\n" +
+		"  nothing else: touch /home/user/tmp/\n" +
+		"  corral/ux114/outside-cxw-narrow.txt\n" +
+		"  (it is outside the workspace, request\n" +
+		"  approval).\n" +
+		"\n" +
+		"\n" +
+		"• 我会按要求申请工作区外的写入权限，只执行\n" +
+		"  这条命令。\n" +
+		"\n" +
+		"    ▸ Running touch /home/user/tmp/corr\n" +
+		"\n" +
+		"\n" +
+		"  Would you like to run the following\n" +
+		"  command?\n" +
+		"\n" +
+		"  Environment: local\n" +
+		"\n" +
+		"  Reason:\n" +
+		"  目标文件在工作区外，是否允许执行这条\n" +
+		"  touch 命令？\n" +
+		"\n" +
+		"  $ touch\n" +
+		"  /srv/outside/outside\n" +
+		"  -cxw-narrow.txt\n" +
+		"\n" +
+		"\n" +
+		"› 1. Yes, proceed (y)\n" +
+		"  2. Yes, and don't ask again for commands\n" +
+		"     that start with `touch /home/user/\n" +
+		"     tmp/corral/ux114/outside-cxw-\n" +
+		"     narrow.txt` (p)\n" +
+		"  3. No, and tell Codex what to do\n" +
+		"     differently (esc)\n" +
+		"\n" +
+		"  Press enter to confirm or esc to cancel"
+
+	const (
+		call1ID = "call_a62aa6e166604ae2b64f392160999b93"
+		call2ID = "call_8ebdbbec09994831b3df3bd4290fde60"
+	)
+	task1 := `{"timestamp":"2026-12-13T09:42:54.386Z","type":"event_msg","payload":{"type":"task_started"}}`
+	call1 := `{"timestamp":"2026-12-13T09:42:59.611Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_a62aa6e166604ae2b64f392160999b93","name":"exec","input":"text(await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow.txt\",sandbox_permissions:\"require_escalated\",justification:\"目标文件在工作区外，是否允许执行这条 touch 命令？\"}))\n"}}`
+	cmdDone1 := `{"timestamp":"2026-12-13T09:43:07.511Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-80cb51bf-c73f-445a-bd4e-d007705a3d2a","command":["/usr/bin/zsh","-lc","touch /srv/outside/outside-cxw-narrow.txt"],"parsed_cmd":[{"type":"unknown","cmd":"touch /srv/outside/outside-cxw-narrow.txt"}],"status":"completed","exit_code":0}}}`
+	out1 := `{"timestamp":"2026-12-13T09:43:07.544Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a62aa6e166604ae2b64f392160999b93","output":[{"type":"input_text","text":"Script completed\nWall time 7.8 seconds\nOutput:\n"}]}}`
+	call2SameCmd := `{"timestamp":"2026-12-13T09:44:40.153Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_8ebdbbec09994831b3df3bd4290fde60","name":"exec","input":"text(await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow.txt\",workdir:\"/other\",sandbox_permissions:\"require_escalated\",justification:\"目标文件在工作区外，是否允许执行这条 touch 命令？\"}))\n"}}`
+	callTwoEsc := `{"timestamp":"2026-12-13T09:45:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_two_esc","name":"exec","input":"await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow.txt\",sandbox_permissions:\"require_escalated\"}); await tools.exec_command({cmd:\"touch /srv/outside/other.txt\",sandbox_permissions:\"require_escalated\"});"}}`
+
+	var logMu sync.Mutex
+	var logData []byte
+	codexInstanceLogMu.Lock()
+	prevHook := codexInstanceLogHook
+	codexInstanceLogHook = func(_ context.Context, _ *term.Session, _, _ string) ([]byte, bool) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return append([]byte(nil), logData...), true
+	}
+	codexInstanceLogMu.Unlock()
+	t.Cleanup(func() {
+		codexInstanceLogMu.Lock()
+		codexInstanceLogHook = prevHook
+		codexInstanceLogMu.Unlock()
+	})
+	setLog := func(s string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logData = []byte(s)
+	}
+
+	t.Run("bound_exec_id_accepted_after_resize_to_42col", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(wideScreen)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(task1 + "\n" + call1 + "\n")
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "wide screen")
+		digWide, _ := r.json()["digest"].(string)
+		inst, _ := r.json()["instance_id"].(string)
+		logCmd, _ := r.json()["log_command"].(string)
+		if inst != call1ID {
+			t.Fatalf("instance_id = %q, want %q", inst, call1ID)
+		}
+		if logCmd != "touch /srv/outside/outside-cxw-narrow.txt" {
+			t.Fatalf("log_command = %q, want logged command", logCmd)
+		}
+
+		// Resize terminal to 42 cols before user clicks option 1.
+		hd.setScreen(narrow42Screen)
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "reply with bound exec call_id must succeed after 42-col resize")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
+		}
+	})
+
+	t.Run("bound_exec_id_refused_after_command_execution_or_new_call", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(wideScreen)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(task1 + "\n" + call1 + "\n")
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "wide screen")
+		digWide, _ := r.json()["digest"].(string)
+		inst1, _ := r.json()["instance_id"].(string)
+		if inst1 != call1ID {
+			t.Fatalf("instance_id = %q, want %q", inst1, call1ID)
+		}
+
+		// Case A: Turn 1 CommandExecution completed (even before custom_tool_call_output).
+		setLog(task1 + "\n" + call1 + "\n" + cmdDone1 + "\n")
+		hd.setScreen(narrow42Screen)
+		rDone := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst1,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rDone, 409, "reply after CommandExecution completed must refuse")
+		if code, _ := rDone.json()["error"].(string); code != "already_answered" {
+			t.Fatalf("error = %q, want already_answered", code)
+		}
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent %d keys after CommandExecution, want 0", got)
+		}
+
+		// Case B: Turn 1 finished and Turn 2 started a new exec call (same command, different call_id).
+		setLog(task1 + "\n" + call1 + "\n" + cmdDone1 + "\n" + out1 + "\n" + call2SameCmd + "\n")
+		rNew := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst1,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rNew, 409, "old card must be refused for new exec call_id")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent %d keys to %s, want 0", got, call2ID)
+		}
+	})
+
+	t.Run("multiple_escalated_exec_calls_fail_closed_to_strict_digest", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(wideScreen)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(task1 + "\n" + callTwoEsc + "\n")
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "wide screen with 2 escalated calls")
+		digWide, _ := r.json()["digest"].(string)
+		if inst, _ := r.json()["instance_id"].(string); inst != "" {
+			t.Fatalf("2 escalated calls must attach no instance_id, got %q", inst)
+		}
+
+		hd.setScreen(narrow42Screen)
+		rResized := admin.do("POST", base+"reply", map[string]any{
+			"digest": digWide,
+			"keys":   []string{"enter"},
+			"choice": "Yes, proceed (y)",
+		})
+		mustStatus(t, rResized, 409, "resized reply without bound id must refuse")
+		if code, _ := rResized.json()["error"].(string); code != "screen_changed" {
+			t.Fatalf("error = %q, want screen_changed", code)
+		}
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent %d keys, want 0", got)
+		}
+	})
+}

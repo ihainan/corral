@@ -419,7 +419,7 @@ func (c *Codex) provTold(cmd string) {
 
 var (
 	stdinOf  = regexp.MustCompile(`write_stdin\(\s*\{\s*session_id\s*:\s*"?(\d{1,10})`)
-	execOf   = regexp.MustCompile(`exec_command\s*\(`)
+	execOf   = regexp.MustCompile(`(?:exec_command|shell_command|local_shell|tools\.shell)\s*\(`)
 	cellIDOf = regexp.MustCompile(`Script running with cell ID ([\w-]{1,64})`)
 )
 

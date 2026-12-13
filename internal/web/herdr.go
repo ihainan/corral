@@ -2225,6 +2225,9 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 					s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cxMatch.CallID)
 					resp["instance_id"] = cxMatch.CallID
 					resp["instance_status"] = cxMatch.Status
+					if cxMatch.Cmd != "" {
+						resp["log_command"] = cxMatch.Cmd
+					}
 				}
 			}
 		case convo.InstanceNotFound:
@@ -2809,6 +2812,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				liveCodexCallID = cxMatch.CallID
 				if liveCodexCallID != "" {
 					screen["instance_id"] = liveCodexCallID
+					if cxMatch.Cmd != "" {
+						screen["log_command"] = cxMatch.Cmd
+					}
 				}
 			} else if reqInstID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)

@@ -15,6 +15,7 @@ type CodexPendingCall struct {
 	Name          string
 	Cmd           string
 	Justification string
+	Workdir       string
 	Questions     []string
 }
 
@@ -27,13 +28,14 @@ type CodexInstanceMatch struct {
 	Name          string         `json:"name,omitempty"`
 	Cmd           string         `json:"cmd,omitempty"`
 	Justification string         `json:"justification,omitempty"`
+	Workdir       string         `json:"workdir,omitempty"`
 	Questions     []string       `json:"questions,omitempty"`
 	Candidates    []string       `json:"candidates,omitempty"`
 }
 
 func isCodexExecToolName(name string) bool {
 	switch name {
-	case "exec_command", "shell_command", "shell", "local_shell", "container.exec":
+	case "exec", "exec_command", "shell_command", "shell", "local_shell", "container.exec":
 		return true
 	default:
 		return false
@@ -49,12 +51,12 @@ func isCodexPatchToolName(name string) bool {
 	}
 }
 
-// extractCodexCallArgs pulls command, justification, or question texts from a
-// Codex function_call's JSON arguments (mirroring codexFn).
-func extractCodexCallArgs(name, args string) (cmd, justification string, questions []string) {
+// extractCodexCallArgs pulls command, justification, workdir, or question texts
+// from a Codex function_call's JSON arguments (mirroring codexFn).
+func extractCodexCallArgs(name, args string) (cmd, justification, workdir string, questions []string) {
 	var a map[string]json.RawMessage
 	if json.Unmarshal([]byte(args), &a) != nil {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	str := func(k string) string {
 		var s string
@@ -70,11 +72,17 @@ func extractCodexCallArgs(name, args string) (cmd, justification string, questio
 		}
 		if cmd == "" {
 			var argv []string
-			if json.Unmarshal(a["command"], &argv) == nil {
+			if json.Unmarshal(a["cmd"], &argv) == nil && len(argv) > 0 {
+				cmd = shellLine(argv)
+			} else if json.Unmarshal(a["command"], &argv) == nil && len(argv) > 0 {
 				cmd = shellLine(argv)
 			}
 		}
-		return clean(cmd), clean(str("justification")), nil
+		wd := str("workdir")
+		if wd == "" {
+			wd = str("cwd")
+		}
+		return clean(cmd), clean(str("justification")), clean(wd), nil
 	}
 	if name == "request_user_input" {
 		var qs []struct {
@@ -85,10 +93,38 @@ func extractCodexCallArgs(name, args string) (cmd, justification string, questio
 			for _, q := range qs {
 				out = append(out, clean(q.Question))
 			}
-			return "", "", out
+			return "", "", "", out
 		}
 	}
-	return "", "", nil
+	return "", "", "", nil
+}
+
+func codexCommandExecutionMatches(item *codexItem, wantCmd string) bool {
+	if item == nil || wantCmd == "" {
+		return false
+	}
+	want := normalizeCodexMultilineForMatch(wantCmd)
+	if want == "" {
+		return false
+	}
+	try := func(s string) bool {
+		s = clean(s)
+		return s != "" && normalizeCodexMultilineForMatch(s) == want
+	}
+	if len(item.Command) > 0 {
+		if try(shellLine(item.Command)) || try(strings.Join(item.Command, " ")) {
+			return true
+		}
+		if n := len(item.Command); n >= 3 && strings.HasPrefix(item.Command[n-2], "-") && strings.HasSuffix(item.Command[n-2], "c") {
+			if try(item.Command[n-1]) {
+				return true
+			}
+		}
+	}
+	if len(item.Parsed) == 1 && try(item.Parsed[0].Cmd) {
+		return true
+	}
+	return false
 }
 
 // parseCodexPendingCalls scans Codex rollout JSONL bytes (full file or tail
@@ -135,6 +171,14 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				if id := clip(strings.TrimSpace(p.Item.ID), maxID); id != "" && p.Item.Status != "in_progress" {
 					completed[id] = true
 				}
+				if p.Item.Type == "CommandExecution" && p.Item.Status != "in_progress" {
+					for _, call := range allCalls {
+						if !completed[call.CallID] && call.Name == "exec" && call.Cmd != "" && codexCommandExecutionMatches(p.Item, call.Cmd) {
+							completed[call.CallID] = true
+							break
+						}
+					}
+				}
 			case "web_search_end", "view_image_tool_call", "mcp_tool_call_end":
 				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
 					completed[id] = true
@@ -147,10 +191,16 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				if id == "" {
 					continue
 				}
-				var cmd, just string
+				var cmd, just, wd string
 				var qs []string
 				if p.Type == "function_call" {
-					cmd, just, qs = extractCodexCallArgs(p.Name, p.Arguments)
+					cmd, just, wd, qs = extractCodexCallArgs(p.Name, p.Arguments)
+				} else if p.Name == "exec" {
+					if parsed, ok := extractCodexExecCall(p.Input); ok {
+						cmd = parsed.Cmd
+						just = parsed.Justification
+						wd = parsed.Workdir
+					}
 				}
 				if idx, dup := seen[id]; dup {
 					allCalls[idx].Name = p.Name
@@ -159,6 +209,9 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					}
 					if just != "" {
 						allCalls[idx].Justification = just
+					}
+					if wd != "" {
+						allCalls[idx].Workdir = wd
 					}
 					if len(qs) > 0 {
 						allCalls[idx].Questions = qs
@@ -170,6 +223,7 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 						Name:          p.Name,
 						Cmd:           cmd,
 						Justification: just,
+						Workdir:       wd,
 						Questions:     qs,
 					})
 				}
@@ -205,6 +259,7 @@ func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
 			Name:          pending[0].Name,
 			Cmd:           pending[0].Cmd,
 			Justification: pending[0].Justification,
+			Workdir:       pending[0].Workdir,
 			Questions:     pending[0].Questions,
 		}
 	default:
@@ -246,6 +301,7 @@ func VerifyCodexCallPending(jsonlData []byte, wantCallID string) CodexInstanceMa
 				Name:          pending[0].Name,
 				Cmd:           pending[0].Cmd,
 				Justification: pending[0].Justification,
+				Workdir:       pending[0].Workdir,
 				Questions:     pending[0].Questions,
 			}
 		}
@@ -255,6 +311,7 @@ func VerifyCodexCallPending(jsonlData []byte, wantCallID string) CodexInstanceMa
 			Name:          pending[0].Name,
 			Cmd:           pending[0].Cmd,
 			Justification: pending[0].Justification,
+			Workdir:       pending[0].Workdir,
 			Questions:     pending[0].Questions,
 		}
 	default:
