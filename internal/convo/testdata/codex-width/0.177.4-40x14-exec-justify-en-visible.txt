@@ -1,0 +1,14 @@
+
+  Would you like to run the following
+  command?
+
+  Environment: local
+
+  Reason: Sync the built dashboard to
+  the release directory on this host,
+  [… 13 lines] ^a view all
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for
+     commands that start with `rsync -a
+  Press enter to confirm or esc to
+  cancel

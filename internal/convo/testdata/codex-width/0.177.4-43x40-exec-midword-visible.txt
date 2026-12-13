@@ -1,0 +1,40 @@
+› #exec-cjk go
+if something went wrong
+
+
+› #exec-midword go
+
+
+    ▸ Running curl -fsS https://example.com
+
+
+  Would you like to run the following
+  command?
+
+  Environment: local
+
+  $ curl -fsS
+  https://example.com/api/v1/devices/AAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAA/push -o out.bin
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands
+     that start with `curl -fsS https://
+     example.com/api/v1/devices/
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/push -o
+     out.bin` (p)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to cancel
