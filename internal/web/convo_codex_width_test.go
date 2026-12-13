@@ -2,15 +2,19 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/term"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestCodexResizeTolerantReplyGate(t *testing.T) {
@@ -1149,4 +1153,154 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
 		}
 	})
+}
+
+// TestCodexHerdrActionRequiredTitleResizeReply exercises the full HTTP screen +
+// resized reply flow WITHOUT codexInstanceLogHook: codexLogPathForHerdrPane ->
+// codexFront -> codexPaneSure -> codexTitleAgrees -> SSH rollout tail read.
+// A real Codex 0.177 pane blocked on an exec approval sets its terminal title
+// to "[ ! ] Action Required | <name> | <project>" (blinking with "[ . ] …").
+func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
+	wideBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-142x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-40x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		threadUUID = "01a1cd3b-8a27-75f1-ba56-dd9f7f22cd01"
+		threadName = "运行外部 touch 命令"
+		projCwd    = "/home/alice/cxtest"
+		logPath    = "/home/alice/.codex/sessions/2026/12/13/rollout-2026-12-13T10-00-00-" + threadUUID + ".jsonl"
+		callID     = "call_action_req_resize_1"
+	)
+	rollout := `{"timestamp":"2026-12-13T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"` + callID + `","arguments":"{\"cmd\":\"touch out.txt\",\"workdir\":\"/home/alice/cxtest\"}"}}` + "\n"
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"fd_open_rollout", "fd"},
+		{"daemon_argv_named", "argv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			hd := newFakeHerdr(t)
+			titleBang := "[ ! ] Action Required | " + threadName + " | cxtest"
+			titleDot := "[ . ] Action Required | " + threadName + " | cxtest"
+			makeAgent := func(title string) []any {
+				return []any{map[string]any{
+					"pane_id":                 "w1:p1",
+					"agent":                   "codex",
+					"agent_status":            "blocked",
+					"cwd":                     projCwd,
+					"terminal_title_stripped": title,
+				}}
+			}
+			hd.setSnapshot(nil, makeAgent(titleBang))
+			hd.setScreen(string(wideBytes))
+
+			var curTitle atomic.Value
+			curTitle.Store(titleBang)
+
+			srv := h.sshServer(t.TempDir())
+			srv.HandleExec(func(cmd string) func(ssh.Channel) {
+				if cmd == herdr.KeysCommand {
+					return noHerdrConfig
+				}
+				if strings.Contains(cmd, "CORRAL_REPLY_PROBE=1") {
+					return func(ch ssh.Channel) {
+						ch.Write([]byte("CORRAL_REPLY_PROBE=1\x00bootid=11111111-1111-4111-8111-111111111111\x00btime=1700000000\x00hz=100\x00otherfg=codex\x00otherowns=0\x00totalclaude=0\x00"))
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				if cmd == herdr.DiscoverCommand {
+					return func(ch ssh.Channel) {
+						b, _ := json.Marshal(map[string]any{"sessions": []any{map[string]any{"name": "default", "default": true, "running": true, "socket_path": hd.path}}})
+						ch.Write(b)
+						ch.CloseWrite()
+						time.Sleep(50 * time.Millisecond)
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				if strings.Contains(cmd, "python3 -I -c") && strings.Contains(cmd, "codex_ep") {
+					return func(ch ssh.Channel) {
+						tNow := curTitle.Load().(string)
+						rec := strings.Join([]string{
+							"w1:p1", "1234", "5678", "1700000000000", projCwd,
+							threadUUID, logPath, threadName, "", "",
+							"1", "0", tc.src, "0", "", "0", tNow,
+						}, "\x1f") + "\x00"
+						ch.Write([]byte(rec))
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				if strings.Contains(cmd, "tail -c") && strings.Contains(cmd, logPath) {
+					return func(ch ssh.Channel) {
+						ch.Write([]byte(rollout))
+						ch.CloseWrite()
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				return nil
+			})
+
+			r := admin.do("POST", "/api/hosts", map[string]any{
+				"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+				"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "herdr",
+			})
+			mustStatus(t, r, 201, "create host")
+			r = admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
+			mustStatus(t, r, 201, "open herdr session")
+			sessID := r.json()["id"].(string)
+			eventually(t, "herdr session was never discovered", func() bool { return h.srv.herdrSocks.get(sessID) == hd.path })
+			eventually(t, "initial herdr snapshot never loaded [ ! ] title", func() bool {
+				p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+				return ok && p.Title == titleBang
+			})
+			base := "/api/sessions/" + sessID + "/herdr/panes/w1:p1/"
+
+			// 1. Wide screen with "[ ! ] Action Required | <name> | <project>" returns instance_id.
+			rScr := admin.do("GET", base+"screen", nil)
+			mustStatus(t, rScr, 200, "wide screen")
+			digWide, _ := rScr.json()["digest"].(string)
+			inst, _ := rScr.json()["instance_id"].(string)
+			if inst != callID {
+				t.Fatalf("screen instance_id = %q, want %q (resp=%v)", inst, callID, rScr.json())
+			}
+
+			// 2. Narrow the pane AND blink BOTH the herdr snapshot title and the SSH probe title to "[ . ] Action Required | <name> | <project>".
+			hd.setScreen(string(narrowBytes))
+			curTitle.Store(titleDot)
+			hd.setSnapshot(nil, makeAgent(titleDot))
+			h.srv.herdrSocks.poke(sessID)
+			eventually(t, "herdr snapshot never flipped to [ . ] title", func() bool {
+				p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+				return ok && p.Title == titleDot
+			})
+
+			// 3. Reply with the pre-resize digest + instance_id is accepted across resize and sends enter to w1:p1.
+			rRep := admin.do("POST", base+"reply", map[string]any{
+				"digest":      digWide,
+				"instance_id": inst,
+				"keys":        []string{"enter"},
+				"choice":      "Yes, proceed (y)",
+			})
+			mustStatus(t, rRep, 200, "resized reply with Action Required title must succeed")
+			typed := hd.typed()
+			if len(typed) != 1 || typed[0]["method"] != "pane.send_keys" || typed[0]["pane_id"] != "w1:p1" {
+				t.Fatalf("unexpected key request: %v", typed)
+			}
+			keys, _ := typed[0]["keys"].([]any)
+			if len(keys) != 1 || keys[0] != "enter" {
+				t.Fatalf("keys = %v, want [enter] (req=%v)", keys, typed[0])
+			}
+		})
+	}
 }

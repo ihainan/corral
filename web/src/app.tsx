@@ -6,7 +6,7 @@ import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, sto
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
-import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
+import { corralChangelogUrl } from './lib/docLinks'
 import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
@@ -723,7 +723,13 @@ function UpdateNotice({ loaded }: { loaded: string }) {
             reloadPage()
           },
         },
-        { sticky: true, link: { label: t('app.changelog'), href: CORRAL_CHANGELOG_URL } },
+        {
+          sticky: true,
+          link: {
+            label: () => t('app.changelog'),
+            href: () => corralChangelogUrl(getLang()),
+          },
+        },
       )
     }
     showToastRef.current = showUpdateToast

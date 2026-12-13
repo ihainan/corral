@@ -794,6 +794,30 @@ export function titleRead(r: AgentRow): string | undefined {
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
 
+const CODEX_SPINNER_ONLY = /^[\s·✢✳✶✻✽*⠀-⣿◐◑◒◓○●◌]+$/u
+
+function isCodexStatusSegment(seg: string): boolean {
+  const s = seg.trim()
+  if (!s) return false
+  if (seg === '[ ! ] Action Required' || seg === '[ . ] Action Required') return true
+  return CODEX_SPINNER_ONLY.test(s)
+}
+
+// Drops at most one leading Codex 0.177 blinking status/spinner segment while
+// keeping the rest (thread name AND project) so "[ ! ]" <-> "[ . ]" blink does
+// not churn herdrRowGen while switching "Review | proj-a" -> "Review | proj-b"
+// still advances it.
+function stablePaneTitle(a: HerdrAgent): string {
+  if (!isCodex(a.agent)) return paneTitle(a.title)
+  const sep = a.title.indexOf(' | ')
+  if (sep >= 0) {
+    if (isCodexStatusSegment(a.title.slice(0, sep))) return a.title.slice(sep + 3).trim()
+  } else if (isCodexStatusSegment(a.title)) {
+    return ''
+  }
+  return paneTitle(a.title)
+}
+
 export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
   return herdrSummaryFingerprint({
     paneId: r.a.pane_id,
@@ -808,7 +832,7 @@ export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
     failed: r.a.failed,
     interrupted: r.a.interrupted,
     waitKind: r.a.wait_kind,
-    paneTitle: paneTitle(r.a.title),
+    paneTitle: stablePaneTitle(r.a),
     label: r.a.label,
     threadTitle: r.a.thread_title,
     bgCmds: r.a.bg_cmds,
@@ -841,7 +865,7 @@ export function currentHerdrSnapshot(sessionId: string, pane: string | undefined
   const { rows } = listAgents(lastList)
   const hit = rows.find((r) => r.key === key)
   if (!hit) return undefined
-  return { gen: herdrRowGen(hit), paneTitle: paneTitle(hit.a.title) }
+  return { gen: herdrRowGen(hit), paneTitle: stablePaneTitle(hit.a) }
 }
 
 export function useRunningSessions(on: boolean, every = 3000): { sessions: SessionInfo[] | null; failed: boolean } {

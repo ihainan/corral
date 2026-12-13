@@ -309,7 +309,7 @@ time.sleep(120)`)
 	titled := func(ti string) {
 		os.WriteFile(title, []byte(fmt.Sprintf(`{"result":{"pane":{"pane_id":"p1","terminal_title":%q}}}`, ti)), 0o644)
 	}
-	for _, ti := range []string{"[ ! ] Action Required | proj", "[ . ] Action Required | proj"} {
+	for _, ti := range []string{"[ ! ] Action Required | proj", "[ . ] Action Required | proj", "[ ! ] Action Required | Review | proj", "[ . ] Action Required | Review | proj"} {
 		titled(ti)
 		if got := run("cfree", []string{"ctrl+x"}); got != 9 || wrote() != "" {
 			t.Fatalf("%q: a message while it waits: exit %d, typed %q", ti, got, wrote())
@@ -322,7 +322,7 @@ time.sleep(120)`)
 		}
 	}
 	state("waiting", "permission prompt")
-	for _, ti := range []string{"proj", "Action Required", "x [ ! ] Action Required"} {
+	for _, ti := range []string{"proj", "Action Required", "x [ ! ] Action Required", "Review | proj | [ ! ] Action Required", "proj | [ . ] Action Required"} {
 		titled(ti)
 		if got := run("creply:"+shown, []string{"1"}); got != 9 || wrote() != "" {
 			t.Fatalf("%q: not waiting, no answer: exit %d, typed %q", ti, got, wrote())

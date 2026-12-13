@@ -308,20 +308,29 @@ const readmeZh = readFileSync(fileURLToPath(new URL('../../README.zh-CN.md', imp
   assert.ok(zhLinks.quickStart.includes('README.zh-CN.md'))
   assert.ok(zhLinks.hostRequirements.includes('docs/zh-CN/hosts.md'))
   assert.ok(zhLinks.faq.includes('docs/zh-CN/operations.md'))
-  assert.ok(zhLinks.changelog.endsWith('/CHANGELOG.md'))
+  assert.equal(zhLinks.changelog, docLinks.CORRAL_CHANGELOG_ZH_URL)
+  assert.ok(zhLinks.changelog.endsWith('/CHANGELOG.zh-CN.md'))
+  assert.equal(docLinks.corralChangelogUrl('zh-CN'), docLinks.CORRAL_CHANGELOG_ZH_URL)
+  assert.equal(docLinks.corralChangelogUrl('zh'), docLinks.CORRAL_CHANGELOG_ZH_URL)
 
   const enLinks = docLinks.corralDocLinks('en')
   assert.ok(enLinks.quickStart.includes('README.md#getting-started'))
   assert.ok(enLinks.hostRequirements.includes('docs/hosts.md'))
   assert.ok(enLinks.faq.includes('docs/operations.md'))
   assert.equal(enLinks.changelog, docLinks.CORRAL_CHANGELOG_URL)
+  assert.equal(docLinks.corralChangelogUrl('en'), docLinks.CORRAL_CHANGELOG_URL)
 
   assert.ok(settingsSrc.includes('settings.about.quickStart'))
   assert.ok(settingsSrc.includes('settings.about.hostReqs'))
   assert.ok(settingsSrc.includes('settings.about.faq'))
   assert.ok(settingsSrc.includes('settings.about.changelog'))
-  assert.ok(appSrc.includes('CORRAL_CHANGELOG_URL'))
-  assert.ok(appSrc.includes("t('app.changelog')"))
+  assert.ok(settingsSrc.includes('corralDocLinks(getLang())'))
+  assert.ok(
+    (settingsSrc.match(/subscribeLang\(\(\) => setLangState\(getLang\(\)\)\)/g) ?? []).length >= 2,
+    'SettingsWorkbench and SettingsPage must subscribe to cross-tab language changes',
+  )
+  assert.ok(appSrc.includes('href: () => corralChangelogUrl(getLang())'))
+  assert.ok(appSrc.includes("label: () => t('app.changelog')"))
 }
 
 console.log('test-admin-ux12: ok')

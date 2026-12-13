@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/deployment.md sha256:653ec6fbcb3c -->
+<!-- i18n-source: docs/deployment.md sha256:0d316f96724a -->
 [English](../deployment.md) | **简体中文**
 
 # 部署指南
@@ -197,7 +197,7 @@ HTTP 端口转发与浏览器端 VS Code（`code-server`）通过 `CORRAL_FORWAR
 
 ## 独立发布压缩包
 
-每个独立 Linux 发布包（`corral-<version>-linux-<arch>.tar.gz`）解压后包含单一目录，内含 `corral`、`corrald/`（`linux-amd64/corrald`、`linux-arm64/corrald`、`manifest.json`）、`herdr/`（`<os>-<arch>/herdr`、`version.json`）以及文档（`LICENSE`、`README.md`、`CHANGELOG.md`、`THIRD-PARTY-NOTICES.txt`）。当未设置 `CORRAL_CORRALD_DIR` 与 `CORRAL_HERDR_DIR` 时，`corral` 会先在可执行文件同级目录查找 `corrald/` 与 `herdr/`，找不到时再回退至 `/usr/local/share/corral/`。
+每个独立 Linux 发布包（`corral-<version>-linux-<arch>.tar.gz`）解压后包含单一目录，内含 `corral`、`corrald/`（`linux-amd64/corrald`、`linux-arm64/corrald`、`manifest.json`）、`herdr/`（`<os>-<arch>/herdr`、`version.json`）以及文档（`LICENSE`、`README.md`、`CHANGELOG.md`、`CHANGELOG.zh-CN.md`、`THIRD-PARTY-NOTICES.txt`）。当未设置 `CORRAL_CORRALD_DIR` 与 `CORRAL_HERDR_DIR` 时，`corral` 会先在可执行文件同级目录查找 `corrald/` 与 `herdr/`，找不到时再回退至 `/usr/local/share/corral/`。
 
 ## 备份与升级
 

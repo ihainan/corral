@@ -12,6 +12,6 @@
 
 ## Checklist
 
-- [ ] Updated `CHANGELOG.md` (if user-facing)
+- [ ] Updated `CHANGELOG.md` and `CHANGELOG.zh-CN.md` (if user-facing)
 - [ ] Updated documentation (if applicable)
 - [ ] `make check` passes
