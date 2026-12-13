@@ -1891,9 +1891,39 @@ function formatRefusalStage(r: ReplyRefusalRecord): string {
       return t('admin.refusals.stage.after_key', { n: r.key_index || 1 })
     case 'before_enter':
       return t('admin.refusals.stage.before_enter')
+    case 'before_text':
+      return t('admin.refusals.stage.before_text')
     default:
       return t('admin.refusals.stage.pre_submit')
   }
+}
+
+interface RefusalFilter {
+  reason: string
+  host: string
+  agent: string
+}
+
+const EMPTY_REFUSAL_FILTER: RefusalFilter = { reason: '', host: '', agent: '' }
+
+function refusalQueryParams(f: RefusalFilter): URLSearchParams {
+  const q = new URLSearchParams()
+  if (f.reason) q.set('reason', f.reason)
+  if (f.host) q.set('host', f.host)
+  if (f.agent) q.set('agent', f.agent)
+  return q
+}
+
+function formatRefusalAgent(r: ReplyRefusalRecord): string {
+  if (!r.agent) return '—'
+  return r.agent_version ? `${r.agent} ${r.agent_version}` : r.agent
+}
+
+function formatRefusalSize(r: ReplyRefusalRecord): string {
+  const cols = r.cols ?? 0
+  const rows = r.rows ?? 0
+  if (cols <= 0 && rows <= 0) return '—'
+  return `${cols} × ${rows}`
 }
 
 export function AdminAuditPage() {
@@ -1903,20 +1933,69 @@ export function AdminAuditPage() {
   const [refusalsFailed, setRefusalsFailed] = useState(false)
   const [refusalsLoading, setRefusalsLoading] = useState(false)
   const [selRefusal, setSelRefusal] = useState<number | null>(null)
-  const loadRefusals = async () => {
+  const [refusalFilter, setRefusalFilter] = useState<RefusalFilter>(EMPTY_REFUSAL_FILTER)
+  const [confirmClearRefusals, setConfirmClearRefusals] = useState(false)
+  const [exportingRefusalId, setExportingRefusalId] = useState<number | null>(null)
+  const refusalGen = useRef(0)
+  const loadRefusals = async (f = refusalFilter) => {
+    const mine = ++refusalGen.current
     setRefusalsLoading(true)
     try {
-      const res = await api<AdminReplyRefusalsResponse>('GET', '/api/admin/reply-refusals')
+      const q = refusalQueryParams(f)
+      const res = await api<AdminReplyRefusalsResponse>('GET', '/api/admin/reply-refusals' + (q.toString() ? '?' + q : ''))
+      if (mine !== refusalGen.current) return
       setRefusals(res)
       setRefusalsFailed(false)
     } catch {
+      if (mine !== refusalGen.current) return
       setRefusalsFailed(true)
     } finally {
-      setRefusalsLoading(false)
+      if (mine === refusalGen.current) setRefusalsLoading(false)
+    }
+  }
+  const narrowRefusals = (next: RefusalFilter) => {
+    setRefusalFilter(next)
+    void loadRefusals(next)
+  }
+  const clearAllRefusals = async () => {
+    await api('DELETE', '/api/admin/reply-refusals')
+    setSelRefusal(null)
+    setConfirmClearRefusals(false)
+    setRefusalFilter(EMPTY_REFUSAL_FILTER)
+    toast(t('admin.refusals.cleared'))
+    await loadRefusals(EMPTY_REFUSAL_FILTER)
+  }
+  const downloadRefusalFixture = async (r: ReplyRefusalRecord) => {
+    if (exportingRefusalId !== null) return
+    setExportingRefusalId(r.id)
+    const sentAt = authGen()
+    try {
+      const res = await fetch(`/api/admin/reply-refusals/${r.id}/export`, { credentials: 'same-origin' })
+      if (!res.ok) {
+        if (res.status === 401) unauthorized(sentAt)
+        toast(t('admin.refusals.downloadFailed'), true)
+        return
+      }
+      const disp = res.headers.get('Content-Disposition') ?? ''
+      const m = /filename="([^"]+)"/.exec(disp)
+      const name = m ? m[1] : `refusal-${r.id}-${r.reason || 'case'}-input.json`
+      const blob = await res.blob()
+      const saved = await saveFile(name, blob)
+      if (saved.how === 'cancelled') return
+      if (saved.how === 'failed') {
+        toast(t('admin.refusals.downloadFailed'), true)
+        return
+      }
+      toast(t('admin.refusals.downloadDone', { name: saved.how === 'saved' ? saved.as : name }))
+    } catch {
+      toast(t('admin.refusals.downloadFailed'), true)
+    } finally {
+      setExportingRefusalId(null)
     }
   }
   useEffect(() => {
     if (auditTab === 'refusals') void loadRefusals()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auditTab])
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
   const [failed, setFailed] = useState(false)
@@ -2039,32 +2118,153 @@ export function AdminAuditPage() {
         onClick={() => setAuditTab('refusals')}
       >
         <span>{t('admin.auditTabRefusals')}</span>
-        {refusals && <span className="admin-users-tab-n tnum">{refusals.records.length}</span>}
+        {refusals && <span className="admin-users-tab-n tnum">{refusals.total ?? refusals.records.length}</span>}
       </button>
     </div>
   )
+  const refusalFiltered = refusalFilter.reason !== '' || refusalFilter.host !== '' || refusalFilter.agent !== ''
+  const refusalUserLabel = (r: ReplyRefusalRecord): string => {
+    if (!r.user_id) return '—'
+    const u = users.find((x) => x.id === r.user_id)
+    return u ? formatParen(`#${r.user_id}`, u.username) : `#${r.user_id}`
+  }
+  const refusalErrorLabel = (r: ReplyRefusalRecord): string => {
+    if (r.error_code && r.error_message) return `${r.error_code} (${r.error_message})`
+    return r.error_code || r.error_message || '—'
+  }
   const refusalMetaList = (r: ReplyRefusalRecord): [string, string][] => [
     [t('audit.time'), formatDateTime(Date.parse(r.at))],
+    [t('admin.refusals.user'), refusalUserLabel(r)],
     [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
     [t('admin.refusals.pane'), r.pane || '—'],
-    [t('admin.refusals.agent'), r.agent || '—'],
+    [t('admin.refusals.agent'), formatRefusalAgent(r)],
+    [t('admin.refusals.terminalSize'), formatRefusalSize(r)],
     [t('admin.refusals.gate'), r.gate_type || '—'],
     [t('admin.refusals.stage'), formatRefusalStage(r)],
     [t('admin.refusals.reason'), r.reason || '—'],
+    [t('admin.refusals.errorResponse'), refusalErrorLabel(r)],
     [t('admin.refusals.keysSent'), String(r.keys_sent ?? 0)],
     [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`],
   ]
+  const refusalDetails = (r: ReplyRefusalRecord) => (
+    <>
+      <div className="refusal-actions">
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={exportingRefusalId !== null}
+          onClick={() => void downloadRefusalFixture(r)}
+        >
+          <Download size={14} />
+          {exportingRefusalId === r.id ? t('admin.refusals.downloading') : t('admin.refusals.downloadFixture')}
+        </button>
+      </div>
+      {r.screen_text && (
+        <details className="audit-raw">
+          <summary>{t('admin.refusals.screenText')}</summary>
+          <pre className="mono refusal-screen-pre">{r.screen_text}</pre>
+        </details>
+      )}
+      {r.log_expected && (
+        <details className="audit-raw">
+          <summary>{t('admin.refusals.logExpected')}</summary>
+          <pre className="mono">{JSON.stringify(r.log_expected, null, 2)}</pre>
+        </details>
+      )}
+      {r.prompt_region && (
+        <details className="audit-raw">
+          <summary>{t('admin.refusals.promptRegion')}</summary>
+          <pre className="mono">{r.prompt_region}</pre>
+        </details>
+      )}
+      {r.prompt_struct && (
+        <details className="audit-raw">
+          <summary>{t('admin.refusals.promptStruct')}</summary>
+          <pre className="mono">{JSON.stringify(r.prompt_struct, null, 2)}</pre>
+        </details>
+      )}
+    </>
+  )
+  const refusalReasons = useMemo(
+    () =>
+      Object.entries(refusals?.by_reason ?? {})
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([k]) => k),
+    [refusals],
+  )
+  const refusalFilterControls = (
+    <>
+      <select
+        className="select"
+        value={refusalFilter.reason}
+        onChange={(e) => narrowRefusals({ ...refusalFilter, reason: e.target.value })}
+        aria-label={t('admin.refusals.filterReason')}
+      >
+        <option value="">{t('admin.refusals.allReasons')}</option>
+        {refusalReasons.map((k) => (
+          <option key={k} value={k}>
+            {k}
+          </option>
+        ))}
+      </select>
+      <select
+        className="select"
+        value={refusalFilter.host}
+        onChange={(e) => narrowRefusals({ ...refusalFilter, host: e.target.value })}
+        aria-label={t('admin.refusals.filterHost')}
+      >
+        <option value="">{t('admin.refusals.allHosts')}</option>
+        {(refusals?.hosts ?? []).map((h) => (
+          <option key={h} value={h}>
+            {h}
+          </option>
+        ))}
+      </select>
+      <select
+        className="select"
+        value={refusalFilter.agent}
+        onChange={(e) => narrowRefusals({ ...refusalFilter, agent: e.target.value })}
+        aria-label={t('admin.refusals.filterAgent')}
+      >
+        <option value="">{t('admin.refusals.allAgents')}</option>
+        {(refusals?.agents ?? []).map((a) => (
+          <option key={a} value={a}>
+            {a}
+          </option>
+        ))}
+      </select>
+    </>
+  )
   const refusalReasonChips = refusals && Object.keys(refusals.by_reason).length > 0 && (
-    <div className="page-tools">
+    <div className="page-tools refusal-chips">
       {Object.entries(refusals.by_reason)
         .sort((a, b) => b[1] - a[1])
-        .map(([k, n]) => (
-          <span key={k} className="admin-sys-badge tnum">
-            {k}: {n}
-          </span>
-        ))}
+        .map(([k, n]) => {
+          const active = refusalFilter.reason === k
+          return (
+            <button
+              key={k}
+              type="button"
+              className={'admin-sys-badge tnum refusal-chip' + (active ? ' is-active' : '')}
+              aria-pressed={active}
+              onClick={() => narrowRefusals({ ...refusalFilter, reason: active ? '' : k })}
+            >
+              {k}: {n}
+            </button>
+          )
+        })}
     </div>
   )
+  const clearRefusalsDialog = confirmClearRefusals ? (
+    <Confirm
+      title={t('admin.refusals.clearTitle')}
+      body={t('admin.refusals.clearBody')}
+      confirm={t('admin.refusals.clear')}
+      danger
+      onClose={() => setConfirmClearRefusals(false)}
+      onConfirm={clearAllRefusals}
+    />
+  ) : null
   const filters = (
     <>
         <select className="select" value={filter.user} onChange={(e) => narrow({ ...filter, user: Number(e.target.value) })} aria-label={t('audit.byUser')}>
@@ -2101,21 +2301,32 @@ export function AdminAuditPage() {
     if (auditTab === 'refusals') {
       const recs = refusals?.records ?? []
       const chosenRef = recs.find((x) => x.id === selRefusal) ?? null
+      const days = refusals?.retention_days ?? Math.max(1, Math.round((refusals?.retention_hours ?? 336) / 24))
       return (
         <main className="page page-desk" ref={pageEl}>
           <div className="desk-bar audit-desk-bar">
             <h1>{t('admin.auditTabRefusals')}</h1>
             <div className="spacer" />
+            <div className="desk-filters">{refusalFilterControls}</div>
             <button type="button" className="btn desk-btn" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
               <RotateCw size={15} />
               {t('admin.refusals.refresh')}
+            </button>
+            <button
+              type="button"
+              className="btn desk-btn"
+              disabled={refusalsLoading || !refusals || (refusals.total ?? recs.length) === 0}
+              onClick={() => setConfirmClearRefusals(true)}
+            >
+              <Trash2 size={15} />
+              {t('admin.refusals.clear')}
             </button>
           </div>
           {auditTabsBar(true)}
           <div className="desk-body">
             {refusals && (
               <p className="hint">
-                {t('admin.refusals.hint', { max: refusals.max_records, hours: refusals.retention_hours })}
+                {t('admin.refusals.hint', { max: refusals.max_records, days })}
               </p>
             )}
             {refusalReasonChips}
@@ -2123,6 +2334,13 @@ export function AdminAuditPage() {
               <LoadError onRetry={() => void loadRefusals()} />
             ) : refusals === null ? (
               <p className="loading">{t('common.loading')}</p>
+            ) : recs.length === 0 && refusalFiltered ? (
+              <p className="page-none">
+                {t('audit.noMatch')}{' '}
+                <button type="button" className="link-btn" onClick={() => narrowRefusals(EMPTY_REFUSAL_FILTER)}>
+                  {t('common.clearFilters')}
+                </button>
+              </p>
             ) : recs.length === 0 ? (
               <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
             ) : null}
@@ -2130,31 +2348,57 @@ export function AdminAuditPage() {
           {recs.length > 0 && (
             <div className="desk-split">
               <div className="desk-split-main">
-                <table className="desk-table desk-audit">
+                <table className="desk-table desk-audit desk-refusals">
                   <thead>
                     <tr>
-                      <th className="desk-col-time">{t('audit.time')}</th>
-                      <th>{t('admin.refusals.host')}</th>
-                      <th>{t('admin.refusals.pane')}</th>
-                      <th>{t('admin.refusals.agent')}</th>
-                      <th>{t('admin.refusals.gate')}</th>
-                      <th>{t('admin.refusals.stage')}</th>
-                      <th>{t('admin.refusals.reason')}</th>
-                      <th>{t('admin.refusals.keysSent')}</th>
+                      <th className="desk-col-ref-time">{t('audit.time')}</th>
+                      <th className="desk-col-ref-host">{t('admin.refusals.host')}</th>
+                      <th className="desk-col-ref-agent">{t('admin.refusals.agent')}</th>
+                      <th className="desk-col-ref-size">{t('admin.refusals.terminalSize')}</th>
+                      <th className="desk-col-ref-stage">{t('admin.refusals.stage')}</th>
+                      <th className="desk-col-ref-reason">{t('admin.refusals.reason')}</th>
+                      <th className="desk-col-ref-keys">{t('admin.refusals.keysSent')}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {recs.map((r) => {
                       const on = r.id === selRefusal
+                      const hostText = r.host_name || `#${r.host_id}`
+                      const agentText = formatRefusalAgent(r)
+                      const sizeText = formatRefusalSize(r)
+                      const stageText = formatRefusalStage(r)
                       return (
                         <tr key={r.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={0} onClick={() => setSelRefusal(r.id)}>
-                          <td className="tnum desk-dim">{formatDateTime(Date.parse(r.at))}</td>
-                          <td>{r.host_name || `#${r.host_id}`}</td>
-                          <td className="mono">{r.pane || '—'}</td>
-                          <td>{r.agent || '—'}</td>
-                          <td className="mono">{r.gate_type}</td>
-                          <td>{formatRefusalStage(r)}</td>
-                          <td className="mono">{r.reason}</td>
+                          <td className="tnum desk-dim">
+                            <span className="desk-ellipsis" title={formatDateTime(Date.parse(r.at))}>
+                              {formatDateTime(Date.parse(r.at))}
+                            </span>
+                          </td>
+                          <td>
+                            <span className="desk-ellipsis" title={hostText}>
+                              {hostText}
+                            </span>
+                          </td>
+                          <td>
+                            <span className="desk-ellipsis" title={agentText}>
+                              {agentText}
+                            </span>
+                          </td>
+                          <td className="tnum desk-dim">
+                            <span className="desk-ellipsis" title={sizeText}>
+                              {sizeText}
+                            </span>
+                          </td>
+                          <td>
+                            <span className="desk-ellipsis" title={stageText}>
+                              {stageText}
+                            </span>
+                          </td>
+                          <td className="mono">
+                            <span className="desk-ellipsis" title={r.reason}>
+                              {r.reason}
+                            </span>
+                          </td>
                           <td className="tnum">{r.keys_sent}</td>
                         </tr>
                       )
@@ -2178,22 +2422,12 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
-                  {chosenRef.prompt_region && (
-                    <details className="audit-raw" open>
-                      <summary>{t('admin.refusals.promptRegion')}</summary>
-                      <pre className="mono">{chosenRef.prompt_region}</pre>
-                    </details>
-                  )}
-                  {chosenRef.prompt_struct && (
-                    <details className="audit-raw">
-                      <summary>{t('admin.refusals.promptStruct')}</summary>
-                      <pre className="mono">{JSON.stringify(chosenRef.prompt_struct, null, 2)}</pre>
-                    </details>
-                  )}
+                  {refusalDetails(chosenRef)}
                 </aside>
               )}
             </div>
           )}
+          {clearRefusalsDialog}
         </main>
       )
     }
@@ -2329,21 +2563,34 @@ export function AdminAuditPage() {
   }
   if (auditTab === 'refusals') {
     const recs = refusals?.records ?? []
+    const days = refusals?.retention_days ?? Math.max(1, Math.round((refusals?.retention_hours ?? 336) / 24))
     return (
       <main className="page">
         <div className="page-head">
           <PhoneBack />
           <h1>{t('admin.auditTabRefusals')}</h1>
           <div className="spacer" />
-          <button type="button" className="btn" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
-            <RotateCw size={16} />
-            {t('admin.refusals.refresh')}
-          </button>
+          <div className="refusal-head-actions">
+            <button type="button" className="btn btn-sm" disabled={refusalsLoading} onClick={() => void loadRefusals()}>
+              <RotateCw size={15} />
+              {t('admin.refusals.refresh')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={refusalsLoading || !refusals || (refusals.total ?? recs.length) === 0}
+              onClick={() => setConfirmClearRefusals(true)}
+            >
+              <Trash2 size={15} />
+              {t('admin.refusals.clear')}
+            </button>
+          </div>
         </div>
         {auditTabsBar(false)}
+        <div className="page-tools audit-tools">{refusalFilterControls}</div>
         {refusals && (
           <p className="hint">
-            {t('admin.refusals.hint', { max: refusals.max_records, hours: refusals.retention_hours })}
+            {t('admin.refusals.hint', { max: refusals.max_records, days })}
           </p>
         )}
         {refusalReasonChips}
@@ -2351,6 +2598,13 @@ export function AdminAuditPage() {
           <LoadError onRetry={() => void loadRefusals()} />
         ) : refusals === null ? (
           <p className="loading">{t('common.loading')}</p>
+        ) : recs.length === 0 && refusalFiltered ? (
+          <p className="page-none">
+            {t('audit.noMatch')}{' '}
+            <button type="button" className="link-btn" onClick={() => narrowRefusals(EMPTY_REFUSAL_FILTER)}>
+              {t('common.clearFilters')}
+            </button>
+          </p>
         ) : recs.length === 0 ? (
           <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
         ) : (
@@ -2364,7 +2618,7 @@ export function AdminAuditPage() {
                     <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
                   </span>
                   <span className="hint">
-                    {(r.host_name || `#${r.host_id}`) + ' · ' + (r.pane || '—') + ' · ' + (r.agent || '—') + ' · ' + formatRefusalStage(r)}
+                    {(r.host_name || `#${r.host_id}`) + ' · ' + formatRefusalAgent(r) + ' · ' + formatRefusalSize(r) + ' · ' + formatRefusalStage(r)}
                   </span>
                 </summary>
                 <div className="audit-item-body">
@@ -2376,23 +2630,13 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
-                  {r.prompt_region && (
-                    <details className="audit-raw" open>
-                      <summary>{t('admin.refusals.promptRegion')}</summary>
-                      <pre className="mono">{r.prompt_region}</pre>
-                    </details>
-                  )}
-                  {r.prompt_struct && (
-                    <details className="audit-raw">
-                      <summary>{t('admin.refusals.promptStruct')}</summary>
-                      <pre className="mono">{JSON.stringify(r.prompt_struct, null, 2)}</pre>
-                    </details>
-                  )}
+                  {refusalDetails(r)}
                 </div>
               </details>
             ))}
           </div>
         )}
+        {clearRefusalsDialog}
       </main>
     )
   }

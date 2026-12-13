@@ -462,6 +462,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 							Reason:       detail,
 							KeysSent:     keysSent,
 							PromptRegion: region,
+							ScreenText:   string(refScreen),
 						}
 					}
 					enterErr = &sshx.ExitError{Status: exitPartialSent}
@@ -474,6 +475,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 							Reason:       detail,
 							KeysSent:     0,
 							PromptRegion: region,
+							ScreenText:   string(refScreen),
 						}
 					}
 					enterErr = &sshx.ExitError{Status: status}
@@ -486,6 +488,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 							Reason:       detail,
 							KeysSent:     0,
 							PromptRegion: region,
+							ScreenText:   string(refScreen),
 						}
 					}
 					enterErr = &sshx.ExitError{Status: status}

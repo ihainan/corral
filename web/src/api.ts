@@ -374,26 +374,48 @@ export interface AuditEntry {
   detail: Record<string, unknown>
 }
 
+export interface ReplyRefusalLogExpected {
+  source?: string
+  instance_id?: string
+  kind?: string
+  tool?: string
+  input?: unknown
+  cwd?: string
+  version?: string
+}
+
 export interface ReplyRefusalRecord {
   id: number
   at: string
+  user_id?: number
   host_id: number
   host_name: string
   pane: string
   agent: string
+  agent_version?: string
+  cols?: number
+  rows?: number
   gate_type: string
   stage: string
   key_index?: number
   reason: string
+  error_code?: string
+  error_message?: string
   parser_version: number
   keys_sent: number
   prompt_struct?: Record<string, unknown>
   prompt_region?: string
+  screen_text?: string
+  log_expected?: ReplyRefusalLogExpected
 }
 
 export interface AdminReplyRefusalsResponse {
   records: ReplyRefusalRecord[]
+  total: number
   by_reason: Record<string, number>
+  hosts: string[]
+  agents: string[]
+  retention_days: number
   retention_hours: number
   max_records: number
 }

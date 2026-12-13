@@ -149,6 +149,23 @@ func (s *Store) CountActiveAdmins(ctx context.Context) (int, error) {
 	return n, err
 }
 
+func (s *Store) ListActiveAdminIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE role = ? AND disabled = 0 ORDER BY id ASC`, RoleAdmin)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // RecordLoginFailure increments the failure count atomically and returns the
 // new count, so concurrent wrong guesses cannot each think they were the first.
 func (s *Store) RecordLoginFailure(ctx context.Context, id int64) (int, error) {

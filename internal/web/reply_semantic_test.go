@@ -29,11 +29,11 @@ import (
 )
 
 func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	st := &replyRefusalStore{nowFn: func() time.Time { return now }}
 
-	// Push 230 entries (30 over the 200-entry cap).
-	for i := 1; i <= 230; i++ {
+	// Push 1030 entries (30 over the 1000-entry cap).
+	for i := 1; i <= 1030; i++ {
 		st.record(ReplyRefusalRecord{
 			HostID:       1,
 			HostName:     "box",
@@ -49,21 +49,21 @@ func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
 	if len(recs) != replyRefusalMaxEntries {
 		t.Fatalf("len(recs) = %d, want %d", len(recs), replyRefusalMaxEntries)
 	}
-	if recs[0].ID != 230 || recs[len(recs)-1].ID != 31 {
-		t.Fatalf("newest/oldest IDs = (%d, %d), want (230, 31)", recs[0].ID, recs[len(recs)-1].ID)
+	if recs[0].ID != 1030 || recs[len(recs)-1].ID != 31 {
+		t.Fatalf("newest/oldest IDs = (%d, %d), want (1030, 31)", recs[0].ID, recs[len(recs)-1].ID)
 	}
 	if byReason["screen_changed"] != replyRefusalMaxEntries {
 		t.Fatalf("byReason[screen_changed] = %d, want %d", byReason["screen_changed"], replyRefusalMaxEntries)
 	}
 
-	// Advance clock by 23h -> all 200 records still present.
-	now = now.Add(23 * time.Hour)
+	// Advance clock by 13 days -> all 1000 records still present.
+	now = now.Add(13 * 24 * time.Hour)
 	recs, _ = st.list()
 	if len(recs) != replyRefusalMaxEntries {
-		t.Fatalf("after 23h len(recs) = %d, want %d", len(recs), replyRefusalMaxEntries)
+		t.Fatalf("after 13d len(recs) = %d, want %d", len(recs), replyRefusalMaxEntries)
 	}
 
-	// Add one fresh record at +23h, then advance 2 more hours (+25h from original).
+	// Add one fresh record at +13d, then advance 2 more days (+15d from original).
 	st.record(ReplyRefusalRecord{
 		HostID:   2,
 		HostName: "box2",
@@ -74,10 +74,10 @@ func TestReplyRefusalStoreBoundsAndExpiry(t *testing.T) {
 		Reason:   "menu_changed",
 		KeysSent: 1,
 	})
-	now = now.Add(2 * time.Hour)
+	now = now.Add(2 * 24 * time.Hour)
 	recs, byReason = st.list()
 	if len(recs) != 1 || recs[0].Reason != "menu_changed" || recs[0].Agent != "codex" {
-		t.Fatalf("after 25h expected only 1 fresh record, got %+v", recs)
+		t.Fatalf("after 15d expected only 1 fresh record, got %+v", recs)
 	}
 	if byReason["menu_changed"] != 1 || byReason["screen_changed"] != 0 {
 		t.Fatalf("unexpected byReason after expiry: %+v", byReason)
@@ -159,7 +159,7 @@ func TestAdminReplyRefusalsAuthAndPerfBreakdown(t *testing.T) {
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		t.Fatalf("unmarshal reply-refusals: %v", err)
 	}
-	if len(body.Records) != 3 || body.RetentionHours != 24 || body.MaxRecords != 200 {
+	if len(body.Records) != 3 || body.RetentionHours != 14*24 || body.MaxRecords != 1000 {
 		t.Fatalf("unexpected reply-refusals response: %+v", body)
 	}
 	if body.Records[0].Reason != "menu_changed" || body.Records[2].Reason != "partial_sent" || body.Records[2].KeysSent != 1 {

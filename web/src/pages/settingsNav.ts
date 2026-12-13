@@ -401,6 +401,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'corrald_enabled', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.corrald_enabled.label', keywords: 'corrald helper daemon toggle 辅助进程总开关 辅助进程' },
   { id: 'default_language', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.default_language.label', keywords: 'default language ui zh en 默认界面语言 语言' },
   { id: 'webhook_prefixes', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.webhook_prefixes.label', keywords: 'webhook prefixes bark dingtalk wecom feishu telegram ntfy slack discord 允许的地址前缀 回调 推送 前缀' },
+  { id: 'reply_refusal_notify', cat: 'sysconf', sub: 'features', labelKey: 'admin.sysSettings.item.reply_refusal_notify.label', keywords: 'reply refusal notify alert admin card 回答卡片 被拒 通知 告警 推送 管理员' },
 ]
 
 export const SETTINGS_LINKS: SettingsLinkDef[] = [

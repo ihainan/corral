@@ -83,6 +83,11 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 
 - **Recordings** capture whatever the terminal screen displayed: echoed input appears, while passwords typed at prompts that disable echo do not. Owners can view their own recordings; administrators can view everyone's and delete recordings. Watching a recording is recorded in the audit log, and terminals display an indicator while recording is active.
 - **Read-only watching** shares a live terminal screen (including recent scrollback) with users added by the session owner. Watchers cannot type, resize, browse files, or view the session owner's agent conversation logs.
+- **Answer card refusal diagnostics** are captured automatically whenever an answer-card submission is refused by screen or log verification so administrators can troubleshoot false refusals:
+  - **What is recorded**: Initiating user ID, host, pane, agent type and version, terminal dimensions (columns and rows), the exact terminal screen text read during verification (capped at 64 KiB), parsed prompt structure and prompt region, any log-side pending Claude Code tool call (`tool`, `input`, `cwd`) or pending Codex approval item, refusal stage/reason, and the returned error code and message.
+  - **Redaction**: Before persistence or test-fixture export, screen text, prompt fields, error messages, and tool inputs are scrubbed for common secret shapes (such as `sk-`, `ghp_`, `github_pat_`, `xox*`, `AKIA`, PEM private key blocks, `Bearer`/`Basic` tokens, Corral launch tokens, URL passwords, sensitive query parameters, and named secret key-value fields). Users are informed directly on the card whenever diagnostics are recorded.
+  - **Retention**: Stored in `corral.db` (`reply_refusals`) for up to **14 days** and at most **1,000 records**, automatically pruning expired and oldest rows on write (with an in-memory fallback if a database write fails).
+  - **Access and clearing**: Strictly **administrators only** (`GET /api/admin/reply-refusals`, `GET /api/admin/reply-refusals/{id}/export`). Administrators can delete all retained records at any time from **Audit log → Answer card refusals → Clear all** (`DELETE /api/admin/reply-refusals`), which writes an `admin.reply_refusals_clear` audit entry.
 
 ## Shared system accounts
 

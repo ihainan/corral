@@ -33,6 +33,9 @@ type wrapMatrixCase struct {
 	Rows    int             `json:"rows"`
 	Version string          `json:"version"`
 	Cwd     string          `json:"cwd,omitempty"`
+	Screen  string          `json:"screen,omitempty"`
+	Agent   string          `json:"agent,omitempty"`
+	Reason  string          `json:"reason,omitempty"`
 }
 
 func loadWrapMatrix(t *testing.T) map[string]wrapMatrixCase {
@@ -62,6 +65,18 @@ func loadWrapMatrix(t *testing.T) map[string]wrapMatrixCase {
 		t.Fatal("no prompt-wrap cases")
 	}
 	return out
+}
+
+func wrapMatrixSemForCase(t *testing.T, tag string, c wrapMatrixCase) *PromptSemantic {
+	t.Helper()
+	if strings.TrimSpace(c.Screen) != "" {
+		sem, ok := ParseClaudePromptSemantic(c.Screen)
+		if !ok {
+			return nil
+		}
+		return sem
+	}
+	return wrapMatrixSem(t, tag)
 }
 
 func wrapMatrixSem(t *testing.T, tag string) *PromptSemantic {
@@ -185,7 +200,7 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 		if cwd == "" {
 			cwd = defaultCwd
 		}
-		sem := wrapMatrixSem(t, tag)
+		sem := wrapMatrixSemForCase(t, tag, c)
 		if sem == nil {
 			bad = append(bad, tag+": not parsed")
 			continue

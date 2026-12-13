@@ -603,6 +603,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/audit/export", AdminOnly, s.apiAdminAuditExport)
 	s.handle("GET /api/admin/perf", AdminOnly, s.apiAdminPerf)
 	s.handle("GET /api/admin/reply-refusals", AdminOnly, s.apiAdminReplyRefusals)
+	s.handle("DELETE /api/admin/reply-refusals", AdminOnly, s.apiAdminClearReplyRefusals)
+	s.handle("GET /api/admin/reply-refusals/{id}/export", AdminOnly, s.apiAdminExportReplyRefusal)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)

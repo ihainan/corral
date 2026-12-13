@@ -49,6 +49,7 @@ const (
 	SettingSpeechDailyMinutes          = "speech_daily_minutes"
 	SettingWebhookPrefixes             = "webhook_prefixes"
 	SettingPersonalAccessTokens        = "personal_access_tokens"
+	SettingReplyRefusalNotify          = "reply_refusal_notify"
 )
 
 // Setting sources in precedence order: env > db > default.
@@ -154,6 +155,7 @@ var systemSettingSpecs = []settingSpec{
 	{Key: SettingCodeServer, Env: "CORRAL_CODE_SERVER", Group: "features", Type: "bool"},
 	{Key: SettingCorraldEnabled, Env: "CORRAL_CORRALD_DISABLED", Group: "features", Type: "bool"},
 	{Key: SettingWebhookPrefixes, Env: "CORRAL_WEBHOOK_PREFIXES", Group: "features", Type: "string"},
+	{Key: SettingReplyRefusalNotify, Env: "", Group: "features", Type: "bool"},
 }
 
 var systemSettingSpecByKey = func() map[string]settingSpec {
@@ -230,6 +232,7 @@ type resolvedSettings struct {
 	webhookPrefixes             string
 	webhookPrefixesManaged      bool
 	personalAccessTokens        bool
+	replyRefusalNotify          bool
 }
 
 // systemSettings caches effective runtime settings with precedence:
@@ -424,6 +427,7 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		webhookPrefixes:             ss.baseWebhookPrefixes(),
 		webhookPrefixesManaged:      ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_WEBHOOK_PREFIXES"),
 		personalAccessTokens:        true,
+		replyRefusalNotify:          true,
 	}
 
 	// Apply database overrides only when not locked by environment or prerequisite.
@@ -494,6 +498,13 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secre
 		if r := rows[SettingPersonalAccessTokens]; r != nil {
 			if b, err := strconv.ParseBool(r.Value); err == nil {
 				res.personalAccessTokens = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingReplyRefusalNotify) {
+		if r := rows[SettingReplyRefusalNotify]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.replyRefusalNotify = b
 			}
 		}
 	}
@@ -1039,6 +1050,16 @@ func (ss *systemSettings) PersonalAccessTokens() bool {
 	return v
 }
 
+func (ss *systemSettings) ReplyRefusalNotify() bool {
+	if ss == nil {
+		return true
+	}
+	ss.mu.RLock()
+	v := ss.resolved.replyRefusalNotify
+	ss.mu.RUnlock()
+	return v
+}
+
 // AuxOrgSnapshot returns a single immutable snapshot of the organization
 // auxiliary model configuration (BaseURL, Model, APIKey, AllowUser, Version).
 func (ss *systemSettings) AuxOrgSnapshot() orgAuxLLMSnapshot {
@@ -1210,6 +1231,8 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 		return int64(res.loginMaxAge.Seconds())
 	case SettingPersonalAccessTokens:
 		return res.personalAccessTokens
+	case SettingReplyRefusalNotify:
+		return res.replyRefusalNotify
 	case SettingDefaultLanguage:
 		return res.defaultLanguage
 	case SettingCodeServer:
@@ -1272,6 +1295,8 @@ func (ss *systemSettings) defaultAPIValue(key string) any {
 	case SettingLoginMaxAge:
 		return int64(defaultLoginMaxAge.Seconds())
 	case SettingPersonalAccessTokens:
+		return true
+	case SettingReplyRefusalNotify:
 		return true
 	case SettingDefaultLanguage:
 		return ""

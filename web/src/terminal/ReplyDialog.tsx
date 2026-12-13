@@ -14,7 +14,7 @@ import { readNoticeDialog } from './noticeDialog'
 import { reportScreenFallback } from './screenFallback'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
-import { AmendBox, askOn, AskPanel, askRefusalText, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
+import { AmendBox, appendRefusalRecorded, askOn, AskPanel, askRefusalText, isRefusalRecorded, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
@@ -207,6 +207,7 @@ export function useReply(
   const draftKey = target.key
   const [text, setTextState] = useState(() => getReplyDraft(draftKey))
   const [refusalCode, setRefusalCode] = useState('')
+  const [refusalRecorded, setRefusalRecorded] = useState(false)
   const setText = (v: string) => {
     setTextState(v)
     keepReplyDraft(draftKey, v)
@@ -252,6 +253,7 @@ export function useReply(
       setChanged('')
       setNotWaitingState('')
       setRefusalCode('')
+      setRefusalRecorded(false)
       setError('')
     } catch (e) {
       if (n === seq.current) {
@@ -288,7 +290,7 @@ export function useReply(
   // On a `not_waiting` refusal, immediately refresh agent status and re-read the
   // terminal screen: if the prompt is gone, collapse the card; if the terminal
   // still shows the prompt, guide the user to choose directly in the terminal.
-  const handleNotWaiting = async () => {
+  const handleNotWaiting = async (recorded = false) => {
     const n = ++seq.current
     refreshStatusRef.current?.()
     let fresh: Screen | null = null
@@ -302,11 +304,11 @@ export function useReply(
       setScreen(fresh)
       setChanged('')
       setNotWaitingState('in_terminal')
-      setError(t('reply.notDeliveredInTerminal'))
+      setError(appendRefusalRecorded(t('reply.notDeliveredInTerminal'), recorded))
     } else {
       setChanged('')
       setNotWaitingState('dismissed')
-      setError(t('reply.notWaiting'))
+      setError(appendRefusalRecorded(t('reply.notWaiting'), recorded))
       notWaitingDismissRef.current?.()
     }
   }
@@ -320,6 +322,7 @@ export function useReply(
     setBusy(true)
     setError('')
     setRefusalCode('')
+    setRefusalRecorded(false)
     setNotWaitingState('')
     seq.current++ // a refresh still on its way must not replace what this answer meets
     setReading(false)
@@ -342,9 +345,11 @@ export function useReply(
     } catch (e) {
       guardRef.current?.reset?.()
       if (!live.current) return
+      const recorded = isRefusalRecorded(e)
+      setRefusalRecorded(recorded)
       if (isCorraldUnknownResult(e)) {
         setRefusalCode('corrald_unknown_result')
-        setError(t('corrald.unknownResult'))
+        setError(appendRefusalRecorded(t('corrald.unknownResult'), recorded))
       } else if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
         setRefusalCode(e.code)
         setError(askRefusalText(e))
@@ -389,25 +394,30 @@ export function useReply(
             }),
           )
         } else {
-          void load().then(() => live.current && setChanged(nextChanged))
+          void load().then(() => {
+            if (live.current) {
+              setChanged(nextChanged)
+              setRefusalRecorded(recorded)
+            }
+          })
         }
         setChanged(nextChanged)
       } else if (e instanceof ApiError && (isPaneOwnershipErrorCode(e.code) || e.code === 'agent_changed')) {
         setRefusalCode(e.code)
         readSessionsNow()
-        setError(errorText(e))
+        setError(appendRefusalRecorded(errorText(e), recorded))
       } else if (e instanceof ApiError && e.code === 'not_waiting') {
         setRefusalCode('not_waiting')
-        void handleNotWaiting()
+        void handleNotWaiting(recorded)
       } else if (e instanceof ApiError && e.code === 'cannot_verify') {
         setRefusalCode('cannot_verify')
         setError(askRefusalText(e))
       } else if (e instanceof ApiError && (e.code === 'herdr_busy' || e.code === 'busy')) {
         setRefusalCode(e.code)
-        setError(t('reply.busy'))
+        setError(appendRefusalRecorded(t('reply.busy'), recorded))
       } else {
         setRefusalCode(e instanceof ApiError ? e.code : '')
-        setError(errorText(e))
+        setError(appendRefusalRecorded(errorText(e), recorded))
       }
     } finally {
       inFlightRef.current = false
@@ -421,7 +431,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -440,7 +450,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
-  const { screen, failed, reading, changed, notWaitingState, refusalCode, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const { screen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
@@ -578,23 +588,26 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {changed === 'menu' || changed === 'unreadable' ? (
             <div className="convo-ask-conflict" role="alert">
-              <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
+              <p className="convo-ask-conflict-text">{appendRefusalRecorded(t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged'), refusalRecorded)}</p>
               <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
                 {t('reply.rechoose')}
               </button>
             </div>
           ) : changed ? (
             <p className="reply-changed" role="alert">
-              {t(
-                changed === 'answered'
-                  ? 'reply.answered'
-                  : changed === 'prompt'
-                    ? 'reply.promptChanged'
-                    : changed === 'instance'
-                      ? 'reply.instanceChanged'
-                      : changed === 'state'
-                        ? 'reply.stateChanged'
-                        : 'reply.changed',
+              {appendRefusalRecorded(
+                t(
+                  changed === 'answered'
+                    ? 'reply.answered'
+                    : changed === 'prompt'
+                      ? 'reply.promptChanged'
+                      : changed === 'instance'
+                        ? 'reply.instanceChanged'
+                        : changed === 'state'
+                          ? 'reply.stateChanged'
+                          : 'reply.changed',
+                ),
+                refusalRecorded,
               )}
             </p>
           ) : null}
@@ -1039,7 +1052,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1385,18 +1398,17 @@ export function InlineReply({
     activeRefusalCode === 'typed_not_sent' ||
     activeRefusalCode === 'corrald_unknown_result'
   const changedMessage = (c: typeof changed) => {
-    switch (c) {
-      case 'answered':
-        return t('reply.answered')
-      case 'prompt':
-        return t('reply.promptChanged')
-      case 'instance':
-        return t('reply.instanceChanged')
-      case 'state':
-        return t('reply.stateChanged')
-      default:
-        return t('reply.changed')
-    }
+    const base =
+      c === 'answered'
+        ? t('reply.answered')
+        : c === 'prompt'
+          ? t('reply.promptChanged')
+          : c === 'instance'
+            ? t('reply.instanceChanged')
+            : c === 'state'
+              ? t('reply.stateChanged')
+              : t('reply.changed')
+    return appendRefusalRecorded(base, refusalRecorded)
   }
   const errorBanner = error ? (
     needsTerminal && showTerminal ? (
@@ -1462,7 +1474,7 @@ export function InlineReply({
         {errorBanner}
         {changed === 'menu' || changed === 'unreadable' ? (
           <div className="convo-ask-conflict" role="alert">
-            <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
+            <p className="convo-ask-conflict-text">{appendRefusalRecorded(t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged'), refusalRecorded)}</p>
             <div className="convo-ask-conflict-actions">
               <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
                 {t('reply.rechoose')}
@@ -1565,7 +1577,7 @@ export function InlineReply({
         <>
           {changed === 'menu' || changed === 'unreadable' ? (
             <div className="convo-ask-conflict" role="alert">
-              <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
+              <p className="convo-ask-conflict-text">{appendRefusalRecorded(t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged'), refusalRecorded)}</p>
               <div className="convo-ask-conflict-actions">
                 <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
                   {t('reply.rechoose')}
