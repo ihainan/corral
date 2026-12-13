@@ -4860,6 +4860,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   background: var(--term-panel-bg); color: var(--term-fg);
   box-shadow: var(--term-panel-shadow); font-family: var(--font-ui);
 }
+@media (min-width: 641px) {
+  .convo-overlay-panel.convo-search:not(.convo-turns) {
+    max-height: min(45%, calc(100% - 20px), 340px);
+  }
+}
 .convo-overlay-panel:focus { outline: none; }
 .convo-overlay-head {
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;

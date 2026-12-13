@@ -229,7 +229,7 @@ const harness = createReactHarness()
 globalThis.__stReact = harness.React
 globalThis.__stI18n = { t }
 
-const { ToastProvider, clearAllToasts, clipToastsToHeight, selectHeightFittedToasts } = await import(toDataUrl(transformedUi, true))
+const { ToastProvider, clearAllToasts, clipToastsToHeight, replaceToastItem, selectHeightFittedToasts } = await import(toDataUrl(transformedUi, true))
 
 const origSetTimeout = globalThis.setTimeout
 const origClearTimeout = globalThis.clearTimeout
@@ -685,8 +685,8 @@ try {
   )
   assert.match(
     rawUiSrc,
-    /\[baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId,\s*layoutWKey\]/,
-    'ToastProvider measurement layout effect must re-run on heightTick, focusedToastId, and layoutWKey',
+    /\[items,\s*allItemIdsKey,\s*probeIdsKey,\s*baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId,\s*layoutWKey\]/,
+    'ToastProvider measurement layout effect must re-run on items, probes, heightTick, focusedToastId, and layoutWKey',
   )
   assert.match(
     rawUiSrc,
@@ -846,6 +846,39 @@ try {
     assert.deepEqual(fullRes.fitted.map((x) => x.id), [1, 2, 3])
     assert.equal(fullRes.promotedWaiting, false)
   }
+
+  // Round 3 Item 4: replaceToastItem updates a queued notice in place without reordering.
+  {
+    const queue = [
+      { id: 1, text: 'first', durationMs: 6000 },
+      { id: 2, text: '2 hosts', durationMs: 6000 },
+      { id: 3, text: 'third', durationMs: 6000 },
+    ]
+    const updated = replaceToastItem(queue, 2, { text: 'prod-beta' })
+    assert.deepEqual(
+      updated.map((x) => [x.id, x.text]),
+      [
+        [1, 'first'],
+        [2, 'prod-beta'],
+        [3, 'third'],
+      ],
+      'replaceToastItem must keep item 2 in its exact queue position',
+    )
+    assert.equal(replaceToastItem(queue, 999, { text: 'noop' }), queue, 'missing id returns original array')
+  }
+
+  // Round 3 Item 4 & 5 source contracts: in-place update on BroadcastChannel + fit pass reruns on items/probe change.
+  assert.match(noticesSrc, /entry\.dismiss\.update\(/, 'CorraldUpdateNotices must update partially confirmed queued notices in place')
+  assert.match(
+    rawUiSrc,
+    /\},\s*\[items,\s*allItemIdsKey,\s*probeIdsKey,/,
+    'ToastProvider measurement useLayoutEffect must rerun when items/probes change while window size is stable',
+  )
+  assert.equal(
+    rawUiSrc.includes('clipped.promotedWaiting && fittedArrival.length > 0'),
+    false,
+    'ToastProvider must not overwrite prevVisibleIdsRef with promoted waiting items so restoring height restores queue order',
+  )
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

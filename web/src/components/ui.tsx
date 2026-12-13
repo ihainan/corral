@@ -979,9 +979,13 @@ export interface ToastNotice {
   onShown?: () => void
 }
 
+export type ToastNoticeHandle = (() => void) & {
+  update?: (n: ToastNotice) => void
+}
+
 export type ToastFn = {
   (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): void
-  notice: (n: ToastNotice) => () => void
+  notice: (n: ToastNotice) => ToastNoticeHandle
   clear: () => void
 }
 
@@ -1013,6 +1017,21 @@ export function appendToastItem(xs: ToastItem[], next: ToastItem, visibleIds?: R
   const droppable = xs.filter((x) => !isProtectedToast(x) && !visibleIds?.has(x.id))
   const keepDroppable = new Set(droppable.slice(-(MAX_QUEUED_EPHEMERAL - 1)).map((x) => x.id))
   return [...xs.filter((x) => isProtectedToast(x) || visibleIds?.has(x.id) || keepDroppable.has(x.id)), next]
+}
+
+// Replaces an existing toast item's content in place without altering queue order.
+export function replaceToastItem(
+  xs: ToastItem[],
+  id: number,
+  patch: Partial<Omit<ToastItem, 'id'>>,
+): ToastItem[] {
+  let found = false
+  const next = xs.map((x) => {
+    if (x.id !== id) return x
+    found = true
+    return { ...x, ...patch }
+  })
+  return found ? next : xs
 }
 
 // Selects up to maxVisible items from the unified queue while NEVER evicting
@@ -1174,8 +1193,8 @@ export function clearAllToasts(): void {
   for (const fn of [...toastClearListeners]) fn()
 }
 
-const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
-  notice: () => () => {},
+const noopToast: ToastFn = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
+  notice: (): ToastNoticeHandle => Object.assign(() => {}, { update: () => {} }),
   clear: () => {},
 })
 const ToastCtx = createContext<ToastFn>(noopToast)
@@ -1267,6 +1286,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const updateNotice = useCallback((id: number, n: ToastNotice) => {
+    const sticky = !!n.sticky
+    const durationMs = sticky ? null : (n.durationMs ?? (n.action ? 10000 : 6000))
+    itemHeightsRef.current.delete(id)
+    setItems((xs) =>
+      replaceToastItem(xs, id, {
+        title: n.title,
+        text: n.body ?? '',
+        error: n.error,
+        action: n.action,
+        link: n.link,
+        sticky,
+        durationMs,
+        onShown: n.onShown,
+      }),
+    )
+  }, [])
+
   const push = useCallback<ToastFn>(
     Object.assign(
       (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => {
@@ -1282,7 +1319,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         )
       },
       {
-        notice: (n: ToastNotice) => {
+        notice: (n: ToastNotice): ToastNoticeHandle => {
           const id = nextId.current++
           const sticky = !!n.sticky
           const durationMs = sticky ? null : (n.durationMs ?? (n.action ? 10000 : 6000))
@@ -1304,12 +1341,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               new Set(prevVisibleIdsRef.current),
             ),
           )
-          return () => drop(id)
+          return Object.assign(() => drop(id), {
+            update: (next: ToastNotice) => updateNotice(id, next),
+          })
         },
         clear,
       },
     ),
-    [clear, drop],
+    [clear, drop, updateNotice],
   )
   const hasItems = items.length > 0
   const [toastAnchor, setToastAnchor] = useState<{
@@ -1587,6 +1626,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const baseCandidateIdsKey = baseCandidates.map((x) => x.id).join(',')
   const visibleIdsKey = visible.map((x) => x.id).join(',')
   const allItemIdsKey = items.map((x) => x.id).join(',')
+  const probeIdsKey = unmeasuredToProbe.map((x) => x.id).join(',')
   const timersPaused = hovered || focused || held || isToastTimerHeld()
   debugSnapRef.current = () => ({
     itemIds: items.map((x) => x.id),
@@ -1605,21 +1645,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     itemHeights: Object.fromEntries(itemHeightsRef.current.entries()),
   })
 
-  // Keep prevVisibleIdsRef aligned with the unclamped visible slots so temporary
-  // keyboard height clamping does not evict or reshuffle visible items. When a
-  // waiting item is promoted because leading items are too tall to fit, record
-  // the promoted item so it stays visible while active instead of being evicted.
+  // Keep prevVisibleIdsRef aligned with the unclamped queue slots so temporary
+  // height clamping (including promoting a shorter waiting item while leading
+  // tall items do not fit) never evicts earlier items once room returns.
   useLayoutEffect(() => {
-    if (clipped.promotedWaiting && fittedArrival.length > 0) {
-      const fittedIds = fittedArrival.map((x) => x.id)
-      const fittedSet = new Set(fittedIds)
-      prevVisibleIdsRef.current = [
-        ...fittedIds,
-        ...baseCandidates.map((x) => x.id).filter((id) => !fittedSet.has(id)),
-      ].slice(0, MAX_VISIBLE_TOASTS)
-    } else {
-      prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
-    }
+    prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
     const root = toastsRef.current
     if (!root || typeof root.querySelectorAll !== 'function') {
       settledVisibleIdsRef.current = awaitingAnchor ? null : visibleIdsKey
@@ -1658,7 +1688,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           heightOfList(fittedArrival) > availableH))
     settledVisibleIdsRef.current = awaitingAnchor || needsReclip ? null : visibleIdsKey
     if (changed || needsReclip) setHeightTick((n) => n + 1)
-  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
+  }, [items, allItemIdsKey, probeIdsKey, baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
 
   // Clear focused flag if the focused toast was dismissed/unmounted.
   useEffect(() => {

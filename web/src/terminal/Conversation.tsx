@@ -1681,15 +1681,9 @@ export function ConversationView({
       if (fk) setUnfolded((u) => ({ ...u, [fk]: true }))
       if (listNow.current[i].kind === 'work') toggle(key, true)
       if (hit.tool) toolShown.set(hit.tool, { open: true, full: toolShown.get(hit.tool)?.full ?? false })
-      // (The person scrolling meanwhile calls it off too.)
-      const el0 = box.current
-      const off = () => {
-        if (n === going.current) going.current++
-      }
-      const stop = () => ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach((k) => el0?.removeEventListener(k, off))
-      ;['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach((k) => el0?.addEventListener(k, off, { passive: true }))
-      setTimeout(stop, 1000)
-      const then = (f: () => void) => requestAnimationFrame(() => requestAnimationFrame(() => n === going.current && convoNow.current.of === of && convoNow.current.gen === gen && f()))
+      const needsExpand = Boolean(fk || listNow.current[i].kind === 'work' || hit.tool || field === 'output' || field === 'summary')
+      const oneFrame = (f: () => void) =>
+        requestAnimationFrame(() => n === going.current && convoNow.current.of === of && convoNow.current.gen === gen && f())
       const kidOf = () => {
         const c = col.current
         if (!c) return undefined
@@ -1709,21 +1703,27 @@ export function ConversationView({
           const ovRect = overlay.getBoundingClientRect()
           if (ovRect.top < elRect.top + elRect.height / 2) {
             const cleared = Math.round(ovRect.bottom - elRect.top) + 12
-            if (cleared > topOffset && cleared < elRect.height - 48) topOffset = cleared
+            if (cleared > topOffset) {
+              topOffset = Math.min(cleared, Math.max(topOffset, Math.round(elRect.height - 32)))
+            }
           }
         }
         el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
         did.current.set = el.scrollTop
         jumpedTo.current = null
         note()
-        to.classList.remove('convo-found')
+        col.current?.querySelectorAll('.convo-found').forEach((x) => x.classList.remove('convo-found'))
         void to.offsetWidth
         to.classList.add('convo-found')
       }
       const cardIn = (to: HTMLElement) => (hit.tool ? to.querySelector<HTMLElement>(`[data-tool="${CSS.escape(hit.tool)}"]`) : null)
-      then(() => {
+      oneFrame(() => {
         const to = kidOf()
         if (!to) return gone()
+        if (!needsExpand) {
+          place(to)
+          return
+        }
         // (A card already shown keeps its own state: opened here.)
         cardIn(to)?.querySelector<HTMLElement>(':scope > .convo-step-head[aria-expanded="false"]')?.click()
         if (field === 'output') to.querySelector<HTMLElement>('.convo-shell-card-toggle[aria-expanded="false"]')?.click()
@@ -1731,7 +1731,7 @@ export function ConversationView({
           if (to instanceof HTMLDetailsElement) to.open = true
           to.querySelectorAll('details:not([open])').forEach((d) => d.setAttribute('open', ''))
         }
-        then(() => {
+        oneFrame(() => {
           // (Found again: gone meanwhile, or drawn anew.)
           const now = kidOf()
           if (!now) return gone()

@@ -43,6 +43,7 @@ function readHistoryState(): unknown {
 
 let currentUrl = readCurrentUrl()
 let currentState: unknown = readHistoryState()
+let bypassNextPopstate = false
 
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
@@ -54,6 +55,7 @@ export function navigate(to: string, replace = false, state: unknown = null, byp
       if (guard(to, proceed)) return
     }
   }
+  bypassNextPopstate = false
   if (replace) history.replaceState(state, '', to)
   else history.pushState(state, '', to)
   currentUrl = readCurrentUrl()
@@ -64,11 +66,23 @@ export function navigate(to: string, replace = false, state: unknown = null, byp
 window.addEventListener('popstate', () => {
   const targetUrl = readCurrentUrl()
   const targetState: unknown = readHistoryState()
+  if (bypassNextPopstate) {
+    bypassNextPopstate = false
+    currentUrl = targetUrl
+    currentState = targetState
+    listeners.forEach((l) => l())
+    return
+  }
   const prevUrl = currentUrl
   const prevState = currentState
   if (navGuards.size > 0 && targetUrl !== prevUrl) {
     let blocked = false
     const proceed = () => {
+      if (readCurrentUrl() === prevUrl && typeof history.back === 'function') {
+        bypassNextPopstate = true
+        history.back()
+        return
+      }
       history.replaceState(targetState, '', targetUrl)
       currentUrl = readCurrentUrl()
       currentState = targetState
