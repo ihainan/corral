@@ -1,10 +1,14 @@
 import hashlib
 import importlib.util
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "check-docs-i18n.py"
+RELEASE_NOTES_SCRIPT = Path(__file__).resolve().parent / "build-release-notes.sh"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("check_docs_i18n", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 mod = importlib.util.module_from_spec(SPEC)
@@ -55,6 +59,24 @@ class CheckDocsI18nTest(unittest.TestCase):
         )
         write(root / "README.md", en_readme)
         write(root / "README.zh-CN.md", zh_readme)
+
+        en_changelog = (
+            "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "### Added\n\n"
+            "- Something.\n"
+        )
+        zh_changelog = (
+            f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_changelog)} -->\n"
+            "[English](CHANGELOG.md) | **简体中文**\n\n"
+            "# 更新日志\n\n"
+            "## [未发布]\n\n"
+            "### 新增\n\n"
+            "- 某项改动。\n"
+        )
+        write(root / "CHANGELOG.md", en_changelog)
+        write(root / "CHANGELOG.zh-CN.md", zh_changelog)
 
         en_cfg = (
             "**English** | [简体中文](zh-CN/configuration.md)\n\n"
@@ -159,6 +181,195 @@ class CheckDocsI18nTest(unittest.TestCase):
             errs = mod.run_checks(root)
             self.assertTrue(any("CORRAL_NEW_FLAG" in e and "docs/configuration.md" in e for e in errs), errs)
             self.assertTrue(any("CORRAL_GHOST_VAR" in e for e in errs), errs)
+
+    def test_changelog_missing_and_orphan_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            (root / "CHANGELOG.zh-CN.md").unlink()
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any("CHANGELOG.md" in e and "CHANGELOG.zh-CN.md" in e for e in errs),
+                errs,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            (root / "CHANGELOG.md").unlink()
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any("孤立中文文档" in e and "CHANGELOG.zh-CN.md" in e for e in errs),
+                errs,
+            )
+
+    def test_changelog_stale_hash_detected_and_update_hash_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            write(
+                root / "CHANGELOG.md",
+                (
+                    "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                    "# Changelog\n\n"
+                    "## [Unreleased]\n\n"
+                    "### Added\n\n"
+                    "- Something.\n"
+                    "- Another entry.\n"
+                ),
+            )
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any(
+                    "英文文档 CHANGELOG.md 已修改，请同步更新 CHANGELOG.zh-CN.md 并更新指纹" in e
+                    for e in errs
+                ),
+                errs,
+            )
+
+            rc = mod.update_hash(root, ["CHANGELOG.zh-CN.md"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mod.run_checks(root), [])
+
+    def test_changelog_missing_switcher_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            write(root / "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+            mod.update_hash(root, ["CHANGELOG.zh-CN.md"])
+            errs = mod.run_checks(root)
+            self.assertTrue(any("语言切换行" in e and "CHANGELOG.md" in e for e in errs), errs)
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    def run_builder(
+        self,
+        tag: str,
+        repo: str,
+        en_path: Path,
+        zh_path: Path,
+        out_dir: Path,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        notes = out_dir / "notes.md"
+        version = out_dir / "version.txt"
+        env = dict(os.environ)
+        env["EN_CHANGELOG"] = str(en_path)
+        env["ZH_CHANGELOG"] = str(zh_path)
+        proc = subprocess.run(
+            [str(RELEASE_NOTES_SCRIPT), tag, repo, str(notes), str(version)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc, notes, version
+
+    def test_bilingual_notes_and_relative_link_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(
+                en,
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [0.5.0] - 2026-12-20\n\n"
+                "### Added\n\n"
+                "- See [Operations](docs/operations.md), [Chinese](CHANGELOG.zh-CN.md), "
+                "[README](README.md), and [External](https://example.com/x).\n\n"
+                "## [0.4.1] - 2026-12-09\n\n"
+                "### Fixed\n\n"
+                "- Old item.\n",
+            )
+            write(
+                zh,
+                "<!-- i18n-source: CHANGELOG.md sha256:000000000000 -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.5.0] - 2026-12-20\n\n"
+                "### 新增\n\n"
+                "- 详见[运维指南](docs/zh-CN/operations.md)、[英文日志](CHANGELOG.md)、"
+                "[中文日志](CHANGELOG.zh-CN.md#sec)与 [外链](https://example.com/y)。\n\n"
+                "## [0.4.1] - 2026-12-09\n\n"
+                "### 修复\n\n"
+                "- 旧条目。\n",
+            )
+            proc, notes_path, version_path = self.run_builder(
+                "v0.5.0", "ihainan/corral", en, zh, root
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(version_path.read_text(encoding="utf-8").strip(), "0.5.0")
+
+            text = notes_path.read_text(encoding="utf-8")
+            self.assertIn("### Added", text)
+            self.assertIn("\n---\n\n## 中文\n\n", text)
+            self.assertIn("### 新增", text)
+            self.assertLess(text.index("### Added"), text.index("## 中文"))
+            self.assertLess(text.index("## 中文"), text.index("### 新增"))
+            self.assertNotIn("Old item.", text)
+            self.assertNotIn("旧条目。", text)
+
+            base = "https://github.com/ihainan/corral/blob/v0.5.0"
+            self.assertIn(f"[Operations]({base}/docs/operations.md)", text)
+            self.assertIn(f"[Chinese]({base}/CHANGELOG.zh-CN.md)", text)
+            self.assertIn(f"[README]({base}/README.md)", text)
+            self.assertIn(f"[运维指南]({base}/docs/zh-CN/operations.md)", text)
+            self.assertIn(f"[英文日志]({base}/CHANGELOG.md)", text)
+            self.assertIn(f"[中文日志]({base}/CHANGELOG.zh-CN.md#sec)", text)
+            self.assertIn("[External](https://example.com/x)", text)
+            self.assertIn("[外链](https://example.com/y)", text)
+
+    def test_missing_english_or_chinese_section_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(en, "## [0.5.0] - 2026-12-20\n\n### Added\n\n- A.\n")
+            write(zh, "## [0.4.0] - 2026-12-09\n\n### 新增\n\n- 旧。\n")
+            proc, _, _ = self.run_builder("v0.5.0", "ihainan/corral", en, zh, root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("no notes for 0.5.0", proc.stderr)
+
+            proc2, _, _ = self.run_builder("v0.4.0", "ihainan/corral", en, zh, root)
+            self.assertNotEqual(proc2.returncode, 0)
+            self.assertIn("no notes for 0.4.0", proc2.stderr)
+
+    def test_invalid_tag_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = REPO_ROOT / "CHANGELOG.md"
+            zh = REPO_ROOT / "CHANGELOG.zh-CN.md"
+            proc, _, _ = self.run_builder("0.4.1", "ihainan/corral", en, zh, root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not a release tag", proc.stderr)
+
+    def test_repo_changelogs_all_released_versions(self) -> None:
+        en = REPO_ROOT / "CHANGELOG.md"
+        zh = REPO_ROOT / "CHANGELOG.zh-CN.md"
+        for tag in ("v0.4.1", "v0.4.0", "v0.3.0", "v0.2.0", "v0.1.0"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                proc, notes_path, version_path = self.run_builder(
+                    tag, "ihainan/corral", en, zh, root
+                )
+                self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
+                self.assertEqual(version_path.read_text(encoding="utf-8").strip(), tag[1:])
+                text = notes_path.read_text(encoding="utf-8")
+                self.assertIn("\n---\n\n## 中文\n\n", text)
+                self.assertNotIn("[0.1.0]: https://", text)
+                if tag == "v0.4.0":
+                    self.assertIn(
+                        "https://github.com/ihainan/corral/blob/v0.4.0/docs/operations.md",
+                        text,
+                    )
+                    self.assertIn(
+                        "https://github.com/ihainan/corral/blob/v0.4.0/docs/zh-CN/operations.md",
+                        text,
+                    )
+                    self.assertIn(
+                        "https://github.com/ihainan/corral/blob/v0.4.0/docs/zh-CN/api.md",
+                        text,
+                    )
 
 
 if __name__ == "__main__":

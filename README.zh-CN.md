@@ -179,7 +179,7 @@ docker compose logs corral   # 确认出现 "corral listening" 并复制一次�
 - [一键安装 `herdr`](docs/zh-CN/herdr-install.md)——内置 `herdr` 版本、SHA-256 校验、安装路径与卸载方法。
 - [脚本接口与 `corralctl`](docs/zh-CN/api.md)——个人访问令牌、`/api/v1` 接口示例、权限档位、限流、错误码与 `corralctl` 命令行用法。
 - [开发指南](docs/zh-CN/development.md)——本地测试环境、构建目标与验证套件。
-- [更新日志](CHANGELOG.md)（英文）——版本发布说明与变更历史。
+- [更新日志](CHANGELOG.zh-CN.md)——版本发布说明与变更历史。
 
 ## 安全
 

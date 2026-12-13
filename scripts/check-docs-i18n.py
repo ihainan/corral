@@ -48,9 +48,16 @@ def rel_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+ROOT_BILINGUAL_PAIRS = (
+    ("README.md", "README.zh-CN.md"),
+    ("CHANGELOG.md", "CHANGELOG.zh-CN.md"),
+)
+
+
 def expected_en_for_zh(zh_rel: str) -> str | None:
-    if zh_rel == "README.zh-CN.md":
-        return "README.md"
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        if zh_rel == zh_name:
+            return en_name
     if zh_rel.startswith("docs/zh-CN/") and zh_rel.endswith(".md"):
         name = zh_rel[len("docs/zh-CN/") :]
         if "/" not in name:
@@ -59,8 +66,9 @@ def expected_en_for_zh(zh_rel: str) -> str | None:
 
 
 def expected_zh_for_en(en_rel: str) -> str | None:
-    if en_rel == "README.md":
-        return "README.zh-CN.md"
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        if en_rel == en_name:
+            return zh_name
     if en_rel.startswith("docs/") and en_rel.endswith(".md"):
         name = en_rel[len("docs/") :]
         if "/" not in name:
@@ -72,14 +80,15 @@ def discover_bilingual_pairs(root: Path) -> tuple[list[tuple[Path, Path]], list[
     errors: list[str] = []
     pairs: list[tuple[Path, Path]] = []
 
-    en_readme = root / "README.md"
-    zh_readme = root / "README.zh-CN.md"
-    if en_readme.is_file() and zh_readme.is_file():
-        pairs.append((en_readme, zh_readme))
-    elif en_readme.is_file():
-        errors.append("缺少中文文档：README.md 对应的 README.zh-CN.md 不存在。")
-    elif zh_readme.is_file():
-        errors.append("存在孤立中文文档：README.zh-CN.md 对应的英文源文件 README.md 不存在。")
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        en_file = root / en_name
+        zh_file = root / zh_name
+        if en_file.is_file() and zh_file.is_file():
+            pairs.append((en_file, zh_file))
+        elif en_file.is_file():
+            errors.append(f"缺少中文文档：{en_name} 对应的 {zh_name} 不存在。")
+        elif zh_file.is_file():
+            errors.append(f"存在孤立中文文档：{zh_name} 对应的英文源文件 {en_name} 不存在。")
 
     docs_dir = root / "docs"
     zh_docs_dir = docs_dir / "zh-CN"
@@ -336,7 +345,7 @@ def update_hash(root: Path, targets: list[str]) -> int:
         en_rel = expected_en_for_zh(zh_rel)
         if en_rel is None:
             print(
-                f"错误：{zh_rel} 不是受管的中文文档（期望 README.zh-CN.md 或 docs/zh-CN/<name>.md）。",
+                f"错误：{zh_rel} 不是受管的中文文档（期望 README.zh-CN.md、CHANGELOG.zh-CN.md 或 docs/zh-CN/<name>.md）。",
                 file=sys.stderr,
             )
             rc = 1

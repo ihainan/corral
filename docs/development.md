@@ -116,16 +116,18 @@ To add a new fixture:
 
 ## Documentation and translations
 
-User-facing documentation is maintained in English (`README.md` and `docs/*.md`, excluding `docs/internal/`) with Simplified Chinese translations (`README.zh-CN.md` and `docs/zh-CN/<name>.md`). Each Chinese document begins with an `i18n-source` comment recording the first 12 hex characters of the SHA-256 digest of its English source file.
+User-facing documentation is maintained in English (`README.md`, `CHANGELOG.md`, and `docs/*.md`, excluding `docs/internal/`) with Simplified Chinese translations (`README.zh-CN.md`, `CHANGELOG.zh-CN.md`, and `docs/zh-CN/<name>.md`). Each Chinese document begins with an `i18n-source` comment recording the first 12 hex characters of the SHA-256 digest of its English source file.
 
-Whenever you edit an English document:
+Every user-facing change must add its changelog entry to both `CHANGELOG.md` and `CHANGELOG.zh-CN.md` (and refresh the fingerprint in `CHANGELOG.zh-CN.md`).
+
+Whenever you edit an English document (including `CHANGELOG.md`):
 
 1. Update the matching Simplified Chinese document to keep both versions in sync.
 2. Refresh the source fingerprint in the Chinese document:
    ```sh
    python3 scripts/check-docs-i18n.py --update-hash <zh-CN-file>
    ```
-3. Run `python3 scripts/check-docs-i18n.py` (also enforced in CI) to verify bilingual file parity, fingerprint freshness, language switchers, relative links, and `CORRAL_*` environment variable coverage in `docs/configuration.md`.
+3. Run `python3 scripts/check-docs-i18n.py` (also enforced in CI and `make precheck`) to verify bilingual file parity, fingerprint freshness, language switchers, relative links, and `CORRAL_*` environment variable coverage in `docs/configuration.md`.
 
 ## Third-party notices
 

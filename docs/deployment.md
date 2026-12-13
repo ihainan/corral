@@ -196,7 +196,7 @@ Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) 
 
 ## Standalone release archives
 
-Each standalone Linux release archive (`corral-<version>-linux-<arch>.tar.gz`) unpacks to a single directory containing `corral`, `corrald/` (`linux-amd64/corrald`, `linux-arm64/corrald`, `manifest.json`), `herdr/` (`<os>-<arch>/herdr`, `version.json`), and documentation (`LICENSE`, `README.md`, `CHANGELOG.md`, `THIRD-PARTY-NOTICES.txt`). When `CORRAL_CORRALD_DIR` and `CORRAL_HERDR_DIR` are unset, `corral` automatically looks for `corrald/` and `herdr/` next to the executable before falling back to `/usr/local/share/corral/`.
+Each standalone Linux release archive (`corral-<version>-linux-<arch>.tar.gz`) unpacks to a single directory containing `corral`, `corrald/` (`linux-amd64/corrald`, `linux-arm64/corrald`, `manifest.json`), `herdr/` (`<os>-<arch>/herdr`, `version.json`), and documentation (`LICENSE`, `README.md`, `CHANGELOG.md`, `CHANGELOG.zh-CN.md`, `THIRD-PARTY-NOTICES.txt`). When `CORRAL_CORRALD_DIR` and `CORRAL_HERDR_DIR` are unset, `corral` automatically looks for `corrald/` and `herdr/` next to the executable before falling back to `/usr/local/share/corral/`.
 
 ## Backup and upgrades
 

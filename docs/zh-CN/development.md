@@ -1,11 +1,11 @@
-<!-- i18n-source: docs/development.md sha256:d2fa982cb6d0 -->
+<!-- i18n-source: docs/development.md sha256:ba4ee6bd44a6 -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
 
 本文档介绍本地开发环境搭建、二进制文件与容器镜像构建，以及 Corral 测试与验证套件的运行方法。
 
-提交 Pull Request 前请先阅读 [CONTRIBUTING.md](../../CONTRIBUTING.md)，版本历史请参阅 [CHANGELOG.md](../../CHANGELOG.md)（英文）。
+提交 Pull Request 前请先阅读 [CONTRIBUTING.md](../../CONTRIBUTING.md)，版本历史请参阅 [CHANGELOG.zh-CN.md](../../CHANGELOG.zh-CN.md)。
 
 ## 前置条件
 
@@ -117,16 +117,18 @@ Corral 在多个模块中解析 Claude Code、Codex、Antigravity CLI 与 Devin 
 
 ## 文档与翻译
 
-面向用户的文档以英文为源文件（`README.md` 与 `docs/*.md`，不含 `docs/internal/`），并同步维护对应的简体中文版本（`README.zh-CN.md` 与 `docs/zh-CN/<同名>.md`）。每个中文文档的首行均以 `i18n-source` 注释记录对应英文源文件内容的 SHA-256 摘要前 12 位十六进制字符。
+面向用户的文档以英文为源文件（`README.md`、`CHANGELOG.md` 与 `docs/*.md`，不含 `docs/internal/`），并同步维护对应的简体中文版本（`README.zh-CN.md`、`CHANGELOG.zh-CN.md` 与 `docs/zh-CN/<同名>.md`）。每个中文文档的首行均以 `i18n-source` 注释记录对应英文源文件内容的 SHA-256 摘要前 12 位十六进制字符。
 
-每次修改英文文档时，请按以下步骤同步：
+每次面向用户的改动都必须同时将更新日志条目写入 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md`（并更新 `CHANGELOG.zh-CN.md` 头部指纹）。
+
+每次修改英文文档（含 `CHANGELOG.md`）时，请按以下步骤同步：
 
 1. 同步更新对应的简体中文文档，确保中英文内容一致。
 2. 刷新中文文档头部的源文件指纹：
    ```sh
    python3 scripts/check-docs-i18n.py --update-hash <中文文件路径>
    ```
-3. 运行 `python3 scripts/check-docs-i18n.py`（CI 中同样执行），检查双语文件成对完整性、指纹一致性、语言切换行、相对链接有效性以及 `docs/configuration.md` 对代码中全部 `CORRAL_*` 环境变量的覆盖情况。
+3. 运行 `python3 scripts/check-docs-i18n.py`（CI 与 `make precheck` 中同样执行），检查双语文件成对完整性、指纹一致性、语言切换行、相对链接有效性以及 `docs/configuration.md` 对代码中全部 `CORRAL_*` 环境变量的覆盖情况。
 
 ## 第三方开源声明
 

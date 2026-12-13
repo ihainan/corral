@@ -1,7 +1,7 @@
 name: release
 # A tag v<major>.<minor>.<patch>[-<pre-release>] (e.g. v0.1.0; v0.2.0-rc.1 is a
 # pre-release) publishes Linux binaries (amd64, arm64) with checksums on a
-# GitHub release, its notes taken from CHANGELOG.md, and a multi-arch image
+# GitHub release, its notes taken from CHANGELOG.md and CHANGELOG.zh-CN.md, and a multi-arch image
 # ghcr.io/<owner>/corral:<version>; `latest` moves only to the highest release.
 #
 # The build job holds no write access (dependencies' scripts run there); the
@@ -26,16 +26,7 @@ jobs:
       - name: Version and notes
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]] || { echo "not a release tag: $TAG"; exit 1; }
-          v="${BASH_REMATCH[1]}"
-          # The section of CHANGELOG.md for this version: from its heading to the next one.
-          awk -v v="$v" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p && !/^## /' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no notes for $v"; exit 1; }
-          # Links in CHANGELOG.md are relative to the repository; on the release page they
-          # would resolve under /releases/tag/. Point them at the files as of this tag.
-          sed -i -E "s#\]\(((docs|README|CHANGELOG|LICENSE|SECURITY|CONTRIBUTING)[^)]*)\)#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1)#g" notes.md
-          echo "$v" > version.txt
+        run: scripts/build-release-notes.sh "$TAG" "$GITHUB_REPOSITORY" notes.md version.txt
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version: '1.27.x', check-latest: true }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -61,7 +52,7 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$v -X main.commit=$commit" -o "dist/$d/corralctl" ./cmd/corralctl
             cp -R dist/corrald "dist/$d/corrald"
             cp -R dist/herdr "dist/$d/herdr"
-            cp LICENSE README.md CHANGELOG.md web/public/THIRD-PARTY-NOTICES.txt "dist/$d/"
+            cp LICENSE README.md CHANGELOG.md CHANGELOG.zh-CN.md web/public/THIRD-PARTY-NOTICES.txt "dist/$d/"
             tar -C dist -czf "dist/$d.tar.gz" "$d"
           done
           (cd dist && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS)
