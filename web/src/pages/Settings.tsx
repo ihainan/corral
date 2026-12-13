@@ -70,7 +70,7 @@ import {
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me, type PersonalAccessToken } from '../api'
-import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
+import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
@@ -2377,7 +2377,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         const fullCommitText = versionInfo.fullCommit
           ? t('settings.about.fullCommit', { commit: versionInfo.fullCommit })
           : undefined
-        const docs = corralDocLinks(lang)
+        const docs = corralDocLinks(getLang())
         return (
           <>
             <section className="section">
@@ -2936,6 +2936,7 @@ function SettingsWorkbench({
   const urlRoute = useMemo(() => (modal ? { cat: null, sub: null } : parseSettingsPath(path)), [modal, path])
   const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
+  useEffect(() => subscribeLang(() => setLangState(getLang())), [])
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
   const [speechDirty, setSpeechDirty] = useState(false)
@@ -3593,6 +3594,7 @@ export function SettingsPage() {
   const prefs = usePrefs()
   const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
+  useEffect(() => subscribeLang(() => setLangState(getLang())), [])
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
   const [speechDirty, setSpeechDirty] = useState(false)

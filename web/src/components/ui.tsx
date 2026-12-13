@@ -2,7 +2,7 @@ import { cloneElement, createContext, isValidElement, useCallback, useContext, u
 import { createPortal } from 'react-dom'
 import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert, X } from 'lucide-react'
 import { errorText } from '../api'
-import { t } from '../i18n'
+import { subscribeLang, t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
@@ -951,8 +951,8 @@ export interface ToastAction {
 }
 
 export interface ToastLink {
-  label: string
-  href: string
+  label: string | (() => string)
+  href: string | (() => string)
 }
 
 export interface ToastOptions {
@@ -1146,6 +1146,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
   )
   const [heightTick, setHeightTick] = useState(0)
+  const [, setLangTick] = useState(0)
   const nextId = useRef(1)
   const toastsRef = useRef<HTMLDivElement | null>(null)
   const prevVisibleIdsRef = useRef<number[]>([])
@@ -1180,6 +1181,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useLayoutEffect(() => onClearToasts(clear), [clear])
+
+  useEffect(() => subscribeLang(() => setLangTick((n) => n + 1)), [])
 
   const drop = useCallback((id: number) => {
     const st = timerStateRef.current.get(id)
@@ -1270,7 +1273,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     narrow: boolean
   } | null>(null)
   useLayoutEffect(() => {
-    if (!hasItems || typeof window === 'undefined' || typeof document === 'undefined') {
+    if (
+      !hasItems ||
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      typeof document.querySelectorAll !== 'function'
+    ) {
       setToastAnchor(null)
       return
     }
@@ -1715,8 +1723,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               {hasActs && (
                 <div className="toast-acts">
                   {i.link && (
-                    <AppLink className="toast-link" href={i.link.href} newTab>
-                      {i.link.label}
+                    <AppLink
+                      className="toast-link"
+                      href={typeof i.link.href === 'function' ? i.link.href() : i.link.href}
+                      newTab
+                    >
+                      {typeof i.link.label === 'function' ? i.link.label() : i.link.label}
                     </AppLink>
                   )}
                   {i.action && (

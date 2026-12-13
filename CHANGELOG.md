@@ -1,3 +1,5 @@
+**English** | [简体中文](CHANGELOG.zh-CN.md)
+
 # Changelog
 
 Notable changes to Corral. Versions follow [Semantic Versioning](https://semver.org);
@@ -22,6 +24,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Changed
 
+- Added a Simplified Chinese changelog (`CHANGELOG.zh-CN.md`) alongside `CHANGELOG.md` with top-of-file language switchers, bilingual consistency checks in `scripts/check-docs-i18n.py`, bilingual GitHub release notes and release archives in `.github/workflows/release.yml`, and language-aware in-app changelog links (**Settings → About** and the update notice toast).
 - Removed the duplicate administrator icons (**Users**, **Audit log**, and **System settings**) from the left icon rail so administrators and regular members share the same rail: administrators reach them from **Settings → Administration** or the command palette (`Admin: Users` / `Admin: Audit log` / `Admin: System settings`, without stale rail shortcuts), direct `/admin/*` deep links continue to work, the rail Settings gear and mobile Settings tab highlight on `/admin/*` pages, and standalone admin pages include back navigation returning to the Settings modal's **Administration** section on desktop/tablet (or full-page Settings on phones).
 - **Settings** on tablets (`>= 820px` CSS width, portrait and landscape) now opens in the two-column modal over the live workspace instead of navigating away to a full page (matching desktop while keeping full-page Settings on phones): width-only modal selection applies across the rail, sidebar, command palette, and `/admin/settings` deep links; touch controls inside the modal keep 44px hit areas without auto-popping the soft keyboard on open; the modal shrinks and scrolls focused fields into view via `visualViewport` when the soft keyboard opens; rotation keeps unsaved edits intact; and narrowing below 820px (e.g. iPad Split View) keeps an open modal usable until closed.
 - Improved first-time onboarding across Hosts, Agents, Terminals, and session opening: updated zero-host copy on Hosts, Agents, and Terminals to mention coding agents and route directly to **Add your first server** (with Agents empty states aligned to host readiness, including direct `tmux` session open without pushing `herdr` onto existing `tmux` hosts); added goal-oriented descriptions and a **Best for agents** badge to the host open picker; and added live `herdr` vs. `tmux` session-name rules and compatibility hints in the new-session name input.

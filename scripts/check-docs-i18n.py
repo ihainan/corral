@@ -48,9 +48,16 @@ def rel_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+ROOT_BILINGUAL_PAIRS = (
+    ("README.md", "README.zh-CN.md"),
+    ("CHANGELOG.md", "CHANGELOG.zh-CN.md"),
+)
+
+
 def expected_en_for_zh(zh_rel: str) -> str | None:
-    if zh_rel == "README.zh-CN.md":
-        return "README.md"
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        if zh_rel == zh_name:
+            return en_name
     if zh_rel.startswith("docs/zh-CN/") and zh_rel.endswith(".md"):
         name = zh_rel[len("docs/zh-CN/") :]
         if "/" not in name:
@@ -59,8 +66,9 @@ def expected_en_for_zh(zh_rel: str) -> str | None:
 
 
 def expected_zh_for_en(en_rel: str) -> str | None:
-    if en_rel == "README.md":
-        return "README.zh-CN.md"
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        if en_rel == en_name:
+            return zh_name
     if en_rel.startswith("docs/") and en_rel.endswith(".md"):
         name = en_rel[len("docs/") :]
         if "/" not in name:
@@ -72,14 +80,15 @@ def discover_bilingual_pairs(root: Path) -> tuple[list[tuple[Path, Path]], list[
     errors: list[str] = []
     pairs: list[tuple[Path, Path]] = []
 
-    en_readme = root / "README.md"
-    zh_readme = root / "README.zh-CN.md"
-    if en_readme.is_file() and zh_readme.is_file():
-        pairs.append((en_readme, zh_readme))
-    elif en_readme.is_file():
-        errors.append("缺少中文文档：README.md 对应的 README.zh-CN.md 不存在。")
-    elif zh_readme.is_file():
-        errors.append("存在孤立中文文档：README.zh-CN.md 对应的英文源文件 README.md 不存在。")
+    for en_name, zh_name in ROOT_BILINGUAL_PAIRS:
+        en_file = root / en_name
+        zh_file = root / zh_name
+        if en_file.is_file() and zh_file.is_file():
+            pairs.append((en_file, zh_file))
+        elif en_file.is_file():
+            errors.append(f"缺少中文文档：{en_name} 对应的 {zh_name} 不存在。")
+        elif zh_file.is_file():
+            errors.append(f"存在孤立中文文档：{zh_name} 对应的英文源文件 {en_name} 不存在。")
 
     docs_dir = root / "docs"
     zh_docs_dir = docs_dir / "zh-CN"
@@ -336,7 +345,7 @@ def update_hash(root: Path, targets: list[str]) -> int:
         en_rel = expected_en_for_zh(zh_rel)
         if en_rel is None:
             print(
-                f"错误：{zh_rel} 不是受管的中文文档（期望 README.zh-CN.md 或 docs/zh-CN/<name>.md）。",
+                f"错误：{zh_rel} 不是受管的中文文档（期望 README.zh-CN.md、CHANGELOG.zh-CN.md 或 docs/zh-CN/<name>.md）。",
                 file=sys.stderr,
             )
             rc = 1
@@ -371,16 +380,148 @@ def update_hash(root: Path, targets: list[str]) -> int:
     return rc
 
 
+def parse_changelog_versions(path: Path) -> list[dict[str, object]]:
+    """Parse `## ` version sections and their `###` and list-item counts."""
+    versions: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.lstrip()
+        if not in_fence:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                in_fence = False
+                continue
+            continue
+
+        if raw_line.startswith("## "):
+            heading = raw_line[3:].strip()
+            token = heading.split()[0] if heading else ""
+            bare = token.strip("[]")
+            key = "Unreleased" if bare in ("Unreleased", "未发布") else bare
+            current = {
+                "key": key,
+                "heading": heading,
+                "h3": 0,
+                "top_items": 0,
+                "nested_items": 0,
+                "sections": [],
+            }
+            versions.append(current)
+            continue
+
+        if current is None:
+            continue
+
+        if raw_line.startswith("### "):
+            current["h3"] = int(current["h3"]) + 1
+            sections = current["sections"]
+            assert isinstance(sections, list)
+            sections.append([0, 0])
+        elif re.match(r"^[-*]\s+", raw_line):
+            current["top_items"] = int(current["top_items"]) + 1
+            sections = current["sections"]
+            assert isinstance(sections, list)
+            if sections:
+                sections[-1][0] += 1
+        elif re.match(r"^[ \t]+[-*]\s+", raw_line):
+            current["nested_items"] = int(current["nested_items"]) + 1
+            sections = current["sections"]
+            assert isinstance(sections, list)
+            if sections:
+                sections[-1][1] += 1
+
+    return versions
+
+
+def check_changelog_structure(en_path: Path, zh_path: Path, root: Path) -> list[str]:
+    errors: list[str] = []
+    en_rel = rel_posix(en_path, root)
+    zh_rel = rel_posix(zh_path, root)
+    en_versions = parse_changelog_versions(en_path)
+    zh_versions = parse_changelog_versions(zh_path)
+
+    en_keys = [str(v["key"]) for v in en_versions]
+    zh_keys = [str(v["key"]) for v in zh_versions]
+
+    if en_keys != zh_keys:
+        missing_in_zh = [k for k in en_keys if k not in zh_keys]
+        extra_in_zh = [k for k in zh_keys if k not in en_keys]
+        details: list[str] = []
+        if missing_in_zh:
+            details.append(f"{zh_rel} 缺少版本：{', '.join(missing_in_zh)}")
+        if extra_in_zh:
+            details.append(f"{zh_rel} 多出版本：{', '.join(extra_in_zh)}")
+        if not details:
+            details.append(f"顺序不一致（英文：{en_keys}，中文：{zh_keys}）")
+        errors.append(
+            f"更新日志版本标题不一致（{en_rel} 与 {zh_rel}）：{'；'.join(details)}。"
+        )
+        zh_by_key = {str(v["key"]): v for v in zh_versions}
+        pairs_to_check = [
+            (ev, zh_by_key[str(ev["key"])])
+            for ev in en_versions
+            if str(ev["key"]) in zh_by_key
+        ]
+    else:
+        pairs_to_check = list(zip(en_versions, zh_versions))
+
+    for ev, zv in pairs_to_check:
+        ver = str(ev["key"])
+        en_h3, zh_h3 = int(ev["h3"]), int(zv["h3"])
+        en_top, zh_top = int(ev["top_items"]), int(zv["top_items"])
+        en_nested, zh_nested = int(ev["nested_items"]), int(zv["nested_items"])
+
+        ver_errs: list[str] = []
+        if en_h3 != zh_h3:
+            ver_errs.append(
+                f"更新日志版本 {ver} 的三级标题（###）数量不一致：英文 {en_h3} 个，中文 {zh_h3} 个。"
+            )
+        if en_top != zh_top:
+            ver_errs.append(
+                f"更新日志版本 {ver} 的一级列表项数量不一致：英文 {en_top} 条，中文 {zh_top} 条。"
+            )
+        if en_nested != zh_nested:
+            ver_errs.append(
+                f"更新日志版本 {ver} 的嵌套列表项数量不一致：英文 {en_nested} 条，中文 {zh_nested} 条。"
+            )
+        if not ver_errs:
+            en_secs = ev["sections"]
+            zh_secs = zv["sections"]
+            assert isinstance(en_secs, list) and isinstance(zh_secs, list)
+            for idx, (es, zs) in enumerate(zip(en_secs, zh_secs), 1):
+                if es != zs:
+                    ver_errs.append(
+                        f"更新日志版本 {ver} 第 {idx} 个三级分节的列表项数量不一致："
+                        f"英文一级 {es[0]} 条/嵌套 {es[1]} 条，中文一级 {zs[0]} 条/嵌套 {zs[1]} 条。"
+                    )
+        errors.extend(ver_errs)
+
+    return errors
+
+
 def run_checks(root: Path) -> list[str]:
     pairs, errors = discover_bilingual_pairs(root)
     all_doc_paths: list[Path] = []
     for en_path, zh_path in pairs:
-        all_doc_paths.extend([en_path, zh_path])
+        if en_path.name != "CHANGELOG.md":
+            all_doc_paths.extend([en_path, zh_path])
         errors.extend(check_i18n_header(en_path, zh_path, root))
         errors.extend(check_language_switcher(en_path, False, zh_path, root))
         errors.extend(check_language_switcher(zh_path, True, en_path, root))
         errors.extend(check_relative_links(en_path, root))
         errors.extend(check_relative_links(zh_path, root))
+        if en_path.name == "CHANGELOG.md":
+            errors.extend(check_changelog_structure(en_path, zh_path, root))
 
     errors.extend(check_corral_env_vars(root, all_doc_paths))
     return errors
