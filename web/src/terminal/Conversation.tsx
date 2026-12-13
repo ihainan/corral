@@ -2884,7 +2884,7 @@ export function ConversationView({
                 ].filter(Boolean) as MenuItem[]
                 return [
                   // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
-                  { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
+                  { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => (setTurnsShown(false), setSearching(true)) },
                   ...(!inWb ? [{ label: t('palette.title'), icon: <SquareSlash size={16} />, onSelect: openPalette }] : []),
                   ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                   ...(sideBind ? [{ label: t('side.item'), icon: <MessageSquarePlus size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
@@ -3072,27 +3072,6 @@ export function ConversationView({
             setKeysShown('')
             if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
           }}
-        />
-      )}
-      {turnsShown && convo.of && (
-        <ConvoTurnsPanel
-          of={convo.of}
-          gen={convo.gen}
-          list={list}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onGo={goTo}
-          onClose={() => setTurnsShown(false)}
-        />
-      )}
-      {searching && (
-        <ConvoSearchPanel
-          list={list}
-          of={(convo.of ?? '') + ':' + convo.gen}
-          onGo={goTo}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onClose={() => setSearching(false)}
         />
       )}
       {!sideShown && others.length > 0 && (
@@ -3350,6 +3329,29 @@ export function ConversationView({
             }}
           />
         </div>
+      )}
+      {active && turnsShown && convo.of && (
+        <ConvoTurnsPanel
+          of={convo.of}
+          gen={convo.gen}
+          list={list}
+          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+          onOlder={() => convo.loadOlder()}
+          onGo={goTo}
+          onClose={() => setTurnsShown(false)}
+          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+        />
+      )}
+      {active && searching && (
+        <ConvoSearchPanel
+          list={list}
+          of={(convo.of ?? '') + ':' + convo.gen}
+          onGo={goTo}
+          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+          onOlder={() => convo.loadOlder()}
+          onClose={() => setSearching(false)}
+          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+        />
       )}
       </div>
       {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}

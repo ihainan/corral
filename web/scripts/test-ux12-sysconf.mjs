@@ -555,7 +555,10 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 
   assert.ok(appSrc.includes('location.pathname + location.search + location.hash'), 'unauthorized redirect preserves hash')
   assert.ok(appSrc.includes('path + location.search + location.hash'), 'unauthenticated route redirect preserves hash')
-  assert.ok(appSrc.includes('useState(() => parseLegacyAdminSettingsTarget(location.hash))'), 'AdminSettingsRedirect captures hash once (StrictMode-safe)')
+  assert.ok(
+    appSrc.includes('const hash = useHash()') && appSrc.includes('parseLegacyAdminSettingsTarget(hash)'),
+    'AdminSettingsRedirect follows live hash via useHash() (StrictMode-safe)',
+  )
 }
 
 // ============================================================================

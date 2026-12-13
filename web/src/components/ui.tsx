@@ -981,7 +981,7 @@ export interface ToastNotice {
 
 export type ToastFn = {
   (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): void
-  notice: (n: ToastNotice) => void
+  notice: (n: ToastNotice) => () => void
   clear: () => void
 }
 
@@ -1125,7 +1125,7 @@ export function clearAllToasts(): void {
 }
 
 const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
-  notice: () => {},
+  notice: () => () => {},
   clear: () => {},
 })
 const ToastCtx = createContext<ToastFn>(noopToast)
@@ -1254,11 +1254,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               new Set(prevVisibleIdsRef.current),
             ),
           )
+          return () => drop(id)
         },
         clear,
       },
     ),
-    [clear],
+    [clear, drop],
   )
   const hasItems = items.length > 0
   const [toastAnchor, setToastAnchor] = useState<{
@@ -1513,6 +1514,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const overflowPillCount = clipped.overflowPillCount
   const collapsedAllCount = clipped.collapsedAllCount
   const visible = anchorPlace === 'top' ? [...fittedArrival].reverse() : fittedArrival
+  const visibleIdSetForProbe = new Set(visible.map((x) => x.id))
+  // Any candidate clipped out by a fallback estimate after width invalidation
+  // (or on first mount in a very short window) is measured via an invisible
+  // off-flow probe before paint so cards that actually fit never disappear.
+  const unmeasuredToProbe =
+    hasDom && !awaitingAnchor && Number.isFinite(availableH)
+      ? baseArrival.filter((item) => {
+          if (visibleIdSetForProbe.has(item.id)) return false
+          const measured = itemHeightsRef.current.get(item.id)
+          return !measured || measured.wKey !== layoutWKey || measured.h <= 0
+        })
+      : []
   const baseCandidateIdsKey = baseCandidates.map((x) => x.id).join(',')
   const visibleIdsKey = visible.map((x) => x.id).join(',')
   const allItemIdsKey = items.map((x) => x.id).join(',')
@@ -1544,7 +1557,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       return
     }
     let changed = false
-    for (const el of root.querySelectorAll<HTMLElement>('.toast[data-toast-id]')) {
+    let measuredProbe = false
+    for (const el of root.querySelectorAll<HTMLElement>('.toasts-measure > .toast[data-toast-measure-id]')) {
+      const id = Number(el.dataset.toastMeasureId)
+      const h = Math.ceil(el.getBoundingClientRect().height)
+      if (id > 0 && h > 0) {
+        const prev = itemHeightsRef.current.get(id)
+        if (!prev || prev.wKey !== layoutWKey || Math.abs(prev.h - h) > 1) {
+          itemHeightsRef.current.set(id, { h, wKey: layoutWKey })
+          changed = true
+          measuredProbe = true
+        }
+      }
+    }
+    for (const el of root.querySelectorAll<HTMLElement>(':scope > .toast[data-toast-id]')) {
       const id = Number(el.dataset.toastId)
       const h = Math.ceil(el.getBoundingClientRect().height)
       if (id > 0 && h > 0) {
@@ -1557,9 +1583,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
     const needsReclip =
       !awaitingAnchor &&
-      Number.isFinite(availableH) &&
-      fittedArrival.length > 0 &&
-      heightOfList(fittedArrival) > availableH
+      (measuredProbe ||
+        (Number.isFinite(availableH) &&
+          fittedArrival.length > 0 &&
+          heightOfList(fittedArrival) > availableH))
     settledVisibleIdsRef.current = awaitingAnchor || needsReclip ? null : visibleIdsKey
     if (changed || needsReclip) setHeightTick((n) => n + 1)
   }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
@@ -1657,6 +1684,81 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {t('toast.more', { n: overflowPillCount })}
       </div>
     ) : null
+  const renderToastCard = (i: ToastItem, probe = false) => {
+    const hasActs = !!(i.link || i.action)
+    const dismissible = !!(i.sticky || i.notice)
+    return (
+      <div
+        key={probe ? `m-${i.id}` : i.id}
+        data-toast-id={probe ? undefined : i.id}
+        data-toast-measure-id={probe ? i.id : undefined}
+        className={
+          'toast' +
+          (i.notice ? ' is-notice' : '') +
+          (i.error ? ' error' : '') +
+          (i.action ? ' has-action' : '') +
+          (i.link ? ' has-link' : '') +
+          (hasActs ? ' has-acts' : '') +
+          (i.sticky ? ' is-sticky' : '') +
+          (dismissible ? ' is-dismissible' : '')
+        }
+        role={probe ? undefined : i.error ? 'alert' : 'status'}
+      >
+        <span className="toast-ic" aria-hidden="true">
+          {i.error ? <CircleAlert size={16} /> : i.action || i.sticky ? <Info size={16} /> : <CircleCheck size={16} />}
+        </span>
+        {i.title ? (
+          <div className="toast-copy">
+            <strong className="toast-title">{i.title}</strong>
+            {i.text && <span className="toast-body">{i.text}</span>}
+          </div>
+        ) : (
+          <span className="toast-msg">{i.text}</span>
+        )}
+        {hasActs && (
+          <div className="toast-acts">
+            {i.link &&
+              (probe ? (
+                <span className="toast-link">{i.link.label}</span>
+              ) : (
+                <AppLink className="toast-link" href={i.link.href} newTab>
+                  {i.link.label}
+                </AppLink>
+              ))}
+            {i.action && (
+              <button
+                type="button"
+                className="toast-action"
+                tabIndex={probe ? -1 : undefined}
+                onClick={
+                  probe
+                    ? undefined
+                    : () => {
+                        drop(i.id)
+                        i.action!.run()
+                      }
+                }
+              >
+                {i.action.label}
+              </button>
+            )}
+          </div>
+        )}
+        {dismissible && (
+          <button
+            type="button"
+            className="icon-btn toast-close"
+            tabIndex={probe ? -1 : undefined}
+            onClick={probe ? undefined : () => drop(i.id)}
+            aria-label={t('common.close')}
+            title={t('common.close')}
+          >
+            <X size={15} />
+          </button>
+        )}
+      </div>
+    )
+  }
   return (
     <ToastCtx.Provider value={push}>
       {children}
@@ -1682,72 +1784,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }}
       >
         {anchorPlace === 'bottom' && overflowPill}
-        {visible.map((i) => {
-          const hasActs = !!(i.link || i.action)
-          const dismissible = !!(i.sticky || i.notice)
-          return (
-            <div
-              key={i.id}
-              data-toast-id={i.id}
-              className={
-                'toast' +
-                (i.notice ? ' is-notice' : '') +
-                (i.error ? ' error' : '') +
-                (i.action ? ' has-action' : '') +
-                (i.link ? ' has-link' : '') +
-                (hasActs ? ' has-acts' : '') +
-                (i.sticky ? ' is-sticky' : '') +
-                (dismissible ? ' is-dismissible' : '')
-              }
-              role={i.error ? 'alert' : 'status'}
-            >
-              <span className="toast-ic" aria-hidden="true">
-                {i.error ? <CircleAlert size={16} /> : i.action || i.sticky ? <Info size={16} /> : <CircleCheck size={16} />}
-              </span>
-              {i.title ? (
-                <div className="toast-copy">
-                  <strong className="toast-title">{i.title}</strong>
-                  {i.text && <span className="toast-body">{i.text}</span>}
-                </div>
-              ) : (
-                <span className="toast-msg">{i.text}</span>
-              )}
-              {hasActs && (
-                <div className="toast-acts">
-                  {i.link && (
-                    <AppLink className="toast-link" href={i.link.href} newTab>
-                      {i.link.label}
-                    </AppLink>
-                  )}
-                  {i.action && (
-                    <button
-                      type="button"
-                      className="toast-action"
-                      onClick={() => {
-                        drop(i.id)
-                        i.action!.run()
-                      }}
-                    >
-                      {i.action.label}
-                    </button>
-                  )}
-                </div>
-              )}
-              {dismissible && (
-                <button
-                  type="button"
-                  className="icon-btn toast-close"
-                  onClick={() => drop(i.id)}
-                  aria-label={t('common.close')}
-                  title={t('common.close')}
-                >
-                  <X size={15} />
-                </button>
-              )}
-            </div>
-          )
-        })}
+        {visible.map((i) => renderToastCard(i, false))}
         {anchorPlace === 'top' && overflowPill}
+        {unmeasuredToProbe.length > 0 && (
+          <div className="toasts-measure" aria-hidden="true">
+            {unmeasuredToProbe.map((i) => renderToastCard(i, true))}
+          </div>
+        )}
       </div>
     </ToastCtx.Provider>
   )

@@ -17,6 +17,7 @@ const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.le
 const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('--repeat='.length) ?? '1')
 const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
 const onlyB3 = onlyArg === 'b3'
+const onlyR9 = onlyArg === 'r9'
 const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
@@ -495,6 +496,7 @@ function createMockApiHandler() {
   let corraldNoticesPayload = { notices: [], scope_changes: [] }
   let seenNoticeIds = []
   let seenNoticeRequests = []
+  let filterSeenNotices = false
   let failNextSeenCount = 0
   let failNextSeenStatus = 503
   let noticesFetchCount = 0
@@ -582,7 +584,20 @@ function createMockApiHandler() {
       seenNoticeIds = []
       seenNoticeRequests = []
       failNextSeenCount = 0
+      filterSeenNotices = false
       return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/filter-seen-notices') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          filterSeenNotices = Boolean(body?.enabled)
+        } catch {
+          filterSeenNotices = true
+        }
+        sendJson(res, { ok: true, enabled: filterSeenNotices })
+      })
+      return
     }
     if (p === '/api/_test/reset-auth') {
       signedOut = false
@@ -644,13 +659,74 @@ function createMockApiHandler() {
           older: false,
         })
       }
+      const sampleTurns = [
+        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a Hainanese speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
+        { at: 2, ts: '2026-12-06T10:26:00.000Z', preview: '1. Cap GPU quota usage at 30%. 2. Prefer reproducible scripts with clean checkpointing and resumable logs.' },
+        { at: 3, ts: '2026-12-06T10:44:00.000Z', preview: 'Start the preprocessing batch before the nightly quota reset.' },
+        { at: 4, ts: '2026-12-07T03:55:00.000Z', preview: 'You decide on the tokenizer vocabulary size after running the ablation.' },
+        { at: 5, ts: '2026-12-07T07:30:00.000Z', preview: 'Check remaining Colab compute units and verify storage quota.' },
+        { at: 6, ts: '2026-12-07T10:11:00.000Z', preview: 'How much longer is the current training epoch expected to take?' },
+        { at: 7, ts: '2026-12-07T11:20:00.000Z', preview: 'Please compare WER across the validation splits and summarize regressions.' },
+        { at: 8, ts: '2026-12-07T12:05:00.000Z', preview: 'Export the best checkpoint weights and write a concise evaluation note.' },
+        { at: 9, ts: '2026-12-07T13:15:00.000Z', preview: 'Verify audio sample rates and resample any 44.1kHz clips to 16kHz mono.' },
+        { at: 10, ts: '2026-12-07T14:40:00.000Z', preview: 'Add a smoke test for streaming inference latency under 250ms.' },
+        { at: 11, ts: '2026-12-07T15:10:00.000Z', preview: 'Double-check punctuation normalization for mixed Chinese and Latin output.' },
+        { at: 12, ts: '2026-12-07T16:00:00.000Z', preview: 'Prepare the final model card and release notes for review.' },
+      ]
+      const sampleEntries = []
+      let seq = 1
+      for (const turn of sampleTurns) {
+        const uSeq = seq++
+        sampleEntries.push({
+          seq: uSeq,
+          rev: 1,
+          id: `u-${uSeq}`,
+          role: 'user',
+          ts: turn.ts,
+          parts: [{ kind: 'text', text: turn.preview }],
+        })
+        const aSeq = seq++
+        sampleEntries.push({
+          seq: aSeq,
+          rev: 1,
+          id: `a-${aSeq}`,
+          role: 'assistant',
+          ts: turn.ts,
+          parts: [{ kind: 'text', text: `Understood. Working on: ${turn.preview}` }],
+        })
+      }
       return sendJson(res, {
         available: true,
         bind: { pane: 'pane-1', pid: 4100, start: 100, session: 'claude-1', agent: 'claude' },
-        entries: [],
+        entries: sampleEntries,
         gen: 1,
         rev: 1,
         older: false,
+      })
+    }
+    if (p === '/api/sessions/a1b2c3d4/conversation/turns' || p === '/api/sessions/sess-1/conversation/turns') {
+      const sampleTurns = [
+        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a Hainanese speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
+        { at: 2, ts: '2026-12-06T10:26:00.000Z', preview: '1. Cap GPU quota usage at 30%. 2. Prefer reproducible scripts with clean checkpointing and resumable logs.' },
+        { at: 3, ts: '2026-12-06T10:44:00.000Z', preview: 'Start the preprocessing batch before the nightly quota reset.' },
+        { at: 4, ts: '2026-12-07T03:55:00.000Z', preview: 'You decide on the tokenizer vocabulary size after running the ablation.' },
+        { at: 5, ts: '2026-12-07T07:30:00.000Z', preview: 'Check remaining Colab compute units and verify storage quota.' },
+        { at: 6, ts: '2026-12-07T10:11:00.000Z', preview: 'How much longer is the current training epoch expected to take?' },
+        { at: 7, ts: '2026-12-07T11:20:00.000Z', preview: 'Please compare WER across the validation splits and summarize regressions.' },
+        { at: 8, ts: '2026-12-07T12:05:00.000Z', preview: 'Export the best checkpoint weights and write a concise evaluation note.' },
+        { at: 9, ts: '2026-12-07T13:15:00.000Z', preview: 'Verify audio sample rates and resample any 44.1kHz clips to 16kHz mono.' },
+        { at: 10, ts: '2026-12-07T14:40:00.000Z', preview: 'Add a smoke test for streaming inference latency under 250ms.' },
+        { at: 11, ts: '2026-12-07T15:10:00.000Z', preview: 'Double-check punctuation normalization for mixed Chinese and Latin output.' },
+        { at: 12, ts: '2026-12-07T16:00:00.000Z', preview: 'Prepare the final model card and release notes for review.' },
+      ]
+      return sendJson(res, {
+        gen: 1,
+        turns: sampleTurns,
+        more: false,
+        scanned: sampleTurns.length,
+        size: 4096,
+        cut: false,
+        from: 0,
       })
     }
     if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
@@ -689,6 +765,13 @@ function createMockApiHandler() {
     if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
     if (p === '/api/corrald/notices') {
       noticesFetchCount++
+      if (filterSeenNotices && seenNoticeIds.length > 0) {
+        const seenSet = new Set(seenNoticeIds)
+        return sendJson(res, {
+          ...corraldNoticesPayload,
+          notices: (corraldNoticesPayload.notices ?? []).filter((n) => !seenSet.has(n.id)),
+        })
+      }
       return sendJson(res, corraldNoticesPayload)
     }
     if (p === '/api/corrald/notices/seen') {
@@ -1573,6 +1656,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             toastDebug: window.__corralToastDebug?.() ?? null,
             noticesDebug: window.__corralNoticesDebug?.() ?? null,
             seenRequests: seenReqs,
+            convoDiag: {
+              hasMore: Boolean(document.querySelector('.convo-bar-more')),
+              users: document.querySelectorAll('.convo-user').length,
+              barText: (document.querySelector('.convo-bar')?.textContent || '').slice(0, 120),
+              colHtml: (document.querySelector('.convo-col')?.innerHTML || '').slice(0, 300),
+              lsKeys: Object.keys(localStorage),
+            },
             html: document.body.innerHTML.slice(0, 500),
           };
         })()`,
@@ -1640,7 +1730,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     // Part 2A: CSS + DOM geometry across light & dark themes (390, 820, 1024, 1440)
     //          including 1, 2, and 3 mixed toast/notice items in both zh-CN and en
     // ------------------------------------------------------------------------
-    if (!onlyB3) for (const theme of ['light', 'dark']) {
+    if (!onlyB3 && !onlyR9) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
       // --- Phone 390x844 (touch) ---
@@ -1828,7 +1918,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     // ------------------------------------------------------------------------
 
     // (1) Phone 390x844 touch: warm up live Vite app once on /agents
-    for (let b3Iter = 0; b3Iter < (onlyB3 ? repeatCount : 1); b3Iter++) {
+    if (!onlyR9) for (let b3Iter = 0; b3Iter < (onlyB3 ? repeatCount : 1); b3Iter++) {
     await setViewport(390, 844, true)
     await evalJson(`(async () => {
       await fetch('/api/_test/clear-corrald-notices').catch(() => {});
@@ -2111,6 +2201,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     }
     if (onlyB3) return
 
+    if (!onlyR9) {
     // (2) Desktop 1440x900 mouse: reuse warmed page, verify real mixed stack follows split-pane drag
     //     and clears visible .inpage-alerts without overlapping.
     //     Navigate away from /agents to / BEFORE widening to desktop so AgentsChat does not mount a live pane.
@@ -3002,10 +3093,14 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
       })()`)
       await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r8VisFetchBefore}`, 'R8-1 hidden notice fetched')
-      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'R8-1 hidden notice queued')
       await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
       const seenWhileHidden = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-notices')).json()).ids)()`)
       assert.equal(seenWhileHidden.includes(203), false, '[R8-1] notice arriving while tab is hidden MUST NOT be marked seen')
+      assert.equal(
+        await evalJson(`document.querySelectorAll('.toasts > .toast').length`),
+        0,
+        '[R8-1] notice arriving while tab is hidden MUST NOT render prematurely before tab is visible',
+      )
       await evalJson(`(() => {
         Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
         document.dispatchEvent(new Event('visibilitychange'));
@@ -3166,10 +3261,498 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.match(piEmpty.desc, /This pi session has no messages yet|这个 pi 会话还没有消息/i, `[R8-5] pi empty state uses pi read-only copy (got "${piEmpty.desc}")`)
       assert.equal(piEmpty.hasTextarea, false, '[R8-5] pi session has no message textarea below')
       assert.ok(piEmpty.composerReadonly.length > 0, '[R8-5] pi read-only bar rendered below')
+    }
+    } // end if (!onlyR9)
 
+      const maybeShotR9 = async (name) => {
+        if (!shotsDirArg) return
+        mkdirSync(shotsDirArg, { recursive: true })
+        const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+        writeFileSync(join(shotsDirArg, `${name}.png`), Buffer.from(data, 'base64'))
+      }
+      await setViewport(1440, 900, false)
+      await navigateLiveApp('/', { warmup: onlyR9 })
+      await evalJson(`(() => {
+        localStorage.removeItem('corral.u.1.agentsPick');
+        localStorage.removeItem('corral.u.1.agentTabs');
+        localStorage.removeItem('corral.u.1.tabOrder2');
+      })()`)
+
+      // ======================================================================
+      // Round 9: "My messages" & "Search" panel boundary + 4 review5 leftovers
+      // ======================================================================
+
+      // R9-1: "My messages" panel (390x844 phone sheet, 820x1180 tablet overlay, 1440x900 desktop overlay)
+      // in light and dark mode, plus "Search the conversation" panel parity.
+      const setViewportAndTheme = async (w, h, touch, theme) => {
+        await evalJson(`(async () => {
+          await fetch('/api/_test/set-role', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: 'admin', lang: 'en', theme: ${JSON.stringify(theme)} }),
+          });
+          localStorage.setItem('corral.lang', 'en');
+          localStorage.setItem('corral.theme', ${JSON.stringify(theme)});
+          localStorage.setItem('corral.prefs', JSON.stringify({ theme: ${JSON.stringify(theme)}, onboardingDismissed: true }));
+          localStorage.removeItem('corral.u.1.agentsPick');
+          localStorage.removeItem('corral.u.1.agentTabs');
+        })()`)
+        await cdp('Emulation.setDeviceMetricsOverride', {
+          width: w,
+          height: h,
+          deviceScaleFactor: touch ? 2 : 1,
+          mobile: touch,
+        })
+        await cdp('Emulation.setTouchEmulationEnabled', touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+        await cdp('Emulation.setEmulatedMedia', {
+          features: [
+            { name: 'prefers-color-scheme', value: theme },
+            ...(touch
+              ? [
+                  { name: 'pointer', value: 'coarse' },
+                  { name: 'any-pointer', value: 'coarse' },
+                  { name: 'hover', value: 'none' },
+                ]
+              : [
+                  { name: 'pointer', value: 'fine' },
+                  { name: 'any-pointer', value: 'fine' },
+                  { name: 'hover', value: 'hover' },
+                ]),
+          ],
+        })
+      }
+
+      const panelViewports = [
+        { w: 390, h: 844, touch: true, label: '390x844', isPhone: true },
+        { w: 820, h: 1180, touch: false, label: '820x1180', isPhone: false },
+        { w: 1440, h: 900, touch: false, label: '1440x900', isPhone: false },
+      ]
+      for (const vp of panelViewports) {
+        for (const theme of ['light', 'dark']) {
+          await setViewportAndTheme(vp.w, vp.h, vp.touch, theme)
+          await navigateLiveApp('/agents?s=sess-1&pane=pane-1')
+          await waitFor(
+            `document.querySelector('.convo-bar-more') && document.querySelectorAll('.convo-user').length >= 1`,
+            `R9-1 convo ready (${vp.label} ${theme})`,
+          )
+          await evalJson(`document.querySelector('.convo-bar-more').click()`)
+          await waitFor(
+            `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /My messages|我发过的消息/.test(el.textContent || ''))`,
+            `R9-1 turns menu item (${vp.label} ${theme})`,
+          )
+          await evalJson(
+            `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /My messages|我发过的消息/.test(el.textContent || '')).click()`,
+          )
+          await waitFor(
+            `document.querySelector('.convo-overlay-panel.convo-turns') && document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn').length === 12`,
+            `R9-1 turns panel loaded (${vp.label} ${theme})`,
+          )
+          await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+          const turnsMetrics = await evalJson(`(() => {
+            const convo = document.querySelector('.convo');
+            const bar = document.querySelector('.convo-bar');
+            const body = document.querySelector('.convo-body');
+            const scrim = document.querySelector('.convo-overlay-back');
+            const panel = document.querySelector('.convo-overlay-panel.convo-turns');
+            const head = panel.querySelector('.convo-overlay-head');
+            const title = panel.querySelector('.convo-overlay-title');
+            const closeBtn = panel.querySelector('.convo-overlay-close');
+            const input = panel.querySelector('.convo-search-input');
+            const hits = panel.querySelector('.convo-search-hits');
+            const convoCs = getComputedStyle(convo);
+            const panelCs = getComputedStyle(panel);
+            const scrimCs = getComputedStyle(scrim);
+            const pr = panel.getBoundingClientRect();
+            const br = bar.getBoundingClientRect();
+            const bodyR = body.getBoundingClientRect();
+            const sr = scrim.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const tr = title.getBoundingClientRect();
+            const cr = closeBtn.getBoundingClientRect();
+            return {
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              role: panel.getAttribute('role'),
+              ariaModal: panel.getAttribute('aria-modal'),
+              convoBg: convoCs.backgroundColor,
+              panelBg: panelCs.backgroundColor,
+              borderTopW: parseFloat(panelCs.borderTopWidth) || 0,
+              boxShadow: panelCs.boxShadow,
+              radiusTL: parseFloat(panelCs.borderTopLeftRadius) || 0,
+              radiusBL: parseFloat(panelCs.borderBottomLeftRadius) || 0,
+              scrimBg: scrimCs.backgroundColor,
+              scrimW: Math.round(sr.width),
+              scrimH: Math.round(sr.height),
+              panelRect: { left: Math.round(pr.left), right: Math.round(pr.right), top: Math.round(pr.top), bottom: Math.round(pr.bottom), width: Math.round(pr.width), height: Math.round(pr.height) },
+              barBottom: Math.round(br.bottom),
+              bodyRect: { left: Math.round(bodyR.left), right: Math.round(bodyR.right), top: Math.round(bodyR.top), bottom: Math.round(bodyR.bottom) },
+              titleAndCloseSameRow: Math.abs((tr.top + tr.bottom) / 2 - (cr.top + cr.bottom) / 2) <= 4 && tr.right < cr.left,
+              headHeight: Math.round(hr.height),
+              hitsScrollable: hits.scrollHeight > hits.clientHeight || hits.clientHeight > 0,
+              hitsOverflowY: getComputedStyle(hits).overflowY,
+              focusInsidePanel: panel.contains(document.activeElement),
+              focusIsInput: document.activeElement === input,
+            };
+          })()`)
+          const ctx = `[R9-1 turns ${vp.label} ${theme}]`
+          assert.equal(turnsMetrics.role, 'dialog', `${ctx} panel has role="dialog"`)
+          assert.equal(turnsMetrics.ariaModal, 'true', `${ctx} panel has aria-modal="true"`)
+          assert.notEqual(turnsMetrics.panelBg, turnsMetrics.convoBg, `${ctx} panel has distinct background token (${turnsMetrics.panelBg} vs ${turnsMetrics.convoBg})`)
+          assert.ok(turnsMetrics.borderTopW >= 1, `${ctx} panel has visible border`)
+          assert.ok(turnsMetrics.boxShadow && turnsMetrics.boxShadow !== 'none', `${ctx} panel has box-shadow`)
+          assert.ok(turnsMetrics.radiusTL >= 12, `${ctx} panel has rounded top corners (got ${turnsMetrics.radiusTL})`)
+          assert.notEqual(turnsMetrics.scrimBg, 'rgba(0, 0, 0, 0)', `${ctx} scrim dims background`)
+          assert.ok(turnsMetrics.scrimW >= 300 && turnsMetrics.scrimH >= 300, `${ctx} scrim covers conversation`)
+          assert.equal(turnsMetrics.titleAndCloseSameRow, true, `${ctx} header row holds title and close button`)
+          assert.equal(turnsMetrics.hitsOverflowY, 'auto', `${ctx} message list scrolls internally`)
+          assert.equal(turnsMetrics.focusInsidePanel, true, `${ctx} focus moves into panel on open`)
+          assert.equal(turnsMetrics.focusIsInput, true, `${ctx} focus lands on filter input`)
+          assert.ok(
+            turnsMetrics.panelRect.left >= -1 &&
+              turnsMetrics.panelRect.right <= turnsMetrics.vw + 1 &&
+              turnsMetrics.panelRect.top >= -1 &&
+              turnsMetrics.panelRect.bottom <= turnsMetrics.vh + 1,
+            `${ctx} panel stays inside viewport (${JSON.stringify(turnsMetrics.panelRect)})`,
+          )
+          if (vp.isPhone) {
+            assert.ok(Math.abs(turnsMetrics.panelRect.bottom - turnsMetrics.vh) <= 2, `${ctx} phone opens as bottom sheet`)
+            assert.ok(turnsMetrics.radiusTL >= 16 && turnsMetrics.radiusBL === 0, `${ctx} phone bottom sheet has rounded top corners only`)
+          } else {
+            assert.ok(turnsMetrics.panelRect.top >= turnsMetrics.barBottom, `${ctx} desktop/tablet overlay sits under header`)
+            assert.ok(turnsMetrics.panelRect.left > turnsMetrics.bodyRect.left + 4, `${ctx} overlay inset from left edge`)
+            assert.ok(turnsMetrics.panelRect.right < turnsMetrics.bodyRect.right - 4, `${ctx} overlay inset from right edge`)
+            assert.ok(turnsMetrics.radiusBL >= 12, `${ctx} desktop/tablet overlay has rounded bottom corners`)
+          }
+
+          await maybeShotR9(`turns-panel-${vp.label}-${theme}`)
+
+          // Esc closes and returns focus to .convo-bar-more
+          await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+          await waitFor(`!document.querySelector('.convo-overlay-panel.convo-turns')`, `${ctx} Esc closes panel`)
+          const focusAfterEsc = await evalJson(`document.activeElement?.classList?.contains('convo-bar-more') ?? false`)
+          assert.equal(focusAfterEsc, true, `${ctx} Esc returns focus to header menu button`)
+
+          // Reopen and verify click outside (on scrim) closes and returns focus
+          await evalJson(`document.querySelector('.convo-bar-more').click()`)
+          await waitFor(
+            `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /My messages|我发过的消息/.test(el.textContent || ''))`,
+            `${ctx} reopen menu`,
+          )
+          await evalJson(
+            `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /My messages|我发过的消息/.test(el.textContent || '')).click()`,
+          )
+          await waitFor(`document.querySelector('.convo-overlay-panel.convo-turns')`, `${ctx} reopened turns panel`)
+          await evalJson(`document.querySelector('.convo-overlay-back').click()`)
+          await waitFor(`!document.querySelector('.convo-overlay-panel.convo-turns')`, `${ctx} scrim click closes panel`)
+          const focusAfterScrim = await evalJson(`document.activeElement?.classList?.contains('convo-bar-more') ?? false`)
+          assert.equal(focusAfterScrim, true, `${ctx} scrim click returns focus to header menu button`)
+        }
+      }
+
+      // Verify in-conversation search (ConvoSearchPanel) uses the exact same boundary & focus behavior (desktop dark, already mounted)
+      await waitFor(`document.querySelector('.convo-bar-more')`, 'R9-1 search convo ready')
+      await evalJson(`document.querySelector('.convo-bar-more').click()`)
+      await waitFor(
+        `[...document.querySelectorAll('[role="menuitem"]')].some((el) => /Search the conversation|在对话里搜索/.test(el.textContent || ''))`,
+        'R9-1 search menu item',
+      )
+      await evalJson(
+        `[...document.querySelectorAll('[role="menuitem"]')].find((el) => /Search the conversation|在对话里搜索/.test(el.textContent || '')).click()`,
+      )
+      await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, 'R9-1 search panel open')
+      const searchMetrics = await evalJson(`(() => {
+        const convo = document.querySelector('.convo');
+        const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+        const scrim = document.querySelector('.convo-overlay-back');
+        const input = panel.querySelector('.convo-search-input');
+        const navBtns = [...panel.querySelectorAll('.convo-search-nav')];
+        const ir = input.getBoundingClientRect();
+        return {
+          distinctBg: getComputedStyle(panel).backgroundColor !== getComputedStyle(convo).backgroundColor,
+          hasShadow: getComputedStyle(panel).boxShadow !== 'none',
+          hasScrim: Boolean(scrim && getComputedStyle(scrim).backgroundColor !== 'rgba(0, 0, 0, 0)'),
+          hasHead: Boolean(panel.querySelector('.convo-overlay-head .convo-overlay-title') && panel.querySelector('.convo-overlay-head .convo-overlay-close')),
+          focusInInput: document.activeElement === input,
+          sameRowHeights: navBtns.length === 2 && navBtns.every((b) => Math.abs(b.getBoundingClientRect().height - ir.height) <= 1),
+        };
+      })()`)
+      assert.equal(searchMetrics.distinctBg, true, '[R9-1 search] distinct surface background')
+      assert.equal(searchMetrics.hasShadow, true, '[R9-1 search] has shadow')
+      assert.equal(searchMetrics.hasScrim, true, '[R9-1 search] dims conversation behind it')
+      assert.equal(searchMetrics.hasHead, true, '[R9-1 search] has header row with title and close button')
+      assert.equal(searchMetrics.focusInInput, true, '[R9-1 search] focuses search input on open')
+      assert.equal(searchMetrics.sameRowHeights, true, '[R9-1 search] input and prev/next buttons have equal height')
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, '[R9-1 search] Esc closes search panel')
+
+      // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
+      await setViewportAndTheme(1024, 768, false, 'light')
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail')`, 'R9-2 hosts page ready')
+      await evalJson(`(async () => {
+        window.__corralToastHold = true;
+        window.dispatchEvent(new Event('corral.toastHoldChange'));
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/fail-next-seen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 20, status: 503 }),
+        });
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 210,
+              host_id: 8,
+              host_name: 'prod-server-08',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(
+        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 1`,
+        'R9-2 first 503 seen attempt sent',
+      )
+      // Rapidly toggle visibility hidden -> visible 4 times within the 500ms backoff window.
+      await evalJson(`(async () => {
+        for (let i = 0; i < 4; i++) {
+          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+          document.dispatchEvent(new Event('visibilitychange'));
+          await new Promise((r) => setTimeout(r, 25));
+          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+          document.dispatchEvent(new Event('visibilitychange'));
+          await new Promise((r) => setTimeout(r, 35));
+        }
+        delete document.visibilityState;
+      })()`)
+      const duringBackoffReqs = await evalJson(
+        `(async () => (await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)))()`,
+      )
+      assert.equal(
+        duringBackoffReqs.length,
+        1,
+        `[R9-2] rapid tab switches during 500ms backoff must NOT cancel backoff or send immediately (got ${JSON.stringify(duringBackoffReqs)})`,
+      )
+      // Wait for the scheduled 500ms backoff to fire attempt #2 cleanly.
+      await waitFor(
+        `(await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)).length >= 2`,
+        'R9-2 scheduled backoff fires attempt #2',
+      )
+      const afterBackoffReqs = await evalJson(
+        `(async () => (await (await fetch('/api/_test/seen-corrald-requests')).json()).requests.filter((r) => r.ids.includes(210)))()`,
+      )
+      assert.ok(
+        afterBackoffReqs[1].ts - afterBackoffReqs[0].ts >= 400,
+        `[R9-2] second attempt waited for backoff (${afterBackoffReqs[1].ts - afterBackoffReqs[0].ts}ms)`,
+      )
+
+      // R9-3: Same notice in two REAL Chromium tabs -> Tab B sees & marks seen, Tab A must NOT show it
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/filter-seen-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        });
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R9-3 clean stack on Tab A')
+      const r9TabAFetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      // Tab A hides, then notice 211 arrives while Tab A is hidden.
+      await evalJson(`(async () => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 211,
+              host_id: 9,
+              host_name: 'prod-server-09',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r9TabAFetchBefore}`, 'R9-3 Tab A fetched while hidden')
+      assert.equal(await evalJson(`document.querySelectorAll('.toasts > .toast').length`), 0, '[R9-3] hidden Tab A renders 0 toasts')
+
+      // Open real second Chromium tab (Tab B) at the same origin -> Tab B shows notice 211 & marks seen!
+      const tabBRes = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(appBaseUrl + '/')}`, { method: 'PUT' })
+      const tabBInfo = await tabBRes.json()
+      try {
+        await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(211)`, 'R9-3 Tab B displayed & marked notice 211 seen')
+      } finally {
+        await fetch(`http://127.0.0.1:${cdpPort}/json/close/${tabBInfo.id}`).catch(() => {})
+      }
+
+      // Now switch back to Tab A -> Tab A rechecks and MUST NOT display notice 211!
+      const r9TabARecheckBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      await evalJson(`(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.visibilityState;
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r9TabARecheckBefore}`, 'R9-3 Tab A refetched on visible')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 150))))`)
+      assert.equal(
+        await evalJson(`document.querySelectorAll('.toasts > .toast').length`),
+        0,
+        '[R9-3] Tab A must NOT show a notice already seen in Tab B',
+      )
+
+      // R9-4: Very short window widened (1-card and 3-card cases where realH < availableH < fallbackEstimate)
+      // Case A: 1 failure card at 390x141 (86px wraps > 71px in en) widened to 480x141 (1-line 66px <= 71px < 76px estimate) -> MUST appear!
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await setViewport(1024, 768, false)
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 212,
+              host_id: 10,
+              host_name: 'prod-10',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R9-4 1-card failure initial render')
+      await setViewport(390, 141, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
+      await setViewport(480, 141, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R9-4 widening to 480x141 reveals 66px failure card despite 76px estimate')
+      const r9At480x141 = await evalJson(`({ cards: document.querySelectorAll('.toasts > .toast').length, dbg: window.__corralToastDebug?.() ?? null })`)
+      assert.equal(
+        r9At480x141.cards,
+        1,
+        `[R9-4] widening 390x141 -> 480x141 must reveal fitting card (got ${JSON.stringify(r9At480x141)})`,
+      )
+      assert.ok(
+        r9At480x141.dbg && r9At480x141.dbg.availableH < 76,
+        `[R9-4] test exercises availableH (${r9At480x141.dbg?.availableH}) below 76px fallback estimate`,
+      )
+
+      // Case B: 1 short failure card that ALREADY fits at 480x141 (66px <= 71px < 76px estimate) stays visible when widened 480x141 -> 520x141
+      await setViewport(480, 141, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R9-4 short failure card fits at 480x141')
+      await setViewport(520, 141, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 140))))`)
+      const r9At520x141 = await evalJson(`({ cards: document.querySelectorAll('.toasts > .toast').length, dbg: window.__corralToastDebug?.() ?? null })`)
+      assert.equal(
+        r9At520x141.cards,
+        1,
+        `[R9-4] widening 480x141 -> 520x141 must keep fitting card visible below 76px fallback estimate (got ${JSON.stringify(r9At520x141)})`,
+      )
+      assert.ok(
+        r9At520x141.dbg && r9At520x141.dbg.availableH < 76,
+        `[R9-4] test exercises availableH (${r9At520x141.dbg?.availableH}) below 76px fallback estimate`,
+      )
+
+      // Case C: 3-card scenario widened (480x290 -> 520x290 where 3 * 66 + 16 = 214 <= 220 < 3 * 76 + 16 = 244)
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await setViewport(1024, 768, false)
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [1, 2, 3].map((k) => ({
+              id: 220 + k,
+              host_id: 10 + k,
+              host_name: 'prod-1' + k,
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            })),
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4 3-card initial render')
+      await setViewport(480, 290, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
+      assert.equal(
+        await evalJson(`document.querySelectorAll('.toasts > .toast').length`),
+        3,
+        '[R9-4] 3 short failure cards fit at 480x290',
+      )
+      await setViewport(520, 290, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 140))))`)
+      const r9ThreeAt520 = await evalJson(`({ cards: document.querySelectorAll('.toasts > .toast').length, dbg: window.__corralToastDebug?.() ?? null })`)
+      assert.equal(
+        r9ThreeAt520.cards,
+        3,
+        `[R9-4] widening 480x290 -> 520x290 must keep all 3 fitting cards visible (got ${JSON.stringify(r9ThreeAt520)})`,
+      )
+      assert.ok(
+        r9ThreeAt520.dbg && r9ThreeAt520.dbg.availableH < 3 * 76 + 16,
+        `[R9-4] 3-card availableH (${r9ThreeAt520.dbg?.availableH}) is below 3*76+16=244 fallback estimate`,
+      )
+
+      // R9-5: Settings modal open, hash changed in address bar (/admin/settings#security -> #features -> #security)
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+      })()`)
+      await setViewport(1440, 900, false)
+      await navigateLiveApp('/admin/settings#security')
+      await waitFor(
+        `document.querySelector('.dialog.settings-modal') && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal')?.textContent || '')`,
+        'R9-5 /admin/settings#security opened Security subpage',
+      )
+      await evalJson(`(() => { location.hash = '#features'; })()`)
+      await waitFor(
+        `location.hash === '#features' && /Features|功能与默认值/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'R9-5 modal followed hashchange to #features',
+      )
+      await evalJson(`(() => { location.hash = '#security'; })()`)
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'R9-5 modal followed hashchange back to #security',
+      )
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R9-5 closed settings modal')
+
+      if (onlyR9) return
       await navigateLiveApp('/')
       await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
-    }
 
     // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
     //     host names on /login).

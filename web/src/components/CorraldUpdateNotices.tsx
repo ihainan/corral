@@ -30,6 +30,13 @@ import { onClearToasts, useToast } from './ui'
 
 const POLL_MS = 60_000
 export const SEEN_RETRY_BACKOFF_MS = [500, 1500, 4000, 10_000, 20_000] as const
+export const MAX_SEEN_ATTEMPTS_PER_NOTICE = SEEN_RETRY_BACKOFF_MS.length + 1
+export const CORRALD_NOTICES_CHANNEL = 'corral.corrald-notices'
+
+export interface SeenRetryEntry {
+  attempts: number
+  nextRetryAt: number
+}
 
 export function shouldRetryMarkSeenError(err: unknown): boolean {
   if (err instanceof ApiError) {
@@ -37,6 +44,58 @@ export function shouldRetryMarkSeenError(err: unknown): boolean {
     return err.status === 0 || err.status === 408 || err.status === 429 || err.status >= 500
   }
   return true
+}
+
+export function planMarkSeenFlush(
+  pendingIds: Iterable<number>,
+  confirmedIds: ReadonlySet<number>,
+  inFlightIds: ReadonlySet<number>,
+  retryState: ReadonlyMap<number, SeenRetryEntry>,
+  now: number,
+  maxAttempts = MAX_SEEN_ATTEMPTS_PER_NOTICE,
+): { ready: number[]; prune: number[]; earliestWaitAt: number | null } {
+  const ready: number[] = []
+  const prune: number[] = []
+  let earliestWaitAt: number | null = null
+  for (const id of pendingIds) {
+    if (confirmedIds.has(id) || inFlightIds.has(id)) {
+      prune.push(id)
+      continue
+    }
+    const st = retryState.get(id)
+    if ((st?.attempts ?? 0) >= maxAttempts) {
+      prune.push(id)
+      continue
+    }
+    const dueAt = st?.nextRetryAt ?? 0
+    if (dueAt <= now) {
+      ready.push(id)
+    } else if (earliestWaitAt === null || dueAt < earliestWaitAt) {
+      earliestWaitAt = dueAt
+    }
+  }
+  return { ready, prune, earliestWaitAt }
+}
+
+export function applyMarkSeenFailure(
+  retryState: Map<number, SeenRetryEntry>,
+  batch: readonly number[],
+  now: number,
+  retryable: boolean,
+  backoffMs: readonly number[] = SEEN_RETRY_BACKOFF_MS,
+  maxAttempts = MAX_SEEN_ATTEMPTS_PER_NOTICE,
+): number[] {
+  const requeue: number[] = []
+  for (const id of batch) {
+    const attempts = retryState.get(id)?.attempts ?? 1
+    const idx = Math.min(Math.max(0, attempts - 1), Math.max(0, backoffMs.length - 1))
+    const delay = backoffMs[idx] ?? 0
+    retryState.set(id, { attempts, nextRetryAt: now + delay })
+    if (retryable && attempts < maxAttempts) {
+      requeue.push(id)
+    }
+  }
+  return requeue
 }
 
 // Fetches unseen corrald update notices and pending high-risk scope consent
@@ -69,13 +128,28 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   const confirmedSeenIdsRef = useRef<Set<number>>(new Set())
   const inFlightSeenIdsRef = useRef<Set<number>>(new Set())
   const pendingSeenIdsRef = useRef<Set<number>>(new Set())
+  const seenRetryStateRef = useRef<Map<number, SeenRetryEntry>>(new Map())
   const seenFlushScheduledRef = useRef(false)
   const seenRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const seenRetryAttemptRef = useRef(0)
+  const seenRetryDueAtRef = useRef<number | null>(null)
   const seenGenRef = useRef(0)
   const dismissedNoticeIdsRef = useRef<Set<number>>(new Set())
+  const queuedToastsRef = useRef<Map<number, { ids: number[]; dismiss: () => void }>>(new Map())
+  const queuedToastSeqRef = useRef(0)
+  const channelRef = useRef<BroadcastChannel | null>(null)
   const activeControllerRef = useRef<AbortController | null>(null)
   const genRef = useRef(0)
+
+  const broadcastSeen = useCallback((reqUser: number, ids: readonly number[]) => {
+    if (!ids.length) return
+    const ch = channelRef.current
+    if (!ch) return
+    try {
+      ch.postMessage({ type: 'seen', userId: reqUser, ids: [...ids] })
+    } catch {
+      // Ignore closed channel errors.
+    }
+  }, [])
 
   useEffect(() => {
     const g = globalThis as { __corralNoticesDebug?: () => Record<string, unknown> }
@@ -87,8 +161,12 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       inFlightSeenIds: [...inFlightSeenIdsRef.current],
       pendingSeenIds: [...pendingSeenIdsRef.current],
       seenFlushScheduled: seenFlushScheduledRef.current,
-      seenRetryAttempt: seenRetryAttemptRef.current,
+      seenAttempts: Object.fromEntries(
+        [...seenRetryStateRef.current.entries()].map(([id, st]) => [id, st.attempts]),
+      ),
+      seenRetryDueAt: seenRetryDueAtRef.current,
       seenRetryScheduled: seenRetryTimerRef.current !== null,
+      queuedToastCount: queuedToastsRef.current.size,
     })
     g.__corralNoticesDebug = reader
     return () => {
@@ -96,63 +174,136 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     }
   }, [])
 
-  const flushPendingSeen = useCallback((reqUser: number, reqSeenGen: number) => {
-    if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) {
-      pendingSeenIdsRef.current.clear()
-      return
+  const clearSeenRetryTimer = useCallback(() => {
+    if (seenRetryTimerRef.current !== null) {
+      clearTimeout(seenRetryTimerRef.current)
+      seenRetryTimerRef.current = null
     }
-    const batch = [...pendingSeenIdsRef.current].filter(
-      (id) => !confirmedSeenIdsRef.current.has(id) && !inFlightSeenIdsRef.current.has(id),
-    )
-    pendingSeenIdsRef.current.clear()
-    if (batch.length === 0) return
-    for (const id of batch) inFlightSeenIdsRef.current.add(id)
-    void markCorraldNoticesSeen(batch)
-      .then(() => {
-        if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) return
-        for (const id of batch) {
-          inFlightSeenIdsRef.current.delete(id)
-          confirmedSeenIdsRef.current.add(id)
-        }
-        seenRetryAttemptRef.current = 0
-        if (pendingSeenIdsRef.current.size > 0 && !seenFlushScheduledRef.current && seenRetryTimerRef.current === null) {
-          seenFlushScheduledRef.current = true
-          queueMicrotask(() => {
-            seenFlushScheduledRef.current = false
-            flushPendingSeen(reqUser, reqSeenGen)
-          })
-        }
-      })
-      .catch((err) => {
-        if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) return
-        for (const id of batch) inFlightSeenIdsRef.current.delete(id)
-        if (!shouldRetryMarkSeenError(err)) return
-        for (const id of batch) {
-          if (!confirmedSeenIdsRef.current.has(id) && !inFlightSeenIdsRef.current.has(id)) {
-            pendingSeenIdsRef.current.add(id)
-          }
-        }
-        if (pendingSeenIdsRef.current.size === 0) return
-        if (seenRetryTimerRef.current === null && seenRetryAttemptRef.current < SEEN_RETRY_BACKOFF_MS.length) {
-          const delay = SEEN_RETRY_BACKOFF_MS[seenRetryAttemptRef.current++]
-          seenRetryTimerRef.current = setTimeout(() => {
-            seenRetryTimerRef.current = null
-            flushPendingSeen(reqUser, reqSeenGen)
-          }, delay)
-        }
-      })
+    seenRetryDueAtRef.current = null
   }, [])
 
+  const flushPendingSeenRef = useRef<(reqUser: number, reqSeenGen: number) => void>(() => {})
+
+  const syncSeenRetryTimer = useCallback(
+    (reqUser: number, reqSeenGen: number, earliestWaitAt: number | null) => {
+      if (earliestWaitAt === null) {
+        clearSeenRetryTimer()
+        return
+      }
+      if (
+        seenRetryTimerRef.current !== null &&
+        seenRetryDueAtRef.current !== null &&
+        seenRetryDueAtRef.current <= earliestWaitAt
+      ) {
+        return
+      }
+      clearSeenRetryTimer()
+      const delay = Math.max(0, earliestWaitAt - Date.now())
+      seenRetryDueAtRef.current = earliestWaitAt
+      seenRetryTimerRef.current = setTimeout(() => {
+        seenRetryTimerRef.current = null
+        seenRetryDueAtRef.current = null
+        flushPendingSeenRef.current(reqUser, reqSeenGen)
+      }, delay)
+    },
+    [clearSeenRetryTimer],
+  )
+
+  const flushPendingSeen = useCallback(
+    (reqUser: number, reqSeenGen: number) => {
+      if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) {
+        pendingSeenIdsRef.current.clear()
+        clearSeenRetryTimer()
+        return
+      }
+      const now = Date.now()
+      const plan = planMarkSeenFlush(
+        pendingSeenIdsRef.current,
+        confirmedSeenIdsRef.current,
+        inFlightSeenIdsRef.current,
+        seenRetryStateRef.current,
+        now,
+      )
+      for (const id of plan.prune) pendingSeenIdsRef.current.delete(id)
+      for (const id of plan.ready) pendingSeenIdsRef.current.delete(id)
+      syncSeenRetryTimer(reqUser, reqSeenGen, plan.earliestWaitAt)
+      const batch = plan.ready
+      if (batch.length === 0) return
+      for (const id of batch) {
+        inFlightSeenIdsRef.current.add(id)
+        const prev = seenRetryStateRef.current.get(id)
+        seenRetryStateRef.current.set(id, { attempts: (prev?.attempts ?? 0) + 1, nextRetryAt: 0 })
+      }
+      void markCorraldNoticesSeen(batch)
+        .then(() => {
+          if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) return
+          for (const id of batch) {
+            inFlightSeenIdsRef.current.delete(id)
+            confirmedSeenIdsRef.current.add(id)
+            const prev = seenRetryStateRef.current.get(id)
+            if (prev) seenRetryStateRef.current.set(id, { attempts: prev.attempts, nextRetryAt: 0 })
+          }
+          broadcastSeen(reqUser, batch)
+          const nextPlan = planMarkSeenFlush(
+            pendingSeenIdsRef.current,
+            confirmedSeenIdsRef.current,
+            inFlightSeenIdsRef.current,
+            seenRetryStateRef.current,
+            Date.now(),
+          )
+          for (const id of nextPlan.prune) pendingSeenIdsRef.current.delete(id)
+          syncSeenRetryTimer(reqUser, reqSeenGen, nextPlan.earliestWaitAt)
+          if (nextPlan.ready.length > 0 && !seenFlushScheduledRef.current) {
+            seenFlushScheduledRef.current = true
+            queueMicrotask(() => {
+              seenFlushScheduledRef.current = false
+              flushPendingSeenRef.current(reqUser, reqSeenGen)
+            })
+          }
+        })
+        .catch((err) => {
+          if (seenGenRef.current !== reqSeenGen || latestUserIdRef.current !== reqUser) return
+          for (const id of batch) inFlightSeenIdsRef.current.delete(id)
+          const requeue = applyMarkSeenFailure(
+            seenRetryStateRef.current,
+            batch,
+            Date.now(),
+            shouldRetryMarkSeenError(err),
+          )
+          for (const id of requeue) {
+            if (!confirmedSeenIdsRef.current.has(id) && !inFlightSeenIdsRef.current.has(id)) {
+              pendingSeenIdsRef.current.add(id)
+            }
+          }
+          const nextPlan = planMarkSeenFlush(
+            pendingSeenIdsRef.current,
+            confirmedSeenIdsRef.current,
+            inFlightSeenIdsRef.current,
+            seenRetryStateRef.current,
+            Date.now(),
+          )
+          for (const id of nextPlan.prune) pendingSeenIdsRef.current.delete(id)
+          syncSeenRetryTimer(reqUser, reqSeenGen, nextPlan.earliestWaitAt)
+          if (nextPlan.ready.length > 0 && !seenFlushScheduledRef.current) {
+            seenFlushScheduledRef.current = true
+            queueMicrotask(() => {
+              seenFlushScheduledRef.current = false
+              flushPendingSeenRef.current(reqUser, reqSeenGen)
+            })
+          }
+        })
+    },
+    [broadcastSeen, clearSeenRetryTimer, syncSeenRetryTimer],
+  )
+  flushPendingSeenRef.current = flushPendingSeen
+
   const scheduleMarkSeen = useCallback(
-    (ids: number[], opts?: { markDisplayed?: boolean; resetRetry?: boolean }) => {
+    (ids: number[], opts?: { markDisplayed?: boolean }) => {
       const reqUser = latestUserIdRef.current
       if (!reqUser) return
       const reqSeenGen = seenGenRef.current
       if (opts?.markDisplayed) {
         for (const id of ids) displayedStandardIdsRef.current.add(id)
-      }
-      if (opts?.resetRetry) {
-        seenRetryAttemptRef.current = 0
       }
       for (const id of ids) {
         if (
@@ -162,58 +313,63 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         ) {
           continue
         }
+        const st = seenRetryStateRef.current.get(id)
+        if ((st?.attempts ?? 0) >= MAX_SEEN_ATTEMPTS_PER_NOTICE) continue
         pendingSeenIdsRef.current.add(id)
       }
-      if (pendingSeenIdsRef.current.size === 0) return
-      if (seenRetryTimerRef.current !== null) {
-        clearTimeout(seenRetryTimerRef.current)
-        seenRetryTimerRef.current = null
-      }
-      if (seenFlushScheduledRef.current) return
+      const plan = planMarkSeenFlush(
+        pendingSeenIdsRef.current,
+        confirmedSeenIdsRef.current,
+        inFlightSeenIdsRef.current,
+        seenRetryStateRef.current,
+        Date.now(),
+      )
+      for (const id of plan.prune) pendingSeenIdsRef.current.delete(id)
+      syncSeenRetryTimer(reqUser, reqSeenGen, plan.earliestWaitAt)
+      if (plan.ready.length === 0 || seenFlushScheduledRef.current) return
       seenFlushScheduledRef.current = true
       queueMicrotask(() => {
         seenFlushScheduledRef.current = false
         flushPendingSeen(reqUser, reqSeenGen)
       })
     },
-    [flushPendingSeen],
+    [flushPendingSeen, syncSeenRetryTimer],
   )
 
-  const resetNoticesState = useCallback((nextUserId: number | undefined) => {
-    genRef.current++
-    seenGenRef.current++
-    activeControllerRef.current?.abort()
-    activeControllerRef.current = null
-    if (seenRetryTimerRef.current !== null) {
-      clearTimeout(seenRetryTimerRef.current)
-      seenRetryTimerRef.current = null
-    }
-    shownStandardIdsRef.current.clear()
-    displayedStandardIdsRef.current.clear()
-    confirmedSeenIdsRef.current.clear()
-    inFlightSeenIdsRef.current.clear()
-    pendingSeenIdsRef.current.clear()
-    seenFlushScheduledRef.current = false
-    seenRetryAttemptRef.current = 0
-    dismissedNoticeIdsRef.current.clear()
-    setChangelogVersion(null)
-    setAutoScopeNotices([])
-    setScopeChanges([])
-    setActiveScope(null)
-    setBusyHostId(null)
-    setBannerError(null)
-    setDismissedScopeMap(nextUserId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
-  }, [])
+  const resetNoticesState = useCallback(
+    (nextUserId: number | undefined) => {
+      genRef.current++
+      seenGenRef.current++
+      activeControllerRef.current?.abort()
+      activeControllerRef.current = null
+      clearSeenRetryTimer()
+      for (const entry of queuedToastsRef.current.values()) entry.dismiss()
+      queuedToastsRef.current.clear()
+      shownStandardIdsRef.current.clear()
+      displayedStandardIdsRef.current.clear()
+      confirmedSeenIdsRef.current.clear()
+      inFlightSeenIdsRef.current.clear()
+      pendingSeenIdsRef.current.clear()
+      seenRetryStateRef.current.clear()
+      seenFlushScheduledRef.current = false
+      dismissedNoticeIdsRef.current.clear()
+      setChangelogVersion(null)
+      setAutoScopeNotices([])
+      setScopeChanges([])
+      setActiveScope(null)
+      setBusyHostId(null)
+      setBannerError(null)
+      setDismissedScopeMap(nextUserId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
+    },
+    [clearSeenRetryTimer],
+  )
 
   useEffect(() => {
     return () => {
       seenGenRef.current++
-      if (seenRetryTimerRef.current !== null) {
-        clearTimeout(seenRetryTimerRef.current)
-        seenRetryTimerRef.current = null
-      }
+      clearSeenRetryTimer()
     }
-  }, [])
+  }, [clearSeenRetryTimer])
 
   useLayoutEffect(() => {
     resetNoticesState(userId)
@@ -253,60 +409,86 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       const { autoScope, standard } = splitCorraldUpdateNotices(payload.notices)
 
       // 1. Standard update outcome notices -> unified toast stack, marked seen
-      //    only once each notice actually becomes visible on screen.
-      const freshStandard = standard.filter((n) => !shownStandardIdsRef.current.has(n.id))
-      if (freshStandard.length > 0) {
-        const grouped = groupCorraldUpdateNotices(freshStandard)
-        if (grouped.allIds.length > 0) {
-          for (const id of grouped.allIds) shownStandardIdsRef.current.add(id)
+      //    only once each notice actually becomes visible on screen. Do not enqueue
+      //    while the tab is hidden; when the tab becomes visible it refetches so
+      //    notices already seen in another tab are never shown twice.
+      const isPageHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+      if (!isPageHidden) {
+        const freshStandard = standard.filter(
+          (n) => !shownStandardIdsRef.current.has(n.id) && !confirmedSeenIdsRef.current.has(n.id),
+        )
+        if (freshStandard.length > 0) {
+          const grouped = groupCorraldUpdateNotices(freshStandard)
+          if (grouped.allIds.length > 0) {
+            for (const id of grouped.allIds) shownStandardIdsRef.current.add(id)
 
-          const failIdsByKey = new Map<string, number[]>()
-          for (const n of freshStandard) {
-            if (n.success || typeof n.id !== 'number') continue
-            const key = `${n.host_id}:${n.old_version}:${n.new_version}`
-            const list = failIdsByKey.get(key)
-            if (list) list.push(n.id)
-            else failIdsByKey.set(key, [n.id])
-          }
+            const failIdsByKey = new Map<string, number[]>()
+            for (const n of freshStandard) {
+              if (n.success || typeof n.id !== 'number') continue
+              const key = `${n.host_id}:${n.old_version}:${n.new_version}`
+              const list = failIdsByKey.get(key)
+              if (list) list.push(n.id)
+              else failIdsByKey.set(key, [n.id])
+            }
 
-          if (grouped.mergedSuccess) {
-            const ver = grouped.mergedSuccess.version
-            const successIds = grouped.mergedSuccess.ids
-            toastRef.current.notice({
-              title: t('corrald.note.updatedTitle', { version: ver.replace(/^v/, '').split('-')[0] || ver }),
-              body: t('corrald.note.updatedHosts', { n: grouped.mergedSuccess.hostCount }),
-              action: {
-                label: t('corrald.changelogLink'),
-                run: () => setChangelogVersion(ver),
-              },
-              onShown: () => scheduleMarkSeen(successIds, { markDisplayed: true, resetRetry: true }),
-            })
-          }
-          for (const f of grouped.failures) {
-            const key = `${f.host_id}:${f.old_version}:${f.new_version}`
-            const failIds = failIdsByKey.get(key) ?? [f.id]
-            toastRef.current.notice({
-              title: t('corrald.note.updateFailedTitle', { host: f.host_name || `#${f.host_id}` }),
-              body: t('corrald.err.updateFailed', {
-                next: f.new_version || '?',
-                prev: f.old_version || '?',
-              }),
-              error: true,
-              onShown: () => scheduleMarkSeen(failIds, { markDisplayed: true, resetRetry: true }),
-            })
+            if (grouped.mergedSuccess) {
+              const ver = grouped.mergedSuccess.version
+              const successIds = grouped.mergedSuccess.ids
+              const qKey = ++queuedToastSeqRef.current
+              const dismiss = toastRef.current.notice({
+                title: t('corrald.note.updatedTitle', { version: ver.replace(/^v/, '').split('-')[0] || ver }),
+                body: t('corrald.note.updatedHosts', { n: grouped.mergedSuccess.hostCount }),
+                action: {
+                  label: t('corrald.changelogLink'),
+                  run: () => setChangelogVersion(ver),
+                },
+                onShown: () => {
+                  queuedToastsRef.current.delete(qKey)
+                  if (successIds.every((id) => confirmedSeenIdsRef.current.has(id))) return
+                  broadcastSeen(reqUser, successIds)
+                  scheduleMarkSeen(successIds, { markDisplayed: true })
+                },
+              })
+              if (typeof dismiss === 'function') {
+                queuedToastsRef.current.set(qKey, { ids: successIds, dismiss })
+              }
+            }
+            for (const f of grouped.failures) {
+              const key = `${f.host_id}:${f.old_version}:${f.new_version}`
+              const failIds = failIdsByKey.get(key) ?? [f.id]
+              const qKey = ++queuedToastSeqRef.current
+              const dismiss = toastRef.current.notice({
+                title: t('corrald.note.updateFailedTitle', { host: f.host_name || `#${f.host_id}` }),
+                body: t('corrald.err.updateFailed', {
+                  next: f.new_version || '?',
+                  prev: f.old_version || '?',
+                }),
+                error: true,
+                onShown: () => {
+                  queuedToastsRef.current.delete(qKey)
+                  if (failIds.every((id) => confirmedSeenIdsRef.current.has(id))) return
+                  broadcastSeen(reqUser, failIds)
+                  scheduleMarkSeen(failIds, { markDisplayed: true })
+                },
+              })
+              if (typeof dismiss === 'function') {
+                queuedToastsRef.current.set(qKey, { ids: failIds, dismiss })
+              }
+            }
           }
         }
       }
 
       // If a later poll still reports a notice as unseen even though this user
       // already saw it on screen (e.g., an earlier seen POST failed after retries),
-      // re-submit mark-seen without spawning a duplicate toast.
+      // re-submit mark-seen without spawning a duplicate toast, respecting per-notice
+      // backoff and attempt caps.
       const stillUnseenDisplayed = standard
         .filter((n) => typeof n.id === 'number' && displayedStandardIdsRef.current.has(n.id))
         .map((n) => n.id)
       if (stillUnseenDisplayed.length > 0) {
         for (const id of stillUnseenDisplayed) confirmedSeenIdsRef.current.delete(id)
-        scheduleMarkSeen(stillUnseenDisplayed, { resetRetry: true })
+        scheduleMarkSeen(stillUnseenDisplayed, {})
       }
 
       // 2. Low-risk auto-extended notices -> remain in banner until explicitly dismissed.
@@ -315,7 +497,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         .map((n) => n.id)
       if (stillUnseenDismissedAuto.length > 0) {
         for (const id of stillUnseenDismissedAuto) confirmedSeenIdsRef.current.delete(id)
-        scheduleMarkSeen(stillUnseenDismissedAuto, { resetRetry: true })
+        scheduleMarkSeen(stillUnseenDismissedAuto, {})
       }
       const visibleAuto = autoScope.filter((n) => !dismissedNoticeIdsRef.current.has(n.id))
       setAutoScopeNotices(visibleAuto)
@@ -335,16 +517,69 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         activeControllerRef.current = null
       }
     }
-  }, [scheduleMarkSeen])
+  }, [broadcastSeen, scheduleMarkSeen])
 
   useEffect(() => {
     if (!userId) return
     void check()
 
+    let ch: BroadcastChannel | null = null
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        ch = new BroadcastChannel(CORRALD_NOTICES_CHANNEL)
+        channelRef.current = ch
+        ch.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data as { type?: string; userId?: number; ids?: unknown } | null
+          if (!msg || msg.type !== 'seen' || msg.userId !== latestUserIdRef.current || !Array.isArray(msg.ids)) return
+          const seenIds = msg.ids.filter((x): x is number => typeof x === 'number')
+          if (!seenIds.length) return
+          const seenSet = new Set(seenIds)
+          for (const id of seenIds) {
+            shownStandardIdsRef.current.add(id)
+            confirmedSeenIdsRef.current.add(id)
+            pendingSeenIdsRef.current.delete(id)
+            dismissedNoticeIdsRef.current.add(id)
+          }
+          for (const [qKey, entry] of [...queuedToastsRef.current.entries()]) {
+            if (entry.ids.every((id) => confirmedSeenIdsRef.current.has(id))) {
+              queuedToastsRef.current.delete(qKey)
+              entry.dismiss()
+            }
+          }
+          setAutoScopeNotices((prev) => (prev.some((n) => seenSet.has(n.id)) ? prev.filter((n) => !seenSet.has(n.id)) : prev))
+          const plan = planMarkSeenFlush(
+            pendingSeenIdsRef.current,
+            confirmedSeenIdsRef.current,
+            inFlightSeenIdsRef.current,
+            seenRetryStateRef.current,
+            Date.now(),
+          )
+          for (const id of plan.prune) pendingSeenIdsRef.current.delete(id)
+          syncSeenRetryTimer(userId, seenGenRef.current, plan.earliestWaitAt)
+        }
+      } catch {
+        ch = null
+      }
+    }
+
     const onRefresh = () => void check(true)
     const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        // Drop any queued standard notices that have not yet been displayed so
+        // becoming visible again rechecks the server before showing them.
+        for (const [qKey, entry] of [...queuedToastsRef.current.entries()]) {
+          queuedToastsRef.current.delete(qKey)
+          entry.dismiss()
+          for (const id of entry.ids) {
+            if (!displayedStandardIdsRef.current.has(id) && !confirmedSeenIdsRef.current.has(id)) {
+              shownStandardIdsRef.current.delete(id)
+            }
+          }
+        }
+        return
+      }
       if (document.visibilityState === 'visible') {
-        void check()
+        void check(true)
       }
     }
     const timer = window.setInterval(() => {
@@ -361,8 +596,14 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       document.removeEventListener('visibilitychange', onVis)
       activeControllerRef.current?.abort()
       activeControllerRef.current = null
+      if (channelRef.current === ch) channelRef.current = null
+      try {
+        ch?.close()
+      } catch {
+        // ignore
+      }
     }
-  }, [userId, check])
+  }, [userId, check, syncSeenRetryTimer])
 
   const visibleScopeChanges = filterVisibleScopeChanges(scopeChanges, dismissedScopeMap)
   const consentBanner = collapsePendingScopeChanges(visibleScopeChanges)
@@ -410,7 +651,9 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     const idSet = new Set(ids)
     for (const id of ids) dismissedNoticeIdsRef.current.add(id)
     setAutoScopeNotices((prev) => prev.filter((n) => !idSet.has(n.id)))
-    scheduleMarkSeen(ids, { resetRetry: true })
+    const reqUser = latestUserIdRef.current
+    if (reqUser) broadcastSeen(reqUser, ids)
+    scheduleMarkSeen(ids, {})
   }
 
   const dismissPendingScopeItems = (items: CorraldPendingScopeChange[]) => {

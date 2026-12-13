@@ -12,7 +12,7 @@ import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauth
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
+import { isServerRoute, match, navigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -365,9 +365,10 @@ function SettingsModalHost() {
 }
 
 function AdminSettingsRedirect() {
-  const [target] = useState(() => parseLegacyAdminSettingsTarget(location.hash))
+  const hash = useHash()
   const [desktop] = useState(isDesktopSettings)
   useEffect(() => {
+    const target = parseLegacyAdminSettingsTarget(hash)
     if (isDesktopSettings()) {
       openSettingsModal('sysconf', target.sub, target.focusItem)
     } else {
@@ -375,7 +376,7 @@ function AdminSettingsRedirect() {
       const dest = target.focusItem ? base + '?focus=' + encodeURIComponent(target.focusItem) : base
       navigate(dest, true)
     }
-  }, [target])
+  }, [hash])
   return desktop ? <Shell active="settings"><HostsPage /></Shell> : null
 }
 

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp, X } from 'lucide-react'
+import { ChevronDown, ChevronUp } from 'lucide-react'
 import { t } from '../i18n'
 import type { Item } from './convoItems'
 import { itemKey, search, type Hit } from './convoSearch'
+import { ConvoOverlayPanel } from './convoOverlayPanel'
 
 // The conversation searched (what is read in): its hits as excerpts, gone
 // to one by one (Enter, ↓; Shift+Enter, ↑) or by a tap; the part before read
@@ -19,7 +20,23 @@ const FIELD: Record<Hit['field'], string> = {
   note: 'convoSearch.note',
 }
 
-export function ConvoSearchPanel({ list, of, onGo, older, onOlder, onClose }: { list: Item[]; of: string; onGo: (hit: Hit, gone: () => void) => boolean; older?: { can: boolean; busy: boolean }; onOlder: () => void; onClose: () => void }) {
+export function ConvoSearchPanel({
+  list,
+  of,
+  onGo,
+  older,
+  onOlder,
+  onClose,
+  returnFocus,
+}: {
+  list: Item[]
+  of: string
+  onGo: (hit: Hit, gone: () => void) => boolean
+  older?: { can: boolean; busy: boolean }
+  onOlder: () => void
+  onClose: () => void
+  returnFocus?: () => HTMLElement | null
+}) {
   const [q, setQ] = useState('')
   const [hits, setHits] = useState<Hit[] | null>(null)
   const [capped, setCapped] = useState(false)
@@ -104,22 +121,24 @@ export function ConvoSearchPanel({ list, of, onGo, older, onOlder, onClose }: { 
   }, [at])
   const count = hits?.reduce((n, h) => n + h.count, 0) ?? 0
   return (
-    <div className="convo-search" role="search">
-      <div className="convo-search-bar">
+    <ConvoOverlayPanel
+      title={t('convoSearch.item')}
+      className="convo-search"
+      initialFocusRef={input}
+      returnFocus={returnFocus}
+      onClose={onClose}
+    >
+      <div className="convo-search-bar" role="search">
         <input
           ref={input}
           className="convo-search-input"
           type="search"
-          autoFocus
           placeholder={t('convoSearch.placeholder')}
           aria-label={t('convoSearch.placeholder')}
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault()
-              onClose()
-            } else if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               if (e.nativeEvent.isComposing) return
               e.preventDefault()
               go(at < 0 ? (e.shiftKey || e.key === 'ArrowUp' ? -1 : 0) : at + (e.shiftKey || e.key === 'ArrowUp' ? -1 : 1))
@@ -129,14 +148,11 @@ export function ConvoSearchPanel({ list, of, onGo, older, onOlder, onClose }: { 
         <span className="convo-search-count" aria-live="polite">
           {q.trim() && hits ? (hits.length ? (at >= 0 ? `${at + 1}/${hits.length} · ` : '') + t('convoSearch.count', { n: count }) : t('convoSearch.none')) : ''}
         </span>
-        <button type="button" className="icon-btn" disabled={!hits?.length} aria-label={t('convoSearch.prev')} title={t('convoSearch.prev')} onClick={() => go(at < 0 ? -1 : at - 1)}>
+        <button type="button" className="icon-btn convo-search-nav" disabled={!hits?.length} aria-label={t('convoSearch.prev')} title={t('convoSearch.prev')} onClick={() => go(at < 0 ? -1 : at - 1)}>
           <ChevronUp size={16} />
         </button>
-        <button type="button" className="icon-btn" disabled={!hits?.length} aria-label={t('convoSearch.next')} title={t('convoSearch.next')} onClick={() => go(at + 1)}>
+        <button type="button" className="icon-btn convo-search-nav" disabled={!hits?.length} aria-label={t('convoSearch.next')} title={t('convoSearch.next')} onClick={() => go(at + 1)}>
           <ChevronDown size={16} />
-        </button>
-        <button type="button" className="icon-btn" aria-label={t('common.close')} title={t('common.close')} onClick={onClose}>
-          <X size={16} />
         </button>
       </div>
       {!!hits?.length && (
@@ -167,6 +183,6 @@ export function ConvoSearchPanel({ list, of, onGo, older, onOlder, onClose }: { 
           )}
         </div>
       )}
-    </div>
+    </ConvoOverlayPanel>
   )
 }

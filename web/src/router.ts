@@ -90,6 +90,14 @@ window.addEventListener('popstate', () => {
   listeners.forEach((l) => l())
 })
 
+window.addEventListener('hashchange', () => {
+  const targetUrl = readCurrentUrl()
+  if (targetUrl === currentUrl) return
+  currentUrl = targetUrl
+  currentState = readHistoryState()
+  listeners.forEach((l) => l())
+})
+
 // onNavigate calls f after each change of the address (navigate, back and forward).
 export function onNavigate(f: () => void): () => void {
   listeners.add(f)
@@ -108,6 +116,18 @@ export function usePath(): string {
     }
   }, [])
   return path
+}
+
+export function useHash(): string {
+  const [hash, setHash] = useState(location.hash)
+  useEffect(() => {
+    const l = () => setHash(location.hash)
+    listeners.add(l)
+    return () => {
+      listeners.delete(l)
+    }
+  }, [])
+  return hash
 }
 
 // match('/hosts/:id/edit', '/hosts/3/edit') → { id: '3' }

@@ -703,12 +703,12 @@ try {
     /displayedStandardIdsRef\.current\.has\(n\.id\)/,
     'CorraldUpdateNotices must re-submit mark-seen on later polls for notices already seen by the user',
   )
-  // Unit-check shouldRetryMarkSeenError directly.
-  const retryHelperMatch = noticesSrc.match(/export function shouldRetryMarkSeenError[\s\S]*?\n\}/)
-  assert.ok(retryHelperMatch, 'CorraldUpdateNotices must export shouldRetryMarkSeenError')
+  // Unit-check shouldRetryMarkSeenError, planMarkSeenFlush, and applyMarkSeenFailure directly.
+  const retryHelperMatch = noticesSrc.match(/export const SEEN_RETRY_BACKOFF_MS[\s\S]*?\nexport function applyMarkSeenFailure[\s\S]*?\n\}/)
+  assert.ok(retryHelperMatch, 'CorraldUpdateNotices must export mark-seen retry helpers')
   const retryHelperMod = await import(
     toDataUrl(
-      `class ApiError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }\nexport { ApiError }\n${retryHelperMatch[0]}`,
+      `class ApiError extends Error { status: number; code: string; constructor(status: number, code: string) { super(code); this.status = status; this.code = code; } }\nexport { ApiError }\n${retryHelperMatch[0]}`,
     ),
   )
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(503, 'unavailable')), true)
@@ -720,6 +720,59 @@ try {
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(401, 'unauthorized')), false)
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(403, 'forbidden')), false)
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new Error('TypeError: Failed to fetch')), true)
+
+  // Verify per-notice attempt cap, backoff preservation, and post-backoff resubmission.
+  {
+    const retryState = new Map()
+    const confirmed = new Set()
+    const inFlight = new Set()
+    const pending = new Set([205])
+    let now = 10_000
+
+    // Attempt 1 is immediately ready.
+    const p1 = retryHelperMod.planMarkSeenFlush(pending, confirmed, inFlight, retryState, now)
+    assert.deepEqual(p1.ready, [205])
+    assert.equal(p1.earliestWaitAt, null)
+    retryState.set(205, { attempts: 1, nextRetryAt: 0 })
+
+    // Simulate 503 failure -> scheduled backoff 500ms.
+    const req1 = retryHelperMod.applyMarkSeenFailure(retryState, [205], now, true)
+    assert.deepEqual(req1, [205])
+    assert.equal(retryState.get(205).nextRetryAt, now + 500)
+
+    // Tab switch / re-poll 100ms later MUST NOT flush early and MUST keep earliestWaitAt.
+    const pEarly = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 100)
+    assert.deepEqual(pEarly.ready, [], 're-poll during backoff must not send immediately')
+    assert.equal(pEarly.earliestWaitAt, now + 500, 're-poll during backoff must preserve scheduled due time')
+
+    // A brand new notice 206 arriving during 205's backoff flushes immediately without waking 205.
+    const pMixed = retryHelperMod.planMarkSeenFlush(new Set([205, 206]), confirmed, inFlight, retryState, now + 100)
+    assert.deepEqual(pMixed.ready, [206])
+    assert.equal(pMixed.earliestWaitAt, now + 500)
+
+    // Once backoff elapses, later poll/timer may resubmit 205.
+    const pAfter = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 500)
+    assert.deepEqual(pAfter.ready, [205])
+
+    // Drive 205 to MAX_SEEN_ATTEMPTS_PER_NOTICE failures -> permanently capped for this page.
+    retryState.set(205, { attempts: retryHelperMod.MAX_SEEN_ATTEMPTS_PER_NOTICE, nextRetryAt: 0 })
+    const reqCap = retryHelperMod.applyMarkSeenFailure(retryState, [205], now + 1000, true)
+    assert.deepEqual(reqCap, [], 'exhausted notice must not be requeued after hitting attempt cap')
+    const pCapped = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 999_999)
+    assert.deepEqual(pCapped.ready, [], 'exhausted notice must never flush again on later polls')
+    assert.deepEqual(pCapped.prune, [205])
+    assert.equal(pCapped.earliestWaitAt, null)
+  }
+
+  // Source contracts for BroadcastChannel cross-tab deduplication, hidden-tab recheck,
+  // off-flow height probe, and hashchange routing.
+  assert.match(noticesSrc, /BroadcastChannel/, 'CorraldUpdateNotices must use BroadcastChannel for cross-tab seen sync')
+  assert.match(noticesSrc, /isPageHidden/, 'CorraldUpdateNotices must not enqueue standard notices while tab is hidden')
+  assert.match(rawUiSrc, /toasts-measure/, 'ToastProvider must probe unmeasured clipped toasts so widened short windows reveal fitting cards')
+  const routerSrc = readRel('../src/router.ts')
+  assert.match(routerSrc, /addEventListener\('hashchange'/, 'router.ts must listen to hashchange events')
+  assert.match(routerSrc, /export function useHash\(/, 'router.ts must export useHash()')
+  assert.match(appSrc, /const hash = useHash\(\)/, 'AdminSettingsRedirect must follow live hash changes')
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

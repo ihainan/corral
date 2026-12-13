@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { useEffectOnChange } from '../shown'
 import { hhmm } from './convoTime'
-import { X } from 'lucide-react'
 import { api } from '../api'
 import { getLang, t } from '../i18n'
 import type { Item } from './convoItems'
 import { itemOf, type Turn } from './convoTurns'
+import { ConvoOverlayPanel } from './convoOverlayPanel'
 
 // The person's turns in the whole log (plans/6-turn-index.md): each of their
 // messages, newest first, filtered by what it says; one tapped is gone to —
@@ -26,6 +26,7 @@ export function ConvoTurnsPanel({
   onOlder,
   onGo,
   onClose,
+  returnFocus,
 }: {
   of: string // "session pane": whose log
   gen: number
@@ -34,6 +35,7 @@ export function ConvoTurnsPanel({
   onOlder: () => void
   onGo: (hit: { key: string; field: string }, gone: () => void) => boolean
   onClose: () => void
+  returnFocus?: () => HTMLElement | null
 }) {
   const [sessionId, pane = ''] = of.split(' ')
   const [turns, setTurns] = useState<Turn[] | null>(null)
@@ -128,6 +130,7 @@ export function ConvoTurnsPanel({
   // drag of the scrollbar), a key, the page put behind: the way back called
   // off — review517.)
   const panel = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (!want) return
     // (Not what is done in the panel: another of them tapped goes to that one instead — review518.)
@@ -166,30 +169,27 @@ export function ConvoTurnsPanel({
     return today ? hhmm(d) : d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' }) + ' ' + hhmm(d)
   }
   return (
-    <div className="convo-search convo-turns" role="navigation" aria-label={t('turns.title')} ref={panel}>
-      {/* (Its name over it: told apart from the search, which looks the same.) */}
-      <div className="convo-turns-head">{t('turns.item')}</div>
+    <ConvoOverlayPanel
+      title={t('turns.item')}
+      ariaLabel={t('turns.title')}
+      className="convo-search convo-turns"
+      panelRef={panel}
+      initialFocusRef={input}
+      returnFocus={returnFocus}
+      onClose={onClose}
+    >
       <div className="convo-search-bar">
         <input
+          ref={input}
           className="convo-search-input"
           type="search"
-          autoFocus
           placeholder={t('turns.filter')}
           aria-label={t('turns.filter')}
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault()
-              onClose()
-            }
-          }}
         />
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
-          <X size={16} />
-        </button>
       </div>
-      <div className="convo-search-hits">
+      <nav className="convo-search-hits" aria-label={t('turns.title')}>
         {failed && <p className="list-search-none">{t('turns.failed')}</p>}
         {turns === null && !failed && <p className="list-search-none">{t('common.loading')}</p>}
         {more && <p className="list-search-none">{t('turns.more')}</p>}
@@ -203,7 +203,7 @@ export function ConvoTurnsPanel({
             <span className="convo-turn-text">{x.preview}</span>
           </button>
         ))}
-      </div>
-    </div>
+      </nav>
+    </ConvoOverlayPanel>
   )
 }

@@ -1026,6 +1026,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 }
 
 .toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--wb-status, 26px) + 12px); z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(560px, calc(100vw - 32px)); pointer-events: none; }
+.toasts-measure { position: absolute; top: 0; left: 0; right: 0; z-index: -1; display: flex; flex-direction: column; align-items: center; gap: 8px; visibility: hidden; pointer-events: none; }
+.toasts-measure .toast { animation: none; pointer-events: none; }
 @media (max-width: 759.98px) { .toasts { bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); } }
 html.term-mode .toasts { top: calc(env(safe-area-inset-top, 0px) + 56px); bottom: auto; }
 html.term-mode:has(.agents-phone) .toasts { top: auto; bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); }
