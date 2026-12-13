@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 // lineageDiscovery is a confirmed child-creation event extracted from a parent
@@ -641,10 +643,13 @@ func (e *lineageExtractor) feedCodexLine(line []byte) []lineageDiscovery {
 			}
 			return e.matchMultiResults(intents, outText, "codex:"+p.CallID)
 		case "custom_tool_call":
-			if p.CallID == "" || p.Name != "exec" || !strings.Contains(p.Input, "tools.exec_command") {
+			if p.CallID == "" || p.Name != "exec" {
 				return nil
 			}
-			cmds := extractCodexCodeModeCmds(p.Input)
+			cmds := convo.ExtractCodexExecCommands(p.Input)
+			if len(cmds) == 0 {
+				return nil
+			}
 			var intents []herdrCmdIntent
 			for _, cmd := range cmds {
 				intents = append(intents, e.classifyHerdrCommands(cmd)...)
@@ -703,78 +708,6 @@ func extractCodexOutputText(raw json.RawMessage) string {
 		return b.String()
 	}
 	return ""
-}
-
-// extractCodexCodeModeCmds extracts literal `cmd` strings from
-// `tools.exec_command({cmd: "..."})` calls inside a Codex code-mode script.
-func extractCodexCodeModeCmds(script string) []string {
-	var out []string
-	const marker = "tools.exec_command("
-	for off := 0; off < len(script); {
-		idx := strings.Index(script[off:], marker)
-		if idx < 0 {
-			break
-		}
-		pos := off + idx + len(marker)
-		rest := script[pos:]
-		// Locate `cmd` key inside the argument object.
-		cIdx := strings.Index(rest, "cmd")
-		if cIdx < 0 || cIdx > 64 {
-			off = pos
-			continue
-		}
-		after := strings.TrimSpace(rest[cIdx+3:])
-		// Optional quote around key name ("cmd": ...)
-		if strings.HasPrefix(after, `"`) || strings.HasPrefix(after, `'`) {
-			after = strings.TrimSpace(after[1:])
-		}
-		if !strings.HasPrefix(after, ":") {
-			off = pos
-			continue
-		}
-		after = strings.TrimSpace(after[1:])
-		if len(after) == 0 || (after[0] != '"' && after[0] != '\'') {
-			off = pos
-			continue
-		}
-		q := after[0]
-		var buf strings.Builder
-		esc := false
-		end := -1
-		for i := 1; i < len(after); i++ {
-			ch := after[i]
-			if esc {
-				switch ch {
-				case 'n':
-					buf.WriteByte('\n')
-				case 'r':
-					buf.WriteByte('\r')
-				case 't':
-					buf.WriteByte('\t')
-				default:
-					buf.WriteByte(ch)
-				}
-				esc = false
-				continue
-			}
-			if ch == '\\' {
-				esc = true
-				continue
-			}
-			if ch == q {
-				end = i
-				break
-			}
-			buf.WriteByte(ch)
-		}
-		if end > 0 {
-			out = append(out, buf.String())
-			off = pos + cIdx + 3
-		} else {
-			off = pos
-		}
-	}
-	return out
 }
 
 func extractCodexCommand(raw json.RawMessage) string {

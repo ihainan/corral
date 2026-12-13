@@ -86,6 +86,9 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
 				resp["instance_id"] = cxMatch.CallID
 				resp["instance_status"] = cxMatch.Status
+				if cxMatch.Cmd != "" {
+					resp["log_command"] = cxMatch.Cmd
+				}
 			}
 		case convo.InstanceNotFound:
 			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))

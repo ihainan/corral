@@ -243,6 +243,30 @@ for (const tc of cases) {
   assert.equal(dblSpaceOpts[1].rawLabel, wantDblLabel, 'TS choices rawLabel must preserve double space inside backtick prefix')
   const dblRefined = refineCodexChoices(dblSpaceOpts, "printf '%s' 'a  b'")
   assert.equal(dblRefined[1].label, wantDblLabel, 'TS refineCodexChoices must keep double space inside backtick prefix')
+
+  // Round-2 Finding 7: comment in cmd must not hijack a wrapped "commands that start with" rule.
+  const commentCmd = 'touch /tmp/file-"name" # touch /tmp/file- name'
+  const commentScreen = [
+    '  Would you like to run the following command?',
+    '',
+    '  Environment: local',
+    '',
+    `  $ ${commentCmd}`,
+    '',
+    '› 1. Yes, proceed (y)',
+    "  2. Yes, and don't ask again for commands",
+    '     that start with `touch /tmp/file-',
+    '     name` (p)',
+    '  3. No, and tell Codex what to do differently (esc)',
+    '',
+    '  Press enter to confirm or esc to cancel',
+  ].join('\n')
+  const commentOpts = choices(commentScreen, 'codex')
+  const wantCommentOpt2 = "Yes, and don't ask again for commands that start with `touch /tmp/file-name` (p)"
+  assert.equal(commentOpts[1].label, wantCommentOpt2, 'TS choices must resolve screen rule touch /tmp/file-name')
+  assert.equal(commentOpts[1].rawLabel, wantCommentOpt2, 'TS choices rawLabel must resolve screen rule touch /tmp/file-name')
+  const commentRefined = refineCodexChoices(commentOpts, commentCmd)
+  assert.equal(commentRefined[1].label, wantCommentOpt2, 'TS refineCodexChoices must not match inside # comment')
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.
@@ -263,7 +287,7 @@ const replySrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'ReplyDia
 const askCardSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askCard.tsx'), 'utf8')
 const i18nSrc = readFileSync(join(repoRoot, 'web', 'src', 'i18n.ts'), 'utf8')
 assert.match(replySrc, /choice\?: string/, 'ReplyDialog must include optional choice in reply payload')
-assert.match(replySrc, /pending\.id === screen\.instance_id/, 'InlineReply must gate Codex log refinement on matching call_id')
+assert.doesNotMatch(replySrc, /refineCodexChoices/, 'ReplyDialog/InlineReply must display the exact screen-derived rule that Go verifies and submits')
 assert.match(replySrc, /\|\| !!o\.truncated/, 'ReplyDialog/InlineReply must disable truncated option buttons')
 assert.match(replySrc, /e\.code === 'menu_unreadable'/, 'ReplyDialog must handle 409 menu_unreadable')
 assert.equal(
