@@ -213,22 +213,23 @@ try {
   assert.equal(closeBtnsEn[0].props['aria-label'], 'Close')
   setLang('zh-CN')
 
-  // 2. Three (and more) normal toasts arriving after a sticky toast must not evict the sticky toast.
+  // 2. Three (and more) normal toasts arriving after a sticky toast must not evict the sticky toast,
+  //    and the visible stack is capped at 3 items total (sticky + latest 2 non-sticky visible).
   toast('normal-1')
   toast('normal-2')
   toast('normal-3')
   toasts = renderToasts()
-  assert.equal(toasts.length, 4, 'sticky toast + 3 normal toasts are all present')
+  assert.equal(toasts.length, 3, 'visible stack is capped at 3 (sticky + 2 newest normal toasts)')
   assert.ok(toasts.some((el) => textOf(el).includes(t('app.updated'))), 'sticky toast survives 3 subsequent normal toasts')
 
-  // A 4th normal toast evicts the oldest normal toast (normal-1) while keeping the sticky toast.
+  // A 4th normal toast keeps the visible cap at 3 while sticky toast survives and newest items show.
   toast('normal-4')
   toasts = renderToasts()
-  assert.equal(toasts.length, 4, 'sticky toast + latest 3 normal toasts remain')
+  assert.equal(toasts.length, 3, 'visible stack stays capped at 3 after 4th normal toast')
   const texts = toasts.map(textOf)
   assert.ok(texts.some((s) => s.includes(t('app.updated'))), 'sticky toast survives 4 subsequent normal toasts')
-  assert.ok(!texts.some((s) => s.includes('normal-1')), 'oldest normal toast is still evicted')
-  assert.ok(texts.some((s) => s.includes('normal-2')) && texts.some((s) => s.includes('normal-3')) && texts.some((s) => s.includes('normal-4')))
+  assert.ok(!texts.some((s) => s.includes('normal-1')), 'older normal toast is not rendered past the 3-item cap')
+  assert.ok(texts.some((s) => s.includes('normal-3')) && texts.some((s) => s.includes('normal-4')))
 
   // Normal toasts do NOT render a close button, and still auto-dismiss after 2.6s.
   const normalEl = toasts.find((el) => textOf(el).includes('normal-4'))
@@ -241,6 +242,38 @@ try {
   toasts = renderToasts()
   assert.equal(toasts.length, 1, 'all normal toasts auto-dismissed while sticky toast remains')
   assert.ok(textOf(toasts[0]).includes(t('app.updated')))
+
+  // 2b. toast.notice() shares the same stack and visual classes (.toast.is-notice, .toast-action, .toast-close),
+  //     and a queued notice promotes back into the 3-item cap once a newer transient toast dismisses.
+  let noticeRan = 0
+  toast.notice({
+    title: '辅助进程已更新到 0.2.0',
+    body: '1 台主机',
+    action: { label: '更新内容', run: () => noticeRan++ },
+  })
+  toast('plain-a')
+  toast('plain-b')
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3, 'sticky + 2 newest plain toasts fill the 3-item cap while notice waits')
+  assert.ok(toasts.some((el) => textOf(el).includes(t('app.updated'))), 'sticky toast stays visible')
+  assert.ok(toasts.some((el) => textOf(el).includes('plain-a')) && toasts.some((el) => textOf(el).includes('plain-b')))
+  // Plain toasts auto-dismiss after 2.6s; notice (10s duration) promotes back into view!
+  clock.advance(3000)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 2, 'waiting notice promotes back once brief plain toasts expire')
+  const noticeEl = toasts.find((el) => el.props.className.includes('is-notice'))
+  assert.ok(noticeEl, 'notice renders inside the unified .toast stack with is-notice class')
+  const noticeActionBtn = findAll(noticeEl, (n) => n.type === 'button' && n.props?.className?.includes('toast-action'))[0]
+  assert.ok(noticeActionBtn, 'notice action uses unified .toast-action button')
+  assert.equal(
+    findAll(noticeEl, (n) => n.type === 'button' && n.props?.className?.includes('toast-close')).length,
+    1,
+    'notice renders unified .toast-close button',
+  )
+  noticeActionBtn.props.onClick()
+  assert.equal(noticeRan, 1, 'notice action callback runs on click')
+  toasts = renderToasts()
+  assert.equal(toasts.length, 1, 'clicking notice action dismisses notice while sticky remains')
 
   // 3. Clicking the close button dismisses the sticky toast immediately without invoking its action.
   const closeBtn = findAll(toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0]

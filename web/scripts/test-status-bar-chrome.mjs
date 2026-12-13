@@ -549,7 +549,7 @@ async function createEnv(opts = {}) {
   for (const [label, rx] of [
     ['.overlay', /\.overlay\s*\{[^}]*z-index:\s*(\d+)/],
     ['.alert-overlay', /\.alert-overlay\s*\{[^}]*z-index:\s*(\d+)/],
-    ['.toasts-corner', /\.toasts-corner\s*\{[^}]*z-index:\s*(\d+)/],
+    ['.toasts', /\.toasts\s*\{[^}]*z-index:\s*(\d+)/],
   ]) {
     const m = rx.exec(appCss)
     assert.ok(m, `missing z-index for ${label}`)

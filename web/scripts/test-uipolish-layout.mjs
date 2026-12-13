@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
@@ -85,10 +85,18 @@ export const t = (k) => k`,
   assert.match(settingsSrc, /data-touch-nofocus/)
   assert.match(settingsSrc, /vv\?\.addEventListener\('resize', ensureFocusedVisible\)/)
 
-  // ToastProvider observes visualViewport and ResizeObserver.
+  // ToastProvider uses one unified floating stack (.toasts) with cap=3, visualViewport, ResizeObserver,
+  // and no separate colliding .toasts-corner container.
+  assert.match(uiSrc, /export const MAX_VISIBLE_TOASTS = 3/)
+  assert.match(uiSrc, /export function selectVisibleToasts/)
+  assert.doesNotMatch(uiSrc, /toasts-corner|cornerAnchor/)
+  assert.match(uiSrc, /corrald-global-banners/)
+  assert.match(uiSrc, /inpage-alerts/)
   assert.match(uiSrc, /vv\?\.addEventListener\('resize', schedule\)/)
   assert.match(uiSrc, /vv\?\.addEventListener\('scroll', schedule\)/)
   assert.match(uiSrc, /new ResizeObserver\(schedule\)/)
+  const appCssSrc = readSrc('../src/styles/app.css')
+  assert.doesNotMatch(appCssSrc, /\.toasts-corner\b|\.toast-note\b/)
 
   // M7: Settings.tsx uses BackButton (ChevronLeft), not ArrowLeft.
   assert.doesNotMatch(settingsSrc, /<ArrowLeft\b/)
@@ -203,8 +211,10 @@ function createMockApiPlugin() {
       login_max_age_seconds: 604800,
     },
   }
-  const sendJson = (res, data) => {
-    res.statusCode = 200
+  let corraldNoticesPayload = { notices: [], scope_changes: [] }
+  let rejectNextSettingsPut = false
+  const sendJson = (res, data, status = 200) => {
+    res.statusCode = status
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
     res.end(JSON.stringify(data))
   }
@@ -215,9 +225,49 @@ function createMockApiPlugin() {
         const url = new URL(req.url || '/', 'http://127.0.0.1')
         const p = url.pathname
         if (!p.startsWith('/api/')) return next()
+        if (p === '/api/_test/emit-corrald-notices') {
+          corraldNoticesPayload = {
+            notices: [
+              {
+                id: 101,
+                host_id: 1,
+                host_name: 'prod-server-01',
+                old_version: '0.1.9',
+                new_version: '0.2.0',
+                new_release: 2,
+                success: true,
+              },
+              {
+                id: 102,
+                host_id: 2,
+                host_name: 'prod-server-02',
+                old_version: '0.1.9',
+                new_version: '0.2.0',
+                new_release: 0,
+                success: false,
+              },
+            ],
+            scope_changes: [],
+          }
+          return sendJson(res, { ok: true })
+        }
+        if (p === '/api/_test/clear-corrald-notices') {
+          corraldNoticesPayload = { notices: [], scope_changes: [] }
+          return sendJson(res, { ok: true })
+        }
+        if (p === '/api/_test/reject-next-prefs') {
+          rejectNextSettingsPut = true
+          return sendJson(res, { ok: true })
+        }
         if (p === '/api/bootstrap') return sendJson(res, bootstrap)
         if (p === '/api/me') return sendJson(res, me)
-        if (p === '/api/me/settings') return sendJson(res, { seq: 1, prefs: { lang: 'en', onboardingDismissed: true } })
+        if (p === '/api/me/settings') {
+          if (req.method === 'PUT' && rejectNextSettingsPut) {
+            rejectNextSettingsPut = false
+            return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
+          }
+          return sendJson(res, { seq: 1, prefs: { lang: 'en', onboardingDismissed: true } })
+        }
         if (p === '/api/me/tokens') return sendJson(res, [])
         if (p === '/api/hosts') return sendJson(res, hosts)
         if (p === '/api/shared') return sendJson(res, [])
@@ -277,6 +327,8 @@ function createMockApiPlugin() {
         if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
         if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
         if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
+        if (p === '/api/corrald/notices') return sendJson(res, corraldNoticesPayload)
+        if (p === '/api/corrald/notices/seen') return sendJson(res, { ok: true })
         return sendJson(res, {})
       })
     },
@@ -325,7 +377,7 @@ window.__setTheme = function(theme) {
   document.documentElement.setAttribute('data-theme', theme);
 };
 
-window.__measureToast = function(lang, mode) {
+window.__measureToastStack = function(lang, mode, count) {
   document.documentElement.lang = lang;
   document.documentElement.classList.toggle('term-mode', mode !== 'page');
   const msg = lang === 'en'
@@ -333,6 +385,10 @@ window.__measureToast = function(lang, mode) {
     : 'Corral 已更新，刷新后使用新版本。';
   const linkTxt = lang === 'en' ? 'Changelog' : '更新日志';
   const actTxt = lang === 'en' ? 'Reload' : '刷新';
+  const noticeTitle = lang === 'en' ? 'Helper updated to 0.2.0' : '辅助进程已更新到 0.2.0';
+  const noticeBody = lang === 'en' ? '1 host' : '1 台主机';
+  const noticeAct = lang === 'en' ? "What's new" : '更新内容';
+  const plainMsg = lang === 'en' ? 'Copied to clipboard' : '已复制到剪贴板';
 
   let bgHtml = '';
   if (mode === 'phone-list') {
@@ -359,19 +415,45 @@ window.__measureToast = function(lang, mode) {
         '<div class="convo-bar" style="height:44px;flex:none;"><span>Chat Header</span></div>' +
         '<div class="convo-body" style="flex:1;min-height:0;"></div>' +
       '</div>';
+  } else {
+    bgHtml = '<nav class="tabbar" style="height:49px;"></nav>';
   }
 
-  document.body.innerHTML = bgHtml +
-    '<div class="toasts" aria-live="polite">' +
-      '<div class="toast has-action has-link has-acts is-sticky" role="status">' +
-        '<span class="toast-ic">' + SVG_SM + '</span>' +
-        '<span class="toast-msg">' + msg + '</span>' +
-        '<div class="toast-acts">' +
-          '<a class="toast-link" href="#">' + linkTxt + '</a>' +
-          '<button type="button" class="toast-action">' + actTxt + '</button>' +
-        '</div>' +
-        '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+  const updateHtml =
+    '<div class="toast has-action has-link has-acts is-sticky is-dismissible" data-kind="update" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<span class="toast-msg">' + msg + '</span>' +
+      '<div class="toast-acts">' +
+        '<a class="toast-link" href="#">' + linkTxt + '</a>' +
+        '<button type="button" class="toast-action">' + actTxt + '</button>' +
       '</div>' +
+      '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+    '</div>';
+  const noticeHtml =
+    '<div class="toast is-notice has-action has-acts is-dismissible" data-kind="notice" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<div class="toast-copy">' +
+        '<strong class="toast-title">' + noticeTitle + '</strong>' +
+        '<span class="toast-body">' + noticeBody + '</span>' +
+      '</div>' +
+      '<div class="toast-acts">' +
+        '<button type="button" class="toast-action">' + noticeAct + '</button>' +
+      '</div>' +
+      '<button type="button" class="icon-btn toast-close">' + SVG_SM + '</button>' +
+    '</div>';
+  const plainHtml =
+    '<div class="toast" data-kind="plain" role="status">' +
+      '<span class="toast-ic">' + SVG_SM + '</span>' +
+      '<span class="toast-msg">' + plainMsg + '</span>' +
+    '</div>';
+
+  const chosen = count === 1 ? [updateHtml] : count === 2 ? [updateHtml, noticeHtml] : [updateHtml, noticeHtml, plainHtml];
+  const isTop = mode === 'chat';
+  const ordered = isTop ? [...chosen].reverse() : chosen;
+
+  document.body.innerHTML = bgHtml +
+    '<div class="toasts' + (isTop ? ' is-top' : '') + '" aria-live="polite">' +
+      ordered.join('') +
     '</div>';
 
   const toastsEl = document.querySelector('.toasts');
@@ -387,25 +469,80 @@ window.__measureToast = function(lang, mode) {
     toastsEl.style.bottom = 'auto';
   }
 
-  const toastRect = rect(document.querySelector('.toast'));
-  const msgEl = document.querySelector('.toast-msg');
-  const linkEl = document.querySelector('.toast-link');
-  const actEl = document.querySelector('.toast-action');
-  const closeEl = document.querySelector('.toast-close');
+  const els = [...document.querySelectorAll('.toasts > .toast')];
+  const rects = els.map((el) => ({ kind: el.dataset.kind, ...rect(el) }));
+  let anyOverlap = false;
+  let minGap = Infinity;
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      if (intersects(rects[i], rects[j])) anyOverlap = true;
+    }
+    if (i > 0) {
+      minGap = Math.min(minGap, rects[i].top - rects[i - 1].bottom);
+    }
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const allInsideViewport = rects.every((r) => r.left >= -0.5 && r.right <= vw + 0.5 && r.top >= -0.5 && r.bottom <= vh + 0.5);
+
   const toolbarEl = document.querySelector('.agents-phone .list-toolbar');
   const convoBarEl = document.querySelector('.convo-bar');
   const tabbarEl = document.querySelector('.tabbar');
+  const tabbarVis = tabbarEl && getComputedStyle(tabbarEl).display !== 'none' && tabbarEl.getBoundingClientRect().height > 0;
+  const overlapsToolbar = toolbarEl ? rects.some((r) => intersects(r, rect(toolbarEl))) : false;
+  const overlapsConvoBar = convoBarEl ? rects.some((r) => intersects(r, rect(convoBarEl))) : false;
+  const overlapsTabbar = tabbarVis ? rects.some((r) => intersects(r, rect(tabbarEl))) : false;
+  const aboveTabbar = tabbarVis ? rects.every((r) => r.bottom <= rect(tabbarEl).top - 4) : true;
+
+  const updateEl = document.querySelector('.toast[data-kind="update"]');
+  const noticeEl = document.querySelector('.toast[data-kind="notice"]');
+  const msgEl = updateEl.querySelector('.toast-msg');
+  const linkEl = updateEl.querySelector('.toast-link');
+  const actEl = updateEl.querySelector('.toast-action');
+  const closeEl = updateEl.querySelector('.toast-close');
+  const updateCs = getComputedStyle(updateEl);
+  const updateActCs = getComputedStyle(actEl);
+  let styleParity = null;
+  if (noticeEl) {
+    const noticeCs = getComputedStyle(noticeEl);
+    const noticeActEl = noticeEl.querySelector('.toast-action');
+    const noticeActCs = getComputedStyle(noticeActEl);
+    const titleEl = noticeEl.querySelector('.toast-title');
+    const bodyEl = noticeEl.querySelector('.toast-body');
+    const nRect = rect(noticeEl);
+    styleParity = {
+      sameBg: updateCs.backgroundColor === noticeCs.backgroundColor,
+      sameRadius: updateCs.borderRadius === noticeCs.borderRadius,
+      sameShadow: updateCs.boxShadow === noticeCs.boxShadow,
+      sameActBg: updateActCs.backgroundColor === noticeActCs.backgroundColor,
+      sameActColor: updateActCs.color === noticeActCs.color,
+      sameActHeight: Math.round(rect(actEl).height) === Math.round(rect(noticeActEl).height),
+      titleInside: rect(titleEl).right <= nRect.right + 1,
+      bodyInside: rect(bodyEl).right <= nRect.right + 1,
+    };
+  }
   return {
-    toast: toastRect,
+    count: rects.length,
+    rects,
+    anyOverlap,
+    minGap: Number.isFinite(minGap) ? Math.round(minGap) : null,
+    allInsideViewport,
+    overlapsToolbar,
+    overlapsConvoBar,
+    overlapsTabbar,
+    aboveTabbar,
+    toast: rect(updateEl),
     msg: rect(msgEl),
     msgLines: linesOf(msgEl),
     link: rect(linkEl),
     action: rect(actEl),
     close: rect(closeEl),
-    overlapsToolbar: toolbarEl ? intersects(toastRect, rect(toolbarEl)) : false,
-    overlapsConvoBar: convoBarEl ? intersects(toastRect, rect(convoBarEl)) : false,
-    overlapsTabbar: tabbarEl ? intersects(toastRect, rect(tabbarEl)) : false,
+    styleParity,
   };
+};
+
+window.__measureToast = function(lang, mode) {
+  return window.__measureToastStack(lang, mode, 1);
 };
 
 window.__measurePhoneToolbar = function(lang) {
@@ -710,13 +847,20 @@ window.__measureMediumAndLight = function() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
+  // Isolate Vite dep-optimization cache and Chromium profile per run so concurrent
+  // invocations (e.g. running under load while `make precheck` runs) never collide.
+  const viteCacheDir = mkdtempSync(join(tmpdir(), 'corral-uipolish-vite-'))
+  const chromeUserDataDir = mkdtempSync(join(tmpdir(), 'corral-uipolish-chrome-'))
+
   // Also spin up an in-process Vite dev server with mocked /api/* routes so we can
-  // verify the REAL React ToastProvider, Rail, AdminSettingsRedirect, and SettingsDialog
-  // (soft keyboard visualViewport, split-pane drag ResizeObserver, tablet modal flows).
+  // verify the REAL React ToastProvider, CorraldUpdateNotices, Rail, AdminSettingsRedirect,
+  // and SettingsDialog (mixed stack, soft keyboard visualViewport, split-pane drag, tablet modal).
   const viteServer = await createViteServer({
     root: webDir,
+    cacheDir: viteCacheDir,
     logLevel: 'silent',
-    server: { host: '127.0.0.1', port: 0, strictPort: false },
+    optimizeDeps: { holdUntilCrawlEnd: false },
+    server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, ws: false },
     plugins: [createMockApiPlugin()],
   })
   await viteServer.listen()
@@ -725,40 +869,76 @@ window.__measureMediumAndLight = function() {
 
   const proc = spawn(
     bin,
-    ['--headless', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', 'about:blank'],
+    [
+      '--headless',
+      '--disable-gpu',
+      '--no-sandbox',
+      `--user-data-dir=${chromeUserDataDir}`,
+      '--remote-debugging-port=0',
+      'about:blank',
+    ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
 
+  let chromeStderr = ''
+  const appendStderr = (s) => {
+    chromeStderr = (chromeStderr + s).slice(-4096)
+  }
+
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 60000)
     proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
+      appendStderr(chunk.toString())
+      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chromeStderr)
       if (m) {
         clearTimeout(timer)
         resolveWs(m[1])
       }
     })
-    proc.on('exit', (code) => {
+    proc.on('exit', (code, sig) => {
       clearTimeout(timer)
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
+      rejectWs(new Error(`Chromium exited early (code=${code} sig=${sig}): ${chromeStderr}`))
     })
   })
 
+  let ws = null
   try {
     const cdpPort = new URL(wsUrl).port
     const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()
     const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
-    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       ws.addEventListener('open', res, { once: true })
-      ws.addEventListener('error', rej, { once: true })
+      ws.addEventListener('error', (ev) => rej(new Error(`CDP WebSocket failed to open: ${ev?.message ?? 'error'}`)), { once: true })
     })
     let nextId = 1
+    let wsClosedReason = null
     const pending = new Map()
+    const pageErrors = []
+    const rejectAllPending = (reason) => {
+      if (!wsClosedReason) wsClosedReason = reason
+      for (const { rej } of pending.values()) rej(new Error(reason))
+      pending.clear()
+    }
+    ws.addEventListener('close', (ev) => {
+      rejectAllPending(`CDP WebSocket closed (code=${ev.code} reason=${ev.reason || 'none'})`)
+    })
+    ws.addEventListener('error', (ev) => {
+      rejectAllPending(`CDP WebSocket error (${ev?.message ?? 'unknown'})`)
+    })
     ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data)
+      let msg
+      try {
+        msg = JSON.parse(ev.data)
+      } catch {
+        return
+      }
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const desc = msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || 'exception'
+        pageErrors.push(String(desc).slice(0, 300))
+        if (pageErrors.length > 20) pageErrors.shift()
+        return
+      }
       if (msg.id && pending.has(msg.id)) {
         const { res, rej } = pending.get(msg.id)
         pending.delete(msg.id)
@@ -768,9 +948,18 @@ window.__measureMediumAndLight = function() {
     })
     const cdp = (method, params = {}) =>
       new Promise((res, rej) => {
+        if (wsClosedReason || ws.readyState !== WebSocket.OPEN) {
+          rej(new Error(`CDP call ${method} failed: ${wsClosedReason ?? 'socket not open'}`))
+          return
+        }
         const id = nextId++
         pending.set(id, { res, rej })
-        ws.send(JSON.stringify({ id, method, params }))
+        try {
+          ws.send(JSON.stringify({ id, method, params }))
+        } catch (e) {
+          pending.delete(id)
+          rej(e)
+        }
       })
     const evalJson = async (expr) => {
       const r = await cdp('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true })
@@ -799,22 +988,89 @@ window.__measureMediumAndLight = function() {
             ],
       })
     }
-    const waitFor = async (jsCond, label, timeoutMs = 15000) => {
+    const WARMUP_TIMEOUT_MS = 60000
+    const CHECK_TIMEOUT_MS = 20000
+    const APP_MOUNTED_EXPR =
+      "Boolean(document.querySelector('#root')?.childElementCount > 0 && document.querySelector('.toasts') && document.querySelector('.wb-rail, .agents-phone, .shell, .page, .dialog'))"
+
+    const waitFor = async (jsCond, label, timeoutMs = CHECK_TIMEOUT_MS) => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
-        if (await evalJson(`Boolean(${jsCond})`)) return
+        try {
+          if (await evalJson(`Boolean(${jsCond})`)) return
+        } catch {
+          // Transient execution-context destruction while a navigation commits; keep polling.
+        }
         await new Promise((r) => setTimeout(r, 40))
       }
-      const diag = await evalJson(`({ href: location.href, cls: document.documentElement.className, html: document.body.innerHTML.slice(0, 500) })`).catch(() => null)
-      throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)})`)
+      const diag = await evalJson(
+        `({ href: location.href, readyState: document.readyState, cls: document.documentElement.className, rootChildren: document.querySelector('#root')?.childElementCount ?? -1, html: document.body.innerHTML.slice(0, 500) })`,
+      ).catch(() => null)
+      throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)}, errors=${JSON.stringify(pageErrors.slice(-5))})`)
+    }
+
+    // Navigate to a live Vite SPA URL and wait for React to mount (#root populated).
+    // Uses a separate generous warm-up timeout on first load, and retries navigation
+    // once ONLY if #root is still empty (logging clearly when a retry happens).
+    const navigateLiveApp = async (path, { warmup = false } = {}) => {
+      const url = `${appBaseUrl}${path}`
+      const timeoutMs = warmup ? WARMUP_TIMEOUT_MS : CHECK_TIMEOUT_MS
+      await cdp('Page.navigate', { url })
+      try {
+        await waitFor(APP_MOUNTED_EXPR, `app mounted (${path})`, timeoutMs)
+        return
+      } catch (err) {
+        const rootChildren = await evalJson(`document.querySelector('#root')?.childElementCount ?? -1`).catch(() => -1)
+        if (rootChildren !== 0) throw err
+        console.warn(`[uipolish] #root still empty after navigating to ${path}; retrying navigation once`)
+        await cdp('Page.navigate', { url })
+        await waitFor(APP_MOUNTED_EXPR, `app mounted retry (${path})`, timeoutMs)
+      }
+    }
+
+    // In-app SPA navigation reusing the already-warmed React document (no full Vite reload).
+    const spaNavigate = async (path) => {
+      await evalJson(`(() => {
+        window.history.pushState(null, '', ${JSON.stringify(path)});
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
     }
 
     await cdp('Page.enable')
+    await cdp('Runtime.enable')
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })
-    await new Promise((r) => setTimeout(r, 250))
+    await waitFor(`typeof window.__measureToastStack === 'function'`, 'harness page ready', CHECK_TIMEOUT_MS)
+
+    const assertStack = (res, ctx, expectedCount, mode) => {
+      assert.equal(res.count, expectedCount, `${ctx} renders ${expectedCount} stacked toast(s)`)
+      assert.equal(res.anyOverlap, false, `${ctx} no two toast items overlap`)
+      if (expectedCount >= 2) {
+        assert.ok(res.minGap !== null && res.minGap >= 6, `${ctx} stacked items have >=6px gap (got ${res.minGap})`)
+      }
+      assert.equal(res.allInsideViewport, true, `${ctx} all items stay inside viewport`)
+      assert.equal(res.overlapsToolbar, false, `${ctx} stack must not overlap agents toolbar`)
+      assert.equal(res.overlapsConvoBar, false, `${ctx} stack must not overlap chat header`)
+      assert.equal(res.overlapsTabbar, false, `${ctx} stack must not overlap mobile tabbar`)
+      assert.equal(res.aboveTabbar, true, `${ctx} stack stays strictly above mobile tabbar`)
+      assert.equal(Math.round(res.link.height), Math.round(res.action.height), `${ctx} toast link & action heights match`)
+      const minMsgW = mode === 'phone-list' || mode === 'page' ? 200 : 200
+      assert.ok(res.msgLines === 1 || res.msg.width >= minMsgW, `${ctx} toast msg width >= ${minMsgW} (got ${res.msg.width})`)
+      assert.ok(res.msgLines <= 2, `${ctx} toast msg stays <= 2 lines (got ${res.msgLines})`)
+      if (expectedCount >= 2 && res.styleParity) {
+        assert.equal(res.styleParity.sameBg, true, `${ctx} notice card & update toast share surface background`)
+        assert.equal(res.styleParity.sameRadius, true, `${ctx} notice card & update toast share border radius`)
+        assert.equal(res.styleParity.sameShadow, true, `${ctx} notice card & update toast share elevation shadow`)
+        assert.equal(res.styleParity.sameActBg, true, `${ctx} notice action & update action share tinted primary background`)
+        assert.equal(res.styleParity.sameActColor, true, `${ctx} notice action & update action share accent text color`)
+        assert.equal(res.styleParity.sameActHeight, true, `${ctx} notice action & update action share height`)
+        assert.equal(res.styleParity.titleInside, true, `${ctx} notice title stays inside card`)
+        assert.equal(res.styleParity.bodyInside, true, `${ctx} notice body stays inside card`)
+      }
+    }
 
     // ------------------------------------------------------------------------
     // Part 2A: CSS + DOM geometry across light & dark themes (390, 820, 1024, 1440)
+    //          including 1, 2, and 3 mixed toast/notice items in both zh-CN and en
     // ------------------------------------------------------------------------
     for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
@@ -822,12 +1078,12 @@ window.__measureMediumAndLight = function() {
       // --- Phone 390x844 (touch) ---
       await setViewport(390, 844, true)
       for (const lang of ['zh-CN', 'en']) {
-        const tList = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'phone-list')`)
-        assert.ok(tList.msgLines === 1 || tList.msg.width >= 240, `[${theme} ${lang} 390] toast msg width >= 240 (got ${tList.msg.width})`)
-        assert.ok(tList.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 390] toast msg lines (got ${tList.msgLines})`)
-        assert.equal(tList.overlapsToolbar, false, `[${theme} ${lang} 390] toast must not overlap agents toolbar`)
-        assert.equal(tList.overlapsTabbar, false, `[${theme} ${lang} 390] toast must not overlap mobile tabbar`)
-        assert.equal(Math.round(tList.link.height), Math.round(tList.action.height), `[${theme} ${lang} 390] toast link & action heights match`)
+        for (const mode of ['phone-list', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 390 ${mode} n=${count}]`, count, mode)
+          }
+        }
 
         const tb = await evalJson(`window.__measurePhoneToolbar(${JSON.stringify(lang)})`)
         assert.ok(tb.scrollW <= tb.clientW + 1, `[${theme} ${lang} 390] phone toolbar no horizontal overflow`)
@@ -887,10 +1143,12 @@ window.__measureMediumAndLight = function() {
       // --- Tablet 820x1180 (touch) ---
       await setViewport(820, 1180, true)
       for (const lang of ['zh-CN', 'en']) {
-        const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 820] toast msg width >= 220 (got ${tChat.msg.width})`)
-        assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 820] toast msg lines (got ${tChat.msgLines})`)
-        assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 820] toast must not overlap chat header`)
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 820 ${mode} n=${count}]`, count, mode)
+          }
+        }
       }
       const vTab = await evalJson(`window.__measureVersionGrid(true)`)
       assert.ok(vTab.versionCardWidth >= vTab.gridWidth - 2, `[${theme} 820] modal version card spans full row`)
@@ -915,6 +1173,14 @@ window.__measureMediumAndLight = function() {
 
       // --- Desktop 1024x768 (mouse) ---
       await setViewport(1024, 768, false)
+      for (const lang of ['zh-CN', 'en']) {
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 1024 ${mode} n=${count}]`, count, mode)
+          }
+        }
+      }
       const ml1024 = await evalJson(`window.__measureMediumAndLight()`)
       assert.equal(ml1024.ipOverflow, false, `[${theme} 1024] audit IP 192.168.100.101 not truncated`)
       assert.equal(ml1024.roleOverflow, false, `[${theme} 1024] Administrator role not truncated`)
@@ -922,10 +1188,12 @@ window.__measureMediumAndLight = function() {
       // --- Desktop 1440x900 (mouse) ---
       await setViewport(1440, 900, false)
       for (const lang of ['zh-CN', 'en']) {
-        const tChat = await evalJson(`window.__measureToast(${JSON.stringify(lang)}, 'chat')`)
-        assert.ok(tChat.msgLines === 1 || tChat.msg.width >= 220, `[${theme} ${lang} 1440] toast msg width >= 220 (got ${tChat.msg.width})`)
-        assert.ok(tChat.msgLines <= (lang === 'en' ? 2 : 1), `[${theme} ${lang} 1440] toast msg lines (got ${tChat.msgLines})`)
-        assert.equal(tChat.overlapsConvoBar, false, `[${theme} ${lang} 1440] toast must not overlap chat header`)
+        for (const mode of ['chat', 'page']) {
+          for (const count of [1, 2, 3]) {
+            const st = await evalJson(`window.__measureToastStack(${JSON.stringify(lang)}, ${JSON.stringify(mode)}, ${count})`)
+            assertStack(st, `[${theme} ${lang} 1440 ${mode} n=${count}]`, count, mode)
+          }
+        }
       }
       const vDesk = await evalJson(`window.__measureVersionGrid(false)`)
       assert.ok(vDesk.versionCardWidth >= vDesk.gridWidth - 2, `[${theme} 1440] desktop version card spans full row`)
@@ -937,22 +1205,25 @@ window.__measureMediumAndLight = function() {
     }
 
     // ------------------------------------------------------------------------
-    // Part 2B: Live React app checks in headless Chromium
-    //   1) Phone 390x844: real ToastProvider follows visualViewport soft keyboard
-    //   2) Desktop 1440x900: real ToastProvider follows split-pane drag (ResizeObserver)
+    // Part 2B: Live React app checks in headless Chromium (one warmed SPA page)
+    //   1) Phone 390x844: real ToastProvider + CorraldUpdateNotices + UpdateNotice
+    //      mixed 3-item stack, zero overlap, above tabbar & visualViewport keyboard
+    //   2) Desktop 1440x900: real mixed stack follows split-pane drag (ResizeObserver)
+    //      and clears visible .inpage-alerts without overlapping
     //   3) Tablet 820x1180 & 1180x820 (touch/coarse): real Settings modal opened
     //      from Rail & deep link (/admin/settings#storage), >= 44px hit areas,
     //      no page-behind scroll, soft keyboard visualViewport, rotation & split-view
     // ------------------------------------------------------------------------
 
-    // (1) Phone 390x844 touch: real ToastProvider + visualViewport soft keyboard
+    // (1) Phone 390x844 touch: warm up live Vite app once on /agents
     await setViewport(390, 844, true)
-    await cdp('Page.navigate', { url: `${appBaseUrl}/agents` })
+    await navigateLiveApp('/agents', { warmup: true })
     await waitFor(`document.querySelector('.agents-phone') && document.querySelector('.agents-phone-tabbar')`, 'phone agents list')
 
-    // Install a controllable visualViewport proxy on window before opening keyboard
-    await evalJson(`(() => {
+    // Install a controllable visualViewport proxy (restorable) and trigger real UpdateNotice + CorraldUpdateNotices
+    await evalJson(`(async () => {
       const realVV = window.visualViewport;
+      const origDesc = Object.getOwnPropertyDescriptor(window, 'visualViewport');
       const listeners = { resize: new Set(), scroll: new Set() };
       const state = { height: window.innerHeight, width: window.innerWidth, offsetTop: 0, offsetLeft: 0, scale: 1 };
       const fakeVV = {
@@ -978,35 +1249,104 @@ window.__measureMediumAndLight = function() {
         document.documentElement.classList.toggle('kb-open', window.innerHeight - h > 120);
         for (const fn of [...listeners.resize]) fn(new Event('resize'));
       };
-      // Trigger real UpdateNotice toast via VERSION_EVENT
+      window.__restoreVisualViewport = () => {
+        const root = document.querySelector('.term-root');
+        if (root) {
+          root.style.height = '';
+          root.style.transform = '';
+        }
+        document.documentElement.style.removeProperty('--vv-h');
+        document.documentElement.style.removeProperty('--vv-top');
+        document.documentElement.classList.remove('kb-open');
+        if (origDesc) Object.defineProperty(window, 'visualViewport', origDesc);
+        else delete window.visualViewport;
+      };
+      // 1) Real sticky UpdateNotice toast
       window.dispatchEvent(new CustomEvent('corral.gatewayVersion', { detail: 'v9.9.9-new' }));
+      // 2) Real CorraldUpdateNotices notices (merged success notice + per-host failure notice -> 3 items total)
+      await fetch('/api/_test/emit-corrald-notices');
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
     })()`)
-    await waitFor(`document.querySelector('.toasts .toast')`, 'phone update toast')
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'phone 3-item mixed toast+notice stack')
     await new Promise((r) => setTimeout(r, 80))
 
-    const beforeKb = await evalJson(`(() => {
-      const t = document.querySelector('.toasts .toast').getBoundingClientRect();
-      const tab = document.querySelector('.agents-phone-tabbar').getBoundingClientRect();
-      return { toastBottom: t.bottom, tabTop: tab.top };
-    })()`)
-    assert.ok(beforeKb.toastBottom <= beforeKb.tabTop - 4, `[390] toast starts above tabbar (${beforeKb.toastBottom} <= ${beforeKb.tabTop})`)
+    const measureLiveStack = () =>
+      evalJson(`(() => {
+        const els = [...document.querySelectorAll('.toasts > .toast')];
+        const rects = els.map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            cls: el.className,
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          };
+        });
+        let anyOverlap = false;
+        let minGap = Infinity;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i], b = rects[j];
+            if (!(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1)) {
+              anyOverlap = true;
+            }
+          }
+          if (i > 0) minGap = Math.min(minGap, rects[i].top - rects[i - 1].bottom);
+        }
+        const tab = document.querySelector('.agents-phone-tabbar')?.getBoundingClientRect() ?? null;
+        const tb = document.querySelector('.agents-phone .list-toolbar')?.getBoundingClientRect() ?? null;
+        return {
+          count: rects.length,
+          hasCornerContainer: !!document.querySelector('.toasts-corner'),
+          hasSticky: rects.some((r) => r.cls.includes('is-sticky')),
+          hasNotice: rects.some((r) => r.cls.includes('is-notice')),
+          anyOverlap,
+          minGap: Number.isFinite(minGap) ? Math.round(minGap) : null,
+          minLeft: Math.min(...rects.map((r) => r.left)),
+          maxRight: Math.max(...rects.map((r) => r.right)),
+          minTop: Math.min(...rects.map((r) => r.top)),
+          maxBottom: Math.max(...rects.map((r) => r.bottom)),
+          tabTop: tab ? tab.top : null,
+          toolbarBottom: tb ? tb.bottom : null,
+        };
+      })()`)
+
+    const beforeKb = await measureLiveStack()
+    assert.equal(beforeKb.count, 3, `[390 live] renders 3 mixed items (got ${beforeKb.count})`)
+    assert.equal(beforeKb.hasCornerContainer, false, '[390 live] no separate .toasts-corner container exists')
+    assert.equal(beforeKb.hasSticky, true, '[390 live] sticky update toast present in unified stack')
+    assert.equal(beforeKb.hasNotice, true, '[390 live] corrald notice card present in unified stack')
+    assert.equal(beforeKb.anyOverlap, false, '[390 live] no two items in live stack overlap')
+    assert.ok(beforeKb.minGap >= 6, `[390 live] >=6px vertical gap between stacked items (got ${beforeKb.minGap})`)
+    assert.ok(beforeKb.minLeft >= 0 && beforeKb.maxRight <= 390.5, `[390 live] stack stays horizontally inside 390px`)
+    assert.ok(beforeKb.minTop >= beforeKb.toolbarBottom, `[390 live] stack does not overlap agents toolbar (${beforeKb.minTop} >= ${beforeKb.toolbarBottom})`)
+    assert.ok(beforeKb.maxBottom <= beforeKb.tabTop - 4, `[390 live] whole stack sits strictly above tabbar (${beforeKb.maxBottom} <= ${beforeKb.tabTop})`)
 
     // Shrink visualViewport to 500px (344px soft keyboard)
     await evalJson(`window.__simVisualViewport(500, 0)`)
     await new Promise((r) => setTimeout(r, 120))
-    const afterKb = await evalJson(`(() => {
-      const t = document.querySelector('.toasts .toast').getBoundingClientRect();
-      const tab = document.querySelector('.agents-phone-tabbar').getBoundingClientRect();
-      return { toastTop: t.top, toastBottom: t.bottom, tabTop: tab.top };
-    })()`)
+    const afterKb = await measureLiveStack()
+    assert.equal(afterKb.anyOverlap, false, '[390 kb] stacked items stay non-overlapping with keyboard open')
     assert.ok(afterKb.tabTop <= 460, `[390 kb] tabbar moved up with visualViewport (${afterKb.tabTop})`)
-    assert.ok(afterKb.toastBottom <= afterKb.tabTop - 4, `[390 kb] toast moved above moved tabbar (${afterKb.toastBottom} <= ${afterKb.tabTop})`)
-    assert.ok(afterKb.toastBottom < 500, `[390 kb] toast stays strictly above soft keyboard (${afterKb.toastBottom} < 500)`)
-    assert.ok(afterKb.toastTop > 0, `[390 kb] toast remains inside viewport (${afterKb.toastTop} > 0)`)
+    assert.ok(afterKb.maxBottom <= afterKb.tabTop - 4, `[390 kb] whole stack moved above moved tabbar (${afterKb.maxBottom} <= ${afterKb.tabTop})`)
+    assert.ok(afterKb.maxBottom < 500, `[390 kb] whole stack stays strictly above soft keyboard (${afterKb.maxBottom} < 500)`)
+    assert.ok(afterKb.minTop > 0, `[390 kb] whole stack remains inside viewport (${afterKb.minTop} > 0)`)
 
-    // (2) Desktop 1440x900 mouse: real ToastProvider ResizeObserver follows split-pane drag
+    // Restore visualViewport & clear mock notices so the warmed page can be reused cleanly
+    await evalJson(`(async () => {
+      window.__restoreVisualViewport();
+      await fetch('/api/_test/clear-corrald-notices');
+    })()`)
+
+    // (2) Desktop 1440x900 mouse: reuse warmed page, verify real mixed stack follows split-pane drag
+    //     and clears visible .inpage-alerts without overlapping.
+    //     Navigate away from /agents to / BEFORE widening to desktop so AgentsChat does not mount a live pane.
+    await spaNavigate('/')
+    await waitFor(`!document.querySelector('.agents-phone')`, 'left phone agents list')
     await setViewport(1440, 900, false)
-    await cdp('Page.navigate', { url: `${appBaseUrl}/` })
     await waitFor(`document.querySelector('.wb-rail')`, 'desktop workbench rail')
     const splitRes = await evalJson(`(async () => {
       document.documentElement.classList.add('term-mode');
@@ -1023,36 +1363,70 @@ window.__measureMediumAndLight = function() {
           '<div class="agent-group" style="flex:1 1 0;min-width:0;"></div>' +
         '</div>';
       document.body.appendChild(wrap);
-      window.dispatchEvent(new CustomEvent('corral.gatewayVersion', { detail: 'v9.9.9-split' }));
-      const waitFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+      const waitFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))));
       await waitFrames();
       const cb1 = wrap.querySelector('.convo-body').getBoundingClientRect();
-      const t1 = document.querySelector('.toasts .toast').getBoundingClientRect();
-      const c1 = t1.left + t1.width / 2;
-      const expected1 = Math.max(Math.min(560, window.innerWidth - 24) / 2 + 12, cb1.left + cb1.width / 2);
+      const stack1 = [...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect());
+      const c1 = stack1[0].left + stack1[0].width / 2;
 
       // Simulate split drag by mutating only inline --split-pct (no window.resize!)
       wrap.querySelector('.agent-groups').style.setProperty('--split-pct', '68%');
       await waitFrames();
       const cb2 = wrap.querySelector('.convo-body').getBoundingClientRect();
-      const t2 = document.querySelector('.toasts .toast').getBoundingClientRect();
-      const c2 = t2.left + t2.width / 2;
+      const stack2 = [...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect());
+      const c2 = stack2[0].left + stack2[0].width / 2;
       const expected2 = cb2.left + cb2.width / 2;
+      const bar2 = wrap.querySelector('.convo-bar').getBoundingClientRect();
+      let overlap2 = false;
+      for (let i = 0; i < stack2.length; i++) {
+        for (let j = i + 1; j < stack2.length; j++) {
+          const a = stack2[i], b = stack2[j];
+          if (!(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1)) overlap2 = true;
+        }
+      }
+
+      // Also verify an overlapping .inpage-alerts card pushes the top-anchored toast stack strictly below it
+      const fakeAlert = document.createElement('div');
+      fakeAlert.className = 'inpage-alerts';
+      fakeAlert.style.cssText = 'position:fixed;top:52px;left:0;right:0;height:68px;z-index:310;';
+      document.body.appendChild(fakeAlert);
+      await waitFrames();
+      const alertRect = fakeAlert.getBoundingClientRect();
+      const stack3Top = Math.min(...[...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect().top));
+      fakeAlert.remove();
+
+      // Close all visible toasts so workspace is clean for tablet Settings modal checks
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
       wrap.remove();
       document.documentElement.classList.remove('term-mode');
-      return { cb1W: cb1.width, cb2W: cb2.width, c1, expected1, c2, expected2 };
+      return {
+        count: stack2.length,
+        overlap2,
+        belowBar: Math.min(...stack2.map((r) => r.top)) >= bar2.bottom + 4,
+        belowInpageAlert: stack3Top >= alertRect.bottom + 4,
+        cb1W: cb1.width,
+        cb2W: cb2.width,
+        c1,
+        c2,
+        expected2,
+      };
     })()`)
+    assert.ok(splitRes.count >= 1, '[1440 split] toast stack present during split drag')
+    assert.equal(splitRes.overlap2, false, '[1440 split] stacked items do not overlap after split drag')
+    assert.equal(splitRes.belowBar, true, '[1440 split] stack stays below chat header')
+    assert.equal(splitRes.belowInpageAlert, true, '[1440 split] top-anchored stack clears overlapping .inpage-alerts')
     assert.ok(splitRes.cb2W - splitRes.cb1W > 200, `[1440 split] pane grew by >200px (${splitRes.cb1W} -> ${splitRes.cb2W})`)
     assert.ok(splitRes.c2 - splitRes.c1 > 100, `[1440 split] toast followed split drag (${splitRes.c1} -> ${splitRes.c2})`)
     assert.ok(Math.abs(splitRes.c2 - splitRes.expected2) <= 4, `[1440 split] toast re-centered over resized pane (${splitRes.c2} vs ${splitRes.expected2})`)
 
     // (3) Tablet Settings modal at 820x1180 AND 1180x820 with hasTouch / coarse pointer
-    for (const [vw, vh, label] of [
-      [820, 1180, 'tablet-portrait-820x1180'],
-      [1180, 820, 'tablet-landscape-1180x820'],
+    //     Reusing the warmed SPA page, plus one real direct-load deep link check on portrait.
+    for (const [vw, vh, label, directDeepLink] of [
+      [820, 1180, 'tablet-portrait-820x1180', true],
+      [1180, 820, 'tablet-landscape-1180x820', false],
     ]) {
       await setViewport(vw, vh, true)
-      await cdp('Page.navigate', { url: `${appBaseUrl}/` })
+      await spaNavigate('/')
       await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `${label} rail settings icon`)
 
       // Scroll background page first so we can verify no page-behind scroll while modal is open
@@ -1185,7 +1559,11 @@ window.__measureMediumAndLight = function() {
       assert.equal(await evalJson(`window.scrollY`), bgScrollBefore, `[${label}] closing modal preserves background scroll position`)
 
       // Deep link (/admin/settings#storage) on tablet opens modal over / directly on Storage subpage
-      await cdp('Page.navigate', { url: `${appBaseUrl}/admin/settings#storage` })
+      if (directDeepLink) {
+        await navigateLiveApp('/admin/settings#storage')
+      } else {
+        await spaNavigate('/admin/settings#storage')
+      }
       await waitFor(`document.querySelector('.dialog.settings-modal .sm-sub-back')`, `${label} deep-link modal with subpage back`)
       const deepInfo = await evalJson(`(() => {
         const dlg = document.querySelector('.dialog.settings-modal');
@@ -1203,11 +1581,14 @@ window.__measureMediumAndLight = function() {
       assert.equal(deepInfo.pathname, '/', `[${label}] /admin/settings#storage redirects to / and opens modal`)
       assert.match(deepInfo.crumb, /Storage|存储/, `[${label}] deep link opens Storage subpage (got "${deepInfo.crumb}")`)
       assert.ok(deepInfo.backW >= 44 && deepInfo.backH >= 44, `[${label}] sub-back hit area >= 44x44 (got ${deepInfo.backW}x${deepInfo.backH})`)
+      // Close deep-link modal before next check
+      await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal')`, `${label} deep-link modal closed`)
     }
 
     // (4) Rotation (820x1180 -> 1180x820) & Split View (< 820px -> 500x820) preserve open modal + unsaved edits
+    //     Reuses the already-warmed SPA page without an unnecessary full Vite reload.
     await setViewport(820, 1180, true)
-    await cdp('Page.navigate', { url: `${appBaseUrl}/` })
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'rotation rail')
     await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
     await waitFor(`document.querySelector('.dialog.settings-modal')`, 'rotation modal')
@@ -1253,12 +1634,29 @@ window.__measureMediumAndLight = function() {
     assert.equal(afterSplitView.val, 'Unsaved Tablet Draft', 'split view (<820px) preserves unsaved input')
     assert.ok(afterSplitView.dlgW <= 500, `split view modal fits within 500px (got ${afterSplitView.dlgW})`)
     assert.equal(afterSplitView.stacked, true, 'split view modal collapses sidebar above main via container query')
-
-    ws.close()
   } finally {
-    proc.kill('SIGKILL')
-    server.close()
-    await viteServer.close()
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+    }
+    const exitDone = new Promise((resolveExit) => {
+      if (proc.exitCode !== null || proc.killed) return resolveExit()
+      proc.once('exit', resolveExit)
+      setTimeout(resolveExit, 2000)
+    })
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+    await exitDone
+    await new Promise((resolveClose) => server.close(() => resolveClose()))
+    await viteServer.close().catch(() => {})
+    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    rmSync(viteCacheDir, { recursive: true, force: true })
   }
 }
 

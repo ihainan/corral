@@ -244,10 +244,11 @@ const {
   // #11 Status bar quota stays visible at 760-959px instead of display:none.
   assert.doesNotMatch(appCss, /@media \(max-width:\s*959px\)\s*\{\s*\.wb-status-item:has\(>\s*\.wb-quota\)\s*\{\s*display:\s*none;/, 'quota must not be hidden at tablet portrait 820px')
 
-  // #12 Corrald update toast .toasts-corner dynamic touch anchor & 44px buttons (without touching InPageAlerts).
-  assert.match(uiSrc, /cornerAnchor/, 'ToastProvider dynamically anchors .toasts-corner on touch devices')
-  assert.match(appCss, /\.toast-note-btn\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'toast action button is 44px on touch')
-  assert.match(appCss, /\.toast-note-close\s*\{\s*width:\s*44px;\s*height:\s*44px;/, 'toast close button is 44x44 on touch')
+  // #12 Corrald update notices share the unified .toasts stack, dynamic anchor, and >=44px touch hit targets (without touching InPageAlerts).
+  assert.match(uiSrc, /toastAnchor/, 'ToastProvider dynamically anchors the unified .toasts stack')
+  assert.doesNotMatch(uiSrc, /toasts-corner/, 'ToastProvider does not render a separate colliding .toasts-corner container')
+  assert.match(appCss, /\.toast-link::after,\s*\.toast-action::after\s*\{\s*content:\s*'';\s*position:\s*absolute;\s*inset:\s*-8px\s+-2px;/, 'toast action hit area expands to 44px on touch')
+  assert.match(appCss, /\.toast-close::after\s*\{\s*content:\s*'';\s*position:\s*absolute;\s*inset:\s*-8px;/, 'toast close hit area expands to 44x44 on touch')
 
   // #13 Corrald enable hint banner visible on tablet portrait & 44px buttons.
   assert.match(agentsSrc, /!fallbackSideShown && corraldHintBanner/, 'AgentsChat renders corrald hint banner at top when fixed sidebar is collapsed')

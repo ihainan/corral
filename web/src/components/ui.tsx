@@ -891,14 +891,17 @@ export interface ToastOptions {
   link?: ToastLink
 }
 
-// Top-right corner notice variant (desktop-style notification with app icon,
-// two-line title + body, optional action button, and close button).
+// Structured notice variant (title + optional body + optional action/link +
+// close button) rendered inside the same floating stack and visual language
+// as all other toasts.
 export interface ToastNotice {
   title: string
   body?: string
   icon?: string
   action?: ToastAction
+  link?: ToastLink
   error?: boolean
+  sticky?: boolean
   durationMs?: number
 }
 
@@ -911,21 +914,39 @@ interface ToastItem {
   id: number
   text: string
   title?: string
-  icon?: string
-  corner?: boolean
+  notice?: boolean
   error?: boolean
   action?: ToastAction
   link?: ToastLink
   sticky?: boolean
 }
 
-function appendNormalToast(xs: ToastItem[], next: ToastItem): ToastItem[] {
-  const corners = xs.filter((x) => x.corner)
-  const normal = xs.filter((x) => !x.corner)
-  if (next.sticky) return [...corners, ...normal, next]
-  const ephemeral = normal.filter((x) => !x.sticky)
-  const keep = new Set(ephemeral.slice(-2).map((x) => x.id))
-  return [...corners, ...normal.filter((x) => x.sticky || keep.has(x.id)), next]
+export const MAX_VISIBLE_TOASTS = 3
+const MAX_QUEUED_EPHEMERAL = 6
+
+export function appendToastItem(xs: ToastItem[], next: ToastItem): ToastItem[] {
+  if (next.sticky) return [...xs, next]
+  const ephemeral = xs.filter((x) => !x.sticky)
+  const keep = new Set(ephemeral.slice(-(MAX_QUEUED_EPHEMERAL - 1)).map((x) => x.id))
+  return [...xs.filter((x) => x.sticky || keep.has(x.id)), next]
+}
+
+// Selects up to maxVisible items from the unified queue (sticky items always
+// retain slots; newest non-sticky items fill remaining slots) and orders them
+// with the newest item closest to the active anchor edge.
+export function selectVisibleToasts(
+  xs: ToastItem[],
+  place: 'top' | 'bottom',
+  maxVisible = MAX_VISIBLE_TOASTS,
+): ToastItem[] {
+  if (xs.length === 0 || maxVisible <= 0) return []
+  const sticky = xs.filter((x) => x.sticky)
+  const keptSticky = sticky.slice(-maxVisible)
+  const ephemeralSlots = Math.max(0, maxVisible - keptSticky.length)
+  const keptEphemeral = ephemeralSlots > 0 ? xs.filter((x) => !x.sticky).slice(-ephemeralSlots) : []
+  const keepIds = new Set([...keptSticky, ...keptEphemeral].map((x) => x.id))
+  const ordered = xs.filter((x) => keepIds.has(x.id))
+  return place === 'top' ? ordered.reverse() : ordered
 }
 
 const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
@@ -936,51 +957,70 @@ const ToastCtx = createContext<ToastFn>(noopToast)
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
   const nextId = useRef(1)
-  const drop = useCallback((id: number) => setItems((xs) => xs.filter((x) => x.id !== id)), [])
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
+  const drop = useCallback((id: number) => {
+    const tm = timersRef.current.get(id)
+    if (tm !== undefined) {
+      clearTimeout(tm)
+      timersRef.current.delete(id)
+    }
+    setItems((xs) => xs.filter((x) => x.id !== id))
+  }, [])
+  useEffect(() => {
+    const timers = timersRef.current
+    return () => {
+      for (const tm of timers.values()) clearTimeout(tm)
+      timers.clear()
+    }
+  }, [])
+  const scheduleAutoDismiss = useCallback(
+    (id: number, ms: number) => {
+      const tm = setTimeout(() => {
+        timersRef.current.delete(id)
+        drop(id)
+      }, ms)
+      timersRef.current.set(id, tm)
+    },
+    [drop],
+  )
   const push = useCallback<ToastFn>(
     Object.assign(
       (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => {
         const id = nextId.current++
         const sticky = !!opts?.sticky
-        setItems((xs) => appendNormalToast(xs, { id, text, error, action, link: opts?.link, sticky }))
+        setItems((xs) => appendToastItem(xs, { id, text, error, action, link: opts?.link, sticky }))
         if (!sticky) {
-          setTimeout(() => drop(id), action ? 12000 : error ? 5000 : 2600)
+          scheduleAutoDismiss(id, action ? 12000 : error ? 5000 : 2600)
         }
       },
       {
         notice: (n: ToastNotice) => {
           const id = nextId.current++
-          setItems((xs) => {
-            const normal = xs.filter((x) => !x.corner)
-            const corners = xs.filter((x) => x.corner).slice(-4)
-            return [
-              ...normal,
-              ...corners,
-              {
-                id,
-                corner: true,
-                title: n.title,
-                text: n.body ?? '',
-                icon: n.icon ?? '/icons/icon.svg',
-                error: n.error,
-                action: n.action,
-              },
-            ]
-          })
-          setTimeout(() => drop(id), n.durationMs ?? (n.action ? 10000 : 6000))
+          const sticky = !!n.sticky
+          setItems((xs) =>
+            appendToastItem(xs, {
+              id,
+              notice: true,
+              title: n.title,
+              text: n.body ?? '',
+              error: n.error,
+              action: n.action,
+              link: n.link,
+              sticky,
+            }),
+          )
+          if (!sticky) {
+            scheduleAutoDismiss(id, n.durationMs ?? (n.action ? 10000 : 6000))
+          }
         },
       },
     ),
-    [drop],
+    [scheduleAutoDismiss],
   )
-  const normal = items.filter((i) => !i.corner)
-  const corners = items.filter((i) => i.corner)
-  const hasNormal = normal.length > 0
-  const hasCorners = corners.length > 0
+  const hasItems = items.length > 0
   const [toastAnchor, setToastAnchor] = useState<{ place: 'top' | 'bottom'; offset: number; left?: number } | null>(null)
-  const [cornerAnchor, setCornerAnchor] = useState<{ place: 'top' | 'bottom'; offset: number } | null>(null)
   useLayoutEffect(() => {
-    if (!hasNormal || typeof window === 'undefined' || typeof document === 'undefined') {
+    if (!hasItems || typeof window === 'undefined' || typeof document === 'undefined') {
       setToastAnchor(null)
       return
     }
@@ -1013,20 +1053,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const kbInset = Math.max(0, Math.round(vh - vvBottom))
       const root = document.documentElement
       const inTermMode = root?.classList?.contains('term-mode') ?? false
-      if (!inTermMode) {
-        syncObserved([])
-        if (kbInset > 0) {
-          const offset = kbInset + 12
-          setToastAnchor((prev) =>
-            prev?.place === 'bottom' && prev.offset === offset && prev.left === undefined
-              ? prev
-              : { place: 'bottom', offset },
-          )
-        } else {
-          setToastAnchor(null)
-        }
-        return
-      }
       const isVis = (el: Element | null): el is HTMLElement => {
         if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
         if (el.closest('[inert], .inactive')) return false
@@ -1035,11 +1061,53 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         const r = el.getBoundingClientRect()
         return r.width > 0 && r.height > 0 && r.bottom > vvTop && r.top < vvBottom
       }
+      const stackHalfWidth = (vw < 640 ? vw - 24 : Math.min(560, vw - 32)) / 2
+      const clearTopObstructions = (baseBottom: number, centerX: number | undefined): { topBottom: number; extras: HTMLElement[] } => {
+        let topBottom = baseBottom
+        const extras: HTMLElement[] = []
+        const corraldBanners = [...document.querySelectorAll('.corrald-global-banners')].find(isVis)
+        if (corraldBanners) {
+          extras.push(corraldBanners)
+          const r = corraldBanners.getBoundingClientRect()
+          if (r.top < vvTop + vvH * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+        }
+        const inpage = [...document.querySelectorAll('.inpage-alerts')].find(isVis)
+        if (inpage) {
+          extras.push(inpage)
+          const r = inpage.getBoundingClientRect()
+          const cx = centerX ?? vw / 2
+          const sLeft = cx - stackHalfWidth
+          const sRight = cx + stackHalfWidth
+          const overlapsX = r.right > sLeft + 2 && r.left < sRight - 2
+          if (overlapsX && r.top < vvTop + vvH * 0.5 && r.bottom > topBottom) {
+            topBottom = Math.round(r.bottom)
+          }
+        }
+        return { topBottom, extras }
+      }
+      if (!inTermMode) {
+        if (kbInset > 0) {
+          const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+          const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
+          syncObserved([tabbar, status])
+          let offset = kbInset + 12
+          if (tabbar && vw < 760) offset = Math.max(offset, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+          if (status) offset = Math.max(offset, Math.round(vh - status.getBoundingClientRect().top) + 12)
+          setToastAnchor((prev) =>
+            prev?.place === 'bottom' && prev.offset === offset && prev.left === undefined
+              ? prev
+              : { place: 'bottom', offset },
+          )
+        } else {
+          syncObserved([])
+          setToastAnchor(null)
+        }
+        return
+      }
       // Inside an active conversation: anchor below every visible top bar / chat header so the
-      // toast sits inside the thread and never covers .convo-bar, .agent-tabs, or the composer.
+      // stack sits inside the thread and never covers .convo-bar, .agent-tabs, or the composer.
       const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
       if (convoBody) {
-        syncObserved([convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root')])
         const cbRect = convoBody.getBoundingClientRect()
         let topBottom = Math.max(Math.round(vvTop), Math.round(cbRect.top))
         for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .agent-tabs, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
@@ -1052,10 +1120,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           cbRect.width >= 360
             ? Math.round(Math.max(halfMax + 12, Math.min(vw - halfMax - 12, cbRect.left + cbRect.width / 2)))
             : undefined
+        const cleared = clearTopObstructions(topBottom, centerX)
+        syncObserved([convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root'), ...cleared.extras])
+        const offset = cleared.topBottom + 8
         setToastAnchor((prev) =>
-          prev?.place === 'top' && prev.offset === topBottom + 8 && prev.left === centerX
+          prev?.place === 'top' && prev.offset === offset && prev.left === centerX
             ? prev
-            : { place: 'top', offset: topBottom + 8, left: centerX },
+            : { place: 'top', offset, left: centerX },
         )
         return
       }
@@ -1079,14 +1150,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       // Active terminal pane: anchor below top terminal chrome so the bottom prompt/keybar stay clear.
       const termPane = [...document.querySelectorAll('.term-root:not(.inactive) :is(.term-host-el, .xterm)')].find(isVis)
       if (termPane) {
-        syncObserved([termPane, termPane.closest('.term-root')])
         let topBottom = Math.round(vvTop)
         for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .term-tabs, .agent-tabs)')) {
           if (!isVis(bar)) continue
           const r = bar.getBoundingClientRect()
           if (r.top < vvTop + vvH * 0.35 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
         }
-        const offset = Math.max(Math.round(vvTop) + 12, topBottom + 8)
+        const cleared = clearTopObstructions(topBottom, undefined)
+        syncObserved([termPane, termPane.closest('.term-root'), ...cleared.extras])
+        const offset = Math.max(Math.round(vvTop) + 12, cleared.topBottom + 8)
         setToastAnchor((prev) =>
           prev?.place === 'top' && prev.offset === offset && prev.left === undefined
             ? prev
@@ -1124,109 +1196,47 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       ro?.disconnect()
       mo.disconnect()
     }
-  }, [hasNormal])
-  useEffect(() => {
-    if (!hasCorners || typeof window === 'undefined' || typeof document === 'undefined') {
-      setCornerAnchor(null)
-      return
-    }
-    let raf = 0
-    const schedule = () => {
-      cancelAnimationFrame(raf)
-      raf = requestAnimationFrame(measure)
-    }
-    const measure = () => {
-      // Keep desktop mouse top-right placement untouched; only relocate on touch devices so
-      // .toasts-corner never covers header buttons, search bars, or bottom navigation/status bars.
-      const touchDevice = window.matchMedia?.('(any-pointer: coarse)').matches ?? false
-      if (!touchDevice) {
-        setCornerAnchor(null)
-        return
-      }
-      const vv = window.visualViewport
-      const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
-      const vw = window.innerWidth
-      const vh = window.innerHeight
-      const vvTop = vv && !zoomed ? Math.max(0, vv.offsetTop) : 0
-      const vvH = vv && !zoomed ? vv.height : vh
-      const vvBottom = Math.min(vh, vvTop + vvH)
-      const kbInset = Math.max(0, Math.round(vh - vvBottom))
-      const isVis = (el: Element | null): el is HTMLElement => {
-        if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
-        if (el.closest('[inert], .inactive')) return false
-        const cs = getComputedStyle(el)
-        if (cs.display === 'none' || cs.visibility === 'hidden') return false
-        const r = el.getBoundingClientRect()
-        return r.width > 0 && r.height > 0 && r.bottom > vvTop && r.top < vvBottom
-      }
-      const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
-      if (convoBody) {
-        // Inside a conversation (phone or tablet): anchor strictly below header/tab/lineage/nudge bars.
-        let topBottom = Math.max(Math.round(vvTop), Math.round(convoBody.getBoundingClientRect().top))
-        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
-          if (!isVis(bar)) continue
-          const r = bar.getBoundingClientRect()
-          if (r.top < vvTop + vvH * 0.4 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
-        }
-        setCornerAnchor((prev) => (prev?.place === 'top' && prev.offset === topBottom + 8 ? prev : { place: 'top', offset: topBottom + 8 }))
-        return
-      }
-      // List / Hosts / Admin / Settings pages on touch: anchor at bottom above tabbar, status bar,
-      // or soft keyboard so top headers ("添加主机", "+", search, filters) stay clear.
-      let bottomClear = Math.max(12, kbInset + 12)
-      const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
-      if (tabbar && vw < 760) {
-        bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
-      }
-      const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
-      if (status) {
-        bottomClear = Math.max(bottomClear, Math.round(vh - status.getBoundingClientRect().top) + 12)
-      }
-      setCornerAnchor((prev) => (prev?.place === 'bottom' && prev.offset === bottomClear ? prev : { place: 'bottom', offset: bottomClear }))
-    }
-    measure()
-    const vv = window.visualViewport
-    window.addEventListener('resize', schedule)
-    window.addEventListener('scroll', schedule, { passive: true, capture: true })
-    vv?.addEventListener('resize', schedule)
-    vv?.addEventListener('scroll', schedule)
-    const mo = new MutationObserver(schedule)
-    if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
-    return () => {
-      cancelAnimationFrame(raf)
-      window.removeEventListener('resize', schedule)
-      window.removeEventListener('scroll', schedule, true)
-      vv?.removeEventListener('resize', schedule)
-      vv?.removeEventListener('scroll', schedule)
-      mo.disconnect()
-    }
-  }, [hasCorners])
+  }, [hasItems])
+  const anchorPlace: 'top' | 'bottom' = toastAnchor?.place ?? 'bottom'
+  const visible = selectVisibleToasts(items, anchorPlace)
   const toastStyle: React.CSSProperties | undefined = toastAnchor
     ? toastAnchor.place === 'top'
       ? { top: `${toastAnchor.offset}px`, bottom: 'auto', ...(toastAnchor.left !== undefined ? { left: `${toastAnchor.left}px` } : {}) }
       : { top: 'auto', bottom: `${toastAnchor.offset}px` }
     : undefined
-  const cornerStyle: React.CSSProperties | undefined = cornerAnchor
-    ? cornerAnchor.place === 'top'
-      ? { top: `${cornerAnchor.offset}px`, bottom: 'auto' }
-      : { top: 'auto', bottom: `${cornerAnchor.offset}px` }
-    : undefined
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div className="toasts" aria-live="polite" style={toastStyle}>
-        {normal.map((i) => {
+      <div className={'toasts' + (anchorPlace === 'top' ? ' is-top' : '')} aria-live="polite" style={toastStyle}>
+        {visible.map((i) => {
           const hasActs = !!(i.link || i.action)
+          const dismissible = !!(i.sticky || i.notice)
           return (
             <div
               key={i.id}
-              className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.link ? ' has-link' : '') + (hasActs ? ' has-acts' : '') + (i.sticky ? ' is-sticky' : '')}
+              className={
+                'toast' +
+                (i.notice ? ' is-notice' : '') +
+                (i.error ? ' error' : '') +
+                (i.action ? ' has-action' : '') +
+                (i.link ? ' has-link' : '') +
+                (hasActs ? ' has-acts' : '') +
+                (i.sticky ? ' is-sticky' : '') +
+                (dismissible ? ' is-dismissible' : '')
+              }
               role={i.error ? 'alert' : 'status'}
             >
               <span className="toast-ic" aria-hidden="true">
-                {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
+                {i.error ? <CircleAlert size={16} /> : i.action || i.sticky ? <Info size={16} /> : <CircleCheck size={16} />}
               </span>
-              <span className="toast-msg">{i.text}</span>
+              {i.title ? (
+                <div className="toast-copy">
+                  <strong className="toast-title">{i.title}</strong>
+                  {i.text && <span className="toast-body">{i.text}</span>}
+                </div>
+              ) : (
+                <span className="toast-msg">{i.text}</span>
+              )}
               {hasActs && (
                 <div className="toast-acts">
                   {i.link && (
@@ -1248,7 +1258,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   )}
                 </div>
               )}
-              {i.sticky && (
+              {dismissible && (
                 <button
                   type="button"
                   className="icon-btn toast-close"
@@ -1263,42 +1273,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           )
         })}
       </div>
-      {corners.length > 0 && (
-        <div className="toasts-corner" aria-live="polite" style={cornerStyle}>
-          {corners.map((i) => (
-            <div key={i.id} className="toast-note" role={i.error ? 'alert' : 'status'}>
-              <img className="toast-note-icon" src={i.icon || '/icons/icon.svg'} alt="" width={28} height={28} aria-hidden="true" />
-              <div className="toast-note-text">
-                <strong className="toast-note-title">{i.title}</strong>
-                {i.text && <span className="toast-note-body">{i.text}</span>}
-              </div>
-              <div className="toast-note-acts">
-                {i.action && (
-                  <button
-                    type="button"
-                    className="toast-note-btn"
-                    onClick={() => {
-                      drop(i.id)
-                      i.action!.run()
-                    }}
-                  >
-                    {i.action.label}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="toast-note-close"
-                  onClick={() => drop(i.id)}
-                  aria-label={t('common.close')}
-                  title={t('common.close')}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
     </ToastCtx.Provider>
   )
 }
