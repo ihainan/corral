@@ -12,6 +12,7 @@ const {
   isActiveHerdrStatus,
   convoNoneCopy,
   convoNoneTitleKey,
+  convoReadyEmptyCopy,
   composerUnboundCopyKey,
   convoNonePollDelay,
   shouldHideConvoNoneForAsk,
@@ -65,6 +66,14 @@ assert.deepEqual(convoNoneCopy('no_agent', { other: 'Gemini CLI', status: 'worki
 })
 assert.equal(convoNoneTitleKey('convo.noLog'), 'convo.state.newTitle')
 assert.equal(convoNoneTitleKey('convo.piNoLog'), 'convo.state.newTitle')
+assert.equal(convoNoneTitleKey('convo.readOnlyNoLog'), 'convo.state.newTitle')
+assert.deepEqual(convoReadyEmptyCopy({ program: 'pi' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy(null, 'pi'), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy({ program: 'custom' }, undefined, true), {
+  titleKey: 'convo.state.newTitle',
+  bodyKey: 'convo.readOnlyNoLog',
+})
+assert.deepEqual(convoReadyEmptyCopy({ program: 'devin' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.noLog' })
 assert.equal(convoNoneTitleKey('convo.locating'), 'convo.state.locatingTitle')
 assert.equal(convoNoneTitleKey('convo.claudeStarting'), 'convo.state.claudeStartingTitle')
 assert.equal(convoNoneTitleKey('convo.notFound'), 'convo.state.notFoundTitle')
@@ -129,6 +138,8 @@ assert.match(i18nSrc, /'agents\.notFoundSend':\s*'Could not find the Claude Code
 
 const convoViewSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
 assert.match(convoViewSrc, /convoNoneCopy\(convo\.reason,\s*agent(?:,\s*convo\.bind\?\.agent)?\)/)
+assert.match(convoViewSrc, /convoReadyEmptyCopy\(/)
+assert.match(convoViewSrc, /:scope > \.convo-state:not\(\.has-pending\)/, 'pin() must keep standalone empty/status cards scrolled to top on short screens')
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
 assert.match(agentsChatSrc, /composerUnboundCopyKey\(convo\.status,\s*convo\.reason,\s*agent\)/)

@@ -43,6 +43,7 @@ export function convoNoneTitleKey(copyKey: I18nKey): I18nKey {
   switch (copyKey) {
     case 'convo.noLog':
     case 'convo.piNoLog':
+    case 'convo.readOnlyNoLog':
       return 'convo.state.newTitle'
     case 'convo.locating':
       return 'convo.state.locatingTitle'
@@ -62,6 +63,22 @@ export function convoNoneTitleKey(copyKey: I18nKey): I18nKey {
     default:
       return 'convo.state.noAgentTitle'
   }
+}
+
+/**
+ * Picks the empty-state title and body copy when conversation status is 'ready'
+ * with zero entries. Read-only agents (such as pi) must never prompt the user
+ * to type in a non-existent composer below.
+ */
+export function convoReadyEmptyCopy(
+  agent?: ConvoNoneAgent | null,
+  bindAgent?: string,
+  readOnly?: boolean,
+): { titleKey: I18nKey; bodyKey: I18nKey } {
+  const isPi = bindAgent === 'pi' || (!!agent?.program && /^pi(?:[-_]|$)/i.test(agent.program.trim()))
+  if (isPi) return { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' }
+  if (readOnly) return { titleKey: 'convo.state.newTitle', bodyKey: 'convo.readOnlyNoLog' }
+  return { titleKey: 'convo.state.newTitle', bodyKey: 'convo.noLog' }
 }
 
 /**

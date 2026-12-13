@@ -7312,6 +7312,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={() => toast(t('common.copied'))}
       composer={composer}
+      readOnly={pi}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
       sendErrorAction={sendErr?.bind === bindKey ? sendErr.action : undefined}
       onClearSendError={() => setSendErr(null)}

@@ -146,6 +146,7 @@ export const t = (k) => k`,
     'convo.state.noAgentTitle',
     'convo.state.otherAgentTitle',
     'convo.state.errorTitle',
+    'convo.readOnlyNoLog',
   ]) {
     const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
     assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
@@ -298,6 +299,16 @@ function createMockApiHandler() {
     credential_id: 1,
     host_key_trusted: true,
     last_connected_at: nowSec - 600,
+    ...(i === 0
+      ? {
+          diagnostics: {
+            checked_at: nowSec - 60,
+            corrald_state: 'running',
+            items: [{ feature: 'sqlite_convo', status: 'unavailable', reason_code: 'missing_python3_sqlite3' }],
+            readiness: [{ id: 'convo_read', status: 'partial', reason_code: 'missing_python3_sqlite3' }],
+          },
+        }
+      : {}),
   }))
   const sessions = [
     {
@@ -340,6 +351,52 @@ function createMockApiHandler() {
                 title: 'Run geometry checks',
                 cwd: '/srv/corral',
                 since: Date.now() - 5000,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: 'a1b2c3d4',
+      host_id: 1,
+      host_name: 'prod-server-01',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'r8',
+      created_at: nowSec - 200,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'r8-check',
+      meta: {
+        t: 'herdr',
+        session: 'r8',
+        version: '0.1.0',
+        waiting: 0,
+        workspaces: [
+          {
+            id: 'ws-r8',
+            label: 'r8-check',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'pane-sqlite',
+                agent: 'opencode',
+                status: 'idle',
+                title: 'Missing sqlite3 session',
+                cwd: '/srv/corral',
+                since: Date.now() - 4000,
+              },
+              {
+                pane_id: 'pane-pi',
+                agent: 'pi',
+                status: 'idle',
+                title: 'Empty pi session',
+                cwd: '/srv/corral',
+                since: Date.now() - 2000,
               },
             ],
           },
@@ -437,6 +494,9 @@ function createMockApiHandler() {
   ]
   let corraldNoticesPayload = { notices: [], scope_changes: [] }
   let seenNoticeIds = []
+  let seenNoticeRequests = []
+  let failNextSeenCount = 0
+  let failNextSeenStatus = 503
   let noticesFetchCount = 0
   let rejectNextSettingsPut = false
   let signedOut = false
@@ -498,11 +558,30 @@ function createMockApiHandler() {
     if (p === '/api/_test/seen-corrald-notices') {
       return sendJson(res, { ids: seenNoticeIds })
     }
+    if (p === '/api/_test/seen-corrald-requests') {
+      return sendJson(res, { requests: seenNoticeRequests, ids: seenNoticeIds })
+    }
+    if (p === '/api/_test/fail-next-seen') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          failNextSeenCount = Math.max(0, Number(body?.count ?? 1) || 0)
+          failNextSeenStatus = Number(body?.status ?? 503) || 503
+        } catch {
+          failNextSeenCount = 1
+          failNextSeenStatus = 503
+        }
+        sendJson(res, { ok: true, count: failNextSeenCount, status: failNextSeenStatus })
+      })
+      return
+    }
     if (p === '/api/_test/notices-fetch-count') {
       return sendJson(res, { count: noticesFetchCount })
     }
     if (p === '/api/_test/reset-seen-corrald-notices') {
       seenNoticeIds = []
+      seenNoticeRequests = []
+      failNextSeenCount = 0
       return sendJson(res, { ok: true })
     }
     if (p === '/api/_test/reset-auth') {
@@ -548,6 +627,32 @@ function createMockApiHandler() {
     if (p === '/api/shared') return sendJson(res, [])
     if (p === '/api/sessions') return sendJson(res, sessions)
     if (p === '/api/sessions/sess-1') return sendJson(res, sessions[0])
+    if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions[1])
+    if (p.endsWith('/screen')) return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
+    if (p === '/api/sessions/a1b2c3d4/conversation' || p === '/api/sessions/sess-1/conversation') {
+      const pane = url.searchParams.get('pane') || 'pane-1'
+      if (pane === 'pane-sqlite') {
+        return sendJson(res, { available: false, reason: 'no_sqlite3', gen: 1, rev: 1, entries: [] })
+      }
+      if (pane === 'pane-pi') {
+        return sendJson(res, {
+          available: true,
+          bind: { pane: 'pane-pi', pid: 4242, start: 100, session: 'pi-empty-1', agent: 'pi' },
+          entries: [],
+          gen: 1,
+          rev: 1,
+          older: false,
+        })
+      }
+      return sendJson(res, {
+        available: true,
+        bind: { pane: 'pane-1', pid: 4100, start: 100, session: 'claude-1', agent: 'claude' },
+        entries: [],
+        gen: 1,
+        rev: 1,
+        older: false,
+      })
+    }
     if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
     if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
@@ -588,12 +693,22 @@ function createMockApiHandler() {
     }
     if (p === '/api/corrald/notices/seen') {
       void readBody(req).then((raw) => {
+        let ids = []
         try {
           const body = JSON.parse(raw)
-          if (Array.isArray(body?.ids)) seenNoticeIds.push(...body.ids)
+          if (Array.isArray(body?.ids)) ids = body.ids
         } catch {
           // ignore
         }
+        if (failNextSeenCount > 0) {
+          failNextSeenCount--
+          const status = failNextSeenStatus
+          seenNoticeRequests.push({ ts: Date.now(), ids, status })
+          sendJson(res, { error: 'service_unavailable', message: 'injected seen failure' }, status)
+          return
+        }
+        seenNoticeIds.push(...ids)
+        seenNoticeRequests.push({ ts: Date.now(), ids, status: 200 })
         sendJson(res, { ok: true })
       })
       return
@@ -1428,7 +1543,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     const WARMUP_TIMEOUT_MS = 60000
     const CHECK_TIMEOUT_MS = 30000
     const APP_MOUNTED_EXPR =
-      "Boolean(document.querySelector('#root')?.childElementCount > 0 && document.querySelector('.toasts') && document.querySelector('.wb-rail, .agents-phone, .shell, .page, .dialog'))"
+      "Boolean(document.querySelector('#root')?.childElementCount > 0 && document.querySelector('.toasts') && document.querySelector('.wb-rail, .agents-phone, .convo, .shell, .page, .dialog'))"
 
     const waitFor = async (jsCond, label, timeoutMs = CHECK_TIMEOUT_MS) => {
       const deadline = Date.now() + timeoutMs
@@ -1441,7 +1556,26 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await new Promise((r) => setTimeout(r, 40))
       }
       const diag = await evalJson(
-        `({ href: location.href, readyState: document.readyState, cls: document.documentElement.className, rootChildren: document.querySelector('#root')?.childElementCount ?? -1, html: document.body.innerHTML.slice(0, 500) })`,
+        `(async () => {
+          const toasts = [...document.querySelectorAll('.toasts > .toast, .toasts > .toast-overflow')].map((el) => ({
+            id: el.getAttribute('data-toast-id'),
+            cls: el.className,
+            text: (el.textContent || '').slice(0, 80),
+          }));
+          const seenReqs = await fetch('/api/_test/seen-corrald-requests').then((r) => r.json()).catch(() => null);
+          return {
+            href: location.href,
+            readyState: document.readyState,
+            visibilityState: document.visibilityState,
+            cls: document.documentElement.className,
+            rootChildren: document.querySelector('#root')?.childElementCount ?? -1,
+            toastStack: toasts,
+            toastDebug: window.__corralToastDebug?.() ?? null,
+            noticesDebug: window.__corralNoticesDebug?.() ?? null,
+            seenRequests: seenReqs,
+            html: document.body.innerHTML.slice(0, 500),
+          };
+        })()`,
       ).catch(() => null)
       throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)}, errors=${JSON.stringify(pageErrors.slice(-5))})`)
     }
@@ -2196,7 +2330,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(await evalJson(`location.pathname`), '/', `[${label}] closing modal stays on /`)
       assert.equal(await evalJson(`window.scrollY`), bgScrollBefore, `[${label}] closing modal preserves background scroll position`)
 
-      // Deep link (/admin/settings#storage) on tablet opens modal over / directly on Storage subpage
+      // Deep link (/admin/settings#storage) on tablet keeps URL at /admin/settings,
+      // highlights Settings gear (not Hosts), and returns to / once closed.
       if (directDeepLink) {
         await navigateLiveApp('/admin/settings#storage')
       } else {
@@ -2209,19 +2344,24 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         const ps = getComputedStyle(back, '::after');
         const backW = Math.max(back.getBoundingClientRect().width, parseFloat(ps.width) || 0);
         const backH = Math.max(back.getBoundingClientRect().height, parseFloat(ps.height) || 0);
+        const activeRail = [...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'));
         return {
           pathname: location.pathname,
+          activeRail,
           crumb: dlg.querySelector('.sm-crumb')?.textContent || '',
           backW: Math.round(backW),
           backH: Math.round(backH),
         };
       })()`)
-      assert.equal(deepInfo.pathname, '/', `[${label}] /admin/settings#storage redirects to / and opens modal`)
+      assert.equal(deepInfo.pathname, '/admin/settings', `[${label}] /admin/settings#storage keeps sensible URL while modal is open`)
+      assert.deepEqual(deepInfo.activeRail, ['/settings'], `[${label}] /admin/settings#storage highlights Settings gear, not Hosts`)
       assert.match(deepInfo.crumb, /Storage|存储/, `[${label}] deep link opens Storage subpage (got "${deepInfo.crumb}")`)
       assert.ok(deepInfo.backW >= 44 && deepInfo.backH >= 44, `[${label}] sub-back hit area >= 44x44 (got ${deepInfo.backW}x${deepInfo.backH})`)
-      // Close deep-link modal before next check
+      // Close deep-link modal -> returns cleanly to / with Hosts highlighted
       await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
-      await waitFor(`!document.querySelector('.dialog.settings-modal')`, `${label} deep-link modal closed`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, `${label} deep-link modal closed back to /`)
+      const railAfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(railAfterClose, ['/'], `[${label}] closing /admin/settings modal returns to Hosts highlight`)
     }
 
     // (4) Rotation (820x1180 -> 1180x820) & Split View (< 820px -> 500x820) preserve open modal + unsaved edits
@@ -2789,11 +2929,247 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await navigateLiveApp('/admin/users')
     await waitFor(`location.pathname === '/'`, 'R7 member redirected from /admin/users to /')
 
-    // Restore admin / en / light before (7) B.1 logout test
+    // Restore admin / en / light before Round 8 review4 checks & (7) B.1 logout test
     await setRoleAndPrefs('admin', 'en', 'light')
-    await setViewport(1024, 768, false)
+    await setViewport(1440, 900, false)
     await navigateLiveApp('/')
-    await waitFor(`document.querySelector('.wb-rail-me')`, 'R7 restored admin before B.1')
+    await waitFor(`document.querySelector('.wb-rail-me')`, 'R7 restored admin before R8')
+
+    // (6c) Round 8 (review4 findings 1-6) live Chromium checks:
+    //   1) Hidden tab does NOT fire onShown / mark seen while document.visibilityState === 'hidden'
+    //   2) Widening viewport invalidates cached toast heights so a card that now fits appears
+    //   3) Short screen (390x380) no_sqlite3 conversation shows status title from top (never scrolled off)
+    //   4) Desktop /admin/settings deep link highlights Settings gear (not Hosts), keeps sensible URL,
+    //      and navigating to /admin/users from inside modal does not get overwritten by /
+    //   5) Read-only pi agent with status=ready & 0 entries uses read-only copy (not "Send a message below")
+    //   6) Failed mark-seen POST retries with bounded backoff and re-poll recovers without duplicating toast
+    {
+      // R8-4: Desktop 1440x900 /admin/settings deep link
+      await setViewport(1440, 900, false)
+      await navigateLiveApp('/admin/settings')
+      await waitFor(`document.querySelector('.dialog.settings-modal .sm-group[data-settings-group="admin"]')`, 'R8-4 desktop /admin/settings modal')
+      const r8Deep = await evalJson(`({
+        pathname: location.pathname,
+        activeRail: [...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href')),
+      })`)
+      assert.equal(r8Deep.pathname, '/admin/settings', '[R8-4] desktop /admin/settings keeps sensible URL while modal is open')
+      assert.deepEqual(r8Deep.activeRail, ['/settings'], '[R8-4] desktop /admin/settings highlights Settings gear, not Hosts')
+      await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, 'R8-4 desktop /admin/settings closes to /')
+      const r8AfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
+      assert.deepEqual(r8AfterClose, ['/'], '[R8-4] closing /admin/settings modal returns rail highlight to Hosts')
+
+      // Navigating from /admin/settings modal to Users (/admin/users) must not be clobbered by /
+      await spaNavigate('/admin/settings')
+      await waitFor(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]')`, 'R8-4 /admin/settings Users link')
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/admin/users'`, 'R8-4 modal link lands on /admin/users')
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(await evalJson(`location.pathname`), '/admin/users', '[R8-4] modal link to /admin/users is not overwritten by /')
+
+      // R8-1: Hidden tab suppresses onShown / mark-seen until tab becomes visible
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail')`, 'R8-1 hosts page ready')
+      await evalJson(`(async () => {
+        window.__corralToastHold = true;
+        window.dispatchEvent(new Event('corral.toastHoldChange'));
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R8-1 clean toast stack')
+      const r8VisFetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      await evalJson(`(async () => {
+        window.__r8VisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') || Object.getOwnPropertyDescriptor(document, 'visibilityState');
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 203,
+              host_id: 5,
+              host_name: 'prod-server-05',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r8VisFetchBefore}`, 'R8-1 hidden notice fetched')
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'R8-1 hidden notice queued')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))`)
+      const seenWhileHidden = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-notices')).json()).ids)()`)
+      assert.equal(seenWhileHidden.includes(203), false, '[R8-1] notice arriving while tab is hidden MUST NOT be marked seen')
+      await evalJson(`(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        if (window.__r8VisDesc) {
+          delete document.visibilityState;
+        }
+        delete window.__r8VisDesc;
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(203)`, 'R8-1 notice marked seen once tab becomes visible')
+
+      // R8-2: Widening viewport invalidates cached toast height so a card that now fits appears
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R8-2 clean toast stack')
+      // At 390x300 (mouse/desktop-like short window), a very long hostname wraps taller than availableH (~220px)
+      await setViewport(390, 300, false)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))))`)
+      const r8WideFetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+      const longHost =
+        'prod-cluster-eu-west-super-long-hostname-node-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-' +
+        'iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma-tau-upsilon-phi-chi-psi-omega-' +
+        '001-002-003-004-005-006-007-008-009-010-011-012-013-014-015-016-017-018-019-020-' +
+        '021-022-023-024-025-026-027-028-029-030-031-032-033-034-035-036-037-038-039-040'
+      await evalJson(`(async () => {
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 204,
+              host_id: 6,
+              host_name: ${JSON.stringify(longHost)},
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${r8WideFetchBefore}`, 'R8-2 long-host notice fetched')
+      await waitFor(`Number(document.querySelector('.toasts')?.getAttribute('data-toast-count') ?? 0) === 1`, 'R8-2 long-host notice queued')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100))))`)
+      const at390x300 = await evalJson(`(async () => {
+        const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
+        return {
+          cards: document.querySelectorAll('.toasts > .toast').length,
+          seen204: seen.ids.includes(204),
+          dbg: window.__corralToastDebug?.() ?? null,
+        };
+      })()`)
+      assert.equal(at390x300.cards, 0, `[R8-2] long-host notice overflows 390x300 and stays clipped (got ${JSON.stringify(at390x300)})`)
+      assert.equal(at390x300.seen204, false, '[R8-2] clipped long-host notice must not be marked seen at 390x300')
+      // Widen ONLY width to 600px while keeping height identical (300px) -> cached height invalidated, card now fits & appears!
+      await setViewport(600, 300, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R8-2 widened 600x300 reveals fitting card')
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(204)`, 'R8-2 widened card marked seen once visible')
+
+      // R8-6: Failed mark-seen POST retries with bounded backoff, and re-poll recovers without duplicating toast
+      await setViewport(1024, 768, false)
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        await fetch('/api/_test/fail-next-seen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 2, status: 503 }),
+        });
+        await fetch('/api/_test/set-corrald-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notices: [{
+              id: 205,
+              host_id: 7,
+              host_name: 'prod-server-07',
+              old_version: '0.1.9',
+              new_version: '0.2.0',
+              new_release: 0,
+              success: false,
+            }],
+            scope_changes: [],
+          }),
+        });
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'R8-6 retry notice visible')
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(205)`, 'R8-6 mark-seen succeeded after 503 retries')
+      const retryReqs = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-requests')).json()).requests)()`)
+      const reqs205 = retryReqs.filter((r) => Array.isArray(r.ids) && r.ids.includes(205))
+      assert.equal(reqs205.filter((r) => r.status === 503).length, 2, `[R8-6] expected 2 injected 503 failures before retry success (got ${JSON.stringify(reqs205)})`)
+      assert.equal(reqs205.filter((r) => r.status === 200).length, 1, `[R8-6] expected retry to succeed with 200 (got ${JSON.stringify(reqs205)})`)
+
+      // Re-poll while server still reports already-displayed notice 205 as unseen -> re-submits seen without spawning duplicate toast
+      await evalJson(`(async () => {
+        await fetch('/api/_test/reset-seen-corrald-notices');
+        window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      })()`)
+      await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(205)`, 'R8-6 re-poll re-submits seen for already-displayed notice')
+      assert.equal(
+        await evalJson(`document.querySelectorAll('.toasts > .toast').length`),
+        1,
+        '[R8-6] re-poll must not duplicate an already-enqueued toast',
+      )
+
+      // R8-3: Short screen (390x380) no_sqlite3 conversation shows status title & start of body from top
+      await evalJson(`(async () => {
+        for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+        await fetch('/api/_test/clear-corrald-notices');
+      })()`)
+      await setViewport(390, 380, true)
+      await navigateLiveApp('/agents?s=a1b2c3d4&pane=pane-sqlite')
+      await waitFor(`document.querySelector('.convo-body .convo-state-title')`, 'R8-3 short-screen no_sqlite3 state')
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+      const shortConvo = await evalJson(`(() => {
+        const body = document.querySelector('.convo-body');
+        const state = body.querySelector('.convo-state');
+        const title = body.querySelector('.convo-state-title');
+        const desc = body.querySelector('.convo-state-desc');
+        const bR = body.getBoundingClientRect();
+        const tR = title.getBoundingClientRect();
+        const dR = desc.getBoundingClientRect();
+        return {
+          scrollTop: Math.round(body.scrollTop),
+          scrollHeight: Math.round(body.scrollHeight),
+          clientHeight: Math.round(body.clientHeight),
+          stateH: Math.round(state.getBoundingClientRect().height),
+          bodyTop: Math.round(bR.top),
+          titleTop: Math.round(tR.top),
+          titleBottom: Math.round(tR.bottom),
+          descTop: Math.round(dR.top),
+          titleText: (title.textContent || '').trim(),
+          descText: (desc.textContent || '').trim(),
+        };
+      })()`)
+      assert.equal(shortConvo.scrollTop, 0, `[R8-3] short-screen no_sqlite3 must start at scrollTop=0 (got ${JSON.stringify(shortConvo)})`)
+      assert.ok(shortConvo.titleTop >= shortConvo.bodyTop - 1, `[R8-3] status title must not be scrolled above .convo-body (${shortConvo.titleTop} >= ${shortConvo.bodyTop})`)
+      assert.ok(shortConvo.descTop >= shortConvo.bodyTop - 1, `[R8-3] status description start must be visible (${shortConvo.descTop} >= ${shortConvo.bodyTop})`)
+      assert.match(shortConvo.descText, /sqlite3/i, '[R8-3] rendered no_sqlite3 state copy')
+
+      // R8-5: Read-only pi agent with status=ready and 0 entries uses read-only wording (not "Send a message below")
+      await setViewport(1024, 768, false)
+      await navigateLiveApp('/agents?s=a1b2c3d4&pane=pane-pi')
+      await waitFor(`document.querySelector('.convo-body .convo-state-desc') && document.querySelector('.composer-readonly')`, 'R8-5 empty ready pi session')
+      const piEmpty = await evalJson(`({
+        title: (document.querySelector('.convo-body .convo-state-title')?.textContent || '').trim(),
+        desc: (document.querySelector('.convo-body .convo-state-desc')?.textContent || '').trim(),
+        composerReadonly: (document.querySelector('.composer-readonly-text')?.textContent || '').trim(),
+        hasTextarea: Boolean(document.querySelector('.composer textarea')),
+      })`)
+      assert.doesNotMatch(piEmpty.desc, /Send a message below|在下方输入第一条消息/i, `[R8-5] read-only pi empty state must not tell user to type below (got "${piEmpty.desc}")`)
+      assert.match(piEmpty.desc, /This pi session has no messages yet|这个 pi 会话还没有消息/i, `[R8-5] pi empty state uses pi read-only copy (got "${piEmpty.desc}")`)
+      assert.equal(piEmpty.hasTextarea, false, '[R8-5] pi session has no message textarea below')
+      assert.ok(piEmpty.composerReadonly.length > 0, '[R8-5] pi read-only bar rendered below')
+
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
+    }
 
     // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
     //     host names on /login).

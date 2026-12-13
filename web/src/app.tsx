@@ -274,6 +274,7 @@ function SettingsModalHost() {
     sub: SettingsSubId | null
     focusItem: string | null
     via?: string
+    fromAdminSettings?: boolean
     nonce: number
   } | null>(null)
   const [closeReqNonce, setCloseReqNonce] = useState(0)
@@ -300,6 +301,7 @@ function SettingsModalHost() {
         sub: detail?.sub ?? null,
         focusItem: detail?.focusItem ?? null,
         via: detail?.via,
+        fromAdminSettings: pathRef.current === '/admin/settings',
         nonce: (prev?.nonce ?? 0) + 1,
       }))
     }
@@ -315,6 +317,7 @@ function SettingsModalHost() {
             sub: null,
             focusItem: null,
             via: undefined,
+            fromAdminSettings: pathRef.current === '/admin/settings',
             nonce: (prev?.nonce ?? 0) + 1,
           }))
         } else {
@@ -336,8 +339,12 @@ function SettingsModalHost() {
     }
   }, [])
   useEffect(() => {
-    if (path === '/settings' || path.startsWith('/settings/')) setOpenTarget(null)
-  }, [path])
+    if (path === '/settings' || path.startsWith('/settings/')) {
+      setOpenTarget(null)
+    } else if (openTarget?.fromAdminSettings && path !== '/admin/settings') {
+      setOpenTarget(null)
+    }
+  }, [path, openTarget?.fromAdminSettings])
   if (!openTarget) return null
   return (
     <SettingsDialog
@@ -347,16 +354,21 @@ function SettingsModalHost() {
       subscriptionsVia={openTarget.via}
       targetNonce={openTarget.nonce}
       closeRequestNonce={closeReqNonce}
-      onClose={() => setOpenTarget(null)}
+      onClose={() => {
+        setOpenTarget(null)
+        queueMicrotask(() => {
+          if (location.pathname === '/admin/settings') navigate('/', true)
+        })
+      }}
     />
   )
 }
 
 function AdminSettingsRedirect() {
   const [target] = useState(() => parseLegacyAdminSettingsTarget(location.hash))
+  const [desktop] = useState(isDesktopSettings)
   useEffect(() => {
     if (isDesktopSettings()) {
-      navigate('/', true)
       openSettingsModal('sysconf', target.sub, target.focusItem)
     } else {
       const base = buildSettingsPath('sysconf', target.sub)
@@ -364,7 +376,7 @@ function AdminSettingsRedirect() {
       navigate(dest, true)
     }
   }, [target])
-  return null
+  return desktop ? <Shell active="settings"><HostsPage /></Shell> : null
 }
 
 // Whoever signs in on this device takes over its notifications. A failure

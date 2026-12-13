@@ -36,11 +36,18 @@ assert.deepEqual(modelChipView({ metaModel: 'mock/mock-1', modelNow: undefined, 
 })
 
 // 2. Empty/ambiguous state copy for pi (both herdr agent.program and tmux bindAgent).
-const { convoNoneCopy } = await loadTS('../src/terminal/convoLocateState.ts')
+const { convoNoneCopy, convoReadyEmptyCopy } = await loadTS('../src/terminal/convoLocateState.ts')
 assert.deepEqual(convoNoneCopy('no_log', { program: 'pi' }), { key: 'convo.piNoLog' })
 assert.deepEqual(convoNoneCopy('no_log', null, 'pi'), { key: 'convo.piNoLog' })
 assert.deepEqual(convoNoneCopy('not_told', { program: 'pi' }), { key: 'convo.piAmbiguous' })
 assert.deepEqual(convoNoneCopy('not_told', null, 'pi'), { key: 'convo.piAmbiguous' })
+assert.deepEqual(convoReadyEmptyCopy({ program: 'pi' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy(null, 'pi'), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.piNoLog' })
+assert.deepEqual(convoReadyEmptyCopy({ program: 'viewer' }, undefined, true), {
+  titleKey: 'convo.state.newTitle',
+  bodyKey: 'convo.readOnlyNoLog',
+})
+assert.deepEqual(convoReadyEmptyCopy({ program: 'devin' }), { titleKey: 'convo.state.newTitle', bodyKey: 'convo.noLog' })
 // Non-pi agents keep their original copy (and programs merely containing "pi" like "copilot" are not matched).
 assert.deepEqual(convoNoneCopy('no_log', { program: 'copilot' }), { key: 'convo.noLog' })
 assert.deepEqual(convoNoneCopy('not_told', { program: 'codex' }), { key: 'convo.notTold' })
@@ -64,16 +71,19 @@ const openTermIdx = chatSrc.indexOf("t('convo.openTerminal')", composerIdx)
 assert.ok(readOnlyIdx > composerIdx && readOnlyIdx < textareaIdx, 'pi branch must render composer-readonly instead of textarea')
 assert.ok(openTermIdx > readOnlyIdx && openTermIdx < textareaIdx, 'pi read-only bar must include Open terminal button')
 assert.match(chatSrc, /const dropping = \(e: React\.DragEvent\) => !pi &&/, 'file drop upload must be disabled for pi')
+assert.match(chatSrc, /readOnly=\{pi\}/, 'AgentsChat must pass readOnly={pi} to ConversationView')
 
 // 5. i18n strings (zh & en) match specification.
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 assert.match(i18nSrc, /'convo\.piReadOnly':\s*'pi 目前只能查看，请在终端里输入'/)
 assert.match(i18nSrc, /'convo\.piNoLog':\s*'这个 pi 会话还没有消息。'/)
+assert.match(i18nSrc, /'convo\.readOnlyNoLog':\s*'这个只读会话还没有消息，请在终端里输入。'/)
 assert.match(i18nSrc, /'convo\.piAmbiguous':\s*'同一目录有多个 pi，无法确定对应的会话，请在终端里查看。'/)
 assert.match(i18nSrc, /'convo\.openTerminal':\s*'打开终端'/)
 assert.match(i18nSrc, /'convo\.effort\.off':\s*'关'/)
 assert.match(i18nSrc, /'convo\.piReadOnly':\s*'pi is read-only here; please type in the terminal\.'/)
 assert.match(i18nSrc, /'convo\.piNoLog':\s*'This pi session has no messages yet\.'/)
+assert.match(i18nSrc, /'convo\.readOnlyNoLog':\s*'This read-only session has no messages yet; please type in the terminal\.'/)
 assert.match(i18nSrc, /'convo\.piAmbiguous':\s*'Multiple pi sessions are running in the same directory/)
 assert.match(i18nSrc, /'convo\.openTerminal':\s*'Open terminal'/)
 assert.match(i18nSrc, /'convo\.effort\.off':\s*'Off'/)

@@ -8,7 +8,25 @@ const readRel = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
 // Load real i18n module to verify both zh-CN and en close labels.
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
-globalThis.document = { documentElement: { lang: 'zh-CN' }, addEventListener: () => {}, removeEventListener: () => {} }
+const docListeners = new Map()
+globalThis.document = {
+  documentElement: { lang: 'zh-CN' },
+  visibilityState: 'visible',
+  addEventListener: (type, fn) => {
+    let set = docListeners.get(type)
+    if (!set) {
+      set = new Set()
+      docListeners.set(type, set)
+    }
+    set.add(fn)
+  },
+  removeEventListener: (type, fn) => {
+    docListeners.get(type)?.delete(fn)
+  },
+  dispatchEvent: (ev) => {
+    for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev)
+  },
+}
 
 function toDataUrl(tsSource, jsx = false) {
   const { outputText } = ts.transpileModule(tsSource, {
@@ -590,6 +608,53 @@ try {
     assert.equal(tooSmall.collapsedAllCount, 0)
   }
 
+  // 7b. Round 8 (Finding 1): Background tab (visibilityState === 'hidden') suppresses onShown & lifetime timers.
+  {
+    const hiddenShown = []
+    globalThis.document.visibilityState = 'hidden'
+    globalThis.document.dispatchEvent({ type: 'visibilitychange' })
+    renderToasts()
+    toast.notice({
+      title: 'Background notice',
+      body: 'Arrived while hidden',
+      durationMs: 6000,
+      onShown: () => hiddenShown.push('bg-1'),
+    })
+    toasts = renderToasts()
+    assert.equal(toasts.length, 1, 'toast is queued/rendered in DOM while hidden')
+    assert.deepEqual(hiddenShown, [], 'onShown MUST NOT fire while document.visibilityState === hidden')
+    clock.advance(20000)
+    toasts = renderToasts()
+    assert.equal(toasts.length, 1, 'lifetime timer MUST NOT run while document.visibilityState === hidden')
+    assert.deepEqual(hiddenShown, [], 'onShown STILL must not fire after 20s while hidden')
+
+    // Return to foreground -> onShown fires once and full 6000ms lifetime starts now.
+    globalThis.document.visibilityState = 'visible'
+    globalThis.document.dispatchEvent({ type: 'visibilitychange' })
+    toasts = renderToasts()
+    assert.deepEqual(hiddenShown, ['bg-1'], 'onShown fires immediately when tab becomes visible')
+    clock.advance(2000)
+    toasts = renderToasts()
+    assert.equal(toasts.length, 1, 'toast still visible after 2s in foreground')
+
+    // Switch back to hidden mid-lifetime -> remaining 4000ms pauses cleanly.
+    globalThis.document.visibilityState = 'hidden'
+    globalThis.document.dispatchEvent({ type: 'visibilitychange' })
+    renderToasts()
+    clock.advance(30000)
+    assert.equal(renderToasts().length, 1, 'foreground toast pauses remaining lifetime when tab becomes hidden')
+
+    // Return to visible -> remaining 4000ms finishes and dismisses.
+    globalThis.document.visibilityState = 'visible'
+    globalThis.document.dispatchEvent({ type: 'visibilitychange' })
+    renderToasts()
+    clock.advance(3999)
+    assert.equal(renderToasts().length, 1, 'remaining 4000ms resumes cleanly when returning to visible')
+    clock.advance(1)
+    assert.equal(renderToasts().length, 0, 'toast expires once remaining foreground time elapses')
+    assert.deepEqual(hiddenShown, ['bg-1'], 'onShown fires only once across hide/show transitions')
+  }
+
   // 8. UpdateNotice & CorraldUpdateNotices wiring & CSS contracts.
   const appSrc = readRel('../src/app.tsx')
   assert.match(
@@ -620,9 +685,41 @@ try {
   )
   assert.match(
     rawUiSrc,
-    /\[baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId\]/,
-    'ToastProvider measurement layout effect must re-run on heightTick and focusedToastId',
+    /\[baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId,\s*layoutWKey\]/,
+    'ToastProvider measurement layout effect must re-run on heightTick, focusedToastId, and layoutWKey',
   )
+  assert.match(
+    rawUiSrc,
+    /measured\.wKey === layoutWKey/,
+    'ToastProvider must invalidate cached item heights when toast width/layoutWKey changes',
+  )
+  assert.match(
+    noticesSrc,
+    /export const SEEN_RETRY_BACKOFF_MS =/,
+    'CorraldUpdateNotices must define bounded retry backoff for failed mark-seen requests',
+  )
+  assert.match(
+    noticesSrc,
+    /displayedStandardIdsRef\.current\.has\(n\.id\)/,
+    'CorraldUpdateNotices must re-submit mark-seen on later polls for notices already seen by the user',
+  )
+  // Unit-check shouldRetryMarkSeenError directly.
+  const retryHelperMatch = noticesSrc.match(/export function shouldRetryMarkSeenError[\s\S]*?\n\}/)
+  assert.ok(retryHelperMatch, 'CorraldUpdateNotices must export shouldRetryMarkSeenError')
+  const retryHelperMod = await import(
+    toDataUrl(
+      `class ApiError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }\nexport { ApiError }\n${retryHelperMatch[0]}`,
+    ),
+  )
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(503, 'unavailable')), true)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(500, 'internal')), true)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(429, 'rate_limit')), true)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(408, 'timeout')), true)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(0, 'network')), true)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(0, 'aborted')), false)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(401, 'unauthorized')), false)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(403, 'forbidden')), false)
+  assert.equal(retryHelperMod.shouldRetryMarkSeenError(new Error('TypeError: Failed to fetch')), true)
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

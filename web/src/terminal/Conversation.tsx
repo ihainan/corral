@@ -48,9 +48,9 @@ import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
-import { matchQuery } from './agents'
+import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
-import { convoNoneCopy, convoNoneTitleKey, shouldHideConvoNoneForAsk } from './convoLocateState'
+import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
@@ -449,6 +449,7 @@ export function ConversationView({
   diagHint,
   hostReconnect,
   review,
+  readOnly,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -520,6 +521,7 @@ export function ConversationView({
     onEndSession: () => void | Promise<void>
   } | null
   review?: ChangesReviewSend
+  readOnly?: boolean
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -908,10 +910,13 @@ export function ConversationView({
   // only that leaves the end, or comes back to following it.
   const did = useRef({ pressed: false, downAt: -1e9, drag: false, touch: false, touchY: 0, fling: 0, touchEndAt: -1e9, top: 0, h: 0, ch: 0, set: -1, glide: false, moving: false, rest: 0 })
   // The end put in view (its place noted: the scroll it makes is not theirs).
+  // Standalone empty/status cards (without pending messages underneath) are
+  // shown from the top so short screens never scroll their heading out of view.
   const pin = useCallback(() => {
     const el = box.current
     if (!el) return
-    el.scrollTop = el.scrollHeight
+    const isEmptyState = Boolean(col.current?.querySelector(':scope > .convo-state:not(.has-pending)'))
+    el.scrollTop = isEmptyState ? 0 : el.scrollHeight
     did.current.set = el.scrollTop
   }, [])
   const copiedRef = useRef(onCopied)
@@ -1423,12 +1428,30 @@ export function ConversationView({
     note()
     markRead()
   })
+  const isStandaloneEmptyState =
+    (Boolean(starting) && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)) && pending.length === 0) ||
+    convo.status === 'loading' ||
+    convo.status === 'error' ||
+    (convo.status === 'none' &&
+      !shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length) &&
+      !(convo.reason === 'no_log' && pending.length > 0)) ||
+    (convo.status === 'ready' && list.length === 0 && !convo.older && pending.length === 0)
+
   // Before the new content is laid out, note whether the end was in view;
-  // after, keep it there.
+  // after, keep it there (or keep standalone empty/status cards pinned to the top).
+  const wasStandaloneRef = useRef(false)
   useLayoutEffect(() => {
-    if (stuck.current) pin()
+    const entering = isStandaloneEmptyState && !wasStandaloneRef.current
+    wasStandaloneRef.current = isStandaloneEmptyState
+    if (entering) {
+      stuck.current = true
+      setAway(false)
+      pin()
+    } else if (stuck.current) {
+      pin()
+    }
     markRead()
-  }, [list, pending, working, quiet, convo.tasks, !!ask])
+  }, [list, pending, working, quiet, convo.tasks, !!ask, isStandaloneEmptyState, convo.status, convo.reason])
   // Following the end is left by any move the page did not make itself:
   // the person's scrolling, or the browser's own jump (finding in the page,
   // a screen reader); a move made by the list laid out anew (a card opened
@@ -2042,6 +2065,7 @@ export function ConversationView({
     )
   })
   const stateProgram = convo.bind?.agent || agent?.program || tabProgram || selfRow?.program || undefined
+  const isReadOnlyConvo = Boolean(readOnly || isPi(stateProgram))
   const switchToTerminal = canTermView && !splitShown ? () => showTermView(true) : onShowTerminal
   const terminalAction = { label: t('convo.switchToTerminal'), onClick: switchToTerminal }
   let body: ReactNode
@@ -2090,12 +2114,18 @@ export function ConversationView({
       body = null
     } else {
       const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
-      const noneTitleKey = convoNoneTitleKey(noneCopy.key)
+      const effectiveNoneKey: I18nKey =
+        noneCopy.key === 'convo.noLog' && isReadOnlyConvo
+          ? isPi(stateProgram)
+            ? 'convo.piNoLog'
+            : 'convo.readOnlyNoLog'
+          : noneCopy.key
+      const noneTitleKey = convoNoneTitleKey(effectiveNoneKey)
       const noneProgram =
         stateProgram ||
-        (noneCopy.key === 'convo.claudeStarting'
+        (effectiveNoneKey === 'convo.claudeStarting'
           ? 'claude'
-          : noneCopy.key === 'convo.piNoLog' || noneCopy.key === 'convo.piAmbiguous'
+          : effectiveNoneKey === 'convo.piNoLog' || effectiveNoneKey === 'convo.piAmbiguous'
             ? 'pi'
             : undefined)
       const diagTextKey =
@@ -2118,7 +2148,7 @@ export function ConversationView({
         <ConvoEmptyState
           icon={<AgentIcon program={noneProgram} size={40} />}
           title={t(noneTitleKey, noneCopy.params)}
-          body={t(noneCopy.key, noneCopy.params)}
+          body={t(effectiveNoneKey, noneCopy.params)}
           statusRole={convo.reason === 'locating'}
           extra={diagExtra}
           action={terminalAction}
@@ -2127,14 +2157,19 @@ export function ConversationView({
       )
     }
   } else if (list.length === 0 && !convo.older) {
-    // An agent whose session record exists before the first message (e.g. Devin)
-    // reports status === 'ready' with zero entries: show the same new-conversation
-    // prompt and terminal shortcut instead of a blank screen.
+    // An agent whose session record exists before the first message (e.g. Devin or pi)
+    // reports status === 'ready' with zero entries: show the matching empty-state copy
+    // (read-only wording for pi/read-only agents) and terminal shortcut instead of a blank screen.
+    const readyEmpty = convoReadyEmptyCopy(
+      agent ?? (stateProgram ? { program: stateProgram } : null),
+      convo.bind?.agent,
+      isReadOnlyConvo,
+    )
     body = (
       <ConvoEmptyState
         icon={<AgentIcon program={stateProgram} size={40} />}
-        title={t('convo.state.newTitle')}
-        body={t('convo.noLog')}
+        title={t(readyEmpty.titleKey)}
+        body={t(readyEmpty.bodyKey)}
         action={terminalAction}
         pending={pending.length > 0 ? pendingList : undefined}
       />
@@ -3105,7 +3140,7 @@ export function ConversationView({
           </div>
         </div>
         {railTurns.length >= RAIL_MIN && convo.status === 'ready' && <ConvoRail turns={railTurns} at={railAt} onGo={goTurn} />}
-        {away && convo.status === 'ready' && (
+        {away && convo.status === 'ready' && !isStandaloneEmptyState && (
           <div className={'convo-jump' + (scrolling ? ' is-moving' : '')} role="group" aria-label={t('convo.jump')}>
             <button type="button" className="icon-btn" onClick={() => jump(-1)} aria-label={t('convo.jumpPrev')} title={t('convo.jumpPrev') + (isTouchOnly ? '' : ' ([)')}>
               <ChevronUp size={16} aria-hidden="true" />
@@ -3159,7 +3194,7 @@ export function ConversationView({
           setOpenStrip(next ? id : null)
         return (
       <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
-        {away && convo.status === 'ready' && (
+        {away && convo.status === 'ready' && !isStandaloneEmptyState && (
           <div className="convo-latest-row">
             <button
               type="button"

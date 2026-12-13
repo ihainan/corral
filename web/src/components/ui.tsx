@@ -1142,14 +1142,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [focused, setFocused] = useState(false)
   const [focusedToastId, setFocusedToastId] = useState<number | null>(null)
   const [held, setHeld] = useState(isToastTimerHeld)
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  )
   const [heightTick, setHeightTick] = useState(0)
   const nextId = useRef(1)
   const toastsRef = useRef<HTMLDivElement | null>(null)
   const prevVisibleIdsRef = useRef<number[]>([])
-  const itemHeightsRef = useRef<Map<number, number>>(new Map())
+  const itemHeightsRef = useRef<Map<number, { h: number; wKey: string }>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
   const settledVisibleIdsRef = useRef<string | null>(null)
+  const debugSnapRef = useRef<() => Record<string, unknown>>(() => ({}))
+
+  useEffect(() => {
+    const g = globalThis as { __corralToastDebug?: () => Record<string, unknown> }
+    const reader = () => debugSnapRef.current()
+    g.__corralToastDebug = reader
+    return () => {
+      if (g.__corralToastDebug === reader) delete g.__corralToastDebug
+    }
+  }, [])
 
   const clear = useCallback(() => {
     for (const st of timerStateRef.current.values()) {
@@ -1184,6 +1197,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     const syncHold = () => setHeld(isToastTimerHeld())
     window.addEventListener('corral.toastHoldChange', syncHold)
     return () => window.removeEventListener('corral.toastHoldChange', syncHold)
+  }, [])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+    const syncVis = () => setPageVisible(document.visibilityState !== 'hidden')
+    syncVis()
+    document.addEventListener('visibilitychange', syncVis)
+    return () => document.removeEventListener('visibilitychange', syncVis)
   }, [])
 
   useEffect(() => {
@@ -1245,6 +1266,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     offset: number
     left?: number
     availableH: number
+    stackW: number
+    narrow: boolean
   } | null>(null)
   useLayoutEffect(() => {
     if (!hasItems || typeof window === 'undefined' || typeof document === 'undefined') {
@@ -1288,7 +1311,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         const r = el.getBoundingClientRect()
         return r.width > 0 && r.height > 0 && r.bottom > vvTop && r.top < vvBottom
       }
-      const stackHalfWidth = (vw < 640 ? vw - 24 : Math.min(560, vw - 32)) / 2
+      const narrow = vw < 640
+      const measuredStackW = toastsRef.current ? Math.round(toastsRef.current.getBoundingClientRect().width) : 0
+      const stackW = measuredStackW > 0 ? measuredStackW : Math.round(narrow ? Math.max(0, vw - 24) : Math.min(560, Math.max(0, vw - 32)))
+      const stackHalfWidth = stackW / 2
       const clearTopObstructions = (baseBottom: number, centerX: number | undefined): { topBottom: number; extras: HTMLElement[] } => {
         let topBottom = baseBottom
         const extras: HTMLElement[] = []
@@ -1313,13 +1339,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         return { topBottom, extras }
       }
       const commitAnchor = (next: { place: 'top' | 'bottom'; offset: number; left?: number; availableH: number }) => {
+        const full = { ...next, stackW, narrow }
         setToastAnchor((prev) =>
-          prev?.place === next.place &&
-          prev.offset === next.offset &&
-          prev.left === next.left &&
-          prev.availableH === next.availableH
+          prev?.place === full.place &&
+          prev.offset === full.offset &&
+          prev.left === full.left &&
+          prev.availableH === full.availableH &&
+          prev.stackW === full.stackW &&
+          prev.narrow === full.narrow
             ? prev
-            : next,
+            : full,
         )
       }
       if (!inTermMode) {
@@ -1337,7 +1366,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         if (status) offset = Math.max(offset, Math.round(vh - status.getBoundingClientRect().top) + 12)
         const safeBottom = Math.min(Math.round(vvBottom) - 8, vh - offset)
         const availableH = Math.max(0, safeBottom - topLimit)
-        syncObserved([tabbar, status, deskBar, ...cleared.extras])
+        syncObserved([toastsRef.current, tabbar, status, deskBar, ...cleared.extras])
         commitAnchor({ place: 'bottom', offset, availableH })
         return
       }
@@ -1366,7 +1395,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
         const offset = cleared.topBottom + 8
         const availableH = Math.max(0, safeBottom - offset)
-        syncObserved([convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root'), dock, ...cleared.extras])
+        syncObserved([toastsRef.current, convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root'), dock, ...cleared.extras])
         commitAnchor({ place: 'top', offset, left: centerX, availableH })
         return
       }
@@ -1391,7 +1420,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
         const safeBottom = Math.min(Math.round(vvBottom) - 8, vh - bottomClear)
         const availableH = Math.max(0, safeBottom - safeTop)
-        syncObserved([phoneList, phoneList.closest('.term-root'), tabbar, ...topBars, ...cleared.extras])
+        syncObserved([toastsRef.current, phoneList, phoneList.closest('.term-root'), tabbar, ...topBars, ...cleared.extras])
         commitAnchor({ place: 'bottom', offset: bottomClear, availableH })
         return
       }
@@ -1413,7 +1442,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
         const offset = Math.max(Math.round(vvTop) + 12, cleared.topBottom + 8)
         const availableH = Math.max(0, safeBottom - offset)
-        syncObserved([termPane, termPane.closest('.term-root'), keybar, ...cleared.extras])
+        syncObserved([toastsRef.current, termPane, termPane.closest('.term-root'), keybar, ...cleared.extras])
         commitAnchor({ place: 'top', offset, availableH })
         return
       }
@@ -1427,13 +1456,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const safeTop = Math.max(Math.round(vvTop) + 8, cleared.topBottom + 8)
       const safeBottom = Math.min(Math.round(vvBottom) - 8, vh - bottomClear)
       const availableH = Math.max(0, safeBottom - safeTop)
-      syncObserved([status, tabbar, ...cleared.extras])
+      syncObserved([toastsRef.current, status, tabbar, ...cleared.extras])
       commitAnchor({ place: 'bottom', offset: bottomClear, availableH })
     }
     measure()
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') schedule()
+    }
     const vv = window.visualViewport
     window.addEventListener('resize', schedule)
     window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    document.addEventListener('visibilitychange', onVis)
     vv?.addEventListener('resize', schedule)
     vv?.addEventListener('scroll', schedule)
     const mo = new MutationObserver(schedule)
@@ -1442,6 +1475,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       cancelAnimationFrame(raf)
       window.removeEventListener('resize', schedule)
       window.removeEventListener('scroll', schedule, true)
+      document.removeEventListener('visibilitychange', onVis)
       vv?.removeEventListener('resize', schedule)
       vv?.removeEventListener('scroll', schedule)
       ro?.disconnect()
@@ -1460,9 +1494,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // clipping always happens before onShown fires.
   const awaitingAnchor = hasDom && hasItems && toastAnchor === null
   const availableH = toastAnchor?.availableH ?? Number.POSITIVE_INFINITY
+  const layoutWKey = toastAnchor ? `${toastAnchor.stackW}:${toastAnchor.narrow ? 1 : 0}` : ''
   const estimateItemH = (item: ToastItem): number => {
     const measured = itemHeightsRef.current.get(item.id)
-    if (measured && measured > 0) return measured
+    if (measured && measured.wKey === layoutWKey && measured.h > 0) return measured.h
     if (item.notice && (item.action || item.link)) return 96
     if (item.notice) return 76
     if (item.action || item.link) return 84
@@ -1482,6 +1517,22 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const visibleIdsKey = visible.map((x) => x.id).join(',')
   const allItemIdsKey = items.map((x) => x.id).join(',')
   const timersPaused = hovered || focused || held || isToastTimerHeld()
+  debugSnapRef.current = () => ({
+    itemIds: items.map((x) => x.id),
+    visibleIds: visible.map((x) => x.id),
+    visibleIdsKey,
+    shownIds: [...shownIdsRef.current],
+    settledVisibleIds: settledVisibleIdsRef.current,
+    heightTick,
+    awaitingAnchor,
+    availableH: Number.isFinite(availableH) ? availableH : null,
+    layoutWKey,
+    pageVisible,
+    focusedToastId,
+    timersPaused,
+    visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+    itemHeights: Object.fromEntries(itemHeightsRef.current.entries()),
+  })
 
   // Keep prevVisibleIdsRef aligned with the unclamped visible slots so temporary
   // keyboard height clamping does not evict or reshuffle visible items.
@@ -1498,8 +1549,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const h = Math.ceil(el.getBoundingClientRect().height)
       if (id > 0 && h > 0) {
         const prev = itemHeightsRef.current.get(id)
-        if (prev === undefined || Math.abs(prev - h) > 1) {
-          itemHeightsRef.current.set(id, h)
+        if (!prev || prev.wKey !== layoutWKey || Math.abs(prev.h - h) > 1) {
+          itemHeightsRef.current.set(id, { h, wKey: layoutWKey })
           changed = true
         }
       }
@@ -1511,7 +1562,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       heightOfList(fittedArrival) > availableH
     settledVisibleIdsRef.current = awaitingAnchor || needsReclip ? null : visibleIdsKey
     if (changed || needsReclip) setHeightTick((n) => n + 1)
-  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId])
+  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
 
   // Clear focused flag if the focused toast was dismissed/unmounted.
   useEffect(() => {
@@ -1523,13 +1574,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, [focused, visibleIdsKey])
 
-  // Start lifetime timers only when an item is actually rendered visible after
-  // clipping, fire onShown once on first settled visibility, and pause/resume
-  // remaining time on hover, focus, hold hook, or temporary height clamping.
+  // Start lifetime timers only when an item is actually rendered visible in a
+  // foreground tab after clipping, fire onShown once on first settled foreground
+  // visibility, and pause/resume remaining time on background tab, hover, focus,
+  // hold hook, or temporary height clamping.
   useEffect(() => {
     const activeItemIds = new Set(items.map((x) => x.id))
+    const hidden = !pageVisible || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
     const clippingPending = awaitingAnchor || settledVisibleIdsRef.current !== visibleIdsKey
-    const visibleIdSet = clippingPending ? new Set<number>() : new Set(visible.map((x) => x.id))
+    const canActivate = !clippingPending && !hidden
+    const visibleIdSet = canActivate ? new Set(visible.map((x) => x.id)) : new Set<number>()
     const timers = timerStateRef.current
 
     for (const [id, st] of [...timers.entries()]) {
@@ -1542,7 +1596,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       if (!activeItemIds.has(id)) shownIdsRef.current.delete(id)
     }
 
-    if (!clippingPending) {
+    if (canActivate) {
       for (const item of visible) {
         if (!shownIdsRef.current.has(item.id)) {
           shownIdsRef.current.add(item.id)
@@ -1577,7 +1631,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-  }, [allItemIdsKey, visibleIdsKey, timersPaused, awaitingAnchor, availableH, heightTick, drop])
+  }, [allItemIdsKey, visibleIdsKey, timersPaused, pageVisible, awaitingAnchor, availableH, heightTick, focusedToastId, layoutWKey, drop])
 
   const toastStyle: React.CSSProperties | undefined = toastAnchor
     ? toastAnchor.place === 'top'
