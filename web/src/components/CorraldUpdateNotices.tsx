@@ -26,7 +26,7 @@ import { formatList, t } from '../i18n'
 import { local } from '../storage'
 import { AppLink } from './AppLink'
 import { CorraldChangelogDialog, CorraldScopeAlert, formatScopeItem } from './CorraldDialogs'
-import { useToast } from './ui'
+import { onClearToasts, useToast } from './ui'
 
 const POLL_MS = 60_000
 
@@ -91,7 +91,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     })
   }, [])
 
-  useLayoutEffect(() => {
+  const resetNoticesState = useCallback((nextUserId: number | undefined) => {
     genRef.current++
     activeControllerRef.current?.abort()
     activeControllerRef.current = null
@@ -106,8 +106,20 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     setActiveScope(null)
     setBusyHostId(null)
     setBannerError(null)
-    setDismissedScopeMap(userId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
-  }, [userId])
+    setDismissedScopeMap(nextUserId ? parseDismissedScopeMap(local.get(CORRALD_SCOPE_DISMISSED_KEY)) : {})
+  }, [])
+
+  useLayoutEffect(() => {
+    resetNoticesState(userId)
+  }, [userId, resetNoticesState])
+
+  useLayoutEffect(
+    () =>
+      onClearToasts(() => {
+        resetNoticesState(undefined)
+      }),
+    [resetNoticesState],
+  )
 
   const check = useCallback(async (force = false): Promise<CorraldPendingScopeChange[] | null> => {
     const reqUser = latestUserIdRef.current

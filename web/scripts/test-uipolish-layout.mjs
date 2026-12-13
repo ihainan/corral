@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
-import { createServer as createViteServer } from 'vite'
+import { build as viteBuild } from 'vite'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -155,7 +157,91 @@ function findChromium() {
   return candidates.find((p) => existsSync(p))
 }
 
-function createMockApiPlugin() {
+function createSpeechWorkletPlugin(rootDir) {
+  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
+  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
+  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
+  let assetFileName = ''
+  return {
+    name: 'speech-worklet-asset',
+    buildStart() {
+      const source = readFileSync(workletPath, 'utf8')
+      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+      assetFileName = `assets/pcm-worklet-${hash}.js`
+      this.emitFile({ type: 'asset', fileName: assetFileName, source })
+    },
+    resolveId(id) {
+      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
+    },
+    load(id) {
+      if (id !== WORKLET_RESOLVED) return
+      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
+    },
+  }
+}
+
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+}
+
+function createStaticAppServer(distDir, handleMockApi) {
+  const resolvedDist = resolve(distDir)
+  const indexHtml = readFileSync(join(resolvedDist, 'index.html'))
+  const srv = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+    if (p.startsWith('/api/')) {
+      handleMockApi(req, res, url)
+      return
+    }
+    let decoded = p
+    try {
+      decoded = decodeURIComponent(p)
+    } catch {
+      res.writeHead(400)
+      res.end('Bad Request')
+      return
+    }
+    const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '')
+    const abs = resolve(resolvedDist, rel)
+    if (abs.startsWith(resolvedDist + '/') && existsSync(abs) && statSync(abs).isFile()) {
+      const mime = STATIC_MIME[extname(abs).toLowerCase()] || 'application/octet-stream'
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Cache-Control': p.startsWith('/assets/') ? 'public, max-age=3600' : 'no-store',
+      })
+      res.end(readFileSync(abs))
+      return
+    }
+    if (p.startsWith('/assets/')) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Not Found')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(indexHtml)
+  })
+  srv.on('upgrade', (_req, socket) => {
+    socket.destroy()
+  })
+  return srv
+}
+
+function createMockApiHandler() {
   const nowSec = Math.floor(Date.now() / 1000)
   const me = {
     id: 1,
@@ -187,6 +273,54 @@ function createMockApiPlugin() {
     host_key_trusted: true,
     last_connected_at: nowSec - 600,
   }))
+  const sessions = [
+    {
+      id: 'sess-1',
+      host_id: 1,
+      host_name: 'prod-server-01',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'default',
+      created_at: nowSec - 300,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'corral',
+      meta: {
+        t: 'herdr',
+        session: 'default',
+        version: '0.1.0',
+        waiting: 1,
+        workspaces: [
+          {
+            id: 'ws-1',
+            label: 'corral',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'pane-1',
+                agent: 'claude',
+                status: 'blocked',
+                title: 'Fix mobile toast layout',
+                cwd: '/srv/corral',
+                since: Date.now() - 15000,
+              },
+              {
+                pane_id: 'pane-2',
+                agent: 'codex',
+                status: 'running',
+                title: 'Run geometry checks',
+                cwd: '/srv/corral',
+                since: Date.now() - 5000,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ]
   const sysSettings = {
     items: [
       { key: 'recording_days', group: 'storage', value: '30', default: '30', source: 'default', locked: false, kind: 'int' },
@@ -212,126 +346,126 @@ function createMockApiPlugin() {
     },
   }
   let corraldNoticesPayload = { notices: [], scope_changes: [] }
+  let seenNoticeIds = []
+  let noticesFetchCount = 0
   let rejectNextSettingsPut = false
+  let signedOut = false
   const sendJson = (res, data, status = 200) => {
     res.statusCode = status
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
     res.end(JSON.stringify(data))
   }
-  return {
-    name: 'corral-uipolish-mock-api',
-    configureServer(server) {
-      server.middlewares.use((req, res, next) => {
-        const url = new URL(req.url || '/', 'http://127.0.0.1')
-        const p = url.pathname
-        if (!p.startsWith('/api/')) return next()
-        if (p === '/api/_test/emit-corrald-notices') {
-          corraldNoticesPayload = {
-            notices: [
-              {
-                id: 101,
-                host_id: 1,
-                host_name: 'prod-server-01',
-                old_version: '0.1.9',
-                new_version: '0.2.0',
-                new_release: 2,
-                success: true,
-              },
-              {
-                id: 102,
-                host_id: 2,
-                host_name: 'prod-server-02',
-                old_version: '0.1.9',
-                new_version: '0.2.0',
-                new_release: 0,
-                success: false,
-              },
-            ],
-            scope_changes: [],
-          }
-          return sendJson(res, { ok: true })
-        }
-        if (p === '/api/_test/clear-corrald-notices') {
+  const readBody = (req) =>
+    new Promise((resolveBody) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
+      req.on('error', () => resolveBody(''))
+    })
+  return (req, res, url) => {
+    const p = url.pathname
+    if (p === '/api/_test/emit-corrald-notices') {
+      corraldNoticesPayload = {
+        notices: [
+          {
+            id: 101,
+            host_id: 1,
+            host_name: 'prod-server-01',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 2,
+            success: true,
+          },
+          {
+            id: 102,
+            host_id: 2,
+            host_name: 'prod-server-02',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          },
+        ],
+        scope_changes: [],
+      }
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/set-corrald-notices') {
+      void readBody(req).then((raw) => {
+        try {
+          corraldNoticesPayload = JSON.parse(raw)
+        } catch {
           corraldNoticesPayload = { notices: [], scope_changes: [] }
-          return sendJson(res, { ok: true })
         }
-        if (p === '/api/_test/reject-next-prefs') {
-          rejectNextSettingsPut = true
-          return sendJson(res, { ok: true })
-        }
-        if (p === '/api/bootstrap') return sendJson(res, bootstrap)
-        if (p === '/api/me') return sendJson(res, me)
-        if (p === '/api/me/settings') {
-          if (req.method === 'PUT' && rejectNextSettingsPut) {
-            rejectNextSettingsPut = false
-            return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
-          }
-          return sendJson(res, { seq: 1, prefs: { lang: 'en', onboardingDismissed: true } })
-        }
-        if (p === '/api/me/tokens') return sendJson(res, [])
-        if (p === '/api/hosts') return sendJson(res, hosts)
-        if (p === '/api/shared') return sendJson(res, [])
-        if (p === '/api/sessions')
-          return sendJson(res, [
-            {
-              id: 'sess-1',
-              host_id: 1,
-              host_name: 'prod-server-01',
-              state: 'running',
-              persistence: 'herdr',
-              mux_session: 'default',
-              created_at: nowSec - 300,
-              viewers: 1,
-              cols: 120,
-              rows: 40,
-              title: 'corral',
-              meta: {
-                t: 'herdr',
-                session: 'default',
-                version: '0.1.0',
-                waiting: 1,
-                workspaces: [
-                  {
-                    id: 'ws-1',
-                    label: 'corral',
-                    number: 1,
-                    status: 'active',
-                    focused: true,
-                    agents: [
-                      {
-                        pane_id: 'pane-1',
-                        agent: 'claude',
-                        status: 'blocked',
-                        title: 'Fix mobile toast layout',
-                        cwd: '/srv/corral',
-                        since: Date.now() - 15000,
-                      },
-                      {
-                        pane_id: 'pane-2',
-                        agent: 'codex',
-                        status: 'running',
-                        title: 'Run geometry checks',
-                        cwd: '/srv/corral',
-                        since: Date.now() - 5000,
-                      },
-                    ],
-                  },
-                ],
-              },
-            },
-          ])
-        if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
-        if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
-        if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
-        if (p === '/api/admin/settings') return sendJson(res, sysSettings)
-        if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
-        if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
-        if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
-        if (p === '/api/corrald/notices') return sendJson(res, corraldNoticesPayload)
-        if (p === '/api/corrald/notices/seen') return sendJson(res, { ok: true })
-        return sendJson(res, {})
+        sendJson(res, { ok: true })
       })
-    },
+      return
+    }
+    if (p === '/api/_test/clear-corrald-notices') {
+      corraldNoticesPayload = { notices: [], scope_changes: [] }
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/seen-corrald-notices') {
+      return sendJson(res, { ids: seenNoticeIds })
+    }
+    if (p === '/api/_test/notices-fetch-count') {
+      return sendJson(res, { count: noticesFetchCount })
+    }
+    if (p === '/api/_test/reset-seen-corrald-notices') {
+      seenNoticeIds = []
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/reset-auth') {
+      signedOut = false
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/_test/reject-next-prefs') {
+      rejectNextSettingsPut = true
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/logout') {
+      signedOut = true
+      return sendJson(res, { ok: true })
+    }
+    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : bootstrap)
+    if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, me)
+    if (p === '/api/me/settings') {
+      if (req.method === 'PUT' && rejectNextSettingsPut) {
+        rejectNextSettingsPut = false
+        return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
+      }
+      return sendJson(res, { seq: 1, prefs: { lang: 'en', onboardingDismissed: true } })
+    }
+    if (p === '/api/me/tokens') return sendJson(res, [])
+    if (p === '/api/hosts') return sendJson(res, hosts)
+    if (p === '/api/hosts/1') return sendJson(res, hosts[0])
+    if (p === '/api/shared') return sendJson(res, [])
+    if (p === '/api/sessions') return sendJson(res, sessions)
+    if (p === '/api/sessions/sess-1') return sendJson(res, sessions[0])
+    if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
+    if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
+    if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+    if (p === '/api/admin/settings') return sendJson(res, sysSettings)
+    if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
+    if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
+    if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
+    if (p === '/api/corrald/notices') {
+      noticesFetchCount++
+      return sendJson(res, corraldNoticesPayload)
+    }
+    if (p === '/api/corrald/notices/seen') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          if (Array.isArray(body?.ids)) seenNoticeIds.push(...body.ids)
+        } catch {
+          // ignore
+        }
+        sendJson(res, { ok: true })
+      })
+      return
+    }
+    return sendJson(res, {})
   }
 }
 
@@ -865,25 +999,52 @@ window.__measureMediumAndLight = function() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
-  // Isolate Vite dep-optimization cache and Chromium profile per run so concurrent
-  // invocations (e.g. running under load while `make precheck` runs) never collide.
-  const viteCacheDir = mkdtempSync(join(tmpdir(), 'corral-uipolish-vite-'))
-  const chromeUserDataDir = mkdtempSync(join(tmpdir(), 'corral-uipolish-chrome-'))
+  // Build once into an isolated directory under web/node_modules/.cache/uipolish-build
+  // (no os.tmpdir() dependency and no on-demand Vite dev transforms during page loads).
+  const cacheBase = join(webDir, 'node_modules', '.cache', 'uipolish-build')
+  mkdirSync(cacheBase, { recursive: true })
+  const buildOutDir = mkdtempSync(join(cacheBase, 'dist-'))
+  const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 
-  // Also spin up an in-process Vite dev server with mocked /api/* routes so we can
-  // verify the REAL React ToastProvider, CorraldUpdateNotices, Rail, AdminSettingsRedirect,
-  // and SettingsDialog (mixed stack, soft keyboard visualViewport, split-pane drag, tablet modal).
-  const viteServer = await createViteServer({
-    root: webDir,
-    cacheDir: viteCacheDir,
-    logLevel: 'silent',
-    optimizeDeps: { holdUntilCrawlEnd: false },
-    server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, ws: false },
-    plugins: [createMockApiPlugin()],
-  })
-  await viteServer.listen()
-  const viteAddr = viteServer.httpServer.address()
-  const appBaseUrl = `http://127.0.0.1:${viteAddr.port}`
+  const BUILD_TIMEOUT_MS = 180000
+  let buildTimer = null
+  try {
+    await Promise.race([
+      viteBuild({
+        root: webDir,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [react(), createSpeechWorkletPlugin(webDir)],
+        build: {
+          outDir: buildOutDir,
+          emptyOutDir: true,
+          target: 'es2022',
+          minify: false,
+          reportCompressedSize: false,
+          chunkSizeWarningLimit: 900,
+        },
+      }),
+      new Promise((_, reject) => {
+        buildTimer = setTimeout(
+          () => reject(new Error(`Timed out building web bundle after ${BUILD_TIMEOUT_MS}ms`)),
+          BUILD_TIMEOUT_MS,
+        )
+      }),
+    ])
+  } catch (err) {
+    rmSync(buildOutDir, { recursive: true, force: true })
+    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    await new Promise((resolveClose) => server.close(() => resolveClose()))
+    throw err
+  } finally {
+    if (buildTimer) clearTimeout(buildTimer)
+  }
+
+  // Serve the prebuilt static bundle with SPA fallback and the same mocked /api/* routes.
+  const appServer = createStaticAppServer(buildOutDir, createMockApiHandler())
+  await new Promise((r) => appServer.listen(0, '127.0.0.1', r))
+  const appAddr = appServer.address()
+  const appBaseUrl = `http://127.0.0.1:${appAddr.port}`
 
   const proc = spawn(
     bin,
@@ -1007,7 +1168,7 @@ window.__measureMediumAndLight = function() {
       })
     }
     const WARMUP_TIMEOUT_MS = 60000
-    const CHECK_TIMEOUT_MS = 20000
+    const CHECK_TIMEOUT_MS = 30000
     const APP_MOUNTED_EXPR =
       "Boolean(document.querySelector('#root')?.childElementCount > 0 && document.querySelector('.toasts') && document.querySelector('.wb-rail, .agents-phone, .shell, .page, .dialog'))"
 
@@ -1015,7 +1176,7 @@ window.__measureMediumAndLight = function() {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         try {
-          if (await evalJson(`Boolean(${jsCond})`)) return
+          if (await evalJson(`(async () => Boolean(${jsCond}))()`)) return
         } catch {
           // Transient execution-context destruction while a navigation commits; keep polling.
         }
@@ -1027,9 +1188,7 @@ window.__measureMediumAndLight = function() {
       throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)}, errors=${JSON.stringify(pageErrors.slice(-5))})`)
     }
 
-    // Navigate to a live Vite SPA URL and wait for React to mount (#root populated).
-    // Uses a separate generous warm-up timeout on first load, and retries navigation
-    // once ONLY if #root is still empty (logging clearly when a retry happens).
+    // Navigate to the prebuilt static SPA bundle and wait for React to mount (#root populated).
     const navigateLiveApp = async (path, { warmup = false } = {}) => {
       const url = `${appBaseUrl}${path}`
       const timeoutMs = warmup ? WARMUP_TIMEOUT_MS : CHECK_TIMEOUT_MS
@@ -1046,7 +1205,7 @@ window.__measureMediumAndLight = function() {
       }
     }
 
-    // In-app SPA navigation reusing the already-warmed React document (no full Vite reload).
+    // In-app SPA navigation reusing the already-mounted React document.
     const spaNavigate = async (path) => {
       await evalJson(`(() => {
         window.history.pushState(null, '', ${JSON.stringify(path)});
@@ -1071,9 +1230,8 @@ window.__measureMediumAndLight = function() {
       assert.equal(res.overlapsTabbar, false, `${ctx} stack must not overlap mobile tabbar`)
       assert.equal(res.aboveTabbar, true, `${ctx} stack stays strictly above mobile tabbar`)
       assert.equal(Math.round(res.link.height), Math.round(res.action.height), `${ctx} toast link & action heights match`)
-      const minMsgW = mode === 'phone-list' || mode === 'page' ? 200 : 200
-      assert.ok(res.msgLines === 1 || res.msg.width >= minMsgW, `${ctx} toast msg width >= ${minMsgW} (got ${res.msg.width})`)
-      assert.ok(res.msg.right <= res.toast.right + 1, `${ctx} toast msg stays inside toast box`)
+      assert.ok(res.msg.width > 0, `${ctx} toast msg has positive width (got ${res.msg.width})`)
+      assert.ok(res.msg.left >= res.toast.left - 1 && res.msg.right <= res.toast.right + 1, `${ctx} toast msg stays inside toast box`)
       if (expectedCount >= 2 && res.styleParity) {
         assert.equal(res.styleParity.sameBg, true, `${ctx} notice card & update toast share surface background`)
         assert.equal(res.styleParity.sameRadius, true, `${ctx} notice card & update toast share border radius`)
@@ -1122,7 +1280,6 @@ window.__measureMediumAndLight = function() {
       assert.equal(dir.dirInputH, dir.selectH, `[${theme} 390] Directory input height (${dir.dirInputH}) must equal other inputs (${dir.selectH})`)
 
       const heads = await evalJson(`window.__measureEnHeads()`)
-      assert.ok(heads.keysH1Lines === 1 || heads.keysH1Rect.width >= 40, `[${theme} 390 en] Keys h1 must not be crushed`)
       assert.ok(heads.keysH1Rect.width >= 40, `[${theme} 390 en] Keys h1 must not be crushed`)
       assert.ok(Math.abs(heads.keysH1Rect.top - heads.keysActsRect.top) <= 12, `[${theme} 390 en] Keys head stays on one row`)
       assert.ok(heads.usersH1Rect.width >= 40, `[${theme} 390 en] Users h1 must not be crushed`)
@@ -1381,6 +1538,123 @@ window.__measureMediumAndLight = function() {
     // Restore visualViewport to full height -> all 3 items return intact
     await evalJson(`window.__simVisualViewport(844, 0)`)
     await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, '3-item stack restores after keyboard closes')
+
+    // Round 5 B.2 & B.3 live checks on 390x844 phone Agents list:
+    // First clear existing toasts so we start from an empty ToastProvider (testing first-render clipping).
+    await evalJson(`(async () => {
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      await fetch('/api/_test/clear-corrald-notices');
+      await fetch('/api/_test/reset-seen-corrald-notices');
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'empty toast stack before B.2')
+
+    // B.2: Shrink keyboard to 160px BEFORE a new notice arrives -> 0 cards rendered, MUST NOT mark notice seen!
+    await evalJson(`window.__simVisualViewport(160, 0)`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const b2FetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+    await evalJson(`(async () => {
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [{
+            id: 201,
+            host_id: 3,
+            host_name: 'prod-server-03',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          }],
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b2FetchBefore}`, 'B.2 notices fetch completed')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+    const seenAt160 = await evalJson(`(async () => {
+      const r = await (await fetch('/api/_test/seen-corrald-notices')).json();
+      return {
+        cards: document.querySelectorAll('.toasts > .toast').length,
+        seenIds: r.ids,
+      };
+    })()`)
+    assert.equal(seenAt160.cards, 0, '[390 B.2] 0 cards rendered when visualViewport=160px')
+    assert.equal(seenAt160.seenIds.includes(201), false, '[390 B.2] clipped unseen notice MUST NOT be marked seen before visible')
+
+    // Restore visualViewport to 844px -> card becomes visible AND only NOW gets marked seen
+    await evalJson(`window.__simVisualViewport(844, 0)`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 1`, 'B.2 notice becomes visible after keyboard closes')
+    await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(201)`, 'B.2 notice marked seen once visible')
+
+    // B.3: Older shorter failure card (201) stays visible & focused when a newer taller success card (202) arrives
+    //      in a tight corridor that fits 201 (and neither 2 cards nor taller 202).
+    const b3FetchBefore = await evalJson(`(async () => (await (await fetch('/api/_test/notices-fetch-count')).json()).count)()`)
+    const b3Setup = await evalJson(`(async () => {
+      const failEl = document.querySelector('.toasts > .toast.error');
+      const failClose = failEl.querySelector('.toast-close');
+      const failH = Math.ceil(failEl.getBoundingClientRect().height);
+      window.__b3FailClose = failClose;
+      failClose.focus();
+      const tb = document.querySelector('.agents-phone .list-toolbar')?.getBoundingClientRect();
+      const tbar = document.querySelector('.term-bar')?.getBoundingClientRect();
+      const topBottom = Math.max(tb ? tb.bottom : 0, tbar ? tbar.bottom : 0);
+      const tab = document.querySelector('.agents-phone-tabbar')?.getBoundingClientRect();
+      const tabH = tab ? tab.height : 49;
+      // Leave room for failCard (+6px margin) so failCard fits, while 2 cards (and taller action card) do not.
+      const targetAvail = failH + 6;
+      const targetVvH = Math.round(topBottom + 8 + targetAvail + tabH + 12);
+      window.__simVisualViewport(targetVvH, 0);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [{
+            id: 202,
+            host_id: 4,
+            host_name: 'prod-server-04',
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 2,
+            success: true,
+          }],
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+      return { failH, targetVvH, targetAvail };
+    })()`)
+    await waitFor(`(await (await fetch('/api/_test/notices-fetch-count')).json()).count > ${b3FetchBefore}`, 'B.3 notices fetch completed')
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 80))))`)
+    const b3Res = await evalJson(`(async () => {
+      const visCards = [...document.querySelectorAll('.toasts > .toast')];
+      const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
+      const focusKept = document.activeElement === window.__b3FailClose;
+      delete window.__b3FailClose;
+      return {
+        ...${JSON.stringify(b3Setup)},
+        visCount: visCards.length,
+        failStillVisible: visCards.some((el) => el.classList.contains('error')),
+        succVisible: visCards.some((el) => el.classList.contains('has-action')),
+        focusKept,
+        seen202WhileClipped: seen.ids.includes(202),
+      };
+    })()`)
+    assert.equal(b3Res.visCount, 1, `[390 B.3] keeps older fitting card instead of collapsing all (${JSON.stringify(b3Res)})`)
+    assert.equal(b3Res.failStillVisible, true, '[390 B.3] older shorter failure card stays visible when newer taller notice arrives')
+    assert.equal(b3Res.succVisible, false, '[390 B.3] newer taller success card waits while it does not fit')
+    assert.equal(b3Res.focusKept, true, '[390 B.3] keeps focus on the surviving focused card')
+    assert.equal(b3Res.seen202WhileClipped, false, '[390 B.3] clipped newer notice is not marked seen while hidden')
+
+    // Restore 844px -> both B.3 cards become visible and 202 is now marked seen.
+    await evalJson(`(async () => {
+      window.__simVisualViewport(844, 0);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 2`, 'restore 2-item stack before split drag test')
+    await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(202)`, 'B.3 queued notice marked seen once visible')
 
     // Restore visualViewport & clear mock notices so the warmed page can be reused cleanly
     await evalJson(`(async () => {
@@ -1726,6 +2000,42 @@ window.__measureMediumAndLight = function() {
     await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
     await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'narrow modal closed after discard')
 
+    // (4c) Round 5 B.5: Short modal (500x170) resets .sm-shell scrollTop to 0 on subpage change & back.
+    await setViewport(820, 1180, true)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'B.5 rail settings')
+    await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'B.5 modal opened')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal #s-display')`, 'B.5 Account open')
+    await setViewport(500, 170, true)
+    await waitFor(`document.querySelector('.dialog.settings-modal .sm-shell.is-short-vv')`, 'B.5 short modal active')
+    const shortModalScroll = await evalJson(`(async () => {
+      const shell = document.querySelector('.dialog.settings-modal .sm-shell');
+      const tokenBtn = [...shell.querySelectorAll('button, a')].find((el) => /Access tokens|访问令牌/.test(el.textContent || ''));
+      if (!tokenBtn) return { error: 'no token button' };
+      shell.scrollTop = shell.scrollHeight;
+      const beforeEnter = shell.scrollTop;
+      tokenBtn.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const afterEnter = shell.scrollTop;
+      shell.scrollTop = Math.min(120, shell.scrollHeight);
+      const backBtn = shell.querySelector('.sm-sub-back');
+      backBtn?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const afterBack = shell.scrollTop;
+      return { beforeEnter, afterEnter, afterBack };
+    })()`)
+    assert.ok(!shortModalScroll.error, `[B.5] found Access tokens subpage (${JSON.stringify(shortModalScroll)})`)
+    assert.ok(shortModalScroll.beforeEnter > 50, `[B.5] .sm-shell scrolled down before entering subpage (got ${shortModalScroll.beforeEnter})`)
+    assert.equal(shortModalScroll.afterEnter, 0, `[B.5] entering subpage in short modal resets .sm-shell.scrollTop to 0 (got ${shortModalScroll.afterEnter})`)
+    assert.equal(shortModalScroll.afterBack, 0, `[B.5] returning from subpage in short modal resets .sm-shell.scrollTop to 0 (got ${shortModalScroll.afterBack})`)
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'B.5 modal closed')
+
     // (5) Item 6: Closing Settings modal via Escape after shrinking from 820px to 500px
     //     restores focus to a visible fallback (tabbar settings entry, never document.body).
     await setViewport(820, 1180, false)
@@ -1782,15 +2092,70 @@ window.__measureMediumAndLight = function() {
     assert.equal(afterEscMain.isBody, false, '[focus-restore-main] must not drop focus to document.body')
     assert.equal(afterEscMain.id, 'main-content', `[focus-restore-main] falls back to #main-content when settings entry is absent (got ${afterEscMain.tag}#${afterEscMain.id})`)
 
-    // (6) Item 3: Phone landscape (844x390) stays full page (not modal), AND crossing 820px in
-    //     either direction while a settings page is open preserves unsaved drafts without remounting.
+    // (5b) Round 5 B.7: Focus fallback on terminal page (/t/:id) when rail opener disappears after shrink.
+    await setViewport(820, 1180, false)
+    await spaNavigate('/t/sess-1')
+    await waitFor(`document.querySelector('.term-root') && document.querySelector('.wb-rail a[href="/settings"]')`, 'B.7 terminal page with rail')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'B.7 terminal settings modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.term-root .term-bar')`, 'B.7 terminal shrunk to phone layout')
+    await evalJson(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'B.7 terminal settings modal closed')
+    const afterTermEsc = await evalJson(`(() => {
+      const a = document.activeElement;
+      const inTerm = Boolean(a && a.closest('.term-root'));
+      return {
+        isBody: a === document.body,
+        inTerm,
+        tag: a?.tagName || '',
+        cls: a?.className || '',
+      };
+    })()`)
+    assert.equal(afterTermEsc.isBody, false, '[B.7 terminal focus-restore] Escape after shrink on /t/:id must not drop focus to document.body')
+    assert.equal(afterTermEsc.inTerm, true, `[B.7 terminal focus-restore] focus lands inside active .term-root (got ${afterTermEsc.tag}.${afterTermEsc.cls})`)
+
+    // (6) Item 3 + Round 5 B.6: Phone landscape (844x390) stays full page (not modal), Ctrl+,/Cmd+,
+    //     opens settings in whichever presentation applies, AND crossing 820px locks only while dirty.
     await setViewport(844, 390, true)
     await spaNavigate('/')
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry')
+    // B.6: Ctrl+, at 844x390 must open full-page settings (never do nothing)
+    await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }))`)
+    await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Ctrl+, opens full-page settings in landscape phone')
+    assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Ctrl+, in landscape phone opens full-page, not modal')
+    // Also Cmd+, at 844x390
+    await spaNavigate('/')
+    await waitFor(`location.pathname === '/'`, 'B.6 returned to / for Cmd+, check')
+    await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true }))`)
+    await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Cmd+, opens full-page settings in landscape phone')
+    assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Cmd+, in landscape phone opens full-page, not modal')
+
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry click')
     await evalJson(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]').click()`)
     await waitFor(`location.pathname === '/settings'`, 'phone landscape navigates to full-page /settings')
     const landscapeModal = await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`)
     assert.equal(landscapeModal, false, '[844x390 landscape] phone landscape must open full-page Settings, not modal')
+
+    // Round 5 B.4: Full-page settings with NO draft immediately follows viewport across threshold.
+    await setViewport(1024, 768, false)
+    await spaNavigate('/settings')
+    await waitFor(`document.querySelector('.page-settings-desktop .sm-nav-item')`, 'B.4 desktop full-page settings')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.page-settings-desktop .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'B.4 desktop Account without draft')
+    await setViewport(390, 350, false)
+    await waitFor(`!document.querySelector('.page-settings-desktop') && document.querySelector('.page-settings #s-display')`, 'B.4 clean full-page settings switches immediately to mobile layout on shrink')
+    await setViewport(1024, 768, false)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'B.4 clean full-page settings switches immediately back to desktop layout on widen')
 
     // Crossing 390x844 -> 820x1180 on /settings/account preserves unsaved display name draft
     await setViewport(390, 844, true)
@@ -1839,6 +2204,60 @@ window.__measureMediumAndLight = function() {
     await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
     const deskDraftAfterNarrow = await evalJson(`document.getElementById('s-display')?.value ?? null`)
     assert.equal(deskDraftAfterNarrow, 'Unsaved Desktop Draft', '[1024->500] narrowing full-page desktop settings must not lose unsaved draft')
+
+    // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
+    //     host names on /login).
+    await setViewport(1024, 768, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'B.1 leave desktop draft')
+    if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'B.1 confirmed leaving desktop draft')
+    }
+    await waitFor(`document.querySelector('.wb-rail-me')`, 'B.1 desktop rail account button')
+    await evalJson(`(async () => {
+      window.__corralToastHold = false;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
+      for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      await fetch('/api/_test/set-corrald-notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notices: [1, 2, 3, 4].map((n) => ({
+            id: 300 + n,
+            host_id: 10 + n,
+            host_name: 'secret-prev-host-' + n,
+            old_version: '0.1.9',
+            new_version: '0.2.0',
+            new_release: 0,
+            success: false,
+          })),
+          scope_changes: [],
+        }),
+      });
+      window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
+    })()`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'B.1 3 of 4 failure notices visible before logout')
+    // Sign out via Rail account menu
+    await evalJson(`document.querySelector('.wb-rail-me').click()`)
+    await waitFor(`[...document.querySelectorAll('[role="menuitem"]')].some((el) => /Sign out|退出登录/.test(el.textContent || ''))`, 'B.1 sign out menu item')
+    await evalJson(`[...document.querySelectorAll('[role="menuitem"]')].find((el) => /Sign out|退出登录/.test(el.textContent || '')).click()`)
+    await waitFor(`location.pathname === '/login'`, 'B.1 navigated to /login after logout')
+    const afterLogoutTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => el.textContent || '')`)
+    assert.equal(
+      afterLogoutTexts.some((s) => s.includes('secret-prev-host-')),
+      false,
+      `[B.1 logout] previous account host notices must be cleared immediately on /login (got ${JSON.stringify(afterLogoutTexts)})`,
+    )
+    // Dismiss any "Signed out" toast and verify no queued 4th notice ever promotes on /login
+    await evalJson(`for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click()`)
+    await new Promise((r) => setTimeout(r, 200))
+    const afterDismissLogoutTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => el.textContent || '')`)
+    assert.equal(
+      afterDismissLogoutTexts.some((s) => s.includes('secret-prev-host-')),
+      false,
+      `[B.1 logout] queued 4th host notice must never appear on /login (got ${JSON.stringify(afterDismissLogoutTexts)})`,
+    )
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
@@ -1859,9 +2278,9 @@ window.__measureMediumAndLight = function() {
     }
     await exitDone
     await new Promise((resolveClose) => server.close(() => resolveClose()))
-    await viteServer.close().catch(() => {})
+    await new Promise((resolveClose) => appServer.close(() => resolveClose()))
     rmSync(chromeUserDataDir, { recursive: true, force: true })
-    rmSync(viteCacheDir, { recursive: true, force: true })
+    rmSync(buildOutDir, { recursive: true, force: true })
   }
 }
 

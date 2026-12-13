@@ -183,6 +183,17 @@ const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (min-height: 600px)'
 export function isDesktopSettings(): boolean {
   return window.matchMedia(DESKTOP_SETTINGS_MQ).matches
 }
+function useDesktopSettings(): boolean {
+  const [matches, setMatches] = useState(isDesktopSettings)
+  useEffect(() => {
+    const mq = window.matchMedia(DESKTOP_SETTINGS_MQ)
+    const sync = () => setMatches(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+  return matches
+}
 export interface OpenSettingsOptions {
   via?: string
 }
@@ -2982,6 +2993,11 @@ function SettingsWorkbench({
     if (f) setFocusItemId(f)
   }, [modal, path])
 
+  const resetScrollTop = useCallback(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+    if (shellRef.current) shellRef.current.scrollTop = 0
+  }, [])
+
   useEffect(() => {
     if (!modal || !initialCat) return
     const nextNonce = targetNonce ?? 0
@@ -2999,14 +3015,14 @@ function SettingsWorkbench({
       setModalSub(safeSub)
       setQuery('')
       setFocusItemId(initialFocusItem ?? null)
-      bodyRef.current?.scrollTo({ top: 0 })
+      resetScrollTop()
     }
     if (hasDirtyRef.current) {
       setLeaveAction(() => applyTarget)
     } else {
       applyTarget()
     }
-  }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin])
+  }, [modal, initialCat, initialSub, initialFocusItem, targetNonce, isAdmin, resetScrollTop])
 
   useEffect(() => {
     if (!modal || !onClose || !closeRequestNonce || closeRequestNonce === handledCloseNonce.current) return
@@ -3099,7 +3115,7 @@ function SettingsWorkbench({
     } else {
       navigate(buildSettingsPath(id, nextSub), false, null, true)
     }
-    bodyRef.current?.scrollTo({ top: 0 })
+    resetScrollTop()
   }
 
   const guardNavigation = (run: () => void) => {
@@ -3218,6 +3234,16 @@ function SettingsWorkbench({
     if (!modal || !shortViewport) return
     scrollFocusedFieldIntoView()
   }, [modal, shortViewport, scrollFocusedFieldIntoView])
+
+  const prevViewRef = useRef<string | null>(null)
+  const activeSubId = activeSubDef?.id ?? null
+  useLayoutEffect(() => {
+    const viewKey = `${activeCat}:${activeSubId ?? ''}`
+    if (prevViewRef.current !== null && prevViewRef.current !== viewKey) {
+      resetScrollTop()
+    }
+    prevViewRef.current = viewKey
+  }, [activeCat, activeSubId, resetScrollTop])
 
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
@@ -3544,10 +3570,12 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 }
 
 export function SettingsPage() {
-  // Keep the initial presentation mode until the user leaves settings so
-  // resizing or rotating across the desktop threshold never remounts forms
-  // and drops unsaved drafts.
-  const [desktop] = useState(isDesktopSettings)
+  // Follow the live viewport presentation immediately when there is no unsaved
+  // draft; lock the current presentation while a draft is dirty so resizing or
+  // rotating across the threshold never remounts forms and drops edits.
+  const liveDesktop = useDesktopSettings()
+  const [desktop, setDesktop] = useState(liveDesktop)
+  const [workbenchDirty, setWorkbenchDirty] = useState(false)
   const path = usePath()
   const { me, setMe, boot } = useSession()
   const toast = useToast()
@@ -3569,6 +3597,12 @@ export function SettingsPage() {
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
   const hasDirtyRef = useRef(hasDirty)
   hasDirtyRef.current = hasDirty
+  const anyDirty = desktop ? workbenchDirty : hasDirty
+  useEffect(() => {
+    if (!anyDirty && desktop !== liveDesktop) {
+      setDesktop(liveDesktop)
+    }
+  }, [anyDirty, desktop, liveDesktop])
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
 
@@ -3655,7 +3689,7 @@ export function SettingsPage() {
   if (desktop) {
     return (
       <main className="page page-settings-desktop">
-        <SettingsWorkbench />
+        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
       </main>
     )
   }

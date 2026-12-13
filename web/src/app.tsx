@@ -13,7 +13,7 @@ import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
-import { BackButton, BrandMark, Confirm, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink } from './components/AppLink'
@@ -77,6 +77,7 @@ export function App() {
     if (nextId !== prevId) {
       bumpAuthGen(!booted.current)
       if (prevId !== null) {
+        clearAllToasts()
         void clearUserStorage(prevId)
         clearPlainHintMemory()
       }
@@ -88,6 +89,8 @@ export function App() {
       } catch {
         /* ignore */
       }
+    } else if (prevId !== null && (m?.must_change_password || m?.mfa_required)) {
+      clearAllToasts()
     }
     meRef.current = m
     setMeState(m)
@@ -296,12 +299,11 @@ function SettingsModalHost() {
     }
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
-        if (!openRef.current && !isDesktopSettings()) return
         if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
         e.preventDefault()
         if (openRef.current) {
           setCloseReqNonce((n) => n + 1)
-        } else {
+        } else if (isDesktopSettings()) {
           setOpenTarget((prev) => ({
             cat: defaultCatForPath(),
             sub: null,
@@ -309,6 +311,14 @@ function SettingsModalHost() {
             via: undefined,
             nonce: (prev?.nonce ?? 0) + 1,
           }))
+        } else {
+          const cat =
+            pathRef.current === '/agents'
+              ? 'chat'
+              : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
+                ? 'terminal'
+                : undefined
+          navigate(cat ? buildSettingsPath(cat, null) : '/settings')
         }
       }
     }
@@ -464,6 +474,7 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
   freezePrefs(false)
   clearPlainHintMemory()
   const storageCleared = clearUserStorage(prevUid)
+  clearAllToasts()
   setStorageUser(null)
   setMe(null)
   // (A login single sign-on made: signed out at the provider too, where so set; back to /login after.)

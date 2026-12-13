@@ -211,7 +211,7 @@ const harness = createReactHarness()
 globalThis.__stReact = harness.React
 globalThis.__stI18n = { t }
 
-const { ToastProvider } = await import(toDataUrl(transformedUi, true))
+const { ToastProvider, clearAllToasts, clipToastsToHeight } = await import(toDataUrl(transformedUi, true))
 
 const origSetTimeout = globalThis.setTimeout
 const origClearTimeout = globalThis.clearTimeout
@@ -518,7 +518,79 @@ try {
   findAll(toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0].props.onClick()
   assert.equal(renderToasts().length, 0)
 
-  // 7. UpdateNotice & CorraldUpdateNotices wiring & CSS contracts.
+  // 7. Round 5 (B.1 & B.3): Logout clears queue & clipping keeps fitting older items + focus.
+  assert.equal(typeof toast.clear, 'function', 'toast.clear() must be exposed on ToastFn')
+  assert.equal(typeof clearAllToasts, 'function', 'clearAllToasts() must be exported from ui.tsx')
+  assert.equal(typeof clipToastsToHeight, 'function', 'clipToastsToHeight() must be exported from ui.tsx')
+
+  // B.1: 4 failure notices queued -> clearAllToasts() wipes visible + queued notices and timers.
+  const preLogoutShown = []
+  for (let i = 1; i <= 4; i++) {
+    toast.notice({
+      title: `prev-acct-host-${i} update failed`,
+      body: '0.1.9 -> 0.2.0',
+      error: true,
+      onShown: () => preLogoutShown.push(i),
+    })
+  }
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3, 'first 3 pre-logout notices visible')
+  assert.deepEqual(preLogoutShown, [1, 2, 3])
+  clearAllToasts()
+  toast('Signed out')
+  toasts = renderToasts()
+  assert.equal(toasts.length, 1, 'only Signed out toast remains after logout clear')
+  assert.ok(textOf(toasts[0]).includes('Signed out'))
+  clock.advance(15000)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 0, 'queued 4th notice from previous account must NEVER appear after logout')
+  assert.deepEqual(preLogoutShown, [1, 2, 3], 'queued 4th notice must never fire onShown after logout')
+
+  // B.3: clipToastsToHeight keeps older fitting items when a newer taller item does not fit.
+  const mkItem = (id, h) => ({ id, text: `item-${id}`, durationMs: 6000, _h: h })
+  const getH = (it) => it._h
+  {
+    // Older 86px failure card + newer 102px success card in 94px corridor -> keep older 86px card!
+    const fail = mkItem(1, 86)
+    const succ = mkItem(2, 102)
+    const clipped = clipToastsToHeight([fail, succ], 2, 94, getH)
+    assert.deepEqual(clipped.fitted.map((x) => x.id), [1], 'older fitting card stays visible when newer taller card does not fit')
+    assert.equal(clipped.collapsedAllCount, 0, 'must never collapse all into chip when at least one card fits')
+    assert.equal(clipped.overflowPillCount, 0, 'overflow pill omitted when pill does not fit alongside card')
+
+    // With room for card (86) + gap (8) + pill (30) = 124 <= 128 while newer item (136) still doesn't fit -> show card AND +1 chip.
+    const clippedWithPill = clipToastsToHeight([fail, mkItem(2, 136)], 2, 128, getH)
+    assert.deepEqual(clippedWithPill.fitted.map((x) => x.id), [1])
+    assert.equal(clippedWithPill.overflowPillCount, 1, 'shows +1 chip when space allows alongside fitting card')
+
+    // Show as many items as fit (2x 48px = 104px beats 1x 100px in 104px).
+    const a = mkItem(10, 48)
+    const b = mkItem(11, 48)
+    const c = mkItem(12, 100)
+    const twoFit = clipToastsToHeight([a, b, c], 3, 104, getH)
+    assert.deepEqual(twoFit.fitted.map((x) => x.id), [10, 11], 'shows as many items as fit')
+
+    // Newest-first tie-break among equal-count fitting subsets.
+    const x1 = mkItem(21, 60)
+    const x2 = mkItem(22, 60)
+    const x3 = mkItem(23, 60)
+    const newestTwo = clipToastsToHeight([x1, x2, x3], 3, 130, getH)
+    assert.deepEqual(newestTwo.fitted.map((x) => x.id), [22, 23], 'newest-first among subsets of max size')
+
+    // Keep focused item when it fits.
+    const keepFocus = clipToastsToHeight([x1, x2, x3], 3, 130, getH, 21)
+    assert.deepEqual(keepFocus.fitted.map((x) => x.id), [21, 23], 'keeps focused item when choosing fitting subset')
+
+    // Nothing fits -> collapses into chip if >= 30px, or empty if < 30px.
+    const noneFit = clipToastsToHeight([mkItem(31, 102), mkItem(32, 110)], 2, 94, getH)
+    assert.deepEqual(noneFit.fitted, [])
+    assert.equal(noneFit.collapsedAllCount, 2)
+    const tooSmall = clipToastsToHeight([mkItem(31, 102)], 1, 20, getH)
+    assert.deepEqual(tooSmall.fitted, [])
+    assert.equal(tooSmall.collapsedAllCount, 0)
+  }
+
+  // 8. UpdateNotice & CorraldUpdateNotices wiring & CSS contracts.
   const appSrc = readRel('../src/app.tsx')
   assert.match(
     appSrc,

@@ -45,12 +45,14 @@ function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   if (!el || !el.isConnected) return false
   if ((el as HTMLButtonElement).disabled) return false
   if (typeof el.closest === 'function' && el.closest('[inert], .inactive, [hidden]')) return false
+  const boxEl = el.classList?.contains('xterm-helper-textarea') ? el.closest<HTMLElement>('.xterm') : el
+  if (!boxEl || !boxEl.isConnected) return false
   if (typeof getComputedStyle === 'function') {
-    const cs = getComputedStyle(el)
+    const cs = getComputedStyle(boxEl)
     if (cs.display === 'none' || cs.visibility === 'hidden') return false
   }
-  if (typeof el.getBoundingClientRect === 'function') {
-    const r = el.getBoundingClientRect()
+  if (typeof boxEl.getBoundingClientRect === 'function') {
+    const r = boxEl.getBoundingClientRect()
     if (r.width <= 0 || r.height <= 0) return false
   }
   return true
@@ -71,7 +73,12 @@ export function restoreFocus(
   }
   const tryFocus = (el: HTMLElement | null): boolean => {
     if (!isFocusableVisible(el)) return false
-    el.focus?.()
+    if (root && root.contains(el)) return false
+    if (el.classList?.contains('xterm-helper-textarea')) {
+      el.focus?.({ preventScroll: true })
+    } else {
+      el.focus?.()
+    }
     return document.activeElement === el
   }
   if (tryFocus(prev)) return
@@ -80,9 +87,34 @@ export function restoreFocus(
   const main =
     (document.getElementById?.('main-content') as HTMLElement | null) ??
     (document.querySelector?.('main') as HTMLElement | null)
-  if (main && main.isConnected && (!root || !root.contains(main))) {
+  if (
+    main &&
+    main.isConnected &&
+    (!root || !root.contains(main)) &&
+    !(typeof main.closest === 'function' && main.closest('[inert], .inactive, [hidden]'))
+  ) {
     if (!main.hasAttribute('tabindex')) main.setAttribute('tabindex', '-1')
     main.focus?.()
+    if (document.activeElement === main) return
+  }
+  // Full-screen workspace fallback (e.g. active terminal /t/:id or chat on phone
+  // when the sidebar/rail opener disappeared and there is no <main> / .tabbar).
+  const termRoots = document.querySelectorAll?.<HTMLElement>('.term-root:not(.inactive)') ?? []
+  for (const termRoot of termRoots) {
+    if (!isFocusableVisible(termRoot) || (root && root.contains(termRoot))) continue
+    if (!isCoarse() || lastWasKey) {
+      if (tryFocus(termRoot.querySelector<HTMLElement>('.convo-dock .composer-input'))) return
+      if (tryFocus(termRoot.querySelector<HTMLElement>('.xterm-helper-textarea'))) return
+    }
+    const controls = termRoot.querySelectorAll<HTMLElement>(
+      '.term-bar button:not([disabled]), .term-bar a[href], .term-ended button:not([disabled])',
+    )
+    for (const ctrl of controls) {
+      if (tryFocus(ctrl)) return
+    }
+    if (!termRoot.hasAttribute('tabindex')) termRoot.setAttribute('tabindex', '-1')
+    termRoot.focus?.({ preventScroll: true })
+    if (document.activeElement === termRoot) return
   }
 }
 
@@ -949,6 +981,7 @@ export interface ToastNotice {
 export type ToastFn = {
   (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): void
   notice: (n: ToastNotice) => void
+  clear: () => void
 }
 
 interface ToastItem {
@@ -1016,8 +1049,83 @@ export function selectVisibleToasts(
 const isToastTimerHeld = (): boolean =>
   Boolean((globalThis as { __corralToastHold?: boolean }).__corralToastHold)
 
+// Clamps baseArrival (oldest -> newest) to fit inside availableH.
+// Keeps as many items as fit, preferring the focused item (if any) and then
+// newest-first among fitting subsets of equal size. Never collapses everything
+// into the overflow chip when at least one item fits.
+export function clipToastsToHeight<T extends { id: number }>(
+  baseArrival: readonly T[],
+  totalCount: number,
+  availableH: number,
+  getHeight: (item: T) => number,
+  focusedId?: number | null,
+): { fitted: T[]; overflowPillCount: number; collapsedAllCount: number } {
+  const heightOf = (list: readonly T[]) =>
+    list.reduce((sum, it, idx) => sum + getHeight(it) + (idx > 0 ? TOAST_STACK_GAP : 0), 0)
+  if (baseArrival.length === 0 || !Number.isFinite(availableH)) {
+    return { fitted: [...baseArrival], overflowPillCount: 0, collapsedAllCount: 0 }
+  }
+  if (heightOf(baseArrival) <= availableH) {
+    return { fitted: [...baseArrival], overflowPillCount: 0, collapsedAllCount: 0 }
+  }
+  const n = baseArrival.length
+  const focusedIdx = focusedId != null ? baseArrival.findIndex((it) => it.id === focusedId) : -1
+  let bestIndices: number[] = []
+  const isBetter = (cand: number[], best: number[]): boolean => {
+    if (cand.length !== best.length) return cand.length > best.length
+    if (focusedIdx >= 0) {
+      const ch = cand.includes(focusedIdx)
+      const bh = best.includes(focusedIdx)
+      if (ch !== bh) return ch
+    }
+    for (let i = cand.length - 1; i >= 0; i--) {
+      if (cand[i] !== best[i]) return cand[i] > best[i]
+    }
+    return false
+  }
+  const limit = 1 << n
+  for (let mask = 1; mask < limit; mask++) {
+    const idxs: number[] = []
+    let h = 0
+    for (let i = 0; i < n; i++) {
+      if (mask & (1 << i)) {
+        if (idxs.length > 0) h += TOAST_STACK_GAP
+        h += getHeight(baseArrival[i])
+        idxs.push(i)
+      }
+    }
+    if (h <= availableH && isBetter(idxs, bestIndices)) {
+      bestIndices = idxs
+    }
+  }
+  const fitted = bestIndices.map((i) => baseArrival[i])
+  if (fitted.length === 0) {
+    return {
+      fitted,
+      overflowPillCount: 0,
+      collapsedAllCount: availableH >= TOAST_OVERFLOW_PILL_H ? totalCount : 0,
+    }
+  }
+  const hidden = Math.max(0, totalCount - fitted.length)
+  const overflowPillCount =
+    hidden > 0 && heightOf(fitted) + TOAST_STACK_GAP + TOAST_OVERFLOW_PILL_H <= availableH ? hidden : 0
+  return { fitted, overflowPillCount, collapsedAllCount: 0 }
+}
+
+const toastClearListeners = new Set<() => void>()
+export function onClearToasts(fn: () => void): () => void {
+  toastClearListeners.add(fn)
+  return () => {
+    toastClearListeners.delete(fn)
+  }
+}
+export function clearAllToasts(): void {
+  for (const fn of [...toastClearListeners]) fn()
+}
+
 const noopToast = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
   notice: () => {},
+  clear: () => {},
 })
 const ToastCtx = createContext<ToastFn>(noopToast)
 
@@ -1031,14 +1139,33 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
+  const [focusedToastId, setFocusedToastId] = useState<number | null>(null)
   const [held, setHeld] = useState(isToastTimerHeld)
-  const [, setHeightTick] = useState(0)
+  const [heightTick, setHeightTick] = useState(0)
   const nextId = useRef(1)
   const toastsRef = useRef<HTMLDivElement | null>(null)
   const prevVisibleIdsRef = useRef<number[]>([])
   const itemHeightsRef = useRef<Map<number, number>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
+  const needsReclipRef = useRef(false)
+
+  const clear = useCallback(() => {
+    for (const st of timerStateRef.current.values()) {
+      if (st.timer !== null) clearTimeout(st.timer)
+    }
+    timerStateRef.current.clear()
+    shownIdsRef.current.clear()
+    itemHeightsRef.current.clear()
+    prevVisibleIdsRef.current = []
+    needsReclipRef.current = false
+    setHovered(false)
+    setFocused(false)
+    setFocusedToastId(null)
+    setItems([])
+  }, [])
+
+  useLayoutEffect(() => onClearToasts(clear), [clear])
 
   const drop = useCallback((id: number) => {
     const st = timerStateRef.current.get(id)
@@ -1106,9 +1233,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             ),
           )
         },
+        clear,
       },
     ),
-    [],
+    [clear],
   )
   const hasItems = items.length > 0
   const [toastAnchor, setToastAnchor] = useState<{
@@ -1320,11 +1448,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, [hasItems])
 
+  const hasDom =
+    typeof window !== 'undefined' && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
   const anchorPlace: 'top' | 'bottom' = toastAnchor?.place ?? 'bottom'
   const baseCandidates = selectVisibleToasts(items, anchorPlace, MAX_VISIBLE_TOASTS, prevVisibleIdsRef.current)
   const baseArrival = anchorPlace === 'top' ? [...baseCandidates].reverse() : baseCandidates
 
   // Clamp visible count to the available corridor between top obstacle and bottom obstacle/keyboard.
+  // In a browser DOM, wait until toastAnchor is measured before rendering/marking items visible so
+  // clipping always happens before onShown fires.
+  const awaitingAnchor = hasDom && hasItems && toastAnchor === null
   const availableH = toastAnchor?.availableH ?? Number.POSITIVE_INFINITY
   const estimateItemH = (item: ToastItem): number => {
     const measured = itemHeightsRef.current.get(item.id)
@@ -1337,32 +1470,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const heightOfList = (list: ToastItem[]) =>
     list.reduce((sum, it, idx) => sum + estimateItemH(it) + (idx > 0 ? TOAST_STACK_GAP : 0), 0)
 
-  let fittedArrival = baseArrival
-  let overflowPillCount = 0
-  let collapsedAllCount = 0
-  if (baseArrival.length > 0 && Number.isFinite(availableH)) {
-    if (heightOfList(baseArrival) > availableH) {
-      let chosen: ToastItem[] = []
-      for (let k = baseArrival.length - 1; k >= 1; k--) {
-        const subset = baseArrival.slice(-k)
-        if (heightOfList(subset) <= availableH) {
-          chosen = subset
-          break
-        }
-      }
-      fittedArrival = chosen
-      if (chosen.length === 0) {
-        if (availableH >= TOAST_OVERFLOW_PILL_H) {
-          collapsedAllCount = items.length
-        }
-      } else {
-        const hidden = items.length - chosen.length
-        if (hidden > 0 && heightOfList(chosen) + TOAST_STACK_GAP + TOAST_OVERFLOW_PILL_H <= availableH) {
-          overflowPillCount = hidden
-        }
-      }
-    }
-  }
+  const clipped = awaitingAnchor
+    ? { fitted: [] as ToastItem[], overflowPillCount: 0, collapsedAllCount: 0 }
+    : clipToastsToHeight(baseArrival, items.length, availableH, estimateItemH, focusedToastId)
+  const fittedArrival = clipped.fitted
+  const overflowPillCount = clipped.overflowPillCount
+  const collapsedAllCount = clipped.collapsedAllCount
   const visible = anchorPlace === 'top' ? [...fittedArrival].reverse() : fittedArrival
   const baseCandidateIdsKey = baseCandidates.map((x) => x.id).join(',')
   const visibleIdsKey = visible.map((x) => x.id).join(',')
@@ -1374,7 +1487,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   useLayoutEffect(() => {
     prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
     const root = toastsRef.current
-    if (!root || typeof root.querySelectorAll !== 'function') return
+    if (!root || typeof root.querySelectorAll !== 'function') {
+      needsReclipRef.current = false
+      return
+    }
     let changed = false
     for (const el of root.querySelectorAll<HTMLElement>('.toast[data-toast-id]')) {
       const id = Number(el.dataset.toastId)
@@ -1387,8 +1503,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-    if (changed) setHeightTick((n) => n + 1)
-  }, [baseCandidateIdsKey, visibleIdsKey, availableH])
+    const needsReclip =
+      !awaitingAnchor &&
+      Number.isFinite(availableH) &&
+      fittedArrival.length > 0 &&
+      heightOfList(fittedArrival) > availableH
+    needsReclipRef.current = needsReclip
+    if (changed || needsReclip) setHeightTick((n) => n + 1)
+  }, [baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor])
 
   // Clear focused flag if the focused toast was dismissed/unmounted.
   useEffect(() => {
@@ -1396,15 +1518,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     const root = toastsRef.current
     if (!root || !root.contains(document.activeElement)) {
       setFocused(false)
+      setFocusedToastId(null)
     }
   }, [focused, visibleIdsKey])
 
-  // Start lifetime timers only when an item is actually visible, fire onShown
-  // once on first visibility, and pause/resume remaining time on hover, focus,
-  // hold hook, or temporary height clamping.
+  // Start lifetime timers only when an item is actually rendered visible after
+  // clipping, fire onShown once on first settled visibility, and pause/resume
+  // remaining time on hover, focus, hold hook, or temporary height clamping.
   useEffect(() => {
     const activeItemIds = new Set(items.map((x) => x.id))
-    const visibleIdSet = new Set(visible.map((x) => x.id))
+    const clippingPending = awaitingAnchor || needsReclipRef.current
+    const visibleIdSet = clippingPending ? new Set<number>() : new Set(visible.map((x) => x.id))
     const timers = timerStateRef.current
 
     for (const [id, st] of [...timers.entries()]) {
@@ -1417,13 +1541,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       if (!activeItemIds.has(id)) shownIdsRef.current.delete(id)
     }
 
-    for (const item of visible) {
-      if (!shownIdsRef.current.has(item.id)) {
-        shownIdsRef.current.add(item.id)
-        item.onShown?.()
-      }
-      if (item.durationMs !== null && !timers.has(item.id)) {
-        timers.set(item.id, { remainingMs: item.durationMs, startedAt: null, timer: null })
+    if (!clippingPending) {
+      for (const item of visible) {
+        if (!shownIdsRef.current.has(item.id)) {
+          shownIdsRef.current.add(item.id)
+          item.onShown?.()
+        }
+        if (item.durationMs !== null && !timers.has(item.id)) {
+          timers.set(item.id, { remainingMs: item.durationMs, startedAt: null, timer: null })
+        }
       }
     }
 
@@ -1450,7 +1576,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-  }, [allItemIdsKey, visibleIdsKey, timersPaused, drop])
+  }, [allItemIdsKey, visibleIdsKey, timersPaused, awaitingAnchor, availableH, heightTick, drop])
 
   const toastStyle: React.CSSProperties | undefined = toastAnchor
     ? toastAnchor.place === 'top'
@@ -1486,9 +1612,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         style={toastStyle}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        onFocus={() => setFocused(true)}
+        onFocus={(e) => {
+          setFocused(true)
+          const toastEl = (e?.target as HTMLElement | null)?.closest?.<HTMLElement>('.toast[data-toast-id]')
+          const id = toastEl ? Number(toastEl.dataset.toastId) : null
+          setFocusedToastId(id && id > 0 ? id : null)
+        }}
         onBlur={(e) => {
-          if (!e.currentTarget?.contains?.(e.relatedTarget as Node | null)) setFocused(false)
+          if (!e.currentTarget?.contains?.(e.relatedTarget as Node | null)) {
+            setFocused(false)
+            setFocusedToastId(null)
+          }
         }}
       >
         {anchorPlace === 'bottom' && overflowPill}
