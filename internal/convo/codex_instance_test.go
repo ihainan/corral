@@ -42,17 +42,23 @@ func TestFindAndVerifyPendingCodexCall(t *testing.T) {
 		}
 	})
 
-	t.Run("turn_aborted_clears_pending_call", func(t *testing.T) {
+	t.Run("turn_aborted_marks_pending_call_answered", func(t *testing.T) {
 		raw := []byte(taskStart + "\n" + call1 + "\n" + abort + "\n")
 		if m := FindPendingCodexCall(raw); m.Status != InstanceNotFound {
 			t.Fatalf("FindPendingCodexCall after turn_aborted = %+v, want not_found", m)
 		}
-		if v := VerifyCodexCallPending(raw, "call_1"); v.Status != InstanceNotFound {
-			t.Fatalf("VerifyCodexCallPending after turn_aborted = %+v, want not_found", v)
+		if v := VerifyCodexCallPending(raw, "call_1"); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after turn_aborted = %+v, want answered", v)
+		}
+		if v := VerifyCodexCallPending(raw, "call_other"); v.Status != InstanceNotFound {
+			t.Fatalf("VerifyCodexCallPending(call_other) after turn_aborted = %+v, want not_found", v)
 		}
 		rawNext := []byte(taskStart + "\n" + call1 + "\n" + abort + "\n" + taskStart + "\n" + call2 + "\n")
-		if v := VerifyCodexCallPending(rawNext, "call_1"); v.Status != InstanceSuperseded || v.CallID != "call_2" {
-			t.Fatalf("VerifyCodexCallPending(call_1) after abort+call_2 = %+v, want superseded(call_2)", v)
+		if v := VerifyCodexCallPending(rawNext, "call_1"); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending(call_1) after abort+call_2 = %+v, want answered", v)
+		}
+		if v := VerifyCodexCallPending(rawNext, "call_other"); v.Status != InstanceSuperseded || v.CallID != "call_2" {
+			t.Fatalf("VerifyCodexCallPending(call_other) after abort+call_2 = %+v, want superseded(call_2)", v)
 		}
 	})
 
@@ -275,23 +281,25 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		}
 	})
 
-	// Point 2 (Finding 2): intermediate notify(...) custom_tool_call_output is NOT terminal.
-	t.Run("intermediate_notify_output_is_not_terminal", func(t *testing.T) {
-		notifyOut := `{"timestamp":"2026-12-13T09:43:01.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Requesting approval"}]}}`
-		completedOut := `{"timestamp":"2026-12-13T09:43:08.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script completed\nWall time 8.0 seconds\nOutput:\n"}]}}`
+	// Multi-statement notify(...) script fails closed (non-bindable), and under
+	// the conservative completion rule any output that is not clearly still
+	// running (`Script running with cell ID ...`) ends the call.
+	t.Run("notify_script_not_bindable_and_non_running_output_is_terminal", func(t *testing.T) {
+		notifyScript := `{"timestamp":"2026-12-13T09:43:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_notify","name":"exec","input":"notify(\"Requesting approval\"); text(await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow.txt\",sandbox_permissions:\"require_escalated\"}))"}}`
+		notifyOut := `{"timestamp":"2026-12-13T09:43:01.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_notify","output":[{"type":"input_text","text":"Requesting approval"}]}}`
 
-		afterNotify := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + notifyOut + "\n")
-		m := FindPendingCodexCall(afterNotify)
-		if m.Status != InstanceOK || m.CallID != call1ID {
-			t.Fatalf("after intermediate notify output = %+v, want still pending %s", m, call1ID)
+		beforeOut := []byte(sampleLines[0] + "\n" + notifyScript + "\n")
+		m := FindPendingCodexCall(beforeOut)
+		if m.Status != InstanceOK || m.CallID != "call_notify" || m.Cmd != "" {
+			t.Fatalf("notify script = %+v, want pending call_notify with empty Cmd (non-bindable)", m)
 		}
-		if v := VerifyCodexCallPending(afterNotify, call1ID); v.Status != InstanceOK {
-			t.Fatalf("VerifyCodexCallPending after notify = %+v, want OK", v)
+		if CodexPendingCallMatchesScreen(m, narrow42) {
+			t.Fatal("notify multi-statement script must not bind to screen")
 		}
 
-		afterDone := []byte(string(afterNotify) + completedOut + "\n")
-		if v := VerifyCodexCallPending(afterDone, call1ID); v.Status != InstanceAnswered {
-			t.Fatalf("VerifyCodexCallPending after notify + Script completed = %+v, want answered", v)
+		afterNonRunning := []byte(sampleLines[0] + "\n" + notifyScript + "\n" + notifyOut + "\n")
+		if v := VerifyCodexCallPending(afterNonRunning, "call_notify"); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after non-running output = %+v, want answered", v)
 		}
 	})
 
@@ -346,6 +354,160 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		}
 		if CodexPendingCallMatchesScreen(m, narrow42) {
 			t.Fatal("unparseable exec call must not match screen")
+		}
+	})
+
+	// Round 3 Gap 1: cell IDs containing a colon (e.g. `g4:1` in Codex 0.177.3)
+	// must be registered and matched in full so wait completion ends the exec
+	// call and a subsequent approval binds cleanly instead of becoming ambiguous.
+	t.Run("colon_cell_id_wait_completion_allows_second_approval", func(t *testing.T) {
+		runningOut := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 30.0 seconds\nOutput:\n"}]}}`
+		waitCall1 := `{"timestamp":"2026-12-13T09:43:31.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_g4_1","arguments":"{\"cell_id\":\"g4:1\",\"yield_time_ms\":10000}"}}`
+		waitOut1 := `{"timestamp":"2026-12-13T09:43:41.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_g4_1","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 10.0 seconds\nOutput:\n"}]}}`
+		waitCall2 := `{"timestamp":"2026-12-13T09:43:42.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_g4_2","arguments":"{\"cell_id\":\"g4:1\"}"}}`
+		waitOut2 := `{"timestamp":"2026-12-13T09:43:45.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_g4_2","output":[{"type":"input_text","text":"Script completed\nWall time 3.0 seconds\nOutput:\n"}]}}`
+
+		// While running and being polled via wait({"cell_id":"g4:1"}), call1 stays uniquely pending.
+		afterYield := strings.Join(sampleLines[:3], "\n") + "\n" + runningOut + "\n"
+		if v := VerifyCodexCallPending([]byte(afterYield), call1ID); v.Status != InstanceOK {
+			t.Fatalf("after yield g4:1: VerifyCodexCallPending = %+v, want OK", v)
+		}
+		duringWait := afterYield + waitCall1 + "\n"
+		if v := VerifyCodexCallPending([]byte(duringWait), call1ID); v.Status != InstanceOK {
+			t.Fatalf("during wait g4:1: VerifyCodexCallPending = %+v, want OK", v)
+		}
+		afterWaitYield := duringWait + waitOut1 + "\n"
+		if v := VerifyCodexCallPending([]byte(afterWaitYield), call1ID); v.Status != InstanceOK {
+			t.Fatalf("after wait re-yield g4:1: VerifyCodexCallPending = %+v, want OK", v)
+		}
+
+		// Wait finishes with Script completed (no CommandExecution yet): call1 is answered.
+		afterWaitDone := afterWaitYield + waitCall2 + "\n" + waitOut2 + "\n"
+		if v := VerifyCodexCallPending([]byte(afterWaitDone), call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("after wait Script completed for g4:1: VerifyCodexCallPending = %+v, want answered", v)
+		}
+		if m := FindPendingCodexCall([]byte(afterWaitDone)); m.Status != InstanceNotFound {
+			t.Fatalf("after wait Script completed for g4:1: FindPendingCodexCall = %+v, want not_found", m)
+		}
+
+		// Second approval in the same turn binds cleanly (NOT ambiguous).
+		narrow42Second := strings.ReplaceAll(narrow42, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
+		narrow42Second = strings.ReplaceAll(narrow42Second, "outside\n  -cxw-narrow.txt", "outside\n  -cxw-narrow2.txt")
+		narrow42Second = strings.ReplaceAll(narrow42Second, "目标文件在工作区外，是否允许执行这条\n  touch 命令？", "新目标文件在工作区外，是否允许执行\n  touch /srv/outside/outside-cxw-narrow2.txt？")
+		afterSecondCall := []byte(afterWaitDone + sampleLines[8] + "\n")
+		m2 := FindPendingCodexCall(afterSecondCall)
+		if m2.Status != InstanceOK || m2.CallID != call2ID {
+			t.Fatalf("second approval after g4:1 wait completion = %+v, want OK %s (not ambiguous)", m2, call2ID)
+		}
+		if !CodexPendingCallMatchesScreen(m2, narrow42Second) {
+			t.Fatalf("second approval after g4:1 wait completion must match screen: %+v", m2)
+		}
+	})
+
+	// Round 3 Gap 2: cancelled outputs (such as `aborted by user after 6.7s`)
+	// and `turn_aborted` events are terminal; anything not clearly "still running"
+	// ends the call rather than leaving it pending.
+	t.Run("cancelled_outputs_and_turn_aborted_are_terminal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			out  string
+		}{
+			{
+				name: "string_aborted_by_user",
+				out:  `{"timestamp":"2026-12-13T09:43:06.700Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":"aborted by user after 6.7s"}}`,
+			},
+			{
+				name: "block_aborted_by_user",
+				out:  `{"timestamp":"2026-12-13T09:43:06.700Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"aborted by user after 6.7s"}]}}`,
+			},
+			{
+				name: "conservative_non_running_output",
+				out:  `{"timestamp":"2026-12-13T09:43:06.700Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":"rejected by user"}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + tc.out + "\n")
+				if m := FindPendingCodexCall(raw); m.Status != InstanceNotFound {
+					t.Fatalf("FindPendingCodexCall after %s = %+v, want not_found", tc.name, m)
+				}
+				if v := VerifyCodexCallPending(raw, call1ID); v.Status != InstanceAnswered {
+					t.Fatalf("VerifyCodexCallPending after %s = %+v, want answered", tc.name, v)
+				}
+			})
+		}
+
+		// Aborted wait output also ends the yielded exec call.
+		runningOut := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 30.0 seconds\nOutput:\n"}]}}`
+		waitCall := `{"timestamp":"2026-12-13T09:43:31.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_abort","arguments":"{\"cell_id\":\"g4:1\"}"}}`
+		waitAborted := `{"timestamp":"2026-12-13T09:43:37.700Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_abort","output":"aborted by user after 6.7s"}}`
+		rawWaitAbort := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + runningOut + "\n" + waitCall + "\n" + waitAborted + "\n")
+		if v := VerifyCodexCallPending(rawWaitAbort, call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after wait aborted = %+v, want answered", v)
+		}
+
+		// turn_aborted marks in-flight calls in the turn as answered (not not_found).
+		turnAbort := `{"timestamp":"2026-12-13T09:43:07.000Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`
+		rawTurnAbort := []byte(strings.Join(sampleLines[:3], "\n") + "\n" + turnAbort + "\n")
+		if m := FindPendingCodexCall(rawTurnAbort); m.Status != InstanceNotFound {
+			t.Fatalf("FindPendingCodexCall after turn_aborted = %+v, want not_found", m)
+		}
+		if v := VerifyCodexCallPending(rawTurnAbort, call1ID); v.Status != InstanceAnswered {
+			t.Fatalf("VerifyCodexCallPending after turn_aborted = %+v, want answered", v)
+		}
+	})
+
+	// Round 3 Gap 3: literal '\r' inside a command is preserved in Cmd for
+	// storage/completion matching, while screen comparison normalizes lone '\r'
+	// away the way the terminal renders it — for both legacy function_call and
+	// code-mode exec shapes.
+	t.Run("literal_cr_in_cmd_binds_rendered_screen_both_shapes", func(t *testing.T) {
+		crScreen := "  Would you like to run the following command?\n" +
+			"\n" +
+			"  $ printf '%s' 'ab'\n" +
+			"\n" +
+			"› 1. Yes, proceed (y)\n" +
+			"  2. Yes, and don't ask again for commands that start with `printf '%s' 'ab'` (p)\n" +
+			"  3. No, and tell Codex what to do differently (esc)\n" +
+			"\n" +
+			"  Press enter to confirm or esc to cancel"
+
+		otherScreen := strings.Replace(crScreen, "$ printf '%s' 'ab'", "$ printf '%s' 'a b'", 1)
+
+		fnCall := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fn_cr_bind","arguments":"{\"cmd\":\"printf '%s' 'a\\rb'\"}"}}`
+		execCall := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_exec_cr_bind","name":"exec","input":"text(await tools.exec_command({cmd:\"printf '%s' 'a\\rb'\",sandbox_permissions:\"require_escalated\"}))"}}`
+
+		for _, tc := range []struct {
+			name   string
+			line   string
+			callID string
+		}{
+			{name: "legacy_function_call", line: fnCall, callID: "call_fn_cr_bind"},
+			{name: "code_mode_exec", line: execCall, callID: "call_exec_cr_bind"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := FindPendingCodexCall([]byte(sampleLines[0] + "\n" + tc.line + "\n"))
+				if m.Status != InstanceOK || m.CallID != tc.callID || m.Cmd != "printf '%s' 'a\rb'" {
+					t.Fatalf("%s: FindPendingCodexCall = %+v, want exact Cmd preserving \\r", tc.name, m)
+				}
+				if !CodexPendingCallMatchesScreen(m, crScreen) {
+					t.Fatalf("%s: CodexPendingCallMatchesScreen(crScreen) = false, want true", tc.name)
+				}
+				if CodexPendingCallMatchesScreen(m, otherScreen) {
+					t.Fatalf("%s: CodexPendingCallMatchesScreen(otherScreen) = true, want false", tc.name)
+				}
+			})
+		}
+
+		// CRLF still normalizes to LF (line break preserved), whereas lone CR is stripped.
+		if got := normalizeCodexMultilineForMatch("a\r\nb\rc"); got != "a\nbc" {
+			t.Fatalf("normalizeCodexMultilineForMatch = %q, want %q", got, "a\nbc")
+		}
+
+		// Completion matching for the exec shape remains exact: CommandExecution
+		// with 'ab' must NOT complete 'a\rb'.
+		wrongDone := `{"timestamp":"2026-12-13T09:46:01Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"01a26ec8-aaa1-7303-9de7-d62b10d26947","item":{"type":"CommandExecution","id":"exec-cr-wrong","command":["/usr/bin/zsh","-lc","printf '%s' 'ab'"],"status":"completed"}}}`
+		if v := VerifyCodexCallPending([]byte(sampleLines[0]+"\n"+execCall+"\n"+wrongDone+"\n"), "call_exec_cr_bind"); v.Status != InstanceOK {
+			t.Fatalf("CommandExecution with stripped \\r must not complete exec call: %+v", v)
 		}
 	})
 

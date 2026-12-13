@@ -1045,4 +1045,108 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
 		}
 	})
+
+	t.Run("colon_cell_id_wait_completion_binds_second_approval", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+
+		wideSecond := strings.ReplaceAll(wideScreen, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
+		wideSecond = strings.ReplaceAll(wideSecond, "目标文件在工作区外，是否允许执行这条 touch 命令？", "新目标文件在工作区外，是否允许执行 touch /srv/outside/outside-cxw-narrow2.txt？")
+		narrowSecond := strings.ReplaceAll(narrow42Screen, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
+		narrowSecond = strings.ReplaceAll(narrowSecond, "outside\n  -cxw-narrow.txt", "outside\n  -cxw-narrow2.txt")
+		narrowSecond = strings.ReplaceAll(narrowSecond, "outside-cxw-\n     narrow.txt", "outside-cxw-\n     narrow2.txt")
+		narrowSecond = strings.ReplaceAll(narrowSecond, "目标文件在工作区外，是否允许执行这条\n  touch 命令？", "新目标文件在工作区外，是否允许执行\n  touch /srv/outside/outside-cxw-narrow2.txt？")
+		hd.setScreen(wideSecond)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		runningG4 := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 30.0 seconds\nOutput:\n"}]}}`
+		waitG4 := `{"timestamp":"2026-12-13T09:43:31.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_g4","arguments":"{\"cell_id\":\"g4:1\"}"}}`
+		waitDone := `{"timestamp":"2026-12-13T09:43:35.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait_g4","output":[{"type":"input_text","text":"Script completed\nWall time 4.0 seconds\nOutput:\n"}]}}`
+		call2ID := "call_8ebdbbec09994831b3df3bd4290fde60"
+		call2 := `{"timestamp":"2026-12-13T09:44:40.153Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"` + call2ID + `","name":"exec","input":"text(await tools.exec_command({cmd:\"touch /srv/outside/outside-cxw-narrow2.txt\",sandbox_permissions:\"require_escalated\",justification:\"新目标文件在工作区外，是否允许执行 touch /srv/outside/outside-cxw-narrow2.txt？\"}))\n"}}`
+
+		setLog(task1 + "\n" + call1 + "\n" + runningG4 + "\n" + waitG4 + "\n" + waitDone + "\n" + call2 + "\n")
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "second approval screen after g4:1 wait completion")
+		digWide, _ := r.json()["digest"].(string)
+		inst, _ := r.json()["instance_id"].(string)
+		if inst != call2ID {
+			t.Fatalf("instance_id = %q, want %q (not empty/ambiguous)", inst, call2ID)
+		}
+
+		hd.setScreen(narrowSecond)
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "resized reply for second approval must succeed")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
+		}
+	})
+
+	t.Run("legacy_function_call_literal_cr_binds_and_survives_resize", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+
+		crWide := "  Would you like to run the following command?\n" +
+			"\n" +
+			"  $ printf '%s' 'ab'\n" +
+			"\n" +
+			"› 1. Yes, proceed (y)\n" +
+			"  2. Yes, and don't ask again for commands that start with `printf '%s' 'ab'` (p)\n" +
+			"  3. No, and tell Codex what to do differently (esc)\n" +
+			"\n" +
+			"  Press enter to confirm or esc to cancel"
+		crNarrow := "  Would you like to run the following\n" +
+			"  command?\n" +
+			"\n" +
+			"  $ printf '%s'\n" +
+			"  'ab'\n" +
+			"\n" +
+			"› 1. Yes, proceed (y)\n" +
+			"  2. Yes, and don't ask again for\n" +
+			"     commands that start with `printf\n" +
+			"     '%s' 'ab'` (p)\n" +
+			"  3. No, and tell Codex what to do\n" +
+			"     differently (esc)\n" +
+			"\n" +
+			"  Press enter to confirm or esc to cancel"
+
+		hd.setScreen(crWide)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		fnCR := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fn_cr_http","arguments":"{\"cmd\":\"printf '%s' 'a\\rb'\"}"}}`
+		setLog(task1 + "\n" + fnCR + "\n")
+
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "load legacy function_call with literal CR")
+		digWide, _ := r.json()["digest"].(string)
+		inst, _ := r.json()["instance_id"].(string)
+		logCmd, _ := r.json()["log_command"].(string)
+		if inst != "call_fn_cr_http" {
+			t.Fatalf("instance_id = %q, want call_fn_cr_http", inst)
+		}
+		if logCmd != "printf '%s' 'a\rb'" {
+			t.Fatalf("log_command = %q, want exact command preserving \\r", logCmd)
+		}
+
+		hd.setScreen(crNarrow)
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digWide,
+			"instance_id": inst,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 200, "resized reply for literal CR function_call must succeed")
+		if got := len(hd.typed()); got != 1 {
+			t.Fatalf("keys sent = %d (%v), want 1", got, hd.typed())
+		}
+	})
 }

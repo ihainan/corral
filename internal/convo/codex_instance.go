@@ -103,18 +103,23 @@ func extractCodexCallArgs(name, args string) (cmd, justification, workdir string
 	return "", "", "", nil
 }
 
-// codexExecTerminalOutputRe matches terminal custom_tool_call_output / wait
-// headers for Codex code-mode `exec` calls. Non-terminal outputs such as
-// `Script running with cell ID N` (yielded while still running) or intermediate
-// `notify(...)` outputs do not match and leave the call pending.
-var codexExecTerminalOutputRe = regexp.MustCompile(`^(?:Script (?:completed|failed|error|terminated|cancell?ed|aborted|timed out)|(?:Error|Execution error|Tool error)\s*:)(?:$|[\s:.\n\r])`)
-
-func isCodexExecTerminalOutput(text string) bool {
+// codexExecRunningCellID reports whether a custom_tool_call_output or wait
+// function_call_output clearly indicates that a code-mode `exec` cell is still
+// running (yielded with a cell ID, e.g. `Script running with cell ID g4:1`).
+// Anything not clearly "still running" (completion, error, cancellation such
+// as `aborted by user after 6.7s`, etc.) is conservatively treated as terminal
+// so finished or cancelled calls never remain stuck pending.
+func codexExecRunningCellID(text string) (cellID string, running bool) {
 	t := strings.TrimSpace(text)
-	if t == "" {
-		return false
+	if !strings.HasPrefix(t, "Script running with cell ID ") {
+		return "", false
 	}
-	return codexExecTerminalOutputRe.MatchString(t)
+	firstLine, _, _ := strings.Cut(t, "\n")
+	firstLine = strings.TrimRight(firstLine, "\r")
+	if loc := cellIDOf.FindStringSubmatchIndex(firstLine); loc != nil && loc[0] == 0 {
+		return firstLine[loc[2]:loc[3]], true
+	}
+	return "", false
 }
 
 func normalizeCodexWorkdir(s string) string {
@@ -204,6 +209,8 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 	resetTurn := func(turnID string) {
 		allCalls = nil
 		seen = make(map[string]int)
+		cellToCall = make(map[string]string)
+		waitToCell = make(map[string]string)
 		currentTurnID = turnID
 	}
 
@@ -230,7 +237,12 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 			switch p.Type {
 			case "task_started":
 				resetTurn(strings.TrimSpace(p.TurnID))
-			case "task_complete", "turn_aborted", "thread_rolled_back", "user_message":
+			case "task_complete", "turn_aborted", "thread_rolled_back":
+				for _, call := range allCalls {
+					completed[call.CallID] = true
+				}
+				resetTurn("")
+			case "user_message":
 				resetTurn("")
 			case "item_completed":
 				if p.Item == nil {
@@ -344,8 +356,14 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
 					completed[id] = true
 					if cellID := waitToCell[id]; cellID != "" {
-						if execID := cellToCall[cellID]; execID != "" && isCodexExecTerminalOutput(rawOutput(p.Output)) {
-							completed[execID] = true
+						if execID := cellToCall[cellID]; execID != "" {
+							if nextCellID, running := codexExecRunningCellID(rawOutput(p.Output)); running {
+								if nextCellID != "" {
+									cellToCall[nextCellID] = execID
+								}
+							} else {
+								completed[execID] = true
+							}
 						}
 					}
 				}
@@ -358,16 +376,13 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					completed[id] = true
 					continue
 				}
-				outText := rawOutput(p.Output)
-				if isCodexExecTerminalOutput(outText) {
-					completed[id] = true
+				if cellID, running := codexExecRunningCellID(rawOutput(p.Output)); running {
+					if cellID != "" {
+						cellToCall[cellID] = id
+					}
 					continue
 				}
-				if strings.HasPrefix(strings.TrimSpace(outText), "Script running with cell ID ") {
-					if m := cellIDOf.FindStringSubmatch(outText); m != nil {
-						cellToCall[m[1]] = id
-					}
-				}
+				completed[id] = true
 			}
 		}
 	}
@@ -414,10 +429,10 @@ func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
 // VerifyCodexCallPending verifies that wantCallID is still the unique pending
 // call in the Codex rollout log. Returns:
 //   - InstanceOK if wantCallID is the unique pending call;
-//   - InstanceAnswered if wantCallID already completed/was denied;
+//   - InstanceAnswered if wantCallID already completed, was denied, or its turn aborted;
 //   - InstanceSuperseded if a different single call is now pending;
 //   - InstanceAmbiguous if multiple calls are concurrently pending;
-//   - InstanceNotFound otherwise (e.g. turn aborted/rolled back or call absent).
+//   - InstanceNotFound otherwise (e.g. call absent and no pending calls).
 func VerifyCodexCallPending(jsonlData []byte, wantCallID string) CodexInstanceMatch {
 	wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
 	if wantCallID == "" {
@@ -470,7 +485,9 @@ var (
 )
 
 func normalizeCodexMultilineForMatch(s string) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "")
+	lines := strings.Split(s, "\n")
 	for i, l := range lines {
 		lines[i] = strings.TrimRight(l, " \t")
 	}
