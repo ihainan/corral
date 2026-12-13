@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/features.md sha256:58fbf4765850 -->
+<!-- i18n-source: docs/features.md sha256:ce4ea20c3222 -->
 [English](../features.md) | **简体中文**
 
 # 功能详解
