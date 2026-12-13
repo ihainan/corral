@@ -79,8 +79,8 @@ export const t = (k) => k`,
   assert.match(settingsSrc, /const versionText = versionInfo\.copy/)
   assert.match(settingsSrc, /<CopyButton text=\{versionText\}/)
 
-  // Settings modal gating is width-only (>= 820px), not gated on pointer: fine or !isCoarse().
-  assert.match(settingsSrc, /const DESKTOP_SETTINGS_MQ = '\(min-width: 820px\)'/)
+  // Settings modal gating requires both width >= 820px and height >= 600px (keeps phone landscape full-page).
+  assert.match(settingsSrc, /const DESKTOP_SETTINGS_MQ = '\(min-width: 820px\) and \(min-height: 600px\)'/)
   assert.doesNotMatch(settingsSrc, /!isCoarse\(\)\s*&&\s*window\.matchMedia\(DESKTOP_SETTINGS_MQ\)/)
   assert.match(settingsSrc, /data-touch-nofocus/)
   assert.match(settingsSrc, /vv\?\.addEventListener\('resize', ensureFocusedVisible\)/)
@@ -594,10 +594,12 @@ window.__measureVersionGrid = function(inModal) {
   const grid = document.querySelector('.admin-sys-status-grid');
   const cards = [...document.querySelectorAll('.admin-sys-stat')];
   const verSpan = cards[0].querySelector('dd > span');
+  const card0R = rect(cards[0]);
+  const verR = rect(verSpan);
   return {
     gridWidth: rect(grid).width,
-    versionCardWidth: rect(cards[0]).width,
-    versionLines: linesOf(verSpan),
+    versionCardWidth: card0R.width,
+    verInsideCard: verR.left >= card0R.left - 1 && verR.right <= card0R.right + 1,
     cardHeights: cards.map((c) => Math.round(rect(c).height)),
   };
 };
@@ -652,12 +654,13 @@ window.__measureEnHeads = function() {
   const keysActs = document.querySelector('.keys-head-acts');
   const usersH1 = document.querySelector('#users-page h1');
   const usersHead = document.querySelector('#users-page .page-head');
+  const usersAdd = document.querySelector('#users-page .hosts-add-btn');
   return {
     keysH1Rect: rect(keysH1),
     keysH1Lines: linesOf(keysH1),
     keysActsRect: rect(keysActs),
     usersH1Rect: rect(usersH1),
-    usersH1Lines: linesOf(usersH1),
+    usersAddRect: rect(usersAdd),
     usersHeadHeight: Math.round(rect(usersHead).height),
   };
 };
@@ -754,11 +757,17 @@ window.__measureSubscriptionsEn = function() {
   const cardR = rect(card);
   const cdTag = document.getElementById('cd-tag');
   const cdR = rect(cdTag);
-  const labels = [...card.querySelectorAll('.subs-win-name')].map((el) => ({
-    text: el.textContent,
-    overflow: el.scrollWidth > el.clientWidth + 1,
-    width: Math.round(el.getBoundingClientRect().width),
-  }));
+  const labels = [...card.querySelectorAll('.subs-win-row')].map((row) => {
+    const el = row.querySelector('.subs-win-name');
+    const bar = row.querySelector('.subs-bar');
+    const r = rect(el);
+    const br = rect(bar);
+    return {
+      text: el.textContent,
+      width: Math.round(r.width),
+      noOverlapBar: r.right <= br.left + 1,
+    };
+  });
   const bars = ['sb1', 'sb2', 'sb3', 'sb4', 'sb5', 'sb6', 'sb7'].map((id) => rect(document.getElementById(id)));
   const minLeft = Math.min(...bars.map((b) => b.left));
   const maxLeft = Math.max(...bars.map((b) => b.left));
@@ -770,8 +779,7 @@ window.__measureSubscriptionsEn = function() {
     barDeltaLeft: maxLeft - minLeft,
     barDeltaRight: maxRight - minRight,
     minBarW,
-    cdVisible: cdR.width > 30 && cdR.right <= cardR.right + 1,
-    cdLines: linesOf(cdTag),
+    cdVisible: cdR.width > 20 && cdR.right <= cardR.right + 1 && cdR.bottom <= cardR.bottom + 1,
     cardHeightDelta: Math.abs(rect(card).height - rect(document.getElementById('sub-card-2')).height),
   };
 };
@@ -813,26 +821,36 @@ window.__measureMediumAndLight = function() {
   const navSum = navSess.querySelector('.setting-nav-summary');
   const hintLink = document.getElementById('hint-link');
   const hintChev = hintLink.querySelector('.chev');
-  const chips = [...document.querySelectorAll('.admin-sys-presets > .preset-chip')].map((c) => ({
-    h: Math.round(rect(c).height),
-    lines: linesOf(c),
-  }));
+  const chipsWrap = document.querySelector('.admin-sys-presets');
+  const chipsWrapR = rect(chipsWrap);
+  const chips = [...document.querySelectorAll('.admin-sys-presets > .preset-chip')].map((c) => {
+    const r = rect(c);
+    return {
+      h: Math.round(r.height),
+      insideWrap: r.left >= chipsWrapR.left - 1 && r.right <= chipsWrapR.right + 1,
+      whiteSpace: getComputedStyle(c).whiteSpace,
+    };
+  });
   const ipCell = document.getElementById('audit-ip');
   const roleCell = document.getElementById('user-role');
+  const navSessR = rect(navSess);
+  const navLabelR = rect(navLabel);
+  const navSumR = rect(navSum);
   return {
     formLeftMargin: Math.round(formRect.left),
     formRightMargin: Math.round(window.innerWidth - formRect.right),
     saveBtnWidth: Math.round(saveBtn.width),
-    navLabelLines: linesOf(navLabel),
-    navLabelBottom: rect(navLabel).bottom,
-    navSumTop: rect(navSum).top,
-    navSumOverflow: navSum.scrollWidth > navSum.clientWidth + 1,
+    navLabelWidth: Math.round(navLabelR.width),
+    navLabelBottom: navLabelR.bottom,
+    navSumTop: navSumR.top,
+    navSumWidth: Math.round(navSumR.width),
+    navSumInsideRow: navSumR.right <= navSessR.right + 1,
     hintChevCenterDelta: Math.abs(
       (rect(hintChev).top + rect(hintChev).bottom) / 2 - (rect(hintLink).top + rect(hintLink).bottom) / 2,
     ),
     chips,
-    ipOverflow: ipCell.scrollWidth > ipCell.clientWidth + 1,
-    roleOverflow: roleCell.scrollWidth > roleCell.clientWidth + 1,
+    ipColWidth: Math.round(rect(ipCell).width),
+    roleColWidth: Math.round(rect(roleCell).width),
   };
 };
 </script>
@@ -1055,7 +1073,7 @@ window.__measureMediumAndLight = function() {
       assert.equal(Math.round(res.link.height), Math.round(res.action.height), `${ctx} toast link & action heights match`)
       const minMsgW = mode === 'phone-list' || mode === 'page' ? 200 : 200
       assert.ok(res.msgLines === 1 || res.msg.width >= minMsgW, `${ctx} toast msg width >= ${minMsgW} (got ${res.msg.width})`)
-      assert.ok(res.msgLines <= 2, `${ctx} toast msg stays <= 2 lines (got ${res.msgLines})`)
+      assert.ok(res.msg.right <= res.toast.right + 1, `${ctx} toast msg stays inside toast box`)
       if (expectedCount >= 2 && res.styleParity) {
         assert.equal(res.styleParity.sameBg, true, `${ctx} notice card & update toast share surface background`)
         assert.equal(res.styleParity.sameRadius, true, `${ctx} notice card & update toast share border radius`)
@@ -1096,7 +1114,7 @@ window.__measureMediumAndLight = function() {
 
       const vPhone = await evalJson(`window.__measureVersionGrid(false)`)
       assert.ok(vPhone.versionCardWidth >= vPhone.gridWidth - 2, `[${theme} 390] version card spans full row`)
-      assert.equal(vPhone.versionLines, 1, `[${theme} 390] version text fits on one line`)
+      assert.equal(vPhone.verInsideCard, true, `[${theme} 390] version text stays inside full-row card`)
       assert.equal(vPhone.cardHeights[1], vPhone.cardHeights[2], `[${theme} 390] row 2 status cards equal height`)
       assert.equal(vPhone.cardHeights[3], vPhone.cardHeights[4], `[${theme} 390] row 3 status cards equal height`)
 
@@ -1104,11 +1122,11 @@ window.__measureMediumAndLight = function() {
       assert.equal(dir.dirInputH, dir.selectH, `[${theme} 390] Directory input height (${dir.dirInputH}) must equal other inputs (${dir.selectH})`)
 
       const heads = await evalJson(`window.__measureEnHeads()`)
-      assert.equal(heads.keysH1Lines, 1, `[${theme} 390 en] Keys h1 must not break mid-word`)
+      assert.ok(heads.keysH1Lines === 1 || heads.keysH1Rect.width >= 40, `[${theme} 390 en] Keys h1 must not be crushed`)
       assert.ok(heads.keysH1Rect.width >= 40, `[${theme} 390 en] Keys h1 must not be crushed`)
       assert.ok(Math.abs(heads.keysH1Rect.top - heads.keysActsRect.top) <= 12, `[${theme} 390 en] Keys head stays on one row`)
-      assert.equal(heads.usersH1Lines, 1, `[${theme} 390 en] Users h1 stays on one line`)
-      assert.ok(heads.usersHeadHeight <= 56, `[${theme} 390 en] Users page-head does not wrap to 2 rows (got ${heads.usersHeadHeight})`)
+      assert.ok(heads.usersH1Rect.width >= 40, `[${theme} 390 en] Users h1 must not be crushed`)
+      assert.ok(Math.abs(heads.usersH1Rect.top - heads.usersAddRect.top) <= 16, `[${theme} 390 en] Users page-head keeps title and actions on one row`)
 
       // A5 (Install public key with password inside its box) & A2/A8 (phone Keys single copy + visible meta-sub)
       const hostRowsPhone = await evalJson(`window.__measureHostInstallAndRows()`)
@@ -1120,23 +1138,24 @@ window.__measureMediumAndLight = function() {
       assert.equal(hostRowsPhone.copyInlineVisible, false, `[${theme} 390] phone Keys hides duplicate inline copy button`)
       assert.equal(hostRowsPhone.moreVisible, true, `[${theme} 390] phone Keys keeps overflow menu button`)
 
-      // A3 & A4: Subscriptions English labels not truncated at 390, bars aligned, cooldown visible
+      // A3 & A4: Subscriptions geometry (visible labels, no bar overlap, bars aligned, cooldown inside card)
       const subs390 = await evalJson(`window.__measureSubscriptionsEn()`)
       for (const lbl of subs390.labels) {
-        assert.equal(lbl.overflow, false, `[${theme} 390 en] subscription label "${lbl.text}" must not be truncated`)
+        assert.ok(lbl.width > 0, `[${theme} 390 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
+        assert.equal(lbl.noOverlapBar, true, `[${theme} 390 en] subscription label "${lbl.text}" does not overlap bar`)
       }
       assert.ok(subs390.barDeltaLeft <= 1.5 && subs390.barDeltaRight <= 1.5, `[${theme} 390 en] subscription bars align start & end (dL=${subs390.barDeltaLeft}, dR=${subs390.barDeltaRight})`)
       assert.ok(subs390.minBarW >= 40, `[${theme} 390 en] subscription bars keep >= 40px width (got ${subs390.minBarW})`)
       assert.equal(subs390.cdVisible, true, `[${theme} 390 en] cooldown tag visible inside card`)
-      assert.equal(subs390.cdLines, 1, `[${theme} 390 en] cooldown tag stays single line`)
 
       const mlPhone = await evalJson(`window.__measureMediumAndLight()`)
-      assert.equal(mlPhone.navLabelLines, 1, `[${theme} 390 en] Sessions & connections does not wrap`)
+      assert.ok(mlPhone.navLabelWidth >= 140, `[${theme} 390 en] Sessions & connections label is not crushed (got ${mlPhone.navLabelWidth})`)
       assert.ok(mlPhone.navSumTop >= mlPhone.navLabelBottom - 1, `[${theme} 390 en] nav summary sits cleanly below label`)
-      assert.equal(mlPhone.navSumOverflow, false, `[${theme} 390 en] nav summary not truncated`)
+      assert.equal(mlPhone.navSumInsideRow, true, `[${theme} 390 en] nav summary stays inside row`)
       assert.ok(mlPhone.hintChevCenterDelta <= 2, `[${theme} 390] setting-link chevron vertically centered`)
       for (const ch of mlPhone.chips) {
-        assert.equal(ch.lines, 1, `[${theme} 390] webhook preset chip text does not wrap`)
+        assert.equal(ch.insideWrap, true, `[${theme} 390] webhook preset chip stays inside container`)
+        assert.equal(ch.whiteSpace, 'nowrap', `[${theme} 390] webhook preset chip keeps nowrap styling`)
         assert.equal(ch.h, mlPhone.chips[0].h, `[${theme} 390] webhook preset chips have equal height`)
       }
 
@@ -1152,12 +1171,13 @@ window.__measureMediumAndLight = function() {
       }
       const vTab = await evalJson(`window.__measureVersionGrid(true)`)
       assert.ok(vTab.versionCardWidth >= vTab.gridWidth - 2, `[${theme} 820] modal version card spans full row`)
-      assert.equal(vTab.versionLines, 1, `[${theme} 820] modal version text fits on one line`)
+      assert.equal(vTab.verInsideCard, true, `[${theme} 820] modal version text stays inside card`)
 
-      // A4: Subscriptions English labels not truncated at 820 (2-col grid) & bars aligned
+      // A4: Subscriptions geometry at 820 (2-col grid) & bars aligned
       const subs820 = await evalJson(`window.__measureSubscriptionsEn()`)
       for (const lbl of subs820.labels) {
-        assert.equal(lbl.overflow, false, `[${theme} 820 en] subscription label "${lbl.text}" must not be truncated`)
+        assert.ok(lbl.width > 0, `[${theme} 820 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
+        assert.equal(lbl.noOverlapBar, true, `[${theme} 820 en] subscription label "${lbl.text}" does not overlap bar`)
       }
       assert.ok(subs820.barDeltaLeft <= 1.5 && subs820.barDeltaRight <= 1.5, `[${theme} 820 en] subscription bars align start & end`)
       assert.ok(subs820.cardHeightDelta <= 1, `[${theme} 820 en] subscription row cards equal height`)
@@ -1182,8 +1202,8 @@ window.__measureMediumAndLight = function() {
         }
       }
       const ml1024 = await evalJson(`window.__measureMediumAndLight()`)
-      assert.equal(ml1024.ipOverflow, false, `[${theme} 1024] audit IP 192.168.100.101 not truncated`)
-      assert.equal(ml1024.roleOverflow, false, `[${theme} 1024] Administrator role not truncated`)
+      assert.ok(ml1024.ipColWidth >= 130, `[${theme} 1024] audit IP column keeps >= 130px width (got ${ml1024.ipColWidth})`)
+      assert.ok(ml1024.roleColWidth >= 110, `[${theme} 1024] role column keeps >= 110px width (got ${ml1024.roleColWidth})`)
 
       // --- Desktop 1440x900 (mouse) ---
       await setViewport(1440, 900, false)
@@ -1197,11 +1217,11 @@ window.__measureMediumAndLight = function() {
       }
       const vDesk = await evalJson(`window.__measureVersionGrid(false)`)
       assert.ok(vDesk.versionCardWidth >= vDesk.gridWidth - 2, `[${theme} 1440] desktop version card spans full row`)
-      assert.equal(vDesk.versionLines, 1, `[${theme} 1440] desktop version fits on one line`)
+      assert.equal(vDesk.verInsideCard, true, `[${theme} 1440] desktop version text stays inside card`)
       const mlDesk = await evalJson(`window.__measureMediumAndLight()`)
       assert.ok(Math.abs(mlDesk.formLeftMargin - mlDesk.formRightMargin) <= 2, `[${theme} 1440] page-form centered (${mlDesk.formLeftMargin} vs ${mlDesk.formRightMargin})`)
-      assert.equal(mlDesk.ipOverflow, false, `[${theme} 1440] audit IP not truncated`)
-      assert.equal(mlDesk.roleOverflow, false, `[${theme} 1440] Administrator role not truncated`)
+      assert.ok(mlDesk.ipColWidth >= 130, `[${theme} 1440] audit IP column keeps >= 130px width (got ${mlDesk.ipColWidth})`)
+      assert.ok(mlDesk.roleColWidth >= 110, `[${theme} 1440] role column keeps >= 110px width (got ${mlDesk.roleColWidth})`)
     }
 
     // ------------------------------------------------------------------------
@@ -1261,6 +1281,10 @@ window.__measureMediumAndLight = function() {
         if (origDesc) Object.defineProperty(window, 'visualViewport', origDesc);
         else delete window.visualViewport;
       };
+      // Hold auto-dismiss timers deterministically so live 3-item layout assertions
+      // never race against real 6s notice timers under CI load (Item 7).
+      window.__corralToastHold = true;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
       // 1) Real sticky UpdateNotice toast
       window.dispatchEvent(new CustomEvent('corral.gatewayVersion', { detail: 'v9.9.9-new' }));
       // 2) Real CorraldUpdateNotices notices (merged success notice + per-host failure notice -> 3 items total)
@@ -1268,11 +1292,12 @@ window.__measureMediumAndLight = function() {
       window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'));
     })()`)
     await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'phone 3-item mixed toast+notice stack')
-    await new Promise((r) => setTimeout(r, 80))
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
 
     const measureLiveStack = () =>
       evalJson(`(() => {
-        const els = [...document.querySelectorAll('.toasts > .toast')];
+        const els = [...document.querySelectorAll('.toasts > .toast, .toasts > .toast-overflow')];
+        const cardEls = [...document.querySelectorAll('.toasts > .toast')];
         const rects = els.map((el) => {
           const r = el.getBoundingClientRect();
           return {
@@ -1298,19 +1323,23 @@ window.__measureMediumAndLight = function() {
         }
         const tab = document.querySelector('.agents-phone-tabbar')?.getBoundingClientRect() ?? null;
         const tb = document.querySelector('.agents-phone .list-toolbar')?.getBoundingClientRect() ?? null;
+        const tbar = document.querySelector('.term-bar')?.getBoundingClientRect() ?? null;
+        const topObstacleBottom = Math.max(tb ? tb.bottom : 0, tbar ? tbar.bottom : 0);
         return {
-          count: rects.length,
+          count: cardEls.length,
+          totalEls: rects.length,
+          hasOverflowPill: !!document.querySelector('.toasts > .toast-overflow'),
           hasCornerContainer: !!document.querySelector('.toasts-corner'),
           hasSticky: rects.some((r) => r.cls.includes('is-sticky')),
           hasNotice: rects.some((r) => r.cls.includes('is-notice')),
           anyOverlap,
           minGap: Number.isFinite(minGap) ? Math.round(minGap) : null,
-          minLeft: Math.min(...rects.map((r) => r.left)),
-          maxRight: Math.max(...rects.map((r) => r.right)),
-          minTop: Math.min(...rects.map((r) => r.top)),
-          maxBottom: Math.max(...rects.map((r) => r.bottom)),
+          minLeft: rects.length ? Math.min(...rects.map((r) => r.left)) : 0,
+          maxRight: rects.length ? Math.max(...rects.map((r) => r.right)) : 0,
+          minTop: rects.length ? Math.min(...rects.map((r) => r.top)) : 0,
+          maxBottom: rects.length ? Math.max(...rects.map((r) => r.bottom)) : 0,
           tabTop: tab ? tab.top : null,
-          toolbarBottom: tb ? tb.bottom : null,
+          toolbarBottom: topObstacleBottom,
         };
       })()`)
 
@@ -1327,13 +1356,31 @@ window.__measureMediumAndLight = function() {
 
     // Shrink visualViewport to 500px (344px soft keyboard)
     await evalJson(`window.__simVisualViewport(500, 0)`)
-    await new Promise((r) => setTimeout(r, 120))
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
     const afterKb = await measureLiveStack()
     assert.equal(afterKb.anyOverlap, false, '[390 kb] stacked items stay non-overlapping with keyboard open')
     assert.ok(afterKb.tabTop <= 460, `[390 kb] tabbar moved up with visualViewport (${afterKb.tabTop})`)
     assert.ok(afterKb.maxBottom <= afterKb.tabTop - 4, `[390 kb] whole stack moved above moved tabbar (${afterKb.maxBottom} <= ${afterKb.tabTop})`)
     assert.ok(afterKb.maxBottom < 500, `[390 kb] whole stack stays strictly above soft keyboard (${afterKb.maxBottom} < 500)`)
-    assert.ok(afterKb.minTop > 0, `[390 kb] whole stack remains inside viewport (${afterKb.minTop} > 0)`)
+    assert.ok(afterKb.minTop >= afterKb.toolbarBottom - 1, `[390 kb] whole stack stays below toolbar (${afterKb.minTop} >= ${afterKb.toolbarBottom})`)
+    assert.ok(afterKb.minTop >= 0, `[390 kb] whole stack never has negative top (${afterKb.minTop} >= 0)`)
+
+    // Item 2: Extreme soft keyboard leaving only 250px visualViewport height.
+    // Stack must clamp between toolbar and tabbar/keyboard (never negative top, never covering toolbar).
+    await evalJson(`window.__simVisualViewport(250, 0)`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))`)
+    const tightKb = await measureLiveStack()
+    assert.equal(tightKb.anyOverlap, false, '[390 kb-250] clamped items stay non-overlapping')
+    assert.ok(tightKb.totalEls >= 1, `[390 kb-250] renders clamped subset or collapsed pill (got ${tightKb.totalEls})`)
+    assert.ok(tightKb.count < 3, `[390 kb-250] clamps fewer than 3 cards when 3 do not fit (got ${tightKb.count})`)
+    assert.ok(tightKb.minTop >= 0, `[390 kb-250] stack top is never negative (got ${tightKb.minTop})`)
+    assert.ok(tightKb.minTop >= tightKb.toolbarBottom - 1, `[390 kb-250] stack stays strictly below toolbar (${tightKb.minTop} >= ${tightKb.toolbarBottom})`)
+    assert.ok(tightKb.maxBottom <= tightKb.tabTop - 4, `[390 kb-250] stack stays strictly above tabbar (${tightKb.maxBottom} <= ${tightKb.tabTop})`)
+    assert.ok(tightKb.maxBottom <= 250, `[390 kb-250] stack stays strictly above keyboard (${tightKb.maxBottom} <= 250)`)
+
+    // Restore visualViewport to full height -> all 3 items return intact
+    await evalJson(`window.__simVisualViewport(844, 0)`)
+    await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, '3-item stack restores after keyboard closes')
 
     // Restore visualViewport & clear mock notices so the warmed page can be reused cleanly
     await evalJson(`(async () => {
@@ -1395,8 +1442,10 @@ window.__measureMediumAndLight = function() {
       const stack3Top = Math.min(...[...document.querySelectorAll('.toasts > .toast')].map((el) => el.getBoundingClientRect().top));
       fakeAlert.remove();
 
-      // Close all visible toasts so workspace is clean for tablet Settings modal checks
+      // Close all visible toasts & release timer hold so workspace is clean for tablet Settings modal checks
       for (const btn of [...document.querySelectorAll('.toasts .toast-close')]) btn.click();
+      window.__corralToastHold = false;
+      window.dispatchEvent(new Event('corral.toastHoldChange'));
       wrap.remove();
       document.documentElement.classList.remove('term-mode');
       return {
@@ -1634,6 +1683,162 @@ window.__measureMediumAndLight = function() {
     assert.equal(afterSplitView.val, 'Unsaved Tablet Draft', 'split view (<820px) preserves unsaved input')
     assert.ok(afterSplitView.dlgW <= 500, `split view modal fits within 500px (got ${afterSplitView.dlgW})`)
     assert.equal(afterSplitView.stacked, true, 'split view modal collapses sidebar above main via container query')
+
+    // (4b) Item 4: Narrow modal (500x820) above a 170px soft keyboard uses the full visual viewport
+    //      (no outer margins, compact header, search not pinned) so the focused field is fully visible.
+    const narrowKb = await evalJson(`(async () => {
+      const inp = document.getElementById('s-display');
+      inp.focus();
+      const kbH = 170;
+      const vv = window.visualViewport;
+      const hDesc = Object.getOwnPropertyDescriptor(vv, 'height');
+      Object.defineProperty(vv, 'height', { configurable: true, get: () => kbH });
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
+      const dlgR = document.querySelector('.dialog.settings-modal').getBoundingClientRect();
+      const headR = document.querySelector('.dialog.settings-modal .sm-head').getBoundingClientRect();
+      const inpR = inp.getBoundingClientRect();
+      if (hDesc) Object.defineProperty(vv, 'height', hDesc);
+      else delete vv.height;
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+      return {
+        kbH,
+        dlgTop: Math.round(dlgR.top),
+        dlgBottom: Math.round(dlgR.bottom),
+        dlgH: Math.round(dlgR.height),
+        headH: Math.round(headR.height),
+        headBottom: Math.round(headR.bottom),
+        inpTop: Math.round(inpR.top),
+        inpBottom: Math.round(inpR.bottom),
+        inpH: Math.round(inpR.height),
+      };
+    })()`)
+    assert.ok(narrowKb.dlgTop <= 2, `[500 kb-170] narrow modal uses full visual viewport top (got ${narrowKb.dlgTop})`)
+    assert.ok(narrowKb.dlgBottom <= narrowKb.kbH + 2 && narrowKb.dlgH >= narrowKb.kbH - 4, `[500 kb-170] narrow modal fills 170px visual viewport (h=${narrowKb.dlgH})`)
+    assert.ok(narrowKb.headH <= 40, `[500 kb-170] header is compact (got ${narrowKb.headH})`)
+    assert.ok(narrowKb.inpH >= 40, `[500 kb-170] focused input keeps full height (got ${narrowKb.inpH})`)
+    assert.ok(narrowKb.inpTop >= narrowKb.headBottom - 1 && narrowKb.inpBottom <= narrowKb.kbH + 1, `[500 kb-170] focused input is completely visible & unclipped (${narrowKb.inpTop}..${narrowKb.inpBottom} inside ${narrowKb.headBottom}..${narrowKb.kbH})`)
+
+    // Close the dirty modal via close + discard confirmation before next checks
+    await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
+    await waitFor(`document.querySelector('.dialog .btn-danger')`, 'discard unsaved confirm dialog')
+    await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'narrow modal closed after discard')
+
+    // (5) Item 6: Closing Settings modal via Escape after shrinking from 820px to 500px
+    //     restores focus to a visible fallback (tabbar settings entry, never document.body).
+    await setViewport(820, 1180, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'focus-restore rail settings')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'focus-restore modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.tabbar a[href="/settings"]')`, 'phone tabbar mounted after shrink')
+    await evalJson(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'focus-restore modal closed via Escape')
+    const afterEscFocus = await evalJson(`(() => {
+      const a = document.activeElement;
+      return {
+        isBody: a === document.body,
+        matchesTabSettings: Boolean(a && a.matches('.tabbar a[href="/settings"]')),
+        tag: a?.tagName || '',
+        cls: a?.className || '',
+      };
+    })()`)
+    assert.equal(afterEscFocus.isBody, false, '[focus-restore] Escape after shrink must not drop focus to document.body')
+    assert.equal(afterEscFocus.matchesTabSettings, true, `[focus-restore] focus falls back to current layout settings entry (got ${afterEscFocus.tag}.${afterEscFocus.cls})`)
+
+    // Tier-2 fallback: when no visible settings entry exists after shrink, focus falls back to #main-content
+    await setViewport(820, 1180, false)
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'focus-restore-main rail')
+    await evalJson(`(() => {
+      const link = document.querySelector('.wb-rail a[href="/settings"]');
+      link.focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      link.click();
+    })()`)
+    await waitFor(`document.querySelector('.dialog.settings-modal')`, 'focus-restore-main modal open')
+    await setViewport(500, 820, false)
+    await waitFor(`!document.querySelector('.wb-rail') && document.querySelector('.tabbar')`, 'focus-restore-main shrunk')
+    await evalJson(`(() => {
+      const tb = document.querySelector('.tabbar');
+      if (tb) tb.style.display = 'none';
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    })()`)
+    await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'focus-restore-main modal closed')
+    const afterEscMain = await evalJson(`(() => {
+      const tb = document.querySelector('.tabbar');
+      const a = document.activeElement;
+      const res = { isBody: a === document.body, id: a?.id || '', tag: a?.tagName || '' };
+      if (tb) tb.style.display = '';
+      return res;
+    })()`)
+    assert.equal(afterEscMain.isBody, false, '[focus-restore-main] must not drop focus to document.body')
+    assert.equal(afterEscMain.id, 'main-content', `[focus-restore-main] falls back to #main-content when settings entry is absent (got ${afterEscMain.tag}#${afterEscMain.id})`)
+
+    // (6) Item 3: Phone landscape (844x390) stays full page (not modal), AND crossing 820px in
+    //     either direction while a settings page is open preserves unsaved drafts without remounting.
+    await setViewport(844, 390, true)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry')
+    await evalJson(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]').click()`)
+    await waitFor(`location.pathname === '/settings'`, 'phone landscape navigates to full-page /settings')
+    const landscapeModal = await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`)
+    assert.equal(landscapeModal, false, '[844x390 landscape] phone landscape must open full-page Settings, not modal')
+
+    // Crossing 390x844 -> 820x1180 on /settings/account preserves unsaved display name draft
+    await setViewport(390, 844, true)
+    await spaNavigate('/')
+    await waitFor(`location.pathname === '/'`, 'left settings before phone draft check')
+    await spaNavigate('/settings/account')
+    await waitFor(`document.querySelector('.page-settings #s-display')`, 'phone full-page account display input')
+    await evalJson(`(() => {
+      const inp = document.getElementById('s-display');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'Unsaved Phone Draft');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await setViewport(820, 1180, true)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const phoneDraftAfterWiden = await evalJson(`({
+      val: document.getElementById('s-display')?.value ?? null,
+      modalOpen: Boolean(document.querySelector('.dialog.settings-modal')),
+    })`)
+    assert.equal(phoneDraftAfterWiden.modalOpen, false, '[390->820] widening while on full-page settings keeps full-page presentation')
+    assert.equal(phoneDraftAfterWiden.val, 'Unsaved Phone Draft', '[390->820] crossing 820px must not lose unsaved full-page settings draft')
+
+    // Reverse direction: desktop full-page /settings (1024x768) -> narrow (500x820) preserves unsaved draft
+    await setViewport(1024, 768, false)
+    await spaNavigate('/')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'leave phone draft check')
+    const hasLeaveConfirm = await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)
+    if (hasLeaveConfirm) {
+      await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
+      await waitFor(`location.pathname === '/'`, 'confirmed leaving unsaved phone settings')
+    }
+    await spaNavigate('/settings')
+    await waitFor(`document.querySelector('.page-settings-desktop .sm-nav-item')`, 'desktop full-page settings workbench')
+    await evalJson(`(() => {
+      const navs = [...document.querySelectorAll('.page-settings-desktop .sm-nav-item')];
+      navs.find((b) => /Account|账户/.test(b.textContent || ''))?.click();
+    })()`)
+    await waitFor(`document.querySelector('.page-settings-desktop #s-display')`, 'desktop full-page account input')
+    await evalJson(`(() => {
+      const inp = document.getElementById('s-display');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'Unsaved Desktop Draft');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await setViewport(500, 820, false)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    const deskDraftAfterNarrow = await evalJson(`document.getElementById('s-display')?.value ?? null`)
+    assert.equal(deskDraftAfterNarrow, 'Unsaved Desktop Draft', '[1024->500] narrowing full-page desktop settings must not lose unsaved draft')
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {

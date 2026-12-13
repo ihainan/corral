@@ -28,6 +28,25 @@ const { t, setLang } = i18nMod
 function createReactHarness() {
   const slots = []
   let idx = 0
+  let pendingLayoutEffects = []
+  let pendingEffects = []
+
+  const depsChanged = (prev, next) =>
+    !prev || !next || prev.length !== next.length || next.some((d, j) => !Object.is(d, prev[j]))
+
+  const flushList = (list) => {
+    for (const entry of list) {
+      if (typeof entry.cleanup === 'function') {
+        try {
+          entry.cleanup()
+        } catch {
+          /* ignore */
+        }
+        entry.cleanup = undefined
+      }
+      entry.cleanup = entry.fn()
+    }
+  }
 
   const React = {
     Fragment: Symbol('Fragment'),
@@ -66,13 +85,29 @@ function createReactHarness() {
     useCallback(fn, deps) {
       const i = idx++
       const prev = slots[i]
-      if (!prev || !deps || prev.deps.length !== deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]))) {
+      if (!prev || depsChanged(prev.deps, deps)) {
         slots[i] = { fn, deps: deps ? [...deps] : null }
       }
       return slots[i].fn
     },
-    useEffect() {},
-    useLayoutEffect() {},
+    useEffect(fn, deps) {
+      const i = idx++
+      const prev = slots[i]
+      if (!prev || depsChanged(prev.deps, deps)) {
+        const entry = { fn, deps: deps ? [...deps] : null, cleanup: prev?.cleanup }
+        slots[i] = entry
+        pendingEffects.push(entry)
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      const i = idx++
+      const prev = slots[i]
+      if (!prev || depsChanged(prev.deps, deps)) {
+        const entry = { fn, deps: deps ? [...deps] : null, cleanup: prev?.cleanup }
+        slots[i] = entry
+        pendingLayoutEffects.push(entry)
+      }
+    },
     useId: () => 'id',
   }
 
@@ -80,7 +115,24 @@ function createReactHarness() {
     React,
     render(Component, props = {}) {
       idx = 0
-      return Component(props)
+      pendingLayoutEffects = []
+      pendingEffects = []
+      const tree = Component(props)
+      const le = pendingLayoutEffects
+      const pe = pendingEffects
+      pendingLayoutEffects = []
+      pendingEffects = []
+      flushList(le)
+      flushList(pe)
+      return tree
+    },
+    unmount() {
+      for (const s of slots) {
+        if (s && typeof s.cleanup === 'function') {
+          s.cleanup()
+          s.cleanup = undefined
+        }
+      }
     },
   }
 }
@@ -163,21 +215,39 @@ const { ToastProvider } = await import(toDataUrl(transformedUi, true))
 
 const origSetTimeout = globalThis.setTimeout
 const origClearTimeout = globalThis.clearTimeout
+const origDateNow = Date.now
 const clock = createFakeClock()
 globalThis.setTimeout = clock.setTimeout
 globalThis.clearTimeout = clock.clearTimeout
+Date.now = clock.now
 
 function renderProvider() {
   const tree = harness.render(ToastProvider, { children: null })
+  const container = findAll(
+    tree.props.children,
+    (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.split(' ').includes('toasts'),
+  )[0]
   const toasts = findAll(
     tree.props.children,
     (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.split(' ').includes('toast'),
   )
-  return { toast: tree.props.value, toasts }
+  return { toast: tree.props.value, container, toasts }
 }
 
 function renderToasts() {
   return renderProvider().toasts
+}
+
+// Advance fake clock in steps while re-rendering after timer callbacks (just like React commits setState).
+function advanceAndRender(ms) {
+  const target = clock.now() + ms
+  while (clock.now() < target) {
+    const before = clock.now()
+    clock.advance(Math.min(1, target - before))
+    // Fast path: advance directly to next timer boundary via clock.advance
+    break
+  }
+  return renderProvider()
 }
 
 try {
@@ -190,6 +260,7 @@ try {
   // 1. Sticky toast stays visible past 12s (and 60s), renders close button with localized aria-label.
   let reloaded = 0
   toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloaded++ }, { sticky: true })
+  renderToasts()
   assert.equal(clock.pendingCount(), 0, 'sticky toast must not schedule an auto-dismiss timer')
 
   clock.advance(12000)
@@ -213,54 +284,75 @@ try {
   assert.equal(closeBtnsEn[0].props['aria-label'], 'Close')
   setLang('zh-CN')
 
-  // 2. Three (and more) normal toasts arriving after a sticky toast must not evict the sticky toast,
-  //    and the visible stack is capped at 3 items total (sticky + latest 2 non-sticky visible).
+  // 2. Three (and more) normal toasts arriving after a sticky toast must not evict the sticky toast
+  //    or already-visible items; the 3rd & 4th wait in queue and promote once earlier items expire.
   toast('normal-1')
   toast('normal-2')
-  toast('normal-3')
   toasts = renderToasts()
-  assert.equal(toasts.length, 3, 'visible stack is capped at 3 (sticky + 2 newest normal toasts)')
-  assert.ok(toasts.some((el) => textOf(el).includes(t('app.updated'))), 'sticky toast survives 3 subsequent normal toasts')
+  assert.equal(toasts.length, 3, 'visible stack reaches cap of 3 (sticky + normal-1 + normal-2)')
+  assert.ok(toasts.some((el) => textOf(el).includes(t('app.updated'))), 'sticky toast stays visible')
+  assert.ok(toasts.some((el) => textOf(el).includes('normal-1')) && toasts.some((el) => textOf(el).includes('normal-2')))
 
-  // A 4th normal toast keeps the visible cap at 3 while sticky toast survives and newest items show.
+  toast('normal-3')
   toast('normal-4')
   toasts = renderToasts()
-  assert.equal(toasts.length, 3, 'visible stack stays capped at 3 after 4th normal toast')
-  const texts = toasts.map(textOf)
-  assert.ok(texts.some((s) => s.includes(t('app.updated'))), 'sticky toast survives 4 subsequent normal toasts')
-  assert.ok(!texts.some((s) => s.includes('normal-1')), 'older normal toast is not rendered past the 3-item cap')
-  assert.ok(texts.some((s) => s.includes('normal-3')) && texts.some((s) => s.includes('normal-4')))
+  assert.equal(toasts.length, 3, 'visible stack stays capped at 3 when normal-3 and normal-4 queue')
+  let texts = toasts.map(textOf)
+  assert.ok(texts.some((s) => s.includes(t('app.updated'))), 'sticky toast survives subsequent normal toasts')
+  assert.ok(texts.some((s) => s.includes('normal-1')) && texts.some((s) => s.includes('normal-2')), 'already-visible items are never unmounted by newly queued items')
+  assert.ok(!texts.some((s) => s.includes('normal-3')), 'normal-3 waits in queue until a slot opens')
 
-  // Normal toasts do NOT render a close button, and still auto-dismiss after 2.6s.
-  const normalEl = toasts.find((el) => textOf(el).includes('normal-4'))
+  // Normal toasts do NOT render a close button, and auto-dismiss after 2.6s; queued items start
+  // their own full 2.6s timer only once they become visible.
+  const normalEl = toasts.find((el) => textOf(el).includes('normal-1'))
   assert.equal(
     findAll(normalEl, (n) => n.type === 'button' && n.props?.className?.includes('toast-close')).length,
     0,
     'non-sticky toast must not render a close button',
   )
-  clock.advance(3000)
+  clock.advance(2600)
+  toasts = renderToasts()
+  texts = toasts.map(textOf)
+  assert.equal(toasts.length, 3, 'normal-3 and normal-4 promote once normal-1 and normal-2 expire')
+  assert.ok(texts.some((s) => s.includes('normal-3')) && texts.some((s) => s.includes('normal-4')))
+  clock.advance(2599)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3, 'promoted normal-3 and normal-4 keep their full 2.6s visible lifetime')
+  clock.advance(1)
   toasts = renderToasts()
   assert.equal(toasts.length, 1, 'all normal toasts auto-dismissed while sticky toast remains')
   assert.ok(textOf(toasts[0]).includes(t('app.updated')))
 
-  // 2b. toast.notice() shares the same stack and visual classes (.toast.is-notice, .toast-action, .toast-close),
-  //     and a queued notice promotes back into the 3-item cap once a newer transient toast dismisses.
+  // 2b. Item 5: Actionable notice is NEVER evicted/unmounted by subsequent short plain toasts.
   let noticeRan = 0
   toast.notice({
     title: '辅助进程已更新到 0.2.0',
     body: '1 台主机',
     action: { label: '更新内容', run: () => noticeRan++ },
   })
+  toasts = renderToasts()
+  assert.equal(toasts.length, 2, 'sticky + actionable notice visible')
   toast('plain-a')
   toast('plain-b')
+  toast('plain-c')
   toasts = renderToasts()
-  assert.equal(toasts.length, 3, 'sticky + 2 newest plain toasts fill the 3-item cap while notice waits')
+  assert.equal(toasts.length, 3, 'stack stays capped at 3')
   assert.ok(toasts.some((el) => textOf(el).includes(t('app.updated'))), 'sticky toast stays visible')
-  assert.ok(toasts.some((el) => textOf(el).includes('plain-a')) && toasts.some((el) => textOf(el).includes('plain-b')))
-  // Plain toasts auto-dismiss after 2.6s; notice (10s duration) promotes back into view!
-  clock.advance(3000)
+  assert.ok(toasts.some((el) => el.props.className.includes('is-notice')), 'actionable notice is NEVER evicted by short plain toasts')
+  assert.ok(toasts.some((el) => textOf(el).includes('plain-a')), 'plain-a takes the 3rd slot while plain-b/c wait')
+  assert.ok(!toasts.some((el) => textOf(el).includes('plain-b')), 'plain-b waits in queue instead of evicting actionable notice')
+  // After 2.6s plain-a expires and plain-b promotes while actionable notice stays continuously mounted.
+  clock.advance(2600)
   toasts = renderToasts()
-  assert.equal(toasts.length, 2, 'waiting notice promotes back once brief plain toasts expire')
+  assert.equal(toasts.length, 3)
+  assert.ok(toasts.some((el) => el.props.className.includes('is-notice')), 'actionable notice remains mounted continuously')
+  assert.ok(toasts.some((el) => textOf(el).includes('plain-b')), 'plain-b promoted into freed slot')
+  clock.advance(2600)
+  toasts = renderToasts()
+  assert.ok(toasts.some((el) => textOf(el).includes('plain-c')), 'plain-c promoted into freed slot')
+  clock.advance(2600)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 2, 'sticky + actionable notice remain after short toasts finish')
   const noticeEl = toasts.find((el) => el.props.className.includes('is-notice'))
   assert.ok(noticeEl, 'notice renders inside the unified .toast stack with is-notice class')
   const noticeActionBtn = findAll(noticeEl, (n) => n.type === 'button' && n.props?.className?.includes('toast-action'))[0]
@@ -281,6 +373,120 @@ try {
   assert.equal(renderToasts().length, 0, 'sticky toast disappears after clicking close')
   assert.equal(reloaded, 0, 'closing sticky toast must not invoke action')
 
+  // 3b. Item 1: 4 failure notices arriving together — queued 4th does NOT expire before shown,
+  //     and onShown fires only once each notice actually becomes visible.
+  const shownFailureIds = []
+  for (let i = 1; i <= 4; i++) {
+    toast.notice({
+      title: `Host-${i} update failed`,
+      body: '0.1.9 -> 0.2.0',
+      error: true,
+      onShown: () => shownFailureIds.push(i),
+    })
+  }
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3, 'first 3 failure notices become visible immediately')
+  assert.deepEqual(shownFailureIds, [1, 2, 3], 'only the 3 actually visible notices fire onShown')
+  clock.advance(5999)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3, 'first 3 failure notices still visible at 5999ms')
+  assert.deepEqual(shownFailureIds, [1, 2, 3], 'queued 4th notice still not marked shown before becoming visible')
+  clock.advance(1)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 1, '4th failure notice promotes into view when first 3 expire at 6000ms')
+  assert.ok(textOf(toasts[0]).includes('Host-4'), '4th failure notice is rendered')
+  assert.deepEqual(shownFailureIds, [1, 2, 3, 4], '4th failure notice fires onShown only once visible')
+  clock.advance(5999)
+  toasts = renderToasts()
+  assert.equal(toasts.length, 1, '4th failure notice gets its full 6000ms visible lifetime')
+  clock.advance(1)
+  assert.equal(renderToasts().length, 0, '4th failure notice expires at 12000ms')
+
+  // 3c. Item 1: 8 error notices in a single burst are NEVER silently dropped by queue cap.
+  const burstShown = []
+  for (let i = 1; i <= 8; i++) {
+    toast.notice({
+      title: `BurstFail-${i}`,
+      body: 'failed',
+      error: true,
+      onShown: () => burstShown.push(i),
+    })
+  }
+  renderToasts()
+  assert.deepEqual(burstShown, [1, 2, 3])
+  clock.advance(6000)
+  renderToasts()
+  assert.deepEqual(burstShown, [1, 2, 3, 4, 5, 6])
+  clock.advance(6000)
+  renderToasts()
+  assert.deepEqual(burstShown, [1, 2, 3, 4, 5, 6, 7, 8], 'all 8 error notices must be shown without silent drops')
+  clock.advance(6000)
+  assert.equal(renderToasts().length, 0)
+
+  // 3d. Item 1: Hover and focus pause visible auto-dismiss timers and resume remaining time.
+  toast.notice({ title: 'Hover pause test', body: 'body', durationMs: 6000 })
+  let rendered = renderProvider()
+  assert.equal(rendered.toasts.length, 1)
+  clock.advance(2500)
+  rendered = renderProvider()
+  assert.equal(rendered.toasts.length, 1)
+  assert.equal(typeof rendered.container.props.onMouseEnter, 'function', '.toasts must attach hover pause handler')
+  rendered.container.props.onMouseEnter()
+  rendered = renderProvider()
+  clock.advance(20000)
+  rendered = renderProvider()
+  assert.equal(rendered.toasts.length, 1, 'hovered toast stack must pause auto-dismiss timers')
+  rendered.container.props.onMouseLeave()
+  rendered = renderProvider()
+  clock.advance(3499)
+  assert.equal(renderToasts().length, 1, 'remaining 3500ms resumes cleanly after mouse leave')
+  clock.advance(1)
+  assert.equal(renderToasts().length, 0, 'toast expires after remaining time completes')
+
+  toast.notice({ title: 'Focus pause test', body: 'body', durationMs: 6000 })
+  rendered = renderProvider()
+  clock.advance(2000)
+  assert.equal(typeof rendered.container.props.onFocus, 'function', '.toasts must attach focus pause handler')
+  rendered.container.props.onFocus()
+  rendered = renderProvider()
+  clock.advance(20000)
+  assert.equal(renderToasts().length, 1, 'focused toast stack must pause auto-dismiss timers')
+  rendered.container.props.onBlur({ currentTarget: { contains: () => false }, relatedTarget: null })
+  rendered = renderProvider()
+  clock.advance(3999)
+  assert.equal(renderToasts().length, 1, 'remaining 4000ms resumes cleanly after blur')
+  clock.advance(1)
+  assert.equal(renderToasts().length, 0)
+
+  // 3e. Item 5: 4th sticky toast waits in queue instead of evicting the 1st sticky toast.
+  for (let i = 1; i <= 4; i++) {
+    toast(`sticky-${i}`, false, undefined, { sticky: true })
+  }
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3)
+  assert.ok(toasts.some((el) => textOf(el).includes('sticky-1')), 'sticky-1 is never evicted by sticky-4')
+  assert.ok(!toasts.some((el) => textOf(el).includes('sticky-4')), 'sticky-4 waits in queue')
+  findAll(toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0].props.onClick()
+  toasts = renderToasts()
+  assert.equal(toasts.length, 3)
+  assert.ok(toasts.some((el) => textOf(el).includes('sticky-4')), 'sticky-4 promotes once a sticky slot frees')
+  for (let k = 0; k < 3; k++) {
+    toasts = renderToasts()
+    findAll(toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0].props.onClick()
+  }
+  assert.equal(renderToasts().length, 0)
+
+  // 3f. Item 7: __corralToastHold deterministically pauses auto-dismiss timers for layout tests.
+  globalThis.__corralToastHold = true
+  toast('held-toast')
+  renderToasts()
+  clock.advance(30000)
+  assert.equal(renderToasts().length, 1, '__corralToastHold must freeze auto-dismiss timers')
+  globalThis.__corralToastHold = false
+  renderToasts()
+  clock.advance(2600)
+  assert.equal(renderToasts().length, 0, 'clearing __corralToastHold resumes auto-dismiss timers')
+
   // 4. Clicking the action button on a sticky toast invokes the action and dismisses the toast.
   toast(t('app.updated'), false, { label: t('app.reload'), run: () => reloaded++ }, { sticky: true })
   toasts = renderToasts()
@@ -293,6 +499,7 @@ try {
 
   // 5. Non-sticky toast with action still auto-dismisses after 12s (existing behavior preserved).
   toast('undoable', false, { label: 'Undo', run: () => {} })
+  renderToasts()
   clock.advance(11999)
   assert.equal(renderToasts().length, 1, 'non-sticky action toast stays before 12s')
   clock.advance(1)
@@ -311,12 +518,23 @@ try {
   findAll(toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0].props.onClick()
   assert.equal(renderToasts().length, 0)
 
-  // 7. UpdateNotice wiring & CSS contracts: sticky option used, mobile tabbar clearance preserved.
+  // 7. UpdateNotice & CorraldUpdateNotices wiring & CSS contracts.
   const appSrc = readRel('../src/app.tsx')
   assert.match(
     appSrc,
     /toast\(\s*t\('app\.updated'\),\s*false,\s*\{\s*label:\s*t\('app\.reload'\),\s*run:\s*\(\)\s*=>\s*[\s\S]*?reloadPage\(\)[\s\S]*?\},\s*\{\s*sticky:\s*true\b[\s\S]*?\},\s*\)/,
     'UpdateNotice must pass { sticky: true } to toast()',
+  )
+  const noticesSrc = readRel('../src/components/CorraldUpdateNotices.tsx')
+  assert.doesNotMatch(
+    noticesSrc,
+    /markCorraldNoticesSeen\(grouped\.allIds\)/,
+    'CorraldUpdateNotices must not eagerly mark all queued notices seen before they are shown',
+  )
+  assert.match(
+    noticesSrc,
+    /onShown\s*:/,
+    'CorraldUpdateNotices must mark standard notices seen only when onShown fires',
   )
   const appCss = readRel('../src/styles/app.css')
   assert.match(
@@ -330,8 +548,11 @@ try {
     'sticky toasts must enable pointer events so close button is clickable even without an action',
   )
 
+  harness.unmount()
   console.log('sticky toast: all tests passed')
 } finally {
+  delete globalThis.__corralToastHold
+  Date.now = origDateNow
   globalThis.setTimeout = origSetTimeout
   globalThis.clearTimeout = origClearTimeout
 }

@@ -258,7 +258,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
         title={t('nav.settings') + ' (' + (/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘,' : 'Ctrl+,') + ')'}
         aria-label={t('nav.settings')}
         onClick={(e) => {
-          if (isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
+          if (isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings' && !path.startsWith('/settings/')) {
             e.preventDefault()
             openSettingsModal(active === 'agents' ? 'chat' : undefined) // (from the conversations: their own part)
           }

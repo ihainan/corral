@@ -175,10 +175,11 @@ import { AccessTokensSubpage } from './AccessTokens'
 import { isBuiltin, layoutIn } from '../terminal/layout'
 
 // Settings modal event: opens the two-column native-style Settings dialog over
-// the current workspace (preserving live agents & terminals) on desktop and
-// tablet widths (>= 820px); phones (< 820px) stay full page.
+// the current workspace (preserving live agents & terminals) when the viewport
+// has room in both dimensions (>= 820px wide and >= 600px tall); narrow screens
+// and landscape phones (e.g. 844x390) stay on the full page.
 export const OPEN_SETTINGS = 'corral.openSettings'
-const DESKTOP_SETTINGS_MQ = '(min-width: 820px)'
+const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (min-height: 600px)'
 export function isDesktopSettings(): boolean {
   return window.matchMedia(DESKTOP_SETTINGS_MQ).matches
 }
@@ -208,18 +209,6 @@ export function openSettingsModal(
     const dest = focus ? base + '?focus=' + encodeURIComponent(focus) : base
     navigate(dest)
   }
-}
-
-function useDesktopSettings(): boolean {
-  const [ok, setOk] = useState(isDesktopSettings)
-  useEffect(() => {
-    const mq = window.matchMedia(DESKTOP_SETTINGS_MQ)
-    const on = () => setOk(mq.matches)
-    on()
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-  return ok
 }
 
 export type { SettingsCatId, SettingsSubId } from './settingsNav'
@@ -3158,35 +3147,77 @@ function SettingsWorkbench({
     }
   }
 
-  useEffect(() => {
-    if (!modal || typeof window === 'undefined') return
-    let raf = 0
-    const ensureFocusedVisible = () => {
-      cancelAnimationFrame(raf)
-      raf = requestAnimationFrame(() => {
-        const body = bodyRef.current
-        const active = document.activeElement
-        if (!body || !(active instanceof HTMLElement) || !body.contains(active)) return
-        if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
-        const br = body.getBoundingClientRect()
-        const ar = active.getBoundingClientRect()
-        if (ar.bottom > br.bottom - 12 || ar.top < br.top + 12) {
-          active.scrollIntoView({ block: 'nearest', behavior: 'auto' })
-        }
-      })
-    }
+  const [shortViewport, setShortViewport] = useState(false)
+
+  const scrollFocusedFieldIntoView = useCallback(() => {
+    const shell = shellRef.current
     const body = bodyRef.current
+    const active = document.activeElement
+    if (!shell || !(active instanceof HTMLElement) || !shell.contains(active)) return
+    if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
     const vv = window.visualViewport
-    body?.addEventListener('focusin', ensureFocusedVisible)
+    const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
+    const vvTop = vv && !zoomed ? Math.max(0, vv.offsetTop) : 0
+    const vvBottom = vv && !zoomed ? vvTop + vv.height : window.innerHeight
+    const shellOverflow = getComputedStyle(shell).overflowY
+    const shellScrolls =
+      (shellOverflow === 'auto' || shellOverflow === 'scroll') && shell.scrollHeight > shell.clientHeight
+    const scroller = shellScrolls ? shell : body
+    if (!scroller) return
+    const sr = scroller.getBoundingClientRect()
+    const head = shell.querySelector<HTMLElement>('.sm-head')
+    const inBody = Boolean(body && body.contains(active))
+    const topBound =
+      Math.max(sr.top, vvTop) +
+      (shellScrolls && inBody && head ? Math.ceil(head.getBoundingClientRect().height) : 0)
+    const bottomBound = Math.min(sr.bottom, vvBottom)
+    const ar = active.getBoundingClientRect()
+    const avail = Math.max(0, bottomBound - topBound)
+    const pad = Math.min(8, Math.max(0, Math.floor((avail - ar.height) / 2)))
+    if (ar.bottom > bottomBound - pad) {
+      scroller.scrollTop += ar.bottom - (bottomBound - pad)
+    } else if (ar.top < topBound + pad) {
+      scroller.scrollTop -= topBound + pad - ar.top
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!modal || typeof window === 'undefined') {
+      setShortViewport(false)
+      return
+    }
+    let raf = 0
+    const syncShort = () => {
+      const vv = window.visualViewport
+      const zoomed = vv ? (vv.scale ?? 1) > 1.01 : false
+      const effH = vv && !zoomed ? vv.height : window.innerHeight
+      setShortViewport(effH <= 420)
+    }
+    const ensureFocusedVisible = () => {
+      syncShort()
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(scrollFocusedFieldIntoView)
+    }
+    syncShort()
+    const shell = shellRef.current
+    const vv = window.visualViewport
+    shell?.addEventListener('focusin', ensureFocusedVisible)
+    window.addEventListener('resize', ensureFocusedVisible)
     vv?.addEventListener('resize', ensureFocusedVisible)
     vv?.addEventListener('scroll', ensureFocusedVisible)
     return () => {
       cancelAnimationFrame(raf)
-      body?.removeEventListener('focusin', ensureFocusedVisible)
+      shell?.removeEventListener('focusin', ensureFocusedVisible)
+      window.removeEventListener('resize', ensureFocusedVisible)
       vv?.removeEventListener('resize', ensureFocusedVisible)
       vv?.removeEventListener('scroll', ensureFocusedVisible)
     }
-  }, [modal])
+  }, [modal, scrollFocusedFieldIntoView])
+
+  useLayoutEffect(() => {
+    if (!modal || !shortViewport) return
+    scrollFocusedFieldIntoView()
+  }, [modal, shortViewport, scrollFocusedFieldIntoView])
 
   useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
@@ -3226,7 +3257,7 @@ function SettingsWorkbench({
   )
 
   return (
-    <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
+    <div ref={shellRef} className={'sm-shell' + (modal ? ' is-modal' : ' is-page') + (modal && shortViewport ? ' is-short-vv' : '')}>
       <aside className="sm-side" aria-label={t('settings.title')}>
         <div className="sm-side-top">
           <span className="sm-brand">{t('settings.title')}</span>
@@ -3392,6 +3423,20 @@ function SettingsWorkbench({
   )
 }
 
+function findVisibleSettingsEntry(): HTMLElement | null {
+  const candidates = document.querySelectorAll<HTMLElement>(
+    '.wb-rail a[href="/settings"], .tabbar a[href="/settings"], .sidebar a[href="/settings"]',
+  )
+  for (const el of candidates) {
+    if (!el.isConnected || el.closest('[inert], .inactive, [hidden]')) continue
+    const cs = getComputedStyle(el)
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 && r.height > 0) return el
+  }
+  return null
+}
+
 export function SettingsDialog({
   initialCat,
   initialSub,
@@ -3418,6 +3463,7 @@ export function SettingsDialog({
       onGuardedClose={() => setGuardedCloseNonce((n) => n + 1)}
       hideTitle
       guard={dirty}
+      fallbackFocus={findVisibleSettingsEntry}
       className="dlg settings-modal"
       dialogProps={{ 'data-touch-nofocus': '' } as React.HTMLAttributes<HTMLDivElement>}
     >
@@ -3498,7 +3544,10 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 }
 
 export function SettingsPage() {
-  const desktop = useDesktopSettings()
+  // Keep the initial presentation mode until the user leaves settings so
+  // resizing or rotating across the desktop threshold never remounts forms
+  // and drops unsaved drafts.
+  const [desktop] = useState(isDesktopSettings)
   const path = usePath()
   const { me, setMe, boot } = useSession()
   const toast = useToast()

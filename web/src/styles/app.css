@@ -1030,7 +1030,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 @media (max-width: 759.98px) { .toasts { bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); } }
 html.term-mode .toasts { top: calc(env(safe-area-inset-top, 0px) + 56px); bottom: auto; }
 html.term-mode:has(.agents-phone) .toasts { top: auto; bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); }
-.toast { display: flex; gap: 10px; align-items: center; width: fit-content; max-width: 100%; background: var(--surface); color: var(--fg); border-radius: var(--r-lg); padding: 10px 14px; font-size: var(--fs-ui); line-height: var(--lh-ui); box-shadow: var(--shadow-pop); animation: rise 0.18s var(--ease); }
+.toast { display: flex; gap: 10px; align-items: center; width: fit-content; max-width: 100%; background: var(--surface); color: var(--fg); border-radius: var(--r-lg); padding: 10px 14px; font-size: var(--fs-ui); line-height: var(--lh-ui); box-shadow: var(--shadow-pop); pointer-events: auto; animation: rise 0.18s var(--ease); }
+.toast-overflow { display: inline-flex; align-items: center; justify-content: center; max-width: 100%; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; box-shadow: var(--shadow-pop); pointer-events: auto; animation: fade 0.14s var(--ease); }
 .toasts.is-top .toast { animation: drop 0.18s var(--ease); }
 .toast-ic { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ok); }
 .toast-msg { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
@@ -2327,6 +2328,17 @@ details.adv > .form { margin-top: 16px; }
   .sm-nav-item .sm-nav-chev { display: none; }
   .sm-head { padding: 0 12px 0 16px; }
   .sm-body { padding: 16px 16px 24px; }
+  .sm-shell.is-modal.is-short-vv {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scroll-padding-top: 40px;
+    scroll-padding-bottom: 12px;
+  }
+  .sm-shell.is-modal.is-short-vv > .sm-side { flex: none; }
+  .sm-shell.is-modal.is-short-vv > .sm-main { flex: none; overflow: visible; }
+  .sm-shell.is-modal.is-short-vv .sm-head { position: sticky; top: 0; z-index: 3; background: var(--bg); }
+  .sm-shell.is-modal.is-short-vv .sm-body { flex: none; overflow: visible; }
 }
 .sm-card-foot {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -2508,6 +2520,27 @@ details.adv > .form { margin-top: 16px; }
     border-radius: var(--r-xl) var(--r-xl) 0 0; border-bottom: 0;
   }
 }
+/* Short visual viewport while Settings modal is open (e.g. narrow modal above soft
+   keyboard or rotated short window): claim the full visual viewport, compact the
+   header, and let narrow stacked search/nav scroll out of the way of focused fields. */
+.overlay:has(.sm-shell.is-modal.is-short-vv) {
+  top: max(var(--vv-top, 0px), env(safe-area-inset-top, 0px));
+  height: calc(var(--vv-top, 0px) + var(--vv-h, 100dvh) - max(var(--vv-top, 0px), env(safe-area-inset-top, 0px)));
+  padding: 0;
+  place-items: stretch;
+}
+.overlay > .dialog.settings-modal:has(.sm-shell.is-modal.is-short-vv),
+.overlay.sheet-mode > .dialog.settings-modal:has(.sm-shell.is-modal.is-short-vv) {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: 100%;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+.sm-shell.is-modal.is-short-vv .sm-head { height: 36px; padding: 0 8px 0 12px; }
+.sm-shell.is-modal.is-short-vv .sm-body { padding: 10px 14px 16px; gap: 12px; }
 /* Keys, recordings and users as tables too (UI 12, fourth batch). */
 .desk-table .desk-col-when { width: 140px; }
 .desk-table .desk-col-count { width: 96px; }

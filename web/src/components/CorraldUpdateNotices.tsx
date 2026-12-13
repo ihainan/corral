@@ -56,15 +56,49 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   const latestUserIdRef = useRef<number | undefined>(userId)
   latestUserIdRef.current = userId
   const shownStandardIdsRef = useRef<Set<number>>(new Set())
+  const markedSeenIdsRef = useRef<Set<number>>(new Set())
+  const pendingSeenIdsRef = useRef<Set<number>>(new Set())
+  const seenFlushScheduledRef = useRef(false)
   const dismissedNoticeIdsRef = useRef<Set<number>>(new Set())
   const activeControllerRef = useRef<AbortController | null>(null)
   const genRef = useRef(0)
+
+  const scheduleMarkSeen = useCallback((ids: number[]) => {
+    const reqUser = latestUserIdRef.current
+    if (!reqUser) return
+    let added = false
+    for (const id of ids) {
+      if (markedSeenIdsRef.current.has(id) || pendingSeenIdsRef.current.has(id)) continue
+      pendingSeenIdsRef.current.add(id)
+      added = true
+    }
+    if (!added || seenFlushScheduledRef.current) return
+    seenFlushScheduledRef.current = true
+    queueMicrotask(() => {
+      seenFlushScheduledRef.current = false
+      if (latestUserIdRef.current !== reqUser) {
+        pendingSeenIdsRef.current.clear()
+        return
+      }
+      const batch = [...pendingSeenIdsRef.current]
+      pendingSeenIdsRef.current.clear()
+      if (batch.length === 0) return
+      for (const id of batch) markedSeenIdsRef.current.add(id)
+      void markCorraldNoticesSeen(batch).catch(() => {
+        if (latestUserIdRef.current !== reqUser) return
+        for (const id of batch) markedSeenIdsRef.current.delete(id)
+      })
+    })
+  }, [])
 
   useLayoutEffect(() => {
     genRef.current++
     activeControllerRef.current?.abort()
     activeControllerRef.current = null
     shownStandardIdsRef.current.clear()
+    markedSeenIdsRef.current.clear()
+    pendingSeenIdsRef.current.clear()
+    seenFlushScheduledRef.current = false
     dismissedNoticeIdsRef.current.clear()
     setChangelogVersion(null)
     setAutoScopeNotices([])
@@ -100,16 +134,26 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
 
       const { autoScope, standard } = splitCorraldUpdateNotices(payload.notices)
 
-      // 1. Standard update outcome notices -> corner toasts, marked seen immediately.
+      // 1. Standard update outcome notices -> unified toast stack, marked seen
+      //    only once each notice actually becomes visible on screen.
       const freshStandard = standard.filter((n) => !shownStandardIdsRef.current.has(n.id))
       if (freshStandard.length > 0) {
         const grouped = groupCorraldUpdateNotices(freshStandard)
         if (grouped.allIds.length > 0) {
           for (const id of grouped.allIds) shownStandardIdsRef.current.add(id)
-          void markCorraldNoticesSeen(grouped.allIds).catch(() => {})
+
+          const failIdsByKey = new Map<string, number[]>()
+          for (const n of freshStandard) {
+            if (n.success || typeof n.id !== 'number') continue
+            const key = `${n.host_id}:${n.old_version}:${n.new_version}`
+            const list = failIdsByKey.get(key)
+            if (list) list.push(n.id)
+            else failIdsByKey.set(key, [n.id])
+          }
 
           if (grouped.mergedSuccess) {
             const ver = grouped.mergedSuccess.version
+            const successIds = grouped.mergedSuccess.ids
             toastRef.current.notice({
               title: t('corrald.note.updatedTitle', { version: ver.replace(/^v/, '').split('-')[0] || ver }),
               body: t('corrald.note.updatedHosts', { n: grouped.mergedSuccess.hostCount }),
@@ -117,9 +161,12 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                 label: t('corrald.changelogLink'),
                 run: () => setChangelogVersion(ver),
               },
+              onShown: () => scheduleMarkSeen(successIds),
             })
           }
           for (const f of grouped.failures) {
+            const key = `${f.host_id}:${f.old_version}:${f.new_version}`
+            const failIds = failIdsByKey.get(key) ?? [f.id]
             toastRef.current.notice({
               title: t('corrald.note.updateFailedTitle', { host: f.host_name || `#${f.host_id}` }),
               body: t('corrald.err.updateFailed', {
@@ -127,6 +174,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
                 prev: f.old_version || '?',
               }),
               error: true,
+              onShown: () => scheduleMarkSeen(failIds),
             })
           }
         }
@@ -151,7 +199,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         activeControllerRef.current = null
       }
     }
-  }, [])
+  }, [scheduleMarkSeen])
 
   useEffect(() => {
     if (!userId) return

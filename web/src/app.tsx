@@ -518,10 +518,11 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
       className="nav-item"
       href={i.href}
       onClick={(e) => {
-        if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
+        const onSettingsPage = path === '/settings' || path.startsWith('/settings/')
+        if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
           e.preventDefault()
           openSettingsModal()
-        } else if (i.key === 'sysconf' && isPlainPrimaryClick(e) && isDesktopSettings()) {
+        } else if (i.key === 'sysconf' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
           e.preventDefault()
           openSettingsModal('sysconf')
         }
@@ -574,7 +575,8 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
             className="tab"
             href={i.href}
             onClick={(e) => {
-              if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && path !== '/settings') {
+              const onSettingsPage = path === '/settings' || path.startsWith('/settings/')
+              if (i.key === 'settings' && isPlainPrimaryClick(e) && isDesktopSettings() && !onSettingsPage) {
                 e.preventDefault()
                 openSettingsModal()
               }
