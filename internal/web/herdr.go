@@ -2550,7 +2550,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	var refLogExpected *ReplyRefusalLogExpected
 	defer func() {
 		status, errCode, errMsg, errDetail := replyRW.parsedError()
-		var pendingRefusal *ReplyRefusalRecord
 		if status >= 400 && status != http.StatusUnauthorized && status != http.StatusBadRequest {
 			reason := refReason
 			if reason == "" {
@@ -2585,16 +2584,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					LogExpected:   refLogExpected,
 				}
 				s.enrichReplyRefusalFromSession(sess, pane, &rec)
-				if !s.closed.Load() {
+				if s.enqueueReplyRefusal(rec) {
 					replyRW.markRefusalRecorded()
-					pendingRefusal = &rec
 				}
 			}
 		}
-		replyRW.flush()
-		if pendingRefusal != nil {
-			s.recordReplyRefusalAsync(*pendingRefusal)
-		}
+		replyRW.writeResponse()
 	}()
 	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, pane)) // (the pane's, whichever connection: as the conversation's answer)
 	if err != nil {

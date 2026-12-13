@@ -2,13 +2,16 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"sort"
 	"testing"
 	"time"
 )
 
-func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
+func TestReplyRefusalsInsertPruneNotifyCheckAndClear(t *testing.T) {
 	ctx := context.Background()
 	s, err := OpenMemory()
 	if err != nil {
@@ -21,8 +24,8 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 
 	const maxAge = 14 * 24 * time.Hour
 
-	// Insert first record for host 10 / prompt_content_mismatch -> count 1.
-	id1, cnt1, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
+	// Insert first record for host 10 / prompt_content_mismatch.
+	id1, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
 		CreatedAtMs:   now.UnixMilli(),
 		UserID:        7,
 		HostID:        10,
@@ -43,18 +46,20 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 		PromptStruct:  `{"kind":"claude_permission"}`,
 		PromptRegion:  "Bash command",
 		ScreenText:    "full screen 1",
+		ScreenSource:  "gateway_cache",
 		LogExpected:   `{"tool":"Bash","input":{"command":"echo hi"}}`,
-	}, maxAge, 1000)
-	if err != nil {
-		t.Fatalf("InsertReplyRefusal 1: %v", err)
+	})
+	if err != nil || id1 <= 0 {
+		t.Fatalf("InsertReplyRefusal 1 = (%d, %v)", id1, err)
 	}
-	if id1 <= 0 || cnt1 != 1 {
-		t.Fatalf("insert 1 = (id=%d, cnt=%d), want (>0, 1)", id1, cnt1)
+	retained, recentOthers, total, err := s.ReplyRefusalNotifyCheck(ctx, id1, 10, "node-a", "prompt_content_mismatch", now, maxAge, 1000, time.Hour)
+	if err != nil || !retained || recentOthers != 0 || total != 1 {
+		t.Fatalf("notifyCheck 1 = (retained=%v, recent=%d, total=%d, err=%v), want (true, 0, 1, nil)", retained, recentOthers, total, err)
 	}
 
-	// Second record on same host+reason -> count 2.
-	now = now.Add(time.Minute)
-	_, cnt2, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
+	// Second record on same host+reason 10m later -> recentOthers=1, total=2.
+	now = now.Add(10 * time.Minute)
+	id2, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
 		CreatedAtMs: now.UnixMilli(),
 		UserID:      7,
 		HostID:      10,
@@ -65,17 +70,18 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 		Stage:       "before_enter",
 		Reason:      "prompt_content_mismatch",
 		ScreenText:  "full screen 2",
-	}, maxAge, 1000)
+	})
 	if err != nil {
 		t.Fatalf("InsertReplyRefusal 2: %v", err)
 	}
-	if cnt2 != 2 {
-		t.Fatalf("cnt2 = %d, want 2", cnt2)
+	retained, recentOthers, total, err = s.ReplyRefusalNotifyCheck(ctx, id2, 10, "node-a", "prompt_content_mismatch", now, maxAge, 1000, time.Hour)
+	if err != nil || !retained || recentOthers != 1 || total != 2 {
+		t.Fatalf("notifyCheck 2 = (retained=%v, recent=%d, total=%d, err=%v), want (true, 1, 2, nil)", retained, recentOthers, total, err)
 	}
 
-	// Different host -> count 1.
+	// Different host -> recentOthers=0, total=1.
 	now = now.Add(time.Minute)
-	id3, cnt3, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
+	id3, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
 		CreatedAtMs: now.UnixMilli(),
 		UserID:      8,
 		HostID:      11,
@@ -86,12 +92,13 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 		Stage:       "pre_submit",
 		Reason:      "menu_unreadable",
 		ScreenText:  "full screen 3",
-	}, maxAge, 1000)
+	})
 	if err != nil {
 		t.Fatalf("InsertReplyRefusal 3: %v", err)
 	}
-	if cnt3 != 1 {
-		t.Fatalf("cnt3 = %d, want 1", cnt3)
+	retained, recentOthers, total, err = s.ReplyRefusalNotifyCheck(ctx, id3, 11, "node-b", "menu_unreadable", now, maxAge, 1000, time.Hour)
+	if err != nil || !retained || recentOthers != 0 || total != 1 {
+		t.Fatalf("notifyCheck 3 = (retained=%v, recent=%d, total=%d, err=%v), want (true, 0, 1, nil)", retained, recentOthers, total, err)
 	}
 
 	// Filter checks: all, by reason, by host, by agent.
@@ -111,51 +118,65 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 		t.Fatalf("byHost = (%d, %v), want 2", len(byHost), err)
 	}
 	byAgent, err := s.ListReplyRefusals(ctx, ReplyRefusalFilter{Agent: "claude"}, maxAge)
-	if err != nil || len(byAgent) != 1 || byAgent[0].AgentVersion != "2.1.346" || byAgent[0].Cols != 90 || byAgent[0].Rows != 40 {
+	if err != nil || len(byAgent) != 1 || byAgent[0].AgentVersion != "2.1.346" || byAgent[0].Cols != 90 || byAgent[0].Rows != 40 || byAgent[0].ScreenSource != "gateway_cache" {
 		t.Fatalf("byAgent = (%+v, %v)", byAgent, err)
 	}
 
 	// GetReplyRefusal single lookup.
 	got, err := s.GetReplyRefusal(ctx, id1, maxAge)
-	if err != nil || got.ScreenText != "full screen 1" || got.UserID != 7 {
+	if err != nil || got.ScreenText != "full screen 1" || got.UserID != 7 || got.ScreenSource != "gateway_cache" {
 		t.Fatalf("GetReplyRefusal = (%+v, %v)", got, err)
 	}
 
-	// Advance clock by 15 days -> older rows expire on next insert and read.
+	// Advance clock by 15 days -> PruneReplyRefusals removes expired rows without needing a new insert.
 	now = now.Add(15 * 24 * time.Hour)
 	if _, err := s.GetReplyRefusal(ctx, id1, maxAge); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expired GetReplyRefusal err = %v, want ErrNotFound", err)
 	}
-	freshID, freshCnt, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
-		CreatedAtMs: now.UnixMilli(),
-		HostID:      10,
-		HostName:    "node-a",
-		Agent:       "claude",
-		Reason:      "prompt_content_mismatch",
-	}, maxAge, 1000)
-	if err != nil {
-		t.Fatalf("InsertReplyRefusal fresh: %v", err)
+	removed, err := s.PruneReplyRefusals(ctx, now, maxAge, 1000)
+	if err != nil || removed != 3 {
+		t.Fatalf("PruneReplyRefusals expired = (%d, %v), want (3, nil)", removed, err)
 	}
-	if freshCnt != 1 {
-		t.Fatalf("freshCnt after 15d expiry = %d, want 1", freshCnt)
-	}
-	afterExp, err := s.ListReplyRefusals(ctx, ReplyRefusalFilter{}, maxAge)
-	if err != nil || len(afterExp) != 1 || afterExp[0].ID != freshID {
-		t.Fatalf("afterExp = (%+v, %v), want [freshID]", afterExp, err)
+	// Verify rows are physically gone from SQLite.
+	var rawCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reply_refusals`).Scan(&rawCount); err != nil || rawCount != 0 {
+		t.Fatalf("raw row count after prune = (%d, %v), want 0", rawCount, err)
 	}
 
-	// Max-rows cap trims oldest rows.
+	// Max-rows cap trims oldest rows on PruneReplyRefusals, and an out-of-order
+	// older row behind maxRows reports retained=false in ReplyRefusalNotifyCheck.
+	base := now
 	for i := 0; i < 6; i++ {
-		now = now.Add(time.Second)
-		if _, _, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
-			CreatedAtMs: now.UnixMilli(),
+		ts := base.Add(time.Duration(i+1) * time.Second)
+		if _, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
+			CreatedAtMs: ts.UnixMilli(),
 			HostID:      20,
 			HostName:    "cap-host",
 			Agent:       "claude",
 			Reason:      fmt.Sprintf("r-%d", i),
-		}, maxAge, 5); err != nil {
+		}); err != nil {
 			t.Fatalf("cap insert %d: %v", i, err)
 		}
+	}
+	// Insert an out-of-order older record that falls behind the 5 newest rows.
+	oldID, err := s.InsertReplyRefusal(ctx, ReplyRefusalRow{
+		CreatedAtMs: base.UnixMilli(),
+		HostID:      20,
+		HostName:    "cap-host",
+		Agent:       "claude",
+		Reason:      "late_old",
+	})
+	if err != nil {
+		t.Fatalf("insert out-of-order old row: %v", err)
+	}
+	retained, _, _, err = s.ReplyRefusalNotifyCheck(ctx, oldID, 20, "cap-host", "late_old", base.Add(10*time.Second), maxAge, 5, time.Hour)
+	if err != nil || retained {
+		t.Fatalf("out-of-order row beyond maxRows: retained=%v, err=%v, want false", retained, err)
+	}
+
+	removed, err = s.PruneReplyRefusals(ctx, base.Add(10*time.Second), maxAge, 5)
+	if err != nil || removed != 2 {
+		t.Fatalf("PruneReplyRefusals maxRows = (%d, %v), want (2, nil)", removed, err)
 	}
 	capped, err := s.ListReplyRefusals(ctx, ReplyRefusalFilter{}, maxAge)
 	if err != nil || len(capped) != 5 {
@@ -173,6 +194,58 @@ func TestReplyRefusalsInsertFilterRetentionAndClear(t *testing.T) {
 	empty, err := s.ListReplyRefusals(ctx, ReplyRefusalFilter{}, maxAge)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("after clear len = %d (err=%v), want 0", len(empty), err)
+	}
+}
+
+func TestMigration0051From0050(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := sql.Open("sqlite", "file::memory:?cache=shared")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(names)
+	applied := 0
+	for _, name := range names {
+		if name >= "migrations/0051_" {
+			break
+		}
+		sqlBytes, err := migrationFS.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.ExecContext(ctx, string(sqlBytes)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES (?, 1000)`, name); err != nil {
+			t.Fatal(err)
+		}
+		applied++
+	}
+	if applied == 0 {
+		t.Fatal("no pre-0051 migrations applied")
+	}
+
+	st := &Store{db: rawDB, now: time.Now}
+	if err := st.migrate(ctx); err != nil {
+		t.Fatalf("migrate from 0050 to latest: %v", err)
+	}
+	id, err := st.InsertReplyRefusal(ctx, ReplyRefusalRow{
+		HostID:       1,
+		HostName:     "upgraded",
+		Reason:       "screen_changed",
+		ScreenSource: "gateway_cache",
+	})
+	if err != nil || id <= 0 {
+		t.Fatalf("InsertReplyRefusal after 0050->0051 migration = (%d, %v)", id, err)
 	}
 }
 

@@ -2132,20 +2132,26 @@ export function AdminAuditPage() {
     if (r.error_code && r.error_message) return `${r.error_code} (${r.error_message})`
     return r.error_code || r.error_message || '—'
   }
-  const refusalMetaList = (r: ReplyRefusalRecord): [string, string][] => [
-    [t('audit.time'), formatDateTime(Date.parse(r.at))],
-    [t('admin.refusals.user'), refusalUserLabel(r)],
-    [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
-    [t('admin.refusals.pane'), r.pane || '—'],
-    [t('admin.refusals.agent'), formatRefusalAgent(r)],
-    [t('admin.refusals.terminalSize'), formatRefusalSize(r)],
-    [t('admin.refusals.gate'), r.gate_type || '—'],
-    [t('admin.refusals.stage'), formatRefusalStage(r)],
-    [t('admin.refusals.reason'), r.reason || '—'],
-    [t('admin.refusals.errorResponse'), refusalErrorLabel(r)],
-    [t('admin.refusals.keysSent'), String(r.keys_sent ?? 0)],
-    [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`],
-  ]
+  const refusalMetaList = (r: ReplyRefusalRecord): [string, string][] => {
+    const items: [string, string][] = [
+      [t('audit.time'), formatDateTime(Date.parse(r.at))],
+      [t('admin.refusals.user'), refusalUserLabel(r)],
+      [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
+      [t('admin.refusals.pane'), r.pane || '—'],
+      [t('admin.refusals.agent'), formatRefusalAgent(r)],
+      [t('admin.refusals.terminalSize'), formatRefusalSize(r)],
+      [t('admin.refusals.gate'), r.gate_type || '—'],
+      [t('admin.refusals.stage'), formatRefusalStage(r)],
+      [t('admin.refusals.reason'), r.reason || '—'],
+      [t('admin.refusals.errorResponse'), refusalErrorLabel(r)],
+      [t('admin.refusals.keysSent'), String(r.keys_sent ?? 0)],
+      [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`],
+    ]
+    if (r.screen_source === 'gateway_cache') {
+      items.push([t('admin.refusals.screenSource'), t('admin.refusals.screenFromCache')])
+    }
+    return items
+  }
   const refusalDetails = (r: ReplyRefusalRecord) => (
     <>
       <div className="refusal-actions">
@@ -2327,6 +2333,7 @@ export function AdminAuditPage() {
             {refusals && (
               <p className="hint">
                 {t('admin.refusals.hint', { max: refusals.max_records, days })}
+                {(refusals.dropped ?? 0) > 0 && ` ${t('admin.refusals.dropped', { n: refusals.dropped ?? 0 })}`}
               </p>
             )}
             {refusalReasonChips}
@@ -2591,6 +2598,7 @@ export function AdminAuditPage() {
         {refusals && (
           <p className="hint">
             {t('admin.refusals.hint', { max: refusals.max_records, days })}
+            {(refusals.dropped ?? 0) > 0 && ` ${t('admin.refusals.dropped', { n: refusals.dropped ?? 0 })}`}
           </p>
         )}
         {refusalReasonChips}

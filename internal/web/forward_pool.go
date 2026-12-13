@@ -634,6 +634,6 @@ func (s *Server) Close() {
 		s.herdrInstall.shutdown()
 		s.fwd.shutdown()
 		s.picks.shutdown()
-		s.replyRefusals.waitPending()
+		s.replyRefusals.shutdown()
 	})
 }

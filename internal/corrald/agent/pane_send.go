@@ -426,6 +426,8 @@ type gatedRun struct {
 	lastInstReason     string
 	lastPromptRegion   string
 	lastPromptSummary  string
+	lastScreenText     string
+	lastLogExpected    *proto.PaneSendLogExpected
 }
 
 // verifyTmuxOwnership verifies that r.p.Pane currently exists on the bound
@@ -1196,6 +1198,7 @@ func (r *gatedRun) checkInitialGate() int {
 			return 9
 		}
 		raw, _ := r.readPlainScreen(false)
+		r.recordScreenEvidence(raw)
 		if steadyDigest(raw) != strings.TrimPrefix(g, "reply:") {
 			r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
 			r.refusalReason = "screen_changed"
@@ -1218,6 +1221,9 @@ func (r *gatedRun) checkInitialGate() int {
 			return 4
 		}
 		raw, ok := r.readPlainScreen(false)
+		if ok {
+			r.recordScreenEvidence(raw)
+		}
 		if !ok || !r.matchesReplyCD(raw) {
 			r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
 			r.refusalReason = "screen_changed"
@@ -1489,6 +1495,7 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 				}
 				return "", convo.ErrMenuUnreadable
 			}
+			r.recordScreenEvidence(raw)
 			r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
 			if !moved && strings.HasPrefix(r.pg.gate, "replycd:") && !r.matchesReplyCD(raw) {
 				return "", errMenuScreenChanged
@@ -1558,6 +1565,7 @@ func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Cont
 				}
 				return "", convo.ErrMenuUnreadable
 			}
+			r.recordScreenEvidence(raw)
 			r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
 			if strings.HasPrefix(r.pg.gate, "replycd:") && !r.matchesReplyCD(raw) {
 				return "", errMenuScreenChanged

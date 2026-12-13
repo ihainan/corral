@@ -1,6 +1,6 @@
 -- Persists sanitized answer-card refusal diagnostics for administrators.
--- Retention (14 days, max 1000 rows) is enforced on write; admins can clear
--- all rows from the audit console.
+-- Retention (14 days, max 1000 rows) is enforced on startup and hourly; admins
+-- can clear all rows from the audit console.
 CREATE TABLE reply_refusals (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at      INTEGER NOT NULL,
@@ -23,6 +23,7 @@ CREATE TABLE reply_refusals (
     prompt_struct   TEXT    NOT NULL DEFAULT '',
     prompt_region   TEXT    NOT NULL DEFAULT '',
     screen_text     TEXT    NOT NULL DEFAULT '',
+    screen_source   TEXT    NOT NULL DEFAULT '',
     log_expected    TEXT    NOT NULL DEFAULT ''
 );
 

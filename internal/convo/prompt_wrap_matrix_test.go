@@ -35,6 +35,7 @@ type wrapMatrixCase struct {
 	Cwd     string          `json:"cwd,omitempty"`
 	Screen  string          `json:"screen,omitempty"`
 	Agent   string          `json:"agent,omitempty"`
+	Expect  string          `json:"expect,omitempty"`
 	Reason  string          `json:"reason,omitempty"`
 }
 
@@ -185,29 +186,44 @@ func mutateAskOption(input json.RawMessage, desc bool) json.RawMessage {
 	return input
 }
 
-func TestClaudeBoxWrapMatrix(t *testing.T) {
-	cases := loadWrapMatrix(t)
-	tags := make([]string, 0, len(cases))
-	for k := range cases {
-		tags = append(tags, k)
+func checkWrapMatrixCase(tag string, c wrapMatrixCase, sem *PromptSemantic, defaultCwd string) []string {
+	cwd := c.Cwd
+	if cwd == "" {
+		cwd = defaultCwd
 	}
-	sort.Strings(tags)
-	const defaultCwd = "/home/alice/mm1211m/work"
+	expect := strings.TrimSpace(c.Expect)
+	if expect == "" {
+		expect = "match"
+	}
 	var bad []string
-	for _, tag := range tags {
-		c := cases[tag]
-		cwd := c.Cwd
-		if cwd == "" {
-			cwd = defaultCwd
+	switch expect {
+	case "unreadable":
+		if sem != nil {
+			bad = append(bad, fmt.Sprintf("%s: expected unreadable (reason=%s), but prompt parsed", tag, c.Reason))
 		}
-		sem := wrapMatrixSemForCase(t, tag, c)
+		return bad
+	case "mismatch":
+		if sem == nil {
+			bad = append(bad, fmt.Sprintf("%s: not parsed (expected mismatch, reason=%s)", tag, c.Reason))
+			return bad
+		}
+		if ClaudeToolInputMatchesPromptVersion(c.Tool, c.Input, cwd, c.Version, sem) {
+			bad = append(bad, fmt.Sprintf("%s: expected mismatch (reason=%s), but input matched prompt", tag, c.Reason))
+		}
+		return bad
+	case "refused":
+		if strings.TrimSpace(c.Reason) == "" {
+			bad = append(bad, tag+": expect=refused requires non-empty reason")
+		}
+		return bad
+	case "match":
 		if sem == nil {
 			bad = append(bad, tag+": not parsed")
-			continue
+			return bad
 		}
 		if !ClaudeToolInputMatchesPromptVersion(c.Tool, c.Input, cwd, c.Version, sem) {
 			bad = append(bad, tag+": its own input does not match")
-			continue
+			return bad
 		}
 		// (A box whose top scrolled off can only be checked on what shows: its end.)
 		fracs := []float64{0.5, 0.92}
@@ -239,9 +255,79 @@ func TestClaudeBoxWrapMatrix(t *testing.T) {
 				}
 			}
 		}
+		return bad
+	default:
+		return []string{fmt.Sprintf("%s: unknown expect %q", tag, expect)}
+	}
+}
+
+func TestClaudeBoxWrapMatrix(t *testing.T) {
+	cases := loadWrapMatrix(t)
+	tags := make([]string, 0, len(cases))
+	for k := range cases {
+		tags = append(tags, k)
+	}
+	sort.Strings(tags)
+	const defaultCwd = "/home/alice/mm1211m/work"
+	var bad []string
+	for _, tag := range tags {
+		c := cases[tag]
+		sem := wrapMatrixSemForCase(t, tag, c)
+		bad = append(bad, checkWrapMatrixCase(tag, c, sem, defaultCwd)...)
 	}
 	if len(bad) > 0 {
 		t.Errorf("%d of %d cases wrong:\n  %s", len(bad), len(tags), strings.Join(bad, "\n  "))
+	}
+}
+
+func TestWrapMatrixExpectAssertions(t *testing.T) {
+	screen := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Bash command",
+		"   echo actual-on-screen",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" Esc to cancel",
+		"────────────────────────────────────────────────────────",
+	}, "\n")
+	sem, ok := ParseClaudePromptSemantic(screen)
+	if !ok {
+		t.Fatalf("failed to parse synthetic screen")
+	}
+	mismatchCase := wrapMatrixCase{
+		Tool:    "Bash",
+		Input:   json.RawMessage(`{"command":"echo expected-different"}`),
+		Cols:    80,
+		Rows:    24,
+		Version: "2.1.346",
+		Cwd:     "/work/demo",
+		Screen:  screen,
+		Expect:  "mismatch",
+		Reason:  "prompt_content_mismatch",
+	}
+	if bad := checkWrapMatrixCase("mismatch-ok", mismatchCase, sem, "/work/demo"); len(bad) != 0 {
+		t.Fatalf("expected mismatch case to pass, got: %v", bad)
+	}
+
+	// A case marked expect="mismatch" whose input actually matches MUST fail.
+	falseMismatch := mismatchCase
+	falseMismatch.Input = json.RawMessage(`{"command":"echo actual-on-screen"}`)
+	if bad := checkWrapMatrixCase("mismatch-should-fail", falseMismatch, sem, "/work/demo"); len(bad) == 0 {
+		t.Fatalf("expected expect=mismatch with matching input to fail")
+	}
+
+	// A case marked expect="unreadable" passes when sem == nil and fails when parsed.
+	unreadableCase := wrapMatrixCase{
+		Expect: "unreadable",
+		Reason: "menu_unreadable",
+		Screen: "plain terminal output without prompt",
+	}
+	if bad := checkWrapMatrixCase("unreadable-ok", unreadableCase, nil, "/work/demo"); len(bad) != 0 {
+		t.Fatalf("expected unreadable case to pass, got: %v", bad)
+	}
+	if bad := checkWrapMatrixCase("unreadable-fail", unreadableCase, sem, "/work/demo"); len(bad) == 0 {
+		t.Fatalf("expected unreadable case with parsed prompt to fail")
 	}
 }
 

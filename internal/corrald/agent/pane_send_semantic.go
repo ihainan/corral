@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -53,6 +54,47 @@ func extractPromptEvidence(raw []byte) (region, summary string) {
 	return clipPromptRegion(sem.RegionText), sem.SummaryJSON()
 }
 
+// clipScreenEvidence keeps wire frames well below MaxFrameSize while leaving
+// full visible screens intact so the gateway can redact before 64 KiB capping.
+func clipScreenEvidence(raw []byte) string {
+	const maxLen = 256 << 10
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) <= maxLen {
+		return string(raw)
+	}
+	n := maxLen
+	for n > 0 && !utf8.RuneStart(raw[n]) {
+		n--
+	}
+	return string(raw[:n])
+}
+
+func (r *gatedRun) recordScreenEvidence(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	r.lastScreenText = clipScreenEvidence(raw)
+}
+
+func (r *gatedRun) recordLogExpected(chk convo.ClaudeInstanceCheck) {
+	id := strings.TrimSpace(chk.CurrentID)
+	if id == "" {
+		id = strings.TrimSpace(chk.WantID)
+	}
+	if chk.ToolName == "" && len(chk.ToolInput) == 0 && id == "" {
+		return
+	}
+	r.lastLogExpected = &proto.PaneSendLogExpected{
+		InstanceID: id,
+		Tool:       strings.TrimSpace(chk.ToolName),
+		Input:      append([]byte(nil), chk.ToolInput...),
+		Cwd:        strings.TrimSpace(chk.CWD),
+		Version:    strings.TrimSpace(chk.Version),
+	}
+}
+
 func (r *gatedRun) refusalResult(exit int, stage string, keyIndex, keysSent int, reason string, sem *convo.PromptSemantic) proto.PaneSendResult {
 	res := proto.PaneSendResult{
 		Exit:          exit,
@@ -61,6 +103,8 @@ func (r *gatedRun) refusalResult(exit int, stage string, keyIndex, keysSent int,
 		Reason:        reason,
 		KeysSent:      keysSent,
 		ParserVersion: convo.PromptSemanticVersion,
+		ScreenText:    r.lastScreenText,
+		LogExpected:   r.lastLogExpected,
 		Retried:       r.semRetried,
 	}
 	if sem != nil {
@@ -158,6 +202,7 @@ func (r *gatedRun) verifySemInstanceFor(sem *convo.PromptSemantic) (convo.Claude
 		}
 	}
 	chk := convo.VerifyClaudeToolUsePending(tail, r.pg.semInstanceID, kind, tool)
+	r.recordLogExpected(chk)
 	switch chk.Status {
 	case convo.InstanceOK:
 		if sem != nil && !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, sem) {
@@ -210,6 +255,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 			}
 			return nil, 10, "no_screen"
 		}
+		r.recordScreenEvidence(raw)
 		sem, parsed := convo.ParseClaudePromptSemanticWithJoined(string(raw), r.readJoinedPlainScreen(raw))
 		if !parsed {
 			return nil, 21, "menu_unreadable"
@@ -364,6 +410,7 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 			}
 			return "", convo.ErrMenuUnreadable
 		}
+		r.recordScreenEvidence(raw)
 		return string(raw), nil
 	}
 

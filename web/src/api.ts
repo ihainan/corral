@@ -406,12 +406,14 @@ export interface ReplyRefusalRecord {
   prompt_struct?: Record<string, unknown>
   prompt_region?: string
   screen_text?: string
+  screen_source?: string
   log_expected?: ReplyRefusalLogExpected
 }
 
 export interface AdminReplyRefusalsResponse {
   records: ReplyRefusalRecord[]
   total: number
+  dropped?: number
   by_reason: Record<string, number>
   hosts: string[]
   agents: string[]

@@ -33,6 +33,9 @@ const nav = await import(navUrl)
 const keys = [
   'admin.refusals.empty',
   'admin.refusals.hint',
+  'admin.refusals.dropped',
+  'admin.refusals.screenSource',
+  'admin.refusals.screenFromCache',
   'admin.refusals.refresh',
   'admin.refusals.clear',
   'admin.refusals.clearTitle',
@@ -68,7 +71,7 @@ for (const k of keys) {
   assert.ok(v.length > 0, `empty zh-CN value for ${k}`)
   assert.ok(!/[!！]/.test(v), `zh-CN key ${k} must not contain exclamation mark: ${v}`)
 }
-assert.equal(i18n.t('reply.refusalRecorded'), '已记录现场，供管理员排查。')
+assert.equal(i18n.t('reply.refusalRecorded'), '这次的现场会记录下来，供管理员排查。')
 
 i18n.setLang('en')
 for (const k of keys) {
@@ -100,17 +103,17 @@ const { appendRefusalRecorded } = await import(`data:text/javascript;base64,${Bu
 
 i18n.setLang('zh-CN')
 assert.equal(appendRefusalRecorded('菜单已变化，请重新选择', false), '菜单已变化，请重新选择')
-assert.equal(appendRefusalRecorded('菜单已变化，请重新选择', true), '菜单已变化，请重新选择。已记录现场，供管理员排查。')
-assert.equal(appendRefusalRecorded('卡片内容不一致，请到终端查看。', true), '卡片内容不一致，请到终端查看。已记录现场，供管理员排查。')
+assert.equal(appendRefusalRecorded('菜单已变化，请重新选择', true), '菜单已变化，请重新选择。这次的现场会记录下来，供管理员排查。')
+assert.equal(appendRefusalRecorded('卡片内容不一致，请到终端查看。', true), '卡片内容不一致，请到终端查看。这次的现场会记录下来，供管理员排查。')
 assert.equal(
-  appendRefusalRecorded('卡片内容不一致，请到终端查看。已记录现场，供管理员排查。', true),
-  '卡片内容不一致，请到终端查看。已记录现场，供管理员排查。',
+  appendRefusalRecorded('卡片内容不一致，请到终端查看。这次的现场会记录下来，供管理员排查。', true),
+  '卡片内容不一致，请到终端查看。这次的现场会记录下来，供管理员排查。',
 )
 
 i18n.setLang('en')
 assert.equal(appendRefusalRecorded('The menu changed.', false), 'The menu changed.')
-assert.equal(appendRefusalRecorded('The menu changed.', true), 'The menu changed. Diagnostics were recorded for administrators.')
-assert.equal(appendRefusalRecorded('The menu changed', true), 'The menu changed. Diagnostics were recorded for administrators.')
+assert.equal(appendRefusalRecorded('The menu changed.', true), 'The menu changed. Diagnostics from this refusal will be recorded for administrators.')
+assert.equal(appendRefusalRecorded('The menu changed', true), 'The menu changed. Diagnostics from this refusal will be recorded for administrators.')
 
 // 4. Verify Admin.tsx renders collapsed full-screen text, filters, clear, and fixture download.
 const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/Admin.tsx', import.meta.url)), 'utf8')

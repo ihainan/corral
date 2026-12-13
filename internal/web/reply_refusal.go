@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
@@ -28,6 +29,12 @@ const (
 	replyRefusalMaxRegionByte  = 4096
 	replyRefusalMaxScreenBytes = 64 * 1024
 	replyRefusalNotifyCooldown = time.Hour
+
+	replyRefusalQueueCap      = 64
+	replyRefusalPruneInterval = time.Hour
+	replyRefusalShutdownWait  = 3 * time.Second
+
+	replyRefusalScreenSourceCache = "gateway_cache"
 
 	semScreenMaxEntries = 256
 	semScreenTTL        = 15 * time.Minute
@@ -47,9 +54,8 @@ type ReplyRefusalLogExpected struct {
 }
 
 // ReplyRefusalRecord captures structured, secret-redacted evidence for a single
-// answer-card refusal. Persisted to SQLite (up to 1000 records, 14-day
-// retention, with an in-memory fallback when DB persistence fails) and exposed
-// only to administrators.
+// answer-card refusal. Persisted solely to SQLite (up to 1000 records, 14-day
+// retention, cleaned on startup and hourly) and exposed only to administrators.
 type ReplyRefusalRecord struct {
 	ID            int64                    `json:"id"`
 	At            time.Time                `json:"at"`
@@ -72,16 +78,20 @@ type ReplyRefusalRecord struct {
 	PromptStruct  *convo.PromptSemantic    `json:"prompt_struct,omitempty"`
 	PromptRegion  string                   `json:"prompt_region,omitempty"`
 	ScreenText    string                   `json:"screen_text,omitempty"`
+	ScreenSource  string                   `json:"screen_source,omitempty"`
 	LogExpected   *ReplyRefusalLogExpected `json:"log_expected,omitempty"`
 }
 
 // ReplyRefusalTestFixture is the sanitized JSON fixture exported by
 // GET /api/admin/reply-refusals/{id}/export. Its top-level tool/input/cols/
-// rows/version/cwd/screen fields align with internal/convo/testdata/prompt-wrap
-// (*-input.json / wrapMatrixCase) so downloaded fixtures can be dropped into
-// internal/convo/testdata/prompt-wrap and replayed directly by existing tests.
+// rows/version/cwd/screen/expect fields align with
+// internal/convo/testdata/prompt-wrap (*-input.json / wrapMatrixCase) so
+// downloaded fixtures can be dropped into internal/convo/testdata/prompt-wrap
+// and replayed directly by existing tests.
 type ReplyRefusalTestFixture struct {
 	Format       string                   `json:"format"`
+	Expect       string                   `json:"expect"`
+	Reason       string                   `json:"reason"`
 	Tool         string                   `json:"tool,omitempty"`
 	Input        json.RawMessage          `json:"input,omitempty"`
 	Cols         int                      `json:"cols"`
@@ -89,20 +99,30 @@ type ReplyRefusalTestFixture struct {
 	Version      string                   `json:"version,omitempty"`
 	Cwd          string                   `json:"cwd,omitempty"`
 	Agent        string                   `json:"agent,omitempty"`
-	Reason       string                   `json:"reason"`
 	Screen       string                   `json:"screen"`
+	ScreenSource string                   `json:"screen_source,omitempty"`
+	ScreenNote   string                   `json:"screen_note,omitempty"`
 	LogExpected  *ReplyRefusalLogExpected `json:"log_expected,omitempty"`
 	PromptStruct *convo.PromptSemantic    `json:"prompt_struct,omitempty"`
 }
 
+// replyRefusalStore manages the single bounded background worker that writes
+// refusal diagnostics to SQLite and runs periodic retention cleanup.
 type replyRefusalStore struct {
-	mu           sync.Mutex
-	nextID       int64
-	entries      []ReplyRefusalRecord // in-memory fallback when DB is unavailable or write fails
-	lastNotified map[string]time.Time // hostKey + "\x00" + reason -> last admin notification time
-	nowFn        func() time.Time
-	notifyHook   func(userID int64, note notify.Note) // test hook; nil in production
-	wg           sync.WaitGroup
+	mu            sync.Mutex
+	started       bool
+	closing       bool
+	queue         chan ReplyRefusalRecord
+	stopPrune     chan struct{}
+	done          chan struct{}
+	drainCancel   context.CancelFunc
+	dropped       atomic.Int64
+	queueCap      int                                  // <=0 defaults to replyRefusalQueueCap
+	pruneInterval time.Duration                        // <=0 defaults to replyRefusalPruneInterval
+	shutdownWait  time.Duration                        // <=0 defaults to replyRefusalShutdownWait
+	nowFn         func() time.Time                     // test hook; nil uses time.Now
+	notifyHook    func(userID int64, note notify.Note) // test hook; nil in production
+	beforeInsert  func()                               // test hook; nil in production
 }
 
 func (st *replyRefusalStore) now() time.Time {
@@ -112,114 +132,154 @@ func (st *replyRefusalStore) now() time.Time {
 	return time.Now()
 }
 
-func (st *replyRefusalStore) pruneLocked(now time.Time) {
-	cutoff := now.Add(-replyRefusalMaxAge)
-	keep := 0
-	for _, e := range st.entries {
-		if !e.At.Before(cutoff) {
-			st.entries[keep] = e
-			keep++
-		}
+func (st *replyRefusalStore) cap() int {
+	if st != nil && st.queueCap > 0 {
+		return st.queueCap
 	}
-	for i := keep; i < len(st.entries); i++ {
-		st.entries[i] = ReplyRefusalRecord{}
-	}
-	st.entries = st.entries[:keep]
+	return replyRefusalQueueCap
 }
 
-func (st *replyRefusalStore) record(rec ReplyRefusalRecord) int {
+func (st *replyRefusalStore) pruneEvery() time.Duration {
+	if st != nil && st.pruneInterval > 0 {
+		return st.pruneInterval
+	}
+	return replyRefusalPruneInterval
+}
+
+func (st *replyRefusalStore) shutdownTimeout() time.Duration {
+	if st != nil && st.shutdownWait > 0 {
+		return st.shutdownWait
+	}
+	return replyRefusalShutdownWait
+}
+
+func (st *replyRefusalStore) droppedCount() int64 {
 	if st == nil {
 		return 0
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	now := st.now()
-	st.pruneLocked(now)
-	st.nextID++
-	rec.ID = st.nextID
-	if rec.At.IsZero() {
-		rec.At = now
-	}
-	rec = normalizeAndRedactRefusal(rec, now)
-	st.entries = append(st.entries, rec)
-	if len(st.entries) > replyRefusalMaxEntries {
-		drop := len(st.entries) - replyRefusalMaxEntries
-		copy(st.entries, st.entries[drop:])
-		for i := len(st.entries) - drop; i < len(st.entries); i++ {
-			st.entries[i] = ReplyRefusalRecord{}
-		}
-		st.entries = st.entries[:replyRefusalMaxEntries]
-	}
-	hostKey := refusalHostKey(rec.HostID, rec.HostName)
-	count := 0
-	for _, e := range st.entries {
-		if refusalHostKey(e.HostID, e.HostName) == hostKey && e.Reason == rec.Reason {
-			count++
-		}
-	}
-	return count
+	return st.dropped.Load()
 }
 
-func (st *replyRefusalStore) list() ([]ReplyRefusalRecord, map[string]int) {
-	if st == nil {
-		return []ReplyRefusalRecord{}, map[string]int{}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.pruneLocked(st.now())
-	n := len(st.entries)
-	out := make([]ReplyRefusalRecord, n)
-	byReason := make(map[string]int)
-	for i := 0; i < n; i++ {
-		rec := st.entries[n-1-i]
-		out[i] = rec
-		if rec.Reason != "" {
-			byReason[rec.Reason]++
-		}
-	}
-	return out, byReason
-}
-
-func (st *replyRefusalStore) clear() {
-	if st == nil {
+func (s *Server) startReplyRefusalWorker() {
+	if s == nil || s.store == nil {
 		return
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.entries = nil
-	st.lastNotified = nil
+	s.replyRefusals.mu.Lock()
+	defer s.replyRefusals.mu.Unlock()
+	s.startReplyRefusalWorkerLocked()
 }
 
-func (st *replyRefusalStore) claimNotifySlot(hostKey, reason string, now time.Time) bool {
-	if st == nil || reason == "" {
-		return false
+func (s *Server) startReplyRefusalWorkerLocked() {
+	if s.replyRefusals.started || s.replyRefusals.closing {
+		return
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.lastNotified == nil {
-		st.lastNotified = make(map[string]time.Time)
-	}
-	// Prune stale cooldown entries when map grows.
-	if len(st.lastNotified) > 512 {
-		for k, at := range st.lastNotified {
-			if now.Sub(at) >= replyRefusalNotifyCooldown {
-				delete(st.lastNotified, k)
+	drainCtx, drainCancel := context.WithCancel(context.Background())
+	queue := make(chan ReplyRefusalRecord, s.replyRefusals.cap())
+	stopPrune := make(chan struct{})
+	done := make(chan struct{})
+	interval := s.replyRefusals.pruneEvery()
+
+	s.replyRefusals.queue = queue
+	s.replyRefusals.stopPrune = stopPrune
+	s.replyRefusals.done = done
+	s.replyRefusals.drainCancel = drainCancel
+	s.replyRefusals.started = true
+
+	go s.runReplyRefusalWorker(drainCtx, queue, stopPrune, done, interval)
+}
+
+func (s *Server) runReplyRefusalWorker(
+	drainCtx context.Context,
+	queue <-chan ReplyRefusalRecord,
+	stopPrune <-chan struct{},
+	done chan<- struct{},
+	pruneInterval time.Duration,
+) {
+	defer close(done)
+	// Enforce retention once at startup regardless of incoming refusal traffic.
+	s.pruneReplyRefusalsOnce(drainCtx)
+	ticker := time.NewTicker(pruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case rec, ok := <-queue:
+			if !ok {
+				return
 			}
+			s.persistAndNotifyReplyRefusal(drainCtx, rec)
+		case <-ticker.C:
+			s.pruneReplyRefusalsOnce(drainCtx)
+		case <-stopPrune:
+			for rec := range queue {
+				if drainCtx.Err() != nil {
+					return
+				}
+				s.persistAndNotifyReplyRefusal(drainCtx, rec)
+			}
+			return
 		}
 	}
-	key := hostKey + "\x00" + reason
-	if prev, ok := st.lastNotified[key]; ok && now.Sub(prev) < replyRefusalNotifyCooldown {
-		return false
-	}
-	st.lastNotified[key] = now
-	return true
 }
 
-func (st *replyRefusalStore) waitPending() {
+func (s *Server) pruneReplyRefusalsOnce(parent context.Context) {
+	if s == nil || s.store == nil || parent.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	if _, err := s.store.PruneReplyRefusals(ctx, s.replyRefusals.now(), replyRefusalMaxAge, replyRefusalMaxEntries); err != nil {
+		if parent.Err() == nil && s.log != nil {
+			s.log.Warn("prune reply refusals failed", "err", err)
+		}
+	}
+}
+
+// shutdown stops accepting new refusal records, signals the single worker to
+// drain queued items, and waits up to shutdownTimeout before cancelling any
+// remaining drain work.
+func (st *replyRefusalStore) shutdown() {
 	if st == nil {
 		return
 	}
-	st.wg.Wait()
+	st.mu.Lock()
+	if st.closing {
+		done := st.done
+		wait := st.shutdownTimeout()
+		cancel := st.drainCancel
+		st.mu.Unlock()
+		st.waitDone(done, wait, cancel)
+		return
+	}
+	st.closing = true
+	if !st.started {
+		st.mu.Unlock()
+		return
+	}
+	close(st.stopPrune)
+	close(st.queue)
+	done := st.done
+	wait := st.shutdownTimeout()
+	cancel := st.drainCancel
+	st.mu.Unlock()
+	st.waitDone(done, wait, cancel)
+}
+
+func (st *replyRefusalStore) waitDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if cancel != nil {
+			cancel()
+		}
+	case <-timer.C:
+		if cancel != nil {
+			cancel()
+		}
+	}
 }
 
 func refusalHostKey(hostID int64, hostName string) string {
@@ -258,11 +318,9 @@ func promptRegionOnlyFromScreen(raw []byte) (string, *convo.PromptSemantic) {
 	if !ok {
 		return "", nil
 	}
-	region := strings.TrimSpace(sem.RegionText)
-	if len(region) > replyRefusalMaxRegionByte {
-		region = truncateUTF8Bytes(region, replyRefusalMaxRegionByte)
-	}
-	return region, sem
+	// Do not truncate before redaction; normalizeAndRedactRefusal redacts first
+	// and then caps PromptRegion to replyRefusalMaxRegionByte.
+	return strings.TrimSpace(sem.RegionText), sem
 }
 
 func logExpectedFromClaudeCheck(c convo.ClaudeInstanceCheck) *ReplyRefusalLogExpected {
@@ -314,6 +372,21 @@ func logExpectedFromSemEntry(e semScreenEntry) *ReplyRefusalLogExpected {
 	}
 }
 
+func logExpectedFromPaneSend(p *proto.PaneSendLogExpected) *ReplyRefusalLogExpected {
+	if p == nil || (p.Tool == "" && len(p.Input) == 0 && p.InstanceID == "") {
+		return nil
+	}
+	return &ReplyRefusalLogExpected{
+		Source:     "claude_log",
+		InstanceID: strings.TrimSpace(p.InstanceID),
+		Kind:       "tool_use",
+		Tool:       strings.TrimSpace(p.Tool),
+		Input:      append(json.RawMessage(nil), p.Input...),
+		Cwd:        strings.TrimSpace(p.Cwd),
+		Version:    strings.TrimSpace(p.Version),
+	}
+}
+
 func redactLogExpected(exp *ReplyRefusalLogExpected) *ReplyRefusalLogExpected {
 	if exp == nil {
 		return nil
@@ -354,10 +427,10 @@ func normalizeAndRedactRefusal(rec ReplyRefusalRecord, now time.Time) ReplyRefus
 		rec.ParserVersion = convo.PromptSemanticVersion
 	}
 	if rec.ScreenText != "" {
-		rec.ScreenText = truncateUTF8Bytes(redactRefusalText(rec.ScreenText), replyRefusalMaxScreenBytes)
+		rec.ScreenText = truncateUTF8Bytes(redactRefusalTextWithCols(rec.ScreenText, rec.Cols), replyRefusalMaxScreenBytes)
 	}
 	if rec.PromptRegion != "" {
-		rec.PromptRegion = truncateUTF8Bytes(redactRefusalText(rec.PromptRegion), replyRefusalMaxRegionByte)
+		rec.PromptRegion = truncateUTF8Bytes(redactRefusalTextWithCols(rec.PromptRegion, rec.Cols), replyRefusalMaxRegionByte)
 	}
 	rec.PromptStruct = boundedPromptStruct(rec.PromptStruct)
 	rec.LogExpected = redactLogExpected(rec.LogExpected)
@@ -367,8 +440,9 @@ func normalizeAndRedactRefusal(rec ReplyRefusalRecord, now time.Time) ReplyRefus
 	rec.ErrorCode = truncateUTF8Bytes(strings.TrimSpace(rec.ErrorCode), 128)
 	rec.Agent = truncateUTF8Bytes(strings.TrimSpace(rec.Agent), 64)
 	rec.AgentVersion = truncateUTF8Bytes(strings.TrimSpace(rec.AgentVersion), 64)
-	rec.HostName = truncateUTF8Bytes(strings.TrimSpace(rec.HostName), 255)
+	rec.HostName = truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(rec.HostName)), 255)
 	rec.Pane = truncateUTF8Bytes(strings.TrimSpace(rec.Pane), 128)
+	rec.ScreenSource = truncateUTF8Bytes(strings.TrimSpace(rec.ScreenSource), 32)
 	return rec
 }
 
@@ -405,6 +479,7 @@ func refusalRecordToRow(rec ReplyRefusalRecord) store.ReplyRefusalRow {
 		PromptStruct:  psJSON,
 		PromptRegion:  rec.PromptRegion,
 		ScreenText:    rec.ScreenText,
+		ScreenSource:  rec.ScreenSource,
 		LogExpected:   logJSON,
 	}
 }
@@ -431,6 +506,7 @@ func refusalRecordFromRow(row store.ReplyRefusalRow) ReplyRefusalRecord {
 		KeysSent:      row.KeysSent,
 		PromptRegion:  row.PromptRegion,
 		ScreenText:    row.ScreenText,
+		ScreenSource:  row.ScreenSource,
 	}
 	if strings.TrimSpace(row.PromptStruct) != "" {
 		var ps convo.PromptSemantic
@@ -447,20 +523,36 @@ func refusalRecordFromRow(row store.ReplyRefusalRow) ReplyRefusalRecord {
 	return rec
 }
 
+func fixtureExpectForReason(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case "prompt_content_mismatch":
+		return "mismatch"
+	case "menu_unreadable", "prompt_unverifiable":
+		return "unreadable"
+	default:
+		return "refused"
+	}
+}
+
 // buildReplyRefusalFixture builds a redacted JSON test fixture aligned with
 // internal/convo/testdata/prompt-wrap (*-input.json / wrapMatrixCase).
 func buildReplyRefusalFixture(rec ReplyRefusalRecord) ReplyRefusalTestFixture {
 	sanitized := normalizeAndRedactRefusal(rec, rec.At)
 	fix := ReplyRefusalTestFixture{
 		Format:       "corral-prompt-wrap-v1",
+		Expect:       fixtureExpectForReason(sanitized.Reason),
+		Reason:       sanitized.Reason,
 		Cols:         sanitized.Cols,
 		Rows:         sanitized.Rows,
 		Version:      sanitized.AgentVersion,
 		Agent:        sanitized.Agent,
-		Reason:       sanitized.Reason,
 		Screen:       sanitized.ScreenText,
+		ScreenSource: sanitized.ScreenSource,
 		LogExpected:  sanitized.LogExpected,
 		PromptStruct: sanitized.PromptStruct,
+	}
+	if sanitized.ScreenSource == replyRefusalScreenSourceCache {
+		fix.ScreenNote = "Screen came from gateway cache and may predate the refusal moment."
 	}
 	if sanitized.LogExpected != nil {
 		fix.Tool = sanitized.LogExpected.Tool
@@ -476,10 +568,38 @@ func buildReplyRefusalFixture(rec ReplyRefusalRecord) ReplyRefusalTestFixture {
 	return fix
 }
 
-// enrichReplyRefusalFromSession fills missing agent, agent_version, cols, rows,
+// permSessionCtxNoConvoLock builds a permSessionCtx strictly from session and
+// herdr in-memory maps, NEVER acquiring convoState.mu (which can be held across
+// remote SSH locate calls).
+func (s *Server) permSessionCtxNoConvoLock(sess *term.Session, pane string) permSessionCtx {
+	ctx := permSessionCtxFromSession(sess, pane)
+	if s == nil || sess == nil {
+		return ctx
+	}
+	if acct := s.herdrSocks.accountOf(sess.ID); acct.fingerprint != "" || acct.username != "" {
+		ctx.HostFingerprint = acct.fingerprint
+		ctx.SSHUser = acct.username
+	}
+	if bid := s.herdrSocks.bootIDOf(sess.ID); bid != "" {
+		ctx.BootID = bid
+	}
+	if ctx.Persistence == store.PersistHerdr {
+		if sock := s.herdrSocks.get(sess.ID); sock != "" {
+			ctx.HerdrSocket = sock
+		}
+		if pane != "" {
+			if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.WorkspaceID != "" {
+				ctx.HerdrWorkspace = hp.WorkspaceID
+			}
+		}
+	}
+	return ctx
+}
+
+// enrichReplyRefusalFromSession fills missing host metadata, cols, rows,
 // prompt_struct, prompt_region, and Codex approval expectations strictly from
-// already-held in-memory session/conversation state (zero remote calls, zero
-// extra screen reads).
+// already-obtained request/session data without acquiring convoState.mu or any
+// lock that can wait on remote operations.
 func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, rec *ReplyRefusalRecord) {
 	if s == nil || rec == nil {
 		return
@@ -512,18 +632,6 @@ func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, 
 	if rec.PromptStruct != nil && rec.PromptStruct.ScreenCols > 0 {
 		rec.Cols = rec.PromptStruct.ScreenCols
 	}
-	if sess != nil && pane != "" {
-		if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-			st.mu.Lock()
-			if rec.Agent == "" && st.agent != "" {
-				rec.Agent = st.agent
-			}
-			if rec.AgentVersion == "" && st.parser != nil {
-				rec.AgentVersion = strings.TrimSpace(st.parser.Meta().Version)
-			}
-			st.mu.Unlock()
-		}
-	}
 	if rec.AgentVersion == "" && rec.LogExpected != nil && rec.LogExpected.Version != "" {
 		rec.AgentVersion = rec.LogExpected.Version
 	}
@@ -541,10 +649,10 @@ func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, 
 			rec.Agent = "devin"
 		}
 	}
-	// Populate Codex pending approval expectation from in-memory permHooks when
-	// present (zero remote calls).
+	// Populate Codex pending approval expectation from in-memory permHooks
+	// without acquiring convoState.mu (zero remote calls or remote-held locks).
 	if rec.LogExpected == nil && rec.Agent == "codex" && sess != nil && pane != "" {
-		if req, _ := s.permHooks.matchForConversation(s.permSessionCtx(sess, pane), "codex"); req != nil {
+		if req, _ := s.permHooks.matchForConversation(s.permSessionCtxNoConvoLock(sess, pane), "codex"); req != nil {
 			cwd := ""
 			if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
 				cwd = hp.WorkCwd()
@@ -561,16 +669,25 @@ func (s *Server) enrichReplyRefusalFromSession(sess *term.Session, pane string, 
 	}
 }
 
-func (s *Server) persistAndNotifyReplyRefusal(rec ReplyRefusalRecord) {
-	if s == nil {
-		return
+func (s *Server) persistAndNotifyReplyRefusal(parentCtx context.Context, rec ReplyRefusalRecord) bool {
+	if s == nil || s.store == nil {
+		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	s.replyRefusals.mu.Lock()
+	beforeInsert := s.replyRefusals.beforeInsert
+	s.replyRefusals.mu.Unlock()
+	if beforeInsert != nil {
+		beforeInsert()
+	}
+	if parentCtx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 
 	// Backfill installed agent version from local SQLite host capabilities if
-	// still unknown (local DB lookup only, after HTTP response was sent).
-	if rec.AgentVersion == "" && s.store != nil && rec.UserID > 0 && rec.HostID > 0 && rec.Agent != "" {
+	// still unknown (local DB lookup only, inside background worker).
+	if rec.AgentVersion == "" && rec.UserID > 0 && rec.HostID > 0 && rec.Agent != "" {
 		if h, err := s.store.Host(ctx, rec.UserID, rec.HostID); err == nil && h != nil && h.Capabilities != nil {
 			if v := strings.TrimSpace(h.Capabilities.AgentVersions[rec.Agent]); v != "" {
 				rec.AgentVersion = truncateUTF8Bytes(v, 64)
@@ -578,24 +695,43 @@ func (s *Server) persistAndNotifyReplyRefusal(rec ReplyRefusalRecord) {
 		}
 	}
 
-	var count int
-	if s.store != nil {
-		_, c, err := s.store.InsertReplyRefusal(ctx, refusalRecordToRow(rec), replyRefusalMaxAge, replyRefusalMaxEntries)
-		if err != nil {
-			if s.log != nil {
-				s.log.Warn("persist reply refusal failed; using memory fallback", "reason", rec.Reason, "host_id", rec.HostID, "err", err)
-			}
-			count = s.replyRefusals.record(rec)
-		} else {
-			count = c
+	id, err := s.store.InsertReplyRefusal(ctx, refusalRecordToRow(rec))
+	if err != nil {
+		if s.log != nil {
+			// Log failure reason without any screen/prompt/input content.
+			s.log.Warn("persist reply refusal failed", "reason", rec.Reason, "host_id", rec.HostID, "err", err)
 		}
-	} else {
-		count = s.replyRefusals.record(rec)
+		return false
 	}
-	if count <= 0 {
-		count = 1
+
+	// Notification decision and occurrence count are strictly derived from the DB:
+	// notify only when the inserted row is retained within (14d, 1000 rows) AND
+	// there are 0 other rows for the same host+reason in the past 1 hour.
+	now := s.replyRefusals.now()
+	retained, recentOthers, totalCount, err := s.store.ReplyRefusalNotifyCheck(
+		ctx,
+		id,
+		rec.HostID,
+		rec.HostName,
+		rec.Reason,
+		now,
+		replyRefusalMaxAge,
+		replyRefusalMaxEntries,
+		replyRefusalNotifyCooldown,
+	)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("check reply refusal notification eligibility failed", "reason", rec.Reason, "host_id", rec.HostID, "err", err)
+		}
+		return true
 	}
-	s.maybeNotifyAdminsReplyRefusal(ctx, rec, count)
+	if retained && recentOthers == 0 {
+		if totalCount <= 0 {
+			totalCount = 1
+		}
+		s.maybeNotifyAdminsReplyRefusal(ctx, rec, totalCount)
+	}
+	return true
 }
 
 func replyRefusalReasonDesc(reason string) (zh, en string) {
@@ -686,11 +822,6 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 	if s.notifier == nil && hook == nil {
 		return
 	}
-	hostKey := refusalHostKey(rec.HostID, rec.HostName)
-	now := s.replyRefusals.now()
-	if !s.replyRefusals.claimNotifySlot(hostKey, rec.Reason, now) {
-		return
-	}
 	var adminIDs []int64
 	if s.store != nil {
 		ids, err := s.store.ListActiveAdminIDs(ctx)
@@ -705,7 +836,7 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 	if len(adminIDs) == 0 {
 		return
 	}
-	hostLabel := rec.HostName
+	hostLabel := truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(rec.HostName)), 255)
 	if hostLabel == "" {
 		if rec.HostID > 0 {
 			hostLabel = fmt.Sprintf("#%d", rec.HostID)
@@ -713,6 +844,7 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 			hostLabel = "unknown"
 		}
 	}
+	hostKey := refusalHostKey(rec.HostID, hostLabel)
 	descZh, descEn := replyRefusalReasonDesc(rec.Reason)
 	note := notify.Note{
 		Title:    fmt.Sprintf("Answer card refused (%s)", hostLabel),
@@ -737,86 +869,80 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 	}
 }
 
-// recordReplyRefusal sanitizes and persists a refusal record synchronously
-// (used by direct callers and unit tests).
+// recordReplyRefusal sanitizes and persists a refusal record synchronously to
+// SQLite (used by direct callers and unit tests).
 func (s *Server) recordReplyRefusal(rec ReplyRefusalRecord) bool {
-	if s == nil || s.closed.Load() {
+	if s == nil || s.store == nil || s.closed.Load() {
 		return false
 	}
 	rec = normalizeAndRedactRefusal(rec, s.replyRefusals.now())
 	if s.perf != nil {
 		s.perf.Count("reply.refused", rec.Reason, rec.HostID)
 	}
-	s.persistAndNotifyReplyRefusal(rec)
-	return true
+	return s.persistAndNotifyReplyRefusal(context.Background(), rec)
 }
 
-// recordReplyRefusalAsync sanitizes rec synchronously and schedules DB
-// persistence + admin notification on a tracked background goroutine so HTTP
-// 409 responses return immediately without waiting on SQLite I/O.
-func (s *Server) recordReplyRefusalAsync(rec ReplyRefusalRecord) bool {
-	if s == nil || s.closed.Load() {
+// enqueueReplyRefusal sanitizes rec and submits it to the single bounded
+// background worker without blocking. Returns true only when capture is active
+// and the record was accepted into the queue; returns false when the DB store
+// is unavailable, the server is shutting down, or the queue is full (in which
+// case the dropped counter is incremented).
+func (s *Server) enqueueReplyRefusal(rec ReplyRefusalRecord) bool {
+	if s == nil || s.store == nil || s.closed.Load() {
 		return false
 	}
 	rec = normalizeAndRedactRefusal(rec, s.replyRefusals.now())
 	if s.perf != nil {
 		s.perf.Count("reply.refused", rec.Reason, rec.HostID)
 	}
-	s.replyRefusals.wg.Add(1)
-	go func() {
-		defer s.replyRefusals.wg.Done()
-		s.persistAndNotifyReplyRefusal(rec)
-	}()
-	return true
+	s.replyRefusals.mu.Lock()
+	if s.replyRefusals.closing || s.closed.Load() {
+		s.replyRefusals.mu.Unlock()
+		return false
+	}
+	if !s.replyRefusals.started {
+		s.startReplyRefusalWorkerLocked()
+	}
+	select {
+	case s.replyRefusals.queue <- rec:
+		s.replyRefusals.mu.Unlock()
+		return true
+	default:
+		s.replyRefusals.dropped.Add(1)
+		s.replyRefusals.mu.Unlock()
+		return false
+	}
 }
 
-// listAllReplyRefusals returns all retained refusal records from SQLite (plus
-// any in-memory fallback records from failed DB writes), ordered newest-first.
-func (s *Server) listAllReplyRefusals(ctx context.Context) []ReplyRefusalRecord {
-	s.replyRefusals.waitPending()
-	var out []ReplyRefusalRecord
-	if s.store != nil {
-		rows, err := s.store.ListReplyRefusals(ctx, store.ReplyRefusalFilter{}, replyRefusalMaxAge)
-		if err != nil {
-			if s.log != nil {
-				s.log.Warn("list reply refusals from db failed", "err", err)
-			}
-		} else {
-			out = make([]ReplyRefusalRecord, 0, len(rows))
-			for _, row := range rows {
-				out = append(out, refusalRecordFromRow(row))
-			}
-		}
+// listAllReplyRefusals reads retained refusal records directly from SQLite
+// ordered newest-first without waiting on queued background writes.
+func (s *Server) listAllReplyRefusals(ctx context.Context) ([]ReplyRefusalRecord, error) {
+	if s == nil || s.store == nil {
+		return []ReplyRefusalRecord{}, nil
 	}
-	memRecs, _ := s.replyRefusals.list()
-	if len(memRecs) > 0 {
-		if len(out) == 0 {
-			return memRecs
-		}
-		// Keep negative IDs for fallback rows only when combined with DB rows so
-		// IDs never collide in the UI list.
-		for _, mr := range memRecs {
-			mr.ID = -mr.ID
-			out = append(out, mr)
-		}
-		sort.SliceStable(out, func(i, j int) bool {
-			if !out[i].At.Equal(out[j].At) {
-				return out[i].At.After(out[j].At)
-			}
-			return out[i].ID > out[j].ID
-		})
+	rows, err := s.store.ListReplyRefusals(ctx, store.ReplyRefusalFilter{Limit: replyRefusalMaxEntries}, replyRefusalMaxAge)
+	if err != nil {
+		return nil, err
 	}
-	if out == nil {
-		out = []ReplyRefusalRecord{}
+	out := make([]ReplyRefusalRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, refusalRecordFromRow(row))
 	}
-	return out
+	return out, nil
 }
 
 // GET /api/admin/reply-refusals: returns retained answer-card refusal evidence
-// records (max 1000, 14-day retention) with optional reason/host/agent filters
-// and facet lists (admin only).
+// records from SQLite (max 1000, 14-day retention) with optional
+// reason/host/agent filters, facet lists, and dropped queue count (admin only).
 func (s *Server) apiAdminReplyRefusals(w http.ResponseWriter, r *http.Request) {
-	all := s.listAllReplyRefusals(r.Context())
+	all, err := s.listAllReplyRefusals(r.Context())
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("list reply refusals from db failed", "err", err)
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "failed to load refusal records")
+		return
+	}
 
 	q := r.URL.Query()
 	filterReason := strings.TrimSpace(q.Get("reason"))
@@ -872,6 +998,7 @@ func (s *Server) apiAdminReplyRefusals(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"records":         filtered,
 		"total":           len(all),
+		"dropped":         s.replyRefusals.droppedCount(),
 		"by_reason":       byReason,
 		"hosts":           hosts,
 		"agents":          agents,
@@ -881,10 +1008,9 @@ func (s *Server) apiAdminReplyRefusals(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// DELETE /api/admin/reply-refusals: clears all persisted and fallback refusal
-// records (admin only).
+// DELETE /api/admin/reply-refusals: clears all persisted refusal records from
+// SQLite without waiting on queued background writes (admin only).
 func (s *Server) apiAdminClearReplyRefusals(w http.ResponseWriter, r *http.Request) {
-	s.replyRefusals.waitPending()
 	var deleted int64
 	if s.store != nil {
 		n, err := s.store.ClearReplyRefusals(r.Context())
@@ -894,55 +1020,35 @@ func (s *Server) apiAdminClearReplyRefusals(w http.ResponseWriter, r *http.Reque
 		}
 		deleted = n
 	}
-	memBefore, _ := s.replyRefusals.list()
-	s.replyRefusals.clear()
-	deleted += int64(len(memBefore))
 	s.audit(r, "admin.reply_refusals_clear", "reply_refusals", map[string]any{"deleted": deleted})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
 }
 
-// GET /api/admin/reply-refusals/{id}/export: exports a single sanitized refusal
-// record as a replayable JSON test fixture aligned with
+// GET /api/admin/reply-refusals/{id}/export: exports a single persisted refusal
+// record from SQLite as a replayable JSON test fixture aligned with
 // internal/convo/testdata/prompt-wrap (admin only).
 func (s *Server) apiAdminExportReplyRefusal(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id == 0 {
+	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid refusal id")
 		return
 	}
-	s.replyRefusals.waitPending()
-
-	var rec *ReplyRefusalRecord
-	if id > 0 && s.store != nil {
-		row, err := s.store.GetReplyRefusal(r.Context(), id, replyRefusalMaxAge)
-		if err == nil && row != nil {
-			r0 := refusalRecordFromRow(*row)
-			rec = &r0
-		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusInternalServerError, "internal", "failed to load refusal record")
-			return
-		}
-	}
-	if rec == nil {
-		wantMemID := id
-		if wantMemID < 0 {
-			wantMemID = -wantMemID
-		}
-		memRecs, _ := s.replyRefusals.list()
-		for i := range memRecs {
-			if memRecs[i].ID == wantMemID {
-				r0 := memRecs[i]
-				rec = &r0
-				break
-			}
-		}
-	}
-	if rec == nil {
+	if s.store == nil {
 		writeError(w, http.StatusNotFound, "not_found", "refusal record not found")
 		return
 	}
+	row, err := s.store.GetReplyRefusal(r.Context(), id, replyRefusalMaxAge)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "refusal record not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "failed to load refusal record")
+		return
+	}
+	rec := refusalRecordFromRow(*row)
 
-	fixture := buildReplyRefusalFixture(*rec)
+	fixture := buildReplyRefusalFixture(rec)
 	payload, err := json.MarshalIndent(fixture, "", "  ")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "failed to encode test fixture")
@@ -950,7 +1056,7 @@ func (s *Server) apiAdminExportReplyRefusal(w http.ResponseWriter, r *http.Reque
 	}
 	payload = append(payload, '\n')
 
-	filename := replyRefusalFixtureFilename(*rec)
+	filename := replyRefusalFixtureFilename(rec)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
@@ -983,24 +1089,20 @@ func replyRefusalFixtureFilename(rec ReplyRefusalRecord) string {
 	}
 	dims := fmt.Sprintf("%dx%d", max(rec.Cols, 0), max(rec.Rows, 0))
 	reason := clean(rec.Reason)
-	id := rec.ID
-	if id < 0 {
-		id = -id
-	}
-	return fmt.Sprintf("%s-%s-refusal-%d-%s-input.json", ver, dims, id, reason)
+	return fmt.Sprintf("%s-%s-refusal-%d-%s-input.json", ver, dims, rec.ID, reason)
 }
 
 // replyRefusalResponseWriter buffers a single reply handler's JSON response so
 // the unified defer can inspect the final error code/message, inject
-// extra.refusal_recorded=true when the refusal is captured, flush the HTTP
-// response immediately, and persist to SQLite asynchronously afterwards.
+// extra.refusal_recorded=true only when the refusal is actually enqueued, and
+// write the complete response normally without premature chunked flushing.
 type replyRefusalResponseWriter struct {
 	orig        http.ResponseWriter
 	header      http.Header
 	status      int
 	buf         bytes.Buffer
 	wroteHeader bool
-	flushed     bool
+	committed   bool
 }
 
 func newReplyRefusalWriter(w http.ResponseWriter) *replyRefusalResponseWriter {
@@ -1049,7 +1151,7 @@ func (rw *replyRefusalResponseWriter) parsedError() (status int, code, msg, deta
 }
 
 func (rw *replyRefusalResponseWriter) markRefusalRecorded() {
-	if !rw.wroteHeader || rw.flushed || rw.buf.Len() == 0 {
+	if !rw.wroteHeader || rw.committed || rw.buf.Len() == 0 {
 		return
 	}
 	var body map[string]any
@@ -1076,11 +1178,11 @@ func (rw *replyRefusalResponseWriter) markRefusalRecorded() {
 	_, _ = rw.buf.Write(b)
 }
 
-func (rw *replyRefusalResponseWriter) flush() {
-	if rw.flushed {
+func (rw *replyRefusalResponseWriter) writeResponse() {
+	if rw.committed {
 		return
 	}
-	rw.flushed = true
+	rw.committed = true
 	dst := rw.orig.Header()
 	for k, vals := range rw.header {
 		if strings.EqualFold(k, "Content-Length") {
@@ -1092,12 +1194,9 @@ func (rw *replyRefusalResponseWriter) flush() {
 		rw.orig.WriteHeader(rw.status)
 		_, _ = rw.orig.Write(rw.buf.Bytes())
 	}
-	if f, ok := rw.orig.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
-// semScreenEntry caches the parsed semantic prompt, raw screen text, and
+// semScreenEntry caches the parsed semantic prompt, redacted screen text, and
 // resolved Claude tool_use instance observed when /conversation/screen served a
 // digest.
 type semScreenEntry struct {
@@ -1124,8 +1223,13 @@ func (st *semScreenStore) remember(digest string, entry semScreenEntry) {
 	if st == nil || digest == "" || entry.sem == nil {
 		return
 	}
-	if len(entry.screenText) > replyRefusalMaxScreenBytes {
-		entry.screenText = truncateUTF8Bytes(entry.screenText, replyRefusalMaxScreenBytes)
+	if entry.screenText != "" {
+		// Redact BEFORE truncating to 64 KiB so secrets near the boundary
+		// cannot be split before pattern matching.
+		entry.screenText = truncateUTF8Bytes(
+			redactRefusalTextWithCols(entry.screenText, entry.sem.ScreenCols),
+			replyRefusalMaxScreenBytes,
+		)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -1178,8 +1282,8 @@ func (st *semScreenStore) get(digest string) (semScreenEntry, bool) {
 
 // gatedRefusalMeta carries structured refusal evidence returned by corrald
 // pane.send RPCs or SSH fallback back through runGated so callers can record
-// exact stage, reason, keys sent, screen text, and prompt region without
-// changing runGated's existing signature for non-reply callers.
+// exact stage, reason, keys sent, screen text, prompt region, and log
+// expectation without changing runGated's signature for non-reply callers.
 type gatedRefusalMeta struct {
 	Stage         string
 	KeyIndex      int
@@ -1189,11 +1293,12 @@ type gatedRefusalMeta struct {
 	ScreenText    string
 	ParserVersion int
 	PromptSummary string
+	LogExpected   *ReplyRefusalLogExpected
 	Retried       bool
 }
 
 func refusalMetaFromPaneSend(res *proto.PaneSendResult) *gatedRefusalMeta {
-	if res == nil || (res.Stage == "" && res.Reason == "" && res.KeysSent == 0 && res.PromptRegion == "" && res.PromptSummary == "" && !res.Retried) {
+	if res == nil || (res.Stage == "" && res.Reason == "" && res.KeysSent == 0 && res.PromptRegion == "" && res.ScreenText == "" && res.PromptSummary == "" && res.LogExpected == nil && !res.Retried) {
 		return nil
 	}
 	return &gatedRefusalMeta{
@@ -1202,8 +1307,10 @@ func refusalMetaFromPaneSend(res *proto.PaneSendResult) *gatedRefusalMeta {
 		Reason:        res.Reason,
 		KeysSent:      res.KeysSent,
 		PromptRegion:  res.PromptRegion,
+		ScreenText:    res.ScreenText,
 		ParserVersion: res.ParserVersion,
 		PromptSummary: res.PromptSummary,
+		LogExpected:   logExpectedFromPaneSend(res.LogExpected),
 		Retried:       res.Retried,
 	}
 }
@@ -1219,7 +1326,7 @@ func boundedPromptStruct(p *convo.PromptSemantic) *convo.PromptSemantic {
 		return nil
 	}
 	cut := func(v string) string {
-		v = redactRefusalText(v)
+		v = redactRefusalTextWithCols(v, p.ScreenCols)
 		if len(v) > replyRefusalMaxField {
 			return truncateUTF8Bytes(v, replyRefusalMaxField)
 		}

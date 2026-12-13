@@ -30,6 +30,7 @@ type ReplyRefusalRow struct {
 	PromptStruct  string
 	PromptRegion  string
 	ScreenText    string
+	ScreenSource  string
 	LogExpected   string
 }
 
@@ -42,72 +43,168 @@ type ReplyRefusalFilter struct {
 	Limit    int
 }
 
-// InsertReplyRefusal persists one refusal record and enforces retention bounds
-// (maxAge and maxRows) atomically in a single transaction, returning the new ID
-// and the retained occurrence count for the same host and reason.
-func (s *Store) InsertReplyRefusal(ctx context.Context, row ReplyRefusalRow, maxAge time.Duration, maxRows int) (int64, int, error) {
-	now := s.now()
+// InsertReplyRefusal persists one refusal record in a single short statement
+// (cleanup runs periodically outside the insert path) and returns the new ID.
+func (s *Store) InsertReplyRefusal(ctx context.Context, row ReplyRefusalRow) (int64, error) {
 	createdAtMs := row.CreatedAtMs
 	if createdAtMs <= 0 {
-		createdAtMs = now.UnixMilli()
+		createdAtMs = s.now().UnixMilli()
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx,
+	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO reply_refusals (
 			created_at, user_id, host_id, host_name, pane, agent, agent_version,
 			cols, rows, gate_type, stage, key_index, reason, error_code, error_message,
-			parser_version, keys_sent, prompt_struct, prompt_region, screen_text, log_expected
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			parser_version, keys_sent, prompt_struct, prompt_region, screen_text, screen_source, log_expected
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		createdAtMs, row.UserID, row.HostID, row.HostName, row.Pane, row.Agent, row.AgentVersion,
 		row.Cols, row.Rows, row.GateType, row.Stage, row.KeyIndex, row.Reason, row.ErrorCode, row.ErrorMessage,
-		row.ParserVersion, row.KeysSent, row.PromptStruct, row.PromptRegion, row.ScreenText, row.LogExpected,
+		row.ParserVersion, row.KeysSent, row.PromptStruct, row.PromptRegion, row.ScreenText, row.ScreenSource, row.LogExpected,
 	)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, 0, err
-	}
+	return res.LastInsertId()
+}
 
+// PruneReplyRefusals deletes refusal rows older than maxAge relative to now and
+// trims rows beyond the newest maxRows, returning the total number of rows removed.
+func (s *Store) PruneReplyRefusals(ctx context.Context, now time.Time, maxAge time.Duration, maxRows int) (int64, error) {
+	if now.IsZero() {
+		now = s.now()
+	}
+	var removed int64
 	if maxAge > 0 {
 		cutoff := now.Add(-maxAge).UnixMilli()
-		if _, err := tx.ExecContext(ctx, `DELETE FROM reply_refusals WHERE created_at < ?`, cutoff); err != nil {
-			return 0, 0, err
+		res, err := s.db.ExecContext(ctx, `DELETE FROM reply_refusals WHERE created_at < ?`, cutoff)
+		if err != nil {
+			return removed, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			removed += n
 		}
 	}
 	if maxRows > 0 {
-		if _, err := tx.ExecContext(ctx,
+		res, err := s.db.ExecContext(ctx,
 			`DELETE FROM reply_refusals
 			 WHERE id NOT IN (
 				 SELECT id FROM reply_refusals ORDER BY created_at DESC, id DESC LIMIT ?
-			 )`, maxRows); err != nil {
-			return 0, 0, err
+			 )`, maxRows)
+		if err != nil {
+			return removed, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			removed += n
+		}
+	}
+	return removed, nil
+}
+
+// ReplyRefusalNotifyCheck inspects the database after inserting row id to decide
+// whether an admin notification should be sent:
+//   - retained is true only if row id still exists and falls within both maxAge
+//     and the newest maxRows window (so an out-of-order or evicted row never
+//     triggers a notification).
+//   - recentOthers is the number of OTHER records for the same host and reason
+//     within the past cooldown window (notify only when recentOthers == 0).
+//   - totalCount is the retained occurrence count for the same host and reason
+//     in the database (used for "第 N 次" / "#N").
+func (s *Store) ReplyRefusalNotifyCheck(
+	ctx context.Context,
+	id int64,
+	hostID int64,
+	hostName, reason string,
+	now time.Time,
+	maxAge time.Duration,
+	maxRows int,
+	cooldown time.Duration,
+) (retained bool, recentOthers int, totalCount int, err error) {
+	if now.IsZero() {
+		now = s.now()
+	}
+	var rowCreatedAt int64
+	err = s.db.QueryRowContext(ctx, `SELECT created_at FROM reply_refusals WHERE id = ?`, id).Scan(&rowCreatedAt)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, 0, 0, nil
+		}
+		return false, 0, 0, err
+	}
+	var ageCutoff int64
+	if maxAge > 0 {
+		ageCutoff = now.Add(-maxAge).UnixMilli()
+		if rowCreatedAt < ageCutoff {
+			return false, 0, 0, nil
+		}
+	}
+	if maxRows > 0 {
+		var newer int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM reply_refusals
+			 WHERE created_at >= ? AND (created_at > ? OR (created_at = ? AND id > ?))`,
+			ageCutoff, rowCreatedAt, rowCreatedAt, id,
+		).Scan(&newer); err != nil {
+			return false, 0, 0, err
+		}
+		if newer >= maxRows {
+			return false, 0, 0, nil
 		}
 	}
 
-	var count int
-	if row.HostID > 0 {
-		err = tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM reply_refusals WHERE host_id = ? AND reason = ?`,
-			row.HostID, row.Reason).Scan(&count)
+	cooldownCutoff := now.Add(-cooldown).UnixMilli()
+	if hostID > 0 {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM reply_refusals
+			 WHERE id != ? AND host_id = ? AND reason = ? AND created_at >= ?`,
+			id, hostID, reason, cooldownCutoff,
+		).Scan(&recentOthers)
 	} else {
-		err = tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM reply_refusals WHERE host_id = 0 AND host_name = ? AND reason = ?`,
-			row.HostName, row.Reason).Scan(&count)
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM reply_refusals
+			 WHERE id != ? AND host_id = 0 AND host_name = ? AND reason = ? AND created_at >= ?`,
+			id, hostName, reason, cooldownCutoff,
+		).Scan(&recentOthers)
 	}
 	if err != nil {
-		return 0, 0, err
+		return false, 0, 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
+
+	if maxRows > 0 {
+		if hostID > 0 {
+			err = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM (
+					SELECT id, host_id, host_name, reason FROM reply_refusals
+					WHERE created_at >= ?
+					ORDER BY created_at DESC, id DESC
+					LIMIT ?
+				) WHERE host_id = ? AND reason = ?`,
+				ageCutoff, maxRows, hostID, reason,
+			).Scan(&totalCount)
+		} else {
+			err = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM (
+					SELECT id, host_id, host_name, reason FROM reply_refusals
+					WHERE created_at >= ?
+					ORDER BY created_at DESC, id DESC
+					LIMIT ?
+				) WHERE host_id = 0 AND host_name = ? AND reason = ?`,
+				ageCutoff, maxRows, hostName, reason,
+			).Scan(&totalCount)
+		}
+	} else if hostID > 0 {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM reply_refusals WHERE created_at >= ? AND host_id = ? AND reason = ?`,
+			ageCutoff, hostID, reason,
+		).Scan(&totalCount)
+	} else {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM reply_refusals WHERE created_at >= ? AND host_id = 0 AND host_name = ? AND reason = ?`,
+			ageCutoff, hostName, reason,
+		).Scan(&totalCount)
 	}
-	return id, count, nil
+	if err != nil {
+		return false, 0, 0, err
+	}
+	return true, recentOthers, totalCount, nil
 }
 
 // ListReplyRefusals returns retained refusal records ordered newest-first.
@@ -137,7 +234,7 @@ func (s *Store) ListReplyRefusals(ctx context.Context, filter ReplyRefusalFilter
 
 	query := `SELECT id, created_at, user_id, host_id, host_name, pane, agent, agent_version,
 		cols, rows, gate_type, stage, key_index, reason, error_code, error_message,
-		parser_version, keys_sent, prompt_struct, prompt_region, screen_text, log_expected
+		parser_version, keys_sent, prompt_struct, prompt_region, screen_text, screen_source, log_expected
 		FROM reply_refusals`
 	if len(where) > 0 {
 		query += ` WHERE ` + strings.Join(where, ` AND `)
@@ -159,7 +256,7 @@ func (s *Store) ListReplyRefusals(ctx context.Context, filter ReplyRefusalFilter
 		if err := rows.Scan(
 			&r.ID, &r.CreatedAtMs, &r.UserID, &r.HostID, &r.HostName, &r.Pane, &r.Agent, &r.AgentVersion,
 			&r.Cols, &r.Rows, &r.GateType, &r.Stage, &r.KeyIndex, &r.Reason, &r.ErrorCode, &r.ErrorMessage,
-			&r.ParserVersion, &r.KeysSent, &r.PromptStruct, &r.PromptRegion, &r.ScreenText, &r.LogExpected,
+			&r.ParserVersion, &r.KeysSent, &r.PromptStruct, &r.PromptRegion, &r.ScreenText, &r.ScreenSource, &r.LogExpected,
 		); err != nil {
 			return nil, err
 		}
@@ -172,7 +269,7 @@ func (s *Store) ListReplyRefusals(ctx context.Context, filter ReplyRefusalFilter
 func (s *Store) GetReplyRefusal(ctx context.Context, id int64, maxAge time.Duration) (*ReplyRefusalRow, error) {
 	query := `SELECT id, created_at, user_id, host_id, host_name, pane, agent, agent_version,
 		cols, rows, gate_type, stage, key_index, reason, error_code, error_message,
-		parser_version, keys_sent, prompt_struct, prompt_region, screen_text, log_expected
+		parser_version, keys_sent, prompt_struct, prompt_region, screen_text, screen_source, log_expected
 		FROM reply_refusals WHERE id = ?`
 	args := []any{id}
 	if maxAge > 0 {
@@ -184,7 +281,7 @@ func (s *Store) GetReplyRefusal(ctx context.Context, id int64, maxAge time.Durat
 	err := s.db.QueryRowContext(ctx, query, args...).Scan(
 		&r.ID, &r.CreatedAtMs, &r.UserID, &r.HostID, &r.HostName, &r.Pane, &r.Agent, &r.AgentVersion,
 		&r.Cols, &r.Rows, &r.GateType, &r.Stage, &r.KeyIndex, &r.Reason, &r.ErrorCode, &r.ErrorMessage,
-		&r.ParserVersion, &r.KeysSent, &r.PromptStruct, &r.PromptRegion, &r.ScreenText, &r.LogExpected,
+		&r.ParserVersion, &r.KeysSent, &r.PromptStruct, &r.PromptRegion, &r.ScreenText, &r.ScreenSource, &r.LogExpected,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
