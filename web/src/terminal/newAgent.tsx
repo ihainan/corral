@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { formatShortDate, t } from '../i18n'
-import { Confirm, copyText, Dialog, Menu, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
@@ -25,19 +25,25 @@ import {
   computeHostDirs,
   isBadFolderFormatError,
   isReadyHerdrMeta,
+  isUncertainNewAgentError,
   isValidAgentDir,
   isValidStartupModel,
   matchRunningAgentSession,
   modelRefreshErrorKey,
   pickDefaultAgentKind,
   readLastKindForHost,
+  reconcileUncertainNewAgent,
   resolveHostAgentKinds,
+  resolveNewAgentDraft,
   shouldAutoFetchAgentModels,
+  shouldPreserveNewAgentKey,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   writeRecentDirForHost,
+  type NewAgentCheckResult,
   type NewAgentStartMeta,
   type StartableAgentKind,
+  type UncertainNewAgentRef,
 } from './newAgentPolicy'
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
@@ -158,6 +164,7 @@ export function NewAgentDialog({
   initialHostName,
   onDone,
   onOpen,
+  onViewList,
   onInstallHerdr,
   onClose,
 }: {
@@ -168,6 +175,7 @@ export function NewAgentDialog({
   initialHostName?: string
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
+  onViewList?: () => void
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
@@ -454,12 +462,20 @@ export function NewAgentDialog({
   const searchInput = useRef<HTMLInputElement>(null)
   const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
 
+  const toast = useToast()
   const [busy, setBusy] = useState(false)
+  const [checkingUncertain, setCheckingUncertain] = useState(false)
+  const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
+  const [dupConfirmRec, setDupConfirmRec] = useState<UncertainNewAgentRef | null>(null)
   const [error, setError] = useState('')
   const errRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
     if (error) errRef.current?.scrollIntoView({ block: 'nearest' })
   }, [error])
+  useEffect(() => {
+    setDupConfirmRec(null)
+    setUncertainRec(null)
+  }, [sessId, dir, kind, tab])
 
   const keyFor = useState(() => ({ sig: '', key: '' }))[0]
   const keyOf = (sig: string) => {
@@ -777,7 +793,152 @@ export function NewAgentDialog({
     )
   }
 
-  const startSession = async (override?: OldSession) => {
+  const applyDefiniteError = (err: { code: string; message: string; extra: Record<string, unknown> }, useDir: string) => {
+    if (err.code === 'bad_folder') {
+      setError(t(isBadFolderFormatError(useDir, err) ? 'worktree.err.badFolder' : 'newAgent.badFolder'))
+    } else if (err.code === 'sftp_unavailable') {
+      setError(t('newAgent.sftpUnavailable'))
+    } else if (err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
+    else if (err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
+    else if (err.code === 'no_session') setError(t('fork.noSession'))
+    else if (err.code === 'ssh_channels_busy' || err.code === 'herdr_busy') setError(t('newAgent.sshBusy'))
+    else if (err.code === 'start_failed') {
+      if (typeof err.extra.closed === 'boolean') keyFor.sig = ''
+      const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
+      const why = err.message || t('error.start_failed')
+      const suffix =
+        err.extra.closed === false
+          ? ' ' + t(notClosedKey)
+          : err.extra.closed !== true
+            ? ' ' + t('newAgent.checkStarted')
+            : ''
+      setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
+    } else if (err.code === 'busy' || err.code === 'in_progress') {
+      setError(t('newAgent.busy'))
+    } else if (err.code === 'gone') {
+      setError(t('newAgent.paneGone'))
+    } else if (err.code === 'unknown' || err.code === 'uncertain') {
+      setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+    } else {
+      setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
+    }
+  }
+
+  const finishLaunch = async (
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string },
+    targetSess: SessionInfo,
+    useDir: string,
+    useKind: Kind,
+    useResume: string,
+    useFork: boolean,
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
+  ) => {
+    setUncertainRec(null)
+    setDupConfirmRec(null)
+    if (r.worktree_path) {
+      recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
+    }
+    writeRecentDirForHost(local, targetSess.host_id, useDir)
+    keepLastSession(targetSess.id)
+    writeLastKindForHost(local, targetSess.host_id, useKind)
+    if (parent) local.set(SUB_PLACEMENT, placement)
+    // (Devin's initial prompt is delivered by the gateway via gated pane paste
+    // after startup, never CLI args; if delivery did not complete, keep the
+    // server-returned original prompt in the composer draft and notify the user.)
+    const said = resolveNewAgentDraft({
+      kind: useKind,
+      resume: useResume,
+      fork: useFork,
+      dialogFirst: first,
+      promptSent: r.prompt_sent,
+      returnedPrompt: r.prompt,
+      fromCheck: opts?.fromCheck,
+      fromDupCheck: opts?.fromDupCheck,
+    })
+    if (useKind === 'devin' && r.prompt_sent === false) {
+      toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
+    }
+    if (r.tmux) {
+      let opened: SessionInfo
+      try {
+        opened = await api<SessionInfo>('POST', '/api/sessions', {
+          host_id: targetSess.host_id,
+          cols: 160,
+          rows: 50,
+          open: {
+            kind: 'tmux',
+            name: r.tmux,
+            ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
+            ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+          },
+        })
+      } catch (e) {
+        setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
+        setBusy(false)
+        setCheckingUncertain(false)
+        return
+      }
+      onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+      return
+    }
+    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+  }
+
+  const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
+    if (!sess || busy || !rec.key) return
+    setBusy(true)
+    setCheckingUncertain(true)
+    setError('')
+    try {
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 2,
+        delayMs: 800,
+        isAlive: () => mountedRef.current,
+        check: () =>
+          api<NewAgentCheckResult>(
+            'POST',
+            `/api/sessions/${rec.sessionId}/agents/check`,
+            { key: rec.key },
+            { timeoutMs: 12000 },
+          ),
+      })
+      if (!mountedRef.current) return
+      if (reconciled.outcome === 'found') {
+        await finishLaunch(reconciled.result, sess, rec.dir, rec.kind, '', false, { fromCheck: true, fromDupCheck: fromDup })
+        return
+      }
+      if (reconciled.outcome === 'gone') {
+        keyFor.sig = ''
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        setError(t('newAgent.paneGone'))
+        return
+      }
+      if (reconciled.outcome === 'failed') {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, rec.dir)
+      } else if (fromDup) {
+        setDupConfirmRec(rec)
+        setUncertainRec(null)
+        setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
+      } else {
+        setDupConfirmRec(null)
+        setUncertainRec(rec)
+        setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCheckingUncertain(false)
+        setBusy(false)
+      }
+    }
+  }
+
+  const startSession = async (override?: OldSession, opts?: { confirmDuplicate?: boolean }) => {
     if (!sess || busy) return
     const target = override ?? (tab === 'resume' ? picked : null)
     if (tab === 'resume' && !target) return
@@ -806,98 +967,116 @@ export function NewAgentDialog({
       return
     }
 
+    if (opts?.confirmDuplicate) {
+      keyFor.sig = ''
+    }
+
+    setDupConfirmRec(null)
+    setUncertainRec(null)
     setBusy(true)
     setError('')
+    const body = {
+      dir: useDir,
+      kind: useKind,
+      label: label.trim(),
+      resume: useResume,
+      fork: useFork,
+      worktree: !useResume && inWorktree,
+      ...(!useResume && inWorktree && isHerdrSess && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
+      ...(parent ? { parent_pane: parent.pane, placement } : {}),
+      ...(useModel ? { model: useModel } : {}),
+      ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
+      ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
+    }
+    const reqKey = keyOf(sess.id + '\n' + JSON.stringify(body))
     try {
-      const body = {
-        dir: useDir,
-        kind: useKind,
-        label: label.trim(),
-        resume: useResume,
-        fork: useFork,
-        worktree: !useResume && inWorktree,
-        ...(!useResume && inWorktree && isHerdrSess && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
-        ...(parent ? { parent_pane: parent.pane, placement } : {}),
-        ...(useModel ? { model: useModel } : {}),
-        ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
-      }
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
-      if (r.worktree_path) {
-        recordCreatedWorktree(sess.host_id, r.worktree_path, useDir, r.worktree_branch)
-      }
-      writeRecentDirForHost(local, sess.host_id, useDir)
-      keepLastSession(sess.id)
-      writeLastKindForHost(local, sess.host_id, useKind)
-      if (parent) local.set(SUB_PLACEMENT, placement)
-      // (Devin's initial prompt is delivered by the gateway via gated pane paste
-      // after startup, never CLI args; if delivery did not complete, keep it in
-      // the composer draft so nothing is lost.)
-      const said = useKind === 'devin' ? (r.prompt_sent === false ? first.trim() : '') : !useResume || useFork ? first.trim() : ''
-      if (r.tmux) {
-        let opened: SessionInfo
-        try {
-          opened = await api<SessionInfo>('POST', '/api/sessions', {
-            host_id: sess.host_id,
-            cols: 160,
-            rows: 50,
-            open: {
-              kind: 'tmux',
-              name: r.tmux,
-              ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
-              ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
-            },
-          })
-        } catch (e) {
-          setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
-          setBusy(false)
-          return
-        }
-        onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      await finishLaunch(r, sess, useDir, useKind, useResume, useFork)
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'recent_uncertain') {
+        keyFor.sig = ''
+        const prevKey = typeof err.extra.key === 'string' ? err.extra.key : ''
+        const prevWorkspace = typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
+        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
+        setDupConfirmRec({
+          sessionId: sess.id,
+          dir: useDir,
+          kind: useKind,
+          key: prevKey,
+          workspace: prevWorkspace || undefined,
+          pane: prevPane || undefined,
+        })
+        setError('')
+        setBusy(false)
         return
       }
-      onDone(sess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
-    } catch (err) {
-      // Preserve the idempotency key on network/timeout/unknown/in_progress
-      // errors so retrying retrieves the first attempt's result instead of
-      // creating a duplicate agent.
-      const keepKey =
-        !(err instanceof ApiError) ||
-        err.code === 'network' ||
-        err.code === 'aborted' ||
-        err.code === 'unknown' ||
-        err.code === 'in_progress'
-      if (!keepKey) {
+      const errCode = err instanceof ApiError ? err.code : undefined
+      const uncertain = isUncertainNewAgentError(errCode)
+      if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
         keyFor.sig = ''
       }
-      if (err instanceof ApiError && err.code === 'bad_folder') {
-        setError(t(isBadFolderFormatError(useDir, err) ? 'worktree.err.badFolder' : 'newAgent.badFolder'))
-      } else if (err instanceof ApiError && err.code === 'sftp_unavailable') {
-        setError(t('newAgent.sftpUnavailable'))
+      if (!uncertain && err instanceof ApiError) {
+        applyDefiniteError(err, useDir)
+        setBusy(false)
+        return
       }
-      else if (err instanceof ApiError && err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
-      else if (err instanceof ApiError && err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
-      else if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
-      else if (err instanceof ApiError && err.code === 'ssh_channels_busy') setError(t('newAgent.sshBusy'))
-      else if (err instanceof ApiError && err.code === 'start_failed') {
-        // Only mint a fresh idempotency key when the server explicitly confirms
-        // the workspace/pane was cleaned up (closed === true). When closed is
-        // false or absent (uncertain whether the agent started, e.g. SSH drop),
-        // keep the key and advise refreshing first so we never spawn duplicates.
-        if (err.extra.closed === true) keyFor.sig = ''
-        const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
-        const why = err.message || t('error.start_failed')
-        const suffix =
-          err.extra.closed === false
-            ? ' ' + t(notClosedKey)
-            : err.extra.closed !== true
-              ? ' ' + t('newAgent.checkStarted')
-              : ''
-        setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
-      } else if (err instanceof ApiError && (err.code === 'busy' || err.code === 'in_progress')) setError(t('newAgent.busy'))
-      else if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
-        setError(t('newAgent.herdrNoAnswer') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+
+      // Uncertain outcome: ask the gateway to reconcile strictly by the
+      // server-recorded launch idempotency key.
+      const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
+      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane : ''
+      setCheckingUncertain(true)
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 4,
+        delayMs: 1200,
+        isAlive: () => mountedRef.current,
+        check: () =>
+          api<NewAgentCheckResult>(
+            'POST',
+            `/api/sessions/${sess.id}/agents/check`,
+            { key: reqKey },
+            { timeoutMs: 12000 },
+          ),
+      })
+      if (!mountedRef.current) return
+      setCheckingUncertain(false)
+
+      if (reconciled.outcome === 'found') {
+        await finishLaunch(reconciled.result, sess, useDir, useKind, useResume, useFork, { fromCheck: true })
+        return
+      }
+      if (reconciled.outcome === 'gone') {
+        keyFor.sig = ''
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        setError(t('newAgent.paneGone'))
+        setBusy(false)
+        return
+      }
+      if (reconciled.outcome === 'failed') {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
+        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, useDir)
+        setBusy(false)
+        return
+      }
+
+      // Preserve keyFor.sig / reqKey while the outcome is still uncertain so
+      // clicking Start again sends the same idempotency key and replays the
+      // server's original result instead of launching a duplicate.
+      setUncertainRec({
+        sessionId: sess.id,
+        dir: useDir,
+        kind: useKind,
+        key: reqKey,
+        workspace: errWorkspace || undefined,
+        pane: errPane || undefined,
+      })
+      if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
+        setError(t('newAgent.herdrNoAnswer') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
       } else {
-        setError(t('newAgent.unknown') + (err instanceof ApiError && typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+        setError(t('newAgent.unknown') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
       }
       setBusy(false)
     }
@@ -1588,10 +1767,64 @@ export function NewAgentDialog({
           </div>
         )}
 
-        {error && (
-          <p ref={errRef} className="err new-agent-err" role="alert">
-            {error}
-          </p>
+        {dupConfirmRec && (
+          <div className="new-agent-uncertain-box" role="alert">
+            <p ref={errRef}>{error || t('newAgent.dupWarn')}</p>
+            <div className="new-agent-uncertain-acts">
+              {dupConfirmRec.key && (
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec, true)}>
+                  {t('newAgent.checkAgain')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => {
+                  setDupConfirmRec(null)
+                  if (onViewList) onViewList()
+                  else onClose()
+                }}
+              >
+                {t('newAgent.viewList')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={() => void startSession(undefined, { confirmDuplicate: true })}
+              >
+                {t('newAgent.startAnyway')}
+              </button>
+            </div>
+          </div>
+        )}
+        {error && !dupConfirmRec && (
+          uncertainRec ? (
+            <div className="new-agent-uncertain-box" role="alert">
+              <p ref={errRef}>{error}</p>
+              <div className="new-agent-uncertain-acts">
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
+                  {t('newAgent.checkAgain')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => {
+                    if (onViewList) onViewList()
+                    else onClose()
+                  }}
+                >
+                  {t('newAgent.viewList')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p ref={errRef} className="err new-agent-err" role="alert">
+              {error}
+            </p>
+          )
         )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
@@ -1600,15 +1833,17 @@ export function NewAgentDialog({
           {!pickedPiReadOnly && (
             <button type="submit" className="btn btn-primary" disabled={busy || !sess || !activeDir || (tab === 'new' && (noneInstalled || customModelInvalid)) || (tab === 'resume' && !picked)}>
               {t(
-                busy
-                  ? 'newAgent.starting'
-                  : tab === 'resume' && pickedRunning && !copying
-                    ? 'newAgent.openRunning'
-                    : copying
-                      ? 'newAgent.forkGo'
-                      : tab === 'resume' || activeResume
-                        ? 'newAgent.resume'
-                        : 'newAgent.start',
+                checkingUncertain
+                  ? 'newAgent.checking'
+                  : busy
+                    ? 'newAgent.starting'
+                    : tab === 'resume' && pickedRunning && !copying
+                      ? 'newAgent.openRunning'
+                      : copying
+                        ? 'newAgent.forkGo'
+                        : tab === 'resume' || activeResume
+                          ? 'newAgent.resume'
+                          : 'newAgent.start',
               )}
             </button>
           )}

@@ -246,7 +246,7 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 	btime := l.readBtime()
 	hz := l.readClkTck()
 
-	emitRec := func(pid, start, fg, procStart, sid, logPath, agentKind, via string) {
+	emitRecWithName := func(pid, start, fg, procStart, sid, logPath, agentKind, via, sessionName string) {
 		env := l.readRecEnv(pid)
 		for _, line := range strings.Split(env, "\n") {
 			if val, ok := strings.CutPrefix(line, "HERDR_SOCKET_PATH="); ok && val != "" {
@@ -280,10 +280,19 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 			}
 		}
 
+		snameLine := ""
+		if agentKind == "claude" && sessionName != "" {
+			if enc := encodeSingleLineJSONString(sessionName); enc != "" {
+				snameLine = "sname=" + enc + "\n"
+			}
+		}
 		fmt.Fprintf(&out,
-			"pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s\x00",
-			pid, start, btime, hz, fg, procStart, sid, logPath, lw, lt, tty, cwd, anc, agentKind, via, ep, auth, ac, env,
+			"pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\n%s%s\x00",
+			pid, start, btime, hz, fg, procStart, sid, logPath, lw, lt, tty, cwd, anc, agentKind, via, ep, auth, ac, snameLine, env,
 		)
+	}
+	emitRec := func(pid, start, fg, procStart, sid, logPath, agentKind, via string) {
+		emitRecWithName(pid, start, fg, procStart, sid, logPath, agentKind, via, "")
 	}
 
 	seenClaude := map[string]bool{}
@@ -291,7 +300,7 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 		if seenClaude[pid] {
 			return true
 		}
-		st, sid, ps, status := l.parseClaudeSession(pid, sessionFile)
+		st, sid, ps, sname, status := l.parseClaudeSession(pid, sessionFile)
 		if status == 0 {
 			return false
 		}
@@ -302,7 +311,7 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 		discoveredClaudeDirs = append(discoveredClaudeDirs, cfgDir)
 		logPath := l.resolveClaudeLog(pid, cfgDir, sid)
 		seenClaude[pid] = true
-		emitRec(pid, st.start, st.fg, ps, sid, logPath, "claude", "")
+		emitRecWithName(pid, st.start, st.fg, ps, sid, logPath, "claude", "", sname)
 		return true
 	}
 
@@ -878,7 +887,7 @@ func (l *Locator) locateTree(
 			}
 			clcfg := l.claudeConfigDir(pidDir)
 			cf := clcfg + "/sessions/" + pid + ".json"
-			_, _, _, clOK := l.parseClaudeSession(pid, cf)
+			_, _, _, _, clOK := l.parseClaudeSession(pid, cf)
 			if clOK == 1 {
 				candN++
 				if candN == 1 {

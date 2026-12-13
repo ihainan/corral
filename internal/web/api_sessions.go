@@ -966,6 +966,7 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
+	s.newAgents.forgetSession(id)
 	s.audit(r, "session.close", id, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

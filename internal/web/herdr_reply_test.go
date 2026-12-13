@@ -37,13 +37,18 @@ type fakeHerdr struct {
 	sent   []map[string]any // pane.send_keys / pane.send_input params, with "method"
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
-	onSend   string
-	onRead   func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
-	onKeys   func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
-	tabs     []any                                  // the snapshot's tabs
-	panes    []any                                  // the snapshot's panes
-	agents   []any                                  // the snapshot's agent panes
-	procInfo map[string]herdr.PaneProcessInfoResult // pane.process_info answers by pane_id
+	onSend       string
+	dropCreate   bool
+	failSnapshot bool
+	createWSID   string
+	createPaneID string
+	createTermID string
+	onRead       func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
+	onKeys       func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
+	tabs         []any                                  // the snapshot's tabs
+	panes        []any                                  // the snapshot's panes
+	agents       []any                                  // the snapshot's agent panes
+	procInfo     map[string]herdr.PaneProcessInfoResult // pane.process_info answers by pane_id
 }
 
 func newFakeHerdr(t *testing.T) *fakeHerdr {
@@ -87,6 +92,12 @@ func (f *fakeHerdr) serve(c net.Conn) {
 		f.mu.Lock()
 		switch req.Method {
 		case "session.snapshot":
+			if f.failSnapshot {
+				f.mu.Unlock()
+				b, _ := json.Marshal(map[string]any{"id": req.ID, "error": map[string]any{"code": "timeout", "message": "snapshot timed out"}})
+				c.Write(append(b, '\n'))
+				return
+			}
 			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": f.panes, "agents": f.agents, "tabs": f.tabs}}
 		case "pane.read":
 			src, _ := req.Params["source"].(string)
@@ -111,11 +122,27 @@ func (f *fakeHerdr) serve(c net.Conn) {
 				return
 			}
 		case "workspace.create":
+			if f.dropCreate {
+				f.mu.Unlock()
+				return
+			}
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
+			wsID := f.createWSID
+			if wsID == "" {
+				wsID = "w9"
+			}
+			paneID := f.createPaneID
+			if paneID == "" {
+				paneID = "w9:p1"
+			}
+			termID := f.createTermID
+			if termID == "" {
+				termID = "t9"
+			}
 			result = map[string]any{
-				"workspace": map[string]any{"workspace_id": "w9"},
-				"root_pane": map[string]any{"pane_id": "w9:p1", "terminal_id": "t9"},
+				"workspace": map[string]any{"workspace_id": wsID},
+				"root_pane": map[string]any{"pane_id": paneID, "terminal_id": termID},
 			}
 		case "pane.zoom", "tab.create", "pane.split", "pane.focus_direction", "tab.focus", "workspace.rename", "tab.rename", "pane.rename", "worktree.remove":
 			req.Params["method"] = req.Method

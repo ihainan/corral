@@ -4364,6 +4364,17 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);
   overflow-wrap: anywhere;
 }
+.new-agent-uncertain-box {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn, #b45309) 35%, var(--line));
+  border-radius: var(--r); background: color-mix(in srgb, var(--warn, #b45309) 8%, var(--bg-subtle));
+  color: var(--fg); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.new-agent-uncertain-box > p { margin: 0; overflow-wrap: anywhere; }
+.new-agent-uncertain-acts {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.new-agent-uncertain-acts > .btn { flex: 0 0 auto; white-space: nowrap; }
 .new-agent-dir-row { display: flex; align-items: stretch; gap: 8px; min-width: 0; }
 .new-agent-dir-row > .input { flex: 1; min-width: 0; }
 .new-agent-dir-btns { display: flex; flex: none; align-items: stretch; gap: 8px; }

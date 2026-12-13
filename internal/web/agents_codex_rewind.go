@@ -159,6 +159,8 @@ type herdrRewindPane struct {
 	pid, start int64
 }
 
+var herdrRewindPaneStep = 500 * time.Millisecond
+
 // herdrRewindPaneOf: the pane's one Codex, as a look begun now finds it —
 // and that one started as the copy of src ("codex fork <src>", its command
 // line says), not another put there since (review fork6-1).
@@ -172,7 +174,7 @@ func (s *Server) herdrRewindPaneOf(ctx context.Context, sess *term.Session, sock
 			}
 			ok = false
 		}
-		sleepCtx(ctx, 500*time.Millisecond)
+		sleepCtx(ctx, herdrRewindPaneStep)
 	}
 	if !ok || !codexForkOf(ctx, sess, c.PID, c.Start, src) {
 		return herdrRewindPane{}, false

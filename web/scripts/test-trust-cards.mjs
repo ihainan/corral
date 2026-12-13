@@ -190,10 +190,11 @@ assert.match(termCSS, /\.convo-ask-amend \.input\s*\{[^}]*flex:\s*none;[^}]*min-
 assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-ask-amend \.input\s*\{\s*min-height:\s*44px;/, 'amend input must be 44px tall on touch devices')
 assert.match(termCSS, /\.convo-dock-ask > \*\s*\{\s*flex:\s*none;\s*\}/, 'dock ask card must not shrink and clip its bottom action row')
 
-// 7. Review #7: NewAgentDialog only resets idempotency key when closed === true,
+// 7. Review #7 / Review3 #1: NewAgentDialog only resets idempotency key on
+//    start_failed when closed is explicitly boolean (confirmed not started),
 //    and advises refreshing to check when closed is absent/uncertain.
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
-assert.match(newAgentSrc, /if \(err\.extra\.closed === true\) keyFor\.sig = ''/, 'must only reset idempotency key when closed === true')
+assert.match(newAgentSrc, /if \(typeof err\.extra\.closed === 'boolean'\) keyFor\.sig = ''/, 'must only reset idempotency key on start_failed when closed is explicitly boolean')
 assert.doesNotMatch(newAgentSrc, /err\.extra\.closed !== false\) keyFor\.sig = ''/, 'must not reset idempotency key when closed is absent')
 assert.match(newAgentSrc, /newAgent\.checkStarted/, 'must prompt user to refresh/check when closed is absent')
 

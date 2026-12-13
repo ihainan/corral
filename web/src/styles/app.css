@@ -1882,6 +1882,18 @@ details.adv > .form { margin-top: 16px; }
 @media (pointer: coarse) {
   .scard-wt-copy::after { content: ''; position: absolute; inset: -8px -4px; }
 }
+.scard-id-row {
+  display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 10px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.scard-id-label { flex: none; white-space: nowrap; color: var(--fg-2); }
+.scard-id-val {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--fg);
+}
+.scard-id-copy {
+  display: inline-flex; align-items: center; gap: 4px;
+}
 .scard-ic { flex: none; display: flex; margin-top: 2px; color: var(--fg-3); }
 /* A row that opens something more (the Changes view): a chevron at its end, moved on hover. */
 .scard-chev { flex: none; align-self: center; color: var(--fg-3); transition: transform 0.12s var(--ease); }

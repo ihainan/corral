@@ -1640,7 +1640,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	defer st.done()
 	st.mu.Lock()
 	if st.sid != front.sid || st.log != front.log || st.agent != "claude" {
-		st.bind = &convoBind{PID: front.pid, Start: front.start, Session: front.sid, Agent: "claude", Pane: b.Pane, TerminalID: liveTermID}
+		st.bind = &convoBind{PID: front.pid, Start: front.start, Session: front.sid, SessionName: front.sessionName, Agent: "claude", Pane: b.Pane, TerminalID: liveTermID}
 		st.adopt(front.sid, front.log, "claude", "")
 	}
 	_, rerr := s.readConvoWith(sess, st, true)

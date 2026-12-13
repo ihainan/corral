@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
@@ -128,33 +129,102 @@ func (l *Locator) isSideCopy(pidDir string) bool {
 
 // parseClaudeSession reads and validates a Claude session JSON file against
 // /proc/<pid>/stat. Returns:
-//   - ok=1: valid interactive/normal Claude Code session
+//   - ok=1: valid interactive/normal Claude Code session (with optional message name)
 //   - ok=2: Corral side-question copy (sdk-cli + CORRAL_SIDE_COPY=1) to ignore
 //   - ok=0: invalid or mismatched process
-func (l *Locator) parseClaudeSession(pid, sessionFile string) (st procStat, sid, ps string, ok int) {
+func (l *Locator) parseClaudeSession(pid, sessionFile string) (st procStat, sid, ps, name string, ok int) {
 	pidDir := filepath.Join(l.procRoot, pid)
 	if !l.rd.isRegularFile(proto.ReadAgentLogsClaude, sessionFile) ||
 		!l.rd.isReadableFile(proto.ReadProc, filepath.Join(pidDir, "environ")) {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	st, statOK := l.readProcStat(pid)
 	if !statOK {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	raw, err := l.rd.readFileLimit(proto.ReadAgentLogsClaude, sessionFile, 65536)
 	if err != nil {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	c := strings.ReplaceAll(string(raw), "\n", "")
 	sid = jsonStr(c, "sessionId")
 	ps = jsonNum(c, "procStart")
 	if !isAllDigits(ps) || ps != st.start || !isUUID(sid) {
-		return procStat{}, "", "", 0
+		return procStat{}, "", "", "", 0
 	}
 	if jsonStr(c, "entrypoint") == "sdk-cli" && l.isSideCopy(pidDir) {
-		return st, sid, ps, 2
+		return st, sid, ps, "", 2
 	}
-	return st, sid, ps, 1
+	var sf struct {
+		Name json.RawMessage `json:"name"`
+	}
+	if json.Unmarshal(raw, &sf) == nil && len(sf.Name) > 0 {
+		var rawName string
+		if json.Unmarshal(sf.Name, &rawName) == nil {
+			name = sanitizeClaudeSessionName(rawName)
+		}
+	}
+	return st, sid, ps, name, 1
+}
+
+// clipUTF8Bytes truncates s to at most maxBytes bytes on a UTF-8 character
+// boundary so no multi-byte rune is split.
+func clipUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		w := utf8.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if i+w > maxBytes {
+			break
+		}
+		end = i + w
+	}
+	return s[:end]
+}
+
+// sanitizeClaudeSessionName trims and removes control characters from Claude
+// Code's sessions/<pid>.json "name" field, clipping to at most 200 UTF-8 bytes.
+func sanitizeClaudeSessionName(s string) string {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s))
+	if s == "" {
+		return ""
+	}
+	return clipUTF8Bytes(s, 200)
+}
+
+func encodeSingleLineJSONString(s string) string {
+	if s == "" {
+		return ""
+	}
+	for s != "" {
+		b, err := json.Marshal(s)
+		if err != nil || len(b) < 2 {
+			return ""
+		}
+		enc := string(b[1 : len(b)-1])
+		if len(enc) <= 200 {
+			return enc
+		}
+		_, size := utf8.DecodeLastRuneInString(s)
+		if size <= 0 {
+			return ""
+		}
+		s = s[:len(s)-size]
+	}
+	return ""
 }
 
 // resolveClaudeLog finds the unambiguous log file for a Claude session, using

@@ -41,7 +41,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -156,7 +156,7 @@ import {
   type SplitDirection,
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
-import { findArrivingEntry, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
 import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -2800,6 +2800,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         query={sideQuery}
         onQuery={setSideQuery}
         onStarted={started}
+        onViewList={() => {
+          void readSessionsNow()
+          if (stack) setScreen('list')
+          else showConvoSidebar()
+        }}
         onClosed={handleAgentClosed}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
@@ -3210,6 +3215,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+          onViewList={() => {
+            setNewAgent(false)
+            void readSessionsNow()
+            if (stack) setScreen('list')
+            else showConvoSidebar()
+          }}
           onInstallHerdr={(host) => {
             setNewAgent(false)
             setInstallHerdrHost(host)
@@ -3755,7 +3766,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   cur: Entry
@@ -3771,6 +3782,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
+  onViewList?: () => void
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
   query: string // the side list's search
@@ -7449,15 +7461,22 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             originFocusedKey: f.key,
             originOnPhoneList: false,
           })
-          // (A Codex's copy is told by its name: one not given it may not be shown here.)
-          if (f.kind === 'codex' && named === false && rewound !== false) toast(t('fork.notNamed'), true)
           // (As counted when it was sent, not when the dialog opened — review fork5-3.)
           const sent = rw ?? f.rewind
-          if (sent) {
-            if (rewound === false) toast(t('fork.notRewound'), true)
-            else if (sent.alike) toast(t('fork.rewoundAlike'), true)
-            else if (!sent.clear) toast(t('fork.leftInTerminal'))
+          for (const notice of resolveCodexForkToasts({
+            kind: f.kind,
+            rewindRequested: !!sent,
+            rewindAlike: sent?.alike,
+            rewindClear: sent?.clear,
+            rewound,
+            named,
+          })) {
+            toast(t(notice.key), notice.error)
           }
+        }}
+        onViewList={() => {
+          setForking(null)
+          onViewList?.()
         }}
         onClose={() => setForking(null)}
       />

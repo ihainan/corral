@@ -1,10 +1,18 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { CornerDownRight, GitBranch, RotateCcw, TextCursorInput, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, type SessionInfo } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { Dialog } from '../components/ui'
 import { expectSession, readSessionsNow, renamedHerdr } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
+import {
+  buildForkTmuxOpen,
+  isUncertainNewAgentError,
+  reconcileUncertainNewAgent,
+  shouldPreserveNewAgentKey,
+  type NewAgentCheckResult,
+  type UncertainNewAgentRef,
+} from './newAgentPolicy'
 import { formatRewindFiles, rewindDialogState, type RewindEditedFile, type RewindMode } from './rewindFiles'
 
 // What the conversation page does to an agent's place rather than to its
@@ -34,6 +42,7 @@ export function ForkDialog({
   name,
   check,
   onDone,
+  onViewList,
   onClose,
 }: {
   sessionId: string
@@ -47,13 +56,25 @@ export function ForkDialog({
   name: string
   check?: () => string // (asked again as it is sent: why not now, or '')
   onDone: (pane: string, first: string, opened?: SessionInfo, rewound?: boolean, named?: boolean, rw?: CodexRewind) => void // (rw: as counted when sent) // (opened: from a tmux session, the terminal opened on the copy's own; rewound: false where a Codex's rewind was not seen to end there)
+  onViewList?: () => void
   onClose: () => void
 }) {
   const [label, setLabel] = useState(() => t('fork.defaultName', { name }).slice(0, 40))
   // (A Codex's copy up to a turn: the message after it, put back here to change and send.)
   const [first, setFirst] = useState(() => (rewind?.clear ? rewind.text : ''))
   const [busy, setBusy] = useState(false)
+  const [checkingUncertain, setCheckingUncertain] = useState(false)
+  const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
+  const [dupConfirmRec, setDupConfirmRec] = useState<UncertainNewAgentRef | null>(null)
   const [error, setError] = useState('')
+  const mountedRef = useRef(true)
+  const lastRwRef = useRef<CodexRewind | undefined>(undefined)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   // (One key for one thing asked: said again unchanged, the same copy.)
   const keyFor = useState(() => ({ sig: '', key: '' }))[0]
   const keyOf = (sig: string) => {
@@ -63,50 +84,235 @@ export function ForkDialog({
     }
     return keyFor.key
   }
-  const submit = async (e?: FormEvent) => {
-    e?.preventDefault()
+  const applyDefiniteError = (err: { code: string; message: string; extra: Record<string, unknown> }) => {
+    if (err.code === 'no_session') setError(t('fork.noSession'))
+    else if (err.code === 'bad_message') setError(t('fork.badMessage'))
+    else if (err.code === 'ssh_channels_busy' || err.code === 'herdr_busy') setError(t('newAgent.sshBusy'))
+    else if (err.code === 'start_failed') {
+      if (typeof err.extra.closed === 'boolean') keyFor.sig = ''
+      setError(t('newAgent.failed', { why: err.message }) + (err.extra.closed === false ? ' ' + t('newAgent.notClosed') : ''))
+    } else if (err.code === 'busy' || err.code === 'in_progress') setError(t('newAgent.busy'))
+    else if (err.code === 'gone') setError(t('newAgent.paneGone'))
+    else if (err.code === 'unknown' || err.code === 'uncertain') setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+    else setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
+  }
+  const finishFork = async (
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean },
+    rw?: CodexRewind,
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
+  ) => {
+    setUncertainRec(null)
+    setDupConfirmRec(null)
+    const said = opts?.fromDupCheck ? '' : first.trim()
+    if (r.tmux) {
+      // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)
+      let opened: SessionInfo
+      try {
+        opened = await api<SessionInfo>('POST', '/api/sessions', {
+          host_id: hostId,
+          cols: 160,
+          rows: 50,
+          open: buildForkTmuxOpen({ tmux: r.tmux, tmux_session_id: r.tmux_session_id, tmux_socket: r.tmux_socket }, !!opts?.fromCheck),
+        })
+      } catch (e) {
+        setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
+        setBusy(false)
+        setCheckingUncertain(false)
+        return
+      }
+      onDone('', said, opened, r.rewound, r.named, rw)
+      return
+    }
+    onDone(r.pane ?? '', said, undefined, r.rewound, r.named, rw)
+  }
+  const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
+    if (busy || !rec.key) return
+    setBusy(true)
+    setCheckingUncertain(true)
+    setError('')
+    try {
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 2,
+        delayMs: 800,
+        isAlive: () => mountedRef.current,
+        check: () =>
+          api<NewAgentCheckResult>(
+            'POST',
+            `/api/sessions/${rec.sessionId}/agents/check`,
+            { key: rec.key },
+            { timeoutMs: rewind ? 35000 : 12000 },
+          ),
+      })
+      if (!mountedRef.current) return
+      if (reconciled.outcome === 'found') {
+        await finishFork(reconciled.result, fromDup ? undefined : lastRwRef.current, { fromCheck: true, fromDupCheck: fromDup })
+        return
+      }
+      if (reconciled.outcome === 'gone') {
+        keyFor.sig = ''
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        setError(t('newAgent.paneGone'))
+        return
+      }
+      if (reconciled.outcome === 'failed') {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} })
+      } else if (fromDup) {
+        setDupConfirmRec(rec)
+        setUncertainRec(null)
+        setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
+      } else {
+        setDupConfirmRec(null)
+        setUncertainRec(rec)
+        setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCheckingUncertain(false)
+        setBusy(false)
+      }
+    }
+  }
+  const startFork = async (opts?: { confirmDuplicate?: boolean }) => {
     if (busy) return
     const no = check?.()
     if (no) return setError(no)
+    if (opts?.confirmDuplicate) {
+      keyFor.sig = ''
+    }
+    setDupConfirmRec(null)
+    setUncertainRec(null)
     setBusy(true)
     setError('')
+    // (Counted again now: a turn gone on meanwhile moves where it goes back to — review fork2-8.)
+    const rw = rewind ? rewindNow?.() : undefined
+    if (rewind && !rw) {
+      setError(t('fork.atGone'))
+      setBusy(false)
+      return
+    }
+    lastRwRef.current = rw
+    const body = {
+      dir,
+      kind,
+      label: label.trim(),
+      resume: source,
+      fork: true,
+      at: at ?? '',
+      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear } : {}),
+      ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
+    }
+    const reqKey = keyOf(JSON.stringify(body))
     try {
-      // (Counted again now: a turn gone on meanwhile moves where it goes back to — review fork2-8.)
-      const rw = rewind ? rewindNow?.() : undefined
-      if (rewind && !rw) {
-        setError(t('fork.atGone'))
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      await finishFork(r, rw)
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'recent_uncertain') {
+        keyFor.sig = ''
+        const prevKey = typeof err.extra.key === 'string' ? err.extra.key : ''
+        const prevWorkspace = typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
+        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
+        setDupConfirmRec({
+          sessionId,
+          dir,
+          kind,
+          key: prevKey,
+          workspace: prevWorkspace || undefined,
+          pane: prevPane || undefined,
+        })
+        setError('')
         setBusy(false)
         return
       }
-      const body = { dir, kind, label: label.trim(), resume: source, fork: true, at: at ?? '', ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear } : {}) }
-      const r = await api<{ pane?: string; tmux?: string; rewound?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: keyOf(JSON.stringify(body)) }, { timeoutMs: 90000 })
-      if (r.tmux) {
-        // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)
-        let opened: SessionInfo
-        try {
-          opened = await api<SessionInfo>('POST', '/api/sessions', { host_id: hostId, cols: 160, rows: 50, open: { kind: 'tmux', name: r.tmux } })
-        } catch (e) {
-          setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
-          setBusy(false)
-          return
+      const errCode = err instanceof ApiError ? err.code : undefined
+      const uncertain = isUncertainNewAgentError(errCode)
+      if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
+        keyFor.sig = ''
+      }
+      if (!uncertain) {
+        if (err instanceof ApiError) {
+          applyDefiniteError(err)
+        } else {
+          setError(errorText(err))
         }
-        onDone('', first.trim(), opened, r.rewound, r.named, rw)
+        setBusy(false)
         return
       }
-      onDone(r.pane ?? '', first.trim(), undefined, r.rewound, r.named, rw)
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
-      else if (err instanceof ApiError && err.code === 'bad_message') setError(t('fork.badMessage'))
-      else if (err instanceof ApiError && err.code === 'start_failed') setError(t('newAgent.failed', { why: err.message }) + (err.extra.closed === false ? ' ' + t('newAgent.notClosed') : ''))
-      else if (err instanceof ApiError && (err.code === 'busy' || err.code === 'in_progress')) setError(t('newAgent.busy'))
-      else if (err instanceof ApiError && err.code === 'unknown') setError(t('newAgent.unknown') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
-      else setError(errorText(err))
+
+      const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
+      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane : ''
+      setCheckingUncertain(true)
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 4,
+        delayMs: 1200,
+        isAlive: () => mountedRef.current,
+        check: () =>
+          api<NewAgentCheckResult>(
+            'POST',
+            `/api/sessions/${sessionId}/agents/check`,
+            { key: reqKey },
+            { timeoutMs: rw ? 35000 : 12000 },
+          ),
+      })
+      if (!mountedRef.current) return
+      setCheckingUncertain(false)
+
+      if (reconciled.outcome === 'found') {
+        await finishFork(reconciled.result, rw, { fromCheck: true })
+        return
+      }
+      if (reconciled.outcome === 'gone') {
+        keyFor.sig = ''
+        setUncertainRec(null)
+        setDupConfirmRec(null)
+        setError(t('newAgent.paneGone'))
+        setBusy(false)
+        return
+      }
+      if (reconciled.outcome === 'failed') {
+        if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+          keyFor.sig = ''
+        }
+        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} })
+        setBusy(false)
+        return
+      }
+
+      // Preserve keyFor.sig / reqKey while still uncertain so clicking Fork
+      // again sends the same idempotency key and replays the original result.
+      setUncertainRec({
+        sessionId,
+        dir,
+        kind,
+        key: reqKey,
+        workspace: errWorkspace || undefined,
+        pane: errPane || undefined,
+      })
+      if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
+        setError(t('newAgent.herdrNoAnswer') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
+      } else {
+        setError(t('newAgent.unknown') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
+      }
       setBusy(false)
     }
   }
+  const submit = (e?: FormEvent) => {
+    e?.preventDefault()
+    void startFork()
+  }
+  const viewList = () => {
+    setDupConfirmRec(null)
+    if (onViewList) onViewList()
+    else onClose()
+  }
   const close = () => !busy && onClose()
   return (
-    <Dialog title={t(at || rewind ? 'fork.titleAt' : 'fork.title')} onClose={close} icon={<GitBranch size={18} />}>
+    <Dialog title={t(at || rewind ? 'fork.titleAt' : 'fork.title')} onClose={close} busy={busy} icon={<GitBranch size={18} />}>
       <form className="form" onSubmit={submit}>
         <p className="lead">{t(rewind ? 'fork.bodyAtCodex' : at ? 'fork.bodyAt' : 'fork.body')}</p>
         <p className="hint">{t('fork.shared')}</p>
@@ -118,13 +324,52 @@ export function ForkDialog({
           <span>{t('fork.first')}</span>
           <textarea className="input" rows={3} value={first} placeholder={t('fork.firstHint')} onChange={(e) => setFirst(e.target.value)} />
         </label>
-        {error && <p className="err">{error}</p>}
+        {dupConfirmRec && (
+          <div className="new-agent-uncertain-box" role="alert">
+            <p>{error || t('newAgent.dupWarn')}</p>
+            <div className="new-agent-uncertain-acts">
+              {dupConfirmRec.key && (
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec, true)}>
+                  {t('newAgent.checkAgain')}
+                </button>
+              )}
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={viewList}>
+                {t('newAgent.viewList')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={() => void startFork({ confirmDuplicate: true })}
+              >
+                {t('newAgent.startAnyway')}
+              </button>
+            </div>
+          </div>
+        )}
+        {error && !dupConfirmRec && (
+          uncertainRec ? (
+            <div className="new-agent-uncertain-box" role="alert">
+              <p>{error}</p>
+              <div className="new-agent-uncertain-acts">
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
+                  {t('newAgent.checkAgain')}
+                </button>
+                <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={viewList}>
+                  {t('newAgent.viewList')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="err" role="alert">{error}</p>
+          )
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
             {t('common.cancel')}
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>
-            {t(busy ? 'fork.busy' : 'fork.confirm')}
+            {t(checkingUncertain ? 'newAgent.checking' : busy ? 'fork.busy' : 'fork.confirm')}
           </button>
         </div>
       </form>

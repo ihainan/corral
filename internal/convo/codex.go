@@ -527,6 +527,9 @@ func (c *Codex) Prepend(other Parser) {
 	if c.meta.Mode == "" {
 		c.meta.Mode = o.meta.Mode
 	}
+	if c.meta.ApprovalsReviewer == "" {
+		c.meta.ApprovalsReviewer = o.meta.ApprovalsReviewer
+	}
 	if !c.effortSaid {
 		c.meta.Effort, c.effortSaid = o.meta.Effort, o.effortSaid
 	}
@@ -740,14 +743,16 @@ type codexPayload struct {
 	Error      json.RawMessage `json:"error"`     // (task_complete)
 	NumTurns   int             `json:"num_turns"` // (thread_rolled_back)
 	// turn_context, thread_settings_applied
-	Model          string          `json:"model"`
-	ApprovalPolicy string          `json:"approval_policy"`
-	Effort         json.RawMessage `json:"effort"`
-	Settings       *struct {
-		Model          string          `json:"model"`
-		ApprovalPolicy string          `json:"approval_policy"`
-		Effort         json.RawMessage `json:"reasoning_effort"`
-		Collab         *struct {
+	Model             string          `json:"model"`
+	ApprovalPolicy    string          `json:"approval_policy"`
+	ApprovalsReviewer string          `json:"approvals_reviewer"`
+	Effort            json.RawMessage `json:"effort"`
+	Settings          *struct {
+		Model             string          `json:"model"`
+		ApprovalPolicy    string          `json:"approval_policy"`
+		ApprovalsReviewer string          `json:"approvals_reviewer"`
+		Effort            json.RawMessage `json:"reasoning_effort"`
+		Collab            *struct {
 			Mode string `json:"mode"`
 		} `json:"collaboration_mode"`
 	} `json:"thread_settings"`
@@ -796,7 +801,7 @@ func (c *Codex) line(b []byte) {
 			c.meta.Forked = true
 		}
 	case "turn_context":
-		c.settings(p.Model, p.ApprovalPolicy, p.Effort)
+		c.settings(p.Model, p.ApprovalPolicy, p.ApprovalsReviewer, p.Effort)
 	case "compacted":
 		if t := strings.TrimSpace(p.Message); t != "" {
 			c.add(&r, p.ID, RoleSummary, []Part{textPart(KindText, t)})
@@ -811,7 +816,7 @@ func (c *Codex) line(b []byte) {
 	}
 }
 
-func (c *Codex) settings(model, policy string, effort json.RawMessage) {
+func (c *Codex) settings(model, policy, reviewer string, effort json.RawMessage) {
 	// A null effort means the model's default, not an older explicit level.
 	// A different model without an effort also cannot inherit the old one's.
 	if len(effort) > 0 || (model != "" && model != c.meta.Model) {
@@ -824,6 +829,9 @@ func (c *Codex) settings(model, policy string, effort json.RawMessage) {
 	}
 	if m := strings.TrimSpace(policy); m != "" {
 		c.meta.Mode = clip(m, maxMeta)
+	}
+	if r := strings.TrimSpace(reviewer); r != "" {
+		c.meta.ApprovalsReviewer = clip(r, maxMeta)
 	}
 }
 
@@ -853,7 +861,7 @@ func (c *Codex) event(r *codexRow, p *codexPayload) {
 		}
 	case "thread_settings_applied":
 		if p.Settings != nil {
-			c.settings(p.Settings.Model, p.Settings.ApprovalPolicy, p.Settings.Effort)
+			c.settings(p.Settings.Model, p.Settings.ApprovalPolicy, p.Settings.ApprovalsReviewer, p.Settings.Effort)
 			if p.Settings.Collab != nil && p.Settings.Collab.Mode != "" {
 				c.meta.Collab = clip(p.Settings.Collab.Mode, maxMeta) // (written as it is switched, a turn or none)
 			}

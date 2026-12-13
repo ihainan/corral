@@ -76,6 +76,7 @@ import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, t
 import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
+import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -223,6 +224,13 @@ export function toggleConvoSidebar() {
   const folded = local.get(SIDE_KEY) === '0'
   local.set(SIDE_KEY, folded ? '1' : '0')
   window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
+export function showConvoSidebar() {
+  local.set(SIDE_KEY, '1')
+  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+  if (typeof window !== 'undefined' && window.innerWidth < SIDE_MIN) {
+    window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+  }
 }
 // (The agents left in their terminal view, this device: the last so many. UI 14.)
 const TERM_VIEWS_KEY = 'corral.termViews'
@@ -4829,10 +4837,26 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const used = meta.context ?? 0
   // (Where it is not known: past the smaller window, the session has the
   // larger one. Known and filled past, it was not that one after all.)
-  // (A Codex's chip: "Plan" while in plan mode, else its approval policy.)
+  // (A Codex's chip: "Plan" while in plan mode, else its approval policy — with
+  // an explicit auto-review suffix when approvals_reviewer === "auto_review".)
+  const isCodexRuns = !!(mode?.codex || agentKind === 'codex')
+  const codexAutoReview = isCodexAutoReview(meta, isCodexRuns)
   const collabNow = mode?.codex ? mode.now || meta.collab || 'default' : undefined
   const agyModeNow = mode?.agy ? mode.now || meta.mode : undefined
-  const shownMode = collabNow === 'plan' ? modeName('plan') : mode?.agy ? (agyModeNow ? modeName(agyModeNow) : t('convo.modeTitle')) : modeName((mode?.codex ? meta.mode : mode?.now || meta.mode) || 'default')
+  const shownMode = isCodexRuns
+    ? formatCodexModeLabel({
+        meta,
+        isCodex: true,
+        collabNow,
+        modeName,
+        wrapAutoReview: (base) => t('convo.mode.autoReviewWrap', { mode: base }),
+        autoReviewOnly: t('convo.mode.autoReviewOnly'),
+      })
+    : mode?.agy
+      ? agyModeNow
+        ? modeName(agyModeNow)
+        : t('convo.modeTitle')
+      : modeName((mode?.now || meta.mode) || 'default')
   const known = meta.window && used <= meta.window ? meta.window : 0
   const windows = known ? [known] : WINDOWS.filter((w) => w >= used || w === WINDOWS[WINDOWS.length - 1])
   // (The gauge: of its window, else of the smaller it may be.)
@@ -4841,7 +4865,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const tick = used > 0 ? Math.min(1, compactThreshold(windows[0], agentKind, compactPre, meta.auto_compact).at / windows[0]) : 0
   // (Asking nothing before it acts: said in red where it is, not as any other mode — workbench 11-23.)
   const bypass = !collabNow && !mode?.agy && (mode?.now || meta.mode) === 'bypassPermissions'
-  const modeEl = (mode?.now || meta.mode || (mode?.codex && meta.collab) || (mode?.agy && mode.onPick)) &&
+  const modeEl = (mode?.now || meta.mode || codexAutoReview || (mode?.codex && meta.collab) || (mode?.agy && mode.onPick)) &&
         (mode?.onPick || mode?.busy ? (
           <button
             ref={modeBtn}
@@ -4851,7 +4875,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             aria-haspopup="menu"
             aria-disabled={mode.busy || undefined}
             aria-busy={mode.busy || undefined}
-            title={t('convo.modeSwitch')}
+            title={t(codexAutoReview ? 'convo.modeSwitchAutoReview' : 'convo.modeSwitch')}
             onClick={() => !mode.busy && setOpen(open === 'mode' ? false : 'mode')} // (not disabled while busy: the focus it has stays)
           >
             {mode.busy ? <span className="convo-spin" aria-hidden="true" /> : null}
@@ -4859,7 +4883,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {!mode.busy && <ChevronsUpDown size={12} aria-hidden="true" />}
           </button>
         ) : (
-          <span className={'convo-runs-item convo-runs-mode' + (bypass ? ' is-bypass' : '')} title={t('convo.modeHint')}>
+          <span className={'convo-runs-item convo-runs-mode' + (bypass ? ' is-bypass' : '')} title={t(codexAutoReview ? 'convo.modeHintAutoReview' : 'convo.modeHint')}>
             <span className="convo-runs-mode-name">{shownMode}</span>
           </span>
         ))
@@ -4891,11 +4915,22 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
                   return <Ic size={16} className="convo-mode-ic" aria-hidden="true" />
                 })()}
                 <span className="convo-models-label">{mode.codex ? t(m === 'plan' ? 'convo.mode.plan' : 'convo.mode.codexDefault') : modeName(m)}</span>
-                <span className="convo-models-desc">{t(mode.codex ? (m === 'plan' ? 'convo.modeDesc.codexPlan' : 'convo.modeDesc.codexDefault') : (`convo.modeDesc.${m}` as I18nKey))}</span>
+                <span className="convo-models-desc">
+                  {t(
+                    mode.codex
+                      ? m === 'plan'
+                        ? 'convo.modeDesc.codexPlan'
+                        : codexAutoReview
+                          ? 'convo.modeDesc.codexDefaultAutoReview'
+                          : 'convo.modeDesc.codexDefault'
+                      : (`convo.modeDesc.${m}` as I18nKey),
+                  )}
+                </span>
                 {now && <Check size={14} className="convo-mode-check" aria-hidden="true" />}
               </button>
             )
           })}
+          {mode.codex && codexAutoReview && <p className="convo-runs-note">{t('convo.modeNoteCodexAutoReview')}</p>}
           {!mode.codex && !mode.opencode && <p className="convo-runs-note">{t('convo.modeNote')}</p>}
         </div>
       )
@@ -7540,11 +7575,28 @@ function cardData(
   const meta = convo.meta ?? ({} as ConvoMeta)
   const used = meta.context ?? 0
   const eff = effort?.now || meta.effort
-  const md = mode?.now || meta.mode
+  const isCodexCard = !!(mode?.codex || convo.bind?.agent === 'codex')
+  const cardCollab = isCodexCard ? mode?.now || meta.collab || 'default' : undefined
+  const md = isCodexCard ? (cardCollab === 'plan' || meta.mode || isCodexAutoReview(meta, true) ? 'codex' : '') : mode?.now || meta.mode
+  const cardMode = !md
+    ? undefined
+    : isCodexCard
+      ? formatCodexModeLabel({
+          meta,
+          isCodex: true,
+          collabNow: cardCollab,
+          modeName,
+          wrapAutoReview: (base) => t('convo.mode.autoReviewWrap', { mode: base }),
+          autoReviewOnly: t('convo.mode.autoReviewOnly'),
+        })
+      : modeName(md)
   return {
     sid,
     pane,
     hostId,
+    sessionId: convo.bind?.session,
+    agent: convo.bind?.agent,
+    sessionName: convo.bind?.agent === 'claude' ? convo.bind?.session_name : undefined,
     edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
     running: running ?? convo.running ?? [],
     cmds,
@@ -7553,7 +7605,7 @@ function cardData(
     ctx: used ? { used, window: meta.window && used <= meta.window ? meta.window : undefined } : null,
     model: meta.model ? modelName(meta.model) : undefined,
     effort: eff ? effortName(eff) : undefined,
-    mode: md ? modeName(md) : undefined,
+    mode: cardMode,
   }
 }
 

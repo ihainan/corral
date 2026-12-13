@@ -244,6 +244,7 @@ export interface ConvoMeta {
   model_source?: ConvoModelSource // before the first message: 'screen' | 'cmdline'; omitted once logged
   mode?: string // the permission mode: default, acceptEdits, plan, auto, ...
   collab?: string // (Codex) its collaboration mode: default, plan
+  approvals_reviewer?: string // (Codex) who reviews approval requests: 'user' | 'auto_review'
   effort?: string // how hard it is asked to think: low, medium, high, xhigh, max
   branch?: string
   version?: string // the agent's version as the session log last said it (Claude Code's "version" field)
@@ -304,6 +305,7 @@ export interface ConvoBind {
   pid: number
   start: number
   session: string
+  session_name?: string // (Claude Code) sessions/<pid>.json "name" used by SendMessage
   agent?: string // "claude", "codex", "opencode" or "agy": whose process it is
   title?: string
   // via: the host its requests go to, where that is not the model maker's
@@ -800,10 +802,10 @@ export function forgetConversations() {
 }
 
 const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
-  a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
+  a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
+  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.collab === b.collab && a.approvals_reviewer === b.approvals_reviewer && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000
