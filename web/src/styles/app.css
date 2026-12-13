@@ -1038,6 +1038,8 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
   .audit-table { display: none; }
   .audit-list { display: block; }
 }
+/* (The refusal records have no table below the desktop layout: their list shows at every width.) */
+.audit-list.refusal-list { display: block; }
 .audit-item { border-bottom: 1px solid var(--line); padding: 10px 0; display: flex; flex-direction: column; gap: 2px; }
 .audit-item summary { list-style: none; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
 .audit-item summary::-webkit-details-marker { display: none; }

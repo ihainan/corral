@@ -2616,7 +2616,7 @@ export function AdminAuditPage() {
         ) : recs.length === 0 ? (
           <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
         ) : (
-          <div className="audit-list">
+          <div className="audit-list refusal-list">
             {recs.map((r) => (
               <details className="audit-item" key={r.id}>
                 <summary>
