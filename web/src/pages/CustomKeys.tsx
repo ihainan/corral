@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronLeft, ChevronRight, Keyboard } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, Keyboard } from 'lucide-react'
 import { t } from '../i18n'
 import { getPrefs, setPrefs, usePrefs } from '../prefs'
 import { Confirm, Dialog, DialogHead, Field, Menu, useToast } from '../components/ui'
@@ -202,12 +202,28 @@ export function CustomKeysSection() {
     const v = selRef.current
     return v && sameKey(at(current(), v.at), v.key) ? v : null
   }
+  const chipContent = (k: LayoutKey) => {
+    if (isBuiltin(k)) {
+      if (k.k === 'up') return <ArrowUp size={15} strokeWidth={1.9} aria-hidden="true" />
+      if (k.k === 'down') return <ArrowDown size={15} strokeWidth={1.9} aria-hidden="true" />
+      if (k.k === 'left') return <ArrowLeft size={15} strokeWidth={1.9} aria-hidden="true" />
+      if (k.k === 'right') return <ArrowRight size={15} strokeWidth={1.9} aria-hidden="true" />
+    }
+    return keyName(k)
+  }
   const chip = (g: Group) => (k: LayoutKey, i: number) => {
     const on = picked?.at.group === g && picked.at.i === i
+    const isArrow = isBuiltin(k) && (k.k === 'up' || k.k === 'down' || k.k === 'left' || k.k === 'right')
     return (
-      <button key={g + i} type="button" className={'kl-chip' + (isBuiltin(k) ? '' : ' own') + (longOf(k) || (isBuiltin(k) && k.k === 'ctrl') ? ' has-long' : '')}
-        aria-pressed={on} onClick={() => setSel(on ? null : { at: { group: g, i }, key: k })}>
-        {keyName(k)}
+      <button
+        key={g + i}
+        type="button"
+        className={'kl-chip' + (isBuiltin(k) ? '' : ' own') + (longOf(k) || (isBuiltin(k) && k.k === 'ctrl') ? ' has-long' : '')}
+        aria-label={isArrow ? builtins[k.k].aria : undefined}
+        aria-pressed={on}
+        onClick={() => setSel(on ? null : { at: { group: g, i }, key: k })}
+      >
+        {chipContent(k)}
       </button>
     )
   }
@@ -289,12 +305,11 @@ export function CustomKeysSection() {
 
   return (
     <section className="section">
-      <div className="kl-head-row">
-        <h2>{t('keybar.customizeTitle')}</h2>
-        <InfoTip label={t('keybar.customizeTitle')}>{t('keybar.leadInfo')}</InfoTip>
-      </div>
       <div className="settings-group kl-editor-card">
-        <p className="hint kl-lead">{t('keybar.lead')}</p>
+        <div className="kl-lead-row">
+          <p className="hint kl-lead">{t('keybar.lead')}</p>
+          <InfoTip label={t('keybar.customizeTitle')}>{t('keybar.leadInfo')}</InfoTip>
+        </div>
         {(['pinned', 'row'] as Group[]).map((g) => (
           <div key={g} className="kl-group">
             <h3 id={'kl-' + g}>{t(g === 'pinned' ? 'keybar.pinned' : 'keybar.row')}</h3>

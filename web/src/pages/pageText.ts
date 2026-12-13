@@ -21,6 +21,19 @@ function hostTmuxSocketErrorKey(raw: string): I18nKey | null {
   return null
 }
 
+// Join version and short commit without duplicating the commit when the version
+// string already embeds it (e.g. "v0.2.0-workbench-20261213-115350-a7447430").
+export function formatVersionWithCommit(version?: string, commit?: string): string {
+  const v = (version || '').trim() || 'dev'
+  const c = (commit || '').trim()
+  if (!c || c === 'unknown') return v
+  const vLow = v.toLowerCase()
+  const cLow = c.toLowerCase()
+  const short = cLow.slice(0, 7)
+  if (vLow.includes(cLow) || (short.length >= 7 && vLow.includes(short))) return v
+  return `${v} (${c})`
+}
+
 // The host form, as the server checks it (internal/web/api_hosts.go
 // validateHost), in the form's order: every field at fault at once, each
 // with its message's key. The server's own answer stays the last word (a

@@ -967,8 +967,116 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   )
   const normal = items.filter((i) => !i.corner)
   const corners = items.filter((i) => i.corner)
+  const hasNormal = normal.length > 0
   const hasCorners = corners.length > 0
+  const [toastAnchor, setToastAnchor] = useState<{ place: 'top' | 'bottom'; offset: number; left?: number } | null>(null)
   const [cornerAnchor, setCornerAnchor] = useState<{ place: 'top' | 'bottom'; offset: number } | null>(null)
+  useLayoutEffect(() => {
+    if (!hasNormal || typeof window === 'undefined' || typeof document === 'undefined') {
+      setToastAnchor(null)
+      return
+    }
+    const measure = () => {
+      const root = document.documentElement
+      const inTermMode = root?.classList?.contains('term-mode') ?? false
+      if (!inTermMode) {
+        setToastAnchor(null)
+        return
+      }
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
+        if (el.closest('[inert], .inactive')) return false
+        const cs = getComputedStyle(el)
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh
+      }
+      // Inside an active conversation: anchor below every visible top bar / chat header so the
+      // toast sits inside the thread and never covers .convo-bar, .agent-tabs, or the composer.
+      const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
+      if (convoBody) {
+        const cbRect = convoBody.getBoundingClientRect()
+        let topBottom = Math.max(0, Math.round(cbRect.top))
+        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .agent-tabs, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
+          if (!isVis(bar)) continue
+          const r = bar.getBoundingClientRect()
+          if (r.top < vh * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+        }
+        const halfMax = Math.min(560, vw - 24) / 2
+        const centerX =
+          cbRect.width >= 360
+            ? Math.round(Math.max(halfMax + 12, Math.min(vw - halfMax - 12, cbRect.left + cbRect.width / 2)))
+            : undefined
+        setToastAnchor((prev) =>
+          prev?.place === 'top' && prev.offset === topBottom + 8 && prev.left === centerX
+            ? prev
+            : { place: 'top', offset: topBottom + 8, left: centerX },
+        )
+        return
+      }
+      // Phone agents list: anchor at the bottom above the tab bar so the top bar and filter toolbar stay clear.
+      const phoneList = [...document.querySelectorAll('.term-root:not(.inactive) .agents-phone')].find(isVis)
+      if (phoneList) {
+        let bottomClear = 65
+        const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+        if (tabbar) {
+          bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+        }
+        setToastAnchor((prev) =>
+          prev?.place === 'bottom' && prev.offset === bottomClear && prev.left === undefined
+            ? prev
+            : { place: 'bottom', offset: bottomClear },
+        )
+        return
+      }
+      // Active terminal pane: anchor below top terminal chrome so the bottom prompt/keybar stay clear.
+      const termPane = [...document.querySelectorAll('.term-root:not(.inactive) :is(.term-host-el, .xterm)')].find(isVis)
+      if (termPane) {
+        let topBottom = 0
+        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .term-tabs, .agent-tabs)')) {
+          if (!isVis(bar)) continue
+          const r = bar.getBoundingClientRect()
+          if (r.top < vh * 0.35 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+        }
+        const offset = Math.max(12, topBottom + 8)
+        setToastAnchor((prev) =>
+          prev?.place === 'top' && prev.offset === offset && prev.left === undefined
+            ? prev
+            : { place: 'top', offset },
+        )
+        return
+      }
+      // Empty workbench / fallback in term-mode: sit at bottom above status bar / tab bar.
+      let bottomClear = 16
+      const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
+      if (status) bottomClear = Math.max(bottomClear, Math.round(vh - status.getBoundingClientRect().top) + 12)
+      const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+      if (tabbar && vw < 760) bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+      setToastAnchor((prev) =>
+        prev?.place === 'bottom' && prev.offset === bottomClear && prev.left === undefined
+          ? prev
+          : { place: 'bottom', offset: bottomClear },
+      )
+    }
+    let raf = 0
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    measure()
+    window.addEventListener('resize', schedule)
+    window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    const mo = new MutationObserver(schedule)
+    if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('scroll', schedule, true)
+      mo.disconnect()
+    }
+  }, [hasNormal])
   useEffect(() => {
     if (!hasCorners || typeof window === 'undefined' || typeof document === 'undefined') {
       setCornerAnchor(null)
@@ -1034,6 +1142,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       mo.disconnect()
     }
   }, [hasCorners])
+  const toastStyle: React.CSSProperties | undefined = toastAnchor
+    ? toastAnchor.place === 'top'
+      ? { top: `${toastAnchor.offset}px`, bottom: 'auto', ...(toastAnchor.left !== undefined ? { left: `${toastAnchor.left}px` } : {}) }
+      : { top: 'auto', bottom: `${toastAnchor.offset}px` }
+    : undefined
   const cornerStyle: React.CSSProperties | undefined = cornerAnchor
     ? cornerAnchor.place === 'top'
       ? { top: `${cornerAnchor.offset}px`, bottom: 'auto' }
@@ -1042,41 +1155,54 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div className="toasts" aria-live="polite">
-        {normal.map((i) => (
-          <div key={i.id} className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.sticky ? ' is-sticky' : '')} role={i.error ? 'alert' : 'status'}>
-            {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
-            <span>{i.text}</span>
-            {i.link && (
-              <AppLink className="link-btn toast-link" href={i.link.href} newTab>
-                {i.link.label}
-              </AppLink>
-            )}
-            {i.action && (
-              <button
-                type="button"
-                className="btn toast-action"
-                onClick={() => {
-                  drop(i.id)
-                  i.action!.run()
-                }}
-              >
-                {i.action.label}
-              </button>
-            )}
-            {i.sticky && (
-              <button
-                type="button"
-                className="icon-btn toast-close"
-                onClick={() => drop(i.id)}
-                aria-label={t('common.close')}
-                title={t('common.close')}
-              >
-                <X size={16} />
-              </button>
-            )}
-          </div>
-        ))}
+      <div className="toasts" aria-live="polite" style={toastStyle}>
+        {normal.map((i) => {
+          const hasActs = !!(i.link || i.action)
+          return (
+            <div
+              key={i.id}
+              className={'toast' + (i.error ? ' error' : '') + (i.action ? ' has-action' : '') + (i.link ? ' has-link' : '') + (hasActs ? ' has-acts' : '') + (i.sticky ? ' is-sticky' : '')}
+              role={i.error ? 'alert' : 'status'}
+            >
+              <span className="toast-ic" aria-hidden="true">
+                {i.error ? <CircleAlert size={16} /> : i.action ? <Info size={16} /> : <CircleCheck size={16} />}
+              </span>
+              <span className="toast-msg">{i.text}</span>
+              {hasActs && (
+                <div className="toast-acts">
+                  {i.link && (
+                    <AppLink className="toast-link" href={i.link.href} newTab>
+                      {i.link.label}
+                    </AppLink>
+                  )}
+                  {i.action && (
+                    <button
+                      type="button"
+                      className="toast-action"
+                      onClick={() => {
+                        drop(i.id)
+                        i.action!.run()
+                      }}
+                    >
+                      {i.action.label}
+                    </button>
+                  )}
+                </div>
+              )}
+              {i.sticky && (
+                <button
+                  type="button"
+                  className="icon-btn toast-close"
+                  onClick={() => drop(i.id)}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+          )
+        })}
       </div>
       {corners.length > 0 && (
         <div className="toasts-corner" aria-live="polite" style={cornerStyle}>
@@ -1193,6 +1319,39 @@ export function Field(props: { label: string; htmlFor?: string; optional?: boole
 
 // States -----------------------------------------------------------------------
 
+// Unified page/header back control (consistent ChevronLeft icon everywhere).
+export function BackButton({
+  href,
+  onClick,
+  label,
+  title,
+  className = '',
+  size = 20,
+}: {
+  href?: string
+  onClick?: () => void
+  label?: string
+  title?: string
+  className?: string
+  size?: number
+}) {
+  const aria = label ?? t('common.back')
+  const cls = 'icon-btn' + (className ? ' ' + className : '')
+  const ic = <ChevronLeft size={size} strokeWidth={1.75} aria-hidden="true" />
+  if (href) {
+    return (
+      <AppLink className={cls} href={href} aria-label={aria} title={title} onClick={onClick}>
+        {ic}
+      </AppLink>
+    )
+  }
+  return (
+    <button type="button" className={cls} aria-label={aria} title={title} onClick={onClick}>
+      {ic}
+    </button>
+  )
+}
+
 export function EmptyState(props: { icon: ReactNode; title: string; body?: string; action?: ReactNode }) {
   return (
     <div className="empty">
@@ -1206,10 +1365,13 @@ export function EmptyState(props: { icon: ReactNode; title: string; body?: strin
 
 export function LoadError({ onRetry, text }: { onRetry: () => void; text?: string }) {
   return (
-    <p className="inline-error" role="alert">
-      <span>{text ?? t('common.loadFailed')}</span>
-      <button type="button" className="link-btn" onClick={onRetry}>{t('common.retry')}</button>
-    </p>
+    <div className="inline-error" role="alert">
+      <CircleAlert size={16} className="inline-error-ic" aria-hidden="true" />
+      <span className="inline-error-text">{text ?? t('common.loadFailed')}</span>
+      <button type="button" className="btn btn-sm inline-error-retry" onClick={onRetry}>
+        {t('common.retry')}
+      </button>
+    </div>
   )
 }
 

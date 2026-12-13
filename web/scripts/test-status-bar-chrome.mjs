@@ -76,7 +76,7 @@ function transpileRecordings() {
     .replace(/^import \{ remeasureTerminalOnFontLoad \} from '\.\.\/terminal\/termFont'\r?\n/m, 'const remeasureTerminalOnFontLoad = () => () => {};\n')
     .replace(/^import \{ chromeVars \} from '\.\.\/terminal\/themes'\r?\n/m, 'const chromeVars = () => ({});\n')
     .replace(/^import \{ formatSize \} from '\.\.\/terminal\/FilesDialog'\r?\n/m, 'const formatSize = (n) => String(n);\n')
-    .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, EmptyState = () => null, LoadError = () => null, Menu = () => null, isCoarse = () => false, useToast = () => () => {};\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, EmptyState = () => null, LoadError = () => null, Menu = () => null, isCoarse = () => false, useMedia = () => false, useToast = () => () => {};\n')
     .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
     .replace(/^import \{[^}]+\} from '\.\.\/workbench'\r?\n/m, 'const deskRowKey = () => {}, shouldActivateDeskRowOnClick = () => false, shouldActivateDeskRowOnDoubleClick = () => false, useCoarse = () => false, useDeskPages = () => false;\n')
     .replace(/^import \{[^}]+\} from '\.\/pageText'\r?\n/m, 'const byDay = () => [], clockText = () => "", durationText = () => "", spanFrom = () => 0;\n')

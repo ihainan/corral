@@ -636,9 +636,9 @@ export function CorraldSection({
         )}
 
         {model.showVersionRow && status.version && (
-          <div className="corrald-row">
+          <div className="corrald-row is-version">
             <div className="corrald-k">{t('corrald.row.version')}</div>
-            <div className="corrald-v">{status.version}</div>
+            <div className="corrald-v mono">{status.version}</div>
           </div>
         )}
 

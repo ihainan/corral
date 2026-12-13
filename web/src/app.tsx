@@ -7,13 +7,13 @@ import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { CORRAL_CHANGELOG_URL } from './lib/docLinks'
-import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { isServerRoute, match, navigate, safeNextPath, usePath } from './router'
-import { BrandMark, Confirm, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink } from './components/AppLink'
@@ -638,11 +638,7 @@ export function takeSettingsScroll(): number | null {
   }
 }
 export function PhoneBack() {
-  return (
-    <AppLink className="icon-btn phone-back" href="/settings" aria-label={t('common.back')}>
-      <ChevronLeft size={20} />
-    </AppLink>
-  )
+  return <BackButton className="phone-back" href="/settings" />
 }
 
 // A home-screen app comes back from the background without reloading, so

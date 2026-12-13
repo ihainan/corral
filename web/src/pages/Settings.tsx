@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
-  ArrowLeft,
   ArrowUpDown,
   AudioLines,
   Bell,
@@ -77,7 +76,7 @@ import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
-import { Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
+import { BackButton, Confirm, CopyButton, Dialog, Field, isCoarse, LoadError, useMedia, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -105,7 +104,7 @@ import {
   type SettingsVisibility,
 } from './settingsNav'
 import { AdminSystemSettingsContent } from './AdminSystemSettings'
-import { isDisplayNameTooLong } from './pageText'
+import { formatVersionWithCommit, isDisplayNameTooLong } from './pageText'
 import { countActiveTokens } from './tokensLogic'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
@@ -2269,6 +2268,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const prefs = usePrefs()
   const reader = useScreenReader()
   const toast = useToast()
+  const isPhoneTouch = useMedia('(pointer: coarse) and (max-width: 759.98px)')
   const [unpinAsk, setUnpinAsk] = useState(false)
 
   const themeId = useId()
@@ -2370,7 +2370,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         )
       }
       if (sub === 'about') {
-        const versionText = boot?.commit ? `${boot.version} (${boot.commit})` : (boot?.version || 'dev')
+        const versionText = formatVersionWithCommit(boot?.version, boot?.commit)
         const docs = corralDocLinks(lang)
         return (
           <>
@@ -2482,7 +2482,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.section.more')}</h2>
             <div className="settings-group">
-              {isSettingItemVisible('shortcuts', visibility) && (
+              {!isPhoneTouch && isSettingItemVisible('shortcuts', visibility) && (
                 <SettingNavRow
                   label={t('settings.sub.shortcuts')}
                   hint={t('settings.sub.shortcutsHint')}
@@ -2520,7 +2520,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.sub.sidebar')}</h2>
             <div className="settings-group">
-              <Setting label={t('convo.order.groupBy')} hint={t('settings.syncedHint')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup">
+              <Setting label={t('convo.order.groupBy')} hint={t('settings.syncedHint')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup" wide>
                 <Seg
                   labelledBy={grpId}
                   value={prefs.sidebarGroup}
@@ -2528,7 +2528,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onChange={(v) => setPrefs({ sidebarGroup: v })}
                 />
               </Setting>
-              <Setting label={t('convo.order.sortBy')} icon={<ArrowUpDown {...ROW_ICON} />} id={srtId} itemId="sidebarSort">
+              <Setting label={t('convo.order.sortBy')} icon={<ArrowUpDown {...ROW_ICON} />} id={srtId} itemId="sidebarSort" wide>
                 <Seg
                   labelledBy={srtId}
                   value={prefs.sidebarSort}
@@ -2746,7 +2746,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'subscriptions':
       return (
         <div data-setting-item="subscriptions">
-          <SubscriptionsSection via={props.subscriptionsVia} />
+          <SubscriptionsSection via={props.subscriptionsVia} heading={false} />
         </div>
       )
 
@@ -3245,15 +3245,13 @@ function SettingsWorkbench({
         <header className="sm-head">
           <div className="sm-crumb-bar">
             {!searching && activeSubDef && (
-              <button
-                type="button"
-                className="icon-btn sm-sub-back"
-                aria-label={t('settings.back')}
+              <BackButton
+                className="sm-sub-back"
+                size={16}
+                label={t('settings.back')}
                 title={t('settings.back')}
                 onClick={() => selectCat(activeCat, null)}
-              >
-                <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
-              </button>
+              />
             )}
             <nav className="sm-crumb" aria-label={t('settings.title')}>
               <span className="sm-crumb-root">{t('settings.title')}</span>
@@ -3600,14 +3598,11 @@ export function SettingsPage() {
     return (
       <main className="page page-form page-settings" ref={pageRef}>
         <div className="page-head settings-mobile-head">
-          <button
-            type="button"
-            className="icon-btn settings-back-btn"
-            aria-label={t('settings.back')}
+          <BackButton
+            className="settings-back-btn"
+            label={t('settings.back')}
             onClick={() => guardMobileNav(() => navigate(backHref, false, null, true))}
-          >
-            <ArrowLeft size={20} strokeWidth={1.75} aria-hidden="true" />
-          </button>
+          />
           <div className="settings-mobile-head-text">
             <nav className="sm-crumb settings-mobile-crumb" aria-label={t('settings.title')}>
               <button type="button" className="sm-crumb-btn" onClick={() => guardMobileNav(() => navigate('/settings', false, null, true))}>

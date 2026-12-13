@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
-import { AlertTriangle, ChevronLeft, Info, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Gauge, Info, RefreshCw } from 'lucide-react'
 import { api, ApiError, errorText, type Host } from '../api'
 import { useConnect } from '../connect'
 import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
-import { LoadError, useToast } from '../components/ui'
+import { BackButton, EmptyState, LoadError, useToast } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
 import { quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
@@ -337,11 +337,6 @@ export function SubscriptionCard({
             )}
             {item.can_refresh && (
               <div className="subs-act">
-                {refreshBtn.showCooldown && (
-                  <span className="subs-cooldown-tag tnum" aria-hidden="true">
-                    {formatCooldownShort(cooldownLeft, lang)}
-                  </span>
-                )}
                 <button
                   type="button"
                   className="icon-btn subs-refresh-btn"
@@ -613,8 +608,8 @@ async function executeRefreshOne(
   }
 }
 
-// heading: false on the standalone page, whose page head already names it.
-export function SubscriptionsSection({ heading = true, via }: { heading?: boolean; via?: string } = {}) {
+// heading: false on the standalone page or inside Settings, whose head/breadcrumb already names it.
+export function SubscriptionsSection({ heading = true, pageHead = false, via }: { heading?: boolean; pageHead?: boolean; via?: string } = {}) {
   const toast = useToast()
   const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
   const [items, setItems] = useState<SubscriptionItem[] | null>(null)
@@ -794,27 +789,38 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
   const refreshAllTitle =
     refreshable.length === 0 && !refreshingAll ? t('subs.refreshAllNoneTip') : t('subs.refreshAllTip')
 
+  const refreshAllBtn = sorted.length > 0 ? (
+    <button
+      type="button"
+      className="btn btn-sm subs-refresh-all-btn"
+      disabled={refreshAllDisabled}
+      aria-busy={refreshingAll || undefined}
+      title={refreshAllTitle}
+      onClick={() => onRefreshAll()}
+    >
+      <RefreshCw size={13} className={refreshingAll ? 'spin' : undefined} aria-hidden="true" />
+      <span>{refreshingAll ? t('subs.refreshing') : t('subs.refreshAll')}</span>
+    </button>
+  ) : null
+
   return (
-    <section className="section subs-section">
-      <div className="subs-head">
-        <div className="subs-head-text">
-          {heading && <h2>{t('subs.title')}</h2>}
-          <p className="hint">{t('subs.intro')}</p>
+    <>
+      {pageHead && (
+        <div className="page-head">
+          <BackButton className="phone-only" onClick={() => navigate('/settings')} />
+          <h1>{t('subs.title')}</h1>
+          <div className="spacer" />
+          {refreshAllBtn}
         </div>
-        {sorted.length > 0 && (
-          <button
-            type="button"
-            className="btn btn-sm subs-refresh-all-btn"
-            disabled={refreshAllDisabled}
-            aria-busy={refreshingAll || undefined}
-            title={refreshAllTitle}
-            onClick={() => onRefreshAll()}
-          >
-            <RefreshCw size={13} className={refreshingAll ? 'spin' : undefined} aria-hidden="true" />
-            <span>{refreshingAll ? t('subs.refreshing') : t('subs.refreshAll')}</span>
-          </button>
-        )}
-      </div>
+      )}
+      <section className="section subs-section">
+        <div className={'subs-head' + (pageHead ? ' is-lead-only' : '')}>
+          <div className="subs-head-text">
+            {heading && !pageHead && <h2>{t('subs.title')}</h2>}
+            <p className="hint">{t('subs.intro')}</p>
+          </div>
+          {!pageHead && refreshAllBtn}
+        </div>
       {via && (
         <div className="subs-via-banner" role="note">
           <Info size={14} aria-hidden="true" />
@@ -826,16 +832,19 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
       ) : items === null ? (
         <p className="loading">{t('common.loading')}</p>
       ) : sorted.length === 0 ? (
-        <div className="subs-empty">
-          <p className="subs-empty-title">{t('subs.emptyTitle')}</p>
-          <p className="hint">{t('subs.emptyHint')}</p>
-          {bgRefreshing && (
-            <span className="subs-meta subs-updating" role="status">
-              <RefreshCw size={12} className="spin" aria-hidden="true" />
-              <span>{t('subs.updating')}</span>
-            </span>
-          )}
-        </div>
+        <EmptyState
+          icon={<Gauge size={20} strokeWidth={1.75} />}
+          title={t('subs.emptyTitle')}
+          body={t('subs.emptyHint')}
+          action={
+            bgRefreshing ? (
+              <span className="subs-meta subs-updating" role="status">
+                <RefreshCw size={12} className="spin" aria-hidden="true" />
+                <span>{t('subs.updating')}</span>
+              </span>
+            ) : undefined
+          }
+        />
       ) : (
         <div className="subs-list">
           {sorted.map((item) => {
@@ -857,7 +866,8 @@ export function SubscriptionsSection({ heading = true, via }: { heading?: boolea
         </div>
       )}
       {dialogs}
-    </section>
+      </section>
+    </>
   )
 }
 
@@ -865,13 +875,7 @@ export function SubscriptionsPage() {
   const via = new URLSearchParams(location.search).get('via')?.trim() || undefined
   return (
     <main className="page page-form page-subscriptions">
-      <div className="page-head">
-        <button type="button" className="icon-btn phone-only" onClick={() => navigate('/settings')} aria-label={t('common.back')}>
-          <ChevronLeft size={18} aria-hidden="true" />
-        </button>
-        <h1>{t('subs.title')}</h1>
-      </div>
-      <SubscriptionsSection heading={false} via={via} />
+      <SubscriptionsSection heading={false} pageHead via={via} />
     </main>
   )
 }

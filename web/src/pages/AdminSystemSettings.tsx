@@ -90,7 +90,7 @@ import {
   type SettingDraftValue,
   type SettingGroupKey,
 } from './adminSettingsLogic'
-import { whenText } from './pageText'
+import { formatVersionWithCommit, whenText } from './pageText'
 
 export const SYSCONF_SAVED_EVENT = 'corral:sysconf-saved'
 
@@ -122,7 +122,7 @@ function renderGroupIcon(group: string): ReactNode {
 }
 
 function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: boolean }) {
-  const versionText = status.commit ? `${status.version} (${status.commit})` : status.version
+  const versionText = formatVersionWithCommit(status.version, status.commit)
   const corraldText = !status.corrald_enabled
     ? t('admin.sysSettings.status.corraldDisabled')
     : status.corrald_available
@@ -146,7 +146,7 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
         {diskHint && <span className="admin-sys-status-updated">{diskHint}</span>}
       </div>
       <dl className="admin-sys-status-grid">
-        <div className="admin-sys-stat">
+        <div className="admin-sys-stat admin-sys-stat-version">
           <dt>{t('admin.sysSettings.status.version')}</dt>
           <dd className="mono">{versionText}</dd>
         </div>
@@ -847,7 +847,7 @@ function SettingRow({
           onChange={(e) => onChange(e.target.value)}
         />
         {!disabled && (
-          <div className="admin-sys-presets" role="group" aria-label={t('admin.sysSettings.webhookPrefixes.quickAdd')}>
+          <div className="admin-sys-presets is-wrap" role="group" aria-label={t('admin.sysSettings.webhookPrefixes.quickAdd')}>
             {WEBHOOK_PREFIX_PRESETS.map((preset) => {
               const present = rawStr.split(/[\r\n,]+/).some((line) => line.trim() === preset.prefix)
               return (

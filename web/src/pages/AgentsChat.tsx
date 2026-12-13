@@ -7697,6 +7697,29 @@ function PhoneList({
       if (el) listScroll = el.scrollTop
     }
   }, [])
+  const showUnseenChip = unseenCount > 0 || phoneFilter === 'unseen'
+  const waitingChip = (
+    <button
+      type="button"
+      className={'agents-phone-mine' + (phoneFilter === 'waiting' ? ' is-on' : '')}
+      aria-pressed={phoneFilter === 'waiting'}
+      aria-label={t('agents.onlyMineAria', { n: waitingCount })}
+      onClick={() => setPhoneFilter(phoneFilter === 'waiting' ? 'all' : 'waiting')}
+    >
+      {waitingCount > 0 ? t('agents.onlyMineCount', { n: waitingCount }) : t('agents.onlyMine')}
+    </button>
+  )
+  const unseenChip = showUnseenChip ? (
+    <button
+      type="button"
+      className={'agents-phone-mine' + (phoneFilter === 'unseen' ? ' is-on' : '')}
+      aria-pressed={phoneFilter === 'unseen'}
+      aria-label={t('agents.unseenAria', { n: unseenCount })}
+      onClick={() => setPhoneFilter(phoneFilter === 'unseen' ? 'all' : 'unseen')}
+    >
+      {unseenCount > 0 ? t('agents.unseenCount', { n: unseenCount }) : t('agents.unseen')}
+    </button>
+  ) : null
   return (
     <div className="agents-list agents-phone" ref={box}>
       {!hasAnyAgent && (
@@ -7707,7 +7730,7 @@ function PhoneList({
           </button>
         </div>
       )}
-      {/* (Its toolbar as the side list's: search, "waiting on me", "unseen done", the order, new — one row of aligned controls.) */}
+      {/* (Its toolbar as the side list's: search, "waiting on me", the order, broadcast, new — one non-wrapping row; when "unseen" is also present, both filter chips sit in a slim filter row so search is never crushed.) */}
       <AgentList
         rows={shown}
         menus
@@ -7717,29 +7740,14 @@ function PhoneList({
         compact
         showNew
         showSearch={rows.length > SEARCH_FROM}
-        tools={
-          <>
-            <button
-              type="button"
-              className={'agents-phone-mine' + (phoneFilter === 'waiting' ? ' is-on' : '')}
-              aria-pressed={phoneFilter === 'waiting'}
-              aria-label={t('agents.onlyMineAria', { n: waitingCount })}
-              onClick={() => setPhoneFilter(phoneFilter === 'waiting' ? 'all' : 'waiting')}
-            >
-              {waitingCount > 0 ? t('agents.onlyMineCount', { n: waitingCount }) : t('agents.onlyMine')}
-            </button>
-            {(unseenCount > 0 || phoneFilter === 'unseen') && (
-              <button
-                type="button"
-                className={'agents-phone-mine' + (phoneFilter === 'unseen' ? ' is-on' : '')}
-                aria-pressed={phoneFilter === 'unseen'}
-                aria-label={t('agents.unseenAria', { n: unseenCount })}
-                onClick={() => setPhoneFilter(phoneFilter === 'unseen' ? 'all' : 'unseen')}
-              >
-                {unseenCount > 0 ? t('agents.unseenCount', { n: unseenCount }) : t('agents.unseen')}
-              </button>
-            )}
-          </>
+        tools={showUnseenChip ? undefined : waitingChip}
+        beforeGroups={
+          showUnseenChip ? (
+            <div className="agents-phone-filters">
+              {waitingChip}
+              {unseenChip}
+            </div>
+          ) : undefined
         }
         empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
       />
