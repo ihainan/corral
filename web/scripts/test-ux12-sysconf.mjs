@@ -555,7 +555,10 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 
   assert.ok(appSrc.includes('location.pathname + location.search + location.hash'), 'unauthorized redirect preserves hash')
   assert.ok(appSrc.includes('path + location.search + location.hash'), 'unauthenticated route redirect preserves hash')
-  assert.ok(appSrc.includes('useState(() => parseLegacyAdminSettingsTarget(location.hash))'), 'AdminSettingsRedirect captures hash once (StrictMode-safe)')
+  assert.ok(
+    appSrc.includes('const hash = useHash()') && appSrc.includes('parseLegacyAdminSettingsTarget(hash)'),
+    'AdminSettingsRedirect follows live hash via useHash() (StrictMode-safe)',
+  )
 }
 
 // ============================================================================
@@ -606,6 +609,80 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
     adminSrc.includes('SYSCONF_SAVED_EVENT') && adminSrc.includes('window.addEventListener(SYSCONF_SAVED_EVENT'),
     'CorraldPolicyStatus re-fetches policy on corral:sysconf-saved',
   )
+}
+
+// ============================================================================
+// Review #9 (Round 3): Back discard resets same-subpage draft & does not duplicate history
+// ============================================================================
+{
+  assert.ok(
+    settingsSrc.includes('key={discardNonce}') && settingsSrc.includes('setDiscardNonce((n) => n + 1)'),
+    'Settings remounts SettingsCategoryContent via discardNonce on discard confirm so same-subpage drafts reset',
+  )
+
+  // Real history stack simulation for router.ts popstate discard -> history.back()
+  const stack = ['/']
+  let idx = 0
+  const savedHistory = { ...globalThis.history }
+  const setFromEntry = (u) => applyStubUrl(u)
+  globalThis.history = {
+    get state() {
+      return curState
+    },
+    pushState(s, _t, url) {
+      curState = s
+      stack.splice(idx + 1)
+      stack.push(String(url))
+      idx = stack.length - 1
+      setFromEntry(url)
+    },
+    replaceState(s, _t, url) {
+      curState = s
+      stack[idx] = String(url)
+      setFromEntry(url)
+    },
+    back() {
+      if (idx > 0) {
+        idx -= 1
+        setFromEntry(stack[idx])
+        for (const fn of popListeners) fn()
+      }
+    },
+  }
+  try {
+    setFromEntry('/')
+    router.navigate('/admin/settings#security')
+    router.navigate('/admin/settings#storage')
+    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'])
+    assert.equal(idx, 2)
+
+    let pendingProceed = null
+    const off = router.registerNavGuard((_to, proceed) => {
+      pendingProceed = proceed
+      return true
+    })
+
+    // User presses Back while dirty -> blocked & restored to index 2 (#storage)
+    globalThis.history.back()
+    assert.equal(curPath + curHash, '/admin/settings#storage')
+    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'])
+    assert.equal(idx, 2)
+    assert.equal(typeof pendingProceed, 'function')
+
+    // User confirms discard -> router pops temporary entry via history.back(), landing at index 1 (#security)
+    off()
+    pendingProceed()
+    assert.equal(curPath + curHash, '/admin/settings#security', 'confirmed Back lands on #security')
+    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'], 'history stack has no duplicate #security entry')
+    assert.equal(idx, 1, 'history index is at #security')
+
+    // Next Back goes straight to '/' (index 0)
+    globalThis.history.back()
+    assert.equal(curPath + curHash, '/', 'second Back goes straight to /')
+    assert.equal(idx, 0)
+  } finally {
+    globalThis.history = savedHistory
+  }
 }
 
 console.log('test-ux12-sysconf: all checks passed')

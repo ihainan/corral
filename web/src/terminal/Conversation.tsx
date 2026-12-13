@@ -1681,15 +1681,9 @@ export function ConversationView({
       if (fk) setUnfolded((u) => ({ ...u, [fk]: true }))
       if (listNow.current[i].kind === 'work') toggle(key, true)
       if (hit.tool) toolShown.set(hit.tool, { open: true, full: toolShown.get(hit.tool)?.full ?? false })
-      // (The person scrolling meanwhile calls it off too.)
-      const el0 = box.current
-      const off = () => {
-        if (n === going.current) going.current++
-      }
-      const stop = () => ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach((k) => el0?.removeEventListener(k, off))
-      ;['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach((k) => el0?.addEventListener(k, off, { passive: true }))
-      setTimeout(stop, 1000)
-      const then = (f: () => void) => requestAnimationFrame(() => requestAnimationFrame(() => n === going.current && convoNow.current.of === of && convoNow.current.gen === gen && f()))
+      const needsExpand = Boolean(fk || listNow.current[i].kind === 'work' || hit.tool || field === 'output' || field === 'summary')
+      const oneFrame = (f: () => void) =>
+        requestAnimationFrame(() => n === going.current && convoNow.current.of === of && convoNow.current.gen === gen && f())
       const kidOf = () => {
         const c = col.current
         if (!c) return undefined
@@ -1702,18 +1696,34 @@ export function ConversationView({
         stuck.current = false
         did.current.glide = false
         setAway(true)
-        el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+        const elRect = el.getBoundingClientRect()
+        const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
+        let topOffset = 8
+        if (overlay) {
+          const ovRect = overlay.getBoundingClientRect()
+          if (ovRect.top < elRect.top + elRect.height / 2) {
+            const cleared = Math.round(ovRect.bottom - elRect.top) + 12
+            if (cleared > topOffset) {
+              topOffset = Math.min(cleared, Math.max(topOffset, Math.round(elRect.height - 32)))
+            }
+          }
+        }
+        el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
         did.current.set = el.scrollTop
         jumpedTo.current = null
         note()
-        to.classList.remove('convo-found')
+        col.current?.querySelectorAll('.convo-found').forEach((x) => x.classList.remove('convo-found'))
         void to.offsetWidth
         to.classList.add('convo-found')
       }
       const cardIn = (to: HTMLElement) => (hit.tool ? to.querySelector<HTMLElement>(`[data-tool="${CSS.escape(hit.tool)}"]`) : null)
-      then(() => {
+      oneFrame(() => {
         const to = kidOf()
         if (!to) return gone()
+        if (!needsExpand) {
+          place(to)
+          return
+        }
         // (A card already shown keeps its own state: opened here.)
         cardIn(to)?.querySelector<HTMLElement>(':scope > .convo-step-head[aria-expanded="false"]')?.click()
         if (field === 'output') to.querySelector<HTMLElement>('.convo-shell-card-toggle[aria-expanded="false"]')?.click()
@@ -1721,7 +1731,7 @@ export function ConversationView({
           if (to instanceof HTMLDetailsElement) to.open = true
           to.querySelectorAll('details:not([open])').forEach((d) => d.setAttribute('open', ''))
         }
-        then(() => {
+        oneFrame(() => {
           // (Found again: gone meanwhile, or drawn anew.)
           const now = kidOf()
           if (!now) return gone()
@@ -2884,7 +2894,7 @@ export function ConversationView({
                 ].filter(Boolean) as MenuItem[]
                 return [
                   // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
-                  { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
+                  { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => (setTurnsShown(false), setSearching(true)) },
                   ...(!inWb ? [{ label: t('palette.title'), icon: <SquareSlash size={16} />, onSelect: openPalette }] : []),
                   ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                   ...(sideBind ? [{ label: t('side.item'), icon: <MessageSquarePlus size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
@@ -3072,27 +3082,6 @@ export function ConversationView({
             setKeysShown('')
             if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
           }}
-        />
-      )}
-      {turnsShown && convo.of && (
-        <ConvoTurnsPanel
-          of={convo.of}
-          gen={convo.gen}
-          list={list}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onGo={goTo}
-          onClose={() => setTurnsShown(false)}
-        />
-      )}
-      {searching && (
-        <ConvoSearchPanel
-          list={list}
-          of={(convo.of ?? '') + ':' + convo.gen}
-          onGo={goTo}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onClose={() => setSearching(false)}
         />
       )}
       {!sideShown && others.length > 0 && (
@@ -3350,6 +3339,29 @@ export function ConversationView({
             }}
           />
         </div>
+      )}
+      {active && turnsShown && convo.of && (
+        <ConvoTurnsPanel
+          of={convo.of}
+          gen={convo.gen}
+          list={list}
+          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+          onOlder={() => convo.loadOlder()}
+          onGo={goTo}
+          onClose={() => setTurnsShown(false)}
+          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+        />
+      )}
+      {active && searching && (
+        <ConvoSearchPanel
+          list={list}
+          of={(convo.of ?? '') + ':' + convo.gen}
+          onGo={goTo}
+          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+          onOlder={() => convo.loadOlder()}
+          onClose={() => setSearching(false)}
+          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+        />
       )}
       </div>
       {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}

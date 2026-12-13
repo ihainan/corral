@@ -2945,6 +2945,7 @@ function SettingsWorkbench({
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
+  const [discardNonce, setDiscardNonce] = useState(0)
   const isAdmin = me?.role === 'admin'
   const initSafeCat: SettingsCatId = initialCat && (initialCat !== 'sysconf' || isAdmin) ? initialCat : 'general'
   const initSafeSub: SettingsSubId | null = initialSub && getSubpageDef(initSafeCat, initialSub) ? initialSub : null
@@ -2962,6 +2963,7 @@ function SettingsWorkbench({
   const bodyRef = useRef<HTMLDivElement>(null)
   const handledTargetNonce = useRef(targetNonce ?? 0)
   const handledCloseNonce = useRef(closeRequestNonce ?? 0)
+  const skipDirtyForTargetRef = useRef(false)
   const modalCatRef = useRef(modalCat)
   modalCatRef.current = modalCat
   const modalSubRef = useRef(modalSub)
@@ -2979,10 +2981,20 @@ function SettingsWorkbench({
   useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
   useEffect(() => {
-    return registerNavGuard((_to, proceed) => {
+    return registerNavGuard((to, proceed) => {
       if (!hasDirtyRef.current) return false
+      const targetPath = to.split(/[?#]/)[0]
+      const fromAdminSettings = modal && location.pathname === '/admin/settings'
+      const staysInAdminModal = fromAdminSettings && targetPath === '/admin/settings'
       setLeaveAction(() => () => {
-        if (modal) onCloseRef.current?.()
+        if (staysInAdminModal) {
+          skipDirtyForTargetRef.current = true
+          proceed()
+          return
+        }
+        // When leaving /admin/settings, app.tsx closes the modal once path changes;
+        // calling onClose() before an async history.back() would run navigate('/', true).
+        if (modal && !fromAdminSettings) onCloseRef.current?.()
         proceed()
       })
       return true
@@ -3008,6 +3020,7 @@ function SettingsWorkbench({
     const safeCat: SettingsCatId = initialCat === 'sysconf' && !isAdmin ? 'general' : initialCat
     const safeSub: SettingsSubId | null = initialSub && getSubpageDef(safeCat, initialSub) ? initialSub : null
     if (safeCat === modalCatRef.current && safeSub === modalSubRef.current) {
+      skipDirtyForTargetRef.current = false
       setQuery('')
       setFocusItemId(initialFocusItem ?? null)
       return
@@ -3019,7 +3032,9 @@ function SettingsWorkbench({
       setFocusItemId(initialFocusItem ?? null)
       resetScrollTop()
     }
-    if (hasDirtyRef.current) {
+    const skipDirty = skipDirtyForTargetRef.current
+    skipDirtyForTargetRef.current = false
+    if (hasDirtyRef.current && !skipDirty) {
       setLeaveAction(() => applyTarget)
     } else {
       applyTarget()
@@ -3412,6 +3427,7 @@ function SettingsWorkbench({
           )}
           <div className="sm-content-wrap" hidden={searching}>
             <SettingsCategoryContent
+              key={discardNonce}
               cat={activeCat}
               sub={activeSubDef?.id ?? null}
               visibility={visibility}
@@ -3453,6 +3469,8 @@ function SettingsWorkbench({
             setSpeechDirty(false)
             setWebhookDirty(false)
             setSysconfDirty(false)
+            hasDirtyRef.current = false
+            setDiscardNonce((n) => n + 1)
             run()
           }}
         />
@@ -3603,6 +3621,7 @@ export function SettingsPage() {
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
+  const [discardNonce, setDiscardNonce] = useState(0)
   const [query, setQuery] = useState('')
   const [focusItemId, setFocusItemId] = useState<string | null>(() => new URLSearchParams(location.search).get('focus') || null)
   const pageRef = useRef<HTMLElement>(null)
@@ -3756,6 +3775,7 @@ export function SettingsPage() {
         </div>
 
         <SettingsCategoryContent
+          key={discardNonce}
           cat={activeCat}
           sub={validSub?.id ?? null}
           visibility={visibility}
@@ -3791,6 +3811,8 @@ export function SettingsPage() {
               setSpeechDirty(false)
               setWebhookDirty(false)
               setSysconfDirty(false)
+              hasDirtyRef.current = false
+              setDiscardNonce((n) => n + 1)
               run()
             }}
           />

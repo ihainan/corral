@@ -257,7 +257,7 @@ const harness = createReactHarness()
 globalThis.__stReact = harness.React
 globalThis.__stI18n = { subscribeLang, t }
 
-const { ToastProvider, clearAllToasts, clipToastsToHeight } = await import(toDataUrl(transformedUi, true))
+const { ToastProvider, clearAllToasts, clipToastsToHeight, replaceToastItem, selectHeightFittedToasts } = await import(toDataUrl(transformedUi, true))
 
 const origSetTimeout = globalThis.setTimeout
 const origClearTimeout = globalThis.clearTimeout
@@ -713,8 +713,8 @@ try {
   )
   assert.match(
     rawUiSrc,
-    /\[baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId,\s*layoutWKey\]/,
-    'ToastProvider measurement layout effect must re-run on heightTick, focusedToastId, and layoutWKey',
+    /\[items,\s*allItemIdsKey,\s*probeIdsKey,\s*baseCandidateIdsKey,\s*visibleIdsKey,\s*availableH,\s*awaitingAnchor,\s*heightTick,\s*focusedToastId,\s*layoutWKey\]/,
+    'ToastProvider measurement layout effect must re-run on items, probes, heightTick, focusedToastId, and layoutWKey',
   )
   assert.match(
     rawUiSrc,
@@ -731,12 +731,12 @@ try {
     /displayedStandardIdsRef\.current\.has\(n\.id\)/,
     'CorraldUpdateNotices must re-submit mark-seen on later polls for notices already seen by the user',
   )
-  // Unit-check shouldRetryMarkSeenError directly.
-  const retryHelperMatch = noticesSrc.match(/export function shouldRetryMarkSeenError[\s\S]*?\n\}/)
-  assert.ok(retryHelperMatch, 'CorraldUpdateNotices must export shouldRetryMarkSeenError')
+  // Unit-check shouldRetryMarkSeenError, planMarkSeenFlush, and applyMarkSeenFailure directly.
+  const retryHelperMatch = noticesSrc.match(/export const SEEN_RETRY_BACKOFF_MS[\s\S]*?\nexport function applyMarkSeenFailure[\s\S]*?\n\}/)
+  assert.ok(retryHelperMatch, 'CorraldUpdateNotices must export mark-seen retry helpers')
   const retryHelperMod = await import(
     toDataUrl(
-      `class ApiError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }\nexport { ApiError }\n${retryHelperMatch[0]}`,
+      `class ApiError extends Error { status: number; code: string; constructor(status: number, code: string) { super(code); this.status = status; this.code = code; } }\nexport { ApiError }\n${retryHelperMatch[0]}`,
     ),
   )
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(503, 'unavailable')), true)
@@ -748,6 +748,165 @@ try {
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(401, 'unauthorized')), false)
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new retryHelperMod.ApiError(403, 'forbidden')), false)
   assert.equal(retryHelperMod.shouldRetryMarkSeenError(new Error('TypeError: Failed to fetch')), true)
+
+  // Verify per-notice attempt cap, backoff preservation, and post-backoff resubmission.
+  {
+    const retryState = new Map()
+    const confirmed = new Set()
+    const inFlight = new Set()
+    const pending = new Set([205])
+    let now = 10_000
+
+    // Attempt 1 is immediately ready.
+    const p1 = retryHelperMod.planMarkSeenFlush(pending, confirmed, inFlight, retryState, now)
+    assert.deepEqual(p1.ready, [205])
+    assert.equal(p1.earliestWaitAt, null)
+    retryState.set(205, { attempts: 1, nextRetryAt: 0 })
+
+    // Simulate 503 failure -> scheduled backoff 500ms.
+    const req1 = retryHelperMod.applyMarkSeenFailure(retryState, [205], now, true)
+    assert.deepEqual(req1, [205])
+    assert.equal(retryState.get(205).nextRetryAt, now + 500)
+
+    // Tab switch / re-poll 100ms later MUST NOT flush early and MUST keep earliestWaitAt.
+    const pEarly = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 100)
+    assert.deepEqual(pEarly.ready, [], 're-poll during backoff must not send immediately')
+    assert.equal(pEarly.earliestWaitAt, now + 500, 're-poll during backoff must preserve scheduled due time')
+
+    // A brand new notice 206 arriving during 205's backoff flushes immediately without waking 205.
+    const pMixed = retryHelperMod.planMarkSeenFlush(new Set([205, 206]), confirmed, inFlight, retryState, now + 100)
+    assert.deepEqual(pMixed.ready, [206])
+    assert.equal(pMixed.earliestWaitAt, now + 500)
+
+    // Once backoff elapses, later poll/timer may resubmit 205.
+    const pAfter = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 500)
+    assert.deepEqual(pAfter.ready, [205])
+
+    // Drive 205 to MAX_SEEN_ATTEMPTS_PER_NOTICE failures -> permanently capped for this page.
+    retryState.set(205, { attempts: retryHelperMod.MAX_SEEN_ATTEMPTS_PER_NOTICE, nextRetryAt: 0 })
+    const reqCap = retryHelperMod.applyMarkSeenFailure(retryState, [205], now + 1000, true)
+    assert.deepEqual(reqCap, [], 'exhausted notice must not be requeued after hitting attempt cap')
+    const pCapped = retryHelperMod.planMarkSeenFlush(new Set([205]), confirmed, inFlight, retryState, now + 999_999)
+    assert.deepEqual(pCapped.ready, [], 'exhausted notice must never flush again on later polls')
+    assert.deepEqual(pCapped.prune, [205])
+    assert.equal(pCapped.earliestWaitAt, null)
+  }
+
+  // Source contracts for BroadcastChannel cross-tab deduplication, hidden-tab recheck,
+  // off-flow height probe, hashchange routing, partial group rebuild, and IME Esc guard.
+  assert.match(noticesSrc, /BroadcastChannel/, 'CorraldUpdateNotices must use BroadcastChannel for cross-tab seen sync')
+  assert.match(noticesSrc, /isPageHidden/, 'CorraldUpdateNotices must not enqueue standard notices while tab is hidden')
+  assert.match(noticesSrc, /rebuildGroupedSuccessNotice/, 'CorraldUpdateNotices must rebuild partially confirmed grouped success notices')
+  assert.match(rawUiSrc, /toasts-measure/, 'ToastProvider must probe unmeasured clipped toasts so widened short windows reveal fitting cards')
+  assert.match(rawUiSrc, /selectHeightFittedToasts/, 'ToastProvider must consider waiting fitting toasts when leading items are too tall')
+  const routerSrc = readRel('../src/router.ts')
+  assert.match(routerSrc, /addEventListener\('hashchange'/, 'router.ts must listen to hashchange events')
+  assert.match(routerSrc, /export function useHash\(/, 'router.ts must export useHash()')
+  assert.match(appSrc, /const hash = useHash\(\)/, 'AdminSettingsRedirect must follow live hash changes')
+  const overlaySrc = readRel('../src/terminal/convoOverlayPanel.tsx')
+  assert.match(overlaySrc, /e\.isComposing \|\| e\.keyCode === 229/, 'ConvoOverlayPanel must ignore Esc/Tab during IME composition')
+
+  // Unit-check rebuildGroupedSuccessNotice for partial cross-tab seen confirmation (3->2, 2->1, 1->0).
+  {
+    const logicSrc = readRel('../src/corraldLogic.ts')
+    const logicMod = await import(toDataUrl(logicSrc))
+    const rebuildMatch = noticesSrc.match(/export interface RebuiltSuccessNotice[\s\S]*?\nexport function rebuildGroupedSuccessNotice[\s\S]*?\n\}/)
+    assert.ok(rebuildMatch, 'CorraldUpdateNotices must export rebuildGroupedSuccessNotice')
+    const rebuildMod = await import(
+      toDataUrl(
+        `import { groupCorraldUpdateNotices, type CorraldUpdateNotice } from '${toDataUrl(logicSrc)}'\n${rebuildMatch[0]}`,
+      ),
+    )
+    const n1 = { id: 1, host_id: 11, host_name: 'host-a', old_version: '0.1', new_version: '0.2.0', new_release: 2, success: true, created_at: 1 }
+    const n2 = { id: 2, host_id: 12, host_name: 'host-b', old_version: '0.1', new_version: '0.2.0', new_release: 2, success: true, created_at: 2 }
+    const n3 = { id: 3, host_id: 13, host_name: 'host-c', old_version: '0.1', new_version: '0.2.1', new_release: 3, success: true, created_at: 3 }
+
+    const r32 = rebuildMod.rebuildGroupedSuccessNotice([n1, n2, n3], new Set([1]))
+    assert.equal(r32.hostCount, 2)
+    assert.equal(r32.singleHostName, null)
+    assert.deepEqual(r32.ids, [2, 3])
+    assert.equal(r32.version, '0.2.1')
+
+    const r21 = rebuildMod.rebuildGroupedSuccessNotice([n1, n2], new Set([1]))
+    assert.equal(r21.hostCount, 1)
+    assert.equal(r21.singleHostName, 'host-b')
+    assert.deepEqual(r21.ids, [2])
+
+    const r10 = rebuildMod.rebuildGroupedSuccessNotice([n1, n2], new Set([1, 2]))
+    assert.equal(r10, null)
+  }
+
+  // Unit-check selectHeightFittedToasts when leading 3 items overflow availableH but 4th fits.
+  {
+    const fitRes = selectHeightFittedToasts(
+      [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
+      [{ id: 1 }, { id: 2 }, { id: 3 }],
+      71,
+      (it) => (it.id <= 3 ? 106 : 66),
+      null,
+      3,
+    )
+    assert.deepEqual(fitRes.fitted.map((x) => x.id), [4], '4th short notice must promote when first 3 cannot fit')
+    assert.equal(fitRes.promotedWaiting, true)
+    assert.equal(fitRes.collapsedAllCount, 0)
+
+    // When 1 of leading 3 fits (1 & 3 exceed 150px) and 4th also fits in remaining height, show both.
+    const mixedRes = selectHeightFittedToasts(
+      [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
+      [{ id: 1 }, { id: 2 }, { id: 3 }],
+      150,
+      (it) => (it.id === 1 || it.id === 3 ? 160 : 66),
+      null,
+      3,
+    )
+    assert.deepEqual(mixedRes.fitted.map((x) => x.id), [2, 4])
+    assert.equal(mixedRes.promotedWaiting, true)
+
+    // When all 3 leading fit, never promote 4th ahead of them.
+    const fullRes = selectHeightFittedToasts(
+      [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }],
+      [{ id: 1 }, { id: 2 }, { id: 3 }],
+      300,
+      () => 66,
+      null,
+      3,
+    )
+    assert.deepEqual(fullRes.fitted.map((x) => x.id), [1, 2, 3])
+    assert.equal(fullRes.promotedWaiting, false)
+  }
+
+  // Round 3 Item 4: replaceToastItem updates a queued notice in place without reordering.
+  {
+    const queue = [
+      { id: 1, text: 'first', durationMs: 6000 },
+      { id: 2, text: '2 hosts', durationMs: 6000 },
+      { id: 3, text: 'third', durationMs: 6000 },
+    ]
+    const updated = replaceToastItem(queue, 2, { text: 'prod-beta' })
+    assert.deepEqual(
+      updated.map((x) => [x.id, x.text]),
+      [
+        [1, 'first'],
+        [2, 'prod-beta'],
+        [3, 'third'],
+      ],
+      'replaceToastItem must keep item 2 in its exact queue position',
+    )
+    assert.equal(replaceToastItem(queue, 999, { text: 'noop' }), queue, 'missing id returns original array')
+  }
+
+  // Round 3 Item 4 & 5 source contracts: in-place update on BroadcastChannel + fit pass reruns on items/probe change.
+  assert.match(noticesSrc, /entry\.dismiss\.update\(/, 'CorraldUpdateNotices must update partially confirmed queued notices in place')
+  assert.match(
+    rawUiSrc,
+    /\},\s*\[items,\s*allItemIdsKey,\s*probeIdsKey,/,
+    'ToastProvider measurement useLayoutEffect must rerun when items/probes change while window size is stable',
+  )
+  assert.equal(
+    rawUiSrc.includes('clipped.promotedWaiting && fittedArrival.length > 0'),
+    false,
+    'ToastProvider must not overwrite prevVisibleIdsRef with promoted waiting items so restoring height restores queue order',
+  )
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

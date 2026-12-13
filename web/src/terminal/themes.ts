@@ -97,6 +97,9 @@ export function chromeVars(s: Scheme): Record<string, string> {
   return {
     '--term-bg': bg,
     '--term-chrome': chrome,
+    '--term-panel-bg': mix(bg, fg, d ? 0.06 : 0.03),
+    '--term-panel-border': mix(bg, fg, d ? 0.2 : 0.18),
+    '--term-panel-input': bg,
     '--term-line': mix(bg, fg, d ? 0.1 : 0.12),
     '--term-key': key,
     '--term-key-active': keyActive,
