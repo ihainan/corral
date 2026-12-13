@@ -242,11 +242,13 @@ func TestDevinScreenCanceledAndRejected(t *testing.T) {
 
 func TestMenuParitySharedFixtures(t *testing.T) {
 	type parityCase struct {
-		Name     string   `json:"name"`
-		Agent    string   `json:"agent"`
-		File     string   `json:"file"`
-		Selected int      `json:"selected"`
-		Labels   []string `json:"labels"`
+		Name              string   `json:"name"`
+		Agent             string   `json:"agent"`
+		File              string   `json:"file"`
+		Selected          int      `json:"selected"`
+		Scrolled          bool     `json:"scrolled"`
+		PromptDiffersFrom string   `json:"prompt_differs_from"`
+		Labels            []string `json:"labels"`
 	}
 	raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "cases.json"))
 	if err != nil {
@@ -272,12 +274,24 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 			if m.Selected != tc.Selected {
 				t.Fatalf("selected = %d, want %d", m.Selected, tc.Selected)
 			}
+			if m.Scrolled != tc.Scrolled {
+				t.Fatalf("scrolled = %v, want %v", m.Scrolled, tc.Scrolled)
+			}
 			if len(m.Options) != len(tc.Labels) {
 				t.Fatalf("options len = %d (%+v), want %d (%v)", len(m.Options), m.Options, len(tc.Labels), tc.Labels)
 			}
 			for i, want := range tc.Labels {
 				if m.Options[i].Label != want {
 					t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+				}
+			}
+			if tc.PromptDiffersFrom != "" {
+				otherBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", tc.PromptDiffersFrom))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if MenuPromptSameFor(tc.Agent, string(screenBytes), string(otherBytes)) {
+					t.Fatalf("MenuPromptSameFor(%q, %s, %s) = true, want false", tc.Agent, tc.File, tc.PromptDiffersFrom)
 				}
 			}
 		})

@@ -1,0 +1,40 @@
+
+
+✗ You canceled the request to run rsync
+  -a --delete ./dist/ /var/www/
+  dashboard/releases/current/
+    ▸ Ran rsync -a --delete ./dist/ /var
+
+■ Conversation interrupted - use /
+feedback if something went wrong
+
+
+› #exec-emoji go
+
+
+    ▸ Running git commit -m 'feat: 推送
+
+
+  Would you like to run the following
+  command?
+
+  Environment: local
+
+  $ git commit -m 'feat: 推送通知 🚀
+  support ✅ done — em dash, “curly
+  quotes” and a combining é, long
+  enough to wrap'
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for
+     commands that start with `git
+     commit -m 'feat: 推送通知 🚀
+     support ✅ done — em dash, “curly
+     quotes” and a combining é, long
+     enough to wrap'` (p)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to
+  cancel

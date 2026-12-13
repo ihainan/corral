@@ -1,0 +1,40 @@
+› #exec-long-path go
+■ Conversation interrupted - use /feedback if something went wrong
+
+
+› #exec-cjk go
+
+
+✗ You canceled the request to run printf '\n# Bark 推送地址（含设备 key），config.yaml
+  的 bark 频道读取 BARK_URL；全角标点：「」、。！？\n...
+    ▸ Ran printf '\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL
+
+■ Conversation interrupted - use /feedback if something went wrong
+
+
+› #exec-midword go
+
+
+    ▸ Running curl -fsS https://example.com/api/v1/devices/AAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  $ curl -fsS
+  https://example.com/api/v1/devices/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AAA/push -o out.bin
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `curl -fsS https://
+     example.com/api/v1/devices/
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/push -o out.bin` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

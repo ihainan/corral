@@ -1,0 +1,1 @@
+{"case": {"name": "exec-net", "turn": [{"call": "exec_command", "args": {"cmd": "curl -fsS https://example.com/ -o page.html", "workdir": "/home/alice/cxsweep7/work", "yield_time_ms": 1000, "sandbox_permissions": "require_escalated"}}]}, "cols": 120, "rows": 20, "version": "0.177.4", "cwd": "/home/alice/cxsweep7/work"}

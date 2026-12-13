@@ -1,0 +1,1 @@
+{"case": {"name": "exec-cjk", "turn": [{"call": "exec_command", "args": {"cmd": "printf '\\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\\n' >> .env && echo 完成", "workdir": "/home/alice/cxsweep1/work", "yield_time_ms": 1000, "sandbox_permissions": "require_escalated"}}]}, "cols": 61, "rows": 40, "version": "0.177.4", "cwd": "/home/alice/cxsweep1/work"}

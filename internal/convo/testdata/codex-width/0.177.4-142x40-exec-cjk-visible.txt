@@ -1,0 +1,40 @@
+     ~/cxsweep1/work
+
+
+› #exec-short go
+
+
+✗ You canceled the request to run touch out.txt
+    ▸ Ran touch out.txt (exit 1)
+
+■ Conversation interrupted - use /feedback if something went wrong
+
+
+› #exec-long-path go
+
+
+✗ You canceled the request to run touch /home/alice/projects/corral-gateway/very-long-service-name/internal/pkg...
+    ▸ Ran touch /home/alice/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/notifications/channels/made-by-codex-narrow
+
+■ Conversation interrupted - use /feedback if something went wrong
+
+
+› #exec-cjk go
+
+
+    ▸ Running printf '\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\n' >> .env && echo 完成
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  $ printf '\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全角标点：「」、。！？\n' >> .env && echo 完成
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `printf '\n# Bark 推送地址（含设备 key），config.yaml 的 bark 频道读取 BARK_URL；全
+     角标点：「」、。！？\n' >> .env && echo 完成` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

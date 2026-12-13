@@ -1,7 +1,7 @@
 import type { ReplyTarget } from './ReplyDialog'
 
-type Screen = { text: string; digest: string; cut?: boolean }
-import { codexCursor, codexQuestionKey } from './menu'
+type Screen = { text: string; digest: string; cut?: boolean; instance_id?: string }
+import { codexCursor, codexQuestionKey, codexSameQuestion } from './menu'
 import { ApiError } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
 import { normalizeInlineText } from './sendText'
@@ -36,6 +36,8 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   if (!clean) throw new ApiError(400, 'text_invalid', 'the reply text is empty or cannot be sent')
   const q0 = qOf(from.text)
   if (!q0) throw new NotAsShown()
+  const sameQ = (text: string) => qOf(text) === q0 || codexSameQuestion(from.text, text)
+  const inst0 = from.instance_id?.trim() || ''
   let s = from
   let pressed = false
   // (One key at a time, each read back before the next: a key never goes to
@@ -48,7 +50,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
     const keys = [n > cur ? 'down' : 'up']
     const want = cur + (n > cur ? 1 : -1)
     try {
-      await target.reply({ digest: s.digest, keys, once: true })
+      await target.reply({ digest: s.digest, ...(inst0 ? { instance_id: inst0 } : {}), keys, once: true })
     } catch (e) {
       if (isCorraldUnknownResult(e)) throw e
       if (refused(e)) {
@@ -69,7 +71,10 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
       } catch {
         continue
       }
-      if (qOf(x.text) === q0 && codexCursor(x.text) === want) {
+      if ((x.instance_id?.trim() || '') !== inst0) {
+        throw new NotAsShown()
+      }
+      if (sameQ(x.text) && codexCursor(x.text) === want) {
         got = x
         break
       }
@@ -77,10 +82,11 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
     if (!got) throw new Unsure()
     s = got
   }
-  if (codexCursor(s.text) !== n || qOf(s.text) !== q0) throw pressed ? new Unsure() : new NotAsShown()
+  if ((s.instance_id?.trim() || '') !== inst0) throw new NotAsShown()
+  if (codexCursor(s.text) !== n || !sameQ(s.text)) throw pressed ? new Unsure() : new NotAsShown()
   if (!alive()) throw pressed ? new Unsure() : new NotAsShown()
   try {
-    await target.reply({ digest: s.digest, text: clean, once: true })
+    await target.reply({ digest: s.digest, ...(inst0 ? { instance_id: inst0 } : {}), text: clean, once: true })
   } catch (e) {
     if (isCorraldUnknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e

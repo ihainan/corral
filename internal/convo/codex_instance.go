@@ -1,0 +1,468 @@
+package convo
+
+import (
+	"bytes"
+	"encoding/json"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// CodexPendingCall describes an unanswered tool/function call observed in a
+// Codex rollout JSONL log (~/.codex/sessions/.../rollout-*.jsonl).
+type CodexPendingCall struct {
+	CallID        string
+	Name          string
+	Cmd           string
+	Justification string
+	Questions     []string
+}
+
+// CodexInstanceMatch is returned by FindPendingCodexCall and
+// VerifyCodexCallPending when matching a live Codex prompt against the
+// rollout log.
+type CodexInstanceMatch struct {
+	Status        InstanceStatus `json:"status"`
+	CallID        string         `json:"call_id,omitempty"`
+	Name          string         `json:"name,omitempty"`
+	Cmd           string         `json:"cmd,omitempty"`
+	Justification string         `json:"justification,omitempty"`
+	Questions     []string       `json:"questions,omitempty"`
+	Candidates    []string       `json:"candidates,omitempty"`
+}
+
+func isCodexExecToolName(name string) bool {
+	switch name {
+	case "exec_command", "shell_command", "shell", "local_shell", "container.exec":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCodexPatchToolName(name string) bool {
+	switch name {
+	case "apply_patch", "write_file", "edit_file":
+		return true
+	default:
+		return false
+	}
+}
+
+// extractCodexCallArgs pulls command, justification, or question texts from a
+// Codex function_call's JSON arguments (mirroring codexFn).
+func extractCodexCallArgs(name, args string) (cmd, justification string, questions []string) {
+	var a map[string]json.RawMessage
+	if json.Unmarshal([]byte(args), &a) != nil {
+		return "", "", nil
+	}
+	str := func(k string) string {
+		var s string
+		if json.Unmarshal(a[k], &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if isCodexExecToolName(name) {
+		cmd = str("cmd")
+		if cmd == "" {
+			cmd = str("command")
+		}
+		if cmd == "" {
+			var argv []string
+			if json.Unmarshal(a["command"], &argv) == nil {
+				cmd = shellLine(argv)
+			}
+		}
+		return clean(cmd), clean(str("justification")), nil
+	}
+	if name == "request_user_input" {
+		var qs []struct {
+			Question string `json:"question"`
+		}
+		if json.Unmarshal(a["questions"], &qs) == nil && len(qs) > 0 {
+			out := make([]string, 0, len(qs))
+			for _, q := range qs {
+				out = append(out, clean(q.Question))
+			}
+			return "", "", out
+		}
+	}
+	return "", "", nil
+}
+
+// parseCodexPendingCalls scans Codex rollout JSONL bytes (full file or tail
+// slice; truncated/malformed lines are safely skipped) and returns all
+// currently pending calls in the active turn along with the set of completed
+// call IDs.
+func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, completed map[string]bool) {
+	completed = make(map[string]bool)
+	seen := make(map[string]int)
+	var allCalls []CodexPendingCall
+
+	resetTurn := func() {
+		allCalls = nil
+		seen = make(map[string]int)
+	}
+
+	lines := bytes.Split(jsonlData, []byte("\n"))
+	for _, rawLine := range lines {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var r codexRow
+		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		var p codexPayload
+		if json.Unmarshal(r.Payload, &p) != nil {
+			continue
+		}
+		switch r.Type {
+		case "event_msg":
+			switch p.Type {
+			case "task_started", "task_complete", "turn_aborted", "thread_rolled_back", "user_message":
+				resetTurn()
+			case "item_completed":
+				if p.Item == nil {
+					continue
+				}
+				if p.Item.Type == "UserMessage" {
+					resetTurn()
+					continue
+				}
+				if id := clip(strings.TrimSpace(p.Item.ID), maxID); id != "" && p.Item.Status != "in_progress" {
+					completed[id] = true
+				}
+			case "web_search_end", "view_image_tool_call", "mcp_tool_call_end":
+				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
+					completed[id] = true
+				}
+			}
+		case "response_item":
+			switch p.Type {
+			case "function_call", "custom_tool_call":
+				id := clip(strings.TrimSpace(p.CallID), maxID)
+				if id == "" {
+					continue
+				}
+				var cmd, just string
+				var qs []string
+				if p.Type == "function_call" {
+					cmd, just, qs = extractCodexCallArgs(p.Name, p.Arguments)
+				}
+				if idx, dup := seen[id]; dup {
+					allCalls[idx].Name = p.Name
+					if cmd != "" {
+						allCalls[idx].Cmd = cmd
+					}
+					if just != "" {
+						allCalls[idx].Justification = just
+					}
+					if len(qs) > 0 {
+						allCalls[idx].Questions = qs
+					}
+				} else {
+					seen[id] = len(allCalls)
+					allCalls = append(allCalls, CodexPendingCall{
+						CallID:        id,
+						Name:          p.Name,
+						Cmd:           cmd,
+						Justification: just,
+						Questions:     qs,
+					})
+				}
+			case "function_call_output", "custom_tool_call_output":
+				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
+					completed[id] = true
+				}
+			}
+		}
+	}
+
+	for _, call := range allCalls {
+		if !completed[call.CallID] {
+			pending = append(pending, call)
+		}
+	}
+	return pending, completed
+}
+
+// FindPendingCodexCall locates the single currently pending Codex tool call
+// in jsonlData. Returns InstanceOK only when exactly one pending call exists,
+// InstanceAmbiguous when multiple calls are simultaneously pending, and
+// InstanceNotFound when none are pending.
+func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
+	pending, _ := parseCodexPendingCalls(jsonlData)
+	switch len(pending) {
+	case 0:
+		return CodexInstanceMatch{Status: InstanceNotFound}
+	case 1:
+		return CodexInstanceMatch{
+			Status:        InstanceOK,
+			CallID:        pending[0].CallID,
+			Name:          pending[0].Name,
+			Cmd:           pending[0].Cmd,
+			Justification: pending[0].Justification,
+			Questions:     pending[0].Questions,
+		}
+	default:
+		cands := make([]string, len(pending))
+		for i, c := range pending {
+			cands[i] = c.CallID
+		}
+		return CodexInstanceMatch{
+			Status:     InstanceAmbiguous,
+			Candidates: cands,
+		}
+	}
+}
+
+// VerifyCodexCallPending verifies that wantCallID is still the unique pending
+// call in the Codex rollout log. Returns:
+//   - InstanceOK if wantCallID is the unique pending call;
+//   - InstanceAnswered if wantCallID already completed/was denied;
+//   - InstanceSuperseded if a different single call is now pending;
+//   - InstanceAmbiguous if multiple calls are concurrently pending;
+//   - InstanceNotFound otherwise (e.g. turn aborted/rolled back or call absent).
+func VerifyCodexCallPending(jsonlData []byte, wantCallID string) CodexInstanceMatch {
+	wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
+	if wantCallID == "" {
+		return CodexInstanceMatch{Status: InstanceNotFound}
+	}
+	pending, completed := parseCodexPendingCalls(jsonlData)
+	if completed[wantCallID] {
+		return CodexInstanceMatch{Status: InstanceAnswered, CallID: wantCallID}
+	}
+	switch len(pending) {
+	case 0:
+		return CodexInstanceMatch{Status: InstanceNotFound}
+	case 1:
+		if pending[0].CallID == wantCallID {
+			return CodexInstanceMatch{
+				Status:        InstanceOK,
+				CallID:        pending[0].CallID,
+				Name:          pending[0].Name,
+				Cmd:           pending[0].Cmd,
+				Justification: pending[0].Justification,
+				Questions:     pending[0].Questions,
+			}
+		}
+		return CodexInstanceMatch{
+			Status:        InstanceSuperseded,
+			CallID:        pending[0].CallID,
+			Name:          pending[0].Name,
+			Cmd:           pending[0].Cmd,
+			Justification: pending[0].Justification,
+			Questions:     pending[0].Questions,
+		}
+	default:
+		cands := make([]string, len(pending))
+		for i, c := range pending {
+			cands[i] = c.CallID
+		}
+		return CodexInstanceMatch{
+			Status:     InstanceAmbiguous,
+			Candidates: cands,
+		}
+	}
+}
+
+var (
+	codexNonToolSubjectRe = regexp.MustCompile(`(?im)^(?:implement\s+this\s+plan\?$|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)`)
+	codexQuestionSubjRe   = regexp.MustCompile(`(?im)^questions?\s+(\d+)/(\d+)\b`)
+	codexEditsHeaderRe    = regexp.MustCompile(`(?im)^would\s+you\s+like\s+to\s+make\s+the\s+following(?:\s+|\n)edits\?$`)
+)
+
+func normalizeCodexMultilineForMatch(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRight(l, " \t")
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractCodexSubjectParts(subject string) (cmdText, reasonText string, elided bool) {
+	lines := strings.Split(subject, "\n")
+	var cmdLines []string
+	var reasonLines []string
+	inCmd := false
+	inReason := false
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if codexElideLineRe.MatchString(trimmed) {
+			elided = true
+			inCmd = false
+			inReason = false
+			continue
+		}
+		if inCmd {
+			cmdLines = append(cmdLines, l)
+			continue
+		}
+		if strings.HasPrefix(l, "$ ") {
+			inCmd = true
+			inReason = false
+			cmdLines = append(cmdLines, strings.TrimPrefix(l, "$ "))
+			continue
+		}
+		if inReason {
+			if strings.HasPrefix(trimmed, "Environment:") || strings.HasPrefix(trimmed, "Permission rule:") {
+				inReason = false
+				continue
+			}
+			reasonLines = append(reasonLines, l)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Reason:") {
+			inReason = true
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "Reason:"))
+			if rest != "" {
+				reasonLines = append(reasonLines, rest)
+			}
+		}
+	}
+	for len(cmdLines) > 0 && cmdLines[len(cmdLines)-1] == "" {
+		cmdLines = cmdLines[:len(cmdLines)-1]
+	}
+	return strings.Join(cmdLines, "\n"), strings.Join(reasonLines, "\n"), elided
+}
+
+func extractCodexOptionBacktickSpan(opt MenuOption) string {
+	w := optionWrappedLabel(opt)
+	open := strings.IndexByte(w, '`')
+	if open < 0 {
+		return ""
+	}
+	after := w[open+1:]
+	if closeIdx := strings.IndexByte(after, '`'); closeIdx >= 0 {
+		return after[:closeIdx]
+	}
+	if strings.HasSuffix(after, "…") {
+		return strings.TrimSuffix(after, "…")
+	}
+	return ""
+}
+
+// CodexPendingCallMatchesScreen reports whether the pending tool call from the
+// Codex rollout log matches the approval/question prompt currently rendered on
+// screen (using wrap-point-only whitespace tolerance, keeping blank lines,
+// leading indentation, and in-line spacing strict). Returns false whenever the
+// screen and log are out of step or the screen shows a non-tool prompt.
+func CodexPendingCallMatchesScreen(call CodexInstanceMatch, screen string) bool {
+	if call.Status != InstanceOK || strings.TrimSpace(call.CallID) == "" {
+		return false
+	}
+	m, ok := ParseChoiceMenuFor("codex", screen)
+	if !ok || strings.TrimSpace(m.Subject) == "" {
+		return false
+	}
+	subject := m.Subject
+	if codexNonToolSubjectRe.MatchString(subject) {
+		return false
+	}
+	isQuestion := codexQuestionSubjRe.MatchString(subject)
+	isEdits := codexEditsHeaderRe.MatchString(subject)
+
+	if isCodexExecToolName(call.Name) {
+		if call.Cmd == "" || isQuestion || isEdits {
+			return false
+		}
+		screenCmd, screenReason, elided := extractCodexSubjectParts(subject)
+		normCmd := normalizeCodexMultilineForMatch(call.Cmd)
+		normReason := strings.TrimSpace(normalizeCodexMultilineForMatch(call.Justification))
+		if screenCmd != "" {
+			if elided {
+				if !sameWrappedPrefix(screenCmd, normCmd) {
+					return false
+				}
+			} else if !sameWrappedText(screenCmd, normCmd) {
+				return false
+			}
+			if screenReason != "" {
+				if normReason == "" {
+					return false
+				}
+				if elided {
+					if !sameWrappedPrefix(screenReason, normReason) {
+						return false
+					}
+				} else if !sameWrappedText(screenReason, normReason) {
+					return false
+				}
+			}
+			return true
+		}
+		if elided {
+			matchedAny := false
+			if screenReason != "" {
+				if normReason == "" || !sameWrappedPrefix(screenReason, normReason) {
+					return false
+				}
+				matchedAny = true
+			}
+			for _, opt := range m.Options {
+				if codexDontAskStartRe.MatchString(opt.Label) {
+					if span := extractCodexOptionBacktickSpan(opt); span != "" {
+						if !sameWrappedPrefix(span, normCmd) {
+							return false
+						}
+						matchedAny = true
+					}
+				}
+			}
+			return matchedAny
+		}
+		return false
+	}
+
+	if call.Name == "request_user_input" {
+		qm := codexQuestionSubjRe.FindStringSubmatch(subject)
+		if qm == nil {
+			return false
+		}
+		if len(call.Questions) == 0 {
+			return true
+		}
+		idx, err1 := strconv.Atoi(qm[1])
+		total, err2 := strconv.Atoi(qm[2])
+		if err1 != nil || err2 != nil || idx < 1 || idx > len(call.Questions) || total != len(call.Questions) {
+			return false
+		}
+		lines := strings.Split(subject, "\n")
+		qStart := -1
+		for i, l := range lines {
+			if codexQuestionSubjRe.MatchString(l) {
+				qStart = i + 1
+				break
+			}
+		}
+		if qStart < 0 || qStart >= len(lines) {
+			return false
+		}
+		screenQ := strings.TrimSpace(strings.Join(lines[qStart:], "\n"))
+		wantQ := strings.TrimSpace(normalizeCodexMultilineForMatch(call.Questions[idx-1]))
+		return screenQ != "" && wantQ != "" && sameWrappedText(screenQ, wantQ)
+	}
+
+	if isCodexPatchToolName(call.Name) {
+		return isEdits && !isQuestion
+	}
+
+	// Other tool calls (e.g. MCP): never bind to an exec command prompt, edits
+	// prompt, or request_user_input prompt.
+	if isQuestion || isEdits {
+		return false
+	}
+	if screenCmd, _, _ := extractCodexSubjectParts(subject); screenCmd != "" {
+		return false
+	}
+	if call.Name == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(subject), strings.ToLower(call.Name))
+}

@@ -21,7 +21,9 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices } = await import(`data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`)
+const { choices, codexAsk, codexMenu, codexQuestionKey, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
+  `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
+)
 
 const cases = JSON.parse(readFileSync(join(parityDir, 'cases.json'), 'utf8'))
 assert.ok(cases.length >= 6, `expected >= 6 shared parity cases, got ${cases.length}`)
@@ -35,12 +37,212 @@ for (const tc of cases) {
     `${tc.name}: frontend option count ${got.length} != backend expected ${tc.labels.length} (${JSON.stringify(got)})`,
   )
   for (let i = 0; i < tc.labels.length; i++) {
-    const raw = (got[i].rawLabel ?? got[i].label).split('\t')[0].replace(/\s+/g, ' ').trim()
+    const base = (got[i].rawLabel ?? got[i].label).split('\t')[0]
+    const raw = tc.agent === 'codex' ? base.trim() : base.replace(/\s+/g, ' ').trim()
     assert.equal(raw, tc.labels[i], `${tc.name}: option[${i}] rawLabel mismatch`)
     assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must navigate via arrow+enter`)
   }
   // Verify the selected option has keys = ['enter'] (0 arrow steps).
   assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  if (tc.agent === 'codex') {
+    const cm = codexMenu(screen)
+    assert.equal(cm.scrolled, !!tc.scrolled, `${tc.name}: codexMenu.scrolled mismatch`)
+  }
+  if (tc.prompt_differs_from) {
+    const other = readFileSync(join(parityDir, tc.prompt_differs_from), 'utf8')
+    assert.equal(
+      menuPromptSame(screen, other, tc.agent),
+      false,
+      `${tc.name}: TS menuPromptSame(${tc.file}, ${tc.prompt_differs_from}) must be false`,
+    )
+  }
+}
+
+// Verify Codex cross-width prompt identity, wrapped 40-col codexAsk, commandClipped, and log refinement.
+{
+  const wideCJK = readFileSync(join(parityDir, '../codex-width/0.177.4-142x40-exec-cjk-visible.txt'), 'utf8')
+  const narrowCJK = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-cjk-visible.txt'), 'utf8')
+  const narrowPath = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-long-path-visible.txt'), 'utf8')
+  const veryLong40 = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-very-long-visible.txt'), 'utf8')
+  assert.equal(menuPromptSame(wideCJK, narrowCJK, 'codex'), true, 'TS menuPromptSame must match same Codex prompt across widths')
+  assert.equal(menuPromptSame(wideCJK, narrowPath, 'codex'), false, 'TS menuPromptSame must reject different Codex commands')
+  const cx40 = codexAsk(narrowCJK)
+  assert.ok(cx40 && cx40.kind === 'run', 'codexAsk must parse 40-col wrapped Would you like to run header')
+  assert.equal(cx40.question, 'Would you like to run the following command?')
+  const cxLong = codexAsk(veryLong40)
+  assert.ok(cxLong && cxLong.kind === 'run' && cxLong.scrolled && cxLong.commandClipped, 'codexAsk must mark elided 40x40 very-long as scrolled + commandClipped')
+  assert.equal(
+    refineCodexChoiceLabel(
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/ backup` (p)",
+      'mkdir -p /home/alice/backup && cp .env /home/alice/backup/env.bak',
+      "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/\nbackup` (p)",
+    ),
+    "Yes, and don't ask again for commands that start with `mkdir -p /home/alice/backup` (p)",
+  )
+  assert.equal(
+    refineCodexChoiceLabel(
+      "Yes, and don't ask again for commands that start with `touch /home/alice/ proj…",
+      'touch /home/alice/projects/file.txt',
+      "Yes, and don't ask again for commands that start with `touch /home/alice/\nproj…",
+    ),
+    "Yes, and don't ask again for commands that start with `touch /home/alice/proj…",
+  )
+
+  // Review 2 regression checks (Findings 2, 3, 4, 6, 8, 9):
+  const mkCodex = (body, opt1, opt2) =>
+    `${body}\n› 1. ${opt1}\n  2. ${opt2}\n  Press enter to confirm or esc to cancel`
+  const cmdHead = '  Would you like to run the following command?\n\n  Environment: local\n\n  $ '
+
+  // Finding 2: heredoc containing "write file report" must not be mistaken for header.
+  assert.equal(
+    menuPromptSame(
+      mkCodex(`${cmdHead}cat <<'EOF'\n  content A\n  write file report\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      mkCodex(`${cmdHead}cat <<'EOF'\n  content B\n  write file report\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      'codex',
+    ),
+    false,
+    'TS menuPromptSame must not mistake command body line for Codex header',
+  )
+
+  // Finding 3: alpha\nbeta vs alpha  beta and swapped "release candidate" vs "releasecandidate".
+  assert.equal(
+    menuPromptSame(
+      mkCodex(`${cmdHead}python3 - <<'PY'\n  print('''alpha\n  beta''')\n  PY`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      mkCodex(`${cmdHead}python3 - <<'PY'\n  print('''alpha  beta''')\n  PY`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)'),
+      'codex',
+    ),
+    false,
+    'TS menuPromptSame must distinguish alpha\\nbeta from alpha  beta',
+  )
+  const qA = ['Questions 1/1', 'Which directory?', '› 1. release candidate', '  2. releasecandidate', '  3. None of the above', '  tab to add notes | enter to submit answer'].join('\n')
+  const qB = ['Questions 1/1', 'Which directory?', '› 1. releasecandidate', '  2. release candidate', '  3. None of the above', '  tab to add notes | enter to submit answer'].join('\n')
+  assert.equal(menuPromptSame(qA, qB, 'codex'), false, 'TS menuPromptSame must distinguish swapped whitespace options')
+  assert.notEqual(codexQuestionKey(qA), codexQuestionKey(qB), 'TS codexQuestionKey must distinguish swapped whitespace options')
+
+  // Finding 4: lagging log must not rewrite single-line spacing or rawLabel, and tabs at wrap points are rejected.
+  const fullShort = readFileSync(join(parityDir, '../codex-width/0.177.4-142x40-exec-short-visible.txt'), 'utf8')
+  const shortOpts = choices(fullShort, 'codex')
+  for (const staleCmd of ['touch out .txt', 'touch\tout.txt']) {
+    const refined = refineCodexChoices(shortOpts, staleCmd)
+    assert.equal(refined[1].label, shortOpts[1].label, `stale cmd ${JSON.stringify(staleCmd)} must not rewrite single-line label`)
+    assert.equal(refined[1].rawLabel, shortOpts[1].rawLabel, `stale cmd ${JSON.stringify(staleCmd)} must not rewrite rawLabel`)
+  }
+  const wrappedOpt = [
+    {
+      key: '2',
+      label: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
+      rawLabel: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa bbb` (p)",
+      wrappedLabel: "Yes, and don't ask again for commands that start with `curl https://example.com/aaa\nbbb` (p)",
+      keys: ['down', 'enter'],
+    },
+  ]
+  const refinedWrap = refineCodexChoices(wrappedOpt, 'curl https://example.com/aaabbb')
+  assert.equal(
+    refinedWrap[0].label,
+    "Yes, and don't ask again for commands that start with `curl https://example.com/aaabbb` (p)",
+    'refineCodexChoices updates display label at wrap point',
+  )
+  assert.equal(
+    refinedWrap[0].rawLabel,
+    wrappedOpt[0].rawLabel,
+    'refineCodexChoices must keep rawLabel as the screen-derived submission target',
+  )
+
+  // Finding 6: partial Codex menu marks only truncated options as truncated.
+  const justify60 = readFileSync(join(parityDir, '../codex-width/0.177.4-60x14-exec-justify-visible.txt'), 'utf8')
+  const justify60Menu = codexMenu(justify60)
+  assert.equal(justify60Menu.scrolled, true, '60x14-exec-justify must be partial/scrolled')
+  assert.equal(!!justify60Menu.out[1].truncated, false, '60x14-exec-justify opt2 is completely visible and not truncated')
+  const short40 = readFileSync(join(parityDir, '../codex-width/0.177.4-40x14-exec-short-visible.txt'), 'utf8')
+  const short40Menu = codexMenu(short40)
+  assert.equal(short40Menu.scrolled, true, '40x14-exec-short must be partial/scrolled')
+  assert.equal(!!short40Menu.out[1].truncated, true, '40x14-exec-short opt2 is cut and must be marked truncated')
+
+  // Finding 8: ZWJ emoji width parity.
+  assert.equal(textCols('👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻 abcdefghij'), 21, 'textCols(5x ZWJ + ascii) must be 21')
+  assert.equal(textCols('👨‍👩‍👧‍👦👍🏽☀️🇨🇳'), 8, 'textCols(emoji clusters) must be 8')
+
+  // Review 3 regression checks (Findings 4, 5, 6):
+  // Finding 4: codexQuestionKey must not collapse internal spaces ("release candidate" vs "release  candidate").
+  const qSpaceA = ['Questions 1/1', 'Which release?', '› 1. release candidate', '  2. release  candidate', '  tab to add notes | enter to submit answer'].join('\n')
+  const qSpaceB = ['Questions 1/1', 'Which release?', '  1. release  candidate', '› 2. release candidate', '  tab to add notes | enter to submit answer'].join('\n')
+  assert.notEqual(
+    codexQuestionKey(qSpaceA),
+    codexQuestionKey(qSpaceB),
+    'TS codexQuestionKey must distinguish single-space vs double-space options',
+  )
+
+  // Review 4 regression 1: codexQuestionKey must stay stable when the same
+  // question rewraps (e.g. "Archive to the staging directory" wrapping onto a
+  // second line), while still keeping non-wrap double spaces distinct.
+  const qWrapWide = [
+    'Questions 1/1',
+    'Which destination?',
+    '› 1. Archive to the staging directory',
+    '  2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const qWrapNarrow = [
+    'Questions 1/1',
+    'Which destination?',
+    '  1. Archive to the staging',
+    '     directory',
+    '› 2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  assert.equal(
+    codexQuestionKey(qWrapWide),
+    codexQuestionKey(qWrapNarrow),
+    'TS codexQuestionKey must remain equal when the same option label rewraps across lines',
+  )
+  const qWrapDblWide = [
+    'Questions 1/1',
+    'Which destination?',
+    '› 1. Archive  to the staging directory',
+    '  2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const qWrapDblNarrow = [
+    'Questions 1/1',
+    'Which destination?',
+    '  1. Archive  to the staging',
+    '     directory',
+    '› 2. None of the above',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  assert.equal(
+    codexQuestionKey(qWrapDblWide),
+    codexQuestionKey(qWrapDblNarrow),
+    'TS codexQuestionKey must match across rewrap while preserving in-line double space',
+  )
+  assert.notEqual(
+    codexQuestionKey(qWrapNarrow),
+    codexQuestionKey(qWrapDblNarrow),
+    'TS codexQuestionKey must still distinguish non-wrap double space when wrapped elsewhere',
+  )
+
+  // Finding 5: heredoc blank lines and leading indentation inside command body.
+  const hdNoBlank = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n  beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdBlank = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n\n  beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdIndent2 = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n    beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdIndent1 = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n   beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdFixture = readFileSync(join(parityDir, 'codex-heredoc-blank-indent.txt'), 'utf8')
+  const hdWrappedSame =
+    "  Would you like to run the following\n  command?\n\n  Environment: local\n\n  $ cat <<'EOF'\n  alpha\n\n    beta\n  EOF\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to\n  cancel"
+  assert.equal(menuPromptSame(hdBlank, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish heredoc blank line')
+  assert.equal(menuPromptSame(hdIndent2, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 2-space heredoc indentation')
+  assert.equal(menuPromptSame(hdIndent1, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 1-space heredoc indentation')
+  assert.equal(menuPromptSame(hdFixture, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish shared blank+indent fixture')
+  assert.equal(menuPromptSame(hdFixture, hdWrappedSame, 'codex'), true, 'TS menuPromptSame must match same blank+indent heredoc across wrap')
+
+  // Finding 6: literal double spaces inside backtick prefix must be preserved in display and rawLabel.
+  const dblSpaceScreen = readFileSync(join(parityDir, 'codex-backtick-double-space.txt'), 'utf8')
+  const dblSpaceOpts = choices(dblSpaceScreen, 'codex')
+  const wantDblLabel = "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)"
+  assert.equal(dblSpaceOpts[1].label, wantDblLabel, 'TS choices must preserve double space inside backtick prefix')
+  assert.equal(dblSpaceOpts[1].rawLabel, wantDblLabel, 'TS choices rawLabel must preserve double space inside backtick prefix')
+  const dblRefined = refineCodexChoices(dblSpaceOpts, "printf '%s' 'a  b'")
+  assert.equal(dblRefined[1].label, wantDblLabel, 'TS refineCodexChoices must keep double space inside backtick prefix')
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.
@@ -61,6 +263,8 @@ const replySrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'ReplyDia
 const askCardSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askCard.tsx'), 'utf8')
 const i18nSrc = readFileSync(join(repoRoot, 'web', 'src', 'i18n.ts'), 'utf8')
 assert.match(replySrc, /choice\?: string/, 'ReplyDialog must include optional choice in reply payload')
+assert.match(replySrc, /pending\.id === screen\.instance_id/, 'InlineReply must gate Codex log refinement on matching call_id')
+assert.match(replySrc, /\|\| !!o\.truncated/, 'ReplyDialog/InlineReply must disable truncated option buttons')
 assert.match(replySrc, /e\.code === 'menu_unreadable'/, 'ReplyDialog must handle 409 menu_unreadable')
 assert.equal(
   (replySrc.match(/\{changed === 'menu' \|\| changed === 'unreadable' \? \(/g) ?? []).length,

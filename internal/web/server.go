@@ -88,6 +88,7 @@ type Server struct {
 	countdowns               screenCountdowns   // remembered countdown prompt digests for host-side replycd gate
 	lookCountdowns           screenCountdowns   // remembered live panel-screen countdown digests for lookcd / herdr panel gate
 	semScreens               semScreenStore     // remembered semantic prompt + tool_use instance per screen digest
+	codexScreens             codexScreenStore   // remembered Codex prompt screens per digest for resize-tolerant reply verification
 	permHooks                permHookStore      // pending & recently resolved structured permission requests
 	codexPerms               codexPermWatcher   // active Corral-known Codex threads synced to corrald
 	ocBridgeNudge            openCodeBridgeNudger
