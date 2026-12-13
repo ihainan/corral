@@ -82,7 +82,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
 		switch cxMatch.Status {
 		case convo.InstanceOK:
-			if cxMatch.CallID != "" {
+			if cxMatch.CallID != "" && convo.CodexPendingCallMatchesScreen(cxMatch, string(shown)) {
 				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
 				resp["instance_id"] = cxMatch.CallID
 				resp["instance_status"] = cxMatch.Status

@@ -299,5 +299,26 @@
       "甲乙丙丁戊己",
       "取消"
     ]
+  },
+  {
+    "name": "codex-heredoc-blank-indent",
+    "agent": "codex",
+    "file": "codex-heredoc-blank-indent.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "codex-backtick-double-space",
+    "agent": "codex",
+    "file": "codex-backtick-double-space.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
   }
 ]

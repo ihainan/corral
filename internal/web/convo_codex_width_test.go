@@ -363,3 +363,233 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexReview3Bindings(t *testing.T) {
+	wideBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-142x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowBytes, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "codex-width", "0.177.4-40x40-exec-short-visible.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callA := `{"timestamp":"2026-12-13T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_A","arguments":"{\"cmd\":\"touch out.txt\",\"workdir\":\"/home/alice/cxsweep1/work\"}"}}`
+	outA := `{"timestamp":"2026-12-13T01:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_A","output":"canceled"}}`
+	callB := `{"timestamp":"2026-12-13T01:00:10Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_B","arguments":"{\"cmd\":\"touch out.txt\",\"workdir\":\"/home/alice/cxsweep0/work\"}"}}`
+	callBDiffCmd := `{"timestamp":"2026-12-13T01:00:10Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_B_diff","arguments":"{\"cmd\":\"rm -rf out.txt\",\"workdir\":\"/home/alice/cxsweep0/work\"}"}}`
+	callC := `{"timestamp":"2026-12-13T01:00:12Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_C","arguments":"{\"cmd\":\"echo still-pending\",\"workdir\":\"/home/alice/cxsweep0/work\"}"}}`
+	turnAborted := `{"timestamp":"2026-12-13T01:00:08Z","type":"event_msg","payload":{"type":"turn_aborted"}}`
+
+	var logMu sync.Mutex
+	var logHookFn func() ([]byte, bool)
+	codexInstanceLogMu.Lock()
+	prevHook := codexInstanceLogHook
+	codexInstanceLogHook = func(_ context.Context, _ *term.Session, _, _ string) ([]byte, bool) {
+		logMu.Lock()
+		fn := logHookFn
+		logMu.Unlock()
+		if fn == nil {
+			return nil, false
+		}
+		return fn()
+	}
+	codexInstanceLogMu.Unlock()
+	t.Cleanup(func() {
+		codexInstanceLogMu.Lock()
+		codexInstanceLogHook = prevHook
+		codexInstanceLogMu.Unlock()
+	})
+
+	setLogFn := func(fn func() ([]byte, bool)) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logHookFn = fn
+	}
+	setLog := func(data string, ok bool) {
+		setLogFn(func() ([]byte, bool) {
+			if !ok {
+				return nil, false
+			}
+			return []byte(data), true
+		})
+	}
+
+	// Finding 1a: screen shows `touch out.txt`, log has pending call_B with a
+	// different command (`rm -rf out.txt`) -> screen read must attach NO id.
+	t.Run("finding1_mismatched_command_attaches_no_id", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(callBDiffCmd+"\n", true)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "screen read with mismatched log command")
+		if inst, _ := r.json()["instance_id"].(string); inst != "" {
+			t.Fatalf("screen read attached mismatched instance_id %q, want empty", inst)
+		}
+		digA, _ := r.json()["digest"].(string)
+
+		// Switching to 40-col screen without id must refuse (strict digest only).
+		hd.setScreen(string(narrowBytes))
+		rRep := admin.do("POST", base+"reply", map[string]any{
+			"digest": digA,
+			"keys":   []string{"enter"},
+			"choice": "Yes, proceed (y)",
+		})
+		mustStatus(t, rRep, 409, "resized reply without bound id must fail closed")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent %d keys, want 0", got)
+		}
+	})
+
+	// Finding 1b (reviewer's exact race sequence): herdr captures call_A at 142
+	// cols, then log read sees call_B in another workdir as pane switches to
+	// 40-col B. Gateway must NOT pair A's screenshot with B's instance_id.
+	t.Run("finding1_screen_switches_before_log_read_attaches_no_id", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLogFn(func() ([]byte, bool) {
+			// By the time log sees call_B, the terminal pane has transitioned to 40-col B.
+			hd.setScreen(string(narrowBytes))
+			return []byte(callA + "\n" + outA + "\n" + callB + "\n"), true
+		})
+
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "racing screen read")
+		digA, _ := r.json()["digest"].(string)
+		inst, _ := r.json()["instance_id"].(string)
+		if inst != "" {
+			t.Fatalf("racing screen read bound old screen A to new call %q, want empty instance_id", inst)
+		}
+
+		// Clicking Yes, proceed on the old card must be refused and send 0 keys to B.
+		rOld := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": inst,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rOld, 409, "old card must not approve call_B")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("sent %d keys to call_B, want 0", got)
+		}
+	})
+
+	// Finding 2 (reviewer's exact sequence): load call_A cleanly, submit
+	// Yes, proceed; after initial log verification passes and BEFORE the final
+	// screen re-read, replace call_A with call_B (same command in another
+	// workdir — tested at both same width and 40 cols). Must refuse with 409
+	// instance_changed and send 0 keys.
+	for _, tc := range []struct {
+		name        string
+		finalScreen string
+	}{
+		{name: "same_width", finalScreen: string(wideBytes)},
+		{name: "narrow_40", finalScreen: string(narrowBytes)},
+	} {
+		t.Run("finding2_final_reread_rechecks_call_id_"+tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			hd := newFakeHerdr(t)
+			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+			hd.setScreen(string(wideBytes))
+			base, _ := herdrReplyEnv(t, h, admin, hd)
+
+			setLog(callA+"\n", true)
+			r := admin.do("GET", base+"screen", nil)
+			mustStatus(t, r, 200, "load call_A card")
+			digA, _ := r.json()["digest"].(string)
+			instA, _ := r.json()["instance_id"].(string)
+			if instA != "call_A" {
+				t.Fatalf("instance_id = %q, want call_A", instA)
+			}
+
+			var logReads int
+			setLogFn(func() ([]byte, bool) {
+				logReads++
+				if logReads == 1 {
+					// Initial verification inside POST /reply sees call_A still pending,
+					// then immediately swaps screen to B before the final re-read.
+					hd.setScreen(tc.finalScreen)
+					return []byte(callA + "\n"), true
+				}
+				// Final re-read right before pressing Enter sees call_A replaced by call_B.
+				return []byte(callA + "\n" + outA + "\n" + callB + "\n"), true
+			})
+
+			rRep := admin.do("POST", base+"reply", map[string]any{
+				"digest":      digA,
+				"instance_id": instA,
+				"keys":        []string{"enter"},
+				"choice":      "Yes, proceed (y)",
+			})
+			mustStatus(t, rRep, 409, "swapped call before final re-read must refuse")
+			if code, _ := rRep.json()["error"].(string); code != "instance_changed" {
+				t.Fatalf("error code = %q, want instance_changed (body=%v)", code, rRep.json())
+			}
+			if got := len(hd.typed()); got != 0 {
+				t.Fatalf("sent %d keys to call_B, want 0", got)
+			}
+		})
+	}
+
+	// Finding 3 (reviewer's exact sequence): load call_A, then log has
+	// turn_aborted + pending call_B (same command, same screen bytes as A) +
+	// pending call_C. VerifyCodexCallPending returns InstanceAmbiguous on a
+	// readable log; reply carrying instance_id MUST refuse (never fall back to
+	// exact digest matching).
+	t.Run("finding3_readable_log_ambiguous_refused", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.setScreen(string(wideBytes))
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+
+		setLog(callA+"\n", true)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "load call_A")
+		digA, _ := r.json()["digest"].(string)
+		instA, _ := r.json()["instance_id"].(string)
+		if instA != "call_A" {
+			t.Fatalf("instance_id = %q, want call_A", instA)
+		}
+
+		// Readable log now has turn_aborted + call_B + call_C (ambiguous), while
+		// screen bytes stay identical to A.
+		setLog(callA+"\n"+turnAborted+"\n"+callB+"\n"+callC+"\n", true)
+		rAmb := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": instA,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rAmb, 409, "ambiguous readable log with instance_id must refuse")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("ambiguous log reply sent %d keys, want 0", got)
+		}
+
+		// Readable log with InstanceNotFound (turn_aborted, no pending calls)
+		// must also refuse when reply carried instance_id.
+		setLog(callA+"\n"+turnAborted+"\n", true)
+		rNF := admin.do("POST", base+"reply", map[string]any{
+			"digest":      digA,
+			"instance_id": instA,
+			"keys":        []string{"enter"},
+			"choice":      "Yes, proceed (y)",
+		})
+		mustStatus(t, rNF, 409, "not_found readable log with instance_id must refuse")
+		if got := len(hd.typed()); got != 0 {
+			t.Fatalf("not_found log reply sent %d keys, want 0", got)
+		}
+	})
+}

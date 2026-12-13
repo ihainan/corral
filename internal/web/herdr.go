@@ -2212,10 +2212,20 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, cxLog)
 		switch cxMatch.Status {
 		case convo.InstanceOK:
-			if cxMatch.CallID != "" {
-				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cxMatch.CallID)
-				resp["instance_id"] = cxMatch.CallID
-				resp["instance_status"] = cxMatch.Status
+			if cxMatch.CallID != "" && convo.CodexPendingCallMatchesScreen(cxMatch, full) {
+				// Confirm the live screen did not change while reading the log
+				// so a stale screenshot is never paired with a newer call_id.
+				screenStillSame := false
+				if vc, derr := herdr.Dial(ctx, sess.Client(), s.herdrSocks.get(sess.ID)); derr == nil {
+					_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, false)
+					_ = vc.Close()
+					screenStillSame = verr == nil && afterDigest == digest
+				}
+				if screenStillSame {
+					s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cxMatch.CallID)
+					resp["instance_id"] = cxMatch.CallID
+					resp["instance_status"] = cxMatch.Status
+				}
 			}
 		case convo.InstanceNotFound:
 			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
@@ -2771,10 +2781,11 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	}
 	liveCodexCallID := ""
 	codexStateHash := ""
+	codexLogPath := ""
 	if agentKind == "codex" {
 		codexStateHash = codexDedupStateHash(fullShown, keys, text)
-		cxLog := s.codexLogPathForHerdrPane(ctx, sess, socket, pane)
-		cxMatch := s.verifyCodexLiveCall(ctx, sess, pane, cxLog, reqInstID)
+		codexLogPath = s.codexLogPathForHerdrPane(ctx, sess, socket, pane)
+		cxMatch := s.verifyCodexLiveCall(ctx, sess, pane, codexLogPath, reqInstID)
 		switch cxMatch.Status {
 		case convo.InstanceAnswered:
 			if reqInstID != "" {
@@ -2794,13 +2805,25 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
 				return
 			}
-			liveCodexCallID = cxMatch.CallID
-			if liveCodexCallID != "" {
-				screen["instance_id"] = liveCodexCallID
-			}
-		default:
-			if reqInstID != "" && cxMatch.Status != convo.InstanceLogUnreadable {
+			if convo.CodexPendingCallMatchesScreen(cxMatch, fullShown) {
+				liveCodexCallID = cxMatch.CallID
+				if liveCodexCallID != "" {
+					screen["instance_id"] = liveCodexCallID
+				}
+			} else if reqInstID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+				return
+			}
+		case convo.InstanceLogUnreadable:
+			// Unreadable or absent log: fall back strictly to exact digest matching.
+		default:
+			// Readable log returned InstanceAmbiguous or InstanceNotFound:
+			// never fall back to digest matching when the reply carried an instance_id.
+			if reqInstID != "" {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+				return
 			}
 		}
 	}
@@ -3315,13 +3338,28 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	}
 	roundBeforePress := s.paneRound(sess.ID, pane)
 	errHerdrAlertGone := errors.New("herdr alert gone")
+	errCodexFinalInstanceChanged := errors.New("codex final instance changed")
 	// verifyFinalHerdrInstance re-verifies the bound notification state (via
-	// still, which checks alert currency and herdr snapshot state_change_seq)
-	// and re-verifies the initially-bound Claude process + pending instance on
-	// the final live screen right before sending Enter, digit, text, or Space.
+	// still, which checks alert currency and herdr snapshot state_change_seq),
+	// the bound Codex rollout call_id + screen command, and the initially-bound
+	// Claude process + pending instance on the final live screen right before
+	// sending Enter, digit, text, or Space.
 	verifyFinalHerdrInstance := func(pctx context.Context, reReader *herdr.Client, afterFull string) error {
 		if still != nil && !still(pctx, reReader, afterFull) {
 			return errHerdrAlertGone
+		}
+		if agentKind == "codex" {
+			wantCodexID := reqInstID
+			if wantCodexID == "" {
+				wantCodexID = liveCodexCallID
+			}
+			if wantCodexID != "" {
+				cxFinal := s.verifyCodexLiveCall(pctx, sess, pane, codexLogPath, wantCodexID)
+				if cxFinal.Status != convo.InstanceOK || cxFinal.CallID != wantCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, afterFull) {
+					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), wantCodexID)
+					return errCodexFinalInstanceChanged
+				}
+			}
 		}
 		// Every final submit re-locates the foreground Claude process and
 		// re-checks the pending instance: a screen-only check would let the
@@ -3367,6 +3405,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
+		if errors.Is(finalErr, errCodexFinalInstanceChanged) {
+			writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", map[string]any{
+				"text":   shown,
+				"digest": shownDigest,
+				"cut":    shownCut,
+			})
 			return
 		}
 		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {
@@ -3503,6 +3549,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 				return
 			}
+			if errors.Is(err, errCodexFinalInstanceChanged) {
+				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", map[string]any{
+					"text":   shown,
+					"digest": shownDigest,
+					"cut":    shownCut,
+				})
+				return
+			}
 			if errors.Is(err, errClaudeFinalVerifyFailed) {
 				writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 					status: http.StatusConflict,
@@ -3568,6 +3622,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 			return
 		}
+		if errors.Is(err, errCodexFinalInstanceChanged) {
+			writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", map[string]any{
+				"text":   shown,
+				"digest": shownDigest,
+				"cut":    shownCut,
+			})
+			return
+		}
 		if errors.Is(err, errClaudeFinalVerifyFailed) {
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 				status: http.StatusConflict,
@@ -3592,7 +3654,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 			return
 		}
-	} else if keysHasSpace(keys) && (verifiedClaude.required || still != nil) {
+	} else if keysHasSpace(keys) && (verifiedClaude.required || still != nil || (agentKind == "codex" && (reqInstID != "" || liveCodexCallID != ""))) {
 		refStage = "before_key"
 		// Re-read the live screen right before sending Space (e.g. toggling a
 		// Claude AskUserQuestion multi-select checkbox) and re-verify the
@@ -3625,6 +3687,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		reReader.Close()
 		if errors.Is(finalErr, errHerdrAlertGone) {
 			writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
+			return
+		}
+		if errors.Is(finalErr, errCodexFinalInstanceChanged) {
+			writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", map[string]any{
+				"text":   shown,
+				"digest": shownDigest,
+				"cut":    shownCut,
+			})
 			return
 		}
 		if errors.Is(finalErr, errClaudeFinalVerifyFailed) {

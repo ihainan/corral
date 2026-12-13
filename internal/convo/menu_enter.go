@@ -136,6 +136,46 @@ func normMenuText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// normCodexMenuText collapses runs of whitespace outside backtick spans (e.g.
+// column-padding spaces between a plan option label and its description) while
+// preserving exact spacing inside backtick spans (closed or truncated) so
+// command prefixes like `printf '%s' 'a  b'` keep their literal spaces.
+func normCodexMenuText(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.ContainsRune(s, '`') {
+		return normMenuText(s)
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	inBacktick := false
+	inSpace := false
+	for _, r := range s {
+		if r == '`' {
+			if inSpace && out.Len() > 0 {
+				out.WriteByte(' ')
+				inSpace = false
+			}
+			inBacktick = !inBacktick
+			out.WriteRune(r)
+			continue
+		}
+		if inBacktick {
+			out.WriteRune(r)
+			continue
+		}
+		if unicode.IsSpace(r) {
+			inSpace = true
+			continue
+		}
+		if inSpace && out.Len() > 0 {
+			out.WriteByte(' ')
+		}
+		inSpace = false
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
 func isPathTokenByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
 		b == '_' || b == '-' || b == '.' || b == '/'
@@ -415,6 +455,7 @@ var (
 	codexDontAskStartRe  = regexp.MustCompile(`(?i)^yes,?\s+and\s+don['’]t\s+ask\s+again\b`)
 	codexNoTellStartRe   = regexp.MustCompile(`(?i)^no,?\s+and\s+tell\s+codex\b`)
 	codexEscEndRe        = regexp.MustCompile(`(?i)\(esc\)$`)
+	codexElideLineRe     = regexp.MustCompile(`(?i)^\s*\[…\s+\d+\s+lines?\]\s+\^a\s+view\s+all\s*$`)
 )
 
 func codexOptionTruncated(label string, hasOpt1Shortcut bool) bool {
@@ -846,6 +887,22 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 	return lines[bound:top]
 }
 
+func leadingSpaceCount(s string) int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func stripUpToSpaces(s string, n int) string {
+	i := 0
+	for i < len(s) && i < n && s[i] == ' ' {
+		i++
+	}
+	return s[i:]
+}
+
 func menuSubjectFromLines(lines []string) string {
 	if len(lines) == 0 {
 		return ""
@@ -856,15 +913,49 @@ func menuSubjectFromLines(lines []string) string {
 	}
 	rawLines := strings.Split(joined, "\n")
 	out := make([]string, 0, len(rawLines))
+	inCmdBody := false
+	cmdMargin := 0
+	pendingBlanks := 0
 	for _, l := range rawLines {
 		trimmed := strings.TrimSpace(l)
+		if inCmdBody {
+			if codexElideLineRe.MatchString(trimmed) {
+				inCmdBody = false
+				pendingBlanks = 0
+				out = append(out, trimmed)
+				continue
+			}
+			if trimmed == "" {
+				pendingBlanks++
+				continue
+			}
+			if IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+				continue
+			}
+			for pendingBlanks > 0 {
+				out = append(out, "")
+				pendingBlanks--
+			}
+			clean := stripBoxBorders(l)
+			clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
+			clean = strings.TrimRight(stripUpToSpaces(clean, cmdMargin), " \t")
+			out = append(out, clean)
+			continue
+		}
 		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
 			continue
 		}
 		clean := stripBoxBorders(l)
 		clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
 		if t := strings.TrimSpace(clean); t != "" {
-			out = append(out, t)
+			if strings.HasPrefix(t, "$ ") {
+				inCmdBody = true
+				cmdMargin = leadingSpaceCount(clean)
+				pendingBlanks = 0
+				out = append(out, strings.TrimRight(stripUpToSpaces(clean, cmdMargin), " \t"))
+			} else {
+				out = append(out, t)
+			}
 		}
 	}
 	return strings.Join(out, "\n")
@@ -1588,7 +1679,12 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				prevCols = part.rawCols
 			}
 		}
-		text := normMenuText(joined)
+		var text string
+		if codex {
+			text = normCodexMenuText(joined)
+		} else {
+			text = normMenuText(joined)
+		}
 		wrapped := strings.Join(wrappedLines, "\n")
 		more = nil
 		sel := m[1] != ""
@@ -2448,12 +2544,12 @@ func ResolveMenuEnterTarget(agent, screen string, keys []string, wantChoice stri
 		}
 		return target, nil
 	}
-	if strings.TrimSpace(wantChoice) != "" && !MenuChoiceMatchesTarget(wantChoice, target) {
+	if strings.TrimSpace(wantChoice) != "" {
 		if isCodex {
 			if !sameWrappedChoice(wantChoice, m.Options[idx], true) {
 				return "", ErrMenuUnreadable
 			}
-		} else if !digitChoiceMatchesOptionInList(wantChoice, idx, digitMatchOptsFromMenu(m)) {
+		} else if !MenuChoiceMatchesTarget(wantChoice, target) && !digitChoiceMatchesOptionInList(wantChoice, idx, digitMatchOptsFromMenu(m)) {
 			return "", ErrMenuUnreadable
 		}
 	}
@@ -2497,11 +2593,28 @@ func stripMenuWhitespace(s string) string {
 	}, s)
 }
 
+// isSoftWrapNewline reports whether s[idx] is a '\n' that could have been
+// introduced by terminal soft-wrapping (not a blank line '\n\n' and not
+// followed by leading indentation on the next line).
+func isSoftWrapNewline(s string, idx int) bool {
+	if idx <= 0 || idx >= len(s)-1 || s[idx] != '\n' {
+		return false
+	}
+	if s[idx-1] == '\n' || s[idx+1] == '\n' {
+		return false
+	}
+	if s[idx+1] == ' ' || s[idx+1] == '\t' {
+		return false
+	}
+	return true
+}
+
 // sameWrappedText reports whether two multi-line texts (prompt subjects or
 // wrapped option labels) represent the same text up to terminal line-wrap
-// differences: a '\n' in one string may match '\n', a single ASCII space ' ',
-// or "" (mid-word/CJK soft-wrap) in the other. Whitespace inside a single line
-// (multiple spaces, tabs, or spaces with no wrap break) must match exactly.
+// differences: a soft-wrap '\n' in one string may match a single ASCII space
+// ' ' or "" (mid-word/CJK soft-wrap) in the other. Blank lines, leading
+// indentation, and whitespace inside a single line (multiple spaces, tabs, or
+// spaces with no wrap break) must match strictly.
 func sameWrappedText(a, b string) bool {
 	if a == b {
 		return true
@@ -2535,18 +2648,83 @@ func sameWrappedText(a, b string) bool {
 			continue
 		}
 		visited[p] = struct{}{}
+		if i < len(a) && j < len(b) && a[i] == '\n' && b[j] == '\n' {
+			// Both sides have a line break here; match directly so "\n beta"
+			// cannot match "\nbeta" by skipping one newline and consuming a
+			// space with the other.
+			stack = append(stack, pair{i + 1, j + 1})
+			continue
+		}
 		if i < len(a) && j < len(b) && a[i] == b[j] {
 			stack = append(stack, pair{i + 1, j + 1})
 		}
-		if i < len(a) && a[i] == '\n' {
+		if isSoftWrapNewline(a, i) {
 			stack = append(stack, pair{i + 1, j})
 			if j < len(b) && b[j] == ' ' {
 				stack = append(stack, pair{i + 1, j + 1})
 			}
 		}
-		if j < len(b) && b[j] == '\n' {
+		if isSoftWrapNewline(b, j) {
 			stack = append(stack, pair{i, j + 1})
 			if i < len(a) && a[i] == ' ' {
+				stack = append(stack, pair{i + 1, j + 1})
+			}
+		}
+	}
+	return false
+}
+
+// sameWrappedPrefix reports whether prefix matches a prefix of full up to
+// terminal soft-wrap differences (same rules as sameWrappedText).
+func sameWrappedPrefix(prefix, full string) bool {
+	if prefix == "" || full == "" {
+		return false
+	}
+	if strings.HasPrefix(full, prefix) {
+		return true
+	}
+	type pair struct{ i, j int }
+	const maxStates = 20000
+	visited := make(map[pair]struct{}, 64)
+	stack := []pair{{0, 0}}
+	for len(stack) > 0 {
+		if len(visited) >= maxStates {
+			return false
+		}
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		i, j := cur.i, cur.j
+		for i < len(prefix) && j < len(full) && prefix[i] != '\n' && full[j] != '\n' {
+			if prefix[i] != full[j] {
+				break
+			}
+			i++
+			j++
+		}
+		if i == len(prefix) {
+			return true
+		}
+		p := pair{i, j}
+		if _, seen := visited[p]; seen {
+			continue
+		}
+		visited[p] = struct{}{}
+		if i < len(prefix) && j < len(full) && prefix[i] == '\n' && full[j] == '\n' {
+			stack = append(stack, pair{i + 1, j + 1})
+			continue
+		}
+		if i < len(prefix) && j < len(full) && prefix[i] == full[j] {
+			stack = append(stack, pair{i + 1, j + 1})
+		}
+		if isSoftWrapNewline(prefix, i) {
+			stack = append(stack, pair{i + 1, j})
+			if j < len(full) && full[j] == ' ' {
+				stack = append(stack, pair{i + 1, j + 1})
+			}
+		}
+		if isSoftWrapNewline(full, j) {
+			stack = append(stack, pair{i, j + 1})
+			if i < len(prefix) && prefix[i] == ' ' {
 				stack = append(stack, pair{i + 1, j + 1})
 			}
 		}
@@ -3201,7 +3379,7 @@ func PressMenuDigitFor(
 	}
 	if ag == "codex" {
 		liveOpt := liveMenu.Options[matchedIdx]
-		matched := MenuTargetMatches(liveOpt.Target, wantTarget) || sameWrappedTarget(wantTarget, liveOpt)
+		matched := liveOpt.Target == wantTarget || sameWrappedTarget(wantTarget, liveOpt)
 		if !matched {
 			for _, io := range initMenu.Options {
 				if io.Number == liveOpt.Number && io.Target == wantTarget && sameWrappedText(optionWrappedLabel(io), optionWrappedLabel(liveOpt)) {
@@ -3432,19 +3610,21 @@ func PressMenuEnterFor(
 			}
 			sel := liveOpt.Target
 			ag := strings.ToLower(strings.TrimSpace(agent))
-			if !MenuTargetMatches(sel, wantTarget) {
-				if ag == "codex" {
-					if sameWrappedTarget(wantTarget, liveOpt) {
-						return wantTarget, nil
-					}
-					if initMenu != nil {
-						for _, io := range initMenu.Options {
-							if io.Number == liveOpt.Number && io.Target == wantTarget && sameWrappedText(optionWrappedLabel(io), optionWrappedLabel(liveOpt)) {
-								return wantTarget, nil
-							}
+			if ag == "codex" {
+				if sel == wantTarget || sameWrappedTarget(wantTarget, liveOpt) {
+					return wantTarget, nil
+				}
+				if initMenu != nil {
+					for _, io := range initMenu.Options {
+						if io.Number == liveOpt.Number && io.Target == wantTarget && sameWrappedText(optionWrappedLabel(io), optionWrappedLabel(liveOpt)) {
+							return wantTarget, nil
 						}
 					}
-				} else if ag == "agy" && digitTargetMatchesLiveOption(wantTarget, liveMenu, liveMenu.Selected) {
+				}
+				return "", ErrMenuChanged
+			}
+			if !MenuTargetMatches(sel, wantTarget) {
+				if ag == "agy" && digitTargetMatchesLiveOption(wantTarget, liveMenu, liveMenu.Selected) {
 					return wantTarget, nil
 				}
 			}

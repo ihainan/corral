@@ -962,7 +962,37 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     more = []
     top = i
     const selected = !!m[1]
-    const fullLabel = label.replace(/\s+/g, ' ').trim()
+    const normCodexLabel = (s: string) => {
+      const trimmed = s.trim()
+      if (!trimmed.includes('`')) return trimmed.replace(/\s+/g, ' ')
+      let out = ''
+      let inTick = false
+      let inSpace = false
+      for (const ch of trimmed) {
+        if (ch === '`') {
+          if (inSpace && out) {
+            out += ' '
+            inSpace = false
+          }
+          inTick = !inTick
+          out += ch
+          continue
+        }
+        if (inTick) {
+          out += ch
+          continue
+        }
+        if (/\s/.test(ch)) {
+          inSpace = true
+          continue
+        }
+        if (inSpace && out) out += ' '
+        inSpace = false
+        out += ch
+      }
+      return out
+    }
+    const fullLabel = codex ? normCodexLabel(label) : label.replace(/\s+/g, ' ').trim()
     rows.unshift({ key: m[2], label: clipped(fullLabel), rawLabel: fullLabel, wrappedLabel: wrappedLines.join('\n'), ...(desc ? { desc } : {}), selected })
     if (selected) marked++
   }
@@ -2156,14 +2186,24 @@ export function codexQuestionKey(text: string): string | null {
     a.index,
     a.total,
     m.out.length,
-    ...m.out.map((o) => `${o.key}:${o.rawLabel ?? o.label}`),
+    ...m.out.map((o) => `${o.key}:${o.wrappedLabel ?? o.rawLabel ?? o.label}`),
   ].join('\n')
 }
 
-// sameWrappedText mirrors internal/convo/menu_enter.go: a '\n' in one multi-line
-// text may match '\n', '', or a single ASCII space ' ' in the other, while
-// spaces not at a line break (multiple spaces, tabs, or spaces with no wrap
-// break) must match strictly.
+// isSoftWrapNewline mirrors internal/convo/menu_enter.go: a '\n' that could
+// have been introduced by terminal soft-wrapping (not part of a blank line
+// '\n\n' and not followed by leading indentation on the next line).
+function isSoftWrapNewline(s: string, idx: number): boolean {
+  if (idx <= 0 || idx >= s.length - 1 || s[idx] !== '\n') return false
+  if (s[idx - 1] === '\n' || s[idx + 1] === '\n') return false
+  if (s[idx + 1] === ' ' || s[idx + 1] === '\t') return false
+  return true
+}
+
+// sameWrappedText mirrors internal/convo/menu_enter.go: a soft-wrap '\n' in
+// one multi-line text may match '' or a single ASCII space ' ' in the other,
+// while blank lines, leading indentation, and in-line whitespace must match
+// strictly.
 function sameWrappedText(a: string, b: string): boolean {
   if (a === b) return true
   if (!a || !b) return false
@@ -2182,14 +2222,18 @@ function sameWrappedText(a: string, b: string): boolean {
     const key = i * stride + j
     if (visited.has(key)) continue
     visited.add(key)
+    if (i < a.length && j < b.length && a[i] === '\n' && b[j] === '\n') {
+      stack.push([i + 1, j + 1])
+      continue
+    }
     if (i < a.length && j < b.length && a[i] === b[j]) stack.push([i + 1, j + 1])
-    if (i < a.length && a[i] === '\n') {
+    if (isSoftWrapNewline(a, i)) {
       stack.push([i + 1, j])
       if (j < b.length && b[j] === ' ') {
         stack.push([i + 1, j + 1])
       }
     }
-    if (j < b.length && b[j] === '\n') {
+    if (isSoftWrapNewline(b, j)) {
       stack.push([i, j + 1])
       if (i < a.length && a[i] === ' ') {
         stack.push([i + 1, j + 1])
@@ -2261,15 +2305,60 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       }
       if (!bodyAbove) start = topHeader
     }
-    return lines
-      .slice(start, end)
-      .filter((l) => {
-        const t = l.trim()
-        return t && !isDecorativeLine(l)
-      })
-      .map((l) => stripBoxLine(l))
-      .filter(Boolean)
-      .join('\n')
+    const stripBoxSides = (l: string): string => {
+      const m = /^\s*[│|](.*)[│|]\s*$/.exec(l)
+      return m ? m[1] : l
+    }
+    const leadingSpaces = (s: string): number => {
+      let n = 0
+      while (n < s.length && s[n] === ' ') n++
+      return n
+    }
+    const stripUpToSpaces = (s: string, n: number): string => {
+      let k = 0
+      while (k < s.length && k < n && s[k] === ' ') k++
+      return s.slice(k)
+    }
+    const out: string[] = []
+    let inCmdBody = false
+    let cmdMargin = 0
+    let pendingBlanks = 0
+    for (const l of lines.slice(start, end)) {
+      const t = l.trim()
+      if (inCmdBody) {
+        if (codexElideRe.test(t)) {
+          inCmdBody = false
+          pendingBlanks = 0
+          out.push(t)
+          continue
+        }
+        if (!t) {
+          pendingBlanks++
+          continue
+        }
+        if (isDecorativeLine(l)) continue
+        while (pendingBlanks > 0) {
+          out.push('')
+          pendingBlanks--
+        }
+        const raw = stripBoxSides(l)
+        out.push(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''))
+        continue
+      }
+      if (!t || isDecorativeLine(l)) continue
+      const raw = stripBoxSides(l)
+      const clean = stripBoxLine(l)
+      if (!clean) continue
+      if (clean.startsWith('$ ')) {
+        inCmdBody = true
+        cmdMargin = leadingSpaces(raw)
+        pendingBlanks = 0
+        out.push(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''))
+      } else {
+        out.push(clean)
+      }
+    }
+    return out.join('\n')
   }
   let bound = 0
   let seenContent = false

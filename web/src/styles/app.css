@@ -1341,7 +1341,7 @@ details.adv > .form { margin-top: 16px; }
   font: 600 12px/1 var(--font-mono); color: var(--fg-2);
 }
 .reply-what { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 2px; }
-.reply-label { font-weight: 500; line-height: var(--lh-ui); overflow-wrap: anywhere; }
+.reply-label { font-weight: 500; line-height: var(--lh-ui); overflow-wrap: anywhere; white-space: pre-wrap; }
 .reply-desc { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-3); overflow-wrap: anywhere; }
 .reply-keys { display: flex; flex-wrap: wrap; gap: 4px; margin-top: -4px; }
 .reply-keys .btn { height: 28px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); }

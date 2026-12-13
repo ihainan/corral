@@ -37,7 +37,8 @@ for (const tc of cases) {
     `${tc.name}: frontend option count ${got.length} != backend expected ${tc.labels.length} (${JSON.stringify(got)})`,
   )
   for (let i = 0; i < tc.labels.length; i++) {
-    const raw = (got[i].rawLabel ?? got[i].label).split('\t')[0].replace(/\s+/g, ' ').trim()
+    const base = (got[i].rawLabel ?? got[i].label).split('\t')[0]
+    const raw = tc.agent === 'codex' ? base.trim() : base.replace(/\s+/g, ' ').trim()
     assert.equal(raw, tc.labels[i], `${tc.name}: option[${i}] rawLabel mismatch`)
     assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must navigate via arrow+enter`)
   }
@@ -152,6 +153,39 @@ for (const tc of cases) {
   // Finding 8: ZWJ emoji width parity.
   assert.equal(textCols('👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻 abcdefghij'), 21, 'textCols(5x ZWJ + ascii) must be 21')
   assert.equal(textCols('👨‍👩‍👧‍👦👍🏽☀️🇨🇳'), 8, 'textCols(emoji clusters) must be 8')
+
+  // Review 3 regression checks (Findings 4, 5, 6):
+  // Finding 4: codexQuestionKey must not collapse internal spaces ("release candidate" vs "release  candidate").
+  const qSpaceA = ['Questions 1/1', 'Which release?', '› 1. release candidate', '  2. release  candidate', '  tab to add notes | enter to submit answer'].join('\n')
+  const qSpaceB = ['Questions 1/1', 'Which release?', '  1. release  candidate', '› 2. release candidate', '  tab to add notes | enter to submit answer'].join('\n')
+  assert.notEqual(
+    codexQuestionKey(qSpaceA),
+    codexQuestionKey(qSpaceB),
+    'TS codexQuestionKey must distinguish single-space vs double-space options',
+  )
+
+  // Finding 5: heredoc blank lines and leading indentation inside command body.
+  const hdNoBlank = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n  beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdBlank = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n\n  beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdIndent2 = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n    beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdIndent1 = mkCodex(`${cmdHead}cat <<'EOF'\n  alpha\n   beta\n  EOF`, 'Yes, proceed (y)', 'No, and tell Codex what to do differently (esc)')
+  const hdFixture = readFileSync(join(parityDir, 'codex-heredoc-blank-indent.txt'), 'utf8')
+  const hdWrappedSame =
+    "  Would you like to run the following\n  command?\n\n  Environment: local\n\n  $ cat <<'EOF'\n  alpha\n\n    beta\n  EOF\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to\n  cancel"
+  assert.equal(menuPromptSame(hdBlank, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish heredoc blank line')
+  assert.equal(menuPromptSame(hdIndent2, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 2-space heredoc indentation')
+  assert.equal(menuPromptSame(hdIndent1, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 1-space heredoc indentation')
+  assert.equal(menuPromptSame(hdFixture, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish shared blank+indent fixture')
+  assert.equal(menuPromptSame(hdFixture, hdWrappedSame, 'codex'), true, 'TS menuPromptSame must match same blank+indent heredoc across wrap')
+
+  // Finding 6: literal double spaces inside backtick prefix must be preserved in display and rawLabel.
+  const dblSpaceScreen = readFileSync(join(parityDir, 'codex-backtick-double-space.txt'), 'utf8')
+  const dblSpaceOpts = choices(dblSpaceScreen, 'codex')
+  const wantDblLabel = "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)"
+  assert.equal(dblSpaceOpts[1].label, wantDblLabel, 'TS choices must preserve double space inside backtick prefix')
+  assert.equal(dblSpaceOpts[1].rawLabel, wantDblLabel, 'TS choices rawLabel must preserve double space inside backtick prefix')
+  const dblRefined = refineCodexChoices(dblSpaceOpts, "printf '%s' 'a  b'")
+  assert.equal(dblRefined[1].label, wantDblLabel, 'TS refineCodexChoices must keep double space inside backtick prefix')
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.

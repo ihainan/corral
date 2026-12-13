@@ -628,3 +628,151 @@ func TestCodexReview2Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexReview3Regressions(t *testing.T) {
+	menu := func(body, opt1, opt2 string) string {
+		return body + "\n\n› 1. " + opt1 + "\n  2. " + opt2 + "\n\n  Press enter to confirm or esc to cancel"
+	}
+	const cmdHead = "  Would you like to run the following command?\n\n  Environment: local\n\n  $ "
+
+	// Finding 5: blank lines and leading indentation inside a command body must
+	// be preserved in menu prompt comparison; only soft-wrap points are tolerated.
+	t.Run("finding5_heredoc_blank_lines_and_indent", func(t *testing.T) {
+		noBlank := menu(cmdHead+"cat <<'EOF'\n  alpha\n  beta\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		withBlank := menu(cmdHead+"cat <<'EOF'\n  alpha\n\n  beta\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		withIndent2 := menu(cmdHead+"cat <<'EOF'\n  alpha\n    beta\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		withIndent1 := menu(cmdHead+"cat <<'EOF'\n  alpha\n   beta\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
+		fixtureBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "codex-heredoc-blank-indent.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixtureScreen := string(fixtureBytes)
+
+		if MenuPromptSameFor("codex", withBlank, noBlank) {
+			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with blank line against heredoc without blank line")
+		}
+		if MenuPromptSameFor("codex", withIndent2, noBlank) {
+			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with 2-space indented beta against unindented beta")
+		}
+		if MenuPromptSameFor("codex", withIndent1, noBlank) {
+			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with 1-space indented beta against unindented beta")
+		}
+		if MenuPromptSameFor("codex", fixtureScreen, noBlank) {
+			t.Fatalf("MenuPromptSameFor must NOT equate shared fixture (blank line + indent) against unindented heredoc")
+		}
+		// Positive: same heredoc with blank line + indent wrapped at narrower width must still match.
+		wrappedSame := "  Would you like to run the following\n  command?\n\n  Environment: local\n\n  $ cat <<'EOF'\n  alpha\n\n    beta\n  EOF\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to\n  cancel"
+		if !MenuPromptSameFor("codex", fixtureScreen, wrappedSame) {
+			t.Fatalf("MenuPromptSameFor must match same heredoc (keeping blank line + indent) across width wrap")
+		}
+	})
+
+	// Finding 6: literal double spaces inside permanent-allow backticks must be
+	// preserved by the parser and enforced strictly when resolving a submitted choice.
+	t.Run("finding6_backtick_literal_spaces", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "codex-backtick-double-space.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		screen := string(raw)
+		const exactLabel = "Yes, and don't ask again for commands that start with `printf '%s' 'a  b'` (p)"
+		const collapsedLabel = "Yes, and don't ask again for commands that start with `printf '%s' 'a b'` (p)"
+
+		m, ok := ParseChoiceMenuFor("codex", screen)
+		if !ok || len(m.Options) != 3 {
+			t.Fatalf("ParseChoiceMenuFor = (%v, %+v), want 3 options", ok, m)
+		}
+		if m.Options[1].Label != exactLabel {
+			t.Fatalf("option[1].Label = %q, want %q", m.Options[1].Label, exactLabel)
+		}
+		if _, err := ResolveMenuEnterTarget("codex", screen, []string{"down", "enter"}, collapsedLabel); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuEnterTarget accepted single-space collapsed label %q: err=%v, want ErrMenuUnreadable", collapsedLabel, err)
+		}
+		if _, err := ResolveMenuDigitTarget("codex", screen, []string{"2"}, collapsedLabel); !errors.Is(err, ErrMenuUnreadable) {
+			t.Fatalf("ResolveMenuDigitTarget accepted single-space collapsed label %q: err=%v, want ErrMenuUnreadable", collapsedLabel, err)
+		}
+		if got, err := ResolveMenuEnterTarget("codex", screen, []string{"down", "enter"}, exactLabel); err != nil || got != "2. "+exactLabel {
+			t.Fatalf("ResolveMenuEnterTarget(exact) = (%q, %v), want (%q, nil)", got, err, "2. "+exactLabel)
+		}
+		if got, err := ResolveMenuDigitTarget("codex", screen, []string{"2"}, exactLabel); err != nil || got != "2. "+exactLabel {
+			t.Fatalf("ResolveMenuDigitTarget(exact) = (%q, %v), want (%q, nil)", got, err, "2. "+exactLabel)
+		}
+	})
+
+	// Finding 1 (convo unit): CodexPendingCallMatchesScreen must match all 120
+	// real Codex width fixtures against their own input.json and reject
+	// mismatched commands, non-tool prompts, and mismatched question prompts.
+	t.Run("finding1_pending_call_matches_screen_all_fixtures", func(t *testing.T) {
+		dir := filepath.Join("testdata", "codex-width")
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched := 0
+		for _, e := range ents {
+			if !strings.HasSuffix(e.Name(), "-visible.txt") {
+				continue
+			}
+			tag := strings.TrimSuffix(e.Name(), "-visible.txt")
+			visBytes, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			inBytes, err := os.ReadFile(filepath.Join(dir, tag+"-input.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var in codexWidthInput
+			if err := json.Unmarshal(inBytes, &in); err != nil {
+				t.Fatal(err)
+			}
+			args := in.Case.Turn[0].Args
+			cmd, _ := args["cmd"].(string)
+			just, _ := args["justification"].(string)
+			ownCall := CodexInstanceMatch{
+				Status:        InstanceOK,
+				CallID:        "call_own",
+				Name:          "exec_command",
+				Cmd:           clean(cmd),
+				Justification: clean(just),
+			}
+			if !CodexPendingCallMatchesScreen(ownCall, string(visBytes)) {
+				t.Fatalf("%s: CodexPendingCallMatchesScreen(ownCall) = false, want true", tag)
+			}
+			wrongCall := CodexInstanceMatch{
+				Status:        InstanceOK,
+				CallID:        "call_wrong",
+				Name:          "exec_command",
+				Cmd:           "rm -rf /definitely-not-this-command",
+				Justification: "different reason",
+			}
+			if CodexPendingCallMatchesScreen(wrongCall, string(visBytes)) {
+				t.Fatalf("%s: CodexPendingCallMatchesScreen(wrongCall) = true, want false", tag)
+			}
+			matched++
+		}
+		if matched != 120 {
+			t.Fatalf("checked %d fixtures, want 120", matched)
+		}
+
+		// Non-tool prompts (e.g. Implement this plan?, Trust this folder?) must
+		// never bind to a pending tool call.
+		planScreen := "  Plan body\n\n  Implement this plan?\n\n› 1. Yes, implement this plan\n  2. No, stay in Plan mode\n\n  Press enter to confirm or esc to go back"
+		anyExec := CodexInstanceMatch{Status: InstanceOK, CallID: "call_1", Name: "exec_command", Cmd: "touch out.txt"}
+		if CodexPendingCallMatchesScreen(anyExec, planScreen) {
+			t.Fatal("Implement this plan? must not match a pending exec_command")
+		}
+		qScreen := "Questions 1/1\nWhich release?\n› 1. release candidate\n  2. release  candidate\n  tab to add notes | enter to submit answer"
+		if CodexPendingCallMatchesScreen(anyExec, qScreen) {
+			t.Fatal("Questions 1/1 must not match a pending exec_command")
+		}
+		qMatch := CodexInstanceMatch{Status: InstanceOK, CallID: "call_q", Name: "request_user_input", Questions: []string{"Which release?"}}
+		if !CodexPendingCallMatchesScreen(qMatch, qScreen) {
+			t.Fatal("Questions 1/1 must match matching request_user_input")
+		}
+		qWrong := CodexInstanceMatch{Status: InstanceOK, CallID: "call_q2", Name: "request_user_input", Questions: []string{"Different question?"}}
+		if CodexPendingCallMatchesScreen(qWrong, qScreen) {
+			t.Fatal("Questions 1/1 must not match request_user_input with different question")
+		}
+	})
+}
