@@ -733,6 +733,7 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 
 func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := &term.Session{ID: "sess-design-b", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
 	host := &store.Host{ID: 1, Name: "devbox"}
 	rs := newSeenRounds(nil, nil)
@@ -1211,6 +1212,7 @@ func TestRound5Item1_CodexUncertainBindingDoesNotSuppressDone(t *testing.T) {
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
@@ -1387,6 +1389,7 @@ c.commit()
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	stDv := h.srv.convos.get(sess.ID + "\x00w1:p1")
@@ -1477,6 +1480,7 @@ func TestRound5Item2_StartupSuppressionStructuredCardsOnlyAndNeverOverridesUserT
 
 func TestRound5Item3_StaleInterruptProbeDiscardedOnNewRound(t *testing.T) {
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := &term.Session{ID: "sess-r5-item3", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
 	host := &store.Host{ID: 1, Name: "devbox"}
 	rs := newSeenRounds(nil, nil)
@@ -1705,6 +1709,7 @@ func TestRound6_Review5CachedFreshDoesNotSwallowFirstCompletion(t *testing.T) {
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	host := &store.Host{ID: 1, Name: "devbox"}
@@ -1826,6 +1831,7 @@ func TestRound6_Review5UnknownRoundConversationReadDoesNotPolluteNewRound(t *tes
 	t.Cleanup(func() { _ = client.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	admin := h.admin()
 	resv, err := h.terms.Reserve(1)
 	if err != nil {
@@ -2001,6 +2007,7 @@ c.commit()
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	host := &store.Host{ID: 1, Name: "devbox"}
@@ -2281,6 +2288,7 @@ func TestRound7Item4_DevinConversationNoneDoesNotPromoteCachedCancel(t *testing.
 	t.Cleanup(func() { _ = client.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	admin := h.admin()
 	resv, err := h.terms.Reserve(1)
 	if err != nil {
@@ -2364,6 +2372,7 @@ func TestRound7Item6_CodexTruncated64KiBTailMarksInterruptIncomplete(t *testing.
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	rs := newSeenRounds(nil, nil)
@@ -2425,6 +2434,7 @@ c.commit()
 	t.Cleanup(func() { _ = sshClient.Close() })
 
 	h := newHarness(t)
+	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
 	sess.Persistence = "herdr"
 	rs := newSeenRounds(nil, nil)

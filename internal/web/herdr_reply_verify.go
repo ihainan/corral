@@ -1082,11 +1082,6 @@ type herdrScreenClaudeInfo struct {
 	toolInput json.RawMessage
 }
 
-func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) (string, convo.InstanceStatus) {
-	info := s.resolveHerdrScreenClaudeInfo(ctx, sess, socket, pane, hp, sem)
-	return info.instID, info.status
-}
-
 func (s *Server) resolveHerdrScreenClaudeInfo(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) herdrScreenClaudeInfo {
 	if s == nil || sess == nil || sem == nil || sem.TopClipped {
 		return herdrScreenClaudeInfo{}

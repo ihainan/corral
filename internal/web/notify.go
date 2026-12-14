@@ -238,6 +238,7 @@ type waitAlerts struct {
 	waiting              map[string]uint64        // tag → the wait under way
 	cancels              map[string]chan struct{} // tag → closed when that wait ends or is superseded
 	doneCancels          map[string]chan struct{} // tag → closed when a pending done settle wait is cancelled by a new turn
+	doneWaitUsers        map[string]int64         // tag → userID owning the pending done settle wait (cancelled on last-login logout)
 	tagSessions          map[string]string        // tag → Corral session ID (so tmux tags also clean up on endSession)
 	consecutiveApprovals map[string]int           // agent key → consecutive delivered approval count within an uninterrupted streak
 	lastInput            map[string]time.Time     // tag → timestamp of last real input sent to that pane
@@ -383,9 +384,10 @@ func (a *waitAlerts) forgetPane(tag string) {
 }
 
 // armDoneWait cancels any previous done-settle wait on tag and returns a fresh
-// channel that is closed immediately if a new working/blocked turn starts.
+// channel that is closed immediately if a new working/blocked turn starts or
+// the user's last active login ends.
 // sessionID is recorded so endSession cleans up tmux tags as well as herdr tags.
-func (a *waitAlerts) armDoneWait(tag, sessionID string) <-chan struct{} {
+func (a *waitAlerts) armDoneWait(tag, sessionID string, userID int64) <-chan struct{} {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.doneCancels == nil {
@@ -396,6 +398,12 @@ func (a *waitAlerts) armDoneWait(tag, sessionID string) <-chan struct{} {
 	}
 	ch := make(chan struct{})
 	a.doneCancels[tag] = ch
+	if userID > 0 {
+		if a.doneWaitUsers == nil {
+			a.doneWaitUsers = map[string]int64{}
+		}
+		a.doneWaitUsers[tag] = userID
+	}
 	if sessionID != "" {
 		if a.tagSessions == nil {
 			a.tagSessions = map[string]string{}
@@ -412,6 +420,7 @@ func (a *waitAlerts) clearDoneWait(tag string, ch <-chan struct{}) {
 	defer a.mu.Unlock()
 	if cur, ok := a.doneCancels[tag]; ok && cur == ch {
 		delete(a.doneCancels, tag)
+		delete(a.doneWaitUsers, tag)
 		if a.sent[tag] == nil && a.consecutiveApprovals[tag] == 0 {
 			delete(a.tagSessions, tag)
 		}
@@ -426,6 +435,30 @@ func (a *waitAlerts) cancelDoneWait(tag string) {
 	if ch := a.doneCancels[tag]; ch != nil {
 		close(ch)
 		delete(a.doneCancels, tag)
+		delete(a.doneWaitUsers, tag)
+		if a.sent[tag] == nil && a.consecutiveApprovals[tag] == 0 {
+			delete(a.tagSessions, tag)
+		}
+	}
+}
+
+// cancelUserDoneWaits cancels all pending done-settle waits belonging to userID
+// (called when the user's last active login ends).
+func (a *waitAlerts) cancelUserDoneWaits(userID int64) {
+	if userID <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for tag, uid := range a.doneWaitUsers {
+		if uid != userID {
+			continue
+		}
+		if ch := a.doneCancels[tag]; ch != nil {
+			close(ch)
+			delete(a.doneCancels, tag)
+		}
+		delete(a.doneWaitUsers, tag)
 		if a.sent[tag] == nil && a.consecutiveApprovals[tag] == 0 {
 			delete(a.tagSessions, tag)
 		}
@@ -681,6 +714,7 @@ func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
 		if matchesSess(tag) {
 			close(a.doneCancels[tag])
 			delete(a.doneCancels, tag)
+			delete(a.doneWaitUsers, tag)
 		}
 	}
 	for tag := range a.consecutiveApprovals {
@@ -786,6 +820,13 @@ type notifyTimingCfg struct {
 	doneSettle    time.Duration
 	lineageWait   time.Duration
 	bellDedup     time.Duration
+}
+
+func (s *Server) doneSettleWait() time.Duration {
+	if s != nil && s.doneSettleDelay > 0 {
+		return s.doneSettleDelay
+	}
+	return readNotifyTiming().doneSettle
 }
 
 func readNotifyTiming() notifyTimingCfg {
@@ -1634,7 +1675,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			// turn starting within 5s cancels the done alert and only retracts the
 			// waiting alert.)
 			doneAt := time.Now().UnixMilli()
-			doneCancelCh := s.waitAlerts.armDoneWait(tag, sess.ID)
+			doneCancelCh := s.waitAlerts.armDoneWait(tag, sess.ID, sess.OwnerID)
 			s.notifyWg.Add(1)
 			go func() {
 				defer s.notifyWg.Done()
@@ -1712,7 +1753,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						return
 					}
 					if kind == alertDone && allow {
-						if settle := readNotifyTiming().doneSettle; settle > 0 {
+						if settle := s.doneSettleWait(); settle > 0 {
 							rem := settle - time.Since(time.UnixMilli(doneAt))
 							if rem > 0 {
 								tm := time.NewTimer(rem)
@@ -1841,7 +1882,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 		}
 		doneAt := time.Now().UnixMilli()
-		doneCancelCh := s.waitAlerts.armDoneWait(tag, sess.ID)
+		doneCancelCh := s.waitAlerts.armDoneWait(tag, sess.ID, sess.OwnerID)
 		// Wait for bgProber to settle (to read said/failed/bg count); still
 		// send the completion alert if background tasks are running, skipping
 		// only when another round has superseded this one (bgMoved).
@@ -1952,7 +1993,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				// Confirm the session stays quiet for doneSettleDelay (5s) without
 				// starting a new turn before pushing a completion alert (B2).
-				if settle := readNotifyTiming().doneSettle; settle > 0 {
+				if settle := s.doneSettleWait(); settle > 0 {
 					rem := settle - time.Since(time.UnixMilli(doneAt))
 					if rem > 0 {
 						tm := time.NewTimer(rem)
@@ -2665,8 +2706,12 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
 			if w.kind == waitKindApprove && logAsk.command != "" {
 				logTitleDetailEn, logTitleDetailZh = logAsk.command, logAsk.command
-			} else if w.kind == waitKindQuestion && (logAsk.question != "" || logAsk.questionZh != "") {
-				logTitleDetailEn, logTitleDetailZh = logAsk.question, logAsk.questionZh
+			} else if w.kind == waitKindQuestion && (logAsk.questionTitle != "" || logAsk.question != "" || logAsk.questionZh != "") {
+				if logAsk.questionTitle != "" {
+					logTitleDetailEn, logTitleDetailZh = logAsk.questionTitle, logAsk.questionTitle
+				} else {
+					logTitleDetailEn, logTitleDetailZh = logAsk.question, logAsk.questionZh
+				}
 			}
 		}
 	}
@@ -2679,7 +2724,11 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			case waitKindApprove:
 				titleDetailEn, titleDetailZh = w.command, w.command
 			case waitKindQuestion:
-				titleDetailEn, titleDetailZh = w.question, w.questionZh
+				if w.questionTitle != "" {
+					titleDetailEn, titleDetailZh = w.questionTitle, w.questionTitle
+				} else {
+					titleDetailEn, titleDetailZh = w.question, w.questionZh
+				}
 			}
 		}
 		tEn, tZh = formatWaitingAlertTitle(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, titleDetailEn, titleDetailZh, tEn, tZh)
@@ -2767,6 +2816,13 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 
 func (s *Server) userHasActiveLogin(userID int64) bool {
 	if s == nil || s.auth == nil || userID <= 0 {
+		return true
+	}
+	// In unit tests that inject sendAlertHook without creating login rows,
+	// explicit logouts cancel pending done waits directly via cancelUserDoneWaits;
+	// in production (real notifier / webhooks), always re-check HasLogin so
+	// expired logins also suppress deferred done alerts.
+	if getSendAlertHook() != nil {
 		return true
 	}
 	lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)

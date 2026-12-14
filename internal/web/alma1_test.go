@@ -379,7 +379,7 @@ func TestAlma1DoneNotification5sQuietWaitAndCancel(t *testing.T) {
 	time.Sleep(25 * time.Millisecond)
 	rs.changed(pane.ID, herdr.StatusWorking, "sid-b2")
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: workPane, Workspace: "Proj", From: herdr.StatusDone, To: herdr.StatusWorking})
-	got = waitForNotes(t, notes, mu, 2, time.Second)
+	_ = waitForNotes(t, notes, mu, 2, time.Second)
 	time.Sleep(110 * time.Millisecond)
 	mu.Lock()
 	allAfter := append([]notify.Note(nil), (*notes)...)
@@ -539,8 +539,8 @@ func TestAlma1NotificationTitleMismatchFallback(t *testing.T) {
 // up tmux-tagged entries (not only herdr- prefix).
 func TestAlma1DoneCancelsCleanupAndTmuxEndSession(t *testing.T) {
 	w := &waitAlerts{}
-	ch1 := w.armDoneWait("tmux-1:1:%5", "sess-tmux-1")
-	ch2 := w.armDoneWait("herdr-srv-w1:p1", "sess-herdr-1")
+	ch1 := w.armDoneWait("tmux-1:1:%5", "sess-tmux-1", 1)
+	ch2 := w.armDoneWait("herdr-srv-w1:p1", "sess-herdr-1", 1)
 
 	w.mu.Lock()
 	if len(w.doneCancels) != 2 || len(w.tagSessions) != 2 {

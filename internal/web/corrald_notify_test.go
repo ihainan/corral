@@ -1647,6 +1647,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	}
 
 	// blocked->done with bgRunning then bg.setBack replay delivers "Done".
+	env.h.srv.doneSettleDelay = 20 * time.Millisecond
 	notifyTimingMu.Lock()
 	waitScreenDelay = time.Millisecond
 	notifyTimingMu.Unlock()

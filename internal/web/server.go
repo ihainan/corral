@@ -110,6 +110,7 @@ type Server struct {
 	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
 	rec                      *recState                                                                 // recordings being made, and their pruning
 	notifier                 *notify.Notifier                                                          // nil disables push
+	doneSettleDelay          time.Duration                                                             // quiet settle delay before sending turn-done notifications (0 uses default 5s)
 	fwd                      *forwarder
 	code                     codeServers
 	vis                      visibility

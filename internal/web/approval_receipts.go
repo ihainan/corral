@@ -10,7 +10,6 @@ import (
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/notify"
-	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -49,8 +48,6 @@ type screenReceiptConfirmReq struct {
 	choiceLabel   string
 	actorID       int64
 	actorUsername string
-	actorIP       string
-	actorUA       string
 	readAsAgy     bool
 	readAsOCAnsi  bool
 	isHerdr       bool
@@ -500,12 +497,8 @@ func (s *Server) readScreenForReceiptConfirm(ctx context.Context, req screenRece
 		}
 		sample.screenText = full
 	} else {
-		res, err := sshx.Exec(ctx, req.sess.Client(), convoScreenJoinedForSession(req.sess, req.pane, req.socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+		shown, _, err := s.execConvoScreenJoined(ctx, req.sess, req.pane, req.socket, nil)
 		if err != nil {
-			return sample, false
-		}
-		shown, _, ok := screenJoined(res.Out)
-		if !ok {
 			return sample, false
 		}
 		sample.screenText = string(shown)

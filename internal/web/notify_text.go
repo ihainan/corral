@@ -783,12 +783,13 @@ func (k waitKind) alertKind() alertKind {
 }
 
 type waitAsk struct {
-	kind       waitKind
-	question   string       // raw unclipped English question
-	questionZh string       // raw unclipped Chinese question
-	command    string       // raw unclipped command line(s) for command approvals
-	menu       []waitChoice // choices when asking with a numbered menu
-	complete   bool         // the box's full prompt fits verbatim (unmasked & unclipped) in the alert: buttons may answer it
+	kind          waitKind
+	question      string       // raw unclipped English question (may include option/question count for body)
+	questionZh    string       // raw unclipped Chinese question (may include option/question count for body)
+	questionTitle string       // concise raw question text for notification titles (without option/question count suffix)
+	command       string       // raw unclipped command line(s) for command approvals
+	menu          []waitChoice // choices when asking with a numbered menu
+	complete      bool         // the box's full prompt fits verbatim (unmasked & unclipped) in the alert: buttons may answer it
 }
 
 // reasonFor returns the raw, unmasked, unclipped reason lines for this wait.
@@ -1757,9 +1758,10 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 					zh = fmt.Sprintf("%s（%d 个选项）", q, nOpts)
 				}
 				return waitAsk{
-					kind:       waitKindQuestion,
-					question:   en,
-					questionZh: zh,
+					kind:          waitKindQuestion,
+					question:      en,
+					questionZh:    zh,
+					questionTitle: q,
 				}, true
 			case "ExitPlanMode":
 				return waitAsk{

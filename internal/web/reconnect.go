@@ -207,6 +207,7 @@ func (s *Server) cancelReconnects(owner, host int64) {
 // and returns the waiting entries so callers can fail them after releasing any
 // outer login-revocation lock.
 func (s *Server) detachReconnectsNoLogin(owner int64) []*reconnectEntry {
+	s.waitAlerts.cancelUserDoneWaits(owner)
 	rm := &s.reconnects
 	var pending []*reconnectEntry
 	rm.mu.Lock()
