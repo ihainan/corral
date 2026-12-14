@@ -159,14 +159,24 @@ func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pan
 	if !convoUUID.MatchString(sid) || round <= 0 {
 		return turnOutcome{round: round}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
+	ctx, cancel := context.WithTimeout(context.Background(), bgWait)
 	defer cancel()
-	out, err := sshx.Output(ctx, sess.Client(), bgTailCommand([]string{sid}, bgTail), bgTail+256)
-	if err != nil {
-		return turnOutcome{round: round}
+	var r bgRecord
+	var ok bool
+	for _, tail := range []int{bgTail, bgFar} {
+		out, err := sshx.Output(ctx, sess.Client(), bgTailCommand([]string{sid}, tail), tail+256)
+		if err != nil {
+			return turnOutcome{round: round}
+		}
+		got := parseBgTails(out)
+		r, ok = got[sid]
+		if !ok || r.readErr {
+			return turnOutcome{round: round}
+		}
+		if r.uuid != "" {
+			break
+		}
 	}
-	got := parseBgTails(out)
-	r, ok := got[sid]
 	if !ok || r.readErr || r.uuid == "" {
 		return turnOutcome{round: round}
 	}
