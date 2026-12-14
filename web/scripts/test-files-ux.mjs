@@ -730,7 +730,9 @@ async function runBrowserTests(bin) {
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
       return r.result.value
     }
-    const waitFor = async (expr, label, timeoutMs = 10000) => {
+    // Upper bound only (returns as soon as expr is truthy); page loads on a loaded
+    // machine (load ~28) took over 10 s and failed otherwise-passing runs.
+    const waitFor = async (expr, label, timeoutMs = 30000) => {
       const end = Date.now() + timeoutMs
       while (Date.now() < end) {
         if (await evalJson(`Boolean(${expr})`, Math.min(timeoutMs, 10000))) return
@@ -1141,6 +1143,7 @@ async function runBrowserTests(bin) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ resetCounters: true }),
     })
+    await waitFor(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn')`, 'forbidden-dir expand button')
     await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
     await waitFor(`document.querySelector('.files-tree-note .link-btn')`, '#5 forbidden-dir inline Retry button')
     const hitsBeforeRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
@@ -1151,6 +1154,7 @@ async function runBrowserTests(bin) {
     const stayedInSample = await evalJson(`Boolean(document.querySelector('[data-name="alpha-dir"]'))`)
     assert.ok(hitsAfterRetry > hitsBeforeRetry, `#5: pressing Enter on inline Retry button must trigger subfolder retry (${hitsBeforeRetry} -> ${hitsAfterRetry})`)
     assert.equal(stayedInSample, true, '#5: Enter on inline Retry button must not navigate into another folder')
+    await waitFor(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn')`, 'forbidden-dir expand button')
     await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
 
     await evalJson(`document.querySelector('[data-name="hidden-only-dir"] .files-twisty-btn').click()`)
@@ -1396,9 +1400,11 @@ async function runBrowserTests(bin) {
     await evalJson(`document.querySelector('.picture-dialog .dlg-close').click()`)
     await waitFor(`!document.querySelector('.picture-dialog')`, 'phone picture closed')
 
+    await waitFor(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn')`, 'forbidden-dir expand button')
     await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
     await waitFor(`document.querySelector('.files-tree-note .link-btn')`, '#8 phone inline Retry note')
     await assertAllButtons44('.files-dialog', 'phone-390 files-dialog with inline error note')
+    await waitFor(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn')`, 'forbidden-dir expand button')
     await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
 
     await evalJson(`document.querySelector('[data-name="app.log"] .files-entry').click()`)
