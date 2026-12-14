@@ -644,7 +644,7 @@ function createMockApiHandler() {
       return sendJson(res, { ok: true })
     }
     const activeMe = currentMe()
-    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : { ...bootstrap, user: activeMe })
+    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, default_language: currentLang, user: null } : { ...bootstrap, default_language: currentLang, user: activeMe })
     if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, activeMe)
     if (p === '/api/me/settings') {
       if (req.method === 'PUT' && rejectNextSettingsPut) {
@@ -666,6 +666,21 @@ function createMockApiHandler() {
     if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions.find((x) => x.id === 'a1b2c3d4') ?? defaultSessions[1])
     if (/^\/api\/sessions\/[^/]+\/models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
     if (/^\/api\/sessions\/[^/]+\/worktrees$/.test(p)) return sendJson(res, { repo: false, worktrees: [] })
+    if (p === '/api/sessions/sess-1/files/cwd') {
+      return sendJson(res, { path: '/srv/corral' })
+    }
+    if (p === '/api/sessions/sess-1/files') {
+      return sendJson(res, {
+        path: url.searchParams.get('path') || '/srv/corral',
+        truncated: false,
+        entries: [
+          { name: 'src', type: 'dir', size: 4096, mtime: nowSec - 120 },
+          { name: 'README.md', type: 'file', size: 280, mtime: nowSec - 60 },
+          { name: 'long-line.ts', type: 'file', size: 512, mtime: nowSec - 90 },
+          { name: 'diagram.svg', type: 'file', size: 120, mtime: nowSec - 100 },
+        ],
+      })
+    }
     if (/^\/api\/sessions\/[^/]+\/files$/.test(p)) {
       return sendJson(res, {
         path: url.searchParams.get('path') || '/home/dev',
@@ -765,21 +780,6 @@ function createMockApiHandler() {
         size: 4096,
         cut: false,
         from: 0,
-      })
-    }
-    if (p === '/api/sessions/sess-1/files/cwd') {
-      return sendJson(res, { path: '/srv/corral' })
-    }
-    if (p === '/api/sessions/sess-1/files') {
-      return sendJson(res, {
-        path: '/srv/corral',
-        truncated: false,
-        entries: [
-          { name: 'src', type: 'dir', size: 4096, mtime: nowSec - 120 },
-          { name: 'README.md', type: 'file', size: 280, mtime: nowSec - 60 },
-          { name: 'long-line.ts', type: 'file', size: 512, mtime: nowSec - 90 },
-          { name: 'diagram.svg', type: 'file', size: 120, mtime: nowSec - 100 },
-        ],
       })
     }
     if (p === '/api/sessions/sess-1/files/text') {
@@ -1992,6 +1992,11 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               colHtml: (document.querySelector('.convo-col')?.innerHTML || '').slice(0, 300),
               lsKeys: Object.keys(localStorage),
             },
+            openDialogs: [...document.querySelectorAll('[role="dialog"], .dialog')].map((d) => ({
+              cls: d.className,
+              title: (d.querySelector('h1, h2, .dlg-title, .dialog-title')?.textContent || d.getAttribute('aria-label') || '').trim().slice(0, 120),
+            })),
+            filesDialogHtml: (document.querySelector('.files-dialog')?.outerHTML || '').slice(0, 3000),
             html: document.body.innerHTML.slice(0, 500),
           };
         })()`,
@@ -5473,7 +5478,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role: 'admin', lang: fc.lang, theme: fc.theme, scheme: fc.scheme }),
         })
-        await evalJson(`localStorage.clear()`)
+        await evalJson(`localStorage.clear(); localStorage.setItem('corral.lang', ${JSON.stringify(fc.lang)})`)
         await navigateLiveApp('/t/sess-1?files=1')
         await waitFor(`document.querySelector('.files-dialog [data-name="README.md"]')`, `[Files ${fc.label}] listing mounted`)
         await new Promise((r) => setTimeout(r, 80))
@@ -5481,6 +5486,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         const dlgGeo = await evalJson(`(() => {
           const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
           const dlg = document.querySelector('.dialog.files-dialog');
+          const dlgTitle = dlg.querySelector('.files-head h2')?.textContent?.trim() || '';
           const dlgRect = dlg.getBoundingClientRect();
           const rootCrumb = document.querySelector('.files-crumbs > .crumb')?.getBoundingClientRect();
           const twisty = document.querySelector('[data-name="src"] .files-twisty-btn')?.getBoundingClientRect();
@@ -5497,6 +5503,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             });
           return {
             docOverflow,
+            dlgTitle,
             dlgH: Math.round(dlgRect.height),
             dlgOverflow: dlg.scrollWidth - dlg.clientWidth,
             crumbW: rootCrumb ? Math.round(rootCrumb.width) : 0,
@@ -5508,6 +5515,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             allBtns,
           };
         })()`)
+        assert.equal(dlgGeo.dlgTitle, fc.lang === 'zh-CN' ? '文件' : 'Files', `[Files ${fc.label}] dialog title must match locale ${fc.lang} (got ${dlgGeo.dlgTitle})`)
         assert.ok(dlgGeo.docOverflow <= 1, `[Files ${fc.label}] page must not overflow horizontally (${dlgGeo.docOverflow})`)
         assert.ok(dlgGeo.dlgOverflow <= 1, `[Files ${fc.label}] dialog must not overflow horizontally (${dlgGeo.dlgOverflow})`)
         if (fc.width === 820 && fc.height === 1180) {
