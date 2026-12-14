@@ -361,3 +361,181 @@ func TestOtherAgentsNarrowMenuPromptSame(t *testing.T) {
 		}
 	})
 }
+
+// TestMenuPromptSafetyHardRule enforces the hard safety invariant:
+// prompt comparison may ONLY reject on uncertainty (false negative), NEVER
+// equate distinct prompts (false positive). Subject slicing may ONLY expand
+// upward to the earliest header candidate after the turn boundary, never shrink.
+func TestMenuPromptSafetyHardRule(t *testing.T) {
+	// 1. Antigravity body ending with 3-line "Would you like to / run / this check again?"
+	t.Run("agy_body_tail_would_you_like_to_3lines", func(t *testing.T) {
+		mk := func(withHead bool, op string) string {
+			var lines []string
+			if withHead {
+				lines = append(lines, "Allow execution?")
+			}
+			lines = append(lines,
+				op,
+				"Would you like to",
+				"run",
+				"this check again?",
+				"",
+				"› 1. Allow once",
+				"  2. Deny",
+				"",
+				"1-2 to select · Esc to cancel",
+			)
+			return strings.Join(lines, "\n")
+		}
+		if MenuPromptSameFor("agy", mk(true, "run first operation"), mk(true, "run second operation")) {
+			t.Errorf("agy prompt with 3-line tail pseudo-header (with top header) must return false")
+		}
+		if MenuPromptSameFor("agy", mk(false, "run first operation"), mk(false, "run second operation")) {
+			t.Errorf("agy prompt with 3-line tail pseudo-header (without top header) must return false")
+		}
+	})
+
+	// 2. Antigravity body containing "Bash / command" below real header: earliest candidate wins.
+	t.Run("agy_body_tail_bash_command_earliest_wins", func(t *testing.T) {
+		mk := func(op string) string {
+			return strings.Join([]string{
+				"Allow execution?",
+				op,
+				"Bash",
+				"command",
+				"",
+				"› 1. Allow once",
+				"  2. Deny",
+				"",
+				"1-2 to select · Esc to cancel",
+			}, "\n")
+		}
+		if MenuPromptSameFor("agy", mk("run first operation"), mk("run second operation")) {
+			t.Errorf("agy prompt with trailing Bash/command pseudo-header must return false")
+		}
+	})
+
+	// 3. Codex clipped "Folder access" leaving differing paths above 3-line "Trust / this / folder?"
+	t.Run("codex_clipped_folder_access_3line_trust", func(t *testing.T) {
+		mk := func(dir string) string {
+			return strings.Join([]string{
+				"  " + dir,
+				"",
+				"  Trust",
+				"  this",
+				"  folder?",
+				"  Codex can read files here.",
+				"",
+				"› 1. Yes, trust this folder",
+				"  2. No, exit",
+				"",
+				"  Press enter to confirm or esc to go back",
+			}, "\n")
+		}
+		if MenuPromptSameFor("codex", mk("/one/project"), mk("/two/project")) {
+			t.Errorf("codex clipped Folder access with differing paths must return false")
+		}
+		// Full Folder access (header intact) still matches across wrap and rejects different paths.
+		mkFull := func(dir string, wrapped bool) string {
+			trustLines := []string{"  Trust this folder? Codex can read files here."}
+			if wrapped {
+				trustLines = []string{"  Trust", "  this", "  folder?", "  Codex can read", "  files here."}
+			}
+			lines := append([]string{"  Folder access", "", "  " + dir, ""}, trustLines...)
+			lines = append(lines, "", "› 1. Yes, trust this folder", "  2. No, exit", "", "  Press enter to confirm or esc to go back")
+			return strings.Join(lines, "\n")
+		}
+		if !MenuPromptSameFor("codex", mkFull("/one/project", false), mkFull("/one/project", true)) {
+			t.Errorf("codex full Folder access with same path across wrap must return true")
+		}
+		if MenuPromptSameFor("codex", mkFull("/one/project", false), mkFull("/two/project", true)) {
+			t.Errorf("codex full Folder access with different path must return false")
+		}
+	})
+
+	// 4. Pseudo-header with leading Tab or full-width space (U+3000) + MenuLineLeadIndent parity.
+	t.Run("leading_tab_and_fullwidth_space_indent", func(t *testing.T) {
+		indentCases := []struct {
+			line string
+			want int
+		}{
+			{"plain", 0},
+			{" one", 1},
+			{"  two", 2},
+			{"\ttab", 2},
+			{" \tspace_tab", 3},
+			{"\u3000fullwidth", 2},
+			{"│\ttab_boxed│", 2},
+			{"│ one_boxed │", 1},
+			{"│  two_boxed│", 2},
+		}
+		for _, tc := range indentCases {
+			if got := MenuLineLeadIndent(tc.line); got != tc.want {
+				t.Errorf("MenuLineLeadIndent(%q) = %d, want %d", tc.line, got, tc.want)
+			}
+		}
+
+		mkTab := func(body, lead string, wrapped bool) string {
+			tail := []string{lead + "Would you like to", "  proceed?"}
+			if !wrapped {
+				tail = []string{lead + "Would you like to proceed?"}
+			}
+			lines := append([]string{"△ Permission required", "   " + body}, tail...)
+			lines = append(lines, "", "› 1. Allow once", "  2. Deny", "", "1-2 to select · Esc to cancel")
+			return strings.Join(lines, "\n")
+		}
+		if MenuPromptSameFor("agy", mkTab("different body A", "\t", true), mkTab("different body B", "\t", false)) {
+			t.Errorf("tab-indented pseudo-header must not hide differing body above it")
+		}
+		if MenuPromptSameFor("agy", mkTab("different body A", "\u3000", true), mkTab("different body B", "\u3000", false)) {
+			t.Errorf("full-width-space-indented pseudo-header must not hide differing body above it")
+		}
+		// Even without an outer header above, a tab-indented pseudo-header must NOT become topHeader.
+		mkNoOuter := func(body, lead string) string {
+			return strings.Join([]string{
+				body,
+				lead + "Would you like to",
+				"  proceed?",
+				"",
+				"› 1. Allow once",
+				"  2. Deny",
+				"",
+				"1-2 to select · Esc to cancel",
+			}, "\n")
+		}
+		if MenuPromptSameFor("agy", mkNoOuter("op A", "\t"), mkNoOuter("op B", "\t")) {
+			t.Errorf("tab-indented pseudo-header without outer header must not drop differing line above")
+		}
+	})
+
+	// 5. Codex scrollback pseudo-header above real approval without turn boundary:
+	// must fail safe (reject mismatching scrollback, never equate distinct approvals).
+	t.Run("codex_scrollback_pseudo_header_fail_safe", func(t *testing.T) {
+		b53, err := os.ReadFile(filepath.Join("testdata", "codex-narrow-53.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s53 := string(b53)
+		idx := strings.Index(s53, "  Would you like to")
+		if idx < 0 {
+			t.Fatal("missing header in codex-narrow-53.txt")
+		}
+		ask := s53[idx:]
+		prior := strings.Join([]string{
+			"  Would you like to",
+			"  make the following",
+			"  edits?",
+			"  Description: earlier output",
+			"",
+			"",
+		}, "\n")
+		if MenuPromptSameFor("codex", prior+ask, ask) {
+			t.Errorf("codex scrollback pseudo-header without turn boundary must fail safe (return false), not shrink subject")
+		}
+		// Distinct commands beneath identical scrollback pseudo-header must STILL reject.
+		askOther := strings.Replace(ask, "outside-cxtest-v3.txt", "outside-cxtest-v4.txt", -1)
+		if MenuPromptSameFor("codex", prior+ask, prior+askOther) {
+			t.Errorf("codex distinct commands beneath scrollback pseudo-header must return false")
+		}
+	})
+}

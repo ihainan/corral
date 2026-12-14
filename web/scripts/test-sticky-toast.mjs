@@ -1016,6 +1016,253 @@ try {
     assert.equal(renderToasts().length, 0)
   }
 
+  // 10. Round-2 Finding #8: Keyboard focus recovery across ALL toast unmount paths
+  //     (single close, timeout dismiss, batch clearAllToasts/clear, session switch/MFA
+  //     where another element already took focus, same-ID .update() removing focused action,
+  //     and clicking empty background without unmounting a toast).
+  {
+    const mkFakeEl = (name, classes = [], attrs = {}) => {
+      const el = {
+        name,
+        tagName: name === 'BODY' ? 'BODY' : 'BUTTON',
+        isConnected: true,
+        disabled: false,
+        dataset: { ...(attrs.dataset ?? {}) },
+        classList: { contains: (c) => classes.includes(c) },
+        closest(sel) {
+          if (sel === '.toast-close' && classes.includes('toast-close')) return el
+          if (sel === '.toast-action' && classes.includes('toast-action')) return el
+          if (sel === '.toast-link' && classes.includes('toast-link')) return el
+          if (sel === '.toast[data-toast-id]' && el._card) return el._card
+          return null
+        },
+        getBoundingClientRect: () => ({ width: 80, height: 28 }),
+        hasAttribute: () => false,
+        setAttribute() {},
+        focus() {
+          document.activeElement = el
+        },
+        blur() {
+          if (document.activeElement === el) document.activeElement = document.body
+        },
+      }
+      return el
+    }
+
+    const bodyEl = mkFakeEl('BODY')
+    const openerBtn = mkFakeEl('opener')
+    const mainFallback = mkFakeEl('main-content')
+    const mfaInput = mkFakeEl('mfa-input')
+    const origBody = document.body
+    const origActive = document.activeElement
+    const origGetById = document.getElementById
+    document.body = bodyEl
+    document.activeElement = openerBtn
+    document.getElementById = (id) => (id === 'main-content' ? mainFallback : null)
+
+    // Build a live fake `.toasts` root synced to the currently rendered toast vnodes.
+    let fakeCards = new Map()
+    let fakeAllControls = []
+    const fakeRoot = {
+      contains(node) {
+        if (!node) return false
+        if (node === fakeRoot) return true
+        return fakeAllControls.includes(node) || [...fakeCards.values()].includes(node)
+      },
+      querySelector(sel) {
+        const m = /^:scope > \.toast\[data-toast-id="(\d+)"\]$/.exec(sel)
+        if (m) return fakeCards.get(Number(m[1])) ?? null
+        return null
+      },
+    }
+    // Simulate browser DOM removal of a focused node right before React runs useLayoutEffect
+    // (in real browsers, React commits DOM removals -> browser drops activeElement to body
+    // and fires focusout(relatedTarget=null) -> then React runs useLayoutEffect).
+    const simulateUnmountOf = (container, el) => {
+      if (!el) return
+      el.isConnected = false
+      fakeAllControls = fakeAllControls.filter((x) => x !== el)
+      if (document.activeElement === el) {
+        document.activeElement = document.body
+        container.props.onBlur({ currentTarget: fakeRoot, relatedTarget: null })
+      }
+    }
+    const syncFakeDom = () => {
+      const prevCards = fakeCards
+      const res = renderProvider()
+      if (res.container?.props?.ref) res.container.props.ref.current = fakeRoot
+      const nextCards = new Map()
+      const nextControls = []
+      for (const tn of res.toasts) {
+        const id = tn.props['data-toast-id']
+        const prev = prevCards.get(id)
+        const hasAction = findAll(tn, (n) => n.type === 'button' && n.props?.className?.includes('toast-action')).length > 0
+        const hasLink = findAll(tn, (n) => n.props?.className === 'toast-link').length > 0
+        const hasClose = findAll(tn, (n) => n.type === 'button' && n.props?.className?.includes('toast-close')).length > 0
+        const card = prev ?? {
+          dataset: { toastId: String(id) },
+          isConnected: true,
+          _ctrls: {},
+          querySelector(sel) {
+            if (sel === '.toast-close') return card._ctrls.close ?? null
+            if (sel === '.toast-action') return card._ctrls.action ?? null
+            if (sel === '.toast-link') return card._ctrls.link ?? null
+            return card._ctrls.close ?? card._ctrls.action ?? card._ctrls.link ?? null
+          },
+        }
+        const ctrls = {}
+        if (hasAction) {
+          ctrls.action = prev?._ctrls?.action ?? mkFakeEl(`t${id}-action`, ['toast-action'])
+          ctrls.action._card = card
+          ctrls.action.isConnected = true
+          nextControls.push(ctrls.action)
+        } else if (prev?._ctrls?.action) {
+          prev._ctrls.action.isConnected = false
+        }
+        if (hasLink) {
+          ctrls.link = prev?._ctrls?.link ?? mkFakeEl(`t${id}-link`, ['toast-link'])
+          ctrls.link._card = card
+          ctrls.link.isConnected = true
+          nextControls.push(ctrls.link)
+        } else if (prev?._ctrls?.link) {
+          prev._ctrls.link.isConnected = false
+        }
+        if (hasClose) {
+          ctrls.close = prev?._ctrls?.close ?? mkFakeEl(`t${id}-close`, ['toast-close'])
+          ctrls.close._card = card
+          ctrls.close.isConnected = true
+          nextControls.push(ctrls.close)
+        } else if (prev?._ctrls?.close) {
+          prev._ctrls.close.isConnected = false
+        }
+        card._ctrls = ctrls
+        nextCards.set(id, card)
+      }
+      fakeCards = nextCards
+      fakeAllControls = nextControls
+      return res
+    }
+    const focusToastCtrl = (container, ctrl, prevEl) => {
+      document.activeElement = ctrl
+      container.props.onFocus({ target: ctrl, relatedTarget: prevEl })
+      return syncFakeDom()
+    }
+
+    try {
+      // 10a. Batch clearAllToasts() while focused on a toast close button restores focus to opener (NOT body)
+      const h1 = toast.notice({ title: 'Notice 1', body: 'Body 1', sticky: true })
+      let r = syncFakeDom()
+      const id1 = r.toasts[0].props['data-toast-id']
+      r = focusToastCtrl(r.container, fakeCards.get(id1)._ctrls.close, openerBtn)
+      assert.equal(document.activeElement, fakeCards.get(id1)._ctrls.close)
+      clearAllToasts()
+      simulateUnmountOf(r.container, fakeCards.get(id1)._ctrls.close)
+      fakeCards.clear()
+      r = syncFakeDom()
+      assert.equal(r.toasts.length, 0)
+      assert.equal(document.activeElement, openerBtn, '10a: clearAllToasts() must restore focus to opener, not document.body')
+      h1()
+
+      // 10a2. Batch clearAllToasts() when opener was unmounted falls back to #main-content (still NOT body)
+      toast.notice({ title: 'Notice fallback', body: 'Body', sticky: true })
+      r = syncFakeDom()
+      const idFb = r.toasts[0].props['data-toast-id']
+      const goneBtn = mkFakeEl('gone-opener')
+      r = focusToastCtrl(r.container, fakeCards.get(idFb)._ctrls.close, goneBtn)
+      goneBtn.isConnected = false
+      clearAllToasts()
+      simulateUnmountOf(r.container, fakeCards.get(idFb)._ctrls.close)
+      fakeCards.clear()
+      r = syncFakeDom()
+      assert.equal(document.activeElement, mainFallback, '10a2: clearAllToasts() falls back to #main-content when opener is gone')
+
+      // 10b. Session switch / MFA modal: if another element outside .toasts already took focus before clearAllToasts(), do NOT steal focus
+      toast.notice({ title: 'Notice MFA', body: 'Body', sticky: true })
+      r = syncFakeDom()
+      const idMfa = r.toasts[0].props['data-toast-id']
+      r = focusToastCtrl(r.container, fakeCards.get(idMfa)._ctrls.close, openerBtn)
+      document.activeElement = mfaInput // MFA dialog focused its input before/during clear
+      clearAllToasts()
+      fakeCards.clear()
+      fakeAllControls = []
+      r = syncFakeDom()
+      assert.equal(document.activeElement, mfaInput, '10b: clearAllToasts() must not steal focus from a new dialog/page input')
+
+      // 10c. Single close with another visible toast moves focus to same role on next visible toast; closing last restores opener
+      toast.notice({ title: 'N1', body: 'B1', sticky: true })
+      toast.notice({ title: 'N2', body: 'B2', sticky: true })
+      r = syncFakeDom()
+      const [idA, idB] = r.toasts.map((x) => x.props['data-toast-id'])
+      r = focusToastCtrl(r.container, fakeCards.get(idA)._ctrls.close, openerBtn)
+      const closeA = findAll(r.toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0]
+      closeA.props.onClick()
+      simulateUnmountOf(r.container, fakeCards.get(idA)._ctrls.close)
+      fakeCards.delete(idA)
+      r = syncFakeDom()
+      assert.equal(r.toasts.length, 1)
+      assert.equal(document.activeElement, fakeCards.get(idB)._ctrls.close, '10c: single close moves focus to next toast close button')
+      const closeB = findAll(r.toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0]
+      closeB.props.onClick()
+      simulateUnmountOf(r.container, fakeCards.get(idB)._ctrls.close)
+      fakeCards.delete(idB)
+      r = syncFakeDom()
+      assert.equal(r.toasts.length, 0)
+      assert.equal(document.activeElement, openerBtn, '10c: closing last toast restores focus to opener')
+
+      // 10d. Same-ID .update() removing focused .toast-action moves focus to remaining .toast-close on the SAME toast
+      const hUpd = toast.notice({
+        title: 'Updatable',
+        body: 'Has action',
+        sticky: true,
+        action: { label: 'Apply', run: () => {} },
+      })
+      r = syncFakeDom()
+      const idUpd = r.toasts[0].props['data-toast-id']
+      r = focusToastCtrl(r.container, fakeCards.get(idUpd)._ctrls.action, openerBtn)
+      assert.equal(document.activeElement, fakeCards.get(idUpd)._ctrls.action)
+      hUpd.update({ title: 'Updatable', body: 'Action removed', sticky: true })
+      simulateUnmountOf(r.container, fakeCards.get(idUpd)._ctrls.action)
+      delete fakeCards.get(idUpd)._ctrls.action
+      r = syncFakeDom()
+      assert.equal(
+        document.activeElement,
+        fakeCards.get(idUpd)._ctrls.close,
+        '10d: .update() removing focused action button moves focus to same toast close button',
+      )
+
+      // 10e. Clicking empty background (blur with relatedTarget=null, NO toast unmounted) does NOT steal focus back to opener
+      document.activeElement = document.body
+      r.container.props.onBlur({ currentTarget: fakeRoot, relatedTarget: null })
+      r = syncFakeDom()
+      assert.equal(document.activeElement, document.body, '10e: manual blur to empty background without unmount must not steal focus')
+      hUpd()
+      fakeCards.clear()
+      fakeAllControls = []
+      r = syncFakeDom()
+
+      // 10f. Timeout dismiss (if a timer drops a focused toast) restores focus cleanly to opener
+      toast.notice({ title: 'Timed', body: 'Expires soon', durationMs: 3000 })
+      r = syncFakeDom()
+      const idTimed = r.toasts[0].props['data-toast-id']
+      clock.advance(1000)
+      r = syncFakeDom()
+      r = focusToastCtrl(r.container, fakeCards.get(idTimed)._ctrls.close, openerBtn)
+      const closeTimed = findAll(r.toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0]
+      closeTimed.props.onClick()
+      simulateUnmountOf(r.container, fakeCards.get(idTimed)._ctrls.close)
+      fakeCards.delete(idTimed)
+      r = syncFakeDom()
+      assert.equal(r.toasts.length, 0)
+      assert.equal(document.activeElement, openerBtn, '10f: timeout/drop dismiss restores focus to opener')
+    } finally {
+      document.body = origBody
+      document.activeElement = origActive
+      document.getElementById = origGetById
+      clearAllToasts()
+      renderProvider()
+    }
+  }
+
   harness.unmount()
   console.log('sticky toast: all tests passed')
 } finally {

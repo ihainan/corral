@@ -1613,7 +1613,8 @@ export function ConversationView({
       stuck.current = false
       did.current.glide = false
       setAway(true)
-      el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+      const topOffset = overlayPadRef.current.top > 0 ? overlayPadRef.current.top : 8
+      el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - topOffset
       did.current.set = el.scrollTop
       jumpedTo.current = to
       note()
@@ -1667,7 +1668,13 @@ export function ConversationView({
     const elRect = el.getBoundingClientRect()
     const ovRect = overlay.getBoundingClientRect()
     if (ovRect.height <= 0 || elRect.height <= 0) return { top: 0, bottom: 0 }
-    if (ovRect.top < elRect.top + elRect.height / 2) {
+    // Determine placement explicitly from the panel's declared mode (phone
+    // bottom sheet vs desktop/tablet top overlay) rather than comparing ovRect.top
+    // against the scroll viewport midpoint — a tall bottom sheet can rise above
+    // the midpoint while still anchored to the bottom.
+    const placement = overlay.dataset.placement
+    const isBottom = placement ? placement === 'bottom' : getComputedStyle(overlay).position === 'fixed'
+    if (!isBottom) {
       const cleared = Math.round(ovRect.bottom - elRect.top) + 12
       const maxClear = Math.max(8, Math.round(elRect.height - 32))
       return { top: Math.max(0, Math.min(cleared, maxClear)), bottom: 0 }
@@ -1681,13 +1688,26 @@ export function ConversationView({
     if (!el) return
     const prev = overlayPadRef.current
     if (prev.top === nextTop && prev.bottom === nextBottom) return
+    // Record scroll geometry BEFORE mutating padding so shrinking paddingTop
+    // near the bottom cannot be clamped by the browser before we subtract
+    // deltaTop (which would otherwise double-subtract and jump upward).
+    const prevScrollTop = el.scrollTop
+    const prevScrollHeight = el.scrollHeight
+    const wasAtBottom = stuck.current || (prevScrollHeight > el.clientHeight && prevScrollTop >= prevScrollHeight - el.clientHeight - 1 && prev.top === 0 && nextTop > 0)
     const deltaTop = nextTop - prev.top
     overlayPadRef.current = { top: nextTop, bottom: nextBottom }
     el.style.paddingTop = nextTop > 0 ? `${nextTop}px` : ''
     el.style.paddingBottom = nextBottom > 0 ? `${nextBottom}px` : ''
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
     if (deltaTop !== 0) {
-      if (stuck.current) el.scrollTop = el.scrollHeight
-      else el.scrollTop = Math.max(0, el.scrollTop + deltaTop)
+      if (stuck.current || wasAtBottom) {
+        el.scrollTop = maxScroll
+      } else {
+        el.scrollTop = Math.min(maxScroll, Math.max(0, prevScrollTop + deltaTop))
+      }
+      did.current.set = el.scrollTop
+    } else if (nextBottom !== prev.bottom && stuck.current) {
+      el.scrollTop = maxScroll
       did.current.set = el.scrollTop
     }
   }, [])

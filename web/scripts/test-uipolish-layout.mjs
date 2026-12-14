@@ -3784,6 +3784,194 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(turnPickVis.inView, true, '[R9-1d turns] jumped older message is visible and unobstructed')
       assert.match(turnPickVis.text, /Hainanese/, '[R9-1d turns] scrolled to the picked older message')
 
+      // R9-1h (Round-2 Finding #6): Opening, growing, shrinking, and closing a desktop top overlay
+      // when .convo-scroll is positioned near the bottom (un-stuck) must compensate scrollTop from
+      // pre-mutation scrollTop — never double-subtract after browser clamping.
+      await setViewportAndTheme(1440, 540, false, 'light')
+      await waitFor(`Boolean(document.querySelector('.convo-scroll'))`, 'R9-1h convo-scroll ready at 1440x540')
+      const beforeNearBottom = await evalJson(`(async () => {
+        const sc = document.querySelector('.convo-scroll');
+        const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+        // Position ~60px above the bottom so stuck=false AND closing a ~200px overlay will clamp if miscalculated.
+        const target = Math.max(0, maxScroll - 60);
+        sc.scrollTop = target;
+        sc.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sr = sc.getBoundingClientRect();
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        // Pick a visible message near the lower half of the viewport as a visual anchor.
+        const anchorIdx = kids.findIndex((k) => {
+          const r = k.getBoundingClientRect();
+          return r.top >= sr.top + 80 && r.bottom <= sr.bottom - 10;
+        });
+        const anchor = kids[anchorIdx >= 0 ? anchorIdx : kids.length - 1];
+        return {
+          maxScroll,
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorIdx: anchorIdx >= 0 ? anchorIdx : kids.length - 1,
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(beforeNearBottom.maxScroll > 200, `[R9-1h] conversation must be scrollable (${JSON.stringify(beforeNearBottom)})`)
+
+      // 1) Open Search overlay (small height, empty query)
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1h open search')
+      await waitFor(`parseFloat(document.querySelector('.convo-scroll')?.style.paddingTop || '0') > 40`, 'R9-1h paddingTop applied on open')
+      const afterOpen = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          placement: ov?.dataset.placement ?? null,
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.equal(afterOpen.placement, 'top', '[R9-1h] desktop overlay declares data-placement=top')
+      assert.ok(
+        Math.abs(afterOpen.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h open] visual content must stay stable on open (before=${beforeNearBottom.anchorTop}, after=${afterOpen.anchorTop}, open=${JSON.stringify(afterOpen)})`,
+      )
+
+      // 2) Grow overlay by typing a query with many hits
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'checkpoint');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 2`, 'R9-1h hits expanded overlay')
+      const afterGrow = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(afterGrow.padTop > afterOpen.padTop + 40, `[R9-1h grow] overlay grew (${afterOpen.padTop} -> ${afterGrow.padTop})`)
+      assert.ok(
+        Math.abs(afterGrow.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h grow] visual content stayed stable on grow (before=${beforeNearBottom.anchorTop}, after=${afterGrow.anchorTop})`,
+      )
+
+      // 3) Shrink overlay by typing a query with 0 hits (must NOT double-subtract near bottom!)
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'zzznomatches999');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length === 0`, 'R9-1h overlay shrunk')
+      const afterShrink = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(afterShrink.padTop < afterGrow.padTop - 20, `[R9-1h shrink] overlay shrunk (${afterGrow.padTop} -> ${afterShrink.padTop})`)
+      assert.ok(
+        Math.abs(afterShrink.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h shrink] visual content must NOT jump up on shrink (before=${beforeNearBottom.anchorTop}, after=${afterShrink.anchorTop}, shrink=${JSON.stringify(afterShrink)})`,
+      )
+
+      // 4) Close overlay via Escape (must NOT double-subtract near bottom!)
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1h overlay closed')
+      const afterClose = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.equal(afterClose.padTop, 0, '[R9-1h close] paddingTop cleared to 0')
+      assert.ok(
+        Math.abs(afterClose.scrollTop - beforeNearBottom.scrollTop) <= 4,
+        `[R9-1h close] scrollTop must return to pre-open ${beforeNearBottom.scrollTop} without double-subtraction jump (got ${afterClose.scrollTop})`,
+      )
+      assert.ok(
+        Math.abs(afterClose.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h close] visual content stayed stable on close (before=${beforeNearBottom.anchorTop}, after=${afterClose.anchorTop})`,
+      )
+
+      // R9-1i (Round-2 Finding #7): Tall phone bottom sheet (390x500) crossing the scroll viewport
+      // vertical midpoint must STILL be treated as a bottom overlay (data-placement="bottom",
+      // paddingTop='', paddingBottom > 0), and pressing Enter places the target ABOVE the sheet.
+      await setViewportAndTheme(390, 500, true, 'light')
+      await waitFor(`Boolean(document.querySelector('.convo-scroll'))`, 'R9-1i phone convo ready')
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1i open phone search')
+      await waitFor(`Boolean(document.querySelector('.convo-overlay-panel .convo-search-input'))`, 'R9-1i phone search input')
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'the');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 6`, 'R9-1i phone search hits loaded')
+      const phoneSheetState = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const sr = sc.getBoundingClientRect();
+        const or = ov.getBoundingClientRect();
+        return {
+          placement: ov?.dataset.placement ?? null,
+          crossesMidline: or.top < sr.top + sr.height / 2,
+          ovTop: Math.round(or.top),
+          srMid: Math.round(sr.top + sr.height / 2),
+          padTop: sc.style.paddingTop,
+          padBottom: parseFloat(sc.style.paddingBottom || '0'),
+        };
+      })()`)
+      assert.equal(phoneSheetState.placement, 'bottom', `[R9-1i] phone sheet declares data-placement=bottom (${JSON.stringify(phoneSheetState)})`)
+      assert.equal(phoneSheetState.crossesMidline, true, `[R9-1i] test exercises tall bottom sheet crossing scroll midpoint (${JSON.stringify(phoneSheetState)})`)
+      assert.equal(phoneSheetState.padTop, '', `[R9-1i] tall phone bottom sheet must NOT apply paddingTop (${JSON.stringify(phoneSheetState)})`)
+      assert.ok(phoneSheetState.padBottom > 0, `[R9-1i] tall phone bottom sheet applies paddingBottom (${JSON.stringify(phoneSheetState)})`)
+
+      // Press Enter to jump to hit while tall bottom sheet stays open -> target lands visible ABOVE ovRect.top
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+      await waitFor(`Boolean(document.querySelector('.convo-found'))`, 'R9-1i Enter jumped to hit')
+      const phoneHitPos = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const hit = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const or = ov.getBoundingClientRect();
+        const hr = hit.getBoundingClientRect();
+        return {
+          srTop: Math.round(sr.top),
+          hitTop: Math.round(hr.top),
+          ovTop: Math.round(or.top),
+        };
+      })()`)
+      assert.ok(
+        phoneHitPos.hitTop >= phoneHitPos.srTop - 2 && phoneHitPos.hitTop < phoneHitPos.ovTop - 4,
+        `[R9-1i] Enter hit must sit visible ABOVE tall phone bottom sheet (${JSON.stringify(phoneHitPos)})`,
+      )
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1i closed phone search sheet')
+
       // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
       await setViewportAndTheme(1024, 768, false, 'light')
       await navigateLiveApp('/')

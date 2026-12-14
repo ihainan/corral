@@ -1987,15 +1987,28 @@ export function codexAsk(text: string): CodexAsk | null {
   // the proposed plan body where user/plan prose might mention "Sign in..." or
   // "Update available".
   if (optLabels.some((lbl) => codexPlanOptRe.test(lbl.trim()))) return null
-  // (The topmost such line of the block: the same words further down are a
-  // command's or a file's own, under its title.)
+  // Display classification (does NOT affect menuPromptSame / MenuPromptSameFor
+  // security comparison): prefer the nearest (bottom-most) header whose
+  // immediately following body matches its expected Codex field structure so
+  // scrollback pseudo-headers above the real prompt cannot misclassify the card.
+  // Only override a closer match with an earlier (higher) match if a `$ `
+  // command line appears between them (meaning the closer match was printed
+  // inside a multi-line heredoc command body of the earlier real header).
   let found: CodexAsk | null = null
+  let foundStart = -1
+  const hasCmdLineBetween = (fromIdx: number, toIdx: number): boolean => {
+    for (let j = fromIdx; j < toIdx; j++) {
+      if (/^\$ /.test(stripBoxLine(lines[j]))) return true
+    }
+    return false
+  }
   for (let i = bodyEnd - 1; i >= 0 && bodyEnd - i <= 60; i--) {
     if (/^[•■›]\s/.test(lines[i])) break
     const l = lines[i].trim()
     if (/^Implement this plan\?$/i.test(l)) return null
     let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     let matchedQ = l
+    let matchStart = i
     let bodyFrom = i + 1
     if (!m && l) {
       let acc = l
@@ -2008,6 +2021,7 @@ export function codexAsk(text: string): CodexAsk | null {
         if (pm) {
           m = pm
           matchedQ = acc
+          matchStart = k
           bodyFrom = i + 1
           break
         }
@@ -2020,12 +2034,15 @@ export function codexAsk(text: string): CodexAsk | null {
       const first = said.find((x) => x.trim()) ?? ''
       const commandClipped = said.some((x) => codexElideRe.test(x))
       if (!first || (run ? /^(?:Environment|Reason|Permission rule):|^\$ /.test(first) : /^(?:Description|Destination|Reason):/.test(first))) {
-        found = {
-          kind: run ? 'run' : 'edits',
-          question: matchedQ,
-          lines: said,
-          ...(scrolled ? { scrolled: true } : {}),
-          ...(commandClipped ? { commandClipped: true } : {}),
+        if (!found || (foundStart >= 0 && hasCmdLineBetween(bodyFrom, foundStart))) {
+          found = {
+            kind: run ? 'run' : 'edits',
+            question: matchedQ,
+            lines: said,
+            ...(scrolled ? { scrolled: true } : {}),
+            ...(commandClipped ? { commandClipped: true } : {}),
+          }
+          foundStart = matchStart
         }
       }
       continue
@@ -2033,7 +2050,10 @@ export function codexAsk(text: string): CodexAsk | null {
     const q = /^Questions? (\d+)\/(\d+)\b/.exec(l)
     if (q) {
       const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
-      if (words) found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
+      if (words && !found) {
+        found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
+        foundStart = i
+      }
       continue
     }
     // Codex 0.172 / 0.177 folder trust dialog (including wrapped "Trust this\nfolder?"):
@@ -2042,30 +2062,36 @@ export function codexAsk(text: string): CodexAsk | null {
     //   Trust this folder? Codex can read, edit, and run files here…
     const tr = /^(Trust this folder\?)(?:\s+(.*))?$/i.exec(l)
     if (tr) {
-      const after = [tr[2]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
-      const pathLines: string[] = []
-      for (let k = i - 1; k >= 0 && i - k <= 8; k--) {
-        const above = lines[k].trim()
-        if (!above) continue
-        if (/^Folder access:?$/i.test(above)) break
-        if (/^[•■›]\s/.test(lines[k])) break
-        pathLines.unshift(above)
+      if (!found) {
+        const after = [tr[2]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+        const pathLines: string[] = []
+        for (let k = i - 1; k >= 0 && i - k <= 8; k--) {
+          const above = lines[k].trim()
+          if (!above) continue
+          if (/^Folder access:?$/i.test(above)) break
+          if (/^[•■›]\s/.test(lines[k])) break
+          pathLines.unshift(above)
+        }
+        found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
+        foundStart = i
       }
-      found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
       continue
     }
     if (i > 0 && /^folder\?(?:\s+(.*))?$/i.test(l) && /^Trust this$/i.test(lines[i - 1].trim())) {
-      const tailMatch = /^folder\?(?:\s+(.*))?$/i.exec(l)
-      const after = [tailMatch?.[1]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
-      const pathLines: string[] = []
-      for (let k = i - 2; k >= 0 && i - k <= 9; k--) {
-        const above = lines[k].trim()
-        if (!above) continue
-        if (/^Folder access:?$/i.test(above)) break
-        if (/^[•■›]\s/.test(lines[k])) break
-        pathLines.unshift(above)
+      if (!found) {
+        const tailMatch = /^folder\?(?:\s+(.*))?$/i.exec(l)
+        const after = [tailMatch?.[1]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+        const pathLines: string[] = []
+        for (let k = i - 2; k >= 0 && i - k <= 9; k--) {
+          const above = lines[k].trim()
+          if (!above) continue
+          if (/^Folder access:?$/i.test(above)) break
+          if (/^[•■›]\s/.test(lines[k])) break
+          pathLines.unshift(above)
+        }
+        found = { kind: 'trust', question: 'Trust this folder?', lines: pathLines, ...(after ? { reason: after } : {}) }
+        foundStart = i - 1
       }
-      found = { kind: 'trust', question: 'Trust this folder?', lines: pathLines, ...(after ? { reason: after } : {}) }
       continue
     }
     // Codex startup update dialog:
@@ -2075,14 +2101,20 @@ export function codexAsk(text: string): CodexAsk | null {
     //     3. Skip until next version
     const up = /^(?:[✨⚡⬆]\s*)?(Update available(?:\s*(?:[·!:]\s*\S.*))?)$/i.exec(l)
     if (up) {
-      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
-      found = { kind: 'update', question: up[1].trim(), lines: extra }
+      if (!found) {
+        const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
+        found = { kind: 'update', question: up[1].trim(), lines: extra }
+        foundStart = i
+      }
       continue
     }
     // Codex model migration / upgrade announcement prompt:
     if (codexMigrationHeadRe.test(l) && optLabels.some((lbl) => codexMigrationOptRe.test(lbl))) {
-      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
-      found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
+      if (!found) {
+        const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
+        found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
+        foundStart = i
+      }
       continue
     }
     // Codex login / authentication method picker (only close to the menu and
@@ -2249,12 +2281,36 @@ function sameWrappedText(a: string, b: string): boolean {
 }
 
 const promptHeaderRe =
-  /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
+  /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed)\?$|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
 
+// Anchors Codex prompt subjects strictly on Codex's own top-level known headers
+// (never on "Trust this folder?", which appears BELOW the directory path in
+// Folder access cards). Kept in parity with internal/convo/menu_enter.go.
 const codexKnownHeaderRe =
-  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
+  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
 
 const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)/
+
+function stripBoxSides(l: string): string {
+  const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
+  return m ? m[1] : l
+}
+
+// Leading whitespace width after stripping box side borders ("│...│"):
+// ASCII space = 1, Tab = 2, full-width ideographic space (U+3000) = 2,
+// any other Unicode whitespace = 1. Kept in strict parity with
+// MenuLineLeadIndent in internal/convo/menu_enter.go.
+export function menuLineLeadIndent(l: string): number {
+  const unboxed = stripBoxSides(l)
+  let n = 0
+  for (const ch of unboxed) {
+    if (ch === ' ') n += 1
+    else if (ch === '\t' || ch === '\u3000') n += 2
+    else if (/\s/.test(ch)) n += 1
+    else break
+  }
+  return n
+}
 
 function matchWrappedHeaderTs(lines: string[], start: number, end: number, re: RegExp, codex: boolean): boolean {
   let acc = ''
@@ -2264,7 +2320,7 @@ function matchWrappedHeaderTs(lines: string[], start: number, end: number, re: R
     const trimmed = l.trim()
     if (!trimmed || isDecorativeLine(l)) break
     if (k > start) {
-      if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) break
+      if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) break
       if (codex && (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l)))) break
       if (!codex && (/^(?:● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l)))) break
     }
@@ -2278,6 +2334,12 @@ function matchWrappedHeaderTs(lines: string[], start: number, end: number, re: R
   return false
 }
 
+// HARD SAFETY RULE (parity with menuPromptSubjectSliceFor in menu_enter.go):
+// Prompt comparison may ONLY reject on uncertainty (false negative), NEVER
+// equate distinct prompts (false positive). Subject slicing may ONLY expand
+// upward, NEVER shrink: when multiple header candidates appear after the turn
+// boundary, always anchor at the EARLIEST (top-most) candidate, and keep the
+// full turn block if body cues appear above that candidate.
 function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
   let end = top
   if (codex) {
@@ -2288,7 +2350,7 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     for (let i = end - 1; i >= 0; i--) {
       const l = lines[i]
       const trimmed = l.trim()
-      if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
+      if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) {
         if (seenContent) {
           turnBound = i + 1
           break
@@ -2323,10 +2385,6 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
         }
       }
       if (!bodyAbove) start = topHeader
-    }
-    const stripBoxSides = (l: string): string => {
-      const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
-      return m ? m[1] : l
     }
     const leadingSpaces = (s: string): number => {
       let n = 0
@@ -2379,42 +2437,53 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     }
     return out.join('\n')
   }
-  let bound = 0
+  let turnBound = 0
+  let topHeader = -1
   let seenContent = false
   for (let i = end - 1; i >= 0; i--) {
     const l = lines[i]
     const trimmed = l.trim()
-    if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
+    if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) {
       if (seenContent) {
-        bound = i + 1
+        turnBound = i + 1
         break
       }
       continue
     }
     if (/^(?:● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
       if (seenContent) {
-        bound = i + 1
+        turnBound = i + 1
         break
       }
       continue
     }
     if (!trimmed || isDecorativeLine(l)) continue
     seenContent = true
-    const leadSpaces = /^ */.exec(l)![0].length
-    if (leadSpaces <= 1 && matchWrappedHeaderTs(lines, i, end, /^implement\s+this\s+plan\?$/i, false)) {
-      bound = 0
+    const leadIndent = menuLineLeadIndent(l)
+    if (leadIndent <= 1 && matchWrappedHeaderTs(lines, i, end, /^implement\s+this\s+plan\?$/i, false)) {
+      turnBound = 0
+      topHeader = -1
       break
     }
-    if (leadSpaces <= 1 && matchWrappedHeaderTs(lines, i, end, promptHeaderRe, false)) {
-      if (i > 0 && /^ */.exec(lines[i - 1])![0].length <= 1 && matchWrappedHeaderTs(lines, i - 1, end, promptHeaderRe, false)) {
-        continue
-      }
-      bound = i
-      break
+    if (leadIndent <= 1 && matchWrappedHeaderTs(lines, i, end, promptHeaderRe, false)) {
+      // Never break on the first (bottom-most) candidate: keep scanning up to
+      // turnBound so the EARLIEST candidate always wins.
+      topHeader = i
     }
   }
+  let start = turnBound
+  if (topHeader >= 0) {
+    let bodyAbove = false
+    for (let j = turnBound; j < topHeader; j++) {
+      if (codexBodyFieldRe.test(stripBoxLine(lines[j]))) {
+        bodyAbove = true
+        break
+      }
+    }
+    if (!bodyAbove) start = topHeader
+  }
   return lines
-    .slice(bound, end)
+    .slice(start, end)
     .filter((l) => {
       const t = l.trim()
       return t && !isDecorativeLine(l)

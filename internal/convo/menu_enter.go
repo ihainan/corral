@@ -666,7 +666,7 @@ var (
 	menuPromptHeaderRe    = regexp.MustCompile(`(?i)^(?:` +
 		`(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$` +
 		`|run\s+command\??$` +
-		`|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b` +
+		`|would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed)\?$` +
 		`|(?:△\s*)?permission\s+required\b` +
 		`|do\s+you\s+trust\b` +
 		`|accessing\s+workspace:?$` +
@@ -685,13 +685,14 @@ var (
 		`)`)
 
 	// codexKnownHeaderRe anchors Codex prompt subjects strictly on Codex's own
-	// known headers (never on generic phrases like "write file" inside a command
-	// body). Kept in parity with web/src/terminal/menu.ts.
+	// top-level known headers (never on generic phrases like "write file" inside
+	// a command body, and never on "Trust this folder?" which appears BELOW the
+	// directory path in Folder access cards so clipping "Folder access" can never
+	// drop the differing directory path). Kept in parity with web/src/terminal/menu.ts.
 	codexKnownHeaderRe = regexp.MustCompile(`(?i)^(?:` +
 		`would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$` +
 		`|questions?\s+\d+/\d+\b` +
 		`|folder\s+access:?$` +
-		`|trust\s+this\s+folder\?(?:\s|$)` +
 		`|(?:[✨⚡⬆]\s*)?update\s+available\b` +
 		`|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)` +
 		`|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b` +
@@ -741,7 +742,7 @@ func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex
 			break
 		}
 		if k > start {
-			indented := strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "\t")
+			indented := MenuLineLeadIndent(l) >= 2
 			if !indented && IsSolidRuleLine(l) {
 				break
 			}
@@ -772,21 +773,38 @@ func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex
 	return false
 }
 
-func lineLeadSpaces(l string) int {
+// MenuLineLeadIndent computes the leading whitespace width of a line after
+// stripping box side borders ("│...│"): ASCII space = 1, Tab = 2, full-width
+// ideographic space (U+3000) = 2, any other Unicode space = 1.
+// Kept in strict parity with menuLineLeadIndent in web/src/terminal/menu.ts.
+func MenuLineLeadIndent(l string) int {
 	unboxed := stripBoxBorders(l)
 	n := 0
 	for _, r := range unboxed {
-		if r == ' ' {
+		switch {
+		case r == ' ':
 			n++
-		} else if r == '\t' {
+		case r == '\t', r == '\u3000':
 			n += 2
-		} else {
-			break
+		case unicode.IsSpace(r):
+			n++
+		default:
+			return n
 		}
 	}
 	return n
 }
 
+// menuPromptSubjectSliceFor isolates the comparison subject directly above the
+// menu options.
+//
+// HARD SAFETY RULE: prompt comparison may ONLY reject on uncertainty (false
+// negative), NEVER equate distinct prompts (false positive). Therefore subject
+// slicing may ONLY expand upward, NEVER shrink: when multiple header candidates
+// appear after the current turn/box boundary, we ALWAYS anchor at the EARLIEST
+// (top-most) candidate so pseudo-headers inside a command/approval body can
+// never discard differing content above them. If body cues appear above the
+// top-most candidate, we keep the full turn block lines[turnBound:top].
 func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 	if top <= 0 || len(lines) == 0 {
 		return nil
@@ -802,16 +820,18 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			}
 			break
 		}
-		// Anchor Codex subjects strictly on Codex's known headers, scanning up to
-		// the turn boundary and picking the TOP-MOST known header so text inside
-		// a command body can never be mistaken for the prompt header.
+		// Anchor Codex subjects strictly on Codex's known top-level headers,
+		// scanning up to the turn boundary and ALWAYS picking the EARLIEST
+		// (top-most) candidate so text inside a command body can never drop
+		// earlier content (scrollback pseudo-headers can only fail safe by
+		// widening the subject and causing a mismatch).
 		turnBound := 0
 		topHeader := -1
 		seenContent := false
 		for i := top - 1; i >= 0; i-- {
 			l := lines[i]
 			trimmed := strings.TrimSpace(l)
-			indented := strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "\t")
+			indented := MenuLineLeadIndent(l) >= 2
 			if !indented && IsSolidRuleLine(l) {
 				if seenContent {
 					turnBound = i + 1
@@ -854,7 +874,8 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 		}
 		return lines[turnBound:top]
 	}
-	bound := 0
+	turnBound := 0
+	topHeader := -1
 	boxDepth := 0
 	seenContent := false
 	for i := top - 1; i >= 0; i-- {
@@ -869,23 +890,23 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 				boxDepth--
 				continue
 			}
-			bound = i
+			turnBound = i
 			break
 		}
 		if boxDepth > 0 {
 			continue
 		}
-		indented := strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "\t")
+		indented := MenuLineLeadIndent(l) >= 2
 		if !indented && IsSolidRuleLine(l) {
 			if seenContent {
-				bound = i + 1
+				turnBound = i + 1
 				break
 			}
 			continue
 		}
 		if isMenuTurnBoundary(l) {
 			if seenContent {
-				bound = i + 1
+				turnBound = i + 1
 				break
 			}
 			continue
@@ -897,25 +918,31 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 		unboxed := stripBoxBorders(l)
 		clean := strings.TrimSpace(unboxed)
 		if isAskTabBarLine(clean) {
-			bound = i
+			turnBound = i
 			break
 		}
-		leadSpaces := lineLeadSpaces(l)
-		if leadSpaces <= 1 && matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, false) {
+		leadIndent := MenuLineLeadIndent(l)
+		if leadIndent <= 1 && matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, false) {
 			// Codex plan cards render the proposed plan body ABOVE
 			// "Implement this plan?" — keep the full prefix so any change to
 			// the plan body is detected before confirming.
 			return lines[:top]
 		}
-		if leadSpaces <= 1 && matchWrappedHeader(lines, i, top, menuPromptHeaderRe, false) {
-			if i > 0 && lineLeadSpaces(lines[i-1]) <= 1 && matchWrappedHeader(lines, i-1, top, menuPromptHeaderRe, false) {
-				continue
-			}
-			bound = i
-			break
+		if leadIndent <= 1 && matchWrappedHeader(lines, i, top, menuPromptHeaderRe, false) {
+			// Never break on the first (bottom-most) header candidate: keep
+			// scanning up to turnBound so the EARLIEST candidate always wins.
+			topHeader = i
 		}
 	}
-	return lines[bound:top]
+	if topHeader >= 0 {
+		for j := turnBound; j < topHeader; j++ {
+			if codexBodyFieldRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[j]))) {
+				return lines[turnBound:top]
+			}
+		}
+		return lines[topHeader:top]
+	}
+	return lines[turnBound:top]
 }
 
 func leadingSpaceCount(s string) int {

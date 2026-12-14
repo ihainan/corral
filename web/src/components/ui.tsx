@@ -12,8 +12,11 @@ export const isCoarse = () =>
 
 // Whether a media query matches, kept up to date (a window resized, a tablet turned).
 export function useMedia(query: string): boolean {
-  const [on, setOn] = useState(() => window.matchMedia(query).matches)
+  const [on, setOn] = useState(
+    () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches,
+  )
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const m = window.matchMedia(query)
     const f = () => setOn(m.matches)
     f()
@@ -1216,14 +1219,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
   )
   const [heightTick, setHeightTick] = useState(0)
+  const [clearFocusSeq, setClearFocusSeq] = useState(0)
   const [, setLangTick] = useState(0)
   const nextId = useRef(1)
   const toastsRef = useRef<HTMLDivElement | null>(null)
   const prevVisibleIdsRef = useRef<number[]>([])
   const renderedVisibleIdsRef = useRef<number[]>([])
   const prevRenderedVisibleIdsRef = useRef<number[]>([])
+  const prevVisibleControlsKeyRef = useRef<string>('')
   const prevFocusBeforeToastRef = useRef<HTMLElement | null>(null)
   const focusedControlRoleRef = useRef<'close' | 'action' | 'link' | null>(null)
+  const focusedRef = useRef(false)
+  const focusedToastIdRef = useRef<number | null>(null)
+  const pendingClearFocusRef = useRef<{ prev: HTMLElement | null } | null>(null)
   const itemHeightsRef = useRef<Map<number, { h: number; wKey: string }>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
@@ -1240,6 +1248,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const clear = useCallback(() => {
+    const root = toastsRef.current
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    const hadFocusInToasts =
+      focusedRef.current || Boolean(root && active && typeof root.contains === 'function' && root.contains(active))
+    if (hadFocusInToasts) {
+      pendingClearFocusRef.current = { prev: prevFocusBeforeToastRef.current }
+      setClearFocusSeq((n) => n + 1)
+    } else {
+      pendingClearFocusRef.current = null
+    }
     for (const st of timerStateRef.current.values()) {
       if (st.timer !== null) clearTimeout(st.timer)
     }
@@ -1251,6 +1269,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     prevRenderedVisibleIdsRef.current = []
     prevFocusBeforeToastRef.current = null
     focusedControlRoleRef.current = null
+    focusedRef.current = false
+    focusedToastIdRef.current = null
     settledVisibleIdsRef.current = null
     setHovered(false)
     setFocused(false)
@@ -1642,6 +1662,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       : []
   const baseCandidateIdsKey = baseCandidates.map((x) => x.id).join(',')
   const visibleIdsKey = visible.map((x) => x.id).join(',')
+  const visibleControlsKey = visible
+    .map((x) => `${x.id}:${x.action ? 1 : 0}:${x.link ? 1 : 0}:${x.sticky || x.notice ? 1 : 0}`)
+    .join(',')
   const allItemIdsKey = items.map((x) => x.id).join(',')
   const probeIdsKey = unmeasuredToProbe.map((x) => x.id).join(',')
   const timersPaused = hovered || focused || held || isToastTimerHeld()
@@ -1710,41 +1733,100 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     if (changed || needsReclip) setHeightTick((n) => n + 1)
   }, [items, allItemIdsKey, probeIdsKey, baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
 
-  // Recover keyboard focus if the focused toast was dismissed, collapsed, or
-  // unmounted (e.g. a promoted waiting toast displaced when window height returns):
-  // move focus to the same button type on the next still-visible toast, or else
-  // back to a sensible place before the toast region rather than dropping to body.
+  // Recover keyboard focus across ALL toast unmount paths (single close, timeout
+  // dismiss, batch clearAllToasts/clear, session switch/logout/MFA, height change,
+  // queue eviction, and same-ID .update() removing the focused action/link button):
+  // move focus to the same button role on the remaining/next visible toast, or else
+  // restore to prevFocusBeforeToast / a sensible focusable element outside .toasts
+  // rather than dropping to document.body.
   useLayoutEffect(() => {
     const prevOrder = prevRenderedVisibleIdsRef.current
+    const prevControlsKey = prevVisibleControlsKeyRef.current
     const nextOrder = visible.map((x) => x.id)
     prevRenderedVisibleIdsRef.current = nextOrder
-    if (!focused || typeof document === 'undefined') return
+    prevVisibleControlsKeyRef.current = visibleControlsKey
+    const pendingClear = pendingClearFocusRef.current
+    if (pendingClear) pendingClearFocusRef.current = null
+    if (typeof document === 'undefined') return
     const root = toastsRef.current
-    if (!root || typeof root.contains !== 'function') return
     const active = document.activeElement
-    if (active && root.contains(active)) return
+    if (root && typeof root.contains === 'function' && active && root.contains(active)) return
     const lostToBody =
       !active ||
       active === document.body ||
       active === document.documentElement ||
       !(active as HTMLElement).isConnected
+
+    const restoreOutside = (prevEl: HTMLElement | null) => {
+      restoreFocus(prevEl, root, () => {
+        if (typeof document.querySelectorAll !== 'function') return null
+        const candidates = document.querySelectorAll<HTMLElement>(
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        )
+        for (const el of candidates) {
+          if (root && typeof root.contains === 'function' && root.contains(el)) continue
+          if (isFocusableVisible(el)) return el
+        }
+        return null
+      })
+    }
+
+    if (pendingClear) {
+      if (lostToBody) restoreOutside(pendingClear.prev)
+      return
+    }
+
+    const wasFocused = focused || focusedRef.current
+    if (!wasFocused) {
+      focusedRef.current = false
+      focusedToastIdRef.current = null
+      focusedControlRoleRef.current = null
+      prevFocusBeforeToastRef.current = null
+      return
+    }
+
     if (!lostToBody) {
+      focusedRef.current = false
+      focusedToastIdRef.current = null
       setFocused(false)
       setFocusedToastId(null)
       focusedControlRoleRef.current = null
       prevFocusBeforeToastRef.current = null
       return
     }
+
+    // Only recover when the visible toast set or its interactive controls actually
+    // changed (unmount/update), not when the user clicked empty page background.
+    const layoutChanged =
+      prevControlsKey !== visibleControlsKey ||
+      prevOrder.length !== nextOrder.length ||
+      prevOrder.some((id, idx) => id !== nextOrder[idx])
+    if (!layoutChanged) {
+      if (!focused) {
+        focusedRef.current = false
+        focusedToastIdRef.current = null
+        focusedControlRoleRef.current = null
+        prevFocusBeforeToastRef.current = null
+      }
+      return
+    }
+
+    const targetFocusedId = focusedToastId ?? focusedToastIdRef.current
     if (root && nextOrder.length > 0 && typeof root.querySelector === 'function') {
-      const oldIdx = focusedToastId != null ? prevOrder.indexOf(focusedToastId) : -1
+      const oldIdx = targetFocusedId != null ? prevOrder.indexOf(targetFocusedId) : -1
       const nextSet = new Set(nextOrder)
       const candidateIds: number[] = []
+      // If the focused toast itself is still visible (e.g. .update() removed its
+      // focused action/link button), keep focus on its remaining control first.
+      if (targetFocusedId != null && nextSet.has(targetFocusedId)) {
+        candidateIds.push(targetFocusedId)
+      }
       if (oldIdx >= 0) {
         for (let i = oldIdx + 1; i < prevOrder.length; i++) {
-          if (nextSet.has(prevOrder[i])) candidateIds.push(prevOrder[i])
+          if (nextSet.has(prevOrder[i]) && !candidateIds.includes(prevOrder[i])) candidateIds.push(prevOrder[i])
         }
         for (let i = oldIdx - 1; i >= 0; i--) {
-          if (nextSet.has(prevOrder[i])) candidateIds.push(prevOrder[i])
+          if (nextSet.has(prevOrder[i]) && !candidateIds.includes(prevOrder[i])) candidateIds.push(prevOrder[i])
         }
       }
       for (const id of nextOrder) {
@@ -1777,27 +1859,22 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         (roleSel ? tryFocusInCard(roleSel) : false) ||
         tryFocusInCard('.toast-close, .toast-action, .toast-link, button:not(:disabled), a[href]')
       if (moved && movedToId !== null) {
+        focusedRef.current = true
+        focusedToastIdRef.current = movedToId
+        setFocused(true)
         setFocusedToastId(movedToId)
         return
       }
     }
     const prevBefore = prevFocusBeforeToastRef.current
+    focusedRef.current = false
+    focusedToastIdRef.current = null
     setFocused(false)
     setFocusedToastId(null)
     focusedControlRoleRef.current = null
     prevFocusBeforeToastRef.current = null
-    restoreFocus(prevBefore, root, () => {
-      if (typeof document.querySelectorAll !== 'function') return null
-      const candidates = document.querySelectorAll<HTMLElement>(
-        'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-      )
-      for (const el of candidates) {
-        if (root && root.contains(el)) continue
-        if (isFocusableVisible(el)) return el
-      }
-      return null
-    })
-  }, [focused, focusedToastId, visibleIdsKey])
+    restoreOutside(prevBefore)
+  }, [focused, focusedToastId, visibleIdsKey, visibleControlsKey, clearFocusSeq])
 
   // Start lifetime timers only when an item is actually rendered visible in a
   // foreground tab after clipping, fire onShown once on first settled foreground
@@ -1980,22 +2057,35 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           ) {
             prevFocusBeforeToastRef.current = rel
           }
+          focusedRef.current = true
           setFocused(true)
           const target = e?.target as HTMLElement | null
           const toastEl = target?.closest?.<HTMLElement>('.toast[data-toast-id]')
           const id = toastEl ? Number(toastEl.dataset.toastId) : null
-          setFocusedToastId(id && id > 0 ? id : null)
+          const nextFocusedId = id && id > 0 ? id : null
+          focusedToastIdRef.current = nextFocusedId
+          setFocusedToastId(nextFocusedId)
           if (target?.closest?.('.toast-close')) focusedControlRoleRef.current = 'close'
           else if (target?.closest?.('.toast-action')) focusedControlRoleRef.current = 'action'
           else if (target?.closest?.('.toast-link')) focusedControlRoleRef.current = 'link'
           else focusedControlRoleRef.current = null
         }}
         onBlur={(e) => {
-          if (!e.currentTarget?.contains?.(e.relatedTarget as Node | null)) {
+          const rel = (e?.relatedTarget as Node | null) ?? null
+          if (!e.currentTarget?.contains?.(rel)) {
             setFocused(false)
             setFocusedToastId(null)
-            focusedControlRoleRef.current = null
-            prevFocusBeforeToastRef.current = null
+            // When rel is non-null, focus genuinely moved to another element
+            // outside .toasts, so clear saved recovery refs immediately. When
+            // rel is null (DOM unmount of the focused button or click on empty
+            // background), keep prevFocusBeforeToastRef / focusedControlRoleRef
+            // / focusedToastIdRef intact until the layout effect runs.
+            if (rel !== null) {
+              focusedRef.current = false
+              focusedToastIdRef.current = null
+              focusedControlRoleRef.current = null
+              prevFocusBeforeToastRef.current = null
+            }
           }
         }}
       >

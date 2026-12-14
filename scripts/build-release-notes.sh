@@ -128,6 +128,29 @@ def split_inline_code(line: str) -> list[tuple[str, bool]]:
     return parts
 
 
+def mask_inline_code(line: str) -> tuple[str, list[tuple[str, str]]]:
+    """Replace inline code spans with opaque placeholders absent from line."""
+    sentinel = "\x00IC"
+    while sentinel in line:
+        sentinel += "X"
+    placeholders: list[tuple[str, str]] = []
+    out: list[str] = []
+    for seg, is_code in split_inline_code(line):
+        if is_code:
+            tok = f"{sentinel}{len(placeholders)}\x00"
+            placeholders.append((tok, seg))
+            out.append(tok)
+        else:
+            out.append(seg)
+    return "".join(out), placeholders
+
+
+def unmask_inline_code(text: str, placeholders: list[tuple[str, str]]) -> str:
+    for tok, orig in placeholders:
+        text = text.replace(tok, orig)
+    return text
+
+
 def rewrite_relative_links(text: str) -> str:
     out: list[str] = []
     for line, in_fence in iter_fence_aware_lines(text):
@@ -147,17 +170,12 @@ def rewrite_relative_links(text: str) -> str:
                 dest = f"{base_url}/{mp.group(2)}"
             out.append(f"{indent}[{label}]:{sep}{dest}{rest}{eol}")
             continue
-        rebuilt: list[str] = []
-        for seg, is_code in split_inline_code(body):
-            if is_code:
-                rebuilt.append(seg)
-            else:
-                seg = INLINE_ANGLE_RE.sub(rf"](<{base_url}/\2>\3)", seg)
-                seg = INLINE_PLAIN_RE.sub(
-                    lambda m: f"]({base_url}/{m.group(2)}{m.group(3) or ''})", seg
-                )
-                rebuilt.append(seg)
-        out.append("".join(rebuilt) + eol)
+        masked, placeholders = mask_inline_code(body)
+        masked = INLINE_ANGLE_RE.sub(rf"](<{base_url}/\2>\3)", masked)
+        masked = INLINE_PLAIN_RE.sub(
+            lambda m: f"]({base_url}/{m.group(2)}{m.group(3) or ''})", masked
+        )
+        out.append(unmask_inline_code(masked, placeholders) + eol)
     return "".join(out)
 
 
@@ -210,7 +228,9 @@ def disambiguate_zh_refs(en_text: str, zh_text: str) -> str:
     if not drop_norms and not rename_map:
         return zh_text
 
-    def rewrite_uses(seg: str) -> str:
+    def rewrite_uses(body_line: str) -> str:
+        masked, placeholders = mask_inline_code(body_line)
+
         def repl(m: re.Match[str]) -> str:
             if m.group(1) is not None:
                 # Inline link: keep verbatim
@@ -219,24 +239,24 @@ def disambiguate_zh_refs(en_text: str, zh_text: str) -> str:
                 # Full [text][ref] or collapsed [ref][]
                 prefix, ref = m.group(2), m.group(3)
                 if ref:
-                    key = norm_label(ref)
+                    key = norm_label(unmask_inline_code(ref, placeholders))
                     if key in rename_map:
                         return f"{prefix}[{rename_map[key]}]"
                     return m.group(0)
                 # Collapsed [ref][] or ![ref][]
                 inner = prefix[2:-1] if prefix.startswith("![") else prefix[1:-1]
-                key = norm_label(inner)
+                key = norm_label(unmask_inline_code(inner, placeholders))
                 if key in rename_map:
                     return f"{prefix}[{rename_map[key]}]"
                 return m.group(0)
             # Shortcut [ref] or ![ref]
             prefix, label = m.group(4), m.group(5)
-            key = norm_label(label)
+            key = norm_label(unmask_inline_code(label, placeholders))
             if key in rename_map:
                 return f"{prefix}[{rename_map[key]}]"
             return m.group(0)
 
-        return REF_USE_RE.sub(repl, seg)
+        return unmask_inline_code(REF_USE_RE.sub(repl, masked), placeholders)
 
     out: list[str] = []
     for line, in_fence in iter_fence_aware_lines(zh_text):
@@ -259,11 +279,7 @@ def disambiguate_zh_refs(en_text: str, zh_text: str) -> str:
         if not rename_map:
             out.append(line)
             continue
-        rebuilt = [
-            seg if is_code else rewrite_uses(seg)
-            for seg, is_code in split_inline_code(body)
-        ]
-        out.append("".join(rebuilt) + eol)
+        out.append(rewrite_uses(body) + eol)
     return "".join(out)
 
 

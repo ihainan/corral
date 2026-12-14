@@ -32,7 +32,7 @@ I18N_SOURCE_RE = re.compile(
 EN_SWITCHER_RE = re.compile(r"^\*\*English\*\*\s*\|\s*\[简体中文\]\(([^)]+)\)\s*$")
 ZH_SWITCHER_RE = re.compile(r"^\[English\]\(([^)]+)\)\s*\|\s*\*\*简体中文\*\*\s*$")
 
-MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\((<[^>\n]+>|[^)\s]+)(?:\s+\"[^\"]*\")?\)")
 MD_REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(<[^>\n]+>|[^\s]+)")
 HTML_LINK_RE = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""")
 GO_CORRAL_LITERAL_RE = re.compile(r'"(CORRAL_[A-Z0-9_]+)"')
@@ -244,13 +244,14 @@ def check_relative_links(path: Path, root: Path) -> list[str]:
 
         for raw_target in targets:
             target = raw_target.strip()
+            # Strip optional angle brackets in Markdown links like <https://...> or <path>
+            # BEFORE checking external schemes / protocol-relative URLs.
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1].strip()
             if not target or target.startswith("#"):
                 continue
-            if target.startswith(EXTERNAL_SCHEMES) or target.startswith("//"):
+            if target.lower().startswith(EXTERNAL_SCHEMES) or target.startswith("//"):
                 continue
-            # Strip optional angle brackets in Markdown links like <path>
-            if target.startswith("<") and target.endswith(">"):
-                target = target[1:-1]
             path_part = target.split("#", 1)[0].split("?", 1)[0]
             if not path_part:
                 continue

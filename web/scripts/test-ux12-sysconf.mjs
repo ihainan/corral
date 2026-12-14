@@ -26,6 +26,7 @@ let curState = null
 const pushCalls = []
 const replaceCalls = []
 const popListeners = []
+const hashListeners = []
 function applyStubUrl(url) {
   const s = String(url)
   const [beforeHash, hashPart] = s.split('#')
@@ -68,6 +69,7 @@ globalThis.window = {
   location: globalThis.location,
   addEventListener(ev, fn) {
     if (ev === 'popstate') popListeners.push(fn)
+    if (ev === 'hashchange') hashListeners.push(fn)
   },
   removeEventListener() {},
 }
@@ -891,6 +893,305 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
       hist.flush()
       assert.equal(curPath + curHash, '/admin/settings#storage', 'Item 4: Forward after leaving /admin/settings returns to /admin/settings#storage')
       assert.equal(hist.index(), 1)
+    }
+
+    // --- Mode C (Round 2 Findings #2 & #3): Unstamped entries, mid-confirm push, rapid double Back, timeout ---
+    {
+      // Helper: create a browser history starting with arbitrary pre-existing entries & index.
+      function createPresetHistory(initialEntries, startIdx, asyncGo = false) {
+        const entries = initialEntries.map((e) => ({ url: e.url, state: e.state }))
+        let idx = startIdx
+        const pendingTasks = []
+        const syncLoc = () => {
+          curState = entries[idx].state
+          applyStubUrl(entries[idx].url)
+        }
+        const flushOne = () => {
+          const fn = pendingTasks.shift()
+          if (fn) fn()
+        }
+        const flush = () => {
+          while (pendingTasks.length > 0) flushOne()
+        }
+        const go = (delta) => {
+          const next = idx + delta
+          if (next < 0 || next >= entries.length) return
+          const run = () => {
+            idx = next
+            syncLoc()
+            for (const fn of popListeners) fn()
+          }
+          if (asyncGo) pendingTasks.push(run)
+          else run()
+        }
+        const hist = {
+          get state() {
+            return entries[idx].state
+          },
+          get length() {
+            return entries.length
+          },
+          pushState(s, _t, url) {
+            const nextUrl = url === '' || url == null ? entries[idx].url : String(url)
+            entries.splice(idx + 1)
+            entries.push({ url: nextUrl, state: s })
+            idx = entries.length - 1
+            syncLoc()
+          },
+          replaceState(s, _t, url) {
+            const nextUrl = url === '' || url == null ? entries[idx].url : String(url)
+            entries[idx] = { url: nextUrl, state: s }
+            syncLoc()
+          },
+          go,
+          back() {
+            go(-1)
+          },
+          forward() {
+            go(1)
+          },
+          // Deliver a raw popstate moving to an absolute index without waiting in the queue
+          // (simulates a user pressing Back a second time before an async revert settles).
+          deliverDirectPop(targetIdx) {
+            idx = targetIdx
+            syncLoc()
+            for (const fn of popListeners) fn()
+          },
+          // Fire hashchange directly on the current entry (simulates hash-only updates).
+          fireHashChange(newHash) {
+            const base = entries[idx].url.split('#')[0]
+            entries[idx] = { url: base + newHash, state: entries[idx].state }
+            syncLoc()
+            for (const fn of hashListeners) fn()
+          },
+          urls: () => entries.map((e) => e.url),
+          states: () => entries.map((e) => e.state),
+          index: () => idx,
+          pendingCount: () => pendingTasks.length,
+          flush,
+          flushOne,
+        }
+        syncLoc()
+        return hist
+      }
+
+      // C1 (Finding #2): Back to unstamped pre-Corral entry (state without __corralIdx)
+      {
+        const preState = { external: 'pre-corral' }
+        const hist = createPresetHistory(
+          [
+            { url: '/pre-corral', state: preState },
+            { url: '/hosts', state: null },
+          ],
+          1,
+          false,
+        )
+        globalThis.history = hist
+        router.navigate('/admin/settings#storage')
+        assert.deepEqual(hist.urls(), ['/pre-corral', '/hosts', '/admin/settings#storage'])
+        assert.equal(hist.index(), 2)
+
+        let lastFrom = ''
+        let lastTo = ''
+        let pendingProceed = null
+        const off = router.registerNavGuard((to, proceed, from) => {
+          lastFrom = from
+          lastTo = to
+          pendingProceed = proceed
+          return true
+        })
+
+        // Jump straight back to pre-Corral unstamped entry at index 0 (go(-2)):
+        // Must NOT guess direction (+1), must NOT mutate /pre-corral's state, must NOT leave pendingRevert active!
+        globalThis.history.go(-2)
+        assert.equal(lastFrom, '/admin/settings#storage')
+        assert.equal(lastTo, '/pre-corral')
+        assert.equal(curPath + curHash, '/admin/settings#storage', 'C1: stays on Settings after blocking Back to unstamped entry')
+        assert.deepEqual(hist.states()[0], preState, 'C1: unstamped pre-Corral entry state must not be overwritten')
+        assert.equal(router.isPendingHistoryNavigation(), false, 'C1: must not be stuck waiting for popstate')
+
+        // hashchange must NOT be swallowed after blocking an unstamped entry
+        let hashNavs = 0
+        const offNav = router.onNavigate(() => {
+          hashNavs += 1
+        })
+        hist.fireHashChange('#security')
+        assert.equal(curPath + curHash, '/admin/settings#security', 'C1: hashchange must still work')
+        assert.equal(hashNavs, 1, 'C1: hashchange notifies listeners')
+        offNav()
+
+        // Try Back to /pre-corral again and Confirm Discard -> lands on /pre-corral with original state intact
+        globalThis.history.back()
+        assert.equal(lastTo, '/pre-corral')
+        off()
+        pendingProceed()
+        assert.equal(curPath + curHash, '/pre-corral', 'C1: Discard lands cleanly on unstamped /pre-corral')
+        assert.deepEqual(hist.states()[0], preState, 'C1: pre-Corral entry state remains untouched after Discard')
+      }
+
+      // C2 (Finding #2): Forward to unstamped external entry ahead of Settings
+      {
+        const extState = { extForward: true }
+        const hist = createPresetHistory(
+          [
+            { url: '/hosts', state: null },
+            { url: '/ext-forward', state: extState },
+          ],
+          0,
+          false,
+        )
+        globalThis.history = hist
+        // Stamp current entry at 0 via replaceHistoryState without truncating index 1
+        router.replaceHistoryState(null, '/admin/settings#storage')
+        assert.deepEqual(hist.urls(), ['/admin/settings#storage', '/ext-forward'])
+        assert.equal(hist.index(), 0)
+
+        let pendingProceed = null
+        let lastTo = ''
+        const off = router.registerNavGuard((to, proceed) => {
+          lastTo = to
+          pendingProceed = proceed
+          return true
+        })
+
+        // Forward to unstamped index 1 -> Cancel keeps us on Settings, target state untouched, no stuck pendingRevert
+        globalThis.history.forward()
+        assert.equal(lastTo, '/ext-forward')
+        assert.equal(curPath + curHash, '/admin/settings#storage')
+        assert.deepEqual(hist.states()[1], extState, 'C2: unstamped forward entry state must not be mutated')
+        assert.equal(router.isPendingHistoryNavigation(), false, 'C2: no stuck pendingRevert on unstamped forward')
+
+        // Confirm Discard -> lands cleanly on /ext-forward
+        off()
+        pendingProceed()
+        assert.equal(curPath + curHash, '/ext-forward', 'C2: Discard lands on /ext-forward')
+        assert.deepEqual(hist.state, extState)
+      }
+
+      // C3 (Finding #2): Timeout fallback unblocks stuck pendingRevert and restores hashchange
+      {
+        const origSetTimeout = globalThis.setTimeout
+        const origClearTimeout = globalThis.clearTimeout
+        const timers = new Map()
+        let nextTimerId = 1
+        globalThis.setTimeout = (fn) => {
+          const id = nextTimerId++
+          timers.set(id, fn)
+          return id
+        }
+        globalThis.clearTimeout = (id) => {
+          timers.delete(id)
+        }
+        try {
+          const hist = createPresetHistory([{ url: '/hosts', state: null }], 0, true)
+          globalThis.history = hist
+          router.navigate('/admin/settings#storage')
+          const off = router.registerNavGuard(() => true)
+          globalThis.history.back()
+          hist.flushOne() // delivers initial Back -> schedules async revert + timeout
+          assert.equal(router.isPendingHistoryNavigation(), true, 'C3: pendingRevert active before revert arrives')
+          assert.ok(timers.size >= 1, 'C3: pendingRevert scheduled a timeout fallback')
+          // Simulate dropped popstate by firing the timeout directly (without flushing revert)
+          for (const fn of [...timers.values()]) fn()
+          timers.clear()
+          assert.equal(router.isPendingHistoryNavigation(), false, 'C3: timeout clears stuck pendingRevert')
+
+          // hashchange must work again after timeout recovery
+          let hashNotified = 0
+          const offNav = router.onNavigate(() => {
+            hashNotified += 1
+          })
+          hist.fireHashChange('#recovered')
+          assert.equal(hashNotified, 1, 'C3: hashchange is not swallowed after timeout recovery')
+          offNav()
+          off()
+        } finally {
+          globalThis.setTimeout = origSetTimeout
+          globalThis.clearTimeout = origClearTimeout
+        }
+      }
+
+      // C4 (Finding #3): Inserting a new history entry during confirm dialog abandons stale replay
+      {
+        const hist = createPresetHistory([{ url: '/hosts', state: null }], 0, false)
+        globalThis.history = hist
+        router.navigate('/admin/settings#storage')
+        assert.deepEqual(hist.urls(), ['/hosts', '/admin/settings#storage'])
+        assert.equal(hist.index(), 1)
+
+        let pendingProceed = null
+        const off = router.registerNavGuard((_to, proceed) => {
+          pendingProceed = proceed
+          return true
+        })
+
+        // Back from index 1 -> 0 is blocked and reverted synchronously back to index 1
+        globalThis.history.back()
+        assert.equal(hist.index(), 1)
+        assert.equal(curPath + curHash, '/admin/settings#storage')
+
+        // While confirm dialog is open, a same-URL history entry is pushed (e.g. mobile subagent sheet)
+        router.pushHistoryState({ corralSub: true }, '')
+        assert.equal(hist.index(), 2)
+        assert.deepEqual(hist.urls(), ['/hosts', '/admin/settings#storage', '/admin/settings#storage'])
+
+        // User clicks Discard: stale go(-1) replay MUST be abandoned because entry index changed (2 !== 1)!
+        let navCalls = 0
+        const offNav = router.onNavigate(() => {
+          navCalls += 1
+        })
+        off()
+        pendingProceed()
+        offNav()
+        assert.equal(hist.index(), 2, 'C4: stale replay must not run go(-1) after new entry was pushed during confirm')
+        assert.equal(curPath + curHash, '/admin/settings#storage', 'C4: stays at current entry when replay is abandoned')
+        assert.equal(navCalls, 0)
+      }
+
+      // C5 (Finding #3): Rapid double Back racing with async pendingRevert
+      {
+        const hist = createPresetHistory([{ url: '/a', state: null }], 0, true)
+        globalThis.history = hist
+        router.navigate('/b')
+        router.navigate('/admin/settings#storage')
+        assert.deepEqual(hist.urls(), ['/a', '/b', '/admin/settings#storage'])
+        assert.equal(hist.index(), 2)
+
+        const seenGuards = []
+        let latestProceed = null
+        const off = router.registerNavGuard((to, proceed, from) => {
+          seenGuards.push({ from, to })
+          latestProceed = proceed
+          return true
+        })
+
+        // 1st Back lands on /b (idx 1) -> blocked, schedules async revert go(+1) expecting idx 2
+        globalThis.history.back()
+        hist.flushOne()
+        assert.deepEqual(seenGuards, [{ from: '/admin/settings#storage', to: '/b' }])
+        assert.equal(router.isPendingHistoryNavigation(), true)
+
+        // 2nd Back arrives at /a (idx 0) BEFORE the async revert to idx 2 fires!
+        // Router must NOT treat idx 0 as revert completion and must preserve from='/admin/settings#storage'.
+        hist.deliverDirectPop(0)
+        assert.deepEqual(seenGuards, [
+          { from: '/admin/settings#storage', to: '/b' },
+          { from: '/admin/settings#storage', to: '/a' },
+        ], 'C5: rapid 2nd Back keeps confirmed from="/admin/settings#storage" and is not mistaken for revert completion')
+
+        // Flush remaining async revert events -> converges cleanly back on idx 2 (/admin/settings#storage)
+        hist.flush()
+        assert.equal(hist.index(), 2, 'C5: async revert converges back to Settings (idx 2)')
+        assert.equal(curPath + curHash, '/admin/settings#storage')
+        assert.equal(router.isPendingHistoryNavigation(), false)
+
+        // Now confirming latest guard's proceed() moves cleanly to the requested target
+        off()
+        const targetBeforeConfirm = seenGuards.at(-1).to
+        latestProceed()
+        hist.flush()
+        assert.equal(curPath + curHash, targetBeforeConfirm, 'C5: confirming after rapid Back lands on target')
+      }
     }
   } finally {
     globalThis.history = savedHistory

@@ -21,7 +21,7 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices, codexAsk, codexMenu, codexQuestionKey, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
+const { choices, codexAsk, codexMenu, codexQuestionKey, menuLineLeadIndent, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
   `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
 )
 
@@ -276,6 +276,139 @@ for (const tc of cases) {
   assert.equal(commentOpts[1].rawLabel, wantCommentOpt2, 'TS choices rawLabel must resolve screen rule touch /tmp/file-name')
   const commentRefined = refineCodexChoices(commentOpts, commentCmd)
   assert.equal(commentRefined[1].label, wantCommentOpt2, 'TS refineCodexChoices must not match inside # comment')
+
+  // Round-2 review findings #1, #4, #5: hard safety rule & Go/TS indent parity.
+  // 1. Antigravity body ending with 3-line "Would you like to / run / this check again?"
+  const mkAgyTail = (withHead, op) =>
+    [
+      ...(withHead ? ['Allow execution?'] : []),
+      op,
+      'Would you like to',
+      'run',
+      'this check again?',
+      '',
+      '› 1. Allow once',
+      '  2. Deny',
+      '',
+      '1-2 to select · Esc to cancel',
+    ].join('\n')
+  assert.equal(
+    menuPromptSame(mkAgyTail(true, 'run first operation'), mkAgyTail(true, 'run second operation'), 'agy'),
+    false,
+    'TS menuPromptSame must reject agy prompts with 3-line Would you like to / run / this check again? tail (with header)',
+  )
+  assert.equal(
+    menuPromptSame(mkAgyTail(false, 'run first operation'), mkAgyTail(false, 'run second operation'), 'agy'),
+    false,
+    'TS menuPromptSame must reject agy prompts with 3-line Would you like to / run / this check again? tail (no header)',
+  )
+
+  // 2. Antigravity body with trailing "Bash / command" below real header: earliest candidate wins.
+  const mkAgyBash = (op) =>
+    ['Allow execution?', op, 'Bash', 'command', '', '› 1. Allow once', '  2. Deny', '', '1-2 to select · Esc to cancel'].join('\n')
+  assert.equal(
+    menuPromptSame(mkAgyBash('run first operation'), mkAgyBash('run second operation'), 'agy'),
+    false,
+    'TS menuPromptSame must pick earliest header candidate when body contains Bash / command',
+  )
+
+  // 3. Codex clipped "Folder access" with differing paths above 3-line "Trust / this / folder?"
+  const mkCodexClippedTrust = (dir) =>
+    [
+      `  ${dir}`,
+      '',
+      '  Trust',
+      '  this',
+      '  folder?',
+      '  Codex can read files here.',
+      '',
+      '› 1. Yes, trust this folder',
+      '  2. No, exit',
+      '',
+      '  Press enter to confirm or esc to go back',
+    ].join('\n')
+  assert.equal(
+    menuPromptSame(mkCodexClippedTrust('/one/project'), mkCodexClippedTrust('/two/project'), 'codex'),
+    false,
+    'TS menuPromptSame must reject clipped Codex Folder access with differing paths above Trust / this / folder?',
+  )
+
+  // 4. Go/TS leading indentation parity (Tab = 2, full-width space U+3000 = 2, box borders stripped).
+  const indentCases = [
+    ['plain', 0],
+    [' one', 1],
+    ['  two', 2],
+    ['\ttab', 2],
+    [' \tspace_tab', 3],
+    ['\u3000fullwidth', 2],
+    ['│\ttab_boxed│', 2],
+    ['│ one_boxed │', 1],
+    ['│  two_boxed│', 2],
+  ]
+  for (const [line, want] of indentCases) {
+    assert.equal(menuLineLeadIndent(line), want, `TS menuLineLeadIndent(${JSON.stringify(line)}) must equal ${want}`)
+  }
+  const mkTabAgy = (body, lead, wrapped) =>
+    [
+      '△ Permission required',
+      `   ${body}`,
+      ...(wrapped ? [`${lead}Would you like to`, '  proceed?'] : [`${lead}Would you like to proceed?`]),
+      '',
+      '› 1. Allow once',
+      '  2. Deny',
+      '',
+      '1-2 to select · Esc to cancel',
+    ].join('\n')
+  assert.equal(
+    menuPromptSame(mkTabAgy('different body A', '\t', true), mkTabAgy('different body B', '\t', false), 'agy'),
+    false,
+    'TS menuPromptSame must treat leading Tab as indent >= 2 and reject differing body above it',
+  )
+  assert.equal(
+    menuPromptSame(mkTabAgy('different body A', '\u3000', true), mkTabAgy('different body B', '\u3000', false), 'agy'),
+    false,
+    'TS menuPromptSame must treat leading full-width space as indent >= 2 and reject differing body above it',
+  )
+  const mkTabNoOuter = (body, lead) =>
+    [body, `${lead}Would you like to`, '  proceed?', '', '› 1. Allow once', '  2. Deny', '', '1-2 to select · Esc to cancel'].join('\n')
+  assert.equal(
+    menuPromptSame(mkTabNoOuter('op A', '\t'), mkTabNoOuter('op B', '\t'), 'agy'),
+    false,
+    'TS menuPromptSame must not anchor on Tab-indented pseudo-header even without outer header',
+  )
+
+  // 5. Codex scrollback pseudo-header above real command approval:
+  // menuPromptSame fails safe (false), while codexAsk display classification still identifies kind='run'.
+  const ask53 = narrow53.slice(narrow53.indexOf('  Would you like to'))
+  const scrollbackFakeEdits = [
+    '  Would you like to',
+    '  make the following',
+    '  edits?',
+    '  Description: earlier scrollback output',
+    '',
+    '',
+  ].join('\n')
+  assert.equal(
+    menuPromptSame(scrollbackFakeEdits + ask53, ask53, 'codex'),
+    false,
+    'TS menuPromptSame must fail safe when scrollback contains a pseudo-header without a turn boundary',
+  )
+  const cxWithScrollback = codexAsk(scrollbackFakeEdits + ask53)
+  assert.ok(
+    cxWithScrollback && cxWithScrollback.kind === 'run',
+    `codexAsk must classify real command approval as kind=run despite scrollback edits pseudo-header, got ${JSON.stringify(cxWithScrollback)}`,
+  )
+  // Heredoc-embedded fake edits header inside a real command approval must STILL classify as kind='run'.
+  const heredocFakeEdits = mkCodex(
+    `${cmdHead}cat <<'EOF'\n  Would you like to make the following edits?\n  Description: inside heredoc\n  EOF`,
+    'Yes, proceed (y)',
+    'No, and tell Codex what to do differently (esc)',
+  )
+  const cxHeredoc = codexAsk(heredocFakeEdits)
+  assert.ok(
+    cxHeredoc && cxHeredoc.kind === 'run',
+    `codexAsk must keep outer kind=run when heredoc body contains fake edits header, got ${JSON.stringify(cxHeredoc)}`,
+  )
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.

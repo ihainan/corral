@@ -163,6 +163,34 @@ class CheckDocsI18nTest(unittest.TestCase):
             self.assertFalse(any("no-file.md" in e for e in errs), errs)
             self.assertFalse(any("also-ignored.md" in e for e in errs), errs)
 
+    def test_angle_bracket_external_links_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cfg = (
+                "**English** | [简体中文](zh-CN/configuration.md)\n\n"
+                "# Configuration\n\n"
+                "`CORRAL_PUBLIC_URL`\n\n"
+                "See [site][site], [proto][proto], [mail][mail], [upper][upper], "
+                "[inline](<https://example.org/inline>), and [local](<zh-CN/configuration.md>).\n\n"
+                "[site]: <https://example.org/page>\n"
+                "[proto]: <//example.org/page>\n"
+                "[mail]: <mailto:ops@example.org>\n"
+                "[upper]: <HTTPS://example.org/upper>\n"
+            )
+            write(root / "docs" / "configuration.md", en_cfg)
+            mod.update_hash(root, ["docs/zh-CN/configuration.md"])
+            self.assertEqual(mod.run_checks(root), [])
+
+            # Broken angle-bracketed relative link MUST still be flagged.
+            write(
+                root / "docs" / "configuration.md",
+                en_cfg + "\n[broken]: <does-not-exist.md>\n",
+            )
+            mod.update_hash(root, ["docs/zh-CN/configuration.md"])
+            errs = mod.run_checks(root)
+            self.assertTrue(any("does-not-exist.md" in e for e in errs), errs)
+
     def test_env_var_missing_in_docs_and_ghost_in_docs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -701,6 +729,43 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertIn(f"[ops]: {base}/docs/operations.md", text)
             self.assertIn(f"[ops-zh]: {base}/docs/zh-CN/operations.md", text)
             self.assertIn("[运维][ops-zh]", text)
+
+    def test_inline_code_in_zh_ref_link_text_rewritten_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(
+                en,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### Added\n\n"
+                "- Run [run `corral`][setup] and [`corral`][].\n\n"
+                "[setup]: docs/operations.md\n"
+                "[`corral`]: docs/hosts.md\n",
+            )
+            write(
+                zh,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### 新增\n\n"
+                "- 参考 [运行 `corral`][setup]、[运行 ``a`b``][setup]、[`corral`][]、"
+                "[内联 `corral`](docs/zh-CN/operations.md)，以及字面量 `[setup]`。\n\n"
+                "[setup]: docs/zh-CN/operations.md\n"
+                "[`corral`]: docs/zh-CN/hosts.md\n",
+            )
+            proc, notes_path, _ = self.run_builder("v0.6.0", "ihainan/corral", en, zh, root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = notes_path.read_text(encoding="utf-8")
+            base = "https://github.com/ihainan/corral/blob/v0.6.0"
+
+            self.assertIn("[运行 `corral`][setup-zh]", text)
+            self.assertNotIn("[运行 `corral`][setup][setup-zh]", text)
+            self.assertIn("[运行 ``a`b``][setup-zh]", text)
+            self.assertIn("[`corral`][`corral`-zh]", text)
+            self.assertIn(f"[内联 `corral`]({base}/docs/zh-CN/operations.md)", text)
+            self.assertIn("字面量 `[setup]`", text)
+            self.assertIn(f"[setup]: {base}/docs/operations.md", text)
+            self.assertIn(f"[setup-zh]: {base}/docs/zh-CN/operations.md", text)
+            self.assertIn(f"[`corral`-zh]: {base}/docs/zh-CN/hosts.md", text)
 
 
 if __name__ == "__main__":
