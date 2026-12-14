@@ -161,6 +161,8 @@ async function runInlineRefusalScenario(errToThrow) {
     ShowTerminal: {},
     useFreshAsk: () => false,
     resolveAuthoritativeCommand: () => ({ lines: null, fromLog: false }),
+    externalReceiptKey: () => '',
+    shouldShowExternalReceiptAfterReread: () => false,
     receiptMatchesActivePrompt: () => false,
     isDifferentPromptScreen: () => false,
     formatReceiptText: () => '',

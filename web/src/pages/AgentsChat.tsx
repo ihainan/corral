@@ -2134,10 +2134,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             icon: <CircleDot size={16} />,
             onSelect: () => {
               if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
-              void api('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+              void api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
                 session: r.a.session || '',
               }).then(
-                () => {
+                (res) => {
+                  if (!res?.unread) {
+                    manuallyUnreadKeys.delete(e.key)
+                    toast(t('agents.markUnreadRejected'), true)
+                    readSessionsNow()
+                    return
+                  }
                   toast(t('agents.markedUnread'))
                   readSessionsNow()
                 },
@@ -6946,10 +6952,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       icon: <CircleDot size={16} />,
       onSelect: () => {
         if (e.key === cur.key) manuallyUnreadKeys.add(e.key)
-        void api('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+        void api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
           session: r.a.session || '',
         }).then(
-          () => {
+          (res) => {
+            if (!res?.unread) {
+              manuallyUnreadKeys.delete(e.key)
+              toast(t('agents.markUnreadRejected'), true)
+              readSessionsNow()
+              return
+            }
             toast(t('agents.markedUnread'))
             readSessionsNow()
           },
@@ -7231,9 +7243,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const receiptAgentSession = convo.bind?.session || cur.row?.a.session || ''
   useEffect(() => {
     setLiveReceipt(null)
+    setReceipts([])
     let cancelled = false
     const qs = new URLSearchParams()
     if (receiptPane) qs.set('pane', receiptPane)
+    if (receiptAgentSession) qs.set('agent_session', receiptAgentSession)
     void api<{ receipts?: PushApprovalReceipt[] }>('GET', `/api/sessions/${encodeURIComponent(sid)}/approval-receipts?${qs.toString()}`)
       .then((res) => {
         if (!cancelled && Array.isArray(res?.receipts)) setReceipts(res.receipts)

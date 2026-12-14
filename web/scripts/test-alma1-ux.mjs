@@ -16,10 +16,11 @@ const agentOrder = await loadTs('../src/terminal/agentOrder.ts')
 const receiptLogic = await loadTs('../src/terminal/approvalReceiptLogic.ts')
 const pushLogic = await loadTs('../src/terminal/pushEventsLogic.ts')
 
-const { buildAgentGroups, buildHostFilterChips, hostFilterAriaKey, otherWaitingAgents, todoReasonOf, waitingBannerTarget } = agentOrder
+const { buildAgentGroups, buildHostFilterChips, hostFilterAriaKey, isTodoRow, isWaitingForUserRow, otherWaitingAgents, todoReasonOf, waitingBannerTarget } = agentOrder
 const {
   COMMAND_FOLD_LINES,
   RECEIPT_CONFIRM_TIMEOUT_MS,
+  externalReceiptKey,
   foldCommandLines,
   formatReceiptText,
   formatReceiptWhen,
@@ -28,6 +29,7 @@ const {
   receiptMatchesActivePrompt,
   receiptMatchesConversation,
   resolveAuthoritativeCommand,
+  shouldShowExternalReceiptAfterReread,
 } = receiptLogic
 const { parsePushMessage } = pushLogic
 
@@ -72,34 +74,67 @@ assert.deepEqual(
 
   const multiHost = [
     row({ key: 'a', hostId: 2, hostName: 'gpu-01', status: 'working' }),
-    row({ key: 'b', hostId: 1, hostName: 'dev-box', status: 'blocked' }),
+    row({ key: 'b', hostId: 1, hostName: 'dev-box', status: 'blocked', waitKind: 'approve' }),
     row({ key: 'b2', hostId: 1, hostName: 'dev-box', status: 'done' }),
     row({ key: 'c', hostId: 3, hostName: 'laptop', status: 'done' }),
     row({ key: 'd', hostId: 2, hostName: 'gpu-01', status: 'idle' }),
-    row({ key: 'e', hostId: 4, hostName: 'offline-box', status: 'blocked', lost: true }),
-    row({ key: 'f', hostId: 5, hostName: 'build-box', status: 'blocked' }),
+    row({ key: 'e', hostId: 4, hostName: 'offline-working', status: 'unknown', lastStatus: 'working', lost: true }),
+    row({ key: 'e2', hostId: 6, hostName: 'offline-blocked', status: 'unknown', lastStatus: 'blocked', lost: true }),
+    row({ key: 'f', hostId: 5, hostName: 'build-box', status: 'blocked', waitKind: 'approve' }),
+    row({ key: 'g', hostId: 7, hostName: 'qa-box', status: 'blocked', waitKind: 'question' }),
+    row({ key: 'h', hostId: 8, hostName: 'input-box', status: 'blocked', waitKind: 'waiting' }),
   ]
   const chips = buildHostFilterChips(multiHost)
-  assert.deepEqual(chips.map((c) => c.name), ['build-box', 'dev-box', 'gpu-01', 'laptop', 'offline-box'])
+  assert.deepEqual(
+    chips.map((c) => c.name),
+    ['build-box', 'dev-box', 'gpu-01', 'input-box', 'laptop', 'offline-blocked', 'offline-working', 'qa-box'],
+  )
   // build-box: approval only
   assert.equal(chips[0].blockedCount, 1)
+  assert.equal(chips[0].approvalCount, 1)
   assert.equal(chips[0].unreadCount, 0)
   assert.equal(hostFilterAriaKey(chips[0]), 'convo.hostFilter.hasApproval')
   // dev-box: both approval and unread
   assert.equal(chips[1].blockedCount, 1)
+  assert.equal(chips[1].approvalCount, 1)
   assert.equal(chips[1].unreadCount, 1)
   assert.equal(hostFilterAriaKey(chips[1]), 'convo.hostFilter.hasApprovalAndUnread')
   // gpu-01: neither
   assert.equal(chips[2].hasPending, false)
   assert.equal(hostFilterAriaKey(chips[2]), null)
+  // input-box: generic waiting for input (NOT announced as approval)
+  assert.equal(chips[3].inputCount, 1)
+  assert.equal(chips[3].approvalCount, 0)
+  assert.equal(hostFilterAriaKey(chips[3]), 'convo.hostFilter.hasWaiting')
   // laptop: unread only
-  assert.equal(chips[3].hasPending, true)
-  assert.equal(chips[3].blockedCount, 0)
-  assert.equal(chips[3].unreadCount, 1)
-  assert.equal(hostFilterAriaKey(chips[3]), 'convo.hostFilter.hasUnread')
-  // offline-box: lost row ignored
-  assert.equal(chips[4].hasPending, false, 'lost/stale rows must not light up pending host dot')
-  assert.equal(hostFilterAriaKey(chips[4]), null)
+  assert.equal(chips[4].hasPending, true)
+  assert.equal(chips[4].blockedCount, 0)
+  assert.equal(chips[4].unreadCount, 1)
+  assert.equal(hostFilterAriaKey(chips[4]), 'convo.hostFilter.hasUnread')
+  // Round 3 Item 7: offline-blocked uses unified isWaitingForUserRow predicate across all 4 surfaces
+  const staleBlockedRow = multiHost.find((x) => x.key === 'e2')
+  const staleWorkingRow = multiHost.find((x) => x.key === 'e')
+  const allKeys = new Set(multiHost.map((x) => x.key))
+  assert.equal(isWaitingForUserRow(staleBlockedRow), true)
+  assert.equal(isTodoRow(staleBlockedRow, allKeys), true)
+  assert.equal(chips[5].hasPending, true, 'stale-blocked row included consistently in host chip dot')
+  assert.equal(chips[5].blockedCount, 1)
+  assert.equal(hostFilterAriaKey(chips[5]), 'convo.hostFilter.hasWaiting')
+  assert.ok(otherWaitingAgents(multiHost, 'a').some((x) => x.key === 'e2'), 'stale-blocked row included consistently in waiting banner')
+  // offline-working excluded consistently across all 4 surfaces
+  assert.equal(isWaitingForUserRow(staleWorkingRow), false)
+  assert.equal(isTodoRow(staleWorkingRow, allKeys), false)
+  assert.equal(chips[6].hasPending, false)
+  assert.equal(hostFilterAriaKey(chips[6]), null)
+  assert.ok(!otherWaitingAgents(multiHost, 'a').some((x) => x.key === 'e'))
+  // Round 3 Item 7: qa-box (question wait only) reads as "question", NEVER "approval"
+  assert.equal(chips[7].questionCount, 1)
+  assert.equal(chips[7].approvalCount, 0)
+  assert.equal(hostFilterAriaKey(chips[7]), 'convo.hostFilter.hasQuestion')
+  assert.equal(
+    hostFilterAriaKey({ blockedCount: 1, questionCount: 1, approvalCount: 0, inputCount: 0, unreadCount: 1, hasPending: true }),
+    'convo.hostFilter.hasQuestionAndUnread',
+  )
 }
 
 // ============================================================================
@@ -235,6 +270,37 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
   assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, 'toolu_B'), false)
   assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, ''), false)
   assert.equal(receiptMatchesActivePrompt({ instance_id: '' }, 'toolu_A'), false)
+
+  // Round 3 Item 4: Bystander tab re-read verification for externalReceipt.
+  assert.equal(
+    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: '', hasChoices: false }),
+    true,
+    'bystander shows receipt after re-read confirms prompt A cleared cleanly',
+  )
+  assert.equal(
+    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: 'toolu_B', hasChoices: true }),
+    false,
+    'bystander must NOT hide prompt B buttons when fresh screen has toolu_B',
+  )
+  assert.equal(
+    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: '', hasChoices: true }),
+    false,
+    'bystander must NOT hide buttons when fresh screen shows unidentified choices',
+  )
+  assert.equal(
+    shouldShowExternalReceiptAfterReread({ instance_id: '' }, 'toolu_A', { instance_id: '', hasChoices: false }),
+    false,
+    'receipt without instance_id never matches',
+  )
+  assert.equal(
+    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', null),
+    false,
+    'failed re-read never blocks buttons',
+  )
+  assert.equal(
+    externalReceiptKey({ id: 7, instance_id: 'toolu_A', created_at: 12345 }),
+    '7:toolu_A:12345',
+  )
 }
 
 {
@@ -272,10 +338,33 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
   }))
   assert.equal(wsMsg?.t, 'approval_receipt')
   assert.equal(wsMsg.receipt.username, 'alice')
-  // Review #1: strictly scoped to the same Corral session_id (never cross-session by pane/agent_session).
-  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1' }), true)
+  // Review #1 & Round 3 Item 8: strictly scoped to session_id, pane, and agent_session.
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-1' }), true)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-2' }), false)
+  assert.equal(receiptMatchesConversation({ ...wsMsg.receipt, agent_session: '' }, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-2' }), false)
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1' }), false)
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p2' }), false)
+
+  // Round 3 Items 4, 6, 8 wiring guards.
+  const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+  const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  assert.equal(
+    (agentsChatSrc.match(/agents\.markUnreadRejected/g) ?? []).length,
+    2,
+    'both /unread call sites in AgentsChat must handle unread:false rejection',
+  )
+  assert.ok(
+    agentsChatSrc.includes("qs.set('agent_session', receiptAgentSession)"),
+    'GET approval-receipts must pass agent_session filter',
+  )
+  assert.ok(
+    replyDialogSrc.includes('shouldShowExternalReceiptAfterReread(externalReceipt, prevInst, freshScreen)'),
+    'InlineReply must verify externalReceipt against a fresh screen re-read',
+  )
+  assert.ok(
+    replyDialogSrc.includes('const pollActive = sent !== null || activeReceipt !== null'),
+    'InlineReply must keep polling while showing a receipt so a new prompt clears it',
+  )
 
   const statusMsg = parsePushMessage(JSON.stringify({
     t: 'approval_receipt_status',

@@ -3747,6 +3747,10 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	// Structured approval RPC via corrald: a successful return is authoritative
+	// confirmation from the agent hook/app-server itself (competing resolutions
+	// fail with ErrAlreadyResolved), which is stronger evidence than screen
+	// polling and directly authorizes recording the approval receipt below.
 	res, err := s.corrald.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
 	if err != nil {
 		var rpcErr *proto.RPCError
@@ -3872,6 +3876,9 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		actorID = u.ID
 		actorUsername = u.Username
 	}
+	// Record receipt directly on PermissionDecide RPC success: corrald has
+	// already delivered this decision to the agent hook/app-server and rejected
+	// any concurrent rival with ErrAlreadyResolved, so no screen poll is needed.
 	savedReceipt, _, recErr := s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
 		Pane:         b.Pane,
 		AgentSession: lookup.req.SessionID,

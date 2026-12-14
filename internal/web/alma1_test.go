@@ -738,10 +738,16 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 
 	// Verify GET /approval-receipts authorization boundary:
 	// Alice (owner) -> 200 (1 receipt), Carol (granted watcher) -> 200 (1 receipt), Bob (unrelated) -> 404.
-	aliceList := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	aliceList := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-99", nil)
 	mustStatus(t, aliceList, http.StatusOK, "alice list receipts")
 	if len(aliceList.json()["receipts"].([]any)) != 1 {
-		t.Fatalf("expected 1 receipt for Alice, got %+v", aliceList.json())
+		t.Fatalf("expected 1 receipt for Alice matching agent_session, got %+v", aliceList.json())
+	}
+	// Item 8: A new agent session in the same pane must NOT see old receipts.
+	aliceNewAgentList := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-brand-new", nil)
+	mustStatus(t, aliceNewAgentList, http.StatusOK, "alice list receipts new agent session")
+	if len(aliceNewAgentList.json()["receipts"].([]any)) != 0 {
+		t.Fatalf("Item 8: new agent_session must see 0 old receipts, got %+v", aliceNewAgentList.json())
 	}
 	carolList := carol.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
 	mustStatus(t, carolList, http.StatusOK, "carol granted watcher list receipts")
@@ -952,5 +958,225 @@ func TestAlma1ClaudeToolInputDisplayMultiLine(t *testing.T) {
 	kind, primary, desc := convo.ClaudeToolInputDisplay("Bash", raw)
 	if kind != "run" || primary != cmd || desc != "Run multi-line check" {
 		t.Fatalf("ClaudeToolInputDisplay = (%q, %q, %q)", kind, primary, desc)
+	}
+}
+
+// Round 3 Item 1: Blocked -> Done without an open waiting alert (al == nil)
+// must still fire a completion notification after the settle wait (and cancel
+// if Working starts within the settle wait).
+func TestAlma1BlockedToDoneWithoutOpenWaitAlertFiresDone(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+	notifyTimingMu.Lock()
+	doneSettleDelay = 40 * time.Millisecond
+	notifyTimingMu.Unlock()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "r3-item1", "seq": 1, "set": map[string]any{"notifyDone": true},
+	}), http.StatusOK, "enable notifyDone")
+
+	sessID := "sess-r3-item1"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "Deploy API", TerminalID: "t1"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-r3-item1.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-r3-item1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+	h.srv.herdrSocks.setBg(sessID, newBgProber(nil))
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "box-r3-item1", Persistence: store.PersistHerdr}
+	host := &store.Host{ID: 1, Name: "box-r3-item1"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// Case A: Blocked -> Done with NO open waitAlert -> must send done alert after settle delay.
+	rs.changed(pane.ID, herdr.StatusDone, "sid-r3-item1")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusBlocked, To: herdr.StatusDone, Pane: pane, Workspace: "Proj"})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if got[0].Kind != "done" || !strings.Contains(got[0].Title, "Deploy API") {
+		t.Fatalf("Item 1: expected done alert for Blocked->Done without open waitAlert, got %+v", got[0])
+	}
+
+	// Case B: Blocked -> Done followed by Working within settle delay -> cancelled (no 2nd done).
+	notifyTimingMu.Lock()
+	doneSettleDelay = 120 * time.Millisecond
+	notifyTimingMu.Unlock()
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-r3-item1")
+	rs.changed(pane.ID, herdr.StatusDone, "sid-r3-item1")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusBlocked, To: herdr.StatusDone, Pane: pane, Workspace: "Proj"})
+	time.Sleep(25 * time.Millisecond)
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-r3-item1")
+	workPane := pane
+	workPane.AgentStatus = herdr.StatusWorking
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusDone, To: herdr.StatusWorking, Pane: workPane, Workspace: "Proj"})
+	time.Sleep(180 * time.Millisecond)
+	mu.Lock()
+	total := len(*notes)
+	mu.Unlock()
+	if total != 1 {
+		t.Fatalf("Item 1: Blocked->Done cancelled by Working within settle wait must not fire, got %d notes", total)
+	}
+}
+
+// Round 3 Item 3: Completion notifications include consecutive count " (#N)" /
+// "（第 N 次）" starting at N >= 2, reset on user viewing/mark-seen or user
+// input, and marking seen from another device retracts the delivered completion
+// notification via quiet "handled" replacement.
+func TestAlma1ConsecutiveDoneCountAndSeenRetract(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+	notifyTimingMu.Lock()
+	doneSettleDelay = 20 * time.Millisecond
+	notifyTimingMu.Unlock()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "r3-item3", "seq": 1, "set": map[string]any{"notifyDone": true},
+	}), http.StatusOK, "enable notifyDone")
+
+	sshSrv := h.sshServer(t.TempDir())
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box-r3-item3", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+	sess, err := h.srv.terms.Get(uid, sessID)
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
+	}
+	sess.Persistence = store.PersistHerdr
+
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "Refactor auth", TerminalID: "t1"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr-r3-item3.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv-r3-item3", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+	h.srv.herdrSocks.setBg(sessID, newBgProber(nil))
+	host := &store.Host{ID: hostID, Name: "box-r3-item3"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	// Round 1 completes -> title has NO count suffix.
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-r3")
+	rs.changed(pane.ID, herdr.StatusDone, "sid-r3")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusWorking, To: herdr.StatusDone, Pane: pane, Workspace: "Proj"})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if got[0].Kind != "done" || strings.Contains(got[0].Title, "(#") || strings.Contains(got[0].TitleZh, "（第 ") {
+		t.Fatalf("Item 3: round 1 done must not have count suffix, got en=%q zh=%q", got[0].Title, got[0].TitleZh)
+	}
+
+	// Round 2 completes without user viewing -> title MUST have " (#2)" / "（第 2 次）".
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-r3")
+	rs.changed(pane.ID, herdr.StatusDone, "sid-r3")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusWorking, To: herdr.StatusDone, Pane: pane, Workspace: "Proj"})
+	got = waitForNotes(t, notes, mu, 2, time.Second)
+	if got[1].Kind != "done" || !strings.HasSuffix(got[1].Title, " (#2)") || !strings.HasSuffix(got[1].TitleZh, "（第 2 次）") {
+		t.Fatalf("Item 3: round 2 done must carry (#2) / （第 2 次）, got en=%q zh=%q", got[1].Title, got[1].TitleZh)
+	}
+
+	// Another device marks round 2 seen -> MUST retract the delivered done
+	// notification via quiet "handled" replacement AND reset counter.
+	cur, ok := rs.current("w1:p1")
+	if !ok || cur.n <= 0 {
+		t.Fatalf("expected active round on w1:p1, got %+v (%v)", cur, ok)
+	}
+	seenRes := admin.do("POST", "/api/sessions/"+sess.ID+"/herdr/panes/w1:p1/seen", map[string]any{
+		"round": cur.n, "session": "sid-r3",
+	})
+	mustStatus(t, seenRes, http.StatusOK, "mark seen")
+	if seenRes.json()["seen"] != true {
+		t.Fatalf("expected seen=true, got %+v", seenRes.json())
+	}
+	got = waitForNotes(t, notes, mu, 3, time.Second)
+	if got[2].Kind != "handled" || !got[2].Replace || !got[2].Quiet || got[2].Tag != got[1].Tag {
+		t.Fatalf("Item 3: mark-seen from another device must send quiet handled replacement on same tag, got %+v", got[2])
+	}
+
+	// Round 3 completes after mark-seen -> counter was reset so NO suffix!
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-r3")
+	rs.changed(pane.ID, herdr.StatusDone, "sid-r3")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{From: herdr.StatusWorking, To: herdr.StatusDone, Pane: pane, Workspace: "Proj"})
+	got = waitForNotes(t, notes, mu, 4, time.Second)
+	if got[3].Kind != "done" || strings.Contains(got[3].Title, "(#") || strings.Contains(got[3].TitleZh, "（第 ") {
+		t.Fatalf("Item 3: round after mark-seen must reset count to 1, got en=%q zh=%q", got[3].Title, got[3].TitleZh)
+	}
+
+	// User sends input -> resets consecutive done counter as well.
+	h.srv.notePaneInput(sess.ID, "w1:p1")
+	if n := h.srv.waitAlerts.peekNextDoneCount(h.srv.paneAlertTag(sess, "w1:p1")); n != 1 {
+		t.Fatalf("Item 3: notePaneInput must reset done count to 1, got %d", n)
+	}
+}
+
+// Round 3 Item 4: Positive evidence required for screen approval confirmation
+// (blank/redraw screens never confirm even after 2 reads), and waitAlerts.endIfMatch
+// strictly rejects missing instance_id on either side.
+func TestAlma1ScreenConfirmRequiresPositiveEvidenceAndStrictInstanceID(t *testing.T) {
+	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+
+	// 1. Blank screen, pure box-drawing/chrome, or subset/truncation of origScreen
+	// MUST NOT confirm even across 3 consecutive reads (both with and without instance_id).
+	for _, origInst := range []string{"", "toolu_pos_1"} {
+		for _, badScreen := range []string{
+			"",
+			"   \n──────────\n│        │\n",
+			"Bash command\n\n  npm test\n",
+			"? for shortcuts\nesc to interrupt\n",
+		} {
+			clear := 0
+			for i := 0; i < 3; i++ {
+				v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: badScreen}, clear)
+				clear = next
+				if v == confirmConfirmed {
+					t.Fatalf("Item 4: non-positive screen %q (origInst=%q) must NOT confirm on read %d", badScreen, origInst, i+1)
+				}
+			}
+		}
+	}
+
+	// 2. Positive evidence: substantive new unrelated content stably across 2 reads confirms.
+	v1, c1 := evaluateScreenConfirmSample("claude", origScreen, "", screenConfirmSample{screenText: "⏺ Running npm test...\n  PASS src/auth.test.ts\n"}, 0)
+	if v1 != confirmWait || c1 != 1 {
+		t.Fatalf("Item 4: first positive screen read = (%v, %d), want (confirmWait, 1)", v1, c1)
+	}
+	v2, c2 := evaluateScreenConfirmSample("claude", origScreen, "", screenConfirmSample{screenText: "⏺ Running npm test...\n  PASS src/auth.test.ts\n"}, c1)
+	if v2 != confirmConfirmed || c2 != 2 {
+		t.Fatalf("Item 4: second positive screen read = (%v, %d), want (confirmConfirmed, 2)", v2, c2)
+	}
+
+	// 3. Positive evidence via log tool_result confirms immediately with origInstID.
+	vLog, _ := evaluateScreenConfirmSample("claude", origScreen, "toolu_log_ok", screenConfirmSample{screenText: "", logAnswered: true}, 0)
+	if vLog != confirmConfirmed {
+		t.Fatalf("Item 4: logAnswered=true must confirm immediately, got %v", vLog)
+	}
+
+	// 4. endIfMatch strictly rejects missing instance_id on EITHER side.
+	var wa waitAlerts
+	w1 := wa.begin("tag-1")
+	wa.send(&waitAlert{tag: "tag-1", wait: w1, session: "s1", instanceID: "toolu_A"}, func() bool { return true })
+	if al := wa.endIfMatch("tag-1", "s1", ""); al != nil {
+		t.Fatalf("Item 4: endIfMatch with empty caller instanceID must return nil, got %+v", al)
+	}
+	w2 := wa.begin("tag-2")
+	wa.send(&waitAlert{tag: "tag-2", wait: w2, session: "s1", instanceID: ""}, func() bool { return true })
+	if al := wa.endIfMatch("tag-2", "s1", "toolu_A"); al != nil {
+		t.Fatalf("Item 4: endIfMatch against alert with empty instanceID must return nil, got %+v", al)
+	}
+	if al := wa.endIfMatch("tag-2", "s1", ""); al != nil {
+		t.Fatalf("Item 4: endIfMatch with both instanceIDs empty must return nil, got %+v", al)
+	}
+	if al := wa.endIfMatch("tag-1", "s1", "toolu_A"); al == nil {
+		t.Fatalf("Item 4: endIfMatch with matching non-empty instanceID must succeed")
 	}
 }

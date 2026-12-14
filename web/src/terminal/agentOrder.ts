@@ -304,7 +304,7 @@ export type TodoReasonTag = {
 // do not enter the "Needs you" group, so no unreachable "exited" tag is emitted.
 export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'lastStatus' | 'lost' | 'reconnecting' | 'waitKind' | 'failed'>): TodoReasonTag | null {
   if (r.lost || r.reconnecting) {
-    if (r.status === 'unknown' && r.lastStatus === 'blocked') {
+    if (isWaitingForUserRow(r as ConvoListRow)) {
       return { key: 'convo.reason.input', tone: 'blocked' }
     }
     return null
@@ -333,15 +333,20 @@ export interface HostFilterChip {
   name: string
   total: number
   blockedCount: number
+  approvalCount: number
+  questionCount: number
+  inputCount: number
   unreadCount: number
   todoCount: number
   hasPending: boolean
 }
 
 // Aggregates host filter chips for the agent list when sessions span multiple
-// hosts. Hosts with waiting/pending sessions carry hasPending=true, with
-// blockedCount (urgent approval/input waits) and unreadCount (unseen finished
-// results) tracked separately for both visual dots and screen-reader labels.
+// hosts. Uses the exact same waiting/unseen predicates (`isWaitingForUserRow`
+// and `isUnseenDoneRow`) as the "Needs you" group, mobile waiting count, and
+// top waiting banner so disconnected stale-blocked rows follow one consistent
+// inclusion rule everywhere. Also distinguishes approval vs question vs generic
+// input waits for accurate screen-reader announcements.
 export function buildHostFilterChips(rows: readonly ConvoListRow[], liveKeys?: { has(key: string): boolean }): HostFilterChip[] {
   const keys = liveKeys ?? new Set(rows.map((r) => r.key))
   const byHost = new Map<number, HostFilterChip>()
@@ -349,41 +354,74 @@ export function buildHostFilterChips(rows: readonly ConvoListRow[], liveKeys?: {
     if (typeof r.hostId !== 'number' || r.hostId <= 0 || !r.hostName) continue
     let chip = byHost.get(r.hostId)
     if (!chip) {
-      chip = { id: r.hostId, name: r.hostName, total: 0, blockedCount: 0, unreadCount: 0, todoCount: 0, hasPending: false }
+      chip = {
+        id: r.hostId,
+        name: r.hostName,
+        total: 0,
+        blockedCount: 0,
+        approvalCount: 0,
+        questionCount: 0,
+        inputCount: 0,
+        unreadCount: 0,
+        todoCount: 0,
+        hasPending: false,
+      }
       byHost.set(r.hostId, chip)
     }
     chip.total++
-    if (!r.lost && !r.reconnecting) {
-      if (isLiveBlocked(r)) {
-        chip.blockedCount++
-        chip.todoCount++
-        chip.hasPending = true
-      } else if (isTodoRow(r, keys)) {
-        chip.unreadCount++
-        chip.todoCount++
-        chip.hasPending = true
-      }
+    if (isWaitingForUserRow(r)) {
+      chip.blockedCount++
+      chip.todoCount++
+      chip.hasPending = true
+      const reason = todoReasonOf(r)
+      if (reason?.key === 'convo.reason.approve') chip.approvalCount++
+      else if (reason?.key === 'convo.reason.question') chip.questionCount++
+      else chip.inputCount++
+    } else if (isUnseenDoneRow(r, keys)) {
+      chip.unreadCount++
+      chip.todoCount++
+      chip.hasPending = true
     }
   }
   if (byHost.size < 2) return []
   return [...byHost.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) || a.id - b.id)
 }
 
-export function hostFilterAriaKey(chip: Pick<HostFilterChip, 'blockedCount' | 'unreadCount' | 'hasPending'>):
+export function hostFilterAriaKey(
+  chip: Pick<HostFilterChip, 'blockedCount' | 'unreadCount' | 'hasPending'> &
+    Partial<Pick<HostFilterChip, 'approvalCount' | 'questionCount' | 'inputCount'>>,
+):
   | 'convo.hostFilter.hasApprovalAndUnread'
   | 'convo.hostFilter.hasApproval'
+  | 'convo.hostFilter.hasQuestionAndUnread'
+  | 'convo.hostFilter.hasQuestion'
+  | 'convo.hostFilter.hasWaitingAndUnread'
+  | 'convo.hostFilter.hasWaiting'
   | 'convo.hostFilter.hasUnread'
   | null {
-  if (chip.blockedCount > 0 && chip.unreadCount > 0) return 'convo.hostFilter.hasApprovalAndUnread'
-  if (chip.blockedCount > 0) return 'convo.hostFilter.hasApproval'
+  const approvals = chip.approvalCount ?? 0
+  const questions = chip.questionCount ?? 0
+  const inputs = chip.inputCount ?? 0
+  if (approvals > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasApprovalAndUnread' : 'convo.hostFilter.hasApproval'
+  }
+  if (questions > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasQuestionAndUnread' : 'convo.hostFilter.hasQuestion'
+  }
+  if (inputs > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasWaitingAndUnread' : 'convo.hostFilter.hasWaiting'
+  }
+  if (chip.blockedCount > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasApprovalAndUnread' : 'convo.hostFilter.hasApproval'
+  }
   if (chip.unreadCount > 0 || chip.hasPending) return 'convo.hostFilter.hasUnread'
   return null
 }
 
-// Returns live-blocked agents other than the conversation currently viewed (and
-// any conversation currently open in a side-by-side split), sorted by true
-// waiting start time (newest wait first) so turn-start times never misorder
-// agents that just began waiting.
+// Returns waiting agents (unified with `isWaitingForUserRow`) other than the
+// conversation currently viewed (and any conversation open in a side-by-side
+// split), sorted by true waiting start time (newest wait first) so turn-start
+// times never misorder agents that just began waiting.
 export function otherWaitingAgents(
   rows: readonly ConvoListRow[],
   currentKey: string | null,
@@ -391,8 +429,7 @@ export function otherWaitingAgents(
 ): ConvoListRow[] {
   const waiting: ConvoListRow[] = []
   for (const r of rows) {
-    if (r.lost || r.reconnecting) continue
-    if (!isLiveBlocked(r)) continue
+    if (!isWaitingForUserRow(r)) continue
     if (currentKey !== null && r.key === currentKey) continue
     if (splitKeys?.has(r.key)) continue
     if (r.current || r.inSplit) continue

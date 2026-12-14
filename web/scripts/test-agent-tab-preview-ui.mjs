@@ -297,6 +297,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     lasting: (l) => (/always/i.test(l) ? 'rule' : ''),
     folds: () => false,
     resolveAuthoritativeCommand: () => ({ lines: null, fromLog: false }),
+    externalReceiptKey: () => '',
+    shouldShowExternalReceiptAfterReread: () => false,
     receiptMatchesActivePrompt: () => false,
     isDifferentPromptScreen: () => false,
     formatReceiptText: () => '',

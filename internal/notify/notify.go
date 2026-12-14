@@ -1613,7 +1613,11 @@ func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, 
 	n.stampBadge(userID, &note) // (with its number: a later note says a count no older)
 	item := queued{ctx: context.WithoutCancel(ctx), gen: gen, note: note}
 	pushIdle = n.pushes.add(userID, item)
-	hookIdle = !note.Replace && n.hooks.add(userID, item) // (a replacement is for devices only)
+	// Quiet dismissal replacements ("handled" / "session_ended") are for push
+	// devices only; waiting -> done/failed upgrades are emitted to webhooks as
+	// new completion/failure events because webhooks do not replace in place.
+	hookEligible := !note.Replace || note.Kind == "done" || note.Kind == "failed"
+	hookIdle = hookEligible && n.hooks.add(userID, item)
 	return pushIdle, hookIdle
 }
 

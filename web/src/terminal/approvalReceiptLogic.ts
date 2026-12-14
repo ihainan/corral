@@ -136,6 +136,31 @@ export function receiptMatchesActivePrompt(
   return recInst === scrInst
 }
 
+export function externalReceiptKey(receipt: Pick<PushApprovalReceipt, 'id' | 'instance_id' | 'created_at'> | null | undefined): string {
+  if (!receipt) return ''
+  return `${receipt.id}:${receipt.instance_id ?? ''}:${receipt.created_at}`
+}
+
+// Evaluates whether a bystander tab may display externalReceipt AFTER re-reading
+// the live screen. Never trusts stale pre-receipt cached screen; missing
+// instance_id on either side is always treated as a non-match so a receipt can
+// never block buttons on a newer or unidentified prompt.
+export function shouldShowExternalReceiptAfterReread(
+  receipt: Pick<PushApprovalReceipt, 'instance_id'> | null | undefined,
+  prevScreenInstanceId: string | undefined,
+  freshScreen: { instance_id?: string; hasChoices?: boolean } | null | undefined,
+): boolean {
+  if (!receipt || !freshScreen) return false
+  const recInst = receipt.instance_id?.trim() ?? ''
+  if (!recInst) return false
+  const freshInst = freshScreen.instance_id?.trim() ?? ''
+  if (freshInst) {
+    return freshInst === recInst
+  }
+  if (freshScreen.hasChoices) return false
+  return (prevScreenInstanceId?.trim() ?? '') === recInst
+}
+
 export function formatReceiptWhen(
   createdAtMs: number,
   nowMs: number,
@@ -200,7 +225,7 @@ export function receiptMatchesConversation(
   const wantPane = ctx.pane ?? ''
   const gotPane = receipt.pane ?? ''
   if (wantPane && gotPane && wantPane !== gotPane) return false
-  if (ctx.agentSession && receipt.agent_session && ctx.agentSession !== receipt.agent_session) {
+  if (ctx.agentSession && (receipt.agent_session ?? '') !== ctx.agentSession) {
     return false
   }
   return true

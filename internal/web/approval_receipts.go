@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/notify"
@@ -180,7 +181,7 @@ func (s *Server) recordApprovalReceipt(
 
 // retractPaneWaitAlertForInstance sends a quiet "handled" replacement ONLY if
 // the currently active waitAlert on (sess, pane) belongs to this session and
-// (when both have an instance ID) matches instanceID.
+// BOTH sides carry a matching non-empty instance ID.
 func (s *Server) retractPaneWaitAlertForInstance(sess *term.Session, pane, instanceID string) {
 	if s == nil || sess == nil || pane == "" {
 		return
@@ -315,15 +316,98 @@ const (
 	confirmSameStill                               // original prompt still visibly on screen
 )
 
-// evaluateScreenConfirmSample applies the strict effectiveness criteria:
+// normalizeScreenContentLine collapses whitespace and strips decorative
+// box-drawing / spinner chrome so screen comparisons check substantive text.
+func normalizeScreenContentLine(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ""
+	}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.Join(fields, " "))
+}
+
+// isSubstantiveScreenLine reports whether a normalized line carries actual
+// text content rather than empty prompt chrome, box borders, or footer hints.
+func isSubstantiveScreenLine(norm string) bool {
+	if len([]rune(norm)) < 3 {
+		return false
+	}
+	hasAlphaNum := false
+	for _, r := range norm {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlphaNum = true
+			break
+		}
+	}
+	if !hasAlphaNum {
+		return false
+	}
+	switch norm {
+	case "? for shortcuts", "esc to interrupt", "esc to cancel", "esc to skip", "shift+tab", "ctrl+c":
+		return false
+	}
+	if strings.HasPrefix(norm, "? for shortcuts") || strings.HasPrefix(norm, "esc to interrupt") || strings.HasPrefix(norm, "esc to cancel") {
+		return false
+	}
+	return true
+}
+
+// screenShowsNewUnrelatedContent reports whether nextScreen provides positive
+// evidence that the original approval prompt disappeared and substantive new
+// content unrelated to origScreen appeared on screen. Blank screens, partial
+// redraws, subsets/truncations of origScreen lines, and footer-only chrome
+// return false so missing menus alone never forge an approval receipt.
+func screenShowsNewUnrelatedContent(origScreen, nextScreen string) bool {
+	if strings.TrimSpace(nextScreen) == "" {
+		return false
+	}
+	var origLines []string
+	origSet := make(map[string]struct{})
+	for _, raw := range strings.Split(origScreen, "\n") {
+		if norm := normalizeScreenContentLine(raw); norm != "" {
+			origLines = append(origLines, norm)
+			origSet[norm] = struct{}{}
+		}
+	}
+	for _, raw := range strings.Split(nextScreen, "\n") {
+		norm := normalizeScreenContentLine(raw)
+		if !isSubstantiveScreenLine(norm) {
+			continue
+		}
+		if _, seen := origSet[norm]; seen {
+			continue
+		}
+		// Reject truncated/wrapped slices of lines that were already part of origScreen.
+		partOfOrig := false
+		for _, orig := range origLines {
+			if strings.Contains(orig, norm) {
+				partOfOrig = true
+				break
+			}
+		}
+		if !partOfOrig {
+			return true
+		}
+	}
+	return false
+}
+
+// evaluateScreenConfirmSample applies strict positive-evidence criteria:
 //   - With stable origInstID:
 //   - same instance still pending in log or on screen -> confirmSameStill
 //   - a DIFFERENT non-empty instance ID appeared -> confirmUnconfirmed (never claim our choice took effect)
 //   - a menu is present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - no menu on screen AND !logStillPending -> confirmConfirmed when logAnswered or after 2 consecutive menu-absent reads
+//   - no menu on screen AND !logStillPending:
+//   - logAnswered (tool_result recorded for origInstID) -> confirmConfirmed immediately
+//   - substantive new unrelated content on screen stably across 2 reads -> confirmConfirmed
+//   - blank/redraw/unchanged screen without menu -> confirmWait (never confirms; better no receipt than false receipt)
 //   - Without stable origInstID:
 //   - menu present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - no menu on screen -> confirmConfirmed ONLY after 2 consecutive menu-absent reads (stable cleared screen)
+//   - no menu on screen -> confirmConfirmed ONLY when substantive new unrelated content appears stably across 2 reads
 func evaluateScreenConfirmSample(
 	agentKind, origScreen, origInstID string,
 	sample screenConfirmSample,
@@ -351,25 +435,36 @@ func evaluateScreenConfirmSample(
 			// A different menu appeared without proving our choice applied.
 			return confirmUnconfirmed, 0
 		}
-		nextClear = consecutiveClear + 1
-		if sample.logAnswered || nextClear >= 2 {
-			return confirmConfirmed, nextClear
+		if sample.logAnswered {
+			return confirmConfirmed, consecutiveClear + 1
 		}
-		return confirmWait, nextClear
+		if screenShowsNewUnrelatedContent(origScreen, sample.screenText) {
+			nextClear = consecutiveClear + 1
+			if nextClear >= 2 {
+				return confirmConfirmed, nextClear
+			}
+			return confirmWait, nextClear
+		}
+		return confirmWait, 0
 	}
 
-	// No stable instance ID: require menu gone and stably absent across 2 reads.
+	// No stable instance ID: require menu gone AND substantive new unrelated
+	// screen content stably across 2 reads (merely failing to parse a menu twice
+	// on blank/redraw frames must NOT confirm).
 	if hasMenu {
 		if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
 			return confirmSameStill, 0
 		}
 		return confirmUnconfirmed, 0
 	}
-	nextClear = consecutiveClear + 1
-	if nextClear >= 2 {
-		return confirmConfirmed, nextClear
+	if screenShowsNewUnrelatedContent(origScreen, sample.screenText) {
+		nextClear = consecutiveClear + 1
+		if nextClear >= 2 {
+			return confirmConfirmed, nextClear
+		}
+		return confirmWait, nextClear
 	}
-	return confirmWait, nextClear
+	return confirmWait, 0
 }
 
 func (s *Server) runScreenApprovalConfirm(req screenReceiptConfirmReq) {

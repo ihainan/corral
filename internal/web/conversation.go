@@ -9357,7 +9357,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			resp["queued"] = true
 		}
 		if what == "send" && b.Pane != "" {
-			s.waitAlerts.resetApprovalCount(s.paneAlertTag(sess, b.Pane))
+			tag := s.paneAlertTag(sess, b.Pane)
+			s.waitAlerts.resetApprovalCount(tag)
+			s.waitAlerts.resetDoneCount(tag)
 		}
 		if what == "reply" {
 			if choiceKey, ok := isApprovalChoiceReply(b.Keys, text); ok {

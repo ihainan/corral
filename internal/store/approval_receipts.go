@@ -95,7 +95,7 @@ func (s *Store) ListApprovalReceipts(ctx context.Context, sessionID, pane, agent
 	      WHERE session_id = ? AND pane = ?`
 	args := []any{sessionID, strings.TrimSpace(pane)}
 	if as := strings.TrimSpace(agentSession); as != "" {
-		q += ` AND (agent_session = '' OR agent_session = ?)`
+		q += ` AND agent_session = ?`
 		args = append(args, as)
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`

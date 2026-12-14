@@ -1995,3 +1995,82 @@ func TestCancelHeldRemovesMatchingTagsWithoutPush(t *testing.T) {
 		assertNoHook(t, 350*time.Millisecond)
 	})
 }
+
+func TestUpgradeReplaceDeliversToWebhook(t *testing.T) {
+	gotCh := make(chan struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			gotCh <- p
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}})
+	n.http.Transport = srv.Client().Transport
+	n.minGap = 0
+	n.rateMax = 100
+	n.rateWindow = time.Minute
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "upgrade-hook-user", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`); err != nil {
+		t.Fatalf("SaveUserSettings: %v", err)
+	}
+	userID := u.ID
+
+	waitTitle := func(label string) string {
+		t.Helper()
+		select {
+		case ev := <-gotCh:
+			return ev.Title
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for webhook %s", label)
+			return ""
+		}
+	}
+
+	// 1. Waiting alert delivers to webhook.
+	if got := n.SendWithOutcome(ctx, userID, Note{Title: "Need approval", URL: "/agents", Tag: "t-up", Kind: "needs"}); got != SendSent {
+		t.Fatalf("needs outcome = %v, want SendSent", got)
+	}
+	if title := waitTitle("needs"); title != "Need approval" {
+		t.Fatalf("first webhook title = %q, want Need approval", title)
+	}
+
+	// 2. Quiet dismissal replacement ("handled") MUST NOT deliver to webhook.
+	if got := n.SendWithOutcome(ctx, userID, Note{Title: "Handled", URL: "/agents", Tag: "t-up", Kind: "handled", Replace: true, Quiet: true}); got != SendSent {
+		t.Fatalf("handled outcome = %v, want SendSent", got)
+	}
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("quiet handled replacement must not fire webhook, got %+v", ev)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 3. Upgraded waiting -> done replacement MUST deliver to webhook as a done event.
+	if got := n.SendWithOutcome(ctx, userID, Note{Title: "Done: Build", URL: "/agents", Tag: "t-up", Kind: "done", Replace: true, Quiet: true}); got != SendSent {
+		t.Fatalf("upgraded done outcome = %v, want SendSent", got)
+	}
+	if title := waitTitle("upgraded done"); title != "Done: Build" {
+		t.Fatalf("upgraded done webhook title = %q, want Done: Build", title)
+	}
+
+	// 4. Upgraded waiting -> failed replacement MUST deliver to webhook as a failed event.
+	if got := n.SendWithOutcome(ctx, userID, Note{Title: "Stopped: Build", URL: "/agents", Tag: "t-up", Kind: "failed", Replace: true, SummaryKind: SummaryFailed}); got != SendSent {
+		t.Fatalf("upgraded failed outcome = %v, want SendSent", got)
+	}
+	if title := waitTitle("upgraded failed"); title != "Stopped: Build" {
+		t.Fatalf("upgraded failed webhook title = %q, want Stopped: Build", title)
+	}
+}

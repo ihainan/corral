@@ -2330,6 +2330,9 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
 		}
+		if marked {
+			s.onPaneMarkedSeen(sess, pane)
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 		return
 	}
@@ -2352,8 +2355,11 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
-	if marked && wasHerdrDone {
-		go s.syncHerdrSeen(sess, socket, pane)
+	if marked {
+		s.onPaneMarkedSeen(sess, pane)
+		if wasHerdrDone {
+			go s.syncHerdrSeen(sess, socket, pane)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 }

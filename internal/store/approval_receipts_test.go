@@ -123,6 +123,30 @@ func TestApprovalReceiptsUniqueDedupeSessionIsolationPruneAndCascade(t *testing.
 	if len(aliceList) != 2 || aliceList[0].InstanceID != "toolu_race" || aliceList[1].InstanceID != "toolu_2" {
 		t.Fatalf("unexpected chronological list: %+v", aliceList)
 	}
+	// Item 8: A new agent_session in the same pane must NOT inherit receipts from
+	// an older agent_session OR untagged (empty agent_session) receipts.
+	_, insUntagged, err := st.CreateApprovalReceipt(ctx, ApprovalReceipt{
+		SessionID:    "sess-alice",
+		OwnerID:      alice.ID,
+		HostID:       hostAlice.ID,
+		Pane:         "w1:p1",
+		AgentSession: "",
+		InstanceID:   "toolu_untagged",
+		ChoiceLabel:  "Yes",
+		UserID:       alice.ID,
+		Username:     "alice",
+		CreatedAt:    t2 + 1,
+	})
+	if err != nil || !insUntagged {
+		t.Fatalf("untagged insert: ins=%v err=%v", insUntagged, err)
+	}
+	newAgentSessList, err := st.ListApprovalReceipts(ctx, "sess-alice", "w1:p1", "claude-sid-new", 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts new agent_session: %v", err)
+	}
+	if len(newAgentSessList) != 0 {
+		t.Fatalf("new agent_session must not see older/untagged receipts, got %+v", newAgentSessList)
+	}
 
 	// 4. 14-day retention prune deletes only expired rows.
 	oldAt := now.Add(-15 * 24 * time.Hour).UnixMilli()

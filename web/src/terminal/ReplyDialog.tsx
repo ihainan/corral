@@ -26,7 +26,7 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
-import { foldCommandLines, formatReceiptText, isDifferentPromptScreen, RECEIPT_CONFIRM_TIMEOUT_MS, receiptMatchesActivePrompt, receiptMatchesConversation, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import { externalReceiptKey, foldCommandLines, formatReceiptText, isDifferentPromptScreen, RECEIPT_CONFIRM_TIMEOUT_MS, receiptMatchesActivePrompt, receiptMatchesConversation, resolveAuthoritativeCommand, shouldShowExternalReceiptAfterReread } from './approvalReceiptLogic'
 import { onPushApprovalReceipt, onPushApprovalReceiptStatus } from './pushEvents'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
@@ -263,13 +263,13 @@ export function useReply(
   receiptConfirmedRef.current = onReceiptConfirmed
   const inFlightRef = useRef(false)
 
-  const load = async () => {
+  const load = async (): Promise<Screen | null> => {
     const n = ++seq.current
     setFailed(false)
     setReading(true)
     try {
       const s = await targetRef.current.screen()
-      if (n !== seq.current) return
+      if (n !== seq.current) return null
       loadedRef.current?.()
       setScreen(s)
       setChanged('')
@@ -277,6 +277,7 @@ export function useReply(
       setRefusalCode('')
       setRefusalRecorded(false)
       setError('')
+      return s
     } catch (e) {
       if (n === seq.current) {
         if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
@@ -285,6 +286,7 @@ export function useReply(
         }
         setFailed(true)
       }
+      return null
     } finally {
       if (n === seq.current && live.current) setReading(false)
     }
@@ -1201,23 +1203,64 @@ export function InlineReply({
   })
   const [localReceipt, setLocalReceipt] = useState<PushApprovalReceipt | null>(null)
   const receiptScreenRef = useRef<Screen | null>(null)
+  const loadRef = useRef(load)
+  loadRef.current = load
   // Item 4: Never let prompt A's receipt hide a newer prompt B.
-  // Clear localReceipt immediately when a fresh screen shows a different prompt,
-  // and ONLY bind externalReceipt when its instance_id matches the active prompt.
+  // For an external receipt on a bystander tab, re-read the live screen first
+  // and ONLY show the receipt once the fresh screen confirms it still applies
+  // (missing instance_id on either side never matches and never blocks buttons).
+  const [verifiedExternalKey, setVerifiedExternalKey] = useState('')
+  const externalVerifySeq = useRef(0)
+  const screenInstRef = useRef<string | undefined>(screen?.instance_id)
+  screenInstRef.current = screen?.instance_id
+  const extKey = externalReceiptKey(externalReceipt)
+  useEffect(() => {
+    const seq = ++externalVerifySeq.current
+    if (!extKey || !externalReceipt?.instance_id?.trim()) {
+      setVerifiedExternalKey('')
+      return
+    }
+    setVerifiedExternalKey('')
+    const prevInst = screenInstRef.current
+    void Promise.resolve(loadRef.current()).then((fresh) => {
+      if (seq !== externalVerifySeq.current) return
+      const freshScreen = fresh
+        ? { instance_id: fresh.instance_id, hasChoices: choices(fresh.text, target.agent).length > 0 }
+        : null
+      setVerifiedExternalKey(shouldShowExternalReceiptAfterReread(externalReceipt, prevInst, freshScreen) ? extKey : '')
+    })
+  }, [extKey, externalReceipt, target.agent])
   const matchedExternalReceipt =
-    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id) ? externalReceipt : null
+    externalReceipt &&
+    verifiedExternalKey === extKey &&
+    (!screen ||
+      (opts.length > 0
+        ? receiptMatchesActivePrompt(externalReceipt, screen.instance_id)
+        : !screen.instance_id || receiptMatchesActivePrompt(externalReceipt, screen.instance_id)))
+      ? externalReceipt
+      : null
   const localReceiptValid =
-    localReceipt && (!screen || !isDifferentPromptScreen(receiptScreenRef.current, screen)) ? localReceipt : null
+    localReceipt &&
+    (!screen ||
+      (!isDifferentPromptScreen(receiptScreenRef.current, screen) &&
+        !(screen !== receiptScreenRef.current && opts.length > 0 && !receiptMatchesActivePrompt(localReceipt, screen.instance_id))))
+      ? localReceipt
+      : null
   const activeReceipt = matchedExternalReceipt ?? localReceiptValid
   useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
   useEffect(() => () => answeredRef.current?.(false), [])
   useEffect(() => {
-    if (localReceipt && screen && isDifferentPromptScreen(receiptScreenRef.current, screen)) {
+    if (
+      localReceipt &&
+      screen &&
+      (isDifferentPromptScreen(receiptScreenRef.current, screen) ||
+        (screen !== receiptScreenRef.current && opts.length > 0 && !receiptMatchesActivePrompt(localReceipt, screen.instance_id)))
+    ) {
       setLocalReceipt(null)
       receiptScreenRef.current = null
       setSent(null)
     }
-  }, [localReceipt, screen])
+  }, [localReceipt, screen, opts.length])
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
   // failed: said so, not offered again on this prompt.
@@ -1334,7 +1377,7 @@ export function InlineReply({
   const driven = useDrive(
     screen,
     setScreen,
-    load,
+    () => load().then(() => {}),
     () => setSent(answered.current),
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
@@ -1364,17 +1407,14 @@ export function InlineReply({
     if (driven.unsure) setShown(true)
   }, [driven.unsure])
   if (screen) answered.current = screen.digest
-  // Answered, it is read again now and then (each read after the last came
-  // back) while the agent still waits: another question in the same pane,
-  // before the wait was seen to end, shows instead of the note: at once with
-  // choices, else once the screen has stayed other than the one answered
-  // (an agent going on is seen to work before that).
-  const loadRef = useRef(load)
-  loadRef.current = load
+  // Answered (or showing a receipt), read the screen again now and then while
+  // the agent still waits: another question in the same pane, before the wait
+  // was seen to end, clears the receipt and shows the new prompt's buttons.
   const activeRef = useRef(active)
   activeRef.current = active
+  const pollActive = sent !== null || activeReceipt !== null
   useEffect(() => {
-    if (sent === null) return
+    if (!pollActive) return
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     // (Hidden, or behind a terminal tab, it is not read: once shown again, it is, at the next turn.)
@@ -1386,7 +1426,7 @@ export function InlineReply({
       stopped = true
       clearTimeout(timer)
     }
-  }, [sent])
+  }, [pollActive])
   const otherReads = useRef(0)
   useEffect(() => {
     if (sent === null || !screen) return
