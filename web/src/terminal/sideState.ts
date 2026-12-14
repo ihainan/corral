@@ -2030,6 +2030,91 @@ export function formatBgRunningNote(
   return tr(fallbackKey)
 }
 
+// Reports whether the composer-above running strip (`RunningWork`) is mounted
+// and visible for the current conversation. Shared between the dock rendering
+// and the header badge coverage check so both use a single source of truth.
+export function shouldShowRunningStrip(opts: {
+  termShown: boolean
+  convoStatus: string
+  runningCount: number
+}): boolean {
+  return !opts.termShown && opts.convoStatus === 'ready' && opts.runningCount > 0
+}
+
+// Reports whether every item represented by the header background badge
+// (`bgSummary`: live items, ended inspectable items, and overflow) consists
+// exclusively of running subagents already shown in the visible composer-above
+// running strip (`RunningWork`).
+//
+// Returns false whenever the strip is hidden (e.g. terminal view or session not
+// ready), any overflow or ended item exists, any non-agent item (e.g. background
+// command) is present in either source, or any live subagent in `bgSummary` is
+// absent from `runningItems` (matched by stable id).
+export function isBgBadgeCoveredByRunningStrip(opts: {
+  runningStripShown: boolean
+  bgSummary: Pick<AgentBgTasks, 'live' | 'ended' | 'overflowCount'>
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind'>[]
+}): boolean {
+  if (!opts.runningStripShown) return false
+  if (opts.bgSummary.overflowCount > 0 || opts.bgSummary.ended.length > 0) return false
+  if (opts.bgSummary.live.length === 0 || opts.runningItems.length === 0) return false
+  if (opts.runningItems.some((x) => x.kind !== 'agent')) return false
+  const stripAgentIds = new Set<string>()
+  for (const r of opts.runningItems) {
+    if (r.id) stripAgentIds.add(r.id)
+  }
+  return opts.bgSummary.live.every((x) => x.kind === 'agent' && !!x.id && stripAgentIds.has(x.id))
+}
+
+// Single source of truth for whether the conversation header's clickable
+// background-tasks badge ("后台 N" / "N in background") is shown. Both the
+// header status logic and the badge rendering depend on this helper so text
+// and pill never diverge. When `coveredByRunningStrip` is true, the badge is
+// omitted because the visible subagent strip above the composer already shows
+// the complete count, names, durations, and expandable list.
+export function shouldShowHeaderBgBadge(opts: {
+  bgCount: number
+  hasStopNote: boolean
+  hasConvo: boolean
+  convoStatus: string
+  coveredByRunningStrip?: boolean
+}): boolean {
+  return (
+    opts.bgCount > 0 &&
+    !opts.hasStopNote &&
+    opts.hasConvo &&
+    (opts.convoStatus === 'ready' || opts.convoStatus === 'none') &&
+    !opts.coveredByRunningStrip
+  )
+}
+
+// When background work is already expressed by the header background badge or
+// by the visible composer-above subagent strip, omit the redundant header
+// "Working in the background" status (and its dot/container). Read-failing
+// notices, stop feedback notes, stale status ('stale'), and cases where
+// neither the badge nor the strip covers background work keep header text visible.
+export function shouldSuppressHeaderBgStatus(opts: {
+  bgBadgeShown: boolean
+  coveredByRunningStrip?: boolean
+  barPrimary?: string
+  failing: boolean
+  hasStopNote: boolean
+}): boolean {
+  return (opts.bgBadgeShown || Boolean(opts.coveredByRunningStrip)) && !opts.failing && !opts.hasStopNote && opts.barPrimary === 'bg'
+}
+
+// Secondary background note appended to done/failed header status ("· N subagents running").
+// Suppressed whenever the header background badge or the visible subagent strip
+// already expresses the background work so it is not repeated in text/tooltip.
+export function shouldShowHeaderBgNote(opts: {
+  bgBadgeShown: boolean
+  coveredByRunningStrip?: boolean
+  barPrimary?: string
+  hasBg?: boolean
+}): boolean {
+  return !opts.bgBadgeShown && !opts.coveredByRunningStrip && Boolean(opts.hasBg) && (opts.barPrimary === 'done' || opts.barPrimary === 'failed')
+}
+
 export interface LiveTabMark {
   status: string
   mark: AgentStatusMark
