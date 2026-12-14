@@ -302,7 +302,8 @@ function makeAckingClient(
   assert.equal(sw.shown[0].title, '需要批准：未确认回退')
   assert.equal(sw.shown[0].options.silent, false, 'preserves original non-silent sound setting')
   assert.equal(sw.shown[0].options.renotify, true, 'preserves original renotify setting')
-  assert.equal(sw.shown[0].options.actions.length, 1, 'preserves original action buttons')
+  // Quick-answer buttons were removed (2026-12-14): even a payload that still carries them shows none.
+  assert.equal(sw.shown[0].options.actions.length, 0, 'drops quick-answer buttons from old payloads')
 }
 
 // 2. Unfocused window (or no windows): shows OS notification normally without waiting.
