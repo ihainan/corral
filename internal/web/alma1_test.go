@@ -1112,8 +1112,21 @@ func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
 	if h.srv.checkLogCallAnswered(context.Background(), req) {
 		t.Fatal("pending Codex call without function_call_output must not confirm")
 	}
+	// Round 6 #1: turn_aborted / task_complete / thread_rolled_back / command-text item_completed -> false.
+	for _, nonExec := range []string{
+		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}` + "\n",
+		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"task_complete"}}` + "\n",
+		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"thread_rolled_back"}}` + "\n",
+		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"item_1","type":"CommandExecution","status":"completed","command":"npm test"}}}` + "\n",
+	} {
+		logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n" + nonExec)
+		if h.srv.checkLogCallAnswered(context.Background(), req) {
+			t.Fatalf("Round 6 #1: Codex non-output event must NOT confirm receipt: %s", nonExec)
+		}
+	}
 	// Output for a DIFFERENT call_id -> false.
-	logPayload = append(logPayload, []byte(`{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"ok"}}`+"\n")...)
+	logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n" +
+		`{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"ok"}}` + "\n")
 	if h.srv.checkLogCallAnswered(context.Background(), req) {
 		t.Fatal("output for different Codex call_id must not confirm call_target_1")
 	}
@@ -1140,5 +1153,75 @@ func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
 	}
 	if al := wa.endIfMatch("tag-1", "s1", "toolu_A"); al == nil {
 		t.Fatalf("endIfMatch with matching non-empty instanceID must succeed")
+	}
+}
+
+// Round 6 Item 3: Approving a Claude prompt over the corrald semantic gate
+// path (`useSem == true` in conversation.go) MUST record the pre-submit
+// screen/choice and start log-result polling so writing a matching user
+// `tool_result` persists and returns a confirmed approval receipt.
+func TestAlma1CorraldSemanticReplyStartsLogReceiptPoll(t *testing.T) {
+	receiptConfirmMu.Lock()
+	origDelays := receiptConfirmDelays
+	receiptConfirmDelays = []time.Duration{10 * time.Millisecond, 15 * time.Millisecond, 20 * time.Millisecond}
+	receiptConfirmMu.Unlock()
+	t.Cleanup(func() {
+		receiptConfirmMu.Lock()
+		receiptConfirmDelays = origDelays
+		receiptConfirmMu.Unlock()
+	})
+
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Bash command",
+		"",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	logPending := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_sem_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sem_1","content":"/work"}]}}` + "\n"
+
+	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
+	dig, instID, _ := fSem.readScreen(t)
+	if instID != "toolu_sem_1" {
+		t.Fatalf("semantic screen instance_id = %q, want toolu_sem_1", instID)
+	}
+
+	// Once corrald PaneAnswer receives the reply, append the genuine user tool_result to the log.
+	fSem.mu.Lock()
+	fSem.logFn = func() string {
+		if fSem.paneSendCalls.Load() > 0 {
+			return logAnswered
+		}
+		return logPending
+	}
+	fSem.mu.Unlock()
+
+	p := fSem.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = instID
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := fSem.call("reply", p)
+	if st != http.StatusOK {
+		t.Fatalf("corrald semantic reply = (%d, %+v), want 200 OK", st, resp)
+	}
+	if fSem.paneSendCalls.Load() != 1 || fSem.sshSendCalls.Load() != 0 {
+		t.Fatalf("expected corrald semantic path (paneSend=1, sshSend=0), got paneSend=%d sshSend=%d", fSem.paneSendCalls.Load(), fSem.sshSendCalls.Load())
+	}
+
+	// Wait for the background log-result verifier launched by the semantic path.
+	fSem.env.srv.receiptVerifyWg.Wait()
+
+	list, err := fSem.env.srv.store.ListApprovalReceipts(context.Background(), fSem.env.sess.ID, "%0", fSem.sid, 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts: %v", err)
+	}
+	if len(list) != 1 || list[0].InstanceID != "toolu_sem_1" || list[0].ChoiceLabel != "Yes" || list[0].Command != "pwd" {
+		t.Fatalf("Round 6 #3: expected 1 receipt (toolu_sem_1 / Yes / pwd) from corrald semantic path, got %+v", list)
 	}
 }

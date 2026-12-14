@@ -162,7 +162,13 @@ export function mergeApprovalReceipts(
 ): PushApprovalReceipt[] {
   const idx = prev.findIndex((r) => {
     if (incoming.id > 0 && r.id === incoming.id) return true
-    if (incoming.instance_id && r.instance_id === incoming.instance_id && (r.pane ?? '') === (incoming.pane ?? '') && r.session_id === incoming.session_id) {
+    if (
+      incoming.instance_id &&
+      r.instance_id === incoming.instance_id &&
+      (r.pane ?? '') === (incoming.pane ?? '') &&
+      (r.agent_session ?? '') === (incoming.agent_session ?? '') &&
+      r.session_id === incoming.session_id
+    ) {
       return true
     }
     return false
@@ -172,8 +178,9 @@ export function mergeApprovalReceipts(
   return next.length > maxItems ? next.slice(next.length - maxItems) : next
 }
 
-// Strict Corral session boundary: a receipt only matches the exact session_id
-// (and pane when present) that issued it — never cross-session by shared pane.
+// Strict Corral session + agent_session boundary: a receipt only matches the
+// exact session_id, pane, and known non-empty agent_session — never leaks when
+// agent_session is unknown or across pane session switches.
 export function receiptMatchesConversation(
   receipt: PushApprovalReceipt,
   ctx: { sessionId: string; pane?: string; agentSession?: string },
@@ -182,7 +189,9 @@ export function receiptMatchesConversation(
   const wantPane = ctx.pane ?? ''
   const gotPane = receipt.pane ?? ''
   if (wantPane && gotPane && wantPane !== gotPane) return false
-  if (ctx.agentSession && (receipt.agent_session ?? '') !== ctx.agentSession) {
+  const wantAgentSess = (ctx.agentSession ?? '').trim()
+  const gotAgentSess = (receipt.agent_session ?? '').trim()
+  if (!wantAgentSess || gotAgentSess !== wantAgentSess) {
     return false
   }
   return true

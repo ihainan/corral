@@ -146,8 +146,6 @@ window.__renderAlma1 = function(theme, lang, width) {
   const waitingJump = isZh ? '查看' : 'Jump';
   const sendingTag = isZh ? '正在发送…' : 'Sending…';
   const showAllLabel = isZh ? '显示全部（共 18 行）' : 'Show all (18 lines)';
-  const timeoutErr = isZh ? '终端没有响应，请在终端中确认' : 'The terminal did not respond. Please confirm in the terminal.';
-  const openTermLabel = isZh ? '打开终端' : 'Open terminal';
   const receiptLine = isZh ? '✓ 允许本次 · 刚刚 · alice' : '✓ Yes · just now · alice';
   const foldedCmd = Array.from({ length: 12 }, (_, i) => 'echo "step ' + (i + 1) + ' building production container image with long flags --platform=linux/amd64"').join('\\n');
 
@@ -226,18 +224,6 @@ window.__renderAlma1 = function(theme, lang, width) {
               '</button>' +
             '</div>' +
           '</div>' +
-          '<div class="convo-ask" id="card-timeout">' +
-            '<div class="convo-ask-err" id="timeout-err">' + timeoutErr + '</div>' +
-            '<div class="convo-ask-opts">' +
-              '<button type="button" class="convo-ask-opt">' +
-                '<span class="convo-ask-k">1</span>' +
-                '<span class="convo-ask-l">' + (isZh ? '允许' : 'Yes') + '</span>' +
-              '</button>' +
-            '</div>' +
-            '<div class="convo-ask-foot">' +
-              '<button type="button" class="btn convo-ask-term-btn" id="open-term-btn">' + openTermLabel + '</button>' +
-            '</div>' +
-          '</div>' +
           '<div class="convo-ask-receipts" id="receipts-box">' +
             '<div class="convo-ask-receipt" id="receipt-row">' + receiptLine + '</div>' +
           '</div>' +
@@ -281,8 +267,6 @@ window.__renderAlma1 = function(theme, lang, width) {
   const sendingTagEl = document.getElementById('sending-tag');
   const sendingLabelEl = optSending.querySelector('.convo-ask-l');
   const foldBtn = document.getElementById('fold-btn');
-  const timeoutErrEl = document.getElementById('timeout-err');
-  const openTermBtn = document.getElementById('open-term-btn');
   const receiptEl = document.getElementById('receipt-row');
   const unreadDot = document.getElementById('unread-sdot');
 
@@ -304,8 +288,6 @@ window.__renderAlma1 = function(theme, lang, width) {
     sendingTagContrast: Number(elementContrast(sendingTagEl).toFixed(2)),
     foldBtnInsideCard: rect(foldBtn).right <= cardSendingR.right + 1,
     foldBtnContrast: Number(elementContrast(foldBtn).toFixed(2)),
-    timeoutErrContrast: Number(elementContrast(timeoutErrEl).toFixed(2)),
-    openTermInsideMain: rect(openTermBtn).right <= mainR.right + 1,
     receiptContrast: Number(elementContrast(receiptEl).toFixed(2)),
     receiptInsideMain: rect(receiptEl).right <= mainR.right + 1,
   };
@@ -468,8 +450,6 @@ window.__bench200RowsDom = function() {
           assert.ok(m.sendingTagContrast >= 3.0, `[${ctx}] sending tag low contrast: ${m.sendingTagContrast}`)
           assert.equal(m.foldBtnInsideCard, true, `[${ctx}] fold button overflowed card`)
           assert.ok(m.foldBtnContrast >= 3.5, `[${ctx}] fold button low contrast: ${m.foldBtnContrast}`)
-          assert.ok(m.timeoutErrContrast >= 3.5, `[${ctx}] timeout error low contrast: ${m.timeoutErrContrast}`)
-          assert.equal(m.openTermInsideMain, true, `[${ctx}] open terminal button overflowed`)
           assert.equal(m.receiptInsideMain, true, `[${ctx}] receipt row overflowed`)
           assert.ok(m.receiptContrast >= 3.5, `[${ctx}] receipt row low contrast: ${m.receiptContrast}`)
         }

@@ -426,6 +426,44 @@ func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
 	}
 }
 
+// HasStrictCodexCallOutput reports whether jsonlData contains a complete,
+// well-formed response_item execution output (`function_call_output` or
+// `custom_tool_call_output`) whose `call_id` matches wantCallID verbatim.
+// Unlike VerifyCodexCallPending (which also ends pending cards on turn_aborted,
+// task_complete, thread_rolled_back, or command-text item_completed), this
+// function ONLY accepts direct call_id execution outputs suitable as hard
+// evidence for an approval receipt. Incomplete trailing JSON lines are ignored.
+func HasStrictCodexCallOutput(jsonlData []byte, wantCallID string) bool {
+	wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
+	if wantCallID == "" || len(jsonlData) == 0 {
+		return false
+	}
+	for _, rawLine := range bytes.Split(jsonlData, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var r codexRow
+		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		if r.Type != "response_item" || len(r.Payload) == 0 {
+			continue
+		}
+		var p codexPayload
+		if json.Unmarshal(r.Payload, &p) != nil {
+			continue
+		}
+		if p.Type != "function_call_output" && p.Type != "custom_tool_call_output" {
+			continue
+		}
+		if clip(strings.TrimSpace(p.CallID), maxID) == wantCallID {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyCodexCallPending verifies that wantCallID is still the unique pending
 // call in the Codex rollout log. Returns:
 //   - InstanceOK if wantCallID is the unique pending call;

@@ -7271,10 +7271,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   useEffect(() => {
     setLiveReceipt(null)
     setReceipts([])
+    // Never fetch or display historical receipts until the current agent_session
+    // is known, preventing old receipts from leaking across pane session switches.
+    if (!receiptAgentSession) return
     let cancelled = false
     const qs = new URLSearchParams()
     if (receiptPane) qs.set('pane', receiptPane)
-    if (receiptAgentSession) qs.set('agent_session', receiptAgentSession)
+    qs.set('agent_session', receiptAgentSession)
     void api<{ receipts?: PushApprovalReceipt[] }>('GET', `/api/sessions/${encodeURIComponent(sid)}/approval-receipts?${qs.toString()}`)
       .then((res) => {
         if (!cancelled && Array.isArray(res?.receipts)) setReceipts(res.receipts)
@@ -7305,10 +7308,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     setLiveReceipt(rec)
   }, [])
   const recentReceiptsNode =
-    receipts.length > 0 ? (
+    receiptAgentSession && receipts.length > 0 ? (
       <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>
         {receipts.slice(-3).map((rec, idx) => (
-          <div key={rec.id || `${rec.instance_id}-${rec.created_at}-${idx}`} className="convo-ask-receipt">
+          <div key={rec.id || `${rec.agent_session ?? ''}-${rec.instance_id}-${rec.created_at}-${idx}`} className="convo-ask-receipt">
             {formatReceiptText(rec, receiptNow, t, choiceText, relTime)}
           </div>
         ))}

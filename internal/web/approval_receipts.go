@@ -371,8 +371,14 @@ func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 }
 
 // checkLogCallAnswered checks strictly for a recorded tool/call result matching
-// req.origInstID in the session log (Claude tool_result for tool_use_id, or
-// Codex function_call_output for call_id). It never inspects terminal screen text.
+// req.origInstID in the session log:
+//   - Claude: a complete JSONL user message with content block type=="tool_result"
+//     and exact tool_use_id==origInstID (never raw byte search).
+//   - Codex: a complete JSONL response_item with type=="function_call_output"
+//     (or "custom_tool_call_output") and exact call_id==origInstID (never
+//     turn_aborted, task_complete, thread_rolled_back, or item_completed).
+//
+// It never inspects terminal screen text.
 func (s *Server) checkLogCallAnswered(ctx context.Context, req logReceiptConfirmReq) bool {
 	if req.sess == nil || req.sess.State() != term.StateRunning || req.sess.Client() == nil {
 		return false
@@ -386,7 +392,7 @@ func (s *Server) checkLogCallAnswered(ctx context.Context, req logReceiptConfirm
 		if !ok {
 			return false
 		}
-		return convo.ContainsToolResult(raw, req.origInstID)
+		return convo.ContainsStrictToolResult(raw, req.origInstID)
 	case "codex":
 		logPath := strings.TrimSpace(req.logPath)
 		if logPath == "" && req.isHerdr {
@@ -400,8 +406,11 @@ func (s *Server) checkLogCallAnswered(ctx context.Context, req logReceiptConfirm
 				return false
 			}
 		}
-		m := s.verifyCodexLiveCall(ctx, req.sess, req.pane, logPath, req.origInstID)
-		return m.Status == convo.InstanceAnswered
+		raw, ok := s.readCodexInstanceLogTail(ctx, req.sess, req.pane, logPath)
+		if !ok {
+			return false
+		}
+		return convo.HasStrictCodexCallOutput(raw, req.origInstID)
 	default:
 		return false
 	}

@@ -295,24 +295,29 @@ assert.equal(COMMAND_FOLD_LINES, 12)
   }))
   assert.equal(wsMsg?.t, 'approval_receipt')
   assert.equal(wsMsg.receipt.username, 'alice')
-  // Review #1 & Round 3 Item 8: strictly scoped to session_id, pane, and agent_session.
+  // Review #1, Round 3 #8 & Round 6 #4: strictly scoped to session_id, pane, AND known non-empty agent_session.
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-1' }), true)
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-2' }), false)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: '' }), false, 'unknown agent_session must NOT match live receipts')
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1' }), false, 'omitted agent_session must NOT match live receipts')
   assert.equal(receiptMatchesConversation({ ...wsMsg.receipt, agent_session: '' }, { sessionId: 'sess-alice', pane: 'w1:p1', agentSession: 'claude-2' }), false)
-  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1' }), false)
-  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p2' }), false)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1', agentSession: 'claude-1' }), false)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p2', agentSession: 'claude-1' }), false)
 
-  // Round 3/5 wiring guards: unread rejection, agent_session filter, and no screen-timeout receipt path.
+  // Round 3/5/6 wiring guards: unread rejection, strict agent_session gating, no screen-timeout receipt path, no stale layout timeout card.
   const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
   const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  const layoutTestSrc = readFileSync(fileURLToPath(new URL('./test-alma1-layout.mjs', import.meta.url)), 'utf8')
   assert.equal(
     (agentsChatSrc.match(/agents\.markUnreadRejected/g) ?? []).length,
     2,
     'both /unread call sites in AgentsChat must handle unread:false rejection',
   )
   assert.ok(
-    agentsChatSrc.includes("qs.set('agent_session', receiptAgentSession)"),
-    'GET approval-receipts must pass agent_session filter',
+    agentsChatSrc.includes("if (!receiptAgentSession) return") &&
+      agentsChatSrc.includes("qs.set('agent_session', receiptAgentSession)") &&
+      agentsChatSrc.includes('receiptAgentSession && receipts.length > 0'),
+    'AgentsChat must skip fetching and displaying receipts when agent_session is unknown',
   )
   assert.ok(
     replyDialogSrc.includes('receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)'),
@@ -326,11 +331,18 @@ assert.equal(COMMAND_FOLD_LINES, 12)
     replyDialogSrc.includes('const pollActive = sent !== null || activeReceipt !== null'),
     'InlineReply must keep polling while showing a receipt so a new prompt clears it',
   )
+  assert.ok(
+    !layoutTestSrc.includes('card-timeout') && !layoutTestSrc.includes('timeout-err') && !layoutTestSrc.includes('open-term-btn'),
+    'test-alma1-layout.mjs must not keep removed timeout card markup',
+  )
 
   const merged1 = mergeApprovalReceipts([], { ...wsMsg.receipt, id: 0 })
   const merged2 = mergeApprovalReceipts(merged1, wsMsg.receipt)
-  assert.equal(merged2.length, 1, 'same instance_id deduplicates optimistic + server receipt')
+  assert.equal(merged2.length, 1, 'same instance_id + agent_session deduplicates optimistic + server receipt')
   assert.equal(merged2[0].id, 7)
+  // Round 6 #4: Dedupe key includes agent_session so same instance_id in another agent_session does not collide.
+  const mergedDiffSess = mergeApprovalReceipts(merged2, { ...wsMsg.receipt, id: 0, agent_session: 'claude-2', created_at: now + 1000 })
+  assert.equal(mergedDiffSess.length, 2, 'distinct agent_session must keep separate receipt entry')
 }
 
 // ============================================================================
