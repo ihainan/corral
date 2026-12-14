@@ -584,19 +584,37 @@ func (a *waitAlerts) resetDoneCount(tag string) {
 	delete(a.sentDone, tag)
 }
 
-// takeSentDone resets the consecutive completion counter for tag and pops the
-// last delivered completion alert (if any) so the caller can retract it on
-// other devices via a quiet "handled" replacement.
-func (a *waitAlerts) takeSentDone(tag string) *waitAlert {
+// takeSentDoneForInstance resets the consecutive completion counter for tag and
+// pops the last delivered completion alert ONLY when it matches agentInstanceID:
+//   - Viewing a historical exited record (isExited=true) NEVER cancels a newer
+//     live instance's completion notification on the same pane (only matches when
+//     both sides carry the same non-empty agentInstanceID).
+//   - Viewing a live instance (isExited=false) skips popping if both sides carry
+//     distinct non-empty agentInstanceID values.
+func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExited bool) *waitAlert {
 	if tag == "" {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.consecutiveDones, tag)
 	al := a.sentDone[tag]
+	if isExited {
+		if al == nil || agentInstanceID == "" || al.agentInstanceID != agentInstanceID {
+			return nil
+		}
+	} else if al != nil && agentInstanceID != "" && al.agentInstanceID != "" && al.agentInstanceID != agentInstanceID {
+		return nil
+	}
+	delete(a.consecutiveDones, tag)
 	delete(a.sentDone, tag)
 	return al
+}
+
+// takeSentDone resets the consecutive completion counter for tag and pops the
+// last delivered completion alert (if any) so the caller can retract it on
+// other devices via a quiet "handled" replacement.
+func (a *waitAlerts) takeSentDone(tag string) *waitAlert {
+	return a.takeSentDoneForInstance(tag, "", false)
 }
 
 // endIfMatch ends and returns the active sent waitAlert on tag ONLY when it
@@ -659,6 +677,7 @@ type waitAlert struct {
 	parentZh           string
 	subagent           bool
 	instanceID         string // resolved Claude pending tool_use / released subagent instance ID
+	agentInstanceID    string // exited-agent process instance ID (inst_*) when available
 	promptKind         string
 	promptTool         string
 	logPath            string
@@ -1160,15 +1179,36 @@ func (s *Server) notePaneInput(sessionID, paneID string) {
 // retracts any previously delivered completion notification on other devices
 // using the existing quiet "handled" replacement mechanism.
 func (s *Server) onPaneMarkedSeen(sess *term.Session, pane string) {
+	s.onInstanceMarkedSeen(sess, pane, "", false)
+}
+
+// onInstanceMarkedSeen scopes completion-notification retraction to a specific
+// agent instance so marking a historical exited record seen never retracts a
+// newer live instance's completion alert on the same pane (N13).
+func (s *Server) onInstanceMarkedSeen(sess *term.Session, pane, agentInstanceID string, isExited bool) {
 	if s == nil || sess == nil || pane == "" {
 		return
 	}
 	tag := s.paneAlertTag(sess, pane)
-	al := s.waitAlerts.takeSentDone(tag)
+	al := s.waitAlerts.takeSentDoneForInstance(tag, agentInstanceID, isExited)
 	if al == nil || (s.notifier == nil && getSendAlertHook() == nil) {
 		return
 	}
 	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+}
+
+func (s *Server) currentPaneInstanceID(sess *term.Session, pane string) string {
+	if s == nil || sess == nil || pane == "" || !s.exitedAgentsEnabled() {
+		return ""
+	}
+	switch sess.CurrentPersistence() {
+	case store.PersistHerdr:
+		return s.herdrSocks.liveInstanceID(sess.ID, pane)
+	case store.PersistTmux:
+		return s.tmuxWatch.liveInstanceID(sess.ID, pane)
+	default:
+		return ""
+	}
 }
 
 // forgetPaneWait stops any pending wait timer and deletes per-pane input state
@@ -2078,20 +2118,21 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 				} else if sent && upgraded && doneCountN > 0 {
 					s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
-						tag:      tag,
-						user:     sess.OwnerID,
-						session:  sess.ID,
-						pane:     tr.Pane.ID,
-						subagent: note.Subagent,
-						taskEn:   who.taskEn,
-						taskZh:   who.taskZh,
-						ctxEn:    who.ctxEn,
-						ctxZh:    who.ctxZh,
-						host:     who.host,
-						agentEn:  who.agentEn,
-						agentZh:  who.agentZh,
-						parentEn: who.parentEn,
-						parentZh: who.parentZh,
+						tag:             tag,
+						user:            sess.OwnerID,
+						session:         sess.ID,
+						pane:            tr.Pane.ID,
+						subagent:        note.Subagent,
+						agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
+						taskEn:          who.taskEn,
+						taskZh:          who.taskZh,
+						ctxEn:           who.ctxEn,
+						ctxZh:           who.ctxZh,
+						host:            who.host,
+						agentEn:         who.agentEn,
+						agentZh:         who.agentZh,
+						parentEn:        who.parentEn,
+						parentZh:        who.parentZh,
 					})
 				}
 			}()
@@ -2337,20 +2378,21 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 			} else if doneCountN > 0 {
 				s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
-					tag:      tag,
-					user:     sess.OwnerID,
-					session:  sess.ID,
-					pane:     tr.Pane.ID,
-					subagent: isSub,
-					taskEn:   who.taskEn,
-					taskZh:   who.taskZh,
-					ctxEn:    who.ctxEn,
-					ctxZh:    who.ctxZh,
-					host:     who.host,
-					agentEn:  who.agentEn,
-					agentZh:  who.agentZh,
-					parentEn: who.parentEn,
-					parentZh: who.parentZh,
+					tag:             tag,
+					user:            sess.OwnerID,
+					session:         sess.ID,
+					pane:            tr.Pane.ID,
+					subagent:        isSub,
+					agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
+					taskEn:          who.taskEn,
+					taskZh:          who.taskZh,
+					ctxEn:           who.ctxEn,
+					ctxZh:           who.ctxZh,
+					host:            who.host,
+					agentEn:         who.agentEn,
+					agentZh:         who.agentZh,
+					parentEn:        who.parentEn,
+					parentZh:        who.parentZh,
 				})
 			}
 		}()

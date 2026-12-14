@@ -165,8 +165,8 @@ func TestReview3_CrossHostOpaqueInstanceIDsDistinct(t *testing.T) {
 	h1 := mustCreateTestHost(t, me, "container-a", "10.0.2.1")
 	h2 := mustCreateTestHost(t, me, "container-b", "10.0.2.2")
 
-	id1 := exitedAgentInstanceID(h.srv, uid, h1, store.PersistTmux, "123", "123:%0", 1)
-	id2 := exitedAgentInstanceID(h.srv, uid, h2, store.PersistTmux, "123", "123:%0", 1)
+	id1 := exitedAgentInstanceID(h.srv, uid, h1, store.PersistTmux, "123:1000", "%0", "proc:500:900")
+	id2 := exitedAgentInstanceID(h.srv, uid, h2, store.PersistTmux, "123:1000", "%0", "proc:500:900")
 	if id1 == id2 {
 		t.Fatalf("cross-host opaque instance IDs collided: %q", id1)
 	}
@@ -177,13 +177,13 @@ func TestReview3_CrossHostOpaqueInstanceIDsDistinct(t *testing.T) {
 	c7 := 7
 	h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 		OwnerID: uid, HostID: h1, InstanceID: id1, Backend: store.PersistTmux,
-		PaneID: "%0", StablePaneID: "tmux:123:%0", LaunchSeq: 1, Agent: "codex",
+		PaneID: "%0", StablePaneID: "%0", Agent: "codex",
 		ExitCode: &c7, ExitAbnormal: true, FailKind: "exit_code:7", Confidence: exitConfExplicit,
 		Round: 1, Seen: false, ExitedAt: exitedNow().UnixMilli(),
 	})
 	h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 		OwnerID: uid, HostID: h2, InstanceID: id2, Backend: store.PersistTmux,
-		PaneID: "%0", StablePaneID: "tmux:123:%0", LaunchSeq: 1, Agent: "codex",
+		PaneID: "%0", StablePaneID: "%0", Agent: "codex",
 		ExitCode: &c7, ExitAbnormal: true, FailKind: "exit_code:7", Confidence: exitConfExplicit,
 		Round: 1, Seen: false, ExitedAt: exitedNow().UnixMilli(),
 	})
@@ -221,7 +221,7 @@ func TestReview4_RestartRestoresLaunchSeq(t *testing.T) {
 	h.srv.herdrSocks.setExitScope("s1", uid, hid, "srv-1", "default")
 	snap1 := &herdr.Snapshot{
 		Workspaces: []herdr.Workspace{{ID: "w1", Label: "work"}},
-		Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, TerminalID: "t1"}},
+		Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, TerminalID: "t1", AgentSession: &herdr.AgentSessionInfo{Value: "cx-sess-1"}}},
 	}
 	sum1 := summarize("default", snap1, times, false, true)
 	h.srv.herdrSocks.decorateExitsWithServer(h.srv, "s1", &sum1)
@@ -236,8 +236,12 @@ func TestReview4_RestartRestoresLaunchSeq(t *testing.T) {
 
 	times2 := &agentTimes{at: map[string]agentTime{}}
 	h.srv.herdrSocks.setExitScope("s2", uid, hid, "srv-1", "default")
-	// New agent starts on the same pane after restart!
-	sum2 := summarize("default", snap1, times2, false, true)
+	// New agent starts on the same pane after restart (distinct session/process identity)!
+	snap2 := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "work"}},
+		Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, TerminalID: "t1", AgentSession: &herdr.AgentSessionInfo{Value: "cx-sess-2"}}},
+	}
+	sum2 := summarize("default", snap2, times2, false, true)
 	h.srv.herdrSocks.decorateExitsWithServer(h.srv, "s2", &sum2)
 	var liveInst string
 	for _, a := range sum2.Workspaces[0].Agents {
@@ -246,7 +250,7 @@ func TestReview4_RestartRestoresLaunchSeq(t *testing.T) {
 		}
 	}
 	if liveInst == "" || liveInst == inst1 {
-		t.Fatalf("after restart new agent reused old instance ID %q (want new launchSeq=2)", liveInst)
+		t.Fatalf("after restart new agent reused old instance ID %q", liveInst)
 	}
 
 	// New instance exits abnormally with code 7 -> must NOT be swallowed by old exit_code=0!
@@ -340,11 +344,9 @@ func TestReview5_MovePanePreservesInstanceIdentity(t *testing.T) {
 
 		w.scanOnce(context.Background())
 		var origInst string
-		var origSeq int
 		w.mu.Lock()
 		if st := w.sessions["tmux-r5-sa"].tracker.panes["%0"]; st != nil {
 			origInst = st.instanceID
-			origSeq = st.launchSeq
 		}
 		w.mu.Unlock()
 		if origInst == "" {
@@ -361,17 +363,15 @@ func TestReview5_MovePanePreservesInstanceIdentity(t *testing.T) {
 		exitedCount := len(w.sessions["tmux-r5-sa"].tracker.exited)
 		exitedCopy := fmt.Sprintf("%+v", w.sessions["tmux-r5-sa"].tracker.exited)
 		var movedInst string
-		var movedSeq int
 		if moved := w.sessions["tmux-r5-sb"].tracker.panes["%0"]; moved != nil {
 			movedInst = moved.instanceID
-			movedSeq = moved.launchSeq
 		}
 		w.mu.Unlock()
 		if exitedCount != 0 {
 			t.Fatalf("moving pane produced fake exit in session A: %s", exitedCopy)
 		}
-		if movedInst != origInst || movedSeq != origSeq {
-			t.Fatalf("moved pane in session B lost identity: got inst=%q seq=%d, want inst=%q seq=%d", movedInst, movedSeq, origInst, origSeq)
+		if movedInst != origInst {
+			t.Fatalf("moved pane in session B lost identity: got inst=%q, want inst=%q", movedInst, origInst)
 		}
 	})
 }
@@ -384,11 +384,11 @@ func TestReview6_MarkUnreadIncrementsRoundAndBlocksDelayedSeen(t *testing.T) {
 	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 	hid := mustCreateTestHost(t, me, "dev-r6", "10.0.6.1")
 
-	instID := exitedAgentInstanceID(h.srv, uid, hid, store.PersistHerdr, "srv", "term:t6", 1)
+	instID := exitedAgentInstanceID(h.srv, uid, hid, store.PersistHerdr, "srv", "term:t6", "agent:codex")
 	c7 := 7
 	h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 		OwnerID: uid, HostID: hid, InstanceID: instID, Backend: store.PersistHerdr,
-		PaneID: "w1:p1", StablePaneID: "term:t6", LaunchSeq: 1, Agent: "codex",
+		PaneID: "w1:p1", StablePaneID: "term:t6", Agent: "codex",
 		ExitCode: &c7, ExitAbnormal: true, FailKind: "exit_code:7", Confidence: exitConfExplicit,
 		Seq: 1, Round: 1, Seen: false, ExitedAt: exitedNow().UnixMilli(),
 	})
@@ -537,22 +537,22 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 		tr.panes["%0"].exitTok = "clate111111111111"
 		instID := tr.panes["%0"].instanceID
 
-		// Scan 2: pane disappears BEFORE exit file is read -> inferred normal exit.
+		// Scan 2: pane disappears BEFORE exit file is read -> inferred exit_unknown (abnormal).
 		now = now.Add(time.Second)
 		tr.applyScanFull("dev", "$0", "888", "/tmp/s", nil, nil, nil, now.UnixMilli(), now, nil, nil, nil, nil)
-		if tr.exited[instID] == nil || tr.exited[instID].exitAbnormal {
-			t.Fatalf("expected inferred normal exit first, got %+v", tr.exited[instID])
+		if tr.exited[instID] == nil || !tr.exited[instID].exitAbnormal || tr.exited[instID].failed != "exit_unknown" || tr.exited[instID].confidence != exitConfInferred {
+			t.Fatalf("expected inferred exit_unknown first, got %+v", tr.exited[instID])
 		}
 
-		// Scan 3: late explicit exit file arrives with exit_code=7 -> MUST upgrade tr.exited[instID]!
+		// Scan 3: late explicit exit file arrives with exit_code=7 -> MUST upgrade tr.exited[instID] from exit_unknown to exit_code:7!
 		now = now.Add(time.Second)
 		c7 := 7
 		lateEF := map[string]tmuxExitFileRecord{
-			"tok:clate111111111111": {Token: "clate111111111111", ServerPID: "888", PaneID: "%0", ExitCode: &c7},
+			"tok:clate111111111111": {Token: "clate111111111111", ServerPID: "888", PaneID: "%0", PanePID: 500, ExitCode: &c7},
 		}
 		res3 := tr.applyScanFull("dev", "$0", "888", "/tmp/s", nil, nil, nil, now.UnixMilli(), now, nil, nil, nil, lateEF)
 		ex := tr.exited[instID]
-		if !ex.exitAbnormal || ex.exitCode == nil || *ex.exitCode != 7 || ex.status != herdr.StatusDone || ex.seen {
+		if !ex.exitAbnormal || ex.exitCode == nil || *ex.exitCode != 7 || ex.failed != "exit_code:7" || ex.confidence != exitConfExplicit || ex.status != herdr.StatusDone || ex.seen {
 			t.Fatalf("late explicit code=7 failed to upgrade inferred record: %+v", ex)
 		}
 		if len(res3.consumedTokens) != 1 || res3.consumedTokens[0] != "clate111111111111" {
@@ -569,7 +569,7 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 		h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 		tok := "cpend999999999999"
-		h.srv.tmuxWatch.registerPendingLaunch(tmuxPendingLaunch{
+		h.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
 			ownerID: uid, hostID: hid, serverKey: "900", muxSession: "fast-fail",
 			sessionID: "$9", paneID: "%9", agent: "codex", title: "Fast fail", cwd: "/repo",
 			exitTok: tok, launchedAt: now.UnixMilli(),
@@ -838,13 +838,13 @@ func TestReview18_to_22_PersistenceCapsAndCleanup(t *testing.T) {
 			t.Fatalf("DELETE host = %d %s", r.Status, r.Body)
 		}
 		// Late in-flight recordExit for deleted host MUST be rejected by FK and purged from memory!
-		_, ok := h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
+		_, ok, persisted := h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 			OwnerID: uid, HostID: hid, InstanceID: "inst_r20_late", Backend: store.PersistHerdr,
 			Agent: "codex", ExitCode: &c7, ExitAbnormal: true, FailKind: "exit_code:7",
 			Confidence: exitConfExplicit, Seq: 2, Round: 1, ExitedAt: exitedNow().UnixMilli(),
 		})
-		if ok {
-			t.Fatal("late recordExit for deleted host must return changed=false")
+		if ok || persisted {
+			t.Fatalf("late recordExit for deleted host must return (changed=false, persisted=false), got (%v, %v)", ok, persisted)
 		}
 		items := me.do("GET", "/api/exited-agents", nil).json()["agents"].([]any)
 		if len(items) != 0 {

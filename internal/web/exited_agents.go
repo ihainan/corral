@@ -47,7 +47,14 @@ const (
 	exitedAgentPruneInterval = time.Hour
 
 	// exitedInstMACPurpose is the vault MAC domain for opaque exited-agent instance IDs.
-	exitedInstMACPurpose = "exited-agent-inst-v1"
+	exitedInstMACPurpose = "exited-agent-inst-v2"
+
+	// exitedPendingInferTimeout bounds how long an inferred close-callback exit
+	// waits for a delayed remote exit token file before finalizing as exit_unknown.
+	exitedPendingInferTimeout = 10 * time.Minute
+
+	// exitedPendingMaxAge bounds how long an unconsumed pending launch stays in DB.
+	exitedPendingMaxAge = 24 * time.Hour
 
 	// Exit metadata confidence tiers (higher always wins when merging for the same instance).
 	exitConfInferred = 1 // pane disappeared / returned to shell / event without code or signal
@@ -80,13 +87,25 @@ func validExitInstanceID(id string) bool {
 	return id != "" && len(id) <= 160 && exitedInstanceIDRE.MatchString(id)
 }
 
-// exitedAgentInstanceID derives an opaque, URL-safe, server-scoped instance ID
-// ("inst_<24-hex>") from (ownerID, hostID, backend, serverKey, stablePaneID, launchSeq).
-// Raw herdr terminal_id, host IDs, and '#' characters are never exposed to the browser,
-// and identical pane names on different users or hosts never collide.
-func exitedAgentInstanceID(s *Server, ownerID, hostID int64, backend, serverKey, stablePaneID string, launchSeq int) string {
-	canonical := fmt.Sprintf("v1\x00%d\x00%d\x00%s\x00%s\x00%s\x00%d",
-		ownerID, hostID, backend, serverKey, stablePaneID, launchSeq)
+// exitedAgentInstanceID derives a deterministic, opaque, URL-safe, server-scoped
+// instance ID ("inst_<24-hex>") from the agent's process identity:
+// (ownerID, hostID, backend, serverKey, stablePaneID, procKey).
+//
+//   - tmux:  serverKey = "<server_pid>:<server_start_time>" (or "<server_pid>"),
+//     stablePaneID = "<pane_id>" ("%N"),
+//     procKey = "proc:<agent_pid>:<agent_proc_start>" (fallback "pane:<pane_pid>:<pane_start>"
+//     or "pane:<pane_pid>" when only launch pane info is available).
+//   - herdr: serverKey = herdr server key,
+//     stablePaneID = "term:<terminal_id>" (or "pane:<pane_id>"),
+//     procKey = "proc:<pid>:<start>" (from /proc locate when available) ->
+//     "sess:<agent>:<session>" -> "agent:<agent>" fallback.
+//
+// Identical physical processes always yield the exact same instance ID across
+// multiple watchers, pane moves, and gateway restarts; a new agent process in
+// the same pane naturally produces a distinct ID without launchSeq counters.
+func exitedAgentInstanceID(s *Server, ownerID, hostID int64, backend, serverKey, stablePaneID, procKey string) string {
+	canonical := fmt.Sprintf("v2\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s",
+		ownerID, hostID, backend, serverKey, stablePaneID, procKey)
 	var tag []byte
 	if s != nil && s.vault != nil {
 		if signed, err := s.vault.SignMAC(exitedInstMACPurpose, []byte(canonical)); err == nil && len(signed) >= 12 {
@@ -99,6 +118,42 @@ func exitedAgentInstanceID(s *Server, ownerID, hostID int64, backend, serverKey,
 		tag = mac.Sum(nil)
 	}
 	return "inst_" + hex.EncodeToString(tag[:12])
+}
+
+func tmuxServerIdentityKey(serverPID, serverStart string) string {
+	if serverPID == "" {
+		return ""
+	}
+	if serverStart != "" {
+		return serverPID + ":" + serverStart
+	}
+	return serverPID
+}
+
+func tmuxProcIdentityKey(agentPID, agentStart, panePID, paneStart int64) string {
+	if agentPID > 0 && agentStart > 0 {
+		return fmt.Sprintf("proc:%d:%d", agentPID, agentStart)
+	}
+	if panePID > 0 && paneStart > 0 {
+		return fmt.Sprintf("proc:%d:%d", panePID, paneStart)
+	}
+	if agentPID > 0 {
+		return fmt.Sprintf("pid:%d", agentPID)
+	}
+	if panePID > 0 {
+		return fmt.Sprintf("pid:%d", panePID)
+	}
+	return "unknown"
+}
+
+func herdrProcIdentityKey(procPID, procStart int64, agent, agentSession string) string {
+	if procPID > 0 && procStart > 0 {
+		return fmt.Sprintf("proc:%d:%d", procPID, procStart)
+	}
+	if sid := normalizeSessionID(agentSession); sid != "" {
+		return "sess:" + agent + ":" + sid
+	}
+	return "agent:" + agent
 }
 
 func posixSignalName(sig int) string {
@@ -139,9 +194,9 @@ func posixSignalName(sig int) string {
 //   - explicit non-zero exit code -> abnormal ("exit_code:<N>"), exitConfExplicit
 //   - explicit exit code 0 -> normal (""), exitConfExplicit
 //   - explicit fatal reason -> abnormal ("crash"), exitConfReason
-//   - missing metadata: if wasActive -> abnormal ("exit_unknown"), exitConfInferred;
-//     otherwise normal (""), exitConfInferred.
-func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool) (abnormal bool, failKind string, conf int) {
+//   - missing code and signal -> ALWAYS abnormal ("exit_unknown"), exitConfInferred
+//     (never silently treated as normal/seen when exit metadata is absent).
+func classifyAgentExitDetailed(code *int, signal, reason string) (abnormal bool, failKind string, conf int) {
 	sig := strings.TrimSpace(signal)
 	if sig != "" && sig != "0" {
 		if n, err := strconv.Atoi(sig); err == nil && n > 0 {
@@ -166,10 +221,7 @@ func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool)
 		strings.Contains(low, "oom") || strings.Contains(low, "error") || strings.Contains(low, "abort")) {
 		return true, "crash", exitConfReason
 	}
-	if wasActive {
-		return true, "exit_unknown", exitConfInferred
-	}
-	return false, "", exitConfInferred
+	return true, "exit_unknown", exitConfInferred
 }
 
 // tmuxExitFileRecord represents one exit-status record written by a pane-level
@@ -177,12 +229,14 @@ func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool)
 // ExitCode and Signal are populated strictly from tmux's #{pane_dead_status}
 // and #{pane_dead_signal}; 128+N exit codes are never guessed as signals.
 type tmuxExitFileRecord struct {
-	Token     string
-	ServerPID string
-	PaneID    string
-	ExitCode  *int
-	Signal    string
-	UnixSec   int64
+	Token       string
+	ServerPID   string
+	ServerStart string
+	PaneID      string
+	PanePID     int64
+	ExitCode    *int
+	Signal      string
+	UnixSec     int64
 }
 
 func quoteShellFixed(s string) string {
@@ -212,7 +266,8 @@ func sanitizeExitTokens(tokens []string) []string {
 // tmuxReadExitTokensSnippet returns a POSIX sh snippet that:
 //  1. Deletes ONLY deleteTokens (already durably persisted in SQLite).
 //  2. Reads ONLY readTokens (owned by the querying host/session) WITHOUT deleting them.
-//  3. Opportunistically removes stale orphaned exit files older than 24 hours.
+//  3. Opportunistically removes stale orphaned token files matching Corral's token
+//     format (c[0-9a-f]{16}) older than 7 days inside that directory only.
 func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
 	reads := sanitizeExitTokens(readTokens)
 	dels := sanitizeExitTokens(deleteTokens)
@@ -248,15 +303,16 @@ func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
 		b.WriteString("  done\n")
 		b.WriteString("  [ -n \"$_corral_ex\" ] && printf 'tmuxexits=%s\\0' \"$_corral_ex\"\n")
 	}
-	b.WriteString("  find \"$_corral_edir\" -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null || true\n")
+	b.WriteString("  find \"$_corral_edir\" -maxdepth 1 -type f -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' -mmin +10080 -delete 2>/dev/null || true\n")
 	b.WriteString("fi")
 	return b.String()
 }
 
 // tmuxCheckLiveAndReadExitTokensCommand builds a single read-only SSH command
 // run in onSessionBeforeClose (before the SSH transport closes on StateExited):
-//   - Lists live non-dead panes of tmux session sid (so a client detach never
-//     creates a fake exit for a still-running agent).
+//   - Lists ALL panes on the tmux server (`list-panes -a`) with \x1f separators
+//     so neither a client detach nor a cross-session pane move is mistaken for
+//     an exit, and empty #{pane_dead_status} never shifts #{pane_dead_signal}.
 //   - Reads ONLY readTokens (never deleting before SQLite persistence succeeds).
 //   - Deletes ONLY deleteTokens (already persisted).
 func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteTokens []string) string {
@@ -269,10 +325,17 @@ func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteT
 	b.WriteString(tmuxCmdHelperSh)
 	b.WriteByte('\n')
 	if sid != "" && tmuxSessionIDRE.MatchString(sid) {
-		b.WriteString("_corral_lp=$(tcmd list-panes -s -t ")
+		b.WriteString("_corral_us=$(printf '\\037')\n")
+		b.WriteString("if _corral_lp=$(tcmd list-panes -a -F \"#{pane_id}${_corral_us}#{pane_dead}${_corral_us}#{pane_dead_status}${_corral_us}#{pane_dead_signal}${_corral_us}#{pane_pid}${_corral_us}#{session_id}\" 2>/dev/null); then\n")
+		b.WriteString("  printf 'tmuxlive_ok=1\\0'\n")
+		b.WriteString("  [ -n \"$_corral_lp\" ] && printf 'tmuxlive=%s\\0' \"$_corral_lp\"\n")
+		b.WriteString("else\n")
+		b.WriteString("  if ! tcmd has-session -t ")
 		b.WriteString(quoteShellFixed(sid))
-		b.WriteString(" -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal}' 2>/dev/null || true)\n")
-		b.WriteString("[ -n \"$_corral_lp\" ] && printf 'tmuxlive=%s\\0' \"$_corral_lp\"\n")
+		b.WriteString(" 2>/dev/null; then\n")
+		b.WriteString("    printf 'tmuxlive_ok=1\\0'\n")
+		b.WriteString("  fi\n")
+		b.WriteString("fi\n")
 	}
 	if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
 		b.WriteString(sn)
@@ -298,79 +361,113 @@ func parseTmuxExitFiles(raw string) []tmuxExitFileRecord {
 	var out []tmuxExitFileRecord
 	for _, line := range strings.Split(raw, "\n") {
 		f := strings.Fields(strings.TrimSpace(line))
-		if len(f) < 4 {
+		if len(f) < 4 || f[0] != "v2" {
 			continue
 		}
-		if f[0] == "v2" {
-			// v2 <tok> <srv_pid> <pane_id> status=<N> signal=<M> ts=<T>
-			tok, srvPID, paneID := f[1], f[2], f[3]
-			if !exitedTokenRE.MatchString(tok) || !tmuxPane.MatchString(paneID) {
+		// Supported v2 formats:
+		//  - New: v2 <tok> <srv_pid> <srv_start> <pane_id> <pane_pid> status=<N> signal=<M> ts=<T>
+		//  - Old: v2 <tok> <srv_pid> <pane_id> status=<N> signal=<M> ts=<T>
+		tok, srvPID := f[1], f[2]
+		if !exitedTokenRE.MatchString(tok) {
+			continue
+		}
+		if srvPID != "" && srvPID != "-" {
+			if _, err := strconv.ParseInt(srvPID, 10, 64); err != nil {
 				continue
 			}
-			if srvPID != "" && srvPID != "-" {
-				if _, err := strconv.ParseInt(srvPID, 10, 64); err != nil {
-					continue
-				}
-			} else {
-				srvPID = ""
-			}
-			var exitCode *int
-			var sig string
-			var ts int64
-			for _, kv := range f[4:] {
-				k, v, ok := strings.Cut(kv, "=")
-				if !ok {
-					continue
-				}
-				switch k {
-				case "status":
-					if v != "" {
-						if ec, err := strconv.Atoi(v); err == nil && ec >= 0 && ec <= 255 {
-							c := ec
-							exitCode = &c
-						}
-					}
-				case "signal":
-					if v != "" && v != "0" {
-						if n, err := strconv.Atoi(v); err == nil && n > 0 {
-							if name := posixSignalName(n); name != "" {
-								sig = name
-							} else {
-								sig = strconv.Itoa(n)
-							}
-						} else if len(v) <= 32 {
-							sig = v
-						}
-					}
-				case "ts":
-					ts, _ = strconv.ParseInt(v, 10, 64)
-				}
-			}
-			out = append(out, tmuxExitFileRecord{
-				Token:     tok,
-				ServerPID: srvPID,
-				PaneID:    paneID,
-				ExitCode:  exitCode,
-				Signal:    sig,
-				UnixSec:   ts,
-			})
+		} else {
+			srvPID = ""
 		}
+		var srvStart, paneID string
+		var panePID int64
+		kvIdx := 4
+		if tmuxPane.MatchString(f[3]) {
+			paneID = f[3]
+			kvIdx = 4
+		} else if len(f) >= 6 && tmuxPane.MatchString(f[4]) {
+			if f[3] != "" && f[3] != "-" {
+				if _, err := strconv.ParseInt(f[3], 10, 64); err != nil {
+					continue
+				}
+				srvStart = f[3]
+			}
+			paneID = f[4]
+			if !strings.Contains(f[5], "=") {
+				panePID, _ = strconv.ParseInt(f[5], 10, 64)
+				kvIdx = 6
+			} else {
+				kvIdx = 5
+			}
+		} else {
+			continue
+		}
+		var exitCode *int
+		var sig string
+		var ts int64
+		for _, kv := range f[kvIdx:] {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "status":
+				if v != "" {
+					if ec, err := strconv.Atoi(v); err == nil && ec >= 0 && ec <= 255 {
+						c := ec
+						exitCode = &c
+					}
+				}
+			case "signal":
+				if v != "" && v != "0" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						if name := posixSignalName(n); name != "" {
+							sig = name
+						} else {
+							sig = strconv.Itoa(n)
+						}
+					} else if len(v) <= 32 {
+						sig = v
+					}
+				}
+			case "ts":
+				ts, _ = strconv.ParseInt(v, 10, 64)
+			}
+		}
+		out = append(out, tmuxExitFileRecord{
+			Token:       tok,
+			ServerPID:   srvPID,
+			ServerStart: srvStart,
+			PaneID:      paneID,
+			PanePID:     panePID,
+			ExitCode:    exitCode,
+			Signal:      sig,
+			UnixSec:     ts,
+		})
 	}
 	return out
 }
 
-// tmuxLivePaneCheck parses the tmuxlive= output from tmuxCheckLiveAndReadExitTokensCommand.
+// tmuxLivePaneCheck parses the \x1f-delimited tmuxlive= output from
+// tmuxCheckLiveAndReadExitTokensCommand without collapsing empty fields.
 type tmuxLivePaneCheck struct {
 	PaneID     string
 	Dead       bool
 	DeadStatus *int
 	DeadSignal string
+	PanePID    int64
+	SessionID  string
 }
 
 func parseTmuxLiveCheck(raw string) map[string]tmuxLivePaneCheck {
 	out := map[string]tmuxLivePaneCheck{}
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-		f := strings.Fields(line)
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		// tmux 3.x octal-escapes control byte 0x1f as \037 in list-panes -F output;
+		// normalize \037 to \x1f before splitting so empty fields never collapse.
+		f := strings.Split(strings.ReplaceAll(line, `\037`, "\x1f"), "\x1f")
 		if len(f) < 2 || !tmuxPane.MatchString(f[0]) {
 			continue
 		}
@@ -394,6 +491,12 @@ func parseTmuxLiveCheck(raw string) map[string]tmuxLivePaneCheck {
 					}
 				}
 			}
+		}
+		if len(f) >= 5 && f[4] != "" {
+			rec.PanePID, _ = strconv.ParseInt(f[4], 10, 64)
+		}
+		if len(f) >= 6 && tmuxSessionIDRE.MatchString(f[5]) {
+			rec.SessionID = f[5]
 		}
 		out[rec.PaneID] = rec
 	}
@@ -643,10 +746,11 @@ func (m *exitedAgentManager) notifyEvicted(ownerID, hostID int64, evicted []stri
 
 // recordExit merges an exited-agent observation into the store for (ownerID, hostID, instanceID).
 // Higher confidence always beats lower confidence; at equal confidence, stale lower-seq updates
-// are ignored. Returns the resulting record and whether it changed.
-func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgent) (store.ExitedAgent, bool) {
+// are ignored. Returns (merged record, changed in memory, persisted to SQLite).
+// Callers MUST only consume/delete remote exit tokens and pending launches when persisted == true.
+func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgent) (store.ExitedAgent, bool, bool) {
 	if m == nil || in.InstanceID == "" {
-		return in, false
+		return in, false, false
 	}
 	nowMs := exitedNow().UnixMilli()
 	if in.ExitedAt <= 0 {
@@ -706,8 +810,16 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 		changed = true
 	} else {
 		r := cloneExitedAgent(*existing)
-		if in.LaunchSeq > r.LaunchSeq {
-			r.LaunchSeq = in.LaunchSeq
+		if in.ProcPID > 0 && r.ProcPID == 0 {
+			r.ProcPID = in.ProcPID
+			changed = true
+		}
+		if in.ProcStart > 0 && r.ProcStart == 0 {
+			r.ProcStart = in.ProcStart
+			changed = true
+		}
+		if in.PanePID > 0 && r.PanePID == 0 {
+			r.PanePID = in.PanePID
 			changed = true
 		}
 		// Enrich missing descriptive fields regardless of exit-classification precedence.
@@ -825,6 +937,7 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	}
 	m.mu.Unlock()
 
+	persisted := true
 	if st != nil && in.OwnerID > 0 && in.HostID > 0 {
 		baseCtx := context.Background()
 		if ctx != nil {
@@ -834,14 +947,20 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 			pctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 			err := st.UpsertExitedAgent(pctx, result)
 			cancel()
-			if isForeignKeyErr(err) {
-				// Host or user was deleted concurrently: purge the orphaned in-memory copy.
-				m.mu.Lock()
-				if hm := m.records[in.OwnerID][in.HostID]; hm != nil {
-					delete(hm, in.InstanceID)
+			if err != nil {
+				persisted = false
+				if isForeignKeyErr(err) {
+					// Host or user was deleted concurrently: purge the orphaned in-memory copy.
+					m.mu.Lock()
+					if hm := m.records[in.OwnerID][in.HostID]; hm != nil {
+						delete(hm, in.InstanceID)
+					}
+					m.mu.Unlock()
+					return result, false, false
 				}
-				m.mu.Unlock()
-				return result, false
+				if m.s != nil && m.s.log != nil {
+					m.s.log.Warn("exited agent persist failed; will retry", "owner", in.OwnerID, "host", in.HostID, "inst", in.InstanceID, "err", err)
+				}
 			}
 		}
 		if len(evicted) > 0 {
@@ -853,7 +972,7 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if len(evicted) > 0 {
 		m.notifyEvicted(in.OwnerID, in.HostID, evicted)
 	}
-	return result, changed
+	return result, changed, persisted
 }
 
 // markSeen marks an exited instance as seen only if (ownerID, hostID when > 0,
@@ -1105,44 +1224,60 @@ func (m *exitedAgentManager) listForScope(ctx context.Context, ownerID, hostID i
 	return out, loaded
 }
 
-// maxLaunchSeqsForHost returns the highest persisted launch_seq per stablePaneID
-// for (ownerID, hostID, backend, serverKey) so restart recovery never resets
-// launchSeq back to 0 and collides with a historical instance.
-func (m *exitedAgentManager) maxLaunchSeqsForHost(ctx context.Context, ownerID, hostID int64, backend, serverKey string) (map[string]int, bool) {
+// keptIDsForHost returns the exact set of instance IDs currently retained by the
+// central manager for (ownerID, hostID), allowing watchers to filter published
+// summaries strictly against the 50-record cap (#21). Returns nil when unscoped
+// (ownerID <= 0 || hostID <= 0).
+func (m *exitedAgentManager) keptIDsForHost(ownerID, hostID int64) map[string]bool {
 	if m == nil || ownerID <= 0 || hostID <= 0 {
-		return nil, true
+		return nil
 	}
-	nowMs := exitedNow().UnixMilli()
 	m.mu.Lock()
-	loaded := m.ensureLoadedLocked(ctx, ownerID, nowMs)
-	hm := m.records[ownerID][hostID]
-	var seqs map[string]int
-	for _, r := range hm {
-		if backend != "" && r.Backend != backend {
-			continue
-		}
-		if serverKey != "" && r.ServerKey != "" && r.ServerKey != serverKey {
-			continue
-		}
-		if r.StablePaneID == "" {
-			continue
-		}
-		ls := r.LaunchSeq
-		if ls <= 0 {
-			ls = 1
-		}
-		if seqs == nil {
-			seqs = map[string]int{}
-		}
-		if ls > seqs[r.StablePaneID] {
-			seqs[r.StablePaneID] = ls
-		}
+	defer m.mu.Unlock()
+	if !m.loaded[ownerID] && m.records[ownerID] == nil {
+		return nil
 	}
-	m.mu.Unlock()
-	return seqs, loaded
+	hm := m.records[ownerID][hostID]
+	out := make(map[string]bool, len(hm))
+	for id := range hm {
+		out[id] = true
+	}
+	return out
 }
 
-// pruneAllExpired deletes expired exited-agent records from both memory and SQLite.
+// findMatchingRecentForPane returns an existing instance ID for the same
+// (owner, host, backend, paneID, panePID/server) recorded at or after sinceMs,
+// preventing duplicate records when a fast child-process exit was observed by
+// a watcher before the pending launch's exit file arrived.
+func (m *exitedAgentManager) findMatchingRecentForPane(ownerID, hostID int64, backend, paneID string, panePID int64, sinceMs int64) (string, bool) {
+	if m == nil || ownerID <= 0 || hostID <= 0 || paneID == "" {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	hm := m.records[ownerID][hostID]
+	var bestID string
+	var bestAt int64
+	for id, r := range hm {
+		if r.Backend != backend || r.PaneID != paneID {
+			continue
+		}
+		if panePID > 0 && r.PanePID > 0 && r.PanePID != panePID {
+			continue
+		}
+		if sinceMs > 0 && r.ExitedAt < sinceMs {
+			continue
+		}
+		if bestID == "" || r.ExitedAt > bestAt {
+			bestID = id
+			bestAt = r.ExitedAt
+		}
+	}
+	return bestID, bestID != ""
+}
+
+// pruneAllExpired deletes expired exited-agent records and timed-out pending
+// launches from both memory and SQLite.
 func (m *exitedAgentManager) pruneAllExpired(ctx context.Context) {
 	if m == nil {
 		return
@@ -1172,6 +1307,7 @@ func (m *exitedAgentManager) pruneAllExpired(ctx context.Context) {
 		m.writeMu.Lock()
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = st.PruneExitedAgents(pctx, nowMs)
+		_ = st.PruneExitedPendingLaunches(pctx, nowMs-exitedPendingMaxAge.Milliseconds(), nowMs-exitedPendingInferTimeout.Milliseconds())
 		cancel()
 		m.writeMu.Unlock()
 	}
@@ -1218,7 +1354,8 @@ type apiExitedAgentItem struct {
 // ended and records recovered after a gateway restart).
 func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 	if !s.exitedAgentsEnabled() {
-		writeJSON(w, http.StatusOK, map[string]any{"agents": []apiExitedAgentItem{}})
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "agents": []apiExitedAgentItem{}})
 		return
 	}
 	u := currentUser(r)
@@ -1254,7 +1391,7 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"agents": items})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "agents": items})
 }
 
 // POST /api/exited-agents/seen {"instance_id": "...", "host_id": H, "round": N, "session": "..."}

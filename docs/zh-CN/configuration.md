@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:a753a9e854eb -->
+<!-- i18n-source: docs/configuration.md sha256:6e0cc7975867 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -206,7 +206,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_EXITED_AGENTS` | `on` | `on`/`true`/`1` 或 `off`/`false`/`0`。在 `herdr` 与 `tmux` 后端下按由稳定窗格标识与单调启动序号派生的服务端不透明实例 ID 追踪已退出的智能体（覆盖 Claude Code、Codex、Devin、OpenCode 与 Antigravity），并在 SQLite 中持久化以支持网关重启后恢复。正常退出（退出码 `0`）离开「等你处理」，在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止或原因未知）留在「等你处理」并带**出错**标签与具体退出码/信号，查看（标为已读）后离开「等你处理」但仍在普通列表标为**已退出**并展示异常退出原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条退出记录（超出时优先淘汰最旧的已读记录），已读与正常退出记录保留 **24 小时**，未读异常退出记录保留至查看或 **7 天**。在默认 `tmux`（`remain-on-exit=off`）下，Corral 仍直接通过 `exec` 启动智能体，并在启动成功后为该窗格挂载窗格级 `pane-died` 钩子（`set-hook -p`，需 `tmux >= 3.0`；精确 `#{pane_dead_signal}` 需 `tmux >= 3.2`，更旧版本优雅退化为 `exit_unknown`），于退出时将退出码/信号原子写入 `~/.cache/corral/exits/` 下按令牌隔离的文件（仅在 SQLite 落库后删除）随后关闭该窗格。如需应急回退，设为 `off` 即可恢复至未开启该功能前的基线行为且界面不显示相关元素。 | 否 |
+| `CORRAL_EXITED_AGENTS` | `on` | `on`/`true`/`1` 或 `off`/`false`/`0`。在 `herdr` 与 `tmux` 后端下按由用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识经 HMAC 派生的服务端不透明实例 ID 追踪已退出的智能体（覆盖 Claude Code、Codex、Devin、OpenCode 与 Antigravity），并在 SQLite（`0054_exited_agents.sql`）中持久化退出记录与待采集启动令牌以支持网关重启后恢复。正常退出（退出码 `0`）离开「等你处理」，在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止或退出原因未知 `exit_unknown`）留在「等你处理」并带**出错**标签与具体退出码/信号，查看（标为已读）后离开「等你处理」但仍在普通列表标为**已退出**并展示异常退出原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条退出记录（超出时优先淘汰最旧的已读记录），已读与正常退出记录保留 **24 小时**，未读异常退出记录保留至查看或 **7 天**。在默认 `tmux`（`remain-on-exit=off`、`tmux >= 3.2` 且全局/会话级未预置非 `off` 的 `remain-on-exit` 或 `pane-died` 钩子）下，Corral 仍直接通过 `exec` 启动智能体，并在同一条创建命令中原子挂载一次性窗格级 `pane-died` 钩子（`set-hook -p`），于退出时将 `#{pane_dead_status}`/`#{pane_dead_signal}` 写入 `~/.cache/corral/exits/` 下按令牌隔离的文件（仅在 SQLite 落库成功后删除，孤儿清理严格限定为超过 7 天且匹配 `c[0-9a-f]{16}` 的文件）后再关闭窗格；低于 `3.2` 的旧版 `tmux` 或用户自定义 `remain-on-exit`/`pane-died` 钩子一律保持原样，回退到死窗格读取或 `exit_unknown`。设为 `off` 后将不再挂载新钩子、关闭前端轮询与界面展示（`/api/exited-agents` 返回 `enabled: false`）且不启动后台清理协程；此前已挂载到运行中窗格的钩子在退出时仍会执行一次以关闭窗格，数据库迁移 `0054_exited_agents.sql` 不会回滚。 | 否 |
 
 ## `corralctl` 命令行
 

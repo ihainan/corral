@@ -207,7 +207,8 @@ func main() {
 			if elapsed := time.Since(launchStart); elapsed > 6*time.Second {
 				t.Fatalf("startup took %v with SHELL=/bin/sh (expected <6s, no sh wrapper delay)", elapsed)
 			}
-			tok, _ := tmuxMadeExitToken(string(out))
+			tokInfo, _ := tmuxMadeExitToken(string(out))
+			tok := tokInfo.tok
 			if tok == "" {
 				t.Fatalf("expected exittok in launch output, got:\n%s", out)
 			}
@@ -316,7 +317,7 @@ func TestRepro2_HerdrStaleSeenDoesNotClearNewAbnormalExit(t *testing.T) {
 	}
 
 	// Stale /seen request for round 1 arrives late (both with and without instance_id).
-	matchedExit, marked, err := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", inst1, round1, "")
+	matchedExit, marked, _, err := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", inst1, round1, "")
 	if err != nil || !matchedExit || marked {
 		t.Fatalf("stale round %d markExitSeen = (matched=%v, marked=%v, err=%v), want (true, false, nil)", round1, matchedExit, marked, err)
 	}
@@ -324,7 +325,7 @@ func TestRepro2_HerdrStaleSeenDoesNotClearNewAbnormalExit(t *testing.T) {
 	// Summary must still show the abnormal exit as unread (done).
 	sum3 := summarize("s", snapEmpty, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum3)
-	srv.herdrSocks.applyExitSeen(sessID, &sum3)
+	srv.herdrSocks.applyExitSeen(srv, sessID, &sum3)
 	if len(sum3.Workspaces) != 1 || len(sum3.Workspaces[0].Agents) != 1 {
 		t.Fatalf("expected retained abnormal exit, got %+v", sum3.Workspaces)
 	}
@@ -333,11 +334,11 @@ func TestRepro2_HerdrStaleSeenDoesNotClearNewAbnormalExit(t *testing.T) {
 	}
 
 	// Valid /seen with matching instance_id and exitRound succeeds and preserves Failed detail.
-	_, marked2, err2 := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", inst1, exitRound, "")
+	_, marked2, _, err2 := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", inst1, exitRound, "")
 	if err2 != nil || !marked2 {
 		t.Fatalf("valid exitRound %d markExitSeen = (%v, %v), want (true, nil)", exitRound, marked2, err2)
 	}
-	srv.herdrSocks.applyExitSeen(sessID, &sum3)
+	srv.herdrSocks.applyExitSeen(srv, sessID, &sum3)
 	if ag := sum3.Workspaces[0].Agents[0]; ag.Status != herdr.StatusIdle || !ag.ExitAbnormal || ag.Failed != "exit_code:7" {
 		t.Fatalf("after valid /seen abnormal exit = %+v, want Status=idle ExitAbnormal=true Failed=exit_code:7", ag)
 	}
@@ -713,11 +714,11 @@ func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
 		srv.herdrSocks.decorateExits(sessID, &s2)
 		ag := s2.Workspaces[0].Agents[0]
 
-		_, seenOK, err := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", ag.InstanceID, ag.Round, "")
+		_, seenOK, _, err := srv.herdrSocks.markExitSeen(srv, context.Background(), sessID, "w1:p1", ag.InstanceID, ag.Round, "")
 		if err != nil || !seenOK {
 			t.Fatalf("markExitSeen = (%v, %v)", seenOK, err)
 		}
-		srv.herdrSocks.applyExitSeen(sessID, &s2)
+		srv.herdrSocks.applyExitSeen(srv, sessID, &s2)
 		if s2.Workspaces[0].Agents[0].Status != herdr.StatusIdle {
 			t.Fatalf("expected idle after seen, got %+v", s2.Workspaces[0].Agents[0])
 		}
@@ -727,7 +728,7 @@ func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
 		if err != nil || !unreadOK {
 			t.Fatalf("markExitUnread = (%v, %v)", unreadOK, err)
 		}
-		srv.herdrSocks.applyExitSeen(sessID, &s2)
+		srv.herdrSocks.applyExitSeen(srv, sessID, &s2)
 		if got := s2.Workspaces[0].Agents[0]; got.Status != herdr.StatusDone || got.Failed != "exit_code:7" {
 			t.Fatalf("after markExitUnread + applyExitSeen got %+v, want Status=done Failed=exit_code:7", got)
 		}
@@ -784,7 +785,7 @@ func TestRepro8_TmuxPaneRemovedDuringSeenWriteStillMarksSeen(t *testing.T) {
 	}
 	h.srv.tmuxWatch.mu.Unlock()
 
-	marked, err := h.srv.tmuxWatch.markSeenRoundInst(context.Background(), sess, "%5", targetRound, "cx1", targetInst)
+	marked, _, _, err := h.srv.tmuxWatch.markSeenRoundInst(context.Background(), sess, "%5", targetRound, "cx1", targetInst)
 	if err != nil || !marked {
 		t.Fatalf("markSeenRoundInst during pane removal = (%v, %v), want (true, nil)", marked, err)
 	}
@@ -830,7 +831,6 @@ func TestExitedAgentsRestartRecoveryAnd5Agents(t *testing.T) {
 			MuxSession:     "dev-" + ag,
 			PaneID:         fmt.Sprintf("%%%d", idx),
 			StablePaneID:   fmt.Sprintf("tmux:999:%%%d", idx),
-			LaunchSeq:      1,
 			WorkspaceID:    "@0",
 			WorkspaceLabel: "work",
 			Agent:          ag,
@@ -857,7 +857,6 @@ func TestExitedAgentsRestartRecoveryAnd5Agents(t *testing.T) {
 		MuxSession:     "default",
 		PaneID:         "w1:p9",
 		StablePaneID:   "term:t-unk",
-		LaunchSeq:      1,
 		WorkspaceID:    "w1",
 		WorkspaceLabel: "work",
 		Agent:          "codex",

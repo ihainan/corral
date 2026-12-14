@@ -187,24 +187,79 @@ async function main() {
     'AgentsChat must send round with /unread requests (#6)',
   )
 
-  // Review #23: picked resolution must match exact pick.key first (distinguishing exited #1 vs live #2 on same pane).
+  // Review #23: picked resolution must match exact pick.key and pick.inst before falling back to session+pane,
+  // and URL address must carry inst for exited rows and parse both standalone exited session IDs and inst.
   assert.match(
     agentsChatSrc,
     /const picked = pick\s*\?\s*\(pick\.key \? entries\.find\(\(e\) => e\.key === pick\.key\) : undefined\)/,
     'AgentsChat must resolve picked by exact pick.key before session+pane (#23)',
   )
-
-  // Review #24: standalone exited rows must NOT invoke live useConversation fetches,
-  // and live exited rows must NOT auto-mark-seen while convo.failing is true.
   assert.match(
     agentsChatSrc,
-    /useConversation\(isStandaloneExited \? '' : sid, active && !isStandaloneExited/,
-    'AgentsChat must disable useConversation for standalone exited rows (#24)',
+    /if \(inst\) q\.set\('inst', inst\)/,
+    'AgentsChat chatAddress must include inst query param for exited rows (#23)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /exited:\[0-9\]\+:/,
+    'AgentsChat readPick must accept standalone exited session IDs across refresh (#23)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const isExitedRow = isStandaloneExited \|\| \(exitedAgentsOn && !!cur\.row\?\.a\.exited\)/,
+    'AgentsChat must treat both standalone and historical exited rows as exited (#23)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /if \(e\.s\.standalone_exited \|\| e\.row\?\.a\.exited\) return null/,
+    'AgentsChat forkOf must return null for exited rows (#23)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /!isExitedRow && convo\.bind\?\.agent === 'claude' && convo\.bind\.session/,
+    'AgentsChat must disable onRewindAt for exited rows (#23)',
+  )
+
+  // Review #24: all exited rows must disable useConversation, clear stale entries/bind,
+  // skip keptConvoState overlay, and skip mobile prefetch.
+  assert.match(
+    agentsChatSrc,
+    /useConversation\(isExitedRow \? '' : sid, active && !isExitedRow, isExitedRow \? undefined : cur\.pane/,
+    'AgentsChat must disable useConversation for all exited rows (#23/#24)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /status: 'none' as const, failing: false, entries: \[\], bind: undefined/,
+    'AgentsChat must clear stale entries and bind when viewing an exited row (#24)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /!r\.lost && !r\.a\.exited && !e\.s\.standalone_exited && \(r\.status === 'blocked' \|\| r\.status === 'done'\)/,
+    'AgentsChat mobile prefetch must skip exited and standalone exited rows (#24)',
   )
   assert.match(
     agentsChatSrc,
     /\(exitedAbnormalDone \|\| exitedRowDone\) && !convo\.failing && \(convo\.status === 'none' \|\| convo\.status === 'ready'\)/,
     'AgentsChat must not auto-mark live exited rows seen when conversation fetch failed (#24)',
+  )
+
+  // Review N15: /api/exited-agents must be decoupled from /api/sessions (no Promise.all)
+  // and skipped when CORRAL_EXITED_AGENTS is off.
+  assert.doesNotMatch(
+    agentsSrc,
+    /Promise\.all\(\[\s*api<SessionInfo\[\]>\('GET', '\/api\/sessions'/,
+    'agents.ts must not couple /api/sessions with /api/exited-agents via Promise.all (N15)',
+  )
+  assert.match(
+    agentsSrc,
+    /if \(exitedAgentsEnabledFlag === false\) return/,
+    'agents.ts must skip /api/exited-agents when disabled via bootstrap (N15)',
+  )
+  const appSrc = readFileSync(new URL('../src/app.tsx', import.meta.url), 'utf8')
+  assert.match(
+    appSrc,
+    /setExitedAgentsEnabled\(!!b\.exited_agents\)/,
+    'app.tsx must propagate bootstrap exited_agents flag to agents.ts (N15)',
   )
 
   console.log('alma2 exited agents tests: all passed')

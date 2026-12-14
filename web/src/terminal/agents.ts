@@ -270,9 +270,70 @@ export function markRead(list: SessionInfo[], at: number) {
 // it rather than from nothing, so its list does not appear a moment later.)
 let lastList: SessionInfo[] | null = null
 let lastStandaloneExited: ExitedAgentItem[] = []
+let exitedAgentsEnabledFlag: boolean | null = null
+let exitedAsking = false
+let exitedAgain = false
 
-export function noteExitedAgents(items: ExitedAgentItem[]) {
+export function setExitedAgentsEnabled(enabled: boolean) {
+  exitedAgentsEnabledFlag = enabled
+  if (!enabled && lastStandaloneExited.length > 0) {
+    lastStandaloneExited = []
+    if (lastList) {
+      const prevAt = listReadAt.get(lastList) ?? 0
+      lastList = [...lastList]
+      markRead(lastList, prevAt)
+    }
+    told()
+  }
+}
+
+export function isExitedAgentsEnabled(): boolean {
+  return exitedAgentsEnabledFlag !== false
+}
+
+export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
   lastStandaloneExited = Array.isArray(items) ? items : []
+  if (notify) {
+    if (lastList) {
+      const prevAt = listReadAt.get(lastList) ?? 0
+      lastList = [...lastList]
+      markRead(lastList, prevAt)
+    }
+    told()
+  }
+}
+
+// Fetch standalone exited agents independently from /api/sessions so a slow or
+// failing /api/exited-agents call never blocks the live sessions poll, and skip
+// it completely when CORRAL_EXITED_AGENTS is disabled.
+export function refreshExitedAgents(): void {
+  if (exitedAgentsEnabledFlag === false) return
+  if (exitedAsking) {
+    exitedAgain = true
+    return
+  }
+  exitedAsking = true
+  void api<{ enabled?: boolean; agents?: ExitedAgentItem[] }>('GET', '/api/exited-agents', undefined, { timeoutMs: 15000 })
+    .then((ex) => {
+      if (!ex) return
+      if (ex.enabled === false) {
+        setExitedAgentsEnabled(false)
+        return
+      }
+      if (Array.isArray(ex.agents)) {
+        noteExitedAgents(ex.agents, true)
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      exitedAsking = false
+      if (exitedAgain && exitedAgentsEnabledFlag !== false) {
+        exitedAgain = false
+        refreshExitedAgents()
+      } else {
+        exitedAgain = false
+      }
+    })
 }
 
 let visibleHostIds: number[] | null = null
@@ -288,6 +349,7 @@ export function noteVisibleHosts(ids: number[]) {
 export function forgetSessions() {
   lastList = null
   lastStandaloneExited = []
+  exitedAgain = false
   visibleHostIds = null
   herdrGens.clear()
   listFailed = false
@@ -776,13 +838,10 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       if (asking) return
       asking = true
       let at = 0
-      Promise.all([
-        api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) }),
-        api<{ agents?: ExitedAgentItem[] }>('GET', '/api/exited-agents', undefined, { timeoutMs: 15000 }).catch(() => null),
-      ])
-        .then(([l, ex]) => {
+      refreshExitedAgents()
+      api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) })
+        .then((l) => {
           if (stopped) return
-          if (ex && Array.isArray(ex.agents)) noteExitedAgents(ex.agents)
           noteSessions(l, at)
           syncWatch()
         })
@@ -1015,13 +1074,10 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       asking = true
       // (One that never comes back, as after a network change, is given up: the next goes.)
       let at = 0
-      Promise.all([
-        api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) }),
-        api<{ agents?: ExitedAgentItem[] }>('GET', '/api/exited-agents', undefined, { timeoutMs: 15000 }).catch(() => null),
-      ])
-        .then(([l, ex]) => {
+      refreshExitedAgents()
+      api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) })
+        .then((l) => {
           if (stopped) return
-          if (ex && Array.isArray(ex.agents)) noteExitedAgents(ex.agents)
           noteSessions(l, at)
           setSessions(lastList ? [...lastList] : lastList)
           setFailed(false)
