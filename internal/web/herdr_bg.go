@@ -590,6 +590,9 @@ func (p *bgProber) once(ctx context.Context) {
 		// Without an established baseline (first probe / gateway restart /
 		// reconnect), never suppress — a real turn followed immediately by idle
 		// compaction must still notify.
+		// compactKeys carries only the latest compaction segment's marker UUIDs
+		// (see compactStatusIn), so a second compaction after the same baseline
+		// is not blocked by an already-consumed earlier marker.
 		compactKeys := bgCompactKeys(r)
 		freshCompact := b.state == bgChecking && r.compactOnly && r.compactAfterTurn &&
 			r.uuid != "" && have && r.uuid == was &&
@@ -1207,15 +1210,18 @@ func failedInWithUUID(lines [][]byte) (string, string) {
 }
 
 // compactOnlyContextBefore reports whether the turn immediately preceding
-// lines (back to the previous turn_duration or normal assistant reply) is a
-// compaction invocation (/compact, compact_boundary, or idle compact
-// informational) with no real user prompt (text, image, tool_result, or
-// queued_command) in that turn.
+// lines (strictly after the previous non-sidechain system/turn_duration
+// baseline) is a compaction invocation (/compact, compact_boundary, or idle
+// compact informational) with no real conversation activity (assistant replies,
+// tool calls, user prompts, images, tool_result, queued_command, or unknown
+// records carrying conversation content) in that turn. When no prior
+// turn_duration baseline exists in lines, it returns false so truncated tails
+// or missing baselines never misclassify a turn as compact_failed.
 func compactOnlyContextBefore(lines [][]byte) bool {
-	// Locate the start of the current turn (strictly after the latest
-	// non-sidechain turn_duration or normal assistant reply) so we can scan
-	// forward and apply the same post-marker attachment rule as compactStatusIn.
-	start := 0
+	// Locate the previous turn_duration baseline strictly before the error.
+	// Do NOT stop at an assistant row: a mid-turn tool call followed by
+	// auto-compact and an API error is part of a real turn, not compact-only.
+	start := -1
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
 		if len(bytes.TrimSpace(l)) == 0 {
@@ -1224,16 +1230,19 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 		var b struct {
 			Type    string `json:"type"`
 			Subtype string `json:"subtype"`
+			UUID    string `json:"uuid"`
 			Side    bool   `json:"isSidechain"`
-			APIErr  bool   `json:"isApiErrorMessage"`
 		}
 		if json.Unmarshal(l, &b) != nil || b.Side {
 			continue
 		}
-		if (b.Type == "system" && b.Subtype == "turn_duration") || (b.Type == "assistant" && !b.APIErr) {
+		if b.Type == "system" && b.Subtype == "turn_duration" && b.UUID != "" {
 			start = i + 1
 			break
 		}
+	}
+	if start < 0 {
+		return false
 	}
 
 	sawCompact := false
@@ -1245,6 +1254,8 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 		var r struct {
 			Type           string          `json:"type"`
 			Subtype        string          `json:"subtype"`
+			UUID           string          `json:"uuid"`
+			Role           string          `json:"role"`
 			Side           bool            `json:"isSidechain"`
 			Meta           bool            `json:"isMeta"`
 			CompactSummary bool            `json:"isCompactSummary"`
@@ -1258,29 +1269,43 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(l, &r) != nil || r.Side {
+		if json.Unmarshal(l, &r) != nil {
+			return false
+		}
+		if r.Side {
 			continue
 		}
-		switch r.Type {
-		case "system":
+		switch {
+		case isCompactMetadataType(r.Type) || (r.UUID == "" && isNeutralSideRecordType(r.Type) && !unknownRowHasConversationContent(l, r.Type, r.Role, r.Message != nil, r.Attachment != nil, r.Content)):
+			// Neutral bookkeeping/metadata row outside the conversation chain
+			// (including content-less queue-operation rows such as dequeue).
+		case r.Type == "system":
 			switch r.Subtype {
+			case "away_summary":
+				// Neutral: idle recap written by Claude Code itself.
 			case "compact_boundary":
 				sawCompact = true
 				sawMarker = true
 			case "informational":
 				var s string
+				// A standalone idle-compaction informational notice is itself
+				// compaction evidence (by design; see notify_compact_test.go).
 				if json.Unmarshal(r.Content, &s) == nil && isIdleCompactText(s) {
 					sawCompact = true
 					sawMarker = true
 				}
 			}
-		case "assistant":
-			// Non-API-error assistant replies were already excluded by start.
-		case "attachment":
+		case r.Type == "assistant":
+			if !r.APIErr {
+				// Any real assistant reply or tool_use after the previous
+				// turn_duration means this turn had real work, not compact-only.
+				return false
+			}
+		case r.Type == "attachment":
 			if r.Attachment == nil || isCompactRealActivityAttachment(r.Attachment.Type, r.Attachment.CommandMode, sawMarker) {
 				return false
 			}
-		case "user":
+		case r.Type == "user":
 			if r.Message == nil {
 				return false
 			}
@@ -1312,10 +1337,8 @@ func compactOnlyContextBefore(lines [][]byte) bool {
 			}
 			// Real user prompt in this turn: not a compact-only turn.
 			return false
-		case "queue-operation":
-			return false
 		default:
-			if r.Message != nil || r.Attachment != nil {
+			if unknownRowHasConversationContent(l, r.Type, r.Role, r.Message != nil, r.Attachment != nil, r.Content) {
 				return false
 			}
 		}
@@ -1402,13 +1425,109 @@ func isCompactRealActivityAttachment(attType, commandMode string, sawMarker bool
 
 // isNeutralSideRecordType reports whether t is a uuid-less bookkeeping record
 // type outside the conversation chain (e.g. ai-title, session-owner,
-// data-flow-records, derived-from, pr-link, frame-link, api-request-route).
+// data-flow-records, derived-from, pr-link, frame-link, api-request-route,
+// content-less queue-operation). Task-notification types are never neutral.
 func isNeutralSideRecordType(t string) bool {
 	switch t {
-	case "user", "assistant", "system", "attachment", "progress", "queue-operation", "":
+	case "user", "assistant", "system", "attachment", "progress", "":
 		return false
 	}
+	return !isTaskNotificationType(t)
+}
+
+func isConversationRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "assistant", "user":
+		return true
+	}
+	return false
+}
+
+func isTaskNotificationType(rowType string) bool {
+	lt := strings.ToLower(strings.TrimSpace(rowType))
+	return strings.Contains(lt, "task-notification") || strings.Contains(lt, "task_notification")
+}
+
+// hasNonEmptyJSONValue reports whether raw is a non-null, non-empty JSON value
+// (treating whitespace-only strings, empty arrays, and empty objects as empty).
+func hasNonEmptyJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(trimmed, &arr) == nil {
+		return len(arr) > 0
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) == nil {
+		return len(obj) > 0
+	}
 	return true
+}
+
+// jsonHasNestedConversationContent checks nested JSON objects/arrays (up to
+// depth levels) for fields that indicate assistant/user conversation payloads:
+// role=="assistant"|"user", or non-empty content/message/attachment fields.
+func jsonHasNestedConversationContent(raw json.RawMessage, depth int) bool {
+	if depth <= 0 || len(raw) == 0 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch trimmed[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) != nil {
+			return false
+		}
+		for k, v := range obj {
+			switch k {
+			case "role":
+				var role string
+				if json.Unmarshal(v, &role) == nil && isConversationRole(role) {
+					return true
+				}
+			case "content", "message", "attachment":
+				if hasNonEmptyJSONValue(v) {
+					return true
+				}
+			default:
+				if jsonHasNestedConversationContent(v, depth-1) {
+					return true
+				}
+			}
+		}
+	case '[':
+		var arr []json.RawMessage
+		if json.Unmarshal(trimmed, &arr) != nil {
+			return false
+		}
+		for _, elem := range arr {
+			if jsonHasNestedConversationContent(elem, depth-1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unknownRowHasConversationContent reports whether an unrecognized (or
+// non-core) log row carries any signal of real user/assistant conversation
+// content or task-notification payload. Safe direction: any ambiguous record
+// carrying assistant/user text or role is treated as real activity so Done
+// notifications are never swallowed.
+func unknownRowHasConversationContent(raw []byte, rowType, role string, msgPresent, attPresent bool, content json.RawMessage) bool {
+	if msgPresent || attPresent || isConversationRole(role) || isTaskNotificationType(rowType) || hasNonEmptyJSONValue(content) {
+		return true
+	}
+	return jsonHasNestedConversationContent(raw, 6)
 }
 
 func isCompactMetadataType(rowType string) bool {
@@ -1427,13 +1546,20 @@ func isCompactMetadataType(rowType string) bool {
 // and callers can widen their read to 512 KiB.
 //
 // For compactOnly to be true, the window after turnIdx must contain at least
-// one compaction marker (compact_boundary or idle informational) and no real
-// conversation activity (assistant replies, non-meta user prompts, tool_result,
-// images, queued_command, task-notification, pre-marker non-whitelist
-// attachments, or non-neutral records carrying conversation content). UUID-less
-// bookkeeping rows (ai-title, session-owner, data-flow-records, etc.),
-// system/away_summary, isCompactSummary rows, and post-marker context
+// one compaction marker (compact_boundary, or a standalone idle-compaction
+// system/informational notice — kept by design as compaction evidence) and no
+// real conversation activity (assistant replies, non-meta user prompts,
+// tool_result, images, queued_command, task-notification, pre-marker
+// non-whitelist attachments, or any unknown record carrying assistant/user
+// role or content). UUID-less bookkeeping rows without conversation content
+// (ai-title, session-owner, data-flow-records, content-less queue-operation,
+// etc.), system/away_summary, isCompactSummary rows, and post-marker context
 // attachments are neutral.
+//
+// When multiple compactions occur after the same turn_duration baseline with
+// no real activity between them, compactUUIDs records only the latest
+// compaction segment's marker UUIDs so an already-consumed earlier compaction
+// does not prevent suppressing the subsequent one.
 func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 	if turnIdx < 0 || turnIdx+1 >= len(lines) {
 		return bgCompactInfo{}
@@ -1442,6 +1568,7 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 	var (
 		whitelistOK       = true
 		sawMarker         bool
+		sawInfoMarker     bool
 		markerUUIDs       []string
 		markerUUIDSeen    = map[string]bool{}
 		hasCompactContext bool
@@ -1472,6 +1599,7 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			Type           string          `json:"type"`
 			Subtype        string          `json:"subtype"`
 			UUID           string          `json:"uuid"`
+			Role           string          `json:"role"`
 			Side           bool            `json:"isSidechain"`
 			Meta           bool            `json:"isMeta"`
 			CompactSummary bool            `json:"isCompactSummary"`
@@ -1493,22 +1621,39 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 			continue
 		}
 		switch {
-		case isCompactMetadataType(r.Type) || (r.UUID == "" && r.Message == nil && r.Attachment == nil && isNeutralSideRecordType(r.Type)):
-			// Neutral bookkeeping/metadata row outside the conversation chain.
+		case isCompactMetadataType(r.Type) || (r.UUID == "" && isNeutralSideRecordType(r.Type) && !unknownRowHasConversationContent(l, r.Type, r.Role, r.Message != nil, r.Attachment != nil, r.Content)):
+			// Neutral bookkeeping/metadata row outside the conversation chain
+			// (including content-less queue-operation rows such as dequeue).
 		case r.Type == "system":
 			switch r.Subtype {
 			case "away_summary":
 				// Neutral: idle recap written by Claude Code itself.
 			case "compact_boundary":
+				// Each compact_boundary starts a new compaction segment: reset
+				// markerUUIDs so dedup tracks only the latest compaction (and
+				// its sibling idle informational notice, if any) under this
+				// baseline.
 				sawMarker = true
+				sawInfoMarker = false
 				hasCompactContext = true
+				markerUUIDs = nil
+				markerUUIDSeen = map[string]bool{}
 				addMarkerUUID(r.UUID)
 				pendingFail = false
 				pendingFailUUID = ""
 			case "informational":
 				var s string
+				// A standalone idle-compaction informational notice is itself
+				// compaction evidence (by design; see notify_compact_test.go).
 				if json.Unmarshal(r.Content, &s) == nil && isIdleCompactText(s) {
+					if sawInfoMarker {
+						// A subsequent idle informational notice without an
+						// intervening compact_boundary starts a new segment.
+						markerUUIDs = nil
+						markerUUIDSeen = map[string]bool{}
+					}
 					sawMarker = true
+					sawInfoMarker = true
 					hasCompactContext = true
 					addMarkerUUID(r.UUID)
 					pendingFail = false
@@ -1573,6 +1718,7 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 				// fails on its own stderr/API error, or stays neutral while in
 				// progress (no marker and no error yet).
 				sawMarker = false
+				sawInfoMarker = false
 				markerUUIDs = nil
 				markerUUIDSeen = map[string]bool{}
 				hasCompactContext = true
@@ -1582,11 +1728,11 @@ func compactStatusIn(lines [][]byte, turnIdx int) bgCompactInfo {
 				markRealActivity()
 			}
 		default:
-			// Any other row type (e.g. progress, queue-operation, unknown
-			// record with uuid/message/attachment) is outside compact-only
-			// suppression. Records carrying conversation content or queue
-			// operations are treated as real activity.
-			if r.Message != nil || r.Attachment != nil || r.Type == "queue-operation" {
+			// Any other row type (e.g. progress, unknown record with uuid or
+			// conversation content) is outside compact-only suppression. Any
+			// record carrying assistant/user role, non-empty content, message,
+			// attachment, or task-notification type is treated as real activity.
+			if unknownRowHasConversationContent(l, r.Type, r.Role, r.Message != nil, r.Attachment != nil, r.Content) {
 				markRealActivity()
 			} else {
 				whitelistOK = false

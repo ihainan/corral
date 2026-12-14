@@ -1,0 +1,52 @@
+{"type": "user", "uuid": "4265c1dd-bda2-4bff-b600-ed0adfd77469", "parentUuid": "558b2fb8-f99b-4447-bcd5-bd894f5444ba", "isSidechain": false, "timestamp": "2026-12-14T01:43:16.982Z", "sessionId": "SID", "message": {"role": "user", "content": "neutral prompt"}}
+{"type": "file-history-snapshot"}
+{"type": "api-request", "timestamp": "2026-12-14T01:43:17.185Z", "sessionId": "SID"}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "assistant", "uuid": "619fe933-9544-406f-891d-896ff4f12911", "parentUuid": "4265c1dd-bda2-4bff-b600-ed0adfd77469", "isSidechain": false, "timestamp": "2026-12-14T01:43:19.683Z", "sessionId": "SID", "message": {"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {}}]}}
+{"type": "attachment", "uuid": "f8215fba-0d57-44cb-8b90-8b22e74a913c", "parentUuid": "619fe933-9544-406f-891d-896ff4f12911", "isSidechain": false, "timestamp": "2026-12-14T01:43:19.741Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "user", "uuid": "9720f2b6-9889-4006-9a5c-8f3af4707458", "parentUuid": "619fe933-9544-406f-891d-896ff4f12911", "isSidechain": false, "timestamp": "2026-12-14T01:43:20.063Z", "sessionId": "SID", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_x", "content": "ok"}]}}
+{"type": "attachment", "uuid": "84b39eb0-0603-499a-85c6-3050ac0f49bc", "parentUuid": "9720f2b6-9889-4006-9a5c-8f3af4707458", "isSidechain": false, "timestamp": "2026-12-14T01:43:20.057Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "attachment", "uuid": "5edbdc9a-2347-47c3-96e5-073fae359a55", "parentUuid": "84b39eb0-0603-499a-85c6-3050ac0f49bc", "isSidechain": false, "timestamp": "2026-12-14T01:43:20.141Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "api-request-blob", "sessionId": "SID"}
+{"type": "api-request", "timestamp": "2026-12-14T01:43:20.303Z", "sessionId": "SID"}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "attachment", "uuid": "b93ae8e4-827d-4aae-8571-ae0445677f0f", "parentUuid": "5edbdc9a-2347-47c3-96e5-073fae359a55", "isSidechain": false, "timestamp": "2026-12-14T01:43:22.862Z", "sessionId": "SID", "attachment": {"type": "deferred_tools_record"}}
+{"type": "assistant", "uuid": "64dccb80-c991-407d-851d-9ad189f21f5d", "parentUuid": "b93ae8e4-827d-4aae-8571-ae0445677f0f", "isSidechain": false, "timestamp": "2026-12-14T01:43:22.861Z", "sessionId": "SID", "message": {"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": "neutral reply"}]}}
+{"type": "attachment", "uuid": "a46a6b50-fb13-40b7-bf80-b659705d4549", "parentUuid": "64dccb80-c991-407d-851d-9ad189f21f5d", "isSidechain": false, "timestamp": "2026-12-14T01:43:23.035Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "system", "subtype": "stop_hook_summary", "uuid": "f3f98322-0515-46cf-bcc7-d9b04f3eae8d", "parentUuid": "a46a6b50-fb13-40b7-bf80-b659705d4549", "isSidechain": false, "level": "suggestion", "timestamp": "2026-12-14T01:43:23.134Z", "sessionId": "SID", "content": "neutral system text"}
+{"type": "system", "subtype": "turn_duration", "uuid": "1f5d49a8-6f61-4a47-9fa2-13028dc73869", "parentUuid": "f3f98322-0515-46cf-bcc7-d9b04f3eae8d", "isSidechain": false, "isMeta": false, "timestamp": "2026-12-14T01:43:23.166Z", "sessionId": "SID", "durationMs": 6216}
+{"type": "last-prompt", "sessionId": "SID"}
+{"type": "ai-title", "sessionId": "SID"}
+{"type": "mode", "sessionId": "SID"}
+{"type": "permission-mode", "sessionId": "SID"}
+{"type": "session-owner", "sessionId": "SID"}
+{"type": "atis-latch", "sessionId": "SID"}
+{"type": "last-prompt", "sessionId": "SID"}
+{"type": "ai-title", "sessionId": "SID"}
+{"type": "mode", "sessionId": "SID"}
+{"type": "permission-mode", "sessionId": "SID"}
+{"type": "session-owner", "sessionId": "SID"}
+{"type": "atis-latch", "sessionId": "SID"}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "system", "subtype": "compact_boundary", "uuid": "8e0763fe-ed4a-4c95-a622-7258d017856e", "parentUuid": null, "logicalParentUuid": "1f5d49a8-6f61-4a47-9fa2-13028dc73869", "isSidechain": false, "isMeta": false, "level": "info", "timestamp": "2026-12-14T02:38:21.136Z", "sessionId": "SID", "content": "Conversation compacted", "compactMetadata": {"trigger": "auto", "preTokens": 202932, "postTokens": 14643, "durationMs": 60743}}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "user", "uuid": "1bdd11bb-4875-4409-84fb-9396aee6c49a", "parentUuid": "8e0763fe-ed4a-4c95-a622-7258d017856e", "isSidechain": false, "isCompactSummary": true, "isVisibleInTranscriptOnly": true, "timestamp": "2026-12-14T02:38:21.070Z", "sessionId": "SID", "message": {"role": "user", "content": "neutral summary text"}}
+{"type": "attachment", "uuid": "47b05f3a-f9e2-4a45-abed-1a1917cdd27e", "parentUuid": "1bdd11bb-4875-4409-84fb-9396aee6c49a", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.214Z", "sessionId": "SID", "attachment": {"type": "compact_file_reference"}}
+{"type": "attachment", "uuid": "a0422b58-8d03-441f-b62a-0520a763dbbe", "parentUuid": "47b05f3a-f9e2-4a45-abed-1a1917cdd27e", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.214Z", "sessionId": "SID", "attachment": {"type": "compact_file_reference"}}
+{"type": "attachment", "uuid": "ce2c6c83-8cbf-4c56-b2f0-dd1cce4af842", "parentUuid": "a0422b58-8d03-441f-b62a-0520a763dbbe", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.217Z", "sessionId": "SID", "attachment": {"type": "file"}}
+{"type": "attachment", "uuid": "1f87e02f-7547-4e20-917a-707726e84002", "parentUuid": "ce2c6c83-8cbf-4c56-b2f0-dd1cce4af842", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.217Z", "sessionId": "SID", "attachment": {"type": "file"}}
+{"type": "attachment", "uuid": "565c5d68-fa3a-4f6a-b24e-e954221953f1", "parentUuid": "1f87e02f-7547-4e20-917a-707726e84002", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.217Z", "sessionId": "SID", "attachment": {"type": "file"}}
+{"type": "attachment", "uuid": "d05581e7-c892-48d6-9d96-b40dde662287", "parentUuid": "565c5d68-fa3a-4f6a-b24e-e954221953f1", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.301Z", "sessionId": "SID", "attachment": {"type": "deferred_tools_delta"}}
+{"type": "attachment", "uuid": "85e89df8-20cd-4d20-8e7f-61cb9691785c", "parentUuid": "d05581e7-c892-48d6-9d96-b40dde662287", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.303Z", "sessionId": "SID", "attachment": {"type": "agent_listing_delta"}}
+{"type": "attachment", "uuid": "7eac44e4-26e4-44d4-a855-9d6564b42496", "parentUuid": "85e89df8-20cd-4d20-8e7f-61cb9691785c", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.303Z", "sessionId": "SID", "attachment": {"type": "skill_listing"}}
+{"type": "attachment", "uuid": "9a269c54-006e-4b1c-9236-cb3e95350722", "parentUuid": "7eac44e4-26e4-44d4-a855-9d6564b42496", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.303Z", "sessionId": "SID", "attachment": {"type": "mcp_instructions_delta"}}
+{"type": "attachment", "uuid": "13414da9-c49b-40ae-b8f3-f7a4464cc8f2", "parentUuid": "9a269c54-006e-4b1c-9236-cb3e95350722", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.304Z", "sessionId": "SID", "attachment": {"type": "environment"}}
+{"type": "attachment", "uuid": "d3e9a1ea-9e20-4b60-899e-77d83abdca0a", "parentUuid": "13414da9-c49b-40ae-b8f3-f7a4464cc8f2", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.304Z", "sessionId": "SID", "attachment": {"type": "model"}}
+{"type": "attachment", "uuid": "59151dc6-bb61-45ea-8a45-67ee20e11521", "parentUuid": "d3e9a1ea-9e20-4b60-899e-77d83abdca0a", "isSidechain": false, "timestamp": "2026-12-14T02:38:22.345Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "system", "subtype": "informational", "uuid": "f7cc9da9-451a-4f5a-8b85-2b6f4cc22f46", "parentUuid": "59151dc6-bb61-45ea-8a45-67ee20e11521", "isSidechain": false, "isMeta": false, "level": "notice", "timestamp": "2026-12-14T02:38:22.666Z", "sessionId": "SID", "content": "Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\": false in settings.json"}
+{"type": "last-prompt", "sessionId": "SID"}
+{"type": "ai-title", "sessionId": "SID"}
+{"type": "mode", "sessionId": "SID"}
+{"type": "permission-mode", "sessionId": "SID"}
+{"type": "session-owner", "sessionId": "SID"}
+{"type": "atis-latch", "sessionId": "SID"}
