@@ -5162,6 +5162,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.match(focusedBeforeRestore.text, /prod-10/, '[R9-4e] focused toast is promoted prod-10')
       await setViewport(1024, 768, false)
       await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4e restoring height shows 3 notices')
+      // Focus recovery runs as part of the same update, but on a slow runner the notice count can
+      // reach 3 a frame before focus lands; wait for it (still a hard requirement, checked below).
+      await waitFor(
+        `Boolean(document.querySelector('.toasts')?.contains(document.activeElement)) && document.activeElement?.classList?.contains('toast-close')`,
+        'R9-4e focus settles on a visible notice close button',
+        3000,
+      ).catch(() => {})
       const restoredState = await evalJson(`({
         texts: [...document.querySelectorAll('.toasts > .toast')].map((el) => (el.textContent || '').trim()),
         activeTag: document.activeElement?.tagName || '',
