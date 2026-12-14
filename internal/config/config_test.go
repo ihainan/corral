@@ -689,3 +689,35 @@ func TestReconnectWindowConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestExitedAgentsConfig(t *testing.T) {
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ExitedAgents {
+		t.Fatal("CORRAL_EXITED_AGENTS must default to off (false)")
+	}
+
+	for _, truthy := range []string{"on", "true", "1", "ON"} {
+		t.Setenv("CORRAL_EXITED_AGENTS", truthy)
+		c, err = Load()
+		if err != nil || !c.ExitedAgents {
+			t.Fatalf("CORRAL_EXITED_AGENTS=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ExitedAgents, err)
+		}
+	}
+	for _, falsy := range []string{"off", "false", "0", ""} {
+		t.Setenv("CORRAL_EXITED_AGENTS", falsy)
+		c, err = Load()
+		if err != nil || c.ExitedAgents {
+			t.Fatalf("CORRAL_EXITED_AGENTS=%q -> (%v, %v), want (false, nil)", falsy, c != nil && c.ExitedAgents, err)
+		}
+	}
+	t.Setenv("CORRAL_EXITED_AGENTS", "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid CORRAL_EXITED_AGENTS=maybe was accepted")
+	}
+}

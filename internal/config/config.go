@@ -117,6 +117,11 @@ type Config struct {
 	SpeechAllowUser    bool
 	SpeechDailyMinutes int
 
+	// Experimental: retain exited agent rows (normal -> "Exited" in the regular
+	// list; abnormal -> stays in "Needs you" with an "Error" tag until read).
+	// Off by default until redesigned (see docs/configuration.md).
+	ExitedAgents bool
+
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
 	WebhookPrefixes []string
 
@@ -404,6 +409,7 @@ func Load() (*Config, error) {
 		"CORRAL_SPEECH_ALLOW_USER",
 		"CORRAL_SPEECH_DAILY_MINUTES",
 		"CORRAL_WEBHOOK_PREFIXES",
+		"CORRAL_EXITED_AGENTS",
 	} {
 		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
 			c.EnvSet[k] = true
@@ -523,6 +529,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadSpeech(); err != nil {
+		return nil, err
+	}
+	if err := c.loadExitedAgents(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -1033,6 +1042,22 @@ func (c *Config) loadCorrald() error {
 	} else {
 		c.CorraldAdminDisabledEnv = false
 		c.CorraldAdminDisabled = false
+	}
+	return nil
+}
+
+func (c *Config) loadExitedAgents() error {
+	if raw, ok := os.LookupEnv("CORRAL_EXITED_AGENTS"); ok && strings.TrimSpace(raw) != "" {
+		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+		case "off", "false", "0":
+			c.ExitedAgents = false
+		case "on", "true", "1":
+			c.ExitedAgents = true
+		default:
+			return fmt.Errorf("CORRAL_EXITED_AGENTS must be on or off, got %q", v)
+		}
+	} else {
+		c.ExitedAgents = false
 	}
 	return nil
 }

@@ -4,9 +4,8 @@ package web
 // messages, unless the user is looking at that session right now.
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -878,13 +878,6 @@ func (a *waitAlerts) use(token string, user int64, key string) *waitAlert {
 
 func waitTagPrefix(sessionID string) string { return "herdr-" + sessionID[:8] + "-" }
 
-// randomToken names an alert's answer: 128 random bits.
-func randomToken() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
 // Timing parameters for alert screen reads, confirmation waits, subagent
 // delays, lineage confirmation, and terminal bell dedup (package vars so tests
 // can shorten or inject them).
@@ -1197,30 +1190,40 @@ func (s *Server) forgetPaneWait(sessionID, paneID string) {
 func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessage) {
 	isInput := false
 	isClosed := false
+	isExited := false
 	switch event {
 	case "pane_input", "pane.input":
 		isInput = true
+	case "pane_exited", "pane.exited":
+		if !s.exitedAgentsEnabled() {
+			return
+		}
+		isClosed = true
+		isExited = true
 	case "pane_closed", "pane.closed", "pane_removed", "pane.removed":
 		isClosed = true
 	default:
 		return
 	}
-	var payload struct {
+	// Decode only pane identity first (identical to 9344b4eb) so unexpected
+	// extra fields (e.g. string "exit_code":"1") on pane_closed / pane_removed
+	// or pane_exited NEVER fail unmarshaling or skip cleanup.
+	var base struct {
 		PaneID string `json:"pane_id"`
 		Pane   *struct {
 			PaneID string `json:"pane_id"`
 			ID     string `json:"id"`
 		} `json:"pane"`
 	}
-	if json.Unmarshal(data, &payload) != nil {
+	if json.Unmarshal(data, &base) != nil {
 		return
 	}
-	pid := payload.PaneID
-	if pid == "" && payload.Pane != nil {
-		if payload.Pane.PaneID != "" {
-			pid = payload.Pane.PaneID
+	pid := base.PaneID
+	if pid == "" && base.Pane != nil {
+		if base.Pane.PaneID != "" {
+			pid = base.Pane.PaneID
 		} else {
-			pid = payload.Pane.ID
+			pid = base.Pane.ID
 		}
 	}
 	if pid == "" {
@@ -1229,9 +1232,93 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	if isInput {
 		s.notePaneInput(sessionID, pid)
 	} else if isClosed {
+		if isExited {
+			exitCode, sigStr, reason := parseHerdrExitMetadata(data)
+			s.herdrSocks.recordExit(sessionID, pid, exitCode, sigStr, reason)
+		}
+		// Do not clearExit on pane_closed / pane_removed: herdr emits pane_removed
+		// right after pane_exited when removing the exited pane, and decorateExits
+		// retains the exited record until seen/TTL or replaced by a new agent.
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}
+}
+
+func parseTolerantExitCode(raw json.RawMessage) *int {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return &n
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return &v
+		}
+	}
+	return nil
+}
+
+func parseTolerantSignal(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil && n > 0 {
+		return strconv.Itoa(n)
+	}
+	return ""
+}
+
+func parseTolerantString(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func parseHerdrExitMetadata(data json.RawMessage) (*int, string, string) {
+	var raw struct {
+		ExitCode json.RawMessage `json:"exit_code"`
+		Signal   json.RawMessage `json:"signal"`
+		Reason   json.RawMessage `json:"reason"`
+		Pane     *struct {
+			ExitCode json.RawMessage `json:"exit_code"`
+			Signal   json.RawMessage `json:"signal"`
+			Reason   json.RawMessage `json:"reason"`
+		} `json:"pane"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return nil, "", ""
+	}
+	exitCode := parseTolerantExitCode(raw.ExitCode)
+	sigStr := parseTolerantSignal(raw.Signal)
+	reason := parseTolerantString(raw.Reason)
+	if raw.Pane != nil {
+		if exitCode == nil {
+			exitCode = parseTolerantExitCode(raw.Pane.ExitCode)
+		}
+		if sigStr == "" {
+			sigStr = parseTolerantSignal(raw.Pane.Signal)
+		}
+		if reason == "" {
+			reason = parseTolerantString(raw.Pane.Reason)
+		}
+	}
+	return exitCode, sigStr, reason
 }
 
 func (s *Server) recordNotifySuppression(userID int64, kind, agent, reason string) {
@@ -2824,43 +2911,27 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 	}
 	// Resolve Claude log instance up front so the notification title can use
 	// the authoritative command from the session log ONLY after confirming it
-	// matches the live screen prompt (preventing title/body mismatch), while
-	// still enforcing strict quick-button gating below.
-	allowQuickButtons := true
+	// matches the live screen prompt (preventing title/body mismatch), and so
+	// endIfMatch can retract the alert by instanceID once resolved.
+	// Push notifications never attach quick-approve buttons or sign answer
+	// tokens: truncated commands in notification banners are unsafe to approve
+	// blind, so tapping opens the full approval card.
 	logScreenMismatch := false
 	logTitleDetailEn, logTitleDetailZh := "", ""
 	if digest != "" && tr.Pane.Agent == "claude" && rawScreen != "" {
 		if match, logPath, relID, sem := s.resolveHerdrAlertInstance(context.Background(), sess, tr.Pane, rawScreen); match.Status == convo.InstanceOK && match.ID != "" {
-			bashMultiline := false
-			if match.ToolName == "Bash" && len(match.ToolInput) > 0 {
-				var bi struct {
-					Command string `json:"command"`
-				}
-				if json.Unmarshal(match.ToolInput, &bi) == nil && strings.ContainsAny(bi.Command, "\r\n") {
-					bashMultiline = true
-				}
-			}
 			if relID == "" && len(match.ToolInput) > 0 && !convo.ClaudeToolInputMatchesPromptVersion(match.ToolName, match.ToolInput, match.CWD, match.Version, sem) {
-				allowQuickButtons = false
 				logScreenMismatch = true
 			} else {
 				if kind, primary, _ := convo.ClaudeToolInputDisplay(match.ToolName, match.ToolInput); kind == "run" && primary != "" {
 					logTitleDetailEn, logTitleDetailZh = primary, primary
 				}
-				if bashMultiline {
-					allowQuickButtons = false
-				} else if isFileWritePermTool(match.ToolName) && !permNotifyAllowsQuickApprove(match.ToolName, match.ToolInput, permNotifyRendered{}) {
-					allowQuickButtons = false
-				} else {
-					al.instanceID = match.ID
-					al.promptKind = string(sem.Kind)
-					al.promptTool = sem.ToolName
-					al.logPath = logPath
-					al.releasedSubagentID = relID
-				}
+				al.instanceID = match.ID
+				al.promptKind = string(sem.Kind)
+				al.promptTool = sem.ToolName
+				al.logPath = logPath
+				al.releasedSubagentID = relID
 			}
-		} else if w.kind == waitKindApprove || (sem != nil && (sem.Kind == convo.PromptKindClaudePermission || isFileWriteScreenTool(sem.ToolName) || isBashScreenTool(sem.ToolName))) {
-			allowQuickButtons = false
 		}
 	}
 	// Only fall back to cached pendingLogAsk when no live screen command was read
@@ -2920,56 +2991,8 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		Kind:        "needs",
 	}
 	who.applyTo(&note)
-	firstLine := func(s string) string {
-		if i := strings.IndexByte(s, '\n'); i >= 0 {
-			return s[:i]
-		}
-		return s
-	}
-	// Buttons are attached ONLY when the final displayed body line matches the
-	// raw unmasked, unclipped screen prompt verbatim apart from whitespace.
-	if allowQuickButtons && w.complete && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) && len(w.menu) >= 2 && digest != "" {
-		first, last := w.menu[0], w.menu[len(w.menu)-1]
-		firstZh, lastZh := translateChoiceZh(first.label), translateChoiceZh(last.label)
-		// A button shows its whole, unmasked choice, or there is none.
-		// Also verify each button's full choice label passes digit verification
-		// against rawScreen so a truncated/wrapped option that cannot assemble
-		// its complete label never produces a button that would be refused.
-		if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax &&
-			maskSecrets(first.label) == first.label && maskSecrets(last.label) == last.label &&
-			maskSecrets(firstZh) == firstZh && maskSecrets(lastZh) == lastZh {
-			type quickItem struct {
-				c  waitChoice
-				zh string
-			}
-			var valid []quickItem
-			for _, item := range []quickItem{{first, firstZh}, {last, lastZh}} {
-				lbl := strings.TrimSpace(item.c.label)
-				if lbl == "" || strings.HasSuffix(lbl, "…") {
-					continue
-				}
-				if rawScreen != "" {
-					if _, err := convo.ResolveMenuDigitTarget(tr.Pane.Agent, rawScreen, []string{item.c.key}, item.c.label); err != nil {
-						continue
-					}
-				}
-				valid = append(valid, item)
-			}
-			if len(valid) > 0 {
-				al.digest, al.token, al.keys, al.choices = digest, randomToken(), map[string]bool{}, map[string]string{}
-				for _, item := range valid {
-					note.Actions = append(note.Actions, notify.Action{
-						Action:  item.c.key,
-						Title:   item.c.label,
-						TitleZh: item.zh,
-					})
-					al.keys[item.c.key] = true
-					al.choices[item.c.key] = item.c.label
-				}
-				note.Answer = al.token
-			}
-		}
-	}
+	// Push notifications no longer carry quick-approve action buttons or answer
+	// tokens; users tap the notification to review the full approval card.
 	if s.waitAlerts.send(al, func() bool {
 		out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
 		return out == notify.SendSent || out == notify.SendHeld
@@ -3130,118 +3153,12 @@ func (s *Server) readPaneScreenFor(sess *term.Session, pane string, agyPane bool
 	return text, digest, err == nil
 }
 
-// alertAnswerHook runs between taking a token and typing (tests: the wait
-// changing meanwhile).
-var alertAnswerHook func()
-
-// POST /api/alerts/answer {"token": "…", "key": "1"}
-// A button of a "needs you" alert: the choice is pressed in the pane, once,
-// while the agent still waits as the alert said and its screen is the one
-// the alert was made from (as a reply from the dialog is checked).
+// POST /api/alerts/answer
+// Push quick-reply buttons were removed because commands in notification banners
+// can be truncated and approving blind is unsafe. Always return 410 alert_gone
+// so legacy service workers or stale clients fall back to opening the approval card.
 func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
-	var b struct {
-		Token string `json:"token"`
-		Key   string `json:"key"`
-	}
-	if err := readJSON(r, &b); err != nil || len(b.Token) == 0 || len(b.Token) > 64 {
-		writeError(w, http.StatusBadRequest, "bad_request", "token and key are required")
-		return
-	}
-	al := s.waitAlerts.use(b.Token, currentUser(r).ID, b.Key)
-	if al == nil {
-		writeError(w, http.StatusGone, "alert_gone", "this alert no longer answers; open it to look")
-		return
-	}
-	if alertAnswerHook != nil {
-		alertAnswerHook()
-	}
-	if al.permReqID != "" {
-		s.answerSubagentPermFromPush(w, r, al, b.Key)
-		return
-	}
-	sess, err := s.terms.Get(currentUser(r).ID, al.session)
-	if err != nil || sess.State() != term.StateRunning {
-		if err == nil && sess.State() == term.StateReconnecting {
-			writeError(w, http.StatusConflict, "session_reconnecting", "the session is reconnecting")
-			return
-		}
-		writeError(w, http.StatusGone, "session_ended", "the session has ended")
-		return
-	}
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" {
-		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
-		return
-	}
-	var alertBind *herdrAlertVerify
-	if al.instanceID != "" {
-		alertBind = &herdrAlertVerify{
-			instanceID:         al.instanceID,
-			promptKind:         al.promptKind,
-			promptTool:         al.promptTool,
-			logPath:            al.logPath,
-			releasedSubagentID: al.releasedSubagentID,
-		}
-	}
-	s.replyToPaneWithAlertCheck(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", al.choices[b.Key], func(checkCtx context.Context, reader *herdr.Client, fullShown string) bool {
-		if !s.waitAlerts.current(al.tag, al.wait) {
-			return false
-		}
-		// When a Claude instance ID is bound, rely on authoritative instance
-		// verification (merged into replyToPaneWithAlertCheck's initial and
-		// final probes — zero extra SSH round trips) plus herdr
-		// terminal_id/state_change_seq when bound, not seenRounds.n which
-		// advances on late AgentSession metadata backfill.
-		// Otherwise verify the dedicated wait-round counter that only advances
-		// on genuine wait-round/status/mark/session changes.
-		if al.instanceID == "" {
-			wantWR := al.waitRound
-			if wantWR == 0 {
-				wantWR = al.round
-			}
-			if wantWR > 0 && s.paneWaitRound(sess.ID, al.pane) != wantWR {
-				return false
-			}
-		}
-		if al.terminalID != "" || al.stateSeq > 0 {
-			if hp, ok := s.herdrSocks.paneOf(sess.ID, al.pane); ok {
-				if al.terminalID != "" && hp.TerminalID != al.terminalID {
-					return false
-				}
-				if al.stateSeq > 0 && hp.StateSeq != al.stateSeq {
-					return false
-				}
-				if hp.AgentStatus != "" && hp.AgentStatus != herdr.StatusBlocked {
-					return false
-				}
-			}
-			if reader != nil {
-				// herdr closes each request connection after one response, and
-				// reader was already used by paneScreenFullFor, so dial a fresh
-				// connection for the live snapshot check.
-				snapCli, derr := herdrDialWaitFn(checkCtx, sess.Client(), socket, 2*time.Second)
-				if derr != nil {
-					return false
-				}
-				snap, serr := snapCli.Snapshot(checkCtx)
-				_ = snapCli.Close()
-				if serr != nil || snap == nil {
-					return false
-				}
-				p, found := herdrSnapshotPane(snap, al.pane)
-				if !found || p.AgentStatus != herdr.StatusBlocked {
-					return false
-				}
-				if al.terminalID != "" && p.TerminalID != al.terminalID {
-					return false
-				}
-				if al.stateSeq > 0 && p.StateSeq != al.stateSeq {
-					return false
-				}
-			}
-		}
-		return true
-	}, alertBind)
+	writeError(w, http.StatusGone, "alert_gone", "push quick-reply is disabled; open the card to answer")
 }
 
 // herdrSnapshotPane looks up paneID in a live herdr snapshot, preferring the
@@ -3265,7 +3182,6 @@ type waitChoice struct{ key, label string }
 
 const (
 	waitQuestionMax = 300 // characters of the question in an alert
-	waitLabelMax    = 32  // characters of a button (a longer choice gets none)
 	waitHintMax     = 40  // characters of a line of key hints
 	waitAboveMax    = 12  // lines above a menu looked at for its box
 )

@@ -1011,12 +1011,12 @@ func TestReview2_10_AlertQuickReplyMergesProbesAndWaitsForSSHSlot(t *testing.T) 
 	}, func() bool { return true })
 
 	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-alert-merged-probe", "key": "1"})
-	mustStatus(t, r, http.StatusOK, "merged alert quick reply succeeds")
-	if probeCalls.Load() != 2 {
-		t.Fatalf("expected exactly 2 combined probes (initial + final), got %d", probeCalls.Load())
+	mustStatus(t, r, http.StatusGone, "push quick-reply disabled")
+	if probeCalls.Load() != 0 {
+		t.Fatalf("disabled quick-reply must perform 0 probes, got %d", probeCalls.Load())
 	}
 	if fallbackLogCalls.Load() != 0 {
-		t.Fatalf("alert quick reply must NOT perform separate alert log SSH reads when probe returned tail, got %d", fallbackLogCalls.Load())
+		t.Fatalf("disabled quick-reply must perform 0 fallback log reads, got %d", fallbackLogCalls.Load())
 	}
 
 	// Verify runHerdrClaudeProbe uses Interactive + AwaitSlot: saturate ALL

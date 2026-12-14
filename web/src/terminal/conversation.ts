@@ -5,7 +5,7 @@ import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
 import { currentHerdrSnapshot, knownSession, persistAgentTitle, readSessionsNow, registerKeptConvoReader } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
-import { convoExitedAt, isExitedTurn, isInterruptedTurn } from './interruptDraft'
+import { classifyConvoExit, isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
@@ -19,6 +19,7 @@ import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolve
 
 export interface ConvoTool {
   id?: string
+  call_group?: string // explicit group key for multi-file patch splits from one invocation
   name: string
   title?: string
   detail?: string
@@ -38,6 +39,7 @@ export interface ConvoTool {
   more_files?: number
   done?: boolean
   error?: boolean
+  rejected?: boolean
   result?: string
   result_lines?: number
   // truncated: result is the start of it; result_tail, its end (where kept),
@@ -183,6 +185,7 @@ export interface ConvoEntry {
   parts: ConvoPart[]
   mid?: boolean // (a message sent while the agent worked, taken in during its turn)
   gone?: boolean // (taken back: the conversation was rewound to before it; the agent no longer has it)
+  duration_ms?: number // (explicit turn duration in ms when reported by the agent log, e.g. Claude turn_duration)
 }
 
 // A message the person sent while the agent worked, not taken in yet.
@@ -458,6 +461,8 @@ export interface KeptConvoState {
   interrupted?: boolean
   exited?: boolean
   exitedAt?: number
+  exitAbnormal?: boolean
+  exitReason?: string
 }
 
 interface Kept {
@@ -510,6 +515,8 @@ function keptSig(summary: KeptConvoState): string {
     interrupted: summary.interrupted,
     exited: summary.exited,
     exitedAt: summary.exitedAt,
+    exitAbnormal: summary.exitAbnormal,
+    exitReason: summary.exitReason,
   })
 }
 
@@ -529,8 +536,11 @@ function buildKeptSummary(
   const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
   const workingSince = resolveWorkingSince(allEntries, prev?.summary, facts.bind)
   const interrupted = isInterruptedTurn(tail)
-  const exited = isExitedTurn(tail)
-  const exitedAt = exited ? convoExitedAt(tail) : undefined
+  const exitInfo = classifyConvoExit(tail)
+  const exited = exitInfo.exited
+  const exitedAt = exitInfo.at
+  const exitAbnormal = exitInfo.abnormal
+  const exitReason = exitInfo.reason
   const ask = asking(tail)
   const rawTitle = facts.title || undefined
   const titleRes = resolveKeptLogTitle({
@@ -558,6 +568,8 @@ function buildKeptSummary(
     interrupted: interrupted || undefined,
     exited: exited || undefined,
     exitedAt,
+    exitAbnormal: exitAbnormal || undefined,
+    exitReason,
   }
   return {
     summary,

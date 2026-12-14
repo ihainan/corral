@@ -407,6 +407,14 @@ func isDevinRejectedResult(r dvRow) bool {
 		strings.Contains(fail, "denied by the user") || strings.Contains(fail, "denied by user") {
 		return true
 	}
+	// Never scan content of a successful tool result or a command that exited
+	// with a process exit code for rejection phrases.
+	if (r.OK == nil || *r.OK) && fail == "" {
+		return false
+	}
+	if r.Exit != nil {
+		return false
+	}
 	content := strings.ToLower(strings.TrimSpace(r.C))
 	return strings.Contains(content, "tool execution was rejected by the user") ||
 		strings.Contains(content, "rejected by the user") ||
@@ -547,8 +555,11 @@ func dvTool(tc dvToolCall) *Tool {
 // dvApply fills in a call with what it gave back.
 func dvApply(t *Tool, r dvRow) {
 	t.Done = true
-	failed := (r.OK != nil && !*r.OK) || (r.Exit != nil && *r.Exit != 0)
+	canceled := isDevinCanceledResult(r)
+	rejected := !canceled && isDevinRejectedResult(r)
+	failed := (r.OK != nil && !*r.OK) || (r.Exit != nil && *r.Exit != 0) || rejected
 	t.Error = failed
+	t.Rejected = rejected
 	text := r.C
 	if f := strings.TrimSpace(r.Fail); f != "" && failed && !strings.Contains(text, f) {
 		text = strings.TrimSpace(f + "\n" + text)

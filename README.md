@@ -43,7 +43,7 @@ Hosts need nothing but SSH. The agent workbench works on Linux hosts, with agent
 ## Overview
 
 - **Every agent in one list** — Agents across all hosts and sessions, waiting ones first, subagents nested under their parent, background commands tracked.
-- **Readable conversations** — Each agent's log rendered as turns: formatted answers, collapsed tool calls, per-turn file changes and diffs, search, and Markdown export.
+- **Readable conversations** — Each agent's log rendered as turns: formatted answers, categorized turn-end tool summaries with collapsible per-turn inline diffs and duration dividers, a live running status bar above the composer, search, and Markdown export.
 - **Answers without the terminal** — Send prompts, approve commands, answer questions, queue or broadcast messages, stop a turn, and switch models or permission modes.
 - **Review beside the conversation** — Git branch, read-only git worktree recognition (pick existing worktrees, inspect linked worktree status, and filter history across checkouts), uncommitted and base-branch diffs with line comments sent back to the agent, pull request status, tasks, context, and cost.
 - **A full terminal as well** — Persistent `herdr` and `tmux` sessions in tabs, an SFTP file browser, port forwarding, VS Code in the browser, and jump hosts.

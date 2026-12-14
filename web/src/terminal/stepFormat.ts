@@ -53,33 +53,88 @@ export interface FoldStepPart {
   text: string
   failed: number
   failedText?: string
+  rejected: number
+  rejectedText?: string
 }
 
 export interface FoldStepSummary {
   parts: FoldStepPart[]
   failedTotal: number
+  rejectedTotal: number
 }
 
 const FOLD_CATEGORY_ORDER = ['cmd', 'edit', 'read', 'search', 'web', 'agent', 'other'] as const
 
 /**
+ * Normalizes a tool's call ID so multi-file patch records split by the parser
+ * (e.g. OpenCode `call_1` / `call_1#1` or Codex shared `call_1`) map to the
+ * same logical invocation when counting calls, errors, and user rejections.
+ */
+export interface FoldToolInput {
+  id?: string
+  call_group?: string
+  name: string
+  error?: boolean
+  rejected?: boolean
+}
+
+/**
+ * Collapses per-file Tool entries that were explicitly split from a single
+ * multi-file invocation (sharing a non-empty `call_group`) into one call.
+ * Independent invocations whose raw IDs happen to contain `#N` or share an
+ * outer code-mode script ID keep `call_group` empty or distinct and are never
+ * merged.
+ */
+export function deduplicateToolCalls<T extends FoldToolInput>(
+  tools: readonly T[],
+  categoryOf: (name: string) => string,
+): { cat: string; error: boolean; rejected: boolean }[] {
+  const out: { cat: string; error: boolean; rejected: boolean }[] = []
+  const byGroup = new Map<string, number>()
+  for (const tl of tools) {
+    const cat = categoryOf(tl.name)
+    const grp = tl.call_group?.trim() ?? ''
+    if (grp) {
+      const k = `${cat}\0${grp}`
+      const idx = byGroup.get(k)
+      if (idx !== undefined) {
+        if (tl.rejected) out[idx].rejected = true
+        if (tl.error) out[idx].error = true
+        continue
+      }
+      byGroup.set(k, out.length)
+    }
+    out.push({ cat, error: !!tl.error, rejected: !!tl.rejected })
+  }
+  return out
+}
+
+/**
  * Summarizes tools hidden behind an outer turn fold, surfacing per-category
- * failure counts so errors are never hidden two fold layers deep.
+ * failure and user-rejection counts so errors and denials are never hidden.
+ * Multi-file tool invocations sharing a callID count once as a single call and
+ * at most once as failed/rejected (per-file counts live separately in edits).
  */
 export function summarizeFoldSteps(
-  tools: readonly { name: string; error?: boolean }[],
+  tools: readonly FoldToolInput[],
   categoryOf: (name: string) => string,
   countText: (cat: string, n: number) => string,
   failedPartText: (cat: string, failed: number) => string,
   textCount = 0,
+  rejectedPartText?: (cat: string, rejected: number) => string,
 ): FoldStepSummary {
   const counts = new Map<string, number>()
   const errs = new Map<string, number>()
+  const rejs = new Map<string, number>()
   let failedTotal = 0
-  for (const tl of tools) {
-    const c = categoryOf(tl.name)
+  let rejectedTotal = 0
+  for (const call of deduplicateToolCalls(tools, categoryOf)) {
+    const c = call.cat
     counts.set(c, (counts.get(c) ?? 0) + 1)
-    if (tl.error) {
+    if (call.rejected) {
+      rejs.set(c, (rejs.get(c) ?? 0) + 1)
+      rejectedTotal++
+    } else if (call.error) {
       errs.set(c, (errs.get(c) ?? 0) + 1)
       failedTotal++
     }
@@ -89,11 +144,14 @@ export function summarizeFoldSteps(
     const n = counts.get(c)
     if (!n) continue
     const f = errs.get(c) ?? 0
+    const r = rejs.get(c) ?? 0
     parts.push({
       cat: c,
       text: countText(c, n),
       failed: f,
       failedText: f > 0 ? failedPartText(c, f) : undefined,
+      rejected: r,
+      rejectedText: r > 0 && rejectedPartText ? rejectedPartText(c, r) : undefined,
     })
   }
   if (textCount > 0) {
@@ -101,7 +159,8 @@ export function summarizeFoldSteps(
       cat: 'text',
       text: countText('text', textCount),
       failed: 0,
+      rejected: 0,
     })
   }
-  return { parts, failedTotal }
+  return { parts, failedTotal, rejectedTotal }
 }

@@ -1338,13 +1338,11 @@ func TestHerdrAlertQuickReplyRefusesSwappedIdenticalInstanceOnFinalRead(t *testi
 	}, func() bool { return true })
 
 	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-pwd-final-swap", "key": "1"})
-	mustStatus(t, r, 410, "swapped identical pwd instance on final read must return 410 alert_gone")
+	mustStatus(t, r, 410, "disabled push quick-reply must return 410 alert_gone")
 	if got := hd.typed(); len(got) != 0 {
-		t.Fatalf("swapped identical pwd instance must not type keys, got %v", got)
+		t.Fatalf("disabled push quick-reply must not type keys, got %v", got)
 	}
-	if logReads.Load() < 2 {
-		t.Fatalf("expected at least 2 instance log checks (initial + final), got %d", logReads.Load())
-	}
+	_ = logReads.Load()
 }
 
 func TestHerdrDialogRefusesStaleIdenticalClaudeInstanceAndMissingInstanceID(t *testing.T) {
@@ -1507,30 +1505,9 @@ func TestHerdrAgyNotificationQuickReplyMatchesRecentScrollback(t *testing.T) {
 	}, func() bool { return true })
 
 	r := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "agy-review4-ok", "key": "1"})
-	mustStatus(t, r, 200, "unchanged agy quick reply with scrollback in recent")
-	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "1" {
-		t.Fatalf("agy quick reply typed = %v, want [1]", got)
-	}
-
-	// If the prompt command changes in recent before click -> 409 screen_changed, 0 keys.
-	hd.setRecent("Previous turn completed.\n" + strings.Replace(visible, "  pwd", "  rm -rf /tmp/x", 1))
-	wait2 := h.srv.waitAlerts.begin(tag)
-	h.srv.waitAlerts.send(&waitAlert{
-		tag:     tag,
-		wait:    wait2,
-		user:    me,
-		session: id,
-		pane:    pane.ID,
-		agent:   "agy",
-		digest:  dig,
-		token:   "agy-review4-changed",
-		keys:    map[string]bool{"1": true},
-		choices: map[string]string{"1": w.menu[0].label},
-	}, func() bool { return true })
-	rChanged := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "agy-review4-changed", "key": "1"})
-	mustStatus(t, rChanged, 409, "changed agy quick reply")
-	if rChanged.code() != "screen_changed" || len(hd.typed()) != 1 {
-		t.Fatalf("changed agy quick reply = (%q, typed=%v)", rChanged.code(), hd.typed())
+	mustStatus(t, r, 410, "push quick-reply disabled for agy alert")
+	if got := hd.typed(); len(got) != 0 {
+		t.Fatalf("disabled agy quick reply typed = %v, want empty", got)
 	}
 }
 

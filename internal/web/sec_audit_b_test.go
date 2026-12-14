@@ -596,10 +596,10 @@ func TestSubagentWriteEditNotifySuppressesQuickApproveWithoutFullContent(t *test
 		t.Fatalf("#11: Write with content matching filename substring must not carry Allow button: actions=%+v answer=%q", nWriteReadme.Actions, nWriteReadme.Answer)
 	}
 
-	// Short verbatim Bash command STILL gets Allow/Deny buttons.
+	// Short verbatim Bash command also carries NO Allow/Deny buttons or answer token.
 	nBash := dispatch("req-bash", "Bash", `{"command":"echo hi"}`)
-	if len(nBash.Actions) != 2 || nBash.Answer == "" {
-		t.Fatalf("short verbatim Bash should keep Allow/Deny buttons, got actions=%+v answer=%q", nBash.Actions, nBash.Answer)
+	if len(nBash.Actions) != 0 || nBash.Answer != "" {
+		t.Fatalf("Bash push notification must not carry quick-reply buttons or answer token, got actions=%+v answer=%q", nBash.Actions, nBash.Answer)
 	}
 
 	// Direct helper checks (#11):
@@ -1314,6 +1314,9 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 	if h.srv.paneRound(id, "w1:p1") == initRound {
 		t.Fatal("test setup: expected paneRound to bump on late AgentSession backfill")
 	}
+	if h.srv.paneWaitRound(id, "w1:p1") != initWaitRound {
+		t.Fatalf("#10: paneWaitRound changed on late AgentSession backfill: %d -> %d", initWaitRound, h.srv.paneWaitRound(id, "w1:p1"))
+	}
 	fh.setSnapshot(
 		[]any{map[string]any{"pane_id": "w1:p1", "agent_status": "blocked"}},
 		[]any{map[string]any{"pane_id": "w1:p1", "agent_status": "blocked", "terminal_id": "tid-1", "state_change_seq": 10}},
@@ -1324,10 +1327,22 @@ func TestHerdrPushAlertAgentsVerificationAndLateAgentSessionBackfill(t *testing.
 		digest: digest, token: "tok-10c", keys: map[string]bool{"1": true}, choices: map[string]string{"1": "Yes"},
 		terminalID: "tid-1", stateSeq: 10, round: initRound, waitRound: initWaitRound,
 	}, func() bool { return true })
+	// Push quick-reply is disabled: /api/alerts/answer always rejects with 410 and sends 0 keys.
 	rC := cli.do("POST", "/api/alerts/answer", map[string]string{"token": "tok-10c", "key": "1"})
-	mustStatus(t, rC, http.StatusOK, "#10: valid push token after late AgentSession backfill must succeed")
+	mustStatus(t, rC, http.StatusGone, "#10: push quick-reply is disabled and must return 410")
+	if got := fh.typed(); len(got) != 0 {
+		t.Fatalf("#10: expected 0 keys sent from disabled /api/alerts/answer, got %v", got)
+	}
+	// In-app approval card reply still succeeds after late AgentSession backfill.
+	rCard := cli.do("POST", base+"reply", map[string]any{
+		"digest":      digest,
+		"keys":        []string{"1"},
+		"choice":      "Yes",
+		"instance_id": "toolu_echo_ok",
+	})
+	mustStatus(t, rCard, http.StatusOK, "#10: in-app approval card reply after late AgentSession backfill must succeed")
 	if got := fh.typed(); len(got) == 0 {
-		t.Fatalf("#10: expected key sent, got %v", got)
+		t.Fatalf("#10: expected key sent via in-app card reply, got %v", got)
 	}
 }
 

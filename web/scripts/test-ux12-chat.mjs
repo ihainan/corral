@@ -350,9 +350,10 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.ok(i18nSrc.includes("'push.testDeliveredDevice': '已交给推送服务，请看这台设备是否收到。'"))
   assert.ok(i18nSrc.includes("'push.testDeliveredDevice': 'Handed off to the push service. Check whether this device received it.'"))
 
-  // C47 & Rework #7: Service worker attaches answer_err, notifyopen maps already_answered / menu_changed / alert_gone,
-  //                  and error-only notifications toast without replacing mobile chat URL or switching back to list.
-  assert.match(swSrc, /url\.searchParams\.set\('answer_err', code\)/)
+  // Push quick-reply removed: SW never posts /api/alerts/answer and degrades any legacy action button click to openPage;
+  // notifyopen still handles any residual ?answer_err=... gracefully without replacing mobile chat URL.
+  assert.doesNotMatch(swSrc, /\/api\/alerts\/answer/)
+  assert.match(swSrc, /const actions = \[\]/)
   assert.match(swSrc, /same\.postMessage\(\{ t: 'answer_err', code: answerErr \}\)/)
   const notifyOpenJs = transpile('../src/notifyopen.ts', {
     './shown': toDataUrl('export const modalShown = () => false'),

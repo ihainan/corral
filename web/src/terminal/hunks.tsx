@@ -47,10 +47,17 @@ export function Hunks({
   const rows: ReactNode[] = []
   let end = 0 // (the new numbering just past the hunk before)
   hunks.forEach((h, hi) => {
-    if (hi > 0 && h.new_start > end) {
+    const hasLineNumbers = h.old_start > 0 || h.new_start > 0
+    if (hi > 0 && hasLineNumbers && end > 0 && h.new_start > end) {
       rows.push(
         <div key={'g' + hi} className="convo-hunk-gap">
           {t('convo.unchanged', { n: h.new_start - end })}
+        </div>,
+      )
+    } else if (hi > 0 && !hasLineNumbers) {
+      rows.push(
+        <div key={'g' + hi} className="convo-hunk-gap" aria-hidden="true">
+          ···
         </div>,
       )
     }
@@ -59,18 +66,20 @@ export function Hunks({
     h.lines.forEach((l, li) => {
       const k = l[0] ?? ' '
       const kind = diffLineKindFromPrefix(k)
-      const no = diffLineNumber(kind, o, n)
-      if (kind === 'del') o++
-      else if (kind === 'add') n++
-      else {
-        o++
-        n++
+      const no = hasLineNumbers ? diffLineNumber(kind, o, n) : 0
+      if (hasLineNumbers) {
+        if (kind === 'del') o++
+        else if (kind === 'add') n++
+        else {
+          o++
+          n++
+        }
       }
       const code = l.slice(1)
       if (!review) {
         rows.push(
-          <div key={hi + '.' + li} className={'convo-hunk-line' + (k === '+' ? ' is-add' : k === '-' ? ' is-del' : '')}>
-            <span className="convo-hunk-no">{no}</span>
+          <div key={hi + '.' + li} className={'convo-hunk-line' + (k === '+' ? ' is-add' : k === '-' ? ' is-del' : '') + (hasLineNumbers ? '' : ' no-lineno')}>
+            {hasLineNumbers && <span className="convo-hunk-no">{no}</span>}
             <span className="convo-hunk-sign">{k === ' ' ? '' : k === '-' ? '−' : '+'}</span>
             <span className="convo-hunk-text">{code}</span>
           </div>,
@@ -127,7 +136,7 @@ export function Hunks({
         </div>,
       )
     })
-    end = n
+    end = hasLineNumbers ? n : 0
   })
   return (
     <div className={'convo-hunks ' + className}>

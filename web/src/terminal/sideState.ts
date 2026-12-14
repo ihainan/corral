@@ -20,8 +20,12 @@ export interface ReconcileStatusInput {
   convoStatus?: 'busy' | 'idle' | 'waiting'
   convoWaitingFor?: string
   convoWorkingSince?: number // latest non-mid user turn ts or convo.changedAt
-  convoExited?: boolean // trailing entry in live conversation is an explicit exit (/exit, /quit, Goodbye!)
+  convoExited?: boolean // trailing entry in live conversation is an explicit exit (/exit, /quit, Goodbye!, crash)
   convoExitedAt?: number
+  convoExitAbnormal?: boolean // trailing conversation log entry indicates abnormal exit
+  herdrExited?: boolean // backend (herdr / tmux remain-on-exit) reported pane/agent exited
+  herdrExitAbnormal?: boolean // backend classified exit as abnormal (non-zero code / signal / crash)
+  abnormalExitSeen?: boolean // user opened or marked seen an abnormal exit detected via log
   tmux?: boolean // the row is a plain tmux pane's (the scan's), not herdr's
 }
 
@@ -32,6 +36,7 @@ export interface ReconcileStatusResult {
   since?: number
   dialog: boolean
   exited?: boolean
+  exitAbnormal?: boolean
 }
 
 export interface RunningTaskLike {
@@ -135,11 +140,51 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
   const herdrSide: AgentStatus = ended && input.bg !== 'stale' ? input.herdrRawStatus : input.herdrStatus
   const defaultSince = input.bg ? (input.bgSince ?? input.herdrSince) : input.herdrSince
 
+  if (input.herdrExited) {
+    const abnormal = !!input.herdrExitAbnormal || !!input.convoExitAbnormal
+    if (abnormal) {
+      // Abnormal exit stays in "Needs you" ('done') with Error tag until viewed/marked read ('idle').
+      const seen = input.herdrRawStatus === 'idle' || input.herdrStatus === 'idle' || !!input.abnormalExitSeen
+      const st: AgentStatus = seen ? 'idle' : 'done'
+      return {
+        sideStatus: st,
+        viewStatus: st,
+        bg: undefined,
+        since: input.herdrSince ?? input.convoExitedAt,
+        dialog: false,
+        exited: true,
+        exitAbnormal: true,
+      }
+    }
+    return {
+      sideStatus: 'idle',
+      viewStatus: 'idle',
+      bg: undefined,
+      since: input.herdrSince ?? input.convoExitedAt,
+      dialog: false,
+      exited: true,
+      exitAbnormal: false,
+    }
+  }
+
   if (!input.convoLive) {
     return { sideStatus: herdrSide, viewStatus: herdrView, bg: input.bg, since: defaultSince, dialog: false }
   }
 
   if (input.convoExited) {
+    if (input.convoExitAbnormal) {
+      const seen = !!input.abnormalExitSeen
+      const st: AgentStatus = seen ? 'idle' : 'done'
+      return {
+        sideStatus: st,
+        viewStatus: st,
+        bg: undefined,
+        since: input.convoExitedAt ?? input.herdrSince,
+        dialog: false,
+        exited: true,
+        exitAbnormal: true,
+      }
+    }
     return {
       sideStatus: 'idle',
       viewStatus: 'idle',
@@ -147,6 +192,7 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
       since: input.convoExitedAt ?? input.herdrSince,
       dialog: false,
       exited: true,
+      exitAbnormal: false,
     }
   }
 
@@ -2073,6 +2119,8 @@ export interface HerdrSummaryFingerprintInput {
   bgSince?: number
   failed?: string
   interrupted?: boolean
+  exited?: boolean
+  exitAbnormal?: boolean
   waitKind?: string
   paneTitle: string // spinner-stripped paneTitle(a.title)
   label?: string
@@ -2100,6 +2148,8 @@ export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): st
     input.bgSince ?? 0,
     input.failed ?? '',
     input.interrupted ? 1 : 0,
+    input.exited ? 1 : 0,
+    input.exitAbnormal ? 1 : 0,
     input.waitKind ?? '',
     input.paneTitle,
     input.label ?? '',
@@ -2271,6 +2321,8 @@ export interface KeptConvoOverlayLike {
   interrupted?: boolean
   exited?: boolean
   exitedAt?: number
+  exitAbnormal?: boolean
+  exitReason?: string
 }
 
 export interface HerdrKeptOverlayInput {
@@ -2293,6 +2345,8 @@ export interface HerdrKeptOverlayResult {
   interrupted: boolean
   exited: boolean
   exitedAt?: number
+  exitAbnormal?: boolean
+  exitReason?: string
   convoRunning?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
   cachedTitle?: string
@@ -2332,6 +2386,8 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     interrupted: !!kept.interrupted,
     exited: !!kept.exited,
     exitedAt: kept.exitedAt,
+    exitAbnormal: kept.exitAbnormal,
+    exitReason: kept.exitReason,
     convoRunning: kept.available ? kept.running : undefined,
     endedCmds: kept.endedCmds,
     cachedTitle: kept.title || undefined,

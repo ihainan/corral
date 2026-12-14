@@ -286,8 +286,8 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 	if n.Quiet {
 		t.Fatal("subagent needs-you alert should not be quiet")
 	}
-	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" || n.Actions[1].TitleZh != "拒绝" {
-		t.Fatalf("subagent translated actions = %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("subagent approval push must not attach quick-reply buttons or answer token: actions=%+v answer=%q", n.Actions, n.Answer)
 	}
 }
 
@@ -573,8 +573,8 @@ func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("case 3: expected 1 alert, got %d", len(got))
 	}
-	if len(got[0].Actions) != 2 || got[0].Answer == "" {
-		t.Fatalf("normal short command MUST carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
+	if len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("approval push must NOT carry quick-reply buttons or answer token: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
 	}
 }
 
@@ -626,8 +626,15 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if !strings.Contains(n.BodyZh, "删除哪个数据库") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("review counterexample failed: log question leaked onto live screen menu: bodyZh=%q", n.BodyZh)
 	}
-	if len(n.Actions) != 2 || n.Actions[0].Title != "Production" || n.Actions[1].Title != "Test" {
-		t.Fatalf("expected live screen buttons Production/Test, got %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
+	}
+	// Exercise notify.go:2973-2984 combined cached-log + live-screen path directly:
+	// cached log question "部署到哪个环境" (Staging / Production) MUST NOT pollute
+	// the live screen's question "删除哪个数据库" or menu (Production / Test).
+	wLive, digLive := s.readWaitAsk(sess, pane)
+	if digLive != "dig-db" || !strings.Contains(wLive.questionZh, "删除哪个数据库") || strings.Contains(wLive.questionZh, "部署到哪个环境") || len(wLive.menu) != 2 || wLive.menu[0].label != "Production" || wLive.menu[1].label != "Test" {
+		t.Fatalf("readWaitAsk combined path leaked cached log onto live menu: w=%+v dig=%q", wLive, digLive)
 	}
 
 	// Case 2: Live screen shows Bash command approval with verified pending
@@ -670,8 +677,12 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if n.TitleZh != "博客改版：请求运行 rm -rf build" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("stale AskUserQuestion polluted live Bash approval: title=%q body=%q", n.TitleZh, n.BodyZh)
 	}
-	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" {
-		t.Fatalf("live Bash approval buttons missing: %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("live Bash push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
+	}
+	wBash, digBash := s.readWaitAsk(sess, pane)
+	if digBash != "dig-bash" || !strings.Contains(wBash.command, "rm -rf build") || strings.Contains(wBash.questionZh, "部署到哪个环境") || len(wBash.menu) != 2 || wBash.menu[0].label != "Yes" || wBash.menu[1].label != "No" {
+		t.Fatalf("readWaitAsk combined path leaked cached log onto live Bash menu: w=%+v dig=%q", wBash, digBash)
 	}
 
 	// Case 3: Live screen has NO menu (status bar only) -> uses log question as text, NO buttons and NO digest.

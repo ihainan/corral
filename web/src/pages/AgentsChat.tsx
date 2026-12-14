@@ -82,7 +82,25 @@ import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
-import { convoExitedAt, isExitedTurn, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+
+// Tracks abnormal exits detected from conversation logs that the user has
+// already opened/viewed (keyed by agentKey -> exit signature), so switching
+// away does not push the viewed abnormal exit back into "Needs you".
+const seenAbnormalLogExits = new Map<string, string>()
+
+function noteAbnormalLogExitSeen(key: string, sig: string) {
+  if (!key || !sig) return
+  seenAbnormalLogExits.set(key, sig)
+  if (seenAbnormalLogExits.size > 200) {
+    const first = seenAbnormalLogExits.keys().next().value
+    if (first !== undefined) seenAbnormalLogExits.delete(first)
+  }
+}
+
+function isAbnormalLogExitSeen(key: string, sig: string): boolean {
+  return !!key && !!sig && seenAbnormalLogExits.get(key) === sig
+}
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
 import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
@@ -494,6 +512,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const sessionCtx = useSession()
   const user = sessionCtx.me?.id ?? 0
   const gatewayHerdrAvailable = sessionCtx.boot?.herdr_install !== false
+  const exitedAgentsOn = !!sessionCtx.boot?.exited_agents
   const init = useRef<{
     workspace: AgentWorkspaceState<AgentTab>
     ever: boolean
@@ -1831,8 +1850,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               convoStatus: overlay.convoStatus,
               convoWaitingFor: overlay.convoWaitingFor,
               convoWorkingSince: overlay.convoWorkingSince,
-              convoExited: overlay.exited,
-              convoExitedAt: overlay.exitedAt,
+              convoExited: exitedAgentsOn ? overlay.exited : (overlay.exited && !overlay.exitAbnormal),
+              convoExitedAt: exitedAgentsOn ? overlay.exitedAt : (overlay.exited && !overlay.exitAbnormal ? overlay.exitedAt : undefined),
+              convoExitAbnormal: exitedAgentsOn ? overlay.exitAbnormal : undefined,
+              herdrExited: exitedAgentsOn ? r.a.exited : undefined,
+              herdrExitAbnormal: exitedAgentsOn ? r.a.exit_abnormal : undefined,
               tmux: e!.s.persistence === 'tmux',
             })
             const endedForRow = overlay.endedCmds
@@ -2234,9 +2256,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       placedAs,
       onPick: (e, how) => chooseFromListRef.current(e, how),
       menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
+      exitedAgentsOn,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, wtCacheVer, lang])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
@@ -3604,8 +3627,9 @@ function buildAgentListRows(opts: {
   placedAs?: { key: string; as: NonNullable<ConvoListRow['placeAs']> } | null
   onPick: (e: Entry, how?: PickHow) => void
   menuOf?: (e: Entry) => (MenuItem | null)[]
+  exitedAgentsOn?: boolean
 }): ConvoListRow[] {
-  const { entries, all, pins, currentKey, splitKeys, placedAs, onPick, menuOf } = opts
+  const { entries, all, pins, currentKey, splitKeys, placedAs, onPick, menuOf, exitedAgentsOn = false } = opts
   const hosts = hostCount(entries)
   const wsByKey = new Map<string, string>()
   const liveKeys = new Set<string>()
@@ -3694,6 +3718,11 @@ function buildAgentListRows(opts: {
         ''
       const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
       const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
+      const abnormalSig = exitedAgentsOn && overlay.exitAbnormal ? `${overlay.exitedAt ?? ''}:${overlay.exitReason ?? ''}` : ''
+      if (abnormalSig && (sideCurrent || sideInSplit)) {
+        noteAbnormalLogExitSeen(e.key, abnormalSig)
+      }
+      const normalConvoExited = overlay.exited && !overlay.exitAbnormal
       const rec = reconcileAgentStatus({
         herdrStatus: r.status,
         herdrRawStatus: raw,
@@ -3708,8 +3737,12 @@ function buildAgentListRows(opts: {
         convoStatus: overlay.convoStatus,
         convoWaitingFor: overlay.convoWaitingFor,
         convoWorkingSince: overlay.convoWorkingSince,
-        convoExited: overlay.exited,
-        convoExitedAt: overlay.exitedAt,
+        convoExited: exitedAgentsOn ? overlay.exited : normalConvoExited,
+        convoExitedAt: exitedAgentsOn ? overlay.exitedAt : (normalConvoExited ? overlay.exitedAt : undefined),
+        convoExitAbnormal: exitedAgentsOn ? overlay.exitAbnormal : undefined,
+        herdrExited: exitedAgentsOn ? r.a.exited : undefined,
+        herdrExitAbnormal: exitedAgentsOn ? r.a.exit_abnormal : undefined,
+        abnormalExitSeen: exitedAgentsOn ? (sideCurrent || sideInSplit || (!!abnormalSig && isAbnormalLogExitSeen(e.key, abnormalSig))) : undefined,
         tmux: e.s.persistence === 'tmux',
       })
       const rawSt = rec.sideStatus
@@ -3773,8 +3806,11 @@ function buildAgentListRows(opts: {
         lostAt: r.lost ? r.lostAt : undefined,
         bg: bg,
         bgN: r.lost ? undefined : r.a.bg_n,
-        failed: failedOf(r, st),
-        exited: rec.exited || undefined,
+        failed: failedOf(r, st) || (exitedAgentsOn && st === 'done' && rec.exitAbnormal ? (overlay.exitReason || 'crash') : undefined),
+        exited: exitedAgentsOn ? (rec.exited || undefined) : undefined,
+        exitAbnormal: exitedAgentsOn ? (rec.exitAbnormal || undefined) : undefined,
+        exitCode: exitedAgentsOn ? r.a.exit_code : undefined,
+        exitSignal: exitedAgentsOn ? r.a.exit_signal : undefined,
         interrupted,
         model: r.lost ? undefined : r.a.model,
         glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
@@ -3922,6 +3958,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const kActive = keysActive ?? active
   const download = useDownload() // (a host file saved, and said so: picture.tsx)
   const { boot, me } = useSession()
+  const exitedAgentsOn = !!boot.exited_agents
   // (A task its side-list row hangs under it, tapped: for the conversation to open — UI item 8.)
   const taskAsked = useTaskAsked(cur.key)
   const [portsOpen, setPortsOpen] = useState(false)
@@ -4046,8 +4083,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     return convo.endedCmds
   }, [convo.status, convo.failing, convo.bind, convo.endedCmds, cur.pane])
   const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
-  const convoEndedExited = useMemo(() => isExitedTurn(convo.entries), [convo.entries])
-  const convoEndedExitedAt = useMemo(() => convoExitedAt(convo.entries), [convo.entries])
+  const convoExitInfo = useMemo(() => classifyConvoExit(convo.entries), [convo.entries])
+  const convoEndedExited = exitedAgentsOn ? convoExitInfo.exited : (convoExitInfo.exited && !convoExitInfo.abnormal)
+  const convoEndedExitedAt = convoEndedExited ? convoExitInfo.at : undefined
+  const convoEndedExitAbnormal = exitedAgentsOn ? convoExitInfo.abnormal : false
   const reconciled = useMemo(() => {
     if (!row) return null
     const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(row.a.status as AgentStatus) ? (row.a.status as AgentStatus) : 'unknown'
@@ -4068,9 +4107,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoWorkingSince,
       convoExited: convoEndedExited,
       convoExitedAt: convoEndedExitedAt,
+      convoExitAbnormal: exitedAgentsOn ? convoEndedExitAbnormal : undefined,
+      herdrExited: exitedAgentsOn ? row.a.exited : undefined,
+      herdrExitAbnormal: exitedAgentsOn ? row.a.exit_abnormal : undefined,
+      // When the backend owns the abnormal exit state (row.a.exited &&
+      // row.a.exit_abnormal), keep viewStatus = 'done' until POST .../seen
+      // actually transitions row.a.status to 'idle'; otherwise doneHere's
+      // agent?.status === 'done' guard never fires /seen and Error reappears
+      // on switching away.
+      abnormalExitSeen: exitedAgentsOn ? (!(row.a.exited && row.a.exit_abnormal) ? true : row.a.status === 'idle') : undefined,
       tmux: cur.s.persistence === 'tmux',
     })
-  }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt])
+  }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal, exitedAgentsOn])
   // What the bar says of it: reconciled from the shared summary row (both herdr
   // and watched tmux) and the live conversation; an unwatched legacy tmux pane
   // falls back to its process file / log.
@@ -4311,7 +4359,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       manuallyUnreadKeys.delete(k)
     }
   }, [cur.key])
-  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince }) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const exitedAbnormalDone = exitedAgentsOn && !!(row?.a.exited && row.a.exit_abnormal && row.a.status === 'done')
+  const seenConvoReady = exitedAbnormalDone || canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
@@ -7453,6 +7503,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
       onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
+      onInterrupt={!pi && canPress ? () => press('stop') : undefined}
+      interruptDisabled={sending || !!(said?.busy && said.bind === bindKey)}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}
@@ -7868,6 +7920,7 @@ function PhoneList({
     }
   }
   const pins = usePrefs().pinnedAgents
+  const exitedAgentsOn = !!useSession().boot?.exited_agents
   const keptConvoVer = useKeptConvoVersion()
   const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
@@ -7885,9 +7938,10 @@ function PhoneList({
         currentKey: null,
         onPick: (e) => onPickRef.current(e),
         menuOf: menuOfRef.current ? (e) => menuOfRef.current!(e) : undefined,
+        exitedAgentsOn,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, all, pins, keptConvoVer, wtCacheVer, lang],
+    [entries, all, pins, keptConvoVer, wtCacheVer, lang, exitedAgentsOn],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const waitingRows = useMemo(() => rows.filter((r) => isWaitingForUserRow(r)), [rows])

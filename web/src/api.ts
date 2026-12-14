@@ -46,6 +46,7 @@ export interface Bootstrap {
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
   personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
+  exited_agents?: boolean // experimental: retain exited agent rows (CORRAL_EXITED_AGENTS)
 }
 
 export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'
@@ -805,6 +806,11 @@ export interface HerdrAgent {
   bg_since?: number
   // Claude Code done or idle: the kind of the API error its turn ended on ("rate_limit", "server_error", …).
   failed?: string
+  // Exited process metadata (herdr / tmux remain-on-exit): normal exit vs abnormal (non-zero code / signal / crash).
+  exited?: boolean
+  exit_code?: number
+  exit_signal?: string
+  exit_abnormal?: boolean
   // Claude Code: the model its last turn read was answered by (once one has been read).
   model?: string
   // Commands it left running in the background (done or idle): how many, the first listed.

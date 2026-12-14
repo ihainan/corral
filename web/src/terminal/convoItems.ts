@@ -21,6 +21,8 @@ export type Item =
   // What the agent wrote between its steps: shown as it is, as its answer is.
   | { kind: 'text'; key: string; text: string; truncated?: boolean }
   | { kind: 'answer'; key: string; text: string; truncated?: boolean; ts?: string; span?: number; edits: Edits | null }
+  // Footer for a finished turn that had edits or duration without a trailing assistant text reply.
+  | { kind: 'turnFooter'; key: string; ts?: string; span?: number; edits: Edits | null }
   // What a rewind took back (the agent no longer has it): one line, in its place.
   | { kind: 'gone'; key: string; entries: ConvoEntry[] }
 
@@ -30,12 +32,15 @@ export interface Edits {
   files: FileEdits[]
   add: number
   del: number
-  more?: number // (files a command changed beyond those kept)
+  more?: number // (files a command/patch changed beyond those kept; line counts unknown)
+  uncounted?: number // (total files whose line counts are unavailable: `more` + deleted-without-lines)
 }
 export interface FileEdits {
   path: string
   add: number
   del: number
+  deleted?: boolean // file was deleted in this turn
+  uncounted?: boolean // deletion had no content in log so deleted lines could not be counted
   tools: ConvoTool[]
 }
 
@@ -218,10 +223,10 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
     }
     return noteItem(e)
   }
-  let turn: { from?: string; steps: Step[]; to?: string; key: string; bangRunning?: boolean } | null = null
+  let turn: { from?: string; steps: Step[]; to?: string; durationMs?: number; key: string; bangRunning?: boolean } | null = null
   const end = (last: boolean) => {
     if (!turn) return
-    const { steps, key, from, to, bangRunning } = turn
+    const { steps, key, from, to, durationMs, bangRunning } = turn
     turn = null
     const goesOn = last && live
     // (Thinking with nothing in it, as Claude Code mostly logs it, is not a
@@ -281,6 +286,13 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
     }
     // (How long it worked, where it did any work: thinking counts, shown or not.)
     const worked = steps.slice(0, tail).some((x) => !isNote(x) && x.kind !== 'text')
+    const computedSpan =
+      worked && durationMs && durationMs >= 1000
+        ? durationMs
+        : worked && from && to && ms(to) - ms(from) >= 1000
+          ? ms(to) - ms(from)
+          : undefined
+    const turnEdits = edits(work)
     if (answer.length)
       out.push({
         kind: 'answer',
@@ -290,8 +302,16 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
         ts: partTime.get(answer[answer.length - 1]),
         // (Under a second, nothing worth the words — and a history imported
         // all at once, its turns told as of that moment, says "0s" each.)
-        span: worked && from && to && ms(to) - ms(from) >= 1000 ? ms(to) - ms(from) : undefined,
-        edits: edits(work),
+        span: computedSpan,
+        edits: turnEdits,
+      })
+    else if (!goesOn && (turnEdits || computedSpan !== undefined))
+      out.push({
+        kind: 'turnFooter',
+        key: 'f' + key,
+        ts: to,
+        span: computedSpan,
+        edits: turnEdits,
       })
     for (const s of steps.slice(tail)) if (isNote(s)) out.push(makeNote(s))
   }
@@ -332,12 +352,13 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
       continue
     }
     if (!turn) turn = { key: 't' + e.seq, steps: [] } // (the log read begins mid-turn)
-    const tr: { steps: Step[]; to?: string } = turn
+    const tr = turn
     if (e.role !== 'assistant') {
       tr.steps.push(e) // (a note, or the summary of a compaction in the middle of the turn)
       continue
     }
     if (e.ts) tr.to = e.ts
+    if (e.duration_ms && e.duration_ms > 0) tr.durationMs = e.duration_ms
     e.parts.forEach((p, i) => {
       if (p.kind === 'image') return
       if (e.ts) partTime.set(p, e.ts)
@@ -440,6 +461,40 @@ export const isTaskCall = (s: Step) => !isNote(s) && !!s.tool && verbOf(s.tool.n
 
 export const isText = (s: Step) => !isNote(s) && s.kind === 'text'
 
+export function isDeleteWithoutLines(tl: ConvoTool): boolean {
+  return tl.title === 'delete' && !(tl.add ?? 0) && !(tl.del ?? 0) && !(tl.patch?.length)
+}
+
+export interface EditsBadgePresentation {
+  totalFiles: number
+  allDeletedUncounted: boolean
+  uncountedNote: string
+}
+
+export function describeEditsBadge(
+  ed: Edits,
+  tr: (key: I18nKey, vars?: Record<string, string | number>) => string = t,
+): EditsBadgePresentation {
+  const more = ed.more ?? 0
+  const uncounted = ed.uncounted ?? more
+  const totalFiles = ed.files.length + more
+  const allDeletedUncounted =
+    ed.add === 0 &&
+    ed.del === 0 &&
+    more === 0 &&
+    ed.files.length > 0 &&
+    ed.files.every((f) => !!f.deleted && !!f.uncounted)
+  let uncountedNote = ''
+  if (allDeletedUncounted) {
+    uncountedNote = tr('convo.editsAllUncounted')
+  } else if (more > 0 && uncounted === more) {
+    uncountedNote = tr(more === 1 ? 'convo.editsMoreUncounted1' : 'convo.editsMoreUncounted', { n: more })
+  } else if (uncounted > 0) {
+    uncountedNote = tr(uncounted === 1 ? 'convo.editsSomeUncounted1' : 'convo.editsSomeUncounted', { n: uncounted })
+  }
+  return { totalFiles, allDeletedUncounted, uncountedNote }
+}
+
 export function edits(steps: Step[]): Edits | null {
   const files = new Map<string, FileEdits>()
   let add = 0
@@ -450,13 +505,17 @@ export function edits(steps: Step[]): Edits | null {
     if (!f) files.set(path, (f = { path, add: 0, del: 0, tools: [] }))
     f.add += a
     f.del += d
+    if (tl.title === 'delete') f.deleted = true
+    if (isDeleteWithoutLines(tl)) f.uncounted = true
     f.tools.push(tl)
     add += a
     del += d
   }
   for (const s of steps) {
     const tl = !isNote(s) ? s.tool : undefined
-    if (!tl || tl.error) continue
+    // Only count successfully completed edits (unfinished/running, errored, or
+    // rejected writes/patches never modified disk and must not enter +/- totals).
+    if (!tl || !tl.done || tl.error || tl.rejected) continue
     // A command that changed files (its own patch for each) counts as an
     // edit does; its line stays a command's.
     if (tl.files?.length) {
@@ -466,9 +525,16 @@ export function edits(steps: Step[]): Edits | null {
       continue
     }
     if (category(tl.name) !== 'edit') continue
+    more += tl.more_files ?? 0
     put(tl.detail ?? '', tl.add ?? 0, tl.del ?? 0, tl)
   }
-  return files.size ? { files: [...files.values()], add, del, more } : null
+  if (!files.size) return null
+  const fileList = [...files.values()]
+  let uncounted = more
+  for (const f of fileList) {
+    if (f.uncounted) uncounted++
+  }
+  return { files: fileList, add, del, more, uncounted }
 }
 
 // A command's files, each as an edit of its own (the same ones each time,
@@ -481,7 +547,22 @@ function perFile(tl: ConvoTool): ConvoTool[] {
 }
 
 export const sameEdits = (a: Edits | null, b: Edits | null) =>
-  a === b || (!!a && !!b && a.add === b.add && a.del === b.del && a.more === b.more && a.files.length === b.files.length && a.files.every((f, i) => f.path === b.files[i].path && f.tools.length === b.files[i].tools.length && f.tools.every((t, j) => t === b.files[i].tools[j])))
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.add === b.add &&
+    a.del === b.del &&
+    a.more === b.more &&
+    a.uncounted === b.uncounted &&
+    a.files.length === b.files.length &&
+    a.files.every(
+      (f, i) =>
+        f.path === b.files[i].path &&
+        f.deleted === b.files[i].deleted &&
+        f.uncounted === b.files[i].uncounted &&
+        f.tools.length === b.files[i].tools.length &&
+        f.tools.every((t, j) => t === b.files[i].tools[j]),
+    ))
 
 export type Category = 'cmd' | 'read' | 'edit' | 'search' | 'web' | 'agent' | 'other'
 
@@ -574,4 +655,114 @@ export function verbOf(name: string): Verb | null {
 export const ms = (ts?: string) => {
   const v = ts ? Date.parse(ts) : NaN
   return isNaN(v) ? 0 : v
+}
+
+// Incremental prefix cache for `items(...)` on long conversations (hundreds of
+// turns): completed prefix turns whose entries did not change are reused in
+// O(1) without rescanning or recomputing per-turn edits/summaries.
+export interface ItemsCache {
+  compute: (entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }) => Item[]
+}
+
+const isTurnBoundaryEntry = (e: ConvoEntry): boolean =>
+  !e.gone && ((e.role === 'user' && !e.mid) || (e.role === 'note' && e.parts[0]?.event?.kind === 'scheduled'))
+
+export function createItemsCache(): ItemsCache {
+  let prevEntries: ConvoEntry[] = []
+  let prevItems: Item[] = []
+  let prevClaudeBang = false
+  // Maps entry index (at a top-level non-mid user turn boundary) -> item index in prevItems.
+  let turnEntryIdx: number[] = []
+  let turnItemIdx: number[] = []
+
+  const rebuildIndex = (entries: ConvoEntry[], list: Item[]) => {
+    const seqToItemIdx = new Map<number, number>()
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]
+      if (it.kind === 'user' && !it.e.mid) {
+        seqToItemIdx.set(it.e.seq, i)
+      }
+    }
+    turnEntryIdx = []
+    turnItemIdx = []
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]
+      if (e.role === 'user' && !e.mid && !e.gone) {
+        const itemIdx = seqToItemIdx.get(e.seq)
+        if (itemIdx !== undefined) {
+          turnEntryIdx.push(i)
+          turnItemIdx.push(itemIdx)
+        }
+      }
+    }
+  }
+
+  return {
+    compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
+      const claudeBang = !!opts?.claudeBang
+      if (prevEntries.length > 0 && claudeBang === prevClaudeBang && turnEntryIdx.length >= 2) {
+        // Find first index where entry reference or revision changed.
+        const minLen = Math.min(prevEntries.length, entriesIn.length)
+        let firstDiff = 0
+        while (
+          firstDiff < minLen &&
+          prevEntries[firstDiff] === entriesIn[firstDiff] &&
+          prevEntries[firstDiff].rev === entriesIn[firstDiff].rev
+        ) {
+          firstDiff++
+        }
+        // Keep a 1-turn safety margin before firstDiff so cross-entry pairing
+        // (goalOnce, commandsOnce, mergeNotes, gone runs) can never leak across the cut.
+        let safeIdx = -1
+        for (let t = turnEntryIdx.length - 1; t >= 0; t--) {
+          if (turnEntryIdx[t] < firstDiff && t > 0) {
+            // Back up one more turn if there is a previous entry boundary right before it
+            // (e.g. a /goal event note immediately preceding the user message).
+            const candidate = turnEntryIdx[t - 1]
+            if (candidate > 0 && isTurnBoundaryEntry(entriesIn[candidate])) {
+              safeIdx = t - 1
+              break
+            }
+          }
+        }
+        if (safeIdx >= 0) {
+          const cutEntry = turnEntryIdx[safeIdx]
+          const cutItem = turnItemIdx[safeIdx]
+          const prefixItems = prevItems.slice(0, cutItem)
+          const tailItems = items(entriesIn.slice(cutEntry), live, moving, opts)
+          const combined = prefixItems.concat(tailItems)
+          prevEntries = entriesIn
+          prevItems = combined
+          prevClaudeBang = claudeBang
+          // Update turn index only for the tail turns (O(tail) instead of O(N)!).
+          turnEntryIdx.length = safeIdx
+          turnItemIdx.length = safeIdx
+          const tailSeqToItem = new Map<number, number>()
+          for (let i = 0; i < tailItems.length; i++) {
+            const it = tailItems[i]
+            if (it.kind === 'user' && !it.e.mid) {
+              tailSeqToItem.set(it.e.seq, cutItem + i)
+            }
+          }
+          for (let i = cutEntry; i < entriesIn.length; i++) {
+            const e = entriesIn[i]
+            if (e.role === 'user' && !e.mid && !e.gone) {
+              const itemIdx = tailSeqToItem.get(e.seq)
+              if (itemIdx !== undefined) {
+                turnEntryIdx.push(i)
+                turnItemIdx.push(itemIdx)
+              }
+            }
+          }
+          return combined
+        }
+      }
+      const full = items(entriesIn, live, moving, opts)
+      prevEntries = entriesIn
+      prevItems = full
+      prevClaudeBang = claudeBang
+      rebuildIndex(entriesIn, full)
+      return full
+    },
+  }
 }

@@ -240,14 +240,14 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 		t.Fatalf("%%2 occupant not updated: %+v", tr.panes["%2"])
 	}
 
-	// 5. Pane %0 agent exits back to plain shell -> removed from summary and emits gone transition + reloc.
+	// 5. Pane %0 agent exits back to plain shell -> removed from summary (default CORRAL_EXITED_AGENTS=off) + gone transition.
 	t5 := t4.Add(5 * time.Second)
 	res6 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pNewClaude}), nil, t5.UnixMilli(), t5, nil)
-	if len(res6.summary.Workspaces) != 1 || res6.summary.Workspaces[0].ID != "@1" {
-		t.Fatalf("expected only @1 after %%0 exited, got %+v", res6.summary.Workspaces)
-	}
 	if len(res6.transitions) != 1 || res6.transitions[0].tr.Pane.ID != "%0" || res6.transitions[0].tr.To != herdr.StatusGone {
 		t.Fatalf("expected gone transition for %%0, got %+v", res6.transitions)
+	}
+	if len(res6.summary.Workspaces) != 1 || res6.summary.Workspaces[0].ID != "@1" {
+		t.Fatalf("expected only @1 after %%0 exited, got %+v", res6.summary.Workspaces)
 	}
 
 	// 6. Mark lost preserves last snapshot with Lost=true.

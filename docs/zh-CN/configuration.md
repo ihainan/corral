@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:6c60270a81f6 -->
+<!-- i18n-source: docs/configuration.md sha256:ab1ee717cd16 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -201,6 +201,26 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | —（内嵌 Web 界面） | 从磁盘上的指定目录而非内置构建产物提供 Web 界面，用于前端开发调试。 | 否 |
+
+## 试验性功能
+
+| 变量 | 默认值 | 说明 | 锁定管理界面 |
+|---|---|---|---|
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。试验性功能：在服务端内存中分类并保留已退出的智能体行（正常退出离开「等你处理」并标为**已退出**，异常退出留在「等你处理」并带**出错**标签直至查看）。**默认关闭**，因目前存在多处时序与状态同步边界问题，将另开一批重新设计；关闭时列表、已读/未读语义及 `pane_exited`/`pane_closed` 处理与未引入该功能前的基线完全一致，界面不显示任何相关新元素。 | 否 |
+
+### 开启 `CORRAL_EXITED_AGENTS=on` 时的已知问题
+
+以下 9 项问题在当前试验性实现中暂未修复，留作下一批重新设计的参考：
+
+1. `[P1]` **herdr 旧的已读请求可以消除新一轮异常退出**：`markExitSeen` 在校验轮次/会话前执行。
+2. `[P1]` **herdr 同一 pane 内的新 agent 会继承旧 agent 的退出状态**：`decorateExits` 比较 `TerminalID` 时 `summarize` 尚未填充该字段。
+3. `[P1]` **herdr 已经取得的明确异常退出信息会被覆盖**：无退出原因的 `pane_exited` 会覆盖快照中的 `exit_code`，且 pane 移除时未把快照中的 `exit_code` 复制进保留记录。
+4. `[P1]` **herdr 的旧快照可以清除刚收到的异常退出事件**：并发抵达的旧 `working` 快照会被当作新 agent 启动并清掉刚记录的异常退出。
+5. `[P2]` **移动仍在运行的 pane 会生成虚假的退出记录**（`herdr` 与 `tmux`）：跨 workspace 或 session 移动仍在运行的 pane 时，原位置会保留一条虚假的「已退出」行。
+6. `[P2]` **后续 shell 的退出码会被归到已经结束的 Codex**（`herdr`）：Codex 正常退出返回普通 shell 后，30 分钟内该 shell 执行 `exit 7` 会复用 `old.lastAgent` 归因给旧 Codex。
+7. `[P2]` **herdr 未采样到的异常退出记录可以无限积累**：在两次扫描之间以非零退出码退出的短生命周期 pane 缺少 `lastAgent` 且 `expiresAt=0`，无法展示也无法标记已读。
+8. `[P2]` **tmux 在写入已读状态期间移除 pane，会重新显示 Error**：SQLite 写入 `/seen` 期间 pane 从 `tracker.panes` 转入 `tracker.exited`，回锁后仅查 `tracker.panes` 导致标已读返回 `false`。
+9. `[P2]` **已移除的异常退出记录无法正常重新标为未读**：`herdr` 的 `applyExitSeen` 会把 `rounds.withSeen` 恢复的 `done` 强行改回 `idle`；`tmux` 的 `markUnread` 仅查 `tracker.panes` 而遗漏 `tracker.exited`。
 
 ## `corralctl` 命令行
 

@@ -8,6 +8,7 @@
 package convo
 
 import (
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -119,6 +120,9 @@ type Entry struct {
 	// entry becomes gone later than it came (with a new Rev), never back,
 	// but for OpenCode's /redo.
 	Gone bool `json:"gone,omitempty"`
+	// DurationMs records the turn duration in milliseconds when reported
+	// explicitly by the agent log (e.g. Claude Code's turn_duration row).
+	DurationMs int64 `json:"duration_ms,omitempty"`
 }
 
 // Queued is a message the person sent while the agent worked, which it has
@@ -394,8 +398,14 @@ type Noted struct {
 
 // Tool is one tool call and, once it has come back, its result.
 type Tool struct {
-	ID   string `json:"id,omitempty"`
-	Name string `json:"name"`
+	ID string `json:"id,omitempty"`
+	// CallGroup explicitly identifies per-file Tool entries split from the same
+	// multi-file invocation (e.g. a single apply_patch / FileChange call). Only
+	// tools sharing a non-empty CallGroup are deduplicated into one invocation
+	// in turn summaries; distinct calls whose IDs happen to contain "#N" or
+	// share an outer code-mode script ID keep CallGroup empty or distinct.
+	CallGroup string `json:"call_group,omitempty"`
+	Name      string `json:"name"`
 	// Title says what the call is for: Bash's description, a subagent's
 	// task; else empty.
 	Title string `json:"title,omitempty"`
@@ -429,6 +439,7 @@ type Tool struct {
 
 	Done        bool   `json:"done,omitempty"`
 	Error       bool   `json:"error,omitempty"`
+	Rejected    bool   `json:"rejected,omitempty"`
 	Result      string `json:"result,omitempty"`
 	ResultLines int    `json:"result_lines,omitempty"` // of the whole result, before it was cut
 	// Truncated: Result is the start of it; ResultTail, when there is one,
@@ -764,4 +775,105 @@ func (t *Tool) setResult(text string) {
 	if headLine && tailLine {
 		t.Omitted = strings.Count(text[head:from], "\n")
 	}
+}
+
+func cleanSlashPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if p == "" {
+		return ""
+	}
+	c := path.Clean(p)
+	if c == "." {
+		return ""
+	}
+	return strings.TrimPrefix(c, "./")
+}
+
+// canonicalRelPath normalizes p to a clean slash-separated path relative to
+// cwd when cwd is non-empty and p lies within cwd.
+func canonicalRelPath(p, cwd string) string {
+	cp := cleanSlashPath(p)
+	if cp == "" {
+		return ""
+	}
+	if cwd != "" {
+		cc := cleanSlashPath(cwd)
+		if cc != "" && cc != "/" {
+			if cp == cc {
+				return ""
+			}
+			if strings.HasPrefix(cp, cc+"/") {
+				return strings.TrimPrefix(cp, cc+"/")
+			}
+		}
+	}
+	return cp
+}
+
+// inferCommonRoot derives the single workspace root directory that maps rels
+// onto abss by exact relative-path equality, returning "" when ambiguous or
+// unmatched. Used only when a partial log lacks an explicit cwd row.
+func inferCommonRoot(rels, abss []string) string {
+	cleanRels := make([]string, 0, len(rels))
+	relSet := map[string]bool{}
+	for _, r := range rels {
+		cr := cleanSlashPath(r)
+		if cr != "" && !strings.HasPrefix(cr, "/") && !relSet[cr] {
+			relSet[cr] = true
+			cleanRels = append(cleanRels, cr)
+		}
+	}
+	cleanAbss := make([]string, 0, len(abss))
+	absSet := map[string]bool{}
+	for _, a := range abss {
+		ca := cleanSlashPath(a)
+		if strings.HasPrefix(ca, "/") && !absSet[ca] {
+			absSet[ca] = true
+			cleanAbss = append(cleanAbss, ca)
+		}
+	}
+	if len(cleanRels) == 0 || len(cleanAbss) == 0 {
+		return ""
+	}
+	candidates := map[string]bool{}
+	for _, a := range cleanAbss {
+		for _, r := range cleanRels {
+			if strings.HasSuffix(a, "/"+r) {
+				root := a[:len(a)-len(r)-1]
+				if root == "" {
+					root = "/"
+				}
+				candidates[root] = true
+			}
+		}
+	}
+	bestRoot := ""
+	bestMatches := 0
+	tie := false
+	for root := range candidates {
+		matches := 0
+		for _, r := range cleanRels {
+			joined := root + "/" + r
+			if root == "/" {
+				joined = "/" + r
+			}
+			if absSet[joined] {
+				matches++
+			}
+		}
+		if matches == 0 {
+			continue
+		}
+		if matches > bestMatches || (matches == bestMatches && (bestRoot == "" || len(root) < len(bestRoot))) {
+			bestRoot = root
+			bestMatches = matches
+			tie = false
+		} else if matches == bestMatches && len(root) == len(bestRoot) && root != bestRoot {
+			tie = true
+		}
+	}
+	if tie || bestMatches == 0 {
+		return ""
+	}
+	return bestRoot
 }

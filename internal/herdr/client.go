@@ -125,6 +125,13 @@ type Pane struct {
 	// list only, and not from every herdr: "", 0 where not said.)
 	TerminalID string `json:"terminal_id,omitempty"`
 	StateSeq   int64  `json:"state_change_seq,omitempty"`
+	// Exited / ExitCode / ExitSignal / ExitReason are populated when herdr
+	// reports that the pane's agent or process has exited (optional; omitted
+	// by older herdr versions).
+	Exited     bool   `json:"exited,omitempty"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	ExitSignal string `json:"exit_signal,omitempty"`
+	ExitReason string `json:"exit_reason,omitempty"`
 }
 
 // WorkCwd returns the foreground program's working directory when reported by

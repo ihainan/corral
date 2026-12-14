@@ -42,6 +42,7 @@ type Codex struct {
 	itemCmds   bool
 	orphans    map[string]codexOut
 	meta       Meta
+	cwd        string // session/turn working directory for canonical path matching
 	title      string // (its first message: Codex names no session)
 	working    bool
 	known      bool // (a row said whether it works)
@@ -126,6 +127,7 @@ type codexOut struct {
 	text   string
 	failed bool
 	images int
+	ran    bool     // true when output came from an executed command/script (not harness rejection)
 	goesOn bool     // (a command still running when its call came back)
 	going  []string // (processes a code-mode script left running: codeModeGoing)
 	at     string   // (when it came back: of an orphan, for leftGoing when its call is read)
@@ -802,6 +804,9 @@ func (c *Codex) line(b []byte) {
 	c.rowAt = r.Timestamp // (when what is told now was written: codex_bg.go)
 	switch r.Type {
 	case "session_meta":
+		if cpath := cleanSlashPath(p.Cwd); cpath != "" {
+			c.cwd = cpath
+		}
 		if p.Git != nil && p.Git.Branch != "" {
 			c.meta.Branch = clip(p.Git.Branch, maxMeta)
 		}
@@ -812,6 +817,9 @@ func (c *Codex) line(b []byte) {
 			c.meta.Forked = true
 		}
 	case "turn_context":
+		if cpath := cleanSlashPath(p.Cwd); cpath != "" {
+			c.cwd = cpath
+		}
 		c.settings(p.Model, p.ApprovalPolicy, p.ApprovalsReviewer, p.Effort)
 	case "compacted":
 		if t := strings.TrimSpace(p.Message); t != "" {
@@ -1162,35 +1170,62 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 	ts, more := changeTools(changes)
 	if was, ok := c.tools[id]; ok && len(was) > 0 {
 		at := was[0].at
+		root := c.cwd
+		if root == "" {
+			var wasPaths, chPaths []string
+			for _, x := range was {
+				wasPaths = append(wasPaths, x.Detail)
+			}
+			for _, t := range ts {
+				chPaths = append(chPaths, t.Detail)
+			}
+			root = inferCommonRoot(wasPaths, chPaths)
+		}
 		byPath := map[string]*Tool{}
 		for _, t := range was {
-			byPath[t.Detail] = t
+			key := canonicalRelPath(t.Detail, root)
+			if key != "" {
+				byPath[key] = t
+			}
 			if !t.waits { // (a question its script put: the person answers it)
 				t.Done, t.Error = true, t.Error || failed
 			}
 		}
 		for _, t := range ts {
-			if old := byPath[t.Detail]; old != nil {
+			key := canonicalRelPath(t.Detail, root)
+			if old := byPath[key]; old != nil {
 				if strings.Contains(t.Title, " → ") {
 					old.Title = t.Title
 				}
+				if old.Add == 0 && old.Del == 0 && (t.Add > 0 || t.Del > 0 || len(t.Patch) > 0) {
+					old.Patch, old.Add, old.Del, old.PatchCut = t.Patch, t.Add, t.Del, t.PatchCut
+				}
 				continue
 			}
-			for _, x := range was {
-				if strings.HasSuffix(t.Detail, "/"+x.Detail) && x.Detail != "" {
-					if strings.Contains(t.Title, " → ") {
-						x.Title = t.Title
-					}
-					t = nil
-					break
-				}
-			}
-			if t == nil || at == nil || len(at.Parts) >= maxParts {
+			if at == nil || len(at.Parts) >= maxParts {
 				continue
 			}
 			t.ID, t.Done, t.Error, t.at = id, true, failed, at
+			if was[0].CallGroup != "" {
+				t.CallGroup = was[0].CallGroup
+			} else if len(was) == 1 && (was[0].Name == "Edit" || was[0].Name == "Write") {
+				was[0].CallGroup = id
+				t.CallGroup = id
+			}
+			// If the original apply_patch truncated files into MoreFiles,
+			// appending one of those omitted files satisfies one slot so the
+			// combined file total never exceeds the actual patch size.
+			for _, w := range was {
+				if w.MoreFiles > 0 {
+					w.MoreFiles--
+					break
+				}
+			}
 			at.Parts = append(at.Parts, Part{Kind: KindTool, Tool: t})
 			c.tools[id] = append(c.tools[id], t)
+			if key != "" {
+				byPath[key] = t
+			}
 		}
 		c.touch(c.tools[id])
 		return
@@ -1202,6 +1237,9 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 	var parts []Part
 	for _, t := range ts {
 		t.ID, t.Done, t.Error = id, true, failed
+		if len(ts) > 1 {
+			t.CallGroup = id
+		}
 		parts = append(parts, Part{Kind: KindTool, Tool: t})
 	}
 	if more > 0 && len(ts) > 0 {
@@ -1227,7 +1265,13 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 	if len(it.Parsed) > 0 && it.Parsed[0].Cmd != "" {
 		cmd = it.Parsed[0].Cmd // (what it means to run, without the shell it runs it in)
 	}
-	failed := it.Status == "failed" || (it.ExitCode != nil && *it.ExitCode != 0)
+	statusDeclined := it.Status == "declined" || it.Status == "rejected"
+	nonZeroExit := it.ExitCode != nil && *it.ExitCode != 0
+	failed := it.Status == "failed" || statusDeclined || nonZeroExit
+	// Only treat structured declined/rejected status (or a failed harness call
+	// with no child process exit code) as user rejection; never scan stdout of
+	// an executed command (e.g. `cat fixture.txt` containing "rejected by the user").
+	rejected := statusDeclined || (it.Status == "failed" && it.ExitCode == nil && isCodexRejectedResult(it.Output))
 	out := it.Output
 	if it.ExitCode != nil && *it.ExitCode != 0 {
 		out = fmt.Sprintf("Exit code %d\n%s", *it.ExitCode, out)
@@ -1245,6 +1289,7 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 				continue
 			}
 			t.Done, t.Error = it.Status != "in_progress", failed
+			t.Rejected = t.Rejected || rejected
 			t.setResult(clean(out))
 			t.ResultLines = lineCount(out)
 		}
@@ -1269,6 +1314,7 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 		t.Detail, t.detailCut = detail, dcut
 	}
 	t.Done, t.Error = it.Status != "in_progress", failed
+	t.Rejected = t.Rejected || rejected
 	t.setResult(clean(out))
 	t.ResultLines = lineCount(out)
 	if _, ok := c.seen[id]; ok {
@@ -1481,6 +1527,20 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 		provisional := false
 		for _, t := range tools {
 			t.ID = id
+			if t.CallGroup != "" {
+				suffix := ":" + t.CallGroup
+				base := id
+				if base == "" {
+					base = clip(p.ID, maxID)
+				}
+				if base == "" {
+					base = "seq" + strconv.Itoa(c.seq+1)
+				}
+				if len(base)+len(suffix) > maxID && maxID > len(suffix) {
+					base = clip(base, maxID-len(suffix))
+				}
+				t.CallGroup = clip(base+suffix, maxID)
+			}
 			if t.fromCall && c.itemCmds {
 				// (Each of its things is told of on its own, once done: its
 				// commands shown meanwhile, while it is out, as running —
@@ -1554,7 +1614,7 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 			return
 		}
 		var out codexOut
-		out.text, out.failed, out.images = codexResult(p.Output)
+		out.text, out.failed, out.images, out.ran = codexResultInfo(p.Output)
 		out.goesOn, out.at = cmdGoesOn(p.Output), r.Timestamp
 		if p.Type == "custom_tool_call_output" {
 			out.going = codeModeGoing(p.Output)
@@ -1612,7 +1672,11 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			break
 		}
 	}
-	failed := out.failed || codexExit.MatchString(out.text)
+	// Never scan output of an executed command (out.ran == true) for rejection
+	// phrases: stdout text like `cat fixture.txt` printing "rejected by the user"
+	// is ordinary command output, not a user approval rejection.
+	rejected := !out.ran && isCodexRejectedResult(out.text)
+	failed := out.failed || rejected || codexExit.MatchString(out.text)
 	for i, t := range ts {
 		if t.waits && !failed {
 			continue // (taken, not answered: their next message answers it)
@@ -1624,6 +1688,7 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			t.Images = out.images
 		}
 		t.Error = t.Error || failed // (as told when done: what came back does not undo it)
+		t.Rejected = t.Rejected || rejected
 		// (A subagent sent off: its id, by which its own log is opened, and
 		// the name it goes by.)
 		if t.Name == "Agent" && !failed && t.AgentID == "" {
@@ -1655,6 +1720,22 @@ var (
 	codexExit   = regexp.MustCompile(`(?m)^Process exited with code [1-9]`)
 	codexHead   = regexp.MustCompile(`^Script (completed|failed)\nWall time [^\n]*\n(Output:\n)?`)
 )
+
+func isCodexRejectedResult(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		strings.Contains(low, "user denied") ||
+		strings.Contains(low, "user declined") ||
+		strings.Contains(low, "approval rejected") ||
+		strings.Contains(low, "exec command rejected") ||
+		strings.Contains(low, "patch rejected")
+}
 
 var (
 	patchStr   = regexp.MustCompile(`"\*\*\* Begin Patch(?:[^"\\]|\\.)*"`)
@@ -1709,6 +1790,11 @@ func codexTools(name, src string) []*Tool {
 	// (apply_patch called on its own: its input the patch.)
 	if name == "apply_patch" && strings.Contains(src, "*** Begin Patch") {
 		if out = patchTools(src); len(out) > 0 {
+			if len(out) > 1 {
+				for _, t := range out {
+					t.CallGroup = "patch#0"
+				}
+			}
 			return out
 		}
 	}
@@ -1729,13 +1815,27 @@ func codexTools(name, src string) []*Tool {
 	patches := 0
 	for _, m := range patchStr.FindAllStringIndex(src, -1) {
 		if patch, ok := jsUnquote(src[m[0]:m[1]]); ok && readable(m[0]) && patches < 8 {
-			out = append(out, patchTools(patch)...)
+			pts := patchTools(patch)
+			if len(pts) > 1 {
+				tag := "patch#" + strconv.Itoa(patches)
+				for _, t := range pts {
+					t.CallGroup = tag
+				}
+			}
+			out = append(out, pts...)
 			patches++
 		}
 	}
 	for _, m := range patchTmpl.FindAllStringIndex(src, -1) {
 		if patch, ok := jsTemplate(src[m[0]:m[1]]); ok && readable(m[0]) && patches < 8 {
-			out = append(out, patchTools(patch)...)
+			pts := patchTools(patch)
+			if len(pts) > 1 {
+				tag := "patch#" + strconv.Itoa(patches)
+				for _, t := range pts {
+					t.CallGroup = tag
+				}
+			}
+			out = append(out, pts...)
 			patches++
 		}
 	}

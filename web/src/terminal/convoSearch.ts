@@ -27,7 +27,7 @@ export const STEP = 64 * 1024
 export const MAX_HITS = 500
 const AROUND = 40
 
-export const itemKey = (it: Item) => (it.kind === 'work' || it.kind === 'answer' || it.kind === 'text' || it.kind === 'gone' ? it.key : 'e' + it.e.seq)
+export const itemKey = (it: Item) => (it.kind === 'work' || it.kind === 'answer' || it.kind === 'turnFooter' || it.kind === 'text' || it.kind === 'gone' ? it.key : 'e' + it.e.seq)
 
 const isEntry = (s: ConvoPart | ConvoEntry): s is ConvoEntry => 'seq' in s
 type Text = [Field, string, string?] // (field, text, the tool's id)
@@ -71,8 +71,9 @@ export function fieldsOf(it: Item): Text[] {
       return [['answer', it.text]]
     case 'work':
       return it.steps.flatMap((s) => (isEntry(s) ? s.parts.flatMap((p) => partTexts(p, s.role === 'summary' ? 'summary' : 'note')) : partTexts(s, 'tool')))
+    case 'turnFooter':
     case 'gone':
-      return [] // (taken back: not searched)
+      return [] // (footer/taken back: not searched)
   }
 }
 

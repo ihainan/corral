@@ -217,6 +217,12 @@ type liveSocket struct {
 	opens     bool // an open of a terminal: the gateway stopping cancels it
 }
 
+// exitedAgentsEnabled reports whether the experimental CORRAL_EXITED_AGENTS
+// feature flag is enabled. Defaults to false (behavior identical to 9344b4eb).
+func (s *Server) exitedAgentsEnabled() bool {
+	return s != nil && s.cfg != nil && s.cfg.ExitedAgents
+}
+
 type Deps struct {
 	Config   *config.Config
 	Store    *store.Store

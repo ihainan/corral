@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -374,7 +375,8 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 		t.Images = imgCount
 	}
 
-	failed := r.Status == "ERROR" || strings.TrimSpace(r.Error) != ""
+	rejected := isAgyRejectedResult(r.Status, r.Error, body)
+	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
 	resText := body
 	if failed && strings.TrimSpace(r.Error) != "" {
 		if resText == "" {
@@ -386,6 +388,7 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 
 	t.Done = true
 	t.Error = failed
+	t.Rejected = rejected
 	cleaned := clean(resText)
 	t.setResult(cleaned)
 	t.ResultLines = lineCount(cleaned)
@@ -688,42 +691,48 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 		}
 	case "Edit":
 		t.Detail = d(str("Path", "TargetFile", "file_path", "path"))
-		oldStr := str("Target", "TargetContent", "old_string")
-		newStr := str("Replacement", "ReplacementContent", "new_string")
-		t.Old = d(oldStr)
-		t.New = d(newStr)
-		if oldStr != "" || newStr != "" {
-			if oldStr == newStr {
-				t.Same = true
-			} else {
-				if oldStr != "" {
-					t.Del = lineCount(oldStr)
+		if editsRaw, ok := args["Edits"].([]any); ok && len(editsRaw) > 0 {
+			var chunks []agyEditChunk
+			for _, ed := range editsRaw {
+				if m, ok := ed.(map[string]any); ok {
+					o, _ := m["Target"].(string)
+					n, _ := m["Replacement"].(string)
+					chunks = append(chunks, agyEditChunk{old: o, new: n, startLine: agyIntArg(m, "StartLine", "start_line")})
 				}
-				if newStr != "" {
-					t.Add = lineCount(newStr)
+			}
+			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(chunks)
+			if t.Add == 0 && t.Del == 0 && len(chunks) > 0 {
+				t.Same = true
+			}
+		} else {
+			oldStr := str("Target", "TargetContent", "old_string")
+			newStr := str("Replacement", "ReplacementContent", "new_string")
+			if oldStr != "" || newStr != "" {
+				if oldStr == newStr {
+					t.Old = d(oldStr)
+					t.New = d(newStr)
+					t.Same = true
+				} else {
+					startLine := agyIntArg(args, "StartLine", "start_line")
+					t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks([]agyEditChunk{{old: oldStr, new: newStr, startLine: startLine}})
 				}
 			}
 		}
 	case "MultiEdit":
 		t.Detail = d(str("Path", "TargetFile", "file_path", "path"))
-		if chunks, ok := args["ReplacementChunks"].([]any); ok {
-			var olds, news []string
-			for _, ch := range chunks {
+		if chunksRaw, ok := args["ReplacementChunks"].([]any); ok {
+			var chunks []agyEditChunk
+			for _, ch := range chunksRaw {
 				if m, ok := ch.(map[string]any); ok {
 					o, _ := m["TargetContent"].(string)
 					n, _ := m["ReplacementContent"].(string)
-					olds = append(olds, o)
-					news = append(news, n)
-					if o != "" {
-						t.Del += lineCount(o)
-					}
-					if n != "" {
-						t.Add += lineCount(n)
-					}
+					chunks = append(chunks, agyEditChunk{old: o, new: n, startLine: agyIntArg(m, "StartLine", "start_line")})
 				}
 			}
-			t.Old = d(strings.Join(olds, "\n…\n"))
-			t.New = d(strings.Join(news, "\n…\n"))
+			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(chunks)
+			if t.Add == 0 && t.Del == 0 && len(chunks) > 0 {
+				t.Same = true
+			}
 		}
 	case "Grep":
 		q := str("Query", "pattern", "query")
@@ -775,6 +784,179 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 		}
 	}
 	return t
+}
+
+type agyEditChunk struct {
+	old       string
+	new       string
+	startLine int // 1-based original file line when supplied by the tool args; 0 when unknown
+}
+
+func agyIntArg(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		case int:
+			if v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+// agyEditHunks turns one or more replacement chunks into unified diff Hunks
+// whose added/removed line counts match replaced(old, new) exactly, keeping
+// unchanged prefix/suffix context lines as neutral context (' ') and
+// separating distinct chunks into separate Hunks without synthetic separators.
+// When StartLine is present (> 0), OldStart/NewStart are populated accurately;
+// when unknown (0), they remain 0 so the UI omits line numbers instead of
+// rendering synthetic 0s.
+func agyEditHunks(chunks []agyEditChunk) (hunks []Hunk, add, del int, short bool) {
+	split := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	}
+	// Sort numbered chunks by original file StartLine ascending before
+	// accumulating NewStart line offsets so out-of-order submissions (e.g. line
+	// 30 before line 10) compute accurate shifted NewStart line numbers and emit
+	// hunks in top-to-bottom file order. Unnumbered chunks (startLine == 0)
+	// retain their original order.
+	ordered := make([]agyEditChunk, len(chunks))
+	copy(ordered, chunks)
+	hasNumbered := false
+	for _, ch := range ordered {
+		if ch.startLine > 0 {
+			hasNumbered = true
+			break
+		}
+	}
+	if hasNumbered {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			ai, aj := ordered[i].startLine, ordered[j].startLine
+			if ai <= 0 && aj <= 0 {
+				return false
+			}
+			if ai <= 0 {
+				return false
+			}
+			if aj <= 0 {
+				return true
+			}
+			return ai < aj
+		})
+	}
+	size := 0
+	delta := 0
+	for _, ch := range ordered {
+		o, n := ch.old, ch.new
+		if o == n {
+			continue
+		}
+		a, b := split(o), split(n)
+		pre := 0
+		for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
+			pre++
+		}
+		suf := 0
+		for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
+			suf++
+		}
+		midA := a[pre : len(a)-suf]
+		midB := b[pre : len(b)-suf]
+		del += len(midA)
+		add += len(midB)
+
+		// Keep up to 3 lines of leading/trailing context as neutral (' ') lines.
+		preStart := 0
+		if pre > 3 {
+			preStart = pre - 3
+		}
+		h := Hunk{}
+		if ch.startLine > 0 {
+			h.OldStart = ch.startLine + preStart
+			ns := ch.startLine + delta + preStart
+			if ns < 1 {
+				ns = 1
+			}
+			h.NewStart = ns
+		}
+		delta += len(midB) - len(midA)
+		push := func(prefix byte, line string) {
+			l, c := cut(string(prefix)+clean(line), maxPatchLine)
+			if size+len(l) > maxPatch {
+				short = true
+				return
+			}
+			size += len(l)
+			h.Lines = append(h.Lines, l)
+			short = short || c
+		}
+		for _, l := range a[preStart:pre] {
+			push(' ', l)
+		}
+		for _, l := range midA {
+			push('-', l)
+		}
+		for _, l := range midB {
+			push('+', l)
+		}
+		sufEnd := suf
+		if sufEnd > 3 {
+			sufEnd = 3
+		}
+		for _, l := range a[len(a)-suf : len(a)-suf+sufEnd] {
+			push(' ', l)
+		}
+		if len(h.Lines) > 0 {
+			hunks = append(hunks, h)
+		}
+	}
+	return hunks, add, del, short
+}
+
+func isAgyRejectedResult(status, errText, body string) bool {
+	st := strings.ToUpper(strings.TrimSpace(status))
+	switch st {
+	case "REJECTED", "DENIED":
+		return true
+	}
+	// Never scan body of successful tool results (e.g. status "DONE" reading a
+	// file that happens to contain "not approved"). Only inspect structured
+	// error text, or body when status is explicitly ERROR with no error text.
+	errTrim := strings.TrimSpace(errText)
+	if st != "ERROR" && errTrim == "" {
+		return false
+	}
+	var candidates []string
+	if errTrim != "" {
+		candidates = append(candidates, errTrim)
+	} else if st == "ERROR" {
+		candidates = append(candidates, body)
+	}
+	for _, s := range candidates {
+		low := strings.ToLower(strings.TrimSpace(s))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "rejected by user") ||
+			strings.Contains(low, "rejected by the user") ||
+			strings.Contains(low, "user rejected") ||
+			strings.Contains(low, "user denied") ||
+			strings.Contains(low, "denied by user") ||
+			strings.Contains(low, "denied by the user") ||
+			strings.Contains(low, "permission denied") ||
+			strings.Contains(low, "user declined") ||
+			strings.Contains(low, "not approved") {
+			return true
+		}
+	}
+	return false
 }
 
 func agyParseAsks(args map[string]any) []Ask {

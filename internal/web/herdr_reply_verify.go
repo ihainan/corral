@@ -1548,13 +1548,6 @@ func isClaudeLikePromptScreen(rawScreen string) bool {
 	return w.kind == waitKindApprove || w.kind == waitKindQuestion || w.kind == waitKindPlan
 }
 
-// isBashScreenTool reports whether a parsed Claude permission header denotes
-// a Bash / shell command execution prompt.
-func isBashScreenTool(screenTool string) bool {
-	st := strings.ToLower(strings.TrimSpace(screenTool))
-	return strings.HasPrefix(st, "bash") || strings.HasPrefix(st, "shell command") || strings.HasPrefix(st, "run command") || st == "command"
-}
-
 // writeHerdrReplyRefusal writes a standardized bilingual 409 refusal response.
 func writeHerdrReplyRefusal(w http.ResponseWriter, ref *herdrReplyRefusal) {
 	extra := map[string]any{

@@ -397,7 +397,9 @@ func TestWaitAlertsTokens(t *testing.T) {
 }
 
 // A "needs you" alert's button presses its choice once, for its user, with
-// one of its keys, while its wait lasts and the screen is the alert's.
+// POST /api/alerts/answer is disabled: push notifications carry no quick-approve
+// buttons or answer tokens, and legacy/direct calls always return 410 alert_gone
+// without sending any keypresses to the pane.
 func TestAlertAnswer(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
@@ -407,79 +409,33 @@ func TestAlertAnswer(t *testing.T) {
 	digest, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
 	tag := waitTagPrefix(id) + "w1-p1"
-	alert := func(token string) {
-		w := h.srv.waitAlerts.begin(tag)
-		if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: token, keys: map[string]bool{"1": true, "2": true}, choices: map[string]string{"1": "Yes", "2": "No"}}, sent(true)) {
-			t.Fatal("alert not kept")
-		}
+	w := h.srv.waitAlerts.begin(tag)
+	if !h.srv.waitAlerts.send(&waitAlert{tag: tag, wait: w, user: me, session: id, pane: "w1:p1", digest: digest, token: "t1", keys: map[string]bool{"1": true, "2": true}, choices: map[string]string{"1": "Yes", "2": "No"}}, sent(true)) {
+		t.Fatal("alert not kept")
 	}
 	answer := func(c *client, token, key string) resp {
 		return c.do("POST", "/api/alerts/answer", map[string]any{"token": token, "key": key})
 	}
-
-	alert("t1")
 	bob := h.member(admin, "bob")
-	mustStatus(t, answer(bob, "t1", "1"), 410, "another user's token")
-	mustStatus(t, answer(admin, "t1", "3"), 410, "a key not on the alert")
-	mustStatus(t, answer(admin, "nope", "1"), 410, "unknown token")
-	mustStatus(t, answer(admin, "t1", "1"), 200, "answer")
-	if s := hd.typed(); len(s) != 1 || s[0]["keys"].([]any)[0] != "1" {
-		t.Fatalf("typed: %v", s)
+	for _, tc := range []struct {
+		name  string
+		c     *client
+		token string
+		key   string
+	}{
+		{"another user's token", bob, "t1", "1"},
+		{"owner valid token", admin, "t1", "1"},
+		{"unknown token", admin, "nope", "1"},
+		{"empty body", admin, "", ""},
+	} {
+		r := answer(tc.c, tc.token, tc.key)
+		mustStatus(t, r, 410, tc.name)
+		if r.code() != "alert_gone" {
+			t.Fatalf("%s: code = %q, want alert_gone", tc.name, r.code())
+		}
 	}
-	mustStatus(t, answer(admin, "t1", "1"), 410, "the token a second time")
-
-	// Another wait of the pane began: the earlier alert no longer answers.
-	alert("t2")
-	h.srv.waitAlerts.begin(tag)
-	mustStatus(t, answer(admin, "t2", "2"), 410, "an earlier wait's alert")
-
-	// The token taken, the wait ends and an identical one begins before the
-	// key is typed: nothing typed (checked right before typing).
-	hd.setScreen("Proceed again?\n❯ 1. Yes\n  2. No") // (a screen not answered moments ago)
-	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	alert("t5")
-	alertAnswerHook = func() { h.srv.waitAlerts.begin(tag) }
-	r := answer(admin, "t5", "1")
-	alertAnswerHook = nil
-	mustStatus(t, r, 410, "the wait changed while answering")
-	if len(hd.typed()) != 1 {
-		t.Fatal("typed into a later wait")
-	}
-
-	// The screen changed since the alert: nothing typed.
-	alert("t3")
-	hd.setScreen("Working…")
-	mustStatus(t, answer(admin, "t3", "2"), 409, "changed screen")
-	if len(hd.typed()) != 1 {
-		t.Fatal("typed into a changed screen")
-	}
-
-	// Alert token missing stored choice label (or mismatched choice label) must refuse fail-closed (Item 5).
-	hd.setScreen("Confirm this step?\n❯ 1. Yes\n  2. No")
-	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	wNoChoice := h.srv.waitAlerts.begin(tag)
-	h.srv.waitAlerts.send(&waitAlert{
-		tag: tag, wait: wNoChoice, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "t-no-choice", keys: map[string]bool{"1": true},
-	}, sent(true))
-	rNoChoice := answer(admin, "t-no-choice", "1")
-	mustStatus(t, rNoChoice, 409, "alert without choice label")
-	if rNoChoice.code() != "menu_unreadable" {
-		t.Fatalf("alert without choice code = %q, want menu_unreadable", rNoChoice.code())
-	}
-	wWrongChoice := h.srv.waitAlerts.begin(tag)
-	h.srv.waitAlerts.send(&waitAlert{
-		tag: tag, wait: wWrongChoice, user: me, session: id, pane: "w1:p1",
-		digest: digest, token: "t-wrong-choice", keys: map[string]bool{"1": true},
-		choices: map[string]string{"1": "No"},
-	}, sent(true))
-	rWrong := answer(admin, "t-wrong-choice", "1")
-	mustStatus(t, rWrong, 409, "alert with mismatched choice label")
-	if rWrong.code() != "menu_unreadable" {
-		t.Fatalf("alert with mismatched choice code = %q, want menu_unreadable", rWrong.code())
-	}
-	if len(hd.typed()) != 1 {
-		t.Fatalf("missing/mismatched alert choices must not send keys, got %v", hd.typed())
+	if s := hd.typed(); len(s) != 0 {
+		t.Fatalf("push quick-reply disabled must never type keys, got: %v", s)
 	}
 }
 
@@ -688,18 +644,20 @@ func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Demo"}}, Panes: []herdr.Pane{pane}}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
 
-	// 1. Wrapped complete label -> button carries full "Yes, run command".
+	// 1. Wrapped complete label -> push alert carries no quick-reply actions or token
+	// (tapping opens the in-app approval card, whose menu was verified above).
 	setScr(narrowAgy)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
-	if len(got) != 1 || len(got[0].Actions) != 2 {
-		t.Fatalf("wrapped agy alert actions = %+v", got)
+	if len(got) != 1 || len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("wrapped agy push alert must omit quick-reply actions/token, got %+v", got)
 	}
-	if got[0].Actions[0].Title != "Yes, run command" || got[0].Actions[1].Title != "No, cancel" {
-		t.Fatalf("wrapped agy button titles = %+v, want Yes, run command / No, cancel", got[0].Actions)
+	if !strings.Contains(got[0].Body, "pwd") {
+		t.Fatalf("wrapped agy push alert body = %q, want command context", got[0].Body)
 	}
 
-	// 2. Truncated label ending with ellipsis ("Yes, run…") -> button 1 MUST NOT be generated.
+	// 2. Truncated label ending with ellipsis ("Yes, run…") -> ResolveMenuDigitTarget
+	// still refuses incomplete option 1, and push alert omits quick-reply actions.
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
@@ -712,15 +670,13 @@ func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
 		"  2. No, cancel",
 		"esc to cancel",
 	}, "\n")
+	if _, err := convo.ResolveMenuDigitTarget("agy", truncatedAgy, []string{"1"}, "Yes, run command"); err == nil {
+		t.Fatalf("ResolveMenuDigitTarget should reject truncated option 1")
+	}
 	setScr(truncatedAgy)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got = waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
-	if len(got) != 1 {
-		t.Fatalf("truncated agy alert count = %d, want 1", len(got))
-	}
-	for _, act := range got[0].Actions {
-		if act.Action == "1" {
-			t.Fatalf("truncated option 1 MUST NOT generate a button, got %+v", got[0].Actions)
-		}
+	if len(got) != 1 || len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("truncated agy push alert must omit quick-reply actions/token, got %+v", got)
 	}
 }
