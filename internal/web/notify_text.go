@@ -1085,11 +1085,13 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	if len(q) == 0 {
 		sawDashed := false
 		maxAbove := waitAboveMax
-		for i := start - 1; i >= 0 && start-i <= maxAbove; i-- {
+		dialogFloor := convo.ActiveDialogFloor(lines, start)
+		for i := start - 1; i >= dialogFloor && start-i <= maxAbove; i-- {
 			indented := strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")
 			if strings.HasPrefix(lines[i], "● ") || strings.HasPrefix(lines[i], "⏺ ") ||
 				strings.HasPrefix(lines[i], "• ") || strings.HasPrefix(lines[i], "■ ") ||
 				strings.HasPrefix(lines[i], "❯ ") || strings.HasPrefix(lines[i], "› ") ||
+				strings.HasPrefix(lines[i], "> ") ||
 				strings.HasPrefix(lines[i], "⎿ ") {
 				break
 			}
@@ -1112,6 +1114,9 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 				i = st
 				continue
 			}
+			if len(q) > 0 && l != "" && !indented && (convo.IsAskKeyHintLine(l) || isHintOrStatus(agent, l)) {
+				break
+			}
 			if l == "" || askTabHeaderLine.MatchString(l) || askNewTabHeaderLine.MatchString(l) || convo.IsScrollHint(lines[i]) || (!indented && isHintOrStatus(agent, l)) {
 				continue
 			}
@@ -1119,6 +1124,25 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 				dashQIdx[k]++
 			}
 			q = append([]string{l}, q...)
+			if !indented && strings.HasPrefix(strings.ToLower(l), "requesting permission for") {
+				// Include at most a contiguous Reason/Safety check/Warning block directly above, then stop.
+				for r := i - 1; r >= dialogFloor && i-r <= 12; r-- {
+					rt := trimmed(r)
+					if rt == "" {
+						break
+					}
+					if strings.HasPrefix(strings.ToLower(rt), "reason:") ||
+						strings.HasPrefix(strings.ToLower(rt), "safety check:") ||
+						strings.HasPrefix(strings.ToLower(rt), "warning:") {
+						for k := range dashQIdx {
+							dashQIdx[k]++
+						}
+						q = append([]string{rt}, q...)
+						break
+					}
+				}
+				break
+			}
 		}
 		if hasUpScroll {
 			top = false

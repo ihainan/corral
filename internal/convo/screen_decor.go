@@ -308,7 +308,7 @@ func matchRulelessCodexDialogHeader(lines []string, i, menuTop, lim int) (int, b
 			strings.HasPrefix(lj, "› ") {
 			break
 		}
-		if isCodexMenuFooterLine(lj) || decorCursorMenuRowRe.MatchString(lj) {
+		if isCodexMenuFooterLine(lj) {
 			break
 		}
 		if codexBodyFieldRe.MatchString(strings.TrimSpace(stripBoxBorders(lj))) {
@@ -375,13 +375,34 @@ func ActiveDialogFloor(lines []string, menuTop int) int {
 			continue
 		}
 		if anchor, ok := matchRulelessCodexDialogHeader(lines, i, menuTop, lim); ok {
-			return anchor
+			return includeTopBorderAbove(lines, anchor, lim)
 		}
 		if !boundsIsIndented(l) {
 			clean := strings.TrimSpace(stripBoxBorders(l))
 			if decorRulelessAgyHeadRe.MatchString(clean) {
 				anchor := i
-				for r := i - 1; r >= lim && i-r <= 12; r-- {
+				// Antigravity prompts often draw "Requesting permission for:\n  <cmd>\nRun this command?".
+				// When i is the trailing "Run this command?" question, include its
+				// "Requesting permission for:" header directly above it without crossing
+				// an earlier dialog's footer, menu row, rule, or turn boundary.
+				if !strings.HasPrefix(strings.ToLower(clean), "requesting permission for") {
+					for r := i - 1; r >= lim && i-r <= 16; r-- {
+						rl := lines[r]
+						if (!boundsIsIndented(rl) && IsSolidRuleLine(rl)) || IsBoxTopLine(rl) ||
+							(decorTurnBoundaryRe.MatchString(rl) && !decorCursorMenuRowRe.MatchString(rl)) ||
+							decorCursorMenuRowRe.MatchString(rl) ||
+							strings.HasPrefix(strings.TrimSpace(rl), "> ") ||
+							menuKeyHintRe.MatchString(rl) || IsAskKeyHintLine(strings.TrimSpace(rl)) {
+							break
+						}
+						rt := strings.TrimSpace(stripBoxBorders(rl))
+						if !boundsIsIndented(rl) && strings.HasPrefix(strings.ToLower(rt), "requesting permission for") {
+							anchor = r
+							break
+						}
+					}
+				}
+				for r := anchor - 1; r >= lim && anchor-r <= 12; r-- {
 					rt := strings.TrimSpace(stripBoxBorders(lines[r]))
 					if rt == "" {
 						break
@@ -391,11 +412,24 @@ func ActiveDialogFloor(lines []string, menuTop int) int {
 						break
 					}
 				}
-				return anchor
+				return includeTopBorderAbove(lines, anchor, lim)
 			}
 		}
 	}
 	return 0
+}
+
+func includeTopBorderAbove(lines []string, anchor, lim int) int {
+	for r := anchor - 1; r >= lim && anchor-r <= 2; r-- {
+		if IsBlankLine(lines[r]) {
+			continue
+		}
+		if IsUnindentedSolidPureRule(lines[r]) || IsBoxTopLine(lines[r]) {
+			return r
+		}
+		break
+	}
+	return anchor
 }
 
 // HasEarlierCursorMenuInRange reports whether another cursor-marked numbered

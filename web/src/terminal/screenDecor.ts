@@ -310,7 +310,7 @@ function matchRulelessCodexDialogHeader(lines: string[], i: number, menuTop: num
     const lj = lines[j]
     if (!isIndented2(lj) && isSolidRuleLine(lj)) break
     if (/^(?:• |■ |● |⏺ |⎿ |❯ |› )/.test(lj)) break
-    if (isCodexMenuFooterLine(lj) || cursorMenuRowRe.test(lj)) break
+    if (isCodexMenuFooterLine(lj)) break
     if (codexBodyFieldRe.test(stripBoxSide(lj).trim())) return -1
   }
   let anchor = i
@@ -354,12 +354,33 @@ export function activeDialogFloor(lines: string[], menuTop: number): number {
       continue
     }
     const cxAnchor = matchRulelessCodexDialogHeader(lines, i, top, lim)
-    if (cxAnchor >= 0) return cxAnchor
+    if (cxAnchor >= 0) return includeTopBorderAbove(lines, cxAnchor, lim)
     if (!isIndented2(l)) {
       const clean = stripBoxSide(l).trim()
       if (rulelessAgyHeadRe.test(clean)) {
         let anchor = i
-        for (let r = i - 1; r >= lim && i - r <= 12; r--) {
+        if (!/^requesting permission for/i.test(clean)) {
+          for (let r = i - 1; r >= lim && i - r <= 16; r--) {
+            const rl = lines[r]
+            if (
+              (!isIndented2(rl) && isSolidRuleLine(rl)) ||
+              isBoxTopLine(rl) ||
+              turnBoundaryRe.test(rl) ||
+              cursorMenuRowRe.test(rl) ||
+              rl.trimStart().startsWith('> ') ||
+              isAskKeyHintLine(rl.trim()) ||
+              /\besc\s+to\s+cancel\b/i.test(rl)
+            ) {
+              break
+            }
+            const rt = stripBoxSide(rl).trim()
+            if (!isIndented2(rl) && /^requesting permission for/i.test(rt)) {
+              anchor = r
+              break
+            }
+          }
+        }
+        for (let r = anchor - 1; r >= lim && anchor - r <= 12; r--) {
           const rt = stripBoxSide(lines[r]).trim()
           if (!rt) break
           if (!isIndented2(lines[r]) && agyReasonRe.test(rt)) {
@@ -367,11 +388,20 @@ export function activeDialogFloor(lines: string[], menuTop: number): number {
             break
           }
         }
-        return anchor
+        return includeTopBorderAbove(lines, anchor, lim)
       }
     }
   }
   return 0
+}
+
+function includeTopBorderAbove(lines: string[], anchor: number, lim: number): number {
+  for (let r = anchor - 1; r >= lim && anchor - r <= 2; r--) {
+    if (isBlankLine(lines[r])) continue
+    if (isUnindentedSolidPureRule(lines[r]) || isBoxTopLine(lines[r])) return r
+    break
+  }
+  return anchor
 }
 
 // Reports whether another cursor-marked numbered menu block (e.g. a quoted

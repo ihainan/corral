@@ -199,12 +199,10 @@ func codexDedupStateHash(screen string, keys []string, text string) string {
 		}
 		stepKind = "nav:" + strconv.Itoa(curNum)
 	}
-	headerScope := screen
 	if ok {
-		headerScope = parsed.Subject
-	}
-	if m := codexQuestionHeaderRe.FindStringSubmatch(headerScope); m != nil {
-		return "codex-q:" + m[1] + "/" + m[2] + ":" + stepKind
+		if m := codexQuestionHeaderRe.FindStringSubmatch(parsed.Subject); m != nil {
+			return "codex-q:" + m[1] + "/" + m[2] + ":" + stepKind
+		}
 	}
 	return "codex:" + stepKind
 }

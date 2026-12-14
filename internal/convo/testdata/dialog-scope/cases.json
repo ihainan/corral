@@ -16,7 +16,7 @@
       "HISTORY_MARKER_2",
       "初始值设得偏大"
     ],
-    "screen": "❯ 1. HISTORY_MARKER_1 我觉得默认配额初始值设得偏大，是否应该调低一点。\n  2. HISTORY_MARKER_2 个人测试空间默认保留 30 天比较合适。\n\n  ⎿  5 skills available\n\n  Ran 6 shell commands (ctrl+o to expand)\n  ⎿  Invalid tool parameters\n\n──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Ask  默认配额   保留周期   Submit\n\n  │ 项目的默认存储上限应该设为多少？当前模板默认是 128GB，如果\n  │ 要把初始值调小并配合按需申请扩容，你更倾向于下面哪一个\n  │ 档位？\n\n❯ 1. 方案甲 — 初始每项目配额设为 16GB (Recommended)\n     适合大多数轻量研发与原型验证任务，需要更多空间时再提交配\n     额调整单。\n  2. 方案乙 — 初始每项目配额设为 32GB\n     比当前模板缩减四分之三，但比 16GB 留有更多本地构建缓存余\n     量。\n  3. 方案丙 — 初始每项目配额设为 64GB\n     折中减半方案，仍保留较大的临时数据存放空间。\n  4. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n"
+    "screen": "❯ 1. HISTORY_MARKER_1 我觉得默认配额初始值设得偏大，是否应该调低一点。\n  2. HISTORY_MARKER_2 个人测试空间默认保留 30 天比较合适。\n\n  ⎿  5 skills available\n\n  Ran 6 shell commands (ctrl+o to expand)\n  ⎿  Invalid tool parameters\n\n──────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Ask  默认配额   保留周期   Submit\n\n  │ 项目的默认存储上限应该设为多少？当前模板默认是 128GB，如果\n  │ 要把初始值调小并配合按需申请扩容，你更倾向于下面哪一个\n  │ 档位？\n\n❯ 1. 方案甲 — 初始每项目配额设为 16GB (Recommended)\n     适合大多数轻量研发与原型验证任务，需要更多空间时再提交配\n     额调整单。\n  2. 方案乙 — 初始每项目配额设为 32GB\n     比当前模板缩减四分之三，但比 16GB 留有更多本地构建缓存余\n     量。\n  3. 方案丙 — 初始每项目配额设为 64GB\n     折中减半方案，仍保留较大的临时数据存放空间。\n  4. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n"
   },
   {
     "name": "claude_ask_model_numbered_list_and_cursor",
@@ -67,6 +67,32 @@
       "OLD_ASK_BETA"
     ],
     "screen": "────────────────────────────────────────────────────────────────────────\n  Ask  Region   Submit\n\n  │ Which region should we deploy first?\n\n❯ 1. OLD_ASK_ALPHA\n  2. OLD_ASK_BETA\n  3. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n\n● Recorded your region choice. One more question before starting:\n\n────────────────────────────────────────────────────────────────────────\n  Ask  Telemetry   Submit\n\n  │ Should we enable Prometheus metrics?\n\n❯ 1. Enable metrics\n     Expose /metrics on localhost.\n  2. Skip metrics\n     Disable telemetry endpoints.\n  3. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n"
+  },
+  {
+    "name": "claude_ask_narrow_wrapped_option_starting_with_numbered_token",
+    "agent": "claude",
+    "claude_kind": "ask",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Default",
+      "Apply the policy in step",
+      "Type something else"
+    ],
+    "screen": "────────────────────────────────────────────────────────────────────────\n  Ask  Policy   Runtime   Submit\n\n  │ Which policy should apply?\n\n❯ 1. Default\n  2. Apply the policy in step\n     1. Keep snapshot copies\n  3. Type something else\n\n  Enter to select · Esc to cancel\n"
+  },
+  {
+    "name": "claude_ask_internal_prose_with_numbered_list_code_box_gutter_and_esc",
+    "agent": "claude",
+    "claude_kind": "ask",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Keep strict mode",
+      "Relax validation",
+      "Type something else"
+    ],
+    "screen": "────────────────────────────────────────────────────────────────────────\n  Ask  Parser   Submit\n\n  │ Should we keep strict parsing for blocks containing:\n  │ ┌──────────────────┐\n  │ │ 1. first check   │\n  │ │ 2. second check  │\n  │ └──────────────────┘\n  │ Note: prose may mention \"❯\" or \"›\" or \"Esc to cancel\".\n\n❯ 1. Keep strict mode\n     Handles indented items:\n     1. verify bounds\n     2. ignore \"Esc to cancel\" inside docs\n  2. Relax validation\n     Accept unframed output with │ separators.\n  3. Type something else\n\n  Enter to select · Esc to cancel\n"
   },
   {
     "name": "claude_perm_user_numbered_list",
@@ -134,6 +160,22 @@
     "screen": "────────────────────────────────────────────────────────────────────────\nBash command\n\n  echo OLD_PERM_CMD\n\nDo you want to proceed?\n❯ 1. OLD_PERM_OPT_A\n  2. OLD_PERM_OPT_B\n\nEsc to cancel · Tab to amend\n\n● Done with the first command.\n\n────────────────────────────────────────────────────────────────────────\nBash command\n\n  git status\n\nDo you want to proceed?\n  1. Yes\n❯ 2. No\n\nEsc to cancel · Tab to amend\n"
   },
   {
+    "name": "claude_perm_preview_with_col0_second_bash_header",
+    "agent": "claude",
+    "claude_kind": "perm",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Yes",
+      "No"
+    ],
+    "required_subject_substrings": [
+      "cat <<'EOF'",
+      "echo hello"
+    ],
+    "screen": "────────────────────────────────────────────────────────────────────────\nBash command\n\n  cat <<'EOF'\n────────────────\nBash command\n  echo hello\n  EOF\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+  },
+  {
     "name": "codex_exec_user_numbered_list",
     "agent": "codex",
     "expect_ok": true,
@@ -180,6 +222,28 @@
     "screen": "› Why did the log mention Question 1/3 and \"Do you want to proceed?\" and \"Esc to cancel\"?\n• CHAT_CODEX_PHRASE Because earlier output quoted \"Type something else\" and \"Would you like to run the following command?\".\n\n  Questions 2/2\n  Which branch should we target?\n\n  › 1. main (Recommended)\n    2. release\n    3. Type something else\n\n  tab to add notes | enter to submit answer\n"
   },
   {
+    "name": "codex_question_previous_question_header_in_summary",
+    "agent": "codex",
+    "codex_kind": "question",
+    "codex_q_index": 2,
+    "codex_q_total": 2,
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "West",
+      "East"
+    ],
+    "forbidden_substrings": [
+      "Questions 1/2",
+      "Chose dev."
+    ],
+    "required_subject_substrings": [
+      "Questions 2/2",
+      "Which region?"
+    ],
+    "screen": "• Summary:\n  Questions 1/2\n  Chose dev.\n\n  Questions 2/2\n  Which region?\n  › 1. West\n    2. East\n  tab to add notes | enter to submit answer\n"
+  },
+  {
     "name": "codex_exec_previous_answered_dialog",
     "agent": "codex",
     "expect_ok": true,
@@ -193,6 +257,39 @@
       "OLD_CODEX_OPT"
     ],
     "screen": "  Would you like to run the following command?\n\n  $ echo OLD_CODEX_CMD\n\n  › 1. OLD_CODEX_OPT_A\n    2. OLD_CODEX_OPT_B\n\n  Press enter to confirm or esc to cancel\n\n  Would you like to run the following command?\n\n  $ git diff --stat\n\n  › 1. Yes, proceed (y)\n    2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+  },
+  {
+    "name": "codex_exec_preview_with_cursor_and_questions_header",
+    "agent": "codex",
+    "codex_kind": "run",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ],
+    "required_subject_substrings": [
+      "Would you like to run the following command?",
+      "$ cat <<'EOF'",
+      "Questions 9/9"
+    ],
+    "screen": "  Would you like to run the following command?\n\n  $ cat <<'EOF'\n  › 1. Example\n  Questions 9/9\n  EOF\n\n  › 1. Yes, proceed (y)\n    2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+  },
+  {
+    "name": "codex_exec_internal_preview_with_box_numbered_list_and_esc",
+    "agent": "codex",
+    "codex_kind": "run",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "No, and tell Codex what to do differently (esc)"
+    ],
+    "required_subject_substrings": [
+      "Would you like to run the following command?",
+      "Esc to cancel"
+    ],
+    "screen": "  Would you like to run the following command?\n\n  $ cat <<'EOF'\n  ┌───────────────┐\n  │ 1. step one   │\n  │ 2. step two   │\n  └───────────────┘\n  note: Esc to cancel or press ›\n  EOF\n\n  › 1. Yes, proceed (y)\n    2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
   },
   {
     "name": "devin_exec_user_numbered_list",
@@ -257,9 +354,20 @@
     "screen": " ● Running command\n └ $ echo OLD_DEVIN_CMD\n❭ Allow       ← ◼◼◼◼ → Once     Exec(echo)\n  Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n ✓ echo OLD_DEVIN_CMD\n ● Running command\n └ $ pwd\n  Allow       ← ◼◼◼◼ → Once     Exec(pwd)\n❭ Bypass mode\n  Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n"
   },
   {
+    "name": "devin_exec_internal_body_with_numbered_list_cursor_pipe_and_esc",
+    "agent": "devin",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Allow",
+      "Bypass mode",
+      "Deny"
+    ],
+    "screen": " ● Running command\n │ $ printf '%s\\n' '❯ 1. first' '› 2. second' '│ Esc to cancel'\n └ ┌─── preview ───┐\n❭ Allow       ← ◼◼◼◼ → Once     Exec(printf)\n  Bypass mode\n  Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n"
+  },
+  {
     "name": "opencode_ansi_user_numbered_list",
     "agent": "opencode",
-    "go_only": true,
     "expect_ok": true,
     "selected": 0,
     "labels": [
@@ -276,7 +384,6 @@
   {
     "name": "opencode_ansi_model_numbered_list_and_cursor",
     "agent": "opencode",
-    "go_only": true,
     "expect_ok": true,
     "selected": 1,
     "labels": [
@@ -293,7 +400,6 @@
   {
     "name": "opencode_ansi_dialog_phrases_in_chat",
     "agent": "opencode",
-    "go_only": true,
     "expect_ok": true,
     "selected": 2,
     "labels": [
@@ -309,7 +415,6 @@
   {
     "name": "opencode_ansi_previous_answered_dialog",
     "agent": "opencode",
-    "go_only": true,
     "expect_ok": true,
     "selected": 0,
     "labels": [
@@ -321,6 +426,18 @@
       "OLD_OC_CMD"
     ],
     "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ echo OLD_OC_CMD\n  ┃\n  ┃   Allow once   Always allow   \u001b[7mReject\u001b[0m        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n\n● Skipped OLD_OC_CMD, now checking git status.\n  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ git status\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n"
+  },
+  {
+    "name": "opencode_ansi_internal_body_with_numbered_list_cursor_box_and_esc",
+    "agent": "opencode",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Allow once",
+      "Always allow",
+      "Reject"
+    ],
+    "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ cat <<'EOF'\n  ┃  ┌──────────────┐\n  ┃  │ ❯ 1. first   │\n  ┃  │ › 2. second  │\n  ┃  │ Esc to cancel│\n  ┃  └──────────────┘\n  ┃  EOF\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n"
   },
   {
     "name": "opencode_numbered_fallback_user_numbered_list",
@@ -384,6 +501,17 @@
     "screen": "› AGY_CHAT_PHRASE Do you want to proceed? Esc to cancel. Type something else. Run this command?\n● Understood, checking the workspace now.\n\n────────────────────────────────────────────────────────────────────────\n Run this command?\n   pwd\n\n › 1. Yes\n   2. No\n\n Esc to cancel\n"
   },
   {
+    "name": "agy_ruled_internal_command_with_numbered_list_box_pipe_and_esc",
+    "agent": "agy",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Yes",
+      "No"
+    ],
+    "screen": "────────────────────────────────────────────────────────────────────────\n Run this command?\n   cat <<'EOF'\n   ┌──────────────┐\n   │ 1. check     │\n   │ 2. verify    │\n   └──────────────┘\n   note: › Esc to cancel\n   EOF\n\n › 1. Yes\n   2. No\n\n Esc to cancel\n"
+  },
+  {
     "name": "agy_boxed_previous_answered_dialog",
     "agent": "agy",
     "expect_ok": true,
@@ -412,6 +540,13 @@
     "screen": "❯ 1. Fake Yes\n  2. Fake No\n● Done. Press Esc to cancel if you want to stop early.\n"
   },
   {
+    "name": "negative_claude_ask_followed_by_assistant_reply",
+    "agent": "claude",
+    "claude_kind": "ask",
+    "expect_ok": false,
+    "screen": "────────────────────────────────────────────────────────────────────────\n  Ask  Topic   Submit\n\n  │ Pick one?\n\n❯ 1. Alpha\n  2. Beta\n  3. Type something else\n\n  Enter to select · Esc to cancel\n● Done.\n"
+  },
+  {
     "name": "negative_claude_fake_menu_above_partial_ask_header",
     "agent": "claude",
     "claude_kind": "ask",
@@ -426,10 +561,23 @@
     "screen": "────────────────────────────────────────────────────────────────────────\n  Ask  Environment   Submit\n\n  │ Earlier the CLI showed:\n  │ ❯ 1. Quoted Alpha\n  │   2. Quoted Beta\n  ──── End of example ────\n  │ Which environment should we pick?\n\n❯ 1. Staging\n  2. Production\n  3. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n"
   },
   {
+    "name": "negative_claude_perm_quoted_cursor_menu_inside_command_body",
+    "agent": "claude",
+    "claude_kind": "perm",
+    "expect_ok": false,
+    "screen": "────────────────────────────────────────────────────────────────────────\nBash command\n\n  cat <<'EOF'\n  ❯ 1. Fake Alpha\n    2. Fake Beta\n  EOF\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+  },
+  {
     "name": "negative_codex_fake_menu_above_finished_turn",
     "agent": "codex",
     "expect_ok": false,
     "screen": "  Would you like to run the following command?\n\n  $ echo old\n\n  › 1. Yes, proceed (y)\n    2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n\n• Done. Press enter to confirm or esc to cancel if prompted again.\n"
+  },
+  {
+    "name": "negative_codex_internal_quoted_cursor_menu_must_fail_closed",
+    "agent": "codex",
+    "expect_ok": false,
+    "screen": "  Would you like to run the following command?\n\n  $ cat <<'EOF'\n  › 1. Quoted Alpha\n    2. Quoted Beta\n  EOF\n\n  › 1. Yes, proceed (y)\n    2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
   },
   {
     "name": "negative_devin_stale_approval_above_completed_output",
@@ -438,16 +586,45 @@
     "screen": " ● Running command\n └ $ echo stale\n❭ Allow       ← ◼◼◼◼ → Once     Exec(echo)\n  Bypass mode\n  Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n ✓ echo stale\n All done.\n"
   },
   {
+    "name": "negative_devin_single_output_line_after_old_footer",
+    "agent": "devin",
+    "expect_ok": false,
+    "screen": " ● Running command\n └ $ echo stale\n❭ Allow       ← ◼◼◼◼ → Once     Exec(echo)\n  Bypass mode\n  Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n ✓ echo stale\n"
+  },
+  {
+    "name": "negative_devin_internal_two_selected_cursors_must_fail_closed",
+    "agent": "devin",
+    "expect_ok": false,
+    "screen": " ● Running command\n └ $ echo ambig\n❭ Allow       ← ◼◼◼◼ → Once     Exec(echo)\n  Bypass mode\n❭ Deny\n↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n"
+  },
+  {
     "name": "negative_opencode_stale_bar_above_idle_input_box",
     "agent": "opencode",
-    "go_only": true,
     "expect_ok": false,
     "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ echo stale\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+  },
+  {
+    "name": "negative_opencode_incomplete_bottom_card_above_old_bar",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ echo old\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃  $ pwd\n"
+  },
+  {
+    "name": "negative_opencode_ansi_ambiguous_highlight_must_fail_closed",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ echo ambig\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   \u001b[7mAlways allow\u001b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n"
   },
   {
     "name": "negative_agy_fake_menu_above_unreadable_bottom_two_cursors",
     "agent": "agy",
     "expect_ok": false,
     "screen": "────────────────────────────────────────────────────────────────────────\n Run this command?\n   echo fake\n\n › 1. Fake Yes\n   2. Fake No\n\n Esc to cancel\n\n────────────────────────────────────────────────────────────────────────\n Run this command?\n   rm -rf /tmp/demo\n\n › 1. Real Yes\n › 2. Real No\n\n Esc to cancel\n"
+  },
+  {
+    "name": "negative_agy_internal_quoted_cursor_menu_must_fail_closed",
+    "agent": "agy",
+    "expect_ok": false,
+    "screen": "────────────────────────────────────────────────────────────────────────\n Run this command?\n   cat <<'EOF'\n   › 1. Quoted Yes\n     2. Quoted No\n   EOF\n\n › 1. Yes\n   2. No\n\n Esc to cancel\n"
   }
 ]

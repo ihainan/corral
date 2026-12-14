@@ -614,15 +614,40 @@ func countDevinFilledSquares(rawLine string) int {
 	return filled
 }
 
+var (
+	dvApprovalSegRe   = regexp.MustCompile(`^(?:↑/?↓ select|←/?→ (?:1-4 )?scope|e edit|(?:↵|enter) confirm|esc cancel)$`)
+	dvFooterSplitRe   = regexp.MustCompile(`\s*[·•]\s*`)
+	dvNonFooterLeadRe = regexp.MustCompile(`^[✓✗●│└✱❭❯›$]`)
+)
+
 func isDevinApprovalFooter(line string) bool {
 	l := strings.ToLower(strings.TrimSpace(line))
-	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
+	if l == "" {
 		return false
 	}
-	if strings.Contains(l, "fast mode") || strings.Contains(l, "reasoning effort") || strings.Contains(l, "pin") {
+	if strings.HasPrefix(l, "·") || strings.HasPrefix(l, "•") || strings.HasSuffix(l, "·") || strings.HasSuffix(l, "•") {
 		return false
 	}
-	return true
+	parts := dvFooterSplitRe.Split(l, -1)
+	if len(parts) < 3 {
+		return false
+	}
+	hasSelect, hasConfirm, hasCancel := false, false, false
+	for _, p := range parts {
+		seg := strings.Join(strings.Fields(p), " ")
+		if !dvApprovalSegRe.MatchString(seg) {
+			return false
+		}
+		switch {
+		case strings.HasSuffix(seg, "select"):
+			hasSelect = true
+		case strings.HasSuffix(seg, "confirm"):
+			hasConfirm = true
+		case seg == "esc cancel":
+			hasCancel = true
+		}
+	}
+	return hasSelect && hasConfirm && hasCancel
 }
 
 func isDevinApprovalChrome(s string) bool {
@@ -646,9 +671,9 @@ func findDevinApprovalFooter(lines []string) (footerStart int, footerText string
 		if isDevinApprovalFooter(cur) {
 			return i, cur, true
 		}
-		if i > 0 {
+		if i > 0 && !dvNonFooterLeadRe.MatchString(cur) {
 			prev := strings.TrimSpace(lines[i-1])
-			if prev != "" {
+			if prev != "" && !isDevinApprovalFooter(prev) {
 				joined := prev + " " + cur
 				if isDevinApprovalFooter(joined) {
 					return i - 1, joined, true

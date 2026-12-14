@@ -10,15 +10,18 @@ import (
 )
 
 type dialogScopeCase struct {
-	Name                string   `json:"name"`
-	Agent               string   `json:"agent"`
-	ClaudeKind          string   `json:"claude_kind"`
-	GoOnly              bool     `json:"go_only"`
-	ExpectOK            bool     `json:"expect_ok"`
-	Selected            int      `json:"selected"`
-	Labels              []string `json:"labels"`
-	ForbiddenSubstrings []string `json:"forbidden_substrings"`
-	Screen              string   `json:"screen"`
+	Name                      string   `json:"name"`
+	Agent                     string   `json:"agent"`
+	ClaudeKind                string   `json:"claude_kind"`
+	CodexKind                 string   `json:"codex_kind"`
+	CodexQIndex               int      `json:"codex_q_index"`
+	CodexQTotal               int      `json:"codex_q_total"`
+	ExpectOK                  bool     `json:"expect_ok"`
+	Selected                  int      `json:"selected"`
+	Labels                    []string `json:"labels"`
+	ForbiddenSubstrings       []string `json:"forbidden_substrings"`
+	RequiredSubjectSubstrings []string `json:"required_subject_substrings"`
+	Screen                    string   `json:"screen"`
 }
 
 func loadDialogScopeCases(t *testing.T) []dialogScopeCase {
@@ -91,6 +94,11 @@ func TestDialogScopeMatrixAllAgents(t *testing.T) {
 					}
 				}
 			}
+			for _, req := range tc.RequiredSubjectSubstrings {
+				if !strings.Contains(menu.Subject, req) {
+					t.Fatalf("ParseChoiceMenuFor(%q) Subject missing required %q: %q", tc.Agent, req, menu.Subject)
+				}
+			}
 
 			// Verify ResolveMenuEnterTarget resolves the selected option cleanly.
 			wantTarget := menu.Options[tc.Selected].Target
@@ -135,6 +143,11 @@ func TestDialogScopeMatrixAllAgents(t *testing.T) {
 				for _, bad := range tc.ForbiddenSubstrings {
 					if strings.Contains(sem.Subject, bad) || strings.Contains(sem.Question, bad) || strings.Contains(sem.ToolName, bad) {
 						t.Fatalf("semantic ToolName/Subject/Question leaked chat history %q: tool=%q subject=%q question=%q", bad, sem.ToolName, sem.Subject, sem.Question)
+					}
+				}
+				for _, req := range tc.RequiredSubjectSubstrings {
+					if !strings.Contains(sem.Subject, req) && !strings.Contains(sem.Question, req) {
+						t.Fatalf("semantic Subject/Question missing required %q: subject=%q question=%q", req, sem.Subject, sem.Question)
 					}
 				}
 				semTarget, err := ResolveSemanticEnterTarget(sem, []string{"enter"}, sem.Options[tc.Selected].Target)

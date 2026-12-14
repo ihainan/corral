@@ -30,11 +30,10 @@ const askScreenSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askS
 const { diagnoseAskScreen } = await import(transpileToUrl(askScreenSrc))
 
 const cases = JSON.parse(readFileSync(casesPath, 'utf8'))
-assert.ok(cases.length >= 25, `expected >= 25 dialog-scope cases, got ${cases.length}`)
+assert.ok(cases.length >= 45, `expected >= 45 shared dialog-scope cases, got ${cases.length}`)
 
 let checked = 0
 for (const tc of cases) {
-  if (tc.go_only) continue
   checked++
   const got = choices(tc.screen, tc.agent)
   if (!tc.expect_ok) {
@@ -87,9 +86,12 @@ for (const tc of cases) {
   if (tc.agent === 'claude' && tc.claude_kind === 'perm') {
     const pb = promptBlock(tc.screen)
     assert.ok(pb, `${tc.name}: promptBlock must parse Claude permission dialog`)
-    const pbText = `${pb.head}\n${pb.lines.join('\n')}\n${pb.question}`
+    const pbText = `${pb.head}\n${pb.lines.join('\n')}\n${pb.question ?? ''}`
     for (const bad of tc.forbidden_substrings ?? []) {
       assert.equal(pbText.includes(bad), false, `${tc.name}: promptBlock leaked chat history ${JSON.stringify(bad)}`)
+    }
+    for (const req of tc.required_subject_substrings ?? []) {
+      assert.equal(pbText.includes(req), true, `${tc.name}: promptBlock missing required ${JSON.stringify(req)}: ${pbText}`)
     }
   }
 
@@ -102,7 +104,7 @@ for (const tc of cases) {
     }
     assert.equal(asksQuestion(tc.screen), true, `${tc.name}: asksQuestion must be true`)
     const diag = diagnoseAskScreen(tc.screen)
-    assert.equal(diag.screen.kind, 'question', `${tc.name}: diagnoseAskScreen failed (${diag.reason})`)
+    assert.equal(diag.screen.kind, 'question', `${tc.name}: diagnoseAskScreen failed (${JSON.stringify(diag.reason)})`)
     assert.equal(diag.screen.options.length, tc.labels.length, `${tc.name}: askScreen option count mismatch`)
     assert.equal(diag.screen.options.findIndex((o) => o.cursor), tc.selected, `${tc.name}: askScreen selected index mismatch`)
     for (let i = 0; i < tc.labels.length; i++) {
@@ -116,9 +118,20 @@ for (const tc of cases) {
   if (tc.agent === 'codex') {
     const cx = codexAsk(tc.screen)
     assert.ok(cx, `${tc.name}: codexAsk must parse active bottom Codex dialog`)
+    if (tc.codex_kind) {
+      assert.equal(cx.kind, tc.codex_kind, `${tc.name}: codexAsk kind mismatch`)
+    }
+    if (tc.codex_q_index) {
+      assert.equal(cx.index, tc.codex_q_index, `${tc.name}: codexAsk question index mismatch`)
+      assert.equal(cx.total, tc.codex_q_total, `${tc.name}: codexAsk question total mismatch`)
+    }
     const serialized = JSON.stringify(cx)
     for (const bad of tc.forbidden_substrings ?? []) {
       assert.equal(serialized.includes(bad), false, `${tc.name}: codexAsk leaked chat history ${JSON.stringify(bad)}: ${serialized}`)
+    }
+    for (const req of tc.required_subject_substrings ?? []) {
+      if (tc.codex_kind === 'question' && /^Questions?\s+\d+\/\d+$/i.test(req)) continue
+      assert.equal(serialized.includes(req), true, `${tc.name}: codexAsk missing required ${JSON.stringify(req)}: ${serialized}`)
     }
   }
 

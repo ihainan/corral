@@ -730,7 +730,7 @@ func TestSemGateRejectsIntraLineSpaceChangeBeforeEnter(t *testing.T) {
 	}
 }
 
-func TestSemGateAllowsAskWithNumberedListInChatHistoryAndRejectsFakeMenu(t *testing.T) {
+func TestPaneSendSemanticDialogScopeChatHistoryAndFakeMenu(t *testing.T) {
 	// Production-structure regression (neutral text): multi-question tab bar,
 	// wrapped Chinese descriptions, and a numbered-list user message echoed with
 	// "❯ 1. ...\n  2. ..." in chat history above the dialog's horizontal rule.
@@ -853,5 +853,30 @@ func TestSemGateAllowsAskWithNumberedListInChatHistoryAndRejectsFakeMenu(t *test
 	})
 	if resFail.Exit != 21 || resFail.Reason != "menu_unreadable" || resFail.KeysSent != 0 {
 		t.Fatalf("unreadable bottom dialog with fake history menu = %+v, want exit=21 menu_unreadable keysSent=0", resFail)
+	}
+
+	// Item 3 safety test: a finished AskUserQuestion followed by "● Done." (with
+	// no input box yet) MUST be refused as menu_unreadable, never returning the
+	// old question to pane_send.
+	finishedAsk := screenSel1 + "\n● Done."
+	envFinished := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		return finishedAsk
+	})
+	resFinished := envFinished.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now().Add(2 * time.Second)),
+		Mode:       "herdr",
+		Socket:     envFinished.sock,
+		Pane:       "w1:p1",
+		PID:        envFinished.pid,
+		Start:      envFinished.start,
+		SID:        envFinished.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(sem1, "toolu_ask_scope_1", "1. 方案甲 — 初始每项目配额设为 16GB (Recommended)"),
+		LogPath:    envFinished.logPath,
+		PromptKind: string(sem1.Kind),
+	})
+	if resFinished.Exit != 21 || resFinished.Reason != "menu_unreadable" || resFinished.KeysSent != 0 {
+		t.Fatalf("finished ask followed by assistant reply = %+v, want exit=21 menu_unreadable keysSent=0", resFinished)
 	}
 }

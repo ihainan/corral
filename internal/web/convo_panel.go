@@ -497,14 +497,16 @@ END {
       end = k
       subcur = 0; ss = end
       if (issubmit(L[end])) { if (index(L[end], "\342\235\257") > 0) subcur = 1; ss = end - 1 }
-      oc = 0; lnum = 0; ccnt = 0; fopt = 0; maxopt = 0; o1 = ""; o2 = ""; bad = 0
+      oc = 0; lnum = 0; ccnt = 0; fopt = 0; maxopt = 0; bcol = -1; o1 = ""; o2 = ""; bad = 0
       lim = ss - 80; if (lim < 1) lim = 1
       for (i = ss; i >= lim; i--) {
         l = L[i]
         if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break
         if (isopt(l)) {
+          dcol = index(l, optnum(l) ".") - 1
+          if (!optcur(l) && bcol >= 0 && dcol >= bcol + 2) continue
           num = optnum(l)
-          if (oc == 0) { lnum = num; maxopt = i }
+          if (oc == 0) { lnum = num; maxopt = i; bcol = dcol }
           else if (num != lnum - 1) { bad = 1; break }
           else lnum = num
           oc++
@@ -558,7 +560,7 @@ END {
           for (j = fopt - 1; j >= tlim; j--) {
             l = L[j]
             if (isrule(l) || isboxtop(l) || isoverlinechrome(j, NR)) { hitrule = 1; break }
-            if (index(l, "\342\235\257") > 0) { acur = 1; break }
+            if (l ~ /^[ \t]*(\342\224\202[ \t]*)?\342\235\257[ \t]/) { acur = 1; break }
             if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
           if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2) {
