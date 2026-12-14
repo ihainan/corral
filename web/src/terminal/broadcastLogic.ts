@@ -62,6 +62,7 @@ export interface BroadcastTargetResult {
   title: string
   where?: string
   program?: string
+  mux?: 'herdr' | 'tmux'
   status: BroadcastDeliveryStatus
   reason?: string
 }

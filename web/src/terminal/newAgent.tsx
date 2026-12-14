@@ -4,11 +4,14 @@ import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { formatShortDate, t } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { ListboxSelect } from '../components/ListboxSelect'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
 import { paneName } from './agents'
+import { SessionOptionRow } from './muxIcons'
+import { sessionOptionLabel } from './sessionName'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import { WorktreePickerDialog } from './WorktreePickerDialog'
 import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
@@ -147,13 +150,6 @@ function matchSessionTokens(s: OldSession, q: string): boolean {
   if (!toks.length) return true
   const hay = `${s.kind} ${s.dir} ${s.title ?? ''} ${s.first ?? ''} ${s.id}`.toLowerCase()
   return toks.every((tok) => hay.includes(tok))
-}
-
-function sessionOptionLabel(s: SessionInfo): string {
-  if (s.display_name) return `${s.host_name} · ${s.display_name}`
-  const raw = s.mux_session ?? ''
-  const name = !raw || raw === 'default' ? t('newAgent.sessionDefault') : /^\d+$/.test(raw) ? t('newAgent.sessionNumbered', { n: raw }) : raw
-  return `${s.host_name} · ${s.persistence === 'tmux' ? 'tmux' : 'herdr'} ${name}`
 }
 
 export function NewAgentDialog({
@@ -1536,19 +1532,26 @@ export function NewAgentDialog({
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
               <div className="new-agent-session-static">
-                {sess.persistence === 'tmux' ? sess.host_name : sessionOptionLabel(sess)}
+                <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
               </div>
             </div>
           ) : (
-            <label className="field">
-              <span>{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <select
-                className="input"
+            <div className="field">
+              <span id="new-agent-session-label">{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+              <ListboxSelect
+                id="new-agent-session-select"
+                label={t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}
+                labelledBy="new-agent-session-label"
                 value={sess ? sid : ''}
-                aria-invalid={sessionGone || undefined}
-                onChange={(e) => {
+                placeholder={t('newAgent.selectSession')}
+                invalid={sessionGone}
+                options={herdrs.map((s) => ({
+                  value: s.id,
+                  text: sessionOptionLabel(s),
+                  render: <SessionOptionRow session={s} />,
+                }))}
+                onChange={(nextId) => {
                   asked.current++
-                  const nextId = e.target.value
                   const nextSess = herdrs.find((s) => s.id === nextId)
                   setSid(nextId)
                   setPool(null)
@@ -1562,24 +1565,13 @@ export function NewAgentDialog({
                     setWorktreeBranch('')
                   }
                 }}
-              >
-                {sessionGone && (
-                  <option value="" disabled>
-                    {t('newAgent.selectSession')}
-                  </option>
-                )}
-                {herdrs.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {sessionOptionLabel(s)}
-                  </option>
-                ))}
-              </select>
+              />
               {sessionGone && (
                 <p className="err new-agent-field-err" role="alert">
                   {t('newAgent.sessionGone')}
                 </p>
               )}
-            </label>
+            </div>
           )
         )}
         {parent && (

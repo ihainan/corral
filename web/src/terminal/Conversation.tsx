@@ -48,6 +48,7 @@ import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
+import { MuxBadge, MuxIcon } from './muxIcons'
 import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
@@ -6556,6 +6557,10 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       : []
     : buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch || searchExpanded
+  const hasMixedMux = useMemo(
+    () => rows.some((r) => r.mux === 'herdr') && rows.some((r) => r.mux === 'tmux'),
+    [rows],
+  )
   const showOrder = Math.max(rows.length, totalCount ?? 0) > 1
   const orderDisabled = rows.length <= 1
   const showSearchTrigger = !showBar && Math.max(rows.length, totalCount ?? 0) > 0
@@ -7039,7 +7044,9 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               <span className="convo-list-text">
                 <span className="convo-list-line">
                   <span className="convo-list-title mux-name">{r.title}</span>
-                  {r.mux === 'tmux' && <span className="convo-list-mux">tmux</span>}
+                  {(r.mux === 'tmux' || (r.mux === 'herdr' && hasMixedMux)) && (
+                    <MuxBadge kind={r.mux} size={12} className="convo-list-mux" />
+                  )}
                   {r.reconnecting && (
                     <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
                       {t('agents.reconnecting')}
@@ -7368,6 +7375,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               >
                 {g.kind === 'project' ? (
                   isCollapsed ? <Folder size={15} className="convo-list-gic" aria-hidden="true" /> : <FolderOpen size={15} className="convo-list-gic" aria-hidden="true" />
+                ) : g.mux ? (
+                  <MuxIcon kind={g.mux} size={15} className="convo-list-gic" />
                 ) : (
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
@@ -7580,7 +7589,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 )}
                 {(tipRow.sessionGroup || tipSince) && (
                   <div className="convo-row-tip-row">
-                    <Server size={12} aria-hidden="true" />
+                    {tipRow.mux ? <MuxIcon kind={tipRow.mux} size={13} /> : <Server size={12} aria-hidden="true" />}
                     <span className="convo-row-tip-val mux-name">{tipRow.sessionGroup || tipRow.program}</span>
                     {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
                   </div>

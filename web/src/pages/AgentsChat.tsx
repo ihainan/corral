@@ -96,7 +96,8 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { agentKey, sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/sessionName'
+import { MuxIcon } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
@@ -366,7 +367,8 @@ const whereOf = (e: Entry, hosts: number, title = '') => {
 // Its tab's name, where its workspace has more than one (one alone says nothing).
 const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : '')
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
-const sessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
+  sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
 // it runs in, before its program's name — several "claude" are not told
@@ -2250,6 +2252,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         title: row?.title ?? e.row?.a.agent ?? e.s.host_name,
         where: row?.where ?? '',
         program: row?.program ?? e.row?.a.agent ?? kept?.bind?.agent,
+        mux: sessionMuxKind(e.s),
         identity: broadcastIdentityFromBind(live?.bind ?? kept?.bind, fallbackIdentity),
         eligibility,
       }
@@ -3363,8 +3366,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <StatusBar>
           {cur && (
             <StatusItem mark={failed ? 'trouble' : 'on'} title={failed ? t('agents.failed') : undefined}>
-              {cur.s.host_name}
-              {cur.s.display_name ? ' · ' + cur.s.display_name : cur.s.persistence && cur.s.persistence !== 'none' ? ' · ' + cur.s.persistence : ''}
+              {sessionMuxKind(cur.s) && <MuxIcon kind={sessionMuxKind(cur.s)!} size={13} />}
+              <span>{sessionMuxKind(cur.s) ? sessionOptionLabel(cur.s) : cur.s.host_name}</span>
             </StatusItem>
           )}
           {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
@@ -3674,7 +3677,7 @@ function buildAgentListRows(opts: {
         ...rowLabel,
         now: waitNow,
         program: r.a.agent,
-        mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
+        mux: sessionMuxKind(e.s),
         status: st,
         liveStatus: st,
         lost: r.lost,
@@ -3743,7 +3746,7 @@ function buildAgentListRows(opts: {
       where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
-      mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
+      mux: sessionMuxKind(e.s),
       status: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
       liveStatus: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
       reconnecting: e.s.state === 'reconnecting' || undefined,

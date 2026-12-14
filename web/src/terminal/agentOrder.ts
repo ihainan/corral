@@ -1,5 +1,6 @@
 import type { MenuItem } from '../components/ui'
 import type { I18nKey } from '../i18n'
+import type { MuxKind } from './sessionName'
 
 // The agents page's list: its rows, their groups and their order (plain,
 // for the list, the switcher and Alt+Up/Down alike; tested on its own).
@@ -30,7 +31,7 @@ export interface ConvoListRow {
   where: string // its workspace or session (its host too, where there are several)
   now?: string // what it is about now, where known: waits to be allowed, the step under way, how its answer begins
   program?: string // the program in it, for its icon
-  mux?: 'tmux' // subtle badge distinguishing tmux pane rows from herdr rows
+  mux?: MuxKind // multiplexer type for session badge and group icons
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
   // Real-time status distinct from frozen placeAs.status so approval alerts
   // ("blocked") always surface immediately in the uncollapsible attention group.
@@ -228,6 +229,7 @@ export interface AgentGroup {
   labelKey?: I18nKey
   sub?: string
   kind: 'pinned' | 'todo' | 'working' | 'idle' | 'other' | 'project' | 'session'
+  mux?: MuxKind
   rows: ConvoListRow[]
   /** Count shown in the group header: own-status members for todo/working, top-level rows for other groups. */
   headerCount: number
@@ -1239,6 +1241,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         labelKey: b.labelKey,
         sub: b.sub,
         kind,
+        mux: kind === 'session' ? sorted.find((r) => r.mux)?.mux : undefined,
         rows: sorted,
         headerCount: groupHeaderCount({ kind, rows: sorted }, liveParentKeys),
         collapsible: true,

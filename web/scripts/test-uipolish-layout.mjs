@@ -18,6 +18,7 @@ const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('
 const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
 const onlyB3 = onlyArg === 'b3'
 const onlyR9 = onlyArg === 'r9'
+const onlyMux = onlyArg === 'mux'
 const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
@@ -1090,6 +1091,182 @@ window.__measureDirInput = function() {
   };
 };
 
+window.__measureMuxSessionPicker = function(lang, sheetMode) {
+  document.documentElement.lang = lang;
+  document.documentElement.classList.add('term-mode');
+  const isZh = lang === 'zh-CN';
+  const HERDR_SVG = '<svg class="mux-icon is-herdr session-opt-ic" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2.2"/><path d="M5.5 2v12"/><circle cx="3.5" cy="5.5" r="0.85" fill="currentColor" stroke="none"/><circle cx="3.5" cy="8.5" r="0.85" fill="currentColor" stroke="none"/><path d="M8 6.2L9.8 8 8 9.8"/><path d="M10.6 9.8h1.7"/></svg>';
+  const TMUX_SVG = '<svg class="mux-icon is-tmux session-opt-ic" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="1.8"/><path d="M1.5 11.2h13"/><rect x="2.1" y="11.6" width="11.8" height="1.8" rx="0.4" fill="currentColor" fill-opacity="0.28" stroke="none"/><path d="M8 2v9.2"/><path d="M8 6.6h6.5"/></svg>';
+  const HERDR_SM = HERDR_SVG.replace(/width="16" height="16"/, 'width="12" height="12"').replace('session-opt-ic', 'mux-badge-ic');
+  const TMUX_SM = TMUX_SVG.replace(/width="16" height="16"/, 'width="12" height="12"').replace('session-opt-ic', 'mux-badge-ic');
+  const HERDR_G = HERDR_SVG.replace(/width="16" height="16"/, 'width="15" height="15"').replace('session-opt-ic', 'convo-list-gic');
+  const TMUX_G = TMUX_SVG.replace(/width="16" height="16"/, 'width="15" height="15"').replace('session-opt-ic', 'convo-list-gic');
+  const CHECK_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+  const CARET_SVG = '<svg class="listbox-select-caret" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+
+  const rows = [
+    { host: 'Home Services', name: isZh ? '默认会话' : 'default session', mux: 'herdr', selected: false },
+    { host: '101', name: 'ZGCAI Services', mux: 'herdr', selected: true },
+    { host: '101', name: 'corral-ihainan-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
+    { host: 'gpu-node-alpha', name: 'training-pipeline-multi-gpu-tmux-session-long-identifier-9876543210', mux: 'tmux', selected: false, isLong: true },
+  ];
+  const optRowHtml = (r) =>
+    '<span class="session-opt" data-mux="' + r.mux + '">' +
+      (r.mux === 'herdr' ? HERDR_SVG : TMUX_SVG) +
+      '<span class="session-opt-main mux-name">' +
+        '<span class="session-opt-host">' + r.host + '</span>' +
+        '<span class="session-opt-sep" aria-hidden="true"> · </span>' +
+        '<span class="session-opt-name">' + r.name + '</span>' +
+      '</span>' +
+      '<span class="session-opt-kind">' + r.mux + '</span>' +
+    '</span>';
+  const optionsHtml = rows.map((r, i) =>
+    '<div id="mux-opt-' + i + '" role="option" aria-selected="' + (r.selected ? 'true' : 'false') + '" class="listbox-select-opt' + (sheetMode ? ' is-sheet' : '') + (r.selected ? ' is-selected is-active' : '') + '"' + (r.isLong ? ' data-long="1"' : '') + '>' +
+      '<span class="listbox-select-opt-body">' + optRowHtml(r) + '</span>' +
+      '<span class="listbox-select-opt-check" aria-hidden="true">' + (r.selected ? CHECK_SVG : '') + '</span>' +
+    '</div>'
+  ).join('');
+
+  const dialogTitle = isZh ? '新建智能体' : 'New agent';
+  const fieldLabel = isZh ? '在哪个会话里' : 'Start in session';
+  const cancelLabel = isZh ? '取消' : 'Cancel';
+
+  const sidePreview = !sheetMode
+    ? '<aside class="convo-side" style="position:fixed;top:16px;left:16px;width:270px;height:360px;border:1px solid var(--term-line);border-radius:var(--r-lg);padding:8px;">' +
+        '<div class="convo-list-group is-tree">' +
+          '<button type="button" class="convo-list-head is-tree">' +
+            HERDR_G +
+            '<span class="convo-list-gname mux-name">101 · ZGCAI Services · herdr</span>' +
+            '<span class="convo-list-gcount">1</span>' +
+          '</button>' +
+          '<div class="convo-list-tree">' +
+            '<button type="button" class="convo-list-row is-working">' +
+              '<span class="convo-list-text"><span class="convo-list-line">' +
+                '<span class="convo-list-title mux-name">corral-frontend-long-workspace-title</span>' +
+                '<span class="convo-list-mux" data-mux="herdr">' + HERDR_SM + '<span class="mux-badge-text">herdr</span></span>' +
+              '</span></span>' +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="convo-list-group is-tree">' +
+          '<button type="button" class="convo-list-head is-tree">' +
+            TMUX_G +
+            '<span class="convo-list-gname mux-name">gpu-node · work · tmux</span>' +
+            '<span class="convo-list-gcount">1</span>' +
+          '</button>' +
+          '<div class="convo-list-tree">' +
+            '<button type="button" class="convo-list-row is-idle">' +
+              '<span class="convo-list-text"><span class="convo-list-line">' +
+                '<span class="convo-list-title mux-name">train-model</span>' +
+                '<span class="convo-list-mux" data-mux="tmux">' + TMUX_SM + '<span class="mux-badge-text">tmux</span></span>' +
+              '</span></span>' +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</aside>'
+    : '';
+
+  document.body.innerHTML =
+    sidePreview +
+    '<div class="overlay" style="background:transparent;' + (sheetMode ? 'place-items:end stretch;padding:0;' : '') + '">' +
+      '<div class="dialog new-agent-dialog" style="width:min(540px,calc(100vw - 32px));padding:20px;">' +
+        '<h2>' + dialogTitle + '</h2>' +
+        '<div class="new-agent">' +
+          '<div class="field">' +
+            '<span id="mux-lbl">' + fieldLabel + '</span>' +
+            '<button type="button" id="mux-trigger" role="combobox" aria-haspopup="listbox" aria-expanded="true" aria-controls="mux-list" aria-activedescendant="mux-opt-1" aria-labelledby="mux-lbl" class="input listbox-select-trigger">' +
+              '<span class="listbox-select-val">' + optRowHtml(rows[1]) + '</span>' +
+              CARET_SVG +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    (sheetMode
+      ? '<div class="overlay sheet-mode" style="z-index:140;place-items:end stretch;padding:0;">' +
+          '<div class="dialog listbox-select-sheet" role="dialog" style="width:100%;max-width:none;border-radius:var(--r-xl) var(--r-xl) 0 0;padding:16px;">' +
+            '<div class="handle" aria-hidden="true"></div>' +
+            '<div class="sheet-heading">' + fieldLabel + '</div>' +
+            '<div id="mux-list" role="listbox" aria-label="' + fieldLabel + '" class="listbox-select-list is-sheet">' + optionsHtml + '</div>' +
+            '<button type="button" class="btn btn-block">' + cancelLabel + '</button>' +
+          '</div>' +
+        '</div>'
+      : '<div id="mux-list" role="listbox" aria-label="' + fieldLabel + '" class="listbox-select-pop">' + optionsHtml + '</div>');
+
+  const trigger = document.getElementById('mux-trigger');
+  const list = document.getElementById('mux-list');
+  if (!sheetMode) {
+    const tr = rect(trigger);
+    const maxW = Math.max(120, window.innerWidth - 16);
+    const w = Math.min(Math.max(tr.width, 180), maxW);
+    const left = Math.min(Math.max(8, tr.left), window.innerWidth - w - 8);
+    const top = tr.bottom + 6;
+    const maxH = Math.max(96, Math.min(320, window.innerHeight - top - 8));
+    list.style.top = Math.round(top) + 'px';
+    list.style.left = Math.round(left) + 'px';
+    list.style.width = Math.round(w) + 'px';
+    list.style.maxHeight = Math.round(maxH) + 'px';
+  }
+
+  const listR = rect(list);
+  const trR = rect(trigger);
+  const trIc = rect(trigger.querySelector('.session-opt-ic'));
+  const trMain = rect(trigger.querySelector('.session-opt-main'));
+  const trKind = rect(trigger.querySelector('.session-opt-kind'));
+
+  const optEls = [...list.querySelectorAll('[role="option"]')];
+  const optStats = optEls.map((el) => {
+    const r = rect(el);
+    const ic = rect(el.querySelector('.session-opt-ic'));
+    const mainEl = el.querySelector('.session-opt-main');
+    const mainR = rect(mainEl);
+    const kindR = rect(el.querySelector('.session-opt-kind'));
+    const cs = getComputedStyle(mainEl);
+    const icCy = ic.top + ic.height / 2;
+    const mainCy = mainR.top + mainR.height / 2;
+    const kindCy = kindR.top + kindR.height / 2;
+    return {
+      isLong: el.hasAttribute('data-long'),
+      height: Math.round(r.height),
+      overflowsListX: r.right > listR.right + 1 || r.left < listR.left - 1,
+      iconCenterDelta: Math.abs(icCy - mainCy),
+      kindCenterDelta: Math.abs(icCy - kindCy),
+      kindWidth: Math.round(kindR.width),
+      kindInsideRow: kindR.right <= r.right + 1 && kindR.left >= r.left - 1,
+      mainScrollW: mainEl.scrollWidth,
+      mainClientW: mainEl.clientWidth,
+      mainTextOverflow: cs.textOverflow,
+      mainOverflow: cs.overflow,
+    };
+  });
+
+  const sideBadges = [...document.querySelectorAll('.convo-list-mux')].map((b) => {
+    const ic = rect(b.querySelector('svg'));
+    const tx = rect(b.querySelector('.mux-badge-text'));
+    return Math.abs((ic.top + ic.height / 2) - (tx.top + tx.height / 2));
+  });
+  const groupHeads = [...document.querySelectorAll('.convo-list-head')].map((h) => {
+    const ic = rect(h.querySelector('.convo-list-gic'));
+    const tx = rect(h.querySelector('.convo-list-gname'));
+    return Math.abs((ic.top + ic.height / 2) - (tx.top + tx.height / 2));
+  });
+
+  return {
+    vw: window.innerWidth,
+    vh: window.innerHeight,
+    listRect: { top: listR.top, bottom: listR.bottom, left: listR.left, right: listR.right },
+    listInsideViewport: listR.left >= -1 && listR.right <= window.innerWidth + 1 && listR.top >= -1 && listR.bottom <= window.innerHeight + 1,
+    listOverflowX: list.scrollWidth > list.clientWidth + 1,
+    triggerIconCenterDelta: Math.abs((trIc.top + trIc.height / 2) - (trMain.top + trMain.height / 2)),
+    triggerKindCenterDelta: Math.abs((trIc.top + trIc.height / 2) - (trKind.top + trKind.height / 2)),
+    triggerKindVisible: trKind.width >= 24 && trKind.right <= trR.right + 1,
+    optCount: optStats.length,
+    optStats,
+    sideBadges,
+    groupHeads,
+  };
+};
+
 window.__measureEnHeads = function() {
   document.documentElement.lang = 'en';
   document.documentElement.classList.remove('term-mode');
@@ -1733,6 +1910,56 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     if (!onlyB3 && !onlyR9) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
+      const assertMuxPicker = async (width, height, touch, sheetMode) => {
+        await setViewport(width, height, touch)
+        for (const lang of ['zh-CN', 'en']) {
+          const m = await evalJson(`window.__measureMuxSessionPicker(${JSON.stringify(lang)}, ${JSON.stringify(sheetMode)})`)
+          const ctx = `[${theme} ${lang} ${width} mux-picker]`
+          assert.ok(m.optCount === 4, `${ctx} renders all 4 session options`)
+          assert.equal(m.listInsideViewport, true, `${ctx} dropdown list stays inside viewport (${JSON.stringify(m.listRect)} vs ${m.vw}x${m.vh})`)
+          assert.equal(m.listOverflowX, false, `${ctx} dropdown list has no horizontal scroll overflow`)
+          assert.ok(m.triggerIconCenterDelta <= 1.5, `${ctx} trigger icon and text vertically centered (delta=${m.triggerIconCenterDelta.toFixed(2)})`)
+          assert.ok(m.triggerKindCenterDelta <= 1.5, `${ctx} trigger icon and kind pill vertically centered (delta=${m.triggerKindCenterDelta.toFixed(2)})`)
+          assert.equal(m.triggerKindVisible, true, `${ctx} trigger mux type label stays visible`)
+          const heights = m.optStats.map((o) => o.height)
+          assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, `${ctx} long session names must not wrap/stretch option height (heights=${JSON.stringify(heights)})`)
+          for (const [idx, o] of m.optStats.entries()) {
+            assert.equal(o.overflowsListX, false, `${ctx} opt[${idx}] stays inside listbox width`)
+            assert.ok(o.iconCenterDelta <= 1.5, `${ctx} opt[${idx}] icon and text vertically centered (delta=${o.iconCenterDelta.toFixed(2)})`)
+            assert.ok(o.kindCenterDelta <= 1.5, `${ctx} opt[${idx}] icon and mux text vertically centered (delta=${o.kindCenterDelta.toFixed(2)})`)
+            assert.ok(o.kindWidth >= 24 && o.kindInsideRow, `${ctx} opt[${idx}] mux type text visible inside row (w=${o.kindWidth})`)
+            if (o.isLong) {
+              assert.equal(o.mainTextOverflow, 'ellipsis', `${ctx} opt[${idx}] long name uses text-overflow: ellipsis`)
+              assert.equal(o.mainOverflow, 'hidden', `${ctx} opt[${idx}] long name hides overflow`)
+              assert.ok(o.mainScrollW > o.mainClientW, `${ctx} opt[${idx}] long name actually truncates (${o.mainScrollW} > ${o.mainClientW})`)
+            }
+          }
+          for (const d of m.sideBadges) {
+            assert.ok(d <= 1.5, `${ctx} sidebar mux badge icon & text vertically centered (delta=${d.toFixed(2)})`)
+          }
+          for (const d of m.groupHeads) {
+            assert.ok(d <= 1.5, `${ctx} session group header icon & label vertically centered (delta=${d.toFixed(2)})`)
+          }
+          if (shotsDirArg) {
+            await new Promise((r) => setTimeout(r, 260))
+            mkdirSync(shotsDirArg, { recursive: true })
+            const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+            writeFileSync(join(shotsDirArg, `mux-${width}-${theme}-${lang}.png`), Buffer.from(data, 'base64'))
+          }
+        }
+      }
+
+      if (onlyMux) {
+        await assertMuxPicker(390, 844, true, true)
+        await assertMuxPicker(820, 1180, true, false)
+        await assertMuxPicker(1440, 900, false, false)
+        continue
+      }
+
+      await assertMuxPicker(390, 844, true, true)
+      await assertMuxPicker(820, 1180, true, false)
+      await assertMuxPicker(1440, 900, false, false)
+
       // --- Phone 390x844 (touch) ---
       await setViewport(390, 844, true)
       for (const lang of ['zh-CN', 'en']) {
@@ -1905,6 +2132,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assertConvoState(csSplit, `[${theme} ${lang} 1440-split convo-state new]`, 'new', false)
       }
     }
+
+    if (onlyMux) return
 
     // ------------------------------------------------------------------------
     // Part 2B: Live React app checks in headless Chromium (one warmed SPA page)

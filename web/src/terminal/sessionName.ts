@@ -1,6 +1,72 @@
 import type { SessionInfo } from '../api'
 import { t } from '../i18n'
 
+export type MuxKind = 'herdr' | 'tmux'
+
+export type SessionLabelInput = Pick<SessionInfo, 'host_name' | 'persistence' | 'mux_session' | 'display_name'> & {
+  title?: string
+}
+
+export interface SessionOptionParts {
+  mux?: MuxKind
+  host: string
+  name: string
+  fullText: string
+}
+
+// Which multiplexer runs the session, if any.
+export function sessionMuxKind(s: Pick<SessionInfo, 'persistence'> | null | undefined): MuxKind | undefined {
+  if (s?.persistence === 'herdr' || s?.persistence === 'tmux') return s.persistence
+  return undefined
+}
+
+// The session's own name without host or multiplexer prefix: Corral display
+// alias if set, else the remote mux session name (localized for default /
+// numeric names), else the plain-shell fallback.
+export function sessionShortName(s: Pick<SessionInfo, 'persistence' | 'mux_session' | 'display_name'>): string {
+  if (s.display_name) return s.display_name
+  const raw = (s.mux_session ?? '').trim()
+  if (s.persistence === 'herdr') {
+    if (!raw || raw === 'default') return t('newAgent.sessionDefault')
+    return /^\d+$/.test(raw) ? t('newAgent.sessionNumbered', { n: raw }) : raw
+  }
+  if (s.persistence === 'tmux') {
+    if (!raw) return t('newAgent.sessionDefault')
+    return /^\d+$/.test(raw) ? t('newAgent.sessionNumbered', { n: raw }) : raw
+  }
+  return t('tabs.shell')
+}
+
+// Structured parts + plain-text label for session pickers, group headers, and
+// tooltips. Always retains the multiplexer type ("herdr" / "tmux") even when
+// the session has a custom display_name.
+export function sessionOptionParts(
+  s: SessionLabelInput,
+  opts?: { hostOnly?: boolean },
+): SessionOptionParts {
+  const mux = sessionMuxKind(s)
+  const host = s.host_name
+  const name = opts?.hostOnly ? '' : sessionShortName(s)
+  const fullText = [host, name, mux].filter(Boolean).join(' · ')
+  return { mux, host, name, fullText }
+}
+
+export function sessionOptionLabel(s: SessionLabelInput, opts?: { hostOnly?: boolean }): string {
+  return sessionOptionParts(s, opts).fullText
+}
+
+// Label for a running session entry in HostChoices (OpenPicker), always keeping
+// the multiplexer type visible even when display_name is set.
+export function runningChoiceLabel(r: {
+  kind: 'shell' | 'tmux' | 'herdr'
+  name: string
+  display_name?: string
+}): string {
+  if (r.kind === 'shell') return r.display_name || t('picker.shell')
+  const name = r.display_name || (!r.name || r.name === 'default' ? t('picker.herdrDefault') : r.name)
+  return `${name} · ${r.kind}`
+}
+
 // Which session of its host a session is, as tabs and lists name it:
 // tmux's or herdr's own name; a plain shell is numbered among the host's
 // plain shells (of `all`) only when there are several.
