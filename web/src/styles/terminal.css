@@ -6062,10 +6062,23 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   gap: 6px;
   padding: 2px 0 6px;
   overflow-x: auto;
+  scroll-padding-inline: 28px;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
 }
 .convo-host-filters::-webkit-scrollbar { display: none; }
+.convo-host-filters.fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.convo-host-filters.fade-l {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+.convo-host-filters.fade-l.fade-r {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
 .convo-filter-group {
   flex: none;
   display: inline-flex;

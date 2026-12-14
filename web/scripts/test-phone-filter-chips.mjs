@@ -24,7 +24,7 @@ function loadTs(rel) {
 // 1. Unit tests: status filter chip visibility rule (consistent waiting & unseen)
 // ============================================================================
 const agentOrder = await loadTs('../src/terminal/agentOrder.ts')
-const { buildStatusFilterChips, buildHostFilterChips } = agentOrder
+const { buildStatusFilterChips, buildHostFilterChips, computeHorizontalFade } = agentOrder
 
 {
   // Neither waiting nor unseen when counts are 0 and unselected.
@@ -78,6 +78,14 @@ const { buildStatusFilterChips, buildHostFilterChips } = agentOrder
     { key: 's1:p2', title: 'B', where: 'h1', hostId: 1, hostName: '101', status: 'idle', current: false, onPick: () => {} },
   ]
   assert.deepEqual(buildHostFilterChips(singleHostRows), [])
+
+  // Horizontal scroll fade state logic.
+  assert.deepEqual(computeHorizontalFade(0, 300, 280), { left: false, right: false }, 'no fade when content fits')
+  assert.deepEqual(computeHorizontalFade(0, 300, 301), { left: false, right: false }, 'no fade within 1px subpixel tolerance')
+  assert.deepEqual(computeHorizontalFade(0, 300, 480), { left: false, right: true }, 'right fade only at scroll start')
+  assert.deepEqual(computeHorizontalFade(40, 300, 480), { left: true, right: true }, 'both fades when scrolled in middle')
+  assert.deepEqual(computeHorizontalFade(180, 300, 480), { left: true, right: false }, 'left fade only at scroll end')
+  assert.deepEqual(computeHorizontalFade(179.5, 300, 480), { left: true, right: false }, 'right fade clears within 1px of end')
 }
 
 // ============================================================================
@@ -96,15 +104,23 @@ const { buildStatusFilterChips, buildHostFilterChips } = agentOrder
   assert.doesNotMatch(chatSrc, /agents-phone-filters/, 'old separate phone filter row must be removed')
 
   // AgentList combines statusFilters and hostChips into one .convo-host-filters row with a separator only when both exist.
-  assert.match(convoSrc, /\{\(statusFilters \|\| hostChips\.length >= 2\) && \(\s*<div className="convo-host-filters">/)
-  assert.match(convoSrc, /\{statusFilters && hostChips\.length >= 2 && \(\s*<span className="convo-filter-sep" aria-hidden="true" \/>\s*\)\}/)
+  assert.match(convoSrc, /className=\{'convo-host-filters' \+ filterFade\}/)
+  assert.match(convoSrc, /computeHorizontalFade\(el\.scrollLeft,\s*el\.clientWidth,\s*el\.scrollWidth\)/)
+  assert.match(convoSrc, /el\.addEventListener\('scroll',\s*update,\s*\{\s*passive:\s*true\s*\}\)/)
+  assert.match(convoSrc, /new ResizeObserver\(update\)/)
+  assert.match(convoSrc, /chip\.scrollIntoView\(\{\s*inline:\s*'nearest',\s*block:\s*'nearest'\s*\}\)/)
+  assert.match(convoSrc, /\{hasStatusFilters && hasHostFilters && \(\s*<span className="convo-filter-sep" aria-hidden="true" \/>\s*\)\}/)
   // "All" host chip only resets hostFilter (independent status x host semantics preserved).
   assert.match(convoSrc, /onClick=\{\(\) => setHostFilter\(null\)\}/)
 
-  // Dead CSS classes removed, unified pill class keeps tabular-nums.
+  // Dead CSS classes removed, unified pill class keeps tabular-nums, and fade masks + scroll-padding are defined.
   assert.doesNotMatch(termCss, /\.agents-phone-mine\b/)
   assert.doesNotMatch(termCss, /\.agents-phone-filters\b/)
   assert.match(termCss, /\.convo-host-chip\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/)
+  assert.match(termCss, /\.convo-host-filters\s*\{[^}]*scroll-padding-inline:\s*28px;/)
+  assert.match(termCss, /\.convo-host-filters\.fade-r\s*\{[^}]*mask-image:\s*linear-gradient\(/)
+  assert.match(termCss, /\.convo-host-filters\.fade-l\s*\{[^}]*mask-image:\s*linear-gradient\(/)
+  assert.match(termCss, /\.convo-host-filters\.fade-l\.fade-r\s*\{[^}]*mask-image:\s*linear-gradient\(/)
 
   // Bilingual aria-label for status filter group.
   assert.match(i18nSrc, /'agents\.statusFilter\.label':\s*'按状态筛选'/)
@@ -381,6 +397,79 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     };
   }
 
+  function applyFade(el) {
+    const overflows = el.scrollWidth > el.clientWidth + 1;
+    const l = overflows && el.scrollLeft > 1;
+    const r = overflows && el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    el.classList.toggle('fade-l', l);
+    el.classList.toggle('fade-r', r);
+  }
+  function maskOf(el) {
+    const cs = getComputedStyle(el);
+    return cs.maskImage || cs.webkitMaskImage || 'none';
+  }
+  stripEl.addEventListener('scroll', () => applyFade(stripEl), { passive: true });
+  stripEl.addEventListener('focusin', (ev) => {
+    const chip = ev.target && ev.target.closest ? ev.target.closest('.convo-host-chip') : null;
+    if (chip && typeof chip.scrollIntoView === 'function') {
+      chip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    }
+  });
+  applyFade(stripEl);
+
+  const initialFade = {
+    fadeL: stripEl.classList.contains('fade-l'),
+    fadeR: stripEl.classList.contains('fade-r'),
+    mask: maskOf(stripEl),
+  };
+
+  let midFade = null;
+  let endFade = null;
+  let focusScrolledIntoView = null;
+  const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
+  if (maxScroll > 4) {
+    stripEl.scrollLeft = Math.round(maxScroll / 2);
+    applyFade(stripEl);
+    midFade = {
+      fadeL: stripEl.classList.contains('fade-l'),
+      fadeR: stripEl.classList.contains('fade-r'),
+      mask: maskOf(stripEl),
+    };
+    stripEl.scrollLeft = maxScroll;
+    applyFade(stripEl);
+    endFade = {
+      fadeL: stripEl.classList.contains('fade-l'),
+      fadeR: stripEl.classList.contains('fade-r'),
+      mask: maskOf(stripEl),
+    };
+    // Reset to start and verify focusing the rightmost chip scrolls it into view.
+    stripEl.scrollLeft = 0;
+    applyFade(stripEl);
+    const lastChip = chips[chips.length - 1];
+    lastChip.focus();
+    applyFade(stripEl);
+    const lr = lastChip.getBoundingClientRect();
+    const sr = stripEl.getBoundingClientRect();
+    focusScrolledIntoView = lr.right <= sr.right + 1 && lr.left >= sr.left - 1 && stripEl.scrollLeft > 0;
+    lastChip.blur();
+    stripEl.scrollLeft = 0;
+    applyFade(stripEl);
+  }
+
+  window.__setFilterScroll = function(pos) {
+    const el = document.querySelector('.convo-host-filters');
+    if (!el) return null;
+    const max = Math.max(0, el.scrollWidth - el.clientWidth);
+    el.scrollLeft = pos === 'end' ? max : pos === 'mid' ? Math.round(max / 2) : Number(pos) || 0;
+    applyFade(el);
+    return {
+      scrollLeft: el.scrollLeft,
+      fadeL: el.classList.contains('fade-l'),
+      fadeR: el.classList.contains('fade-r'),
+      mask: maskOf(el),
+    };
+  };
+
   const stripRect = rect(stripEl);
   const chipRects = chips.map((c) => rect(c));
   const hitRects = chips.map((c) => chipHitRect(c, stripEl));
@@ -426,6 +515,10 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     stripScrollW: stripEl.scrollWidth,
     stripClientW: stripEl.clientWidth,
     stripHeight: Math.round(stripRect.height),
+    initialFade,
+    midFade,
+    endFade,
+    focusScrolledIntoView,
     overlapsToolbar: stripRect.top < tbRect.bottom - 0.5,
     overlapsGroups: stripRect.bottom > groupsRect.top + 0.5,
     minHitW: Number(Math.min(...hitRects.map((h) => h.width)).toFixed(1)),
@@ -589,6 +682,21 @@ window.__renderUnified = function(mode, theme, lang, variant) {
             assert.equal(m.sepHeight, 16, `[${ctx}] separator height must be 16px`)
             assert.ok(m.stripScrollW > m.stripClientW, `[${ctx}] overflow chips must scroll horizontally`)
           }
+          if (m.stripScrollW > m.stripClientW + 1) {
+            assert.equal(m.initialFade.fadeL, false, `[${ctx}] overflow start must not have left fade`)
+            assert.equal(m.initialFade.fadeR, true, `[${ctx}] overflow start must have right fade`)
+            assert.ok(m.initialFade.mask.includes('linear-gradient'), `[${ctx}] overflow start must apply mask-image`)
+            assert.equal(m.midFade.fadeL, true, `[${ctx}] mid-scroll must have left fade`)
+            assert.equal(m.midFade.fadeR, true, `[${ctx}] mid-scroll must have right fade`)
+            assert.ok(m.midFade.mask.includes('linear-gradient'), `[${ctx}] mid-scroll must apply both-edge mask-image`)
+            assert.equal(m.endFade.fadeL, true, `[${ctx}] right-end scroll must keep left fade`)
+            assert.equal(m.endFade.fadeR, false, `[${ctx}] right-end scroll must clear right fade`)
+            assert.equal(m.focusScrolledIntoView, true, `[${ctx}] focusing occluded chip must scroll it into view`)
+          } else {
+            assert.equal(m.initialFade.fadeL, false, `[${ctx}] non-overflow must not have left fade`)
+            assert.equal(m.initialFade.fadeR, false, `[${ctx}] non-overflow must not have right fade`)
+            assert.equal(m.initialFade.mask, 'none', `[${ctx}] non-overflow must not apply mask-image`)
+          }
           if (variant !== 'status-only') {
             assert.equal(m.longTruncated, true, `[${ctx}] long hostname must truncate with ellipsis`)
             assert.equal(m.longLines, 1, `[${ctx}] long hostname must stay single line`)
@@ -615,6 +723,22 @@ window.__renderUnified = function(mode, theme, lang, variant) {
             })
             const suffix = variant === 'both-unseen-only' ? '' : `-${variant}`
             writeFileSync(join(shotsDir, `phone-390-${theme}-${lang}${suffix}.png`), Buffer.from(shot.data, 'base64'))
+            if (variant === 'both' && lang === 'zh-CN') {
+              await evalJson(`window.__setFilterScroll('mid')`)
+              await new Promise((r) => setTimeout(r, 30))
+              const shotMid = await cdp('Page.captureScreenshot', {
+                format: 'png',
+                clip: { x: 0, y: 0, width: 390, height: 320, scale: 2 },
+              })
+              writeFileSync(join(shotsDir, `phone-390-${theme}-${lang}-both-mid.png`), Buffer.from(shotMid.data, 'base64'))
+              await evalJson(`window.__setFilterScroll('end')`)
+              await new Promise((r) => setTimeout(r, 30))
+              const shotEnd = await cdp('Page.captureScreenshot', {
+                format: 'png',
+                clip: { x: 0, y: 0, width: 390, height: 320, scale: 2 },
+              })
+              writeFileSync(join(shotsDir, `phone-390-${theme}-${lang}-both-end.png`), Buffer.from(shotEnd.data, 'base64'))
+            }
           }
         }
       }
@@ -638,6 +762,11 @@ window.__renderUnified = function(mode, theme, lang, variant) {
         assert.equal(m.hitOverlap, false, `[${ctx}] tablet touch hitboxes must not overlap`)
         assert.equal(m.longTruncated, true, `[${ctx}] long hostname truncated`)
         assert.ok(m.activeContrast >= 4.5, `[${ctx}] selected chip contrast >= 4.5 (got ${m.activeContrast})`)
+        assert.equal(m.initialFade.fadeL, false, `[${ctx}] tablet touch start no left fade`)
+        assert.equal(m.initialFade.fadeR, true, `[${ctx}] tablet touch start has right fade`)
+        assert.ok(m.initialFade.mask.includes('linear-gradient'), `[${ctx}] tablet touch has fade mask`)
+        assert.equal(m.endFade.fadeR, false, `[${ctx}] tablet touch end clears right fade`)
+        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] tablet touch focus scrolls occluded chip into view`)
 
         if (shotsDir) {
           await new Promise((r) => setTimeout(r, 30))
@@ -681,6 +810,12 @@ window.__renderUnified = function(mode, theme, lang, variant) {
         assert.equal(m.overlapsGroups, false, `[${ctx}] no groups overlap`)
         assert.equal(m.longTruncated, true, `[${ctx}] long hostname truncated`)
         assert.ok(m.stripScrollW > m.stripClientW, `[${ctx}] desktop sidebar host chips scroll horizontally`)
+        assert.equal(m.initialFade.fadeL, false, `[${ctx}] desktop start no left fade`)
+        assert.equal(m.initialFade.fadeR, true, `[${ctx}] desktop start has right fade`)
+        assert.ok(m.initialFade.mask.includes('linear-gradient'), `[${ctx}] desktop start has fade mask`)
+        assert.equal(m.endFade.fadeL, true, `[${ctx}] desktop end has left fade`)
+        assert.equal(m.endFade.fadeR, false, `[${ctx}] desktop end clears right fade`)
+        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] desktop focus scrolls occluded chip into view`)
         assert.ok(m.activeContrast >= 4.5, `[${ctx}] selected chip contrast >= 4.5 (got ${m.activeContrast})`)
 
         if (shotsDir) {

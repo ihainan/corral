@@ -12,7 +12,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
+import { asHeld, buildAgentGroups, buildHostFilterChips, computeHorizontalFade, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
@@ -6664,6 +6664,34 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
   const [hostFilter, setHostFilter] = useState<number | null>(null)
   const rowsByKey = useMemo(() => new Map(rows.map((r) => [r.key, r])), [rows])
   const hostChips = useMemo(() => buildHostFilterChips(rows, rowsByKey), [rows, rowsByKey])
+  const hasStatusFilters = !!statusFilters
+  const hasHostFilters = hostChips.length >= 2
+  const showFilterBar = hasStatusFilters || hasHostFilters
+  const hostChipsSig = hostChips.map((c) => `${c.id}:${c.name}:${c.hasPending ? 1 : 0}`).join('|')
+  const filterStripRef = useRef<HTMLDivElement>(null)
+  const [filterFade, setFilterFade] = useState('')
+  useEffect(() => {
+    if (!showFilterBar) {
+      setFilterFade('')
+      return
+    }
+    const el = filterStripRef.current
+    if (!el) return
+    const update = () => {
+      const { left, right } = computeHorizontalFade(el.scrollLeft, el.clientWidth, el.scrollWidth)
+      const next = (left ? ' fade-l' : '') + (right ? ' fade-r' : '')
+      setFilterFade((cur) => (cur === next ? cur : next))
+    }
+    update()
+    el.addEventListener('scroll', update, { passive: true })
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    for (const c of el.children) ro.observe(c)
+    return () => {
+      el.removeEventListener('scroll', update)
+      ro.disconnect()
+    }
+  }, [showFilterBar, hasStatusFilters, hasHostFilters, hostChipsSig])
   const activeHostFilter = hostFilter !== null && hostChips.some((c) => c.id === hostFilter) ? hostFilter : null
   useEffect(() => {
     if (hostFilter !== null && activeHostFilter === null) setHostFilter(null)
@@ -6835,17 +6863,26 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         </div>
       )}
       {beforeGroups}
-      {(statusFilters || hostChips.length >= 2) && (
-        <div className="convo-host-filters">
-          {statusFilters && (
+      {showFilterBar && (
+        <div
+          ref={filterStripRef}
+          className={'convo-host-filters' + filterFade}
+          onFocus={(e) => {
+            const chip = (e.target as HTMLElement | null)?.closest?.('.convo-host-chip')
+            if (chip && typeof chip.scrollIntoView === 'function') {
+              chip.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+            }
+          }}
+        >
+          {hasStatusFilters && (
             <div className="convo-filter-group" role="group" aria-label={t('agents.statusFilter.label')}>
               {statusFilters}
             </div>
           )}
-          {statusFilters && hostChips.length >= 2 && (
+          {hasStatusFilters && hasHostFilters && (
             <span className="convo-filter-sep" aria-hidden="true" />
           )}
-          {hostChips.length >= 2 && (
+          {hasHostFilters && (
             <div
               className="convo-filter-group"
               role="tablist"
