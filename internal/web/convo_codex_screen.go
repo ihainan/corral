@@ -191,14 +191,19 @@ var codexQuestionHeaderRe = regexp.MustCompile(`(?m)^[ \t]*Questions?[ \t]+(\d+)
 func codexDedupStateHash(screen string, keys []string, text string) string {
 	isSubmit := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || (len(keys) == 1 && (keys[0] == "esc" || keys[0] == "Escape"))
 	stepKind := "submit"
+	parsed, ok := convo.ParseChoiceMenuFor("codex", screen)
 	if !isSubmit {
 		curNum := 0
-		if m, ok := convo.ParseChoiceMenuFor("codex", screen); ok && m.Selected >= 0 && m.Selected < len(m.Options) {
-			curNum = m.Options[m.Selected].Number
+		if ok && parsed.Selected >= 0 && parsed.Selected < len(parsed.Options) {
+			curNum = parsed.Options[parsed.Selected].Number
 		}
 		stepKind = "nav:" + strconv.Itoa(curNum)
 	}
-	if m := codexQuestionHeaderRe.FindStringSubmatch(screen); m != nil {
+	headerScope := screen
+	if ok {
+		headerScope = parsed.Subject
+	}
+	if m := codexQuestionHeaderRe.FindStringSubmatch(headerScope); m != nil {
 		return "codex-q:" + m[1] + "/" + m[2] + ":" + stepKind
 	}
 	return "codex:" + stepKind

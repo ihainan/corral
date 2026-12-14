@@ -1087,7 +1087,10 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		maxAbove := waitAboveMax
 		for i := start - 1; i >= 0 && start-i <= maxAbove; i-- {
 			indented := strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t")
-			if strings.HasPrefix(lines[i], "● ") || strings.HasPrefix(lines[i], "⏺ ") || strings.HasPrefix(lines[i], "❯ ") || strings.HasPrefix(lines[i], "⎿ ") {
+			if strings.HasPrefix(lines[i], "● ") || strings.HasPrefix(lines[i], "⏺ ") ||
+				strings.HasPrefix(lines[i], "• ") || strings.HasPrefix(lines[i], "■ ") ||
+				strings.HasPrefix(lines[i], "❯ ") || strings.HasPrefix(lines[i], "› ") ||
+				strings.HasPrefix(lines[i], "⎿ ") {
 				break
 			}
 			if !indented && convo.IsDashedRule(lines[i]) {

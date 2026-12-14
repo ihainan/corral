@@ -1,6 +1,9 @@
 import {
+  activeDialogFloor,
   hasEarlierCursorMenu,
   isAskKeyHintLine,
+  isBoxLine,
+  isCodexMenuFooterLine,
   isDecorativeLine,
   isPreviewCutLine,
   isRuleLine,
@@ -686,6 +689,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
       footerIdx = i
       break
     }
+    if (/^(?:●|⏺|•|■|⎿|❯|›)\s/.test(lines[i]) || lines[i].includes('❯')) break
     if (!isDecorativeLine(lines[i]) && !hintLine.test(lines[i])) break
   }
   if (footerIdx <= 0) return none
@@ -856,7 +860,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         }
       }
     }
-    if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
+    const isTurnLine = /^(?:● |⏺ |• |■ |❯ |› |⎿ )/.test(l) || l.includes('❯')
+    if (isTurnLine || (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l))) break
     if (keyHint.test(l) || describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) hasFooterCue = true
     end--
     totalSkipped++
@@ -1110,12 +1115,28 @@ const dvScopeBar = /^←[ \t]*[◼◻■□]+[ \t]*→[ \t]*(\S+)(?:[ \t]+(.*))?
 const dvChrome = /^[●│└✓✗─✱↓]/
 
 function isDevinModelPicker(lines: string[]): boolean {
+  let footerIdx = -1
   let seen = 0
-  for (let i = lines.length - 1; i >= 0 && seen < 32; i--) {
+  for (let i = lines.length - 1; i >= 0 && seen < 4; i--) {
     const t = lines[i].trim()
     if (!t) continue
     seen++
-    if (t === '/ Type to search' || t.includes('tab fast mode') || t.includes('←→ reasoning effort')) return true
+    const low = t.toLowerCase()
+    if (low.includes('↑↓ select') && low.includes('↵ confirm') && (low.includes('esc cancel') || low.includes('esc clear search'))) {
+      if (low.includes('tab fast mode') || low.includes('←→ reasoning effort') || low.includes('alt+p pin')) return true
+      if (low.includes('e edit') || low.includes('1-4 scope') || low.includes('scope')) return false
+      footerIdx = i
+      break
+    }
+  }
+  if (footerIdx < 3) return false
+  // Check for Devin's /model search bar framed by two equal-width full rules above footerIdx.
+  for (let i = footerIdx - 1; i >= 2 && footerIdx - i <= 36; i--) {
+    if (dvToolHead.test(lines[i]) || dvTreeLine.test(lines[i])) break
+    const bot = lines[i].replace(/[ \t]+$/, '')
+    const top = lines[i - 2].replace(/[ \t]+$/, '')
+    if (!/^─{12,}$/.test(bot) || bot !== top) continue
+    if (lines[i - 1].trim().startsWith('/')) return true
   }
   return false
 }
@@ -1160,7 +1181,7 @@ export function devinAsk(text: string): DevinAsk | null {
   let footerIdx = -1
   let footerText = ''
   let seen = 0
-  for (let i = lines.length - 1; i >= 0 && seen < 8; i--) {
+  for (let i = lines.length - 1; i >= 0 && seen < 4; i--) {
     const cur = lines[i].trim()
     if (!cur) continue
     seen++
@@ -1177,6 +1198,7 @@ export function devinAsk(text: string): DevinAsk | null {
         break
       }
     }
+    if (!isRuleLine(lines[i]) && !isBoxLine(lines[i])) break
   }
   if (footerIdx < 0) return null
   const lowFooter = footerText.toLowerCase()
@@ -1890,6 +1912,7 @@ export function promptBlock(text: string): PromptBlock | null {
       while (firstNonBlank < q && !lines[firstNonBlank].trim()) firstNonBlank++
       if (firstNonBlank < q && isPermHeadLine(lines[firstNonBlank])) {
         headStart = i + 1
+        break
       } else if (start < 0 && firstNonBlank < q && !/^(?:  |\t)/.test(lines[firstNonBlank])) {
         start = i + 1
       }
@@ -1992,6 +2015,7 @@ export function codexAsk(text: string): CodexAsk | null {
   let found: CodexAsk | null = null
   for (let i = bodyEnd - 1; i >= 0 && bodyEnd - i <= 60; i--) {
     if (/^[•■›]\s/.test(lines[i])) break
+    if (found && (isCodexMenuFooterLine(lines[i]) || /^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S/.test(lines[i]))) break
     const l = lines[i].trim()
     if (/^Implement this plan\?$/i.test(l)) return null
     let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
@@ -2276,6 +2300,13 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
         }
         continue
       }
+      if (
+        topHeader >= 0 &&
+        (isCodexMenuFooterLine(l) || /^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S/.test(l) || /^(?:› |❯ )/.test(l))
+      ) {
+        turnBound = i + 1
+        break
+      }
       if (!trimmed || isDecorativeLine(l)) continue
       seenContent = true
       const clean = stripBoxLine(l)
@@ -2526,7 +2557,7 @@ function ruleAbove(lines: string[], top: number): number {
   for (let i = top - 1; i >= 0 && top - i <= 200; i--) {
     if (isUnindentedSolidPureRule(lines[i]) && textCols(lines[i].trimEnd()) >= widest) return i
   }
-  return 0
+  return activeDialogFloor(lines, top)
 }
 
 // A key hint: "esc to cancel", "Tab to amend", "↑/↓ to navigate",

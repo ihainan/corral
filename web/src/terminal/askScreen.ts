@@ -17,6 +17,7 @@ import {
   isRuleLine,
   isScrollHint,
   isStatusFooterLine,
+  isUnindentedSolidPureRule,
   stripBar,
 } from './screenDecor'
 import { displayWidth, wrapWidth } from './wrapWidth'
@@ -946,11 +947,14 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
               bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
             } else {
               const firstAbs = tabEnd + 1 + first
+              const ruleBetweenTabAndOpts = body.slice(0, first).some((l) => isUnindentedSolidPureRule(l) || isBoxTopLine(l))
               const earlierCursorInBody = body.slice(0, first).some((l) => {
                 const m = optionLine.exec(besideAt(l))
                 return !!m && !!m[1]
               })
-              if (earlierCursorInBody || hasEarlierCursorMenu(lines, firstAbs)) {
+              if (ruleBetweenTabAndOpts) {
+                bestFail = { rule: 'ask_no_options', lineIndex: firstAbs, lineText: lines[firstAbs] }
+              } else if (earlierCursorInBody || hasEarlierCursorMenu(lines, firstAbs, tabEnd + 1)) {
                 bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
               } else {
                 headLines = body.slice(0, first)
@@ -974,7 +978,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           let start = optEnd
           while (
             start >= 0 &&
-            !isRuleLine(lines[start]) &&
+            !isUnindentedSolidPureRule(lines[start]) &&
             !isBoxTopLine(lines[start]) &&
             !/^\s*Review your answers\s*$/.test(lines[start]) &&
             !isAskKeyHintLine(lines[start])
@@ -1006,7 +1010,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             bestFail = { rule: 'ask_non_contiguous_options', lineIndex: nonContig, lineText: lines[nonContig] }
           } else if (first < 0) {
             bestFail = { rule: 'ask_no_options', lineIndex: optEnd, lineText: lines[optEnd] }
-          } else if (hasEarlierCursorMenu(lines, start + 1 + first)) {
+          } else if (hasEarlierCursorMenu(lines, start + 1 + first, start + 1)) {
             const firstAbs = start + 1 + first
             bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
           } else {
@@ -1191,9 +1195,37 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       reason: { rule: 'codex_plan_bad_tail', lineIndex: cx + 1 + last + 1, lineText: keys[0] ?? lines[cx] },
     }
   }
-  // (A plan's question, the last one on the screen, its menu last.)
+  // (A plan's question, the last one on the screen, its menu last. Scope the
+  // "Ready to code? / Exit plan mode?" check to the current dialog so earlier
+  // chat history cannot hijack a later permission or menu dialog.)
   const asks = lines.findLastIndex((l) => /Would you like to proceed\?|Claude wants to exit plan mode/.test(l))
-  if (asks >= 0 && !lines.slice(asks + 1).some((l) => /\?\s*$/.test(l)) && lines.slice(0, asks + 1).some((l) => /Ready to code\?|Exit plan mode\?/.test(l))) {
+  let hasPlanHeaderInDialog = false
+  if (asks >= 0) {
+    for (let i = asks; i >= 0; i--) {
+      if (/Ready to code\?|Exit plan mode\?/.test(lines[i])) {
+        hasPlanHeaderInDialog = true
+        break
+      }
+      if (i < asks) {
+        const l = lines[i]
+        if (/^(?:● |⏺ |❯ )/.test(l) || optionLine.test(besideAt(l))) break
+        if (isUnindentedSolidPureRule(l) || isBoxTopLine(l)) {
+          let fb = i + 1
+          while (fb < asks && isBlankLine(lines[fb])) fb++
+          if (
+            fb < asks &&
+            !/^(?:  |\t)/.test(lines[fb]) &&
+            /^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call)\b/i.test(
+              lines[fb].trim(),
+            )
+          ) {
+            break
+          }
+        }
+      }
+    }
+  }
+  if (asks >= 0 && !lines.slice(asks + 1).some((l) => /\?\s*$/.test(l)) && hasPlanHeaderInDialog) {
     const after = lines.slice(asks + 1)
     const opts: ScreenOption[] = []
     let last = -1

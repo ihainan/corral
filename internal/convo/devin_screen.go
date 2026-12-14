@@ -367,6 +367,10 @@ func isDevinPickerFooter(line string) (ok, hasSessionKey bool) {
 	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !hasEsc {
 		return false, false
 	}
+	// Approval footers carry "e edit" or "scope"; never confuse them with the /model picker.
+	if strings.Contains(l, "e edit") || strings.Contains(l, "1-4 scope") || strings.Contains(l, "scope") {
+		return false, false
+	}
 	hasSessionKey = strings.Contains(l, "alt+↵ this session only") || strings.Contains(l, "this session only")
 	return true, hasSessionKey
 }
@@ -423,6 +427,9 @@ func parseDevinModelPickerLines(plainLines, rawLines []string, useANSI bool) Dev
 	botRule := -1
 	query := ""
 	for i := footerIdx - 1; i >= 2 && footerIdx-i <= 36; i-- {
+		if dvToolHeadRe.MatchString(plainLines[i]) || dvTreeLineRe.MatchString(plainLines[i]) {
+			break
+		}
 		if !isDevinBottomRule(plainLines[i]) {
 			continue
 		}
@@ -624,12 +631,13 @@ func isDevinApprovalChrome(s string) bool {
 		strings.HasPrefix(s, "✱") || strings.HasPrefix(s, "↓")
 }
 
-// findDevinApprovalFooter locates Devin's approval footer in the last 8
-// non-blank lines, supporting both single-line footers and narrow-pane 2-line
-// wrapped footers (e.g. Devin 3000.16.11's 58-column footer with "1-4 scope").
+// findDevinApprovalFooter locates Devin's approval footer at the very bottom
+// of the screen (skipping only blank lines and decorative horizontal/box rules
+// beneath it so a stale approval in scrollback above chat output never matches),
+// supporting both single-line and narrow-pane 2-line wrapped footers.
 func findDevinApprovalFooter(lines []string) (footerStart int, footerText string, ok bool) {
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 8; i-- {
+	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
 		cur := strings.TrimSpace(lines[i])
 		if cur == "" {
 			continue
@@ -646,6 +654,9 @@ func findDevinApprovalFooter(lines []string) (footerStart int, footerText string
 					return i - 1, joined, true
 				}
 			}
+		}
+		if !IsRuleLine(lines[i]) && !IsBoxLine(lines[i]) {
+			break
 		}
 	}
 	return -1, "", false

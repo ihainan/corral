@@ -45,10 +45,29 @@ var (
 	decorNumberedOptChkRe     = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
 	decorCursorMenuRowRe      = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
 	decorAnyMenuRowRe         = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›])?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
-	decorTurnBoundaryRe       = regexp.MustCompile(`^(?:● |⏺ |[❯›] )`)
-	decorBgFooterRe           = regexp.MustCompile(`[0-9]+ background (?:task|agent|shell)s?|[0-9]+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide`)
-	decorBgStatusRe           = regexp.MustCompile(`│.*(?:Ctx |\$[0-9])|(?:Ctx |\$[0-9]).*│`)
-	decorBgModeRe             = regexp.MustCompile(`^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])`)
+	decorTurnBoundaryRe       = regexp.MustCompile(`^(?:● |⏺ |• |■ |[❯›] )`)
+	decorPermConfirmQRe       = regexp.MustCompile(`(?i)^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$`)
+	decorDialogTopHeadRe      = regexp.MustCompile(`(?i)^(?:` +
+		`bash command|edit file|update file|write file|create file|overwrite file|delete file|read file|edit notebook|` +
+		`webfetch|web fetch|websearch|web search|fetch|notebookedit|multiedit|mcp tool|tool call|command|file edit|shell command|run command|` +
+		`requesting permission for:?|(?:reason|safety check|warning):|` +
+		`(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|` +
+		`ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|implement\s+this\s+plan\?$|` +
+		`accessing\s+workspace:?$|folder\s+access:?$|do\s+you\s+trust\b|trust\s+this\s+folder\?(?:\s|$)|` +
+		`(?:[✨⚡⬆]\s*)?update\s+available\b|` +
+		`(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|` +
+		`(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|with\s+(?:chatgpt|openai|claude|anthropic|google|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b|` +
+		`let['’]s\s+get\s+started\b|choose\s+the\s+text\s+style\b|select\s+a\s+theme\b|welcome\s+to\s+claude\b|` +
+		`are\s+you\s+sure\s+you\s+want\s+to\s+(?:exit|quit|leave)\b|(?:exit|quit|leave)\s+claude(?:\s+code)?\??$|` +
+		`(?:△\s*)?permission\s+required\b` +
+		`)`)
+	decorRulelessAgyHeadRe  = regexp.MustCompile(`(?i)^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|requesting\s+permission\s+for:?$)`)
+	decorAgyReasonRe        = regexp.MustCompile(`(?i)^(?:reason|safety\s+check|warning):`)
+	decorCodexProceedOnlyRe = regexp.MustCompile(`(?i)^would\s+you\s+like\s+to\s+proceed\?$`)
+	decorCodexCursorLineRe  = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?›(?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S`)
+	decorBgFooterRe         = regexp.MustCompile(`[0-9]+ background (?:task|agent|shell)s?|[0-9]+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide`)
+	decorBgStatusRe         = regexp.MustCompile(`│.*(?:Ctx |\$[0-9])|(?:Ctx |\$[0-9]).*│`)
+	decorBgModeRe           = regexp.MustCompile(`^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])`)
 )
 
 // StripBar removes an optional leading box gutter ("│ ") and trims whitespace.
@@ -173,11 +192,217 @@ func IsStatusFooterLine(l string) bool {
 	return decorBgModeRe.MatchString(l) || decorBgFooterRe.MatchString(l) || decorBgStatusRe.MatchString(l)
 }
 
-// HasEarlierCursorMenu reports whether another cursor-marked numbered option
-// group (e.g. a quoted dialog inside a question body: "❯ 1. ..." adjacent to
-// "  2. ...") appears above beforeIdx without an intervening assistant/user
-// turn boundary.
-func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
+func hasAskOrReviewAboveInDialog(lines []string, from, lim int) bool {
+	if from >= len(lines) {
+		from = len(lines) - 1
+	}
+	for i := from; i >= lim && i >= 0; i-- {
+		l := lines[i]
+		if decorTurnBoundaryRe.MatchString(l) && !decorCursorMenuRowRe.MatchString(l) {
+			break
+		}
+		if IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) {
+			break
+		}
+		clean := strings.TrimSpace(stripBoxBorders(l))
+		if isAskTabBarAt(lines, i, from+1) || semReviewHdRe.MatchString(clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRecognizedRuledDialogStart(lines []string, fb, menuTop int, hasPermQAboveMenu bool) bool {
+	if fb < 0 || fb >= menuTop || fb >= len(lines) {
+		return false
+	}
+	raw := lines[fb]
+	clean := strings.TrimSpace(stripBoxBorders(raw))
+	if clean == "" {
+		return false
+	}
+	if isAskTabBarAt(lines, fb, menuTop) || semReviewHdRe.MatchString(clean) {
+		return true
+	}
+	if !boundsIsIndented(raw) {
+		base, _, _ := splitSubagentHeaderSuffix(clean)
+		if decorDialogTopHeadRe.MatchString(base) {
+			return true
+		}
+		if hasPermQAboveMenu &&
+			!strings.Contains(raw, "❯") &&
+			!decorAnyMenuRowRe.MatchString(raw) &&
+			!IsRuleLine(raw) &&
+			!hasAskOrReviewAboveInDialog(lines, fb-1, max(0, fb-30)) {
+			return true
+		}
+	}
+	if semGutterRe.MatchString(raw) && !hasAskOrReviewAboveInDialog(lines, fb-1, max(0, fb-30)) {
+		return true
+	}
+	return false
+}
+
+func menuUsesCodexCursor(lines []string, menuTop int) bool {
+	lim := min(len(lines), menuTop+16)
+	for i := menuTop; i < lim; i++ {
+		if decorCodexCursorLineRe.MatchString(lines[i]) {
+			return true
+		}
+		if strings.Contains(lines[i], "❯") {
+			return false
+		}
+	}
+	return false
+}
+
+func isCodexMenuFooterLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || !menuCodexHintRe.MatchString(t) {
+		return false
+	}
+	return stripCodexHints(t) == ""
+}
+
+func matchRulelessCodexDialogHeader(lines []string, i, menuTop, lim int) (int, bool) {
+	if i < 0 || i >= menuTop || i >= len(lines) {
+		return 0, false
+	}
+	clean := strings.TrimSpace(stripBoxBorders(lines[i]))
+	if clean == "" {
+		return 0, false
+	}
+	isHeader := menuCodexPlanHeaderRe.MatchString(clean) || codexKnownHeaderRe.MatchString(clean)
+	if !isHeader && i+1 < menuTop {
+		nextClean := strings.TrimSpace(stripBoxBorders(lines[i+1]))
+		if nextClean != "" {
+			if codexKnownHeaderRe.MatchString(clean+" "+nextClean) ||
+				(strings.EqualFold(clean, "Trust this") && strings.HasPrefix(strings.ToLower(nextClean), "folder?")) {
+				isHeader = true
+			}
+		}
+	}
+	if !isHeader {
+		return 0, false
+	}
+	// Bare "Would you like to proceed?" only anchors a rule-less Codex dialog
+	// (using "›"), never a Claude Code prompt where it could appear in prose.
+	if decorCodexProceedOnlyRe.MatchString(clean) && !menuUsesCodexCursor(lines, menuTop) {
+		return 0, false
+	}
+	if hasAskOrReviewAboveInDialog(lines, i-1, lim) {
+		return 0, false
+	}
+	// Guard against matching a header string embedded inside a Codex command body
+	// (e.g. a heredoc under "$ cat <<'EOF'"): if Codex body cues appear above i
+	// in the same turn without an intervening earlier dialog boundary, keep scanning.
+	guardLim := max(lim, i-30)
+	for j := i - 1; j >= guardLim; j-- {
+		lj := lines[j]
+		if !boundsIsIndented(lj) && IsSolidRuleLine(lj) {
+			break
+		}
+		if strings.HasPrefix(lj, "• ") || strings.HasPrefix(lj, "■ ") ||
+			strings.HasPrefix(lj, "● ") || strings.HasPrefix(lj, "⏺ ") ||
+			strings.HasPrefix(lj, "⎿ ") || strings.HasPrefix(lj, "❯ ") ||
+			strings.HasPrefix(lj, "› ") {
+			break
+		}
+		if isCodexMenuFooterLine(lj) || decorCursorMenuRowRe.MatchString(lj) {
+			break
+		}
+		if codexBodyFieldRe.MatchString(strings.TrimSpace(stripBoxBorders(lj))) {
+			return 0, false
+		}
+	}
+	anchor := i
+	if strings.HasPrefix(strings.ToLower(clean), "trust this") {
+		for k := i - 1; k >= lim && i-k <= 8; k-- {
+			t := strings.TrimSpace(stripBoxBorders(lines[k]))
+			if t == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSuffix(t, ":"), "folder access") {
+				anchor = k
+				break
+			}
+			if strings.HasPrefix(lines[k], "• ") || strings.HasPrefix(lines[k], "■ ") || strings.HasPrefix(lines[k], "› ") {
+				break
+			}
+		}
+	}
+	return anchor, true
+}
+
+// ActiveDialogFloor returns the earliest line index belonging to the active
+// dialog whose option menu starts at menuTop, stopping at reliable dialog top
+// anchors (box top borders, unindented solid pure rules / overlines directly
+// above a recognized dialog header, or rule-less Codex / Antigravity headers).
+// Returns 0 when no reliable anchor is found (preserving fail-closed behavior).
+func ActiveDialogFloor(lines []string, menuTop int) int {
+	if menuTop <= 0 {
+		return 0
+	}
+	if menuTop > len(lines) {
+		menuTop = len(lines)
+	}
+	lim := menuTop - 60
+	if lim < 0 {
+		lim = 0
+	}
+	hasPermQAboveMenu := false
+	for k := menuTop - 1; k >= lim; k-- {
+		t := strings.TrimSpace(stripBoxBorders(lines[k]))
+		if t == "" || IsDashedRule(lines[k]) {
+			continue
+		}
+		hasPermQAboveMenu = decorPermConfirmQRe.MatchString(t)
+		break
+	}
+	for i := menuTop - 1; i >= lim; i-- {
+		l := lines[i]
+		if IsBoxTopLine(l) {
+			return i
+		}
+		if IsUnindentedSolidPureRule(l) || IsOverlineChrome(lines, i) {
+			fb := i + 1
+			for fb < menuTop && (IsBlankLine(lines[fb]) || IsScrollHint(lines[fb]) || IsBoxLine(lines[fb])) {
+				fb++
+			}
+			if fb < menuTop && isRecognizedRuledDialogStart(lines, fb, menuTop, hasPermQAboveMenu) {
+				return i
+			}
+			continue
+		}
+		if anchor, ok := matchRulelessCodexDialogHeader(lines, i, menuTop, lim); ok {
+			return anchor
+		}
+		if !boundsIsIndented(l) {
+			clean := strings.TrimSpace(stripBoxBorders(l))
+			if decorRulelessAgyHeadRe.MatchString(clean) {
+				anchor := i
+				for r := i - 1; r >= lim && i-r <= 12; r-- {
+					rt := strings.TrimSpace(stripBoxBorders(lines[r]))
+					if rt == "" {
+						break
+					}
+					if !boundsIsIndented(lines[r]) && decorAgyReasonRe.MatchString(rt) {
+						anchor = r
+						break
+					}
+				}
+				return anchor
+			}
+		}
+	}
+	return 0
+}
+
+// HasEarlierCursorMenuInRange reports whether another cursor-marked numbered
+// option group (e.g. a quoted dialog inside a question body: "❯ 1. ..."
+// adjacent to "  2. ...") appears strictly within [floor, beforeIdx) without
+// an intervening assistant/user turn boundary.
+func HasEarlierCursorMenuInRange(lines []string, floor, beforeIdx int) bool {
 	if beforeIdx <= 0 {
 		return false
 	}
@@ -187,6 +412,12 @@ func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
 	lim := beforeIdx - 60
 	if lim < 0 {
 		lim = 0
+	}
+	if floor > lim {
+		lim = floor
+	}
+	if lim >= beforeIdx {
+		return false
 	}
 	for i := beforeIdx - 1; i >= lim; i-- {
 		l := lines[i]
@@ -222,6 +453,14 @@ func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
 		}
 	}
 	return false
+}
+
+// HasEarlierCursorMenu reports whether another cursor-marked numbered option
+// group (e.g. a quoted dialog inside a question body: "❯ 1. ..." adjacent to
+// "  2. ...") appears inside the active dialog above beforeIdx without an
+// intervening dialog top anchor or assistant/user turn boundary.
+func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
+	return HasEarlierCursorMenuInRange(lines, ActiveDialogFloor(lines, beforeIdx), beforeIdx)
 }
 
 // IsDecorativeLine reports whether l is pure visual chrome (blank line,

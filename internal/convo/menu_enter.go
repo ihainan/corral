@@ -764,6 +764,13 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 				}
 				continue
 			}
+			// Once a Codex dialog header has been found, never cross an earlier
+			// dialog's key-hint footer or a column-0 user prompt / earlier cursor
+			// menu row into chat history or a previous answered dialog.
+			if topHeader >= 0 && (isCodexMenuFooterLine(l) || decorCursorMenuRowRe.MatchString(l) || strings.HasPrefix(l, "› ") || strings.HasPrefix(l, "❯ ")) {
+				turnBound = i + 1
+				break
+			}
 			if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
 				continue
 			}
@@ -1544,7 +1551,11 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			footerLimit++
 			continue
 		}
-		if !IsDecorativeLine(l) && !IsStatusFooterLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
+		isTurnLine := strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") ||
+			strings.HasPrefix(l, "• ") || strings.HasPrefix(l, "■ ") ||
+			strings.HasPrefix(l, "❯ ") || strings.HasPrefix(l, "› ") ||
+			strings.HasPrefix(l, "⎿ ") || strings.Contains(l, "❯")
+		if isTurnLine || (!IsDecorativeLine(l) && !IsStatusFooterLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l)) {
 			break
 		}
 		if menuKeyHintRe.MatchString(l) || menuDescribesRe.MatchString(l) || menuAskFooterCueRe.MatchString(l) || IsAskKeyHintLine(strings.TrimSpace(l)) {
@@ -1687,10 +1698,12 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	if top > 0 && HasEarlierCursorMenu(lines, top) {
 		return nil, false
 	}
-	// Also check a few lines directly above the first menu row for scroll hints
-	// (e.g. "↑ 1 more line" or Codex's standalone "↑") or an AskUserQuestion tab bar.
+	// Also check lines inside the active dialog directly above the first menu
+	// row for scroll hints (e.g. "↑ 1 more line" or Codex's standalone "↑") or
+	// an AskUserQuestion tab bar.
 	hasAskTabAbove := false
-	for k := top - 1; k >= 0 && top-k <= 20; k-- {
+	askTabFloor := ActiveDialogFloor(lines, top)
+	for k := top - 1; k >= askTabFloor && top-k <= 20; k-- {
 		clean := stripBoxBorders(lines[k])
 		if top-k <= 4 && (IsScrollHint(clean) || (codex && isCodexScrollArrow(clean))) {
 			hasScrollCue = true
@@ -1844,6 +1857,9 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 		}
 		if menuCursorFootRe.MatchString(lines[i]) {
 			footerIdx = i
+			break
+		}
+		if isMenuTurnBoundary(lines[i]) {
 			break
 		}
 		if !IsDecorativeLine(lines[i]) && !menuHintOrBlankRe.MatchString(lines[i]) {
@@ -2150,6 +2166,11 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		if strings.TrimSpace(plainLine) == "" {
 			continue
 		}
+		// Never match a stale OpenCode permission bar above an active OpenCode
+		// input box ("╹▀") or below-bar conversation output.
+		if strings.HasPrefix(strings.TrimLeft(plainLine, " \t"), "╹▀") {
+			return nil, false
+		}
 		// Strip optional leading OpenCode left-bar ("  ┃  ") while keeping rune
 		// offset into plainLine for ANSI span mapping.
 		barMatch := ocLeftBarStripRe.FindStringIndex(plainLine)
@@ -2221,6 +2242,18 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		if actionHits < 2 {
 			continue
 		}
+		// Reject stale scrollback horizontal bars buried under non-chrome output.
+		nonChromeBelow := 0
+		for k := rowIdx + 1; k < end; k++ {
+			bk := strings.TrimSpace(plainLines[k])
+			if bk == "" || IsDecorativeLine(plainLines[k]) || ocHorizHintCueRe.MatchString(bk) || ocLeftBarStripRe.MatchString(plainLines[k]) {
+				continue
+			}
+			nonChromeBelow++
+		}
+		if nonChromeBelow > 2 {
+			return nil, false
+		}
 		// Require OpenCode permission context: key hints on/below the row OR
 		// "Permission required" header within 30 lines above.
 		hasBelowHint := hasRowHint
@@ -2231,13 +2264,18 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 			}
 		}
 		hasPermHeader := false
+		permHeaderIdx := -1
 		hdrMin := rowIdx - 30
 		if hdrMin < 0 {
 			hdrMin = 0
 		}
 		for k := rowIdx - 1; k >= hdrMin; k-- {
+			if strings.HasPrefix(strings.TrimLeft(plainLines[k], " \t"), "╹▀") {
+				break
+			}
 			if ocPermHeaderRe.MatchString(plainLines[k]) {
 				hasPermHeader = true
+				permHeaderIdx = k
 				break
 			}
 		}
@@ -2282,11 +2320,19 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		}
 		subj := ""
 		if rowIdx > 0 {
-			strippedAbove := make([]string, rowIdx)
-			for i := 0; i < rowIdx; i++ {
-				strippedAbove[i] = ocLeftBarStripRe.ReplaceAllString(plainLines[i], "")
+			if permHeaderIdx >= 0 {
+				strippedSlice := make([]string, 0, rowIdx-permHeaderIdx)
+				for i := permHeaderIdx; i < rowIdx; i++ {
+					strippedSlice = append(strippedSlice, ocLeftBarStripRe.ReplaceAllString(plainLines[i], ""))
+				}
+				subj = menuSubjectFromLines(strippedSlice)
+			} else {
+				strippedAbove := make([]string, rowIdx)
+				for i := 0; i < rowIdx; i++ {
+					strippedAbove[i] = ocLeftBarStripRe.ReplaceAllString(plainLines[i], "")
+				}
+				subj = menuSubjectFromLines(menuPromptSubjectSlice(strippedAbove, rowIdx))
 			}
-			subj = menuSubjectFromLines(menuPromptSubjectSlice(strippedAbove, rowIdx))
 		}
 		return &ParsedMenu{
 			Kind:     "opencode_horizontal",

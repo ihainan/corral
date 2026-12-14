@@ -276,7 +276,8 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	if !ok {
 		return nil, false
 	}
-	if HasEarlierCursorMenu(workLines, block.firstOptLine) {
+	dialogFloor := max(searchFloor, ActiveDialogFloor(workLines, block.firstOptLine))
+	if HasEarlierCursorMenuInRange(workLines, dialogFloor, block.firstOptLine) {
 		return nil, false
 	}
 
@@ -469,19 +470,49 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	return true
 }
 
+func isBottomDialogBoundary(lines []string, i int) bool {
+	if i < 0 || i >= len(lines) {
+		return false
+	}
+	l := lines[i]
+	if IsBoxTopLine(l) {
+		return true
+	}
+	if !IsUnindentedSolidPureRule(l) && !IsOverlineChrome(lines, i) {
+		return false
+	}
+	fb := i + 1
+	for fb < len(lines) && (IsBlankLine(lines[fb]) || IsScrollHint(lines[fb]) || IsBoxLine(lines[fb])) {
+		fb++
+	}
+	if fb >= len(lines) {
+		return false
+	}
+	return isRecognizedRuledDialogStart(lines, fb, len(lines), false)
+}
+
 func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
 	n := len(lines)
 	for anchor := n - 1; anchor >= floor; anchor-- {
 		if previewOnly != nil && previewOnly[anchor] {
 			continue
 		}
-		l := stripBoxBorders(lines[anchor])
+		raw := lines[anchor]
+		l := stripBoxBorders(raw)
 		isAnchor := semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l)
-		if !isAnchor {
-			continue
+		if isAnchor {
+			if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
+				return blk, true
+			}
 		}
-		if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
-			return blk, true
+		// Never cross a column-0 conversation turn line (excluding bottom agent
+		// list rows like "● main") or a bottom dialog's top border rule+header
+		// into chat history above when the bottom region had no readable menu.
+		if (strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "✻ ")) && !boundsAgentRow.MatchString(raw) {
+			break
+		}
+		if isBottomDialogBoundary(lines, anchor) {
+			break
 		}
 	}
 	return promptMenuBlock{}, false
@@ -886,6 +917,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
 				permHeadStart = j + 1
 				ruleIdx = j
+				break
 			} else if ruleIdx < 0 {
 				start = j + 1
 				ruleIdx = j
