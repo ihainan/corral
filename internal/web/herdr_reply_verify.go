@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path"
@@ -102,6 +103,8 @@ type verifiedClaudeReply struct {
 	termID        string
 	sem           *convo.PromptSemantic
 	logExpected   *ReplyRefusalLogExpected
+	toolName      string
+	toolInput     json.RawMessage
 }
 
 // herdrReplyClaudeProbeCommand builds a single POSIX shell command that
@@ -1022,6 +1025,8 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 			tailBytes:   usedTail,
 			sem:         liveSem,
 			logExpected: logExpectedFromClaudeMatch(m),
+			toolName:    m.ToolName,
+			toolInput:   m.ToolInput,
 		}, nil
 	case convo.InstanceAmbiguous:
 		if m.AllCandidatesMatch && len(m.Candidates) > 0 {
@@ -1070,9 +1075,21 @@ func herdrAmbiguousInstanceToken(cands []string) string {
 // prompt instance ID (unique tool_use ID, released-subagent ID, or canonical
 // sorted candidate-set token) for GET /herdr/panes/{pane}/screen without
 // mutating located-process caches or failing the screen read.
+type herdrScreenClaudeInfo struct {
+	instID    string
+	status    convo.InstanceStatus
+	toolName  string
+	toolInput json.RawMessage
+}
+
 func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) (string, convo.InstanceStatus) {
+	info := s.resolveHerdrScreenClaudeInfo(ctx, sess, socket, pane, hp, sem)
+	return info.instID, info.status
+}
+
+func (s *Server) resolveHerdrScreenClaudeInfo(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) herdrScreenClaudeInfo {
 	if s == nil || sess == nil || sem == nil || sem.TopClipped {
-		return "", ""
+		return herdrScreenClaudeInfo{}
 	}
 	if hp.ID == "" {
 		hp.ID = pane
@@ -1090,7 +1107,7 @@ func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *ter
 		probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
 	}
 	if probed && !probe.noProc && probe.fgClaude == nil {
-		return "", ""
+		return herdrScreenClaudeInfo{}
 	}
 	if strings.TrimSpace(sem.AgentType) != "" {
 		pctx := s.permSessionCtx(sess, pane)
@@ -1103,9 +1120,9 @@ func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *ter
 		}
 		match := s.permHooks.matchReleasedSubagent(pctx, sem)
 		if match.Status == convo.InstanceOK && match.ID != "" {
-			return match.ID, match.Status
+			return herdrScreenClaudeInfo{instID: match.ID, status: match.Status, toolName: match.ToolName, toolInput: match.ToolInput}
 		}
-		return "", match.Status
+		return herdrScreenClaudeInfo{status: match.Status}
 	}
 	var logPath string
 	var initRaw []byte
@@ -1127,23 +1144,23 @@ func (s *Server) resolveHerdrScreenClaudeInstance(ctx context.Context, sess *ter
 		var conflict string
 		logPath, conflict = s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve)
 		if conflict != "" {
-			return "", ""
+			return herdrScreenClaudeInfo{}
 		}
 	}
 	if strings.TrimSpace(logPath) == "" {
-		return "", ""
+		return herdrScreenClaudeInfo{}
 	}
 	vc, ref := s.verifyClaudePromptLogInstance(ctx, sess, pane, logPath, initRaw, initOK, initSize, sem)
 	if ref != nil || !vc.verified {
-		return "", ""
+		return herdrScreenClaudeInfo{}
 	}
 	if vc.instID != "" {
-		return vc.instID, convo.InstanceOK
+		return herdrScreenClaudeInfo{instID: vc.instID, status: convo.InstanceOK, toolName: vc.toolName, toolInput: vc.toolInput}
 	}
 	if vc.ambiguous && len(vc.candidates) > 0 {
-		return herdrAmbiguousInstanceToken(vc.candidates), convo.InstanceAmbiguous
+		return herdrScreenClaudeInfo{instID: herdrAmbiguousInstanceToken(vc.candidates), status: convo.InstanceAmbiguous}
 	}
-	return "", ""
+	return herdrScreenClaudeInfo{}
 }
 
 func sameStringSet(a, b []string) bool {

@@ -26,6 +26,9 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
+import { foldCommandLines, formatReceiptText, isPromptDismissed, RECEIPT_POLL_DELAYS_MS, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import type { PushApprovalReceipt } from './pushEventsLogic'
+import { relTime } from '../i18n'
 
 function escLabelKey(action: EscAction): 'convo.pressEscBack' | 'convo.pressEscSkip' | 'convo.pressEscCancel' | 'convo.pressEscDismiss' | 'convo.pressEsc' {
   switch (action) {
@@ -49,7 +52,10 @@ interface Screen {
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
+  log_tool_name?: string
+  log_command_kind?: string
   log_command?: string
+  log_description?: string
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -180,6 +186,8 @@ export function useReply(
     guard,
     isBusy,
     quiet,
+    confirmScreen,
+    onConfirmed,
   }: {
     onLoaded?: () => void
     resizedAt?: number
@@ -190,6 +198,8 @@ export function useReply(
     guard?: AskSubmitGuard
     isBusy?: () => boolean
     quiet?: boolean
+    confirmScreen?: boolean
+    onConfirmed?: (info: { choiceKey: string; choiceLabel: string; sentScreen: Screen }) => void
   },
 ) {
   const toast = useToast()
@@ -202,6 +212,8 @@ export function useReply(
   const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'prompt' | 'instance' | 'state' | 'menu' | 'unreadable'>('')
   const [notWaitingState, setNotWaitingState] = useState<'' | 'dismissed' | 'in_terminal'>('')
   const [busy, setBusy] = useState(false)
+  const [sendingKey, setSendingKey] = useState<string | null>(null)
+  const [timedOut, setTimedOut] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
   // is in the back (in memory, as the composer's drafts).
@@ -240,6 +252,8 @@ export function useReply(
   guardRef.current = guard
   const isBusyRef = useRef(isBusy)
   isBusyRef.current = isBusy
+  const confirmedRef = useRef(onConfirmed)
+  confirmedRef.current = onConfirmed
   const inFlightRef = useRef(false)
 
   const load = async () => {
@@ -314,25 +328,37 @@ export function useReply(
     }
   }
 
-  const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
+  const send = async (body: ({ keys: string[]; choice?: string; choiceKey?: string } | { text: string })) => {
     if (!screen || inFlightRef.current || busy || isBusyRef.current?.()) return
     if (guardRef.current && !guardRef.current.canSubmit()) return
     guardRef.current?.markSubmit()
     inFlightRef.current = true
     startRef.current?.()
     setBusy(true)
+    setTimedOut(false)
     setError('')
     setRefusalCode('')
     setRefusalRecorded(false)
     setNotWaitingState('')
+    const sentScreen = screen
+    const sentOpts = choices(sentScreen.text, targetRef.current.agent)
+    const chosenKey = 'keys' in body ? (body.choiceKey ?? (body.keys.length === 1 ? body.keys[0] : null)) : null
+    const chosenLabel =
+      'keys' in body
+        ? (body.choice || sentOpts.find((o) => o.key === chosenKey)?.label || body.keys.join(' '))
+        : body.text
+    setSendingKey(chosenKey)
     seq.current++ // a refresh still on its way must not replace what this answer meets
     setReading(false)
     try {
+      const apiBody = 'keys' in body
+        ? { keys: body.keys, ...(body.choice ? { choice: body.choice } : {}) }
+        : { text: body.text }
       await targetRef.current.reply({
-        digest: screen.digest,
-        ...(screen.instance_id ? { instance_id: screen.instance_id } : {}),
+        digest: sentScreen.digest,
+        ...(sentScreen.instance_id ? { instance_id: sentScreen.instance_id } : {}),
         alive: () => live.current,
-        ...body,
+        ...apiBody,
       })
       // The text sent goes from what is kept for the pane (not a newer one
       // typed while this answer was on its way).
@@ -340,6 +366,44 @@ export function useReply(
         keepReplyDraft(draftKey, '')
         // (Shown too, not only kept: the next question here starts empty.)
         if (live.current) setTextState((v) => (normalizeInlineText(v).trim() === body.text ? '' : v))
+      }
+      if (confirmScreen && live.current) {
+        let dismissed = false
+        let lastFresh: Screen | null = null
+        for (const delay of RECEIPT_POLL_DELAYS_MS) {
+          await new Promise<void>((r) => setTimeout(r, delay))
+          if (!live.current) return
+          try {
+            const fresh = await targetRef.current.screen()
+            if (!live.current) return
+            lastFresh = fresh
+            const freshOpts = choices(fresh.text, targetRef.current.agent)
+            if (isPromptDismissed(sentScreen, fresh, sentOpts, freshOpts)) {
+              dismissed = true
+              break
+            }
+          } catch (screenErr) {
+            if (screenErr instanceof ApiError && screenErr.code === 'not_waiting') {
+              dismissed = true
+              break
+            }
+            // Transient screen read failure: keep trying until timeout budget ends.
+          }
+        }
+        if (!live.current) return
+        if (!dismissed) {
+          if (lastFresh) setScreen(lastFresh)
+          guardRef.current?.reset?.()
+          setTimedOut(true)
+          setRefusalCode('no_response_timeout')
+          setError(t('reply.timeoutNoResponse'))
+          return
+        }
+        confirmedRef.current?.({
+          choiceKey: chosenKey ?? '',
+          choiceLabel: chosenLabel,
+          sentScreen,
+        })
       }
       if (!quiet) toast(t('reply.sent'))
       if (live.current) onSent()
@@ -424,7 +488,10 @@ export function useReply(
       }
     } finally {
       inFlightRef.current = false
-      if (live.current) setBusy(false)
+      if (live.current) {
+        setBusy(false)
+        setSendingKey(null)
+      }
     }
   }
   const submit = (e: FormEvent) => {
@@ -434,7 +501,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, timedOut, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -836,6 +903,7 @@ function Asked({
   promptNote,
   commandClipped: givenCommandClipped = false,
   onOpenTerminal,
+  rawLines = false,
 }: {
   lines: string[]
   reason?: string
@@ -844,15 +912,21 @@ function Asked({
   promptNote?: string
   commandClipped?: boolean
   onOpenTerminal?: () => void
+  rawLines?: boolean
 }) {
-  const { desc, main, notes, commandClipped } = splitAskedBlock({
-    lines: all,
-    reason,
-    desc: givenDesc,
-    notes: givenNotes,
-    promptNote,
-    commandClipped: givenCommandClipped,
-  })
+  const [expanded, setExpanded] = useState(false)
+  const split = rawLines
+    ? { desc: givenDesc ?? [], main: all, notes: givenNotes ?? [], commandClipped: false }
+    : splitAskedBlock({
+        lines: all,
+        reason,
+        desc: givenDesc,
+        notes: givenNotes,
+        promptNote,
+        commandClipped: givenCommandClipped,
+      })
+  const { desc, main, notes, commandClipped } = split
+  const folded = foldCommandLines(main, expanded)
   let sign: '' | 'add' | 'del' = ''
   return (
     <>
@@ -870,18 +944,30 @@ function Asked({
         </div>
       )}
       {main.length > 0 && (
-        <pre className="convo-pre convo-ask-block">
-          {main.map((l, i) => {
-            const m = /^\s*\d+\s?([-+])/.exec(l)
-            if (m) sign = m[1] === '+' ? 'add' : 'del'
-            else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
-            return (
-              <span key={i} className={sign ? 'convo-' + sign : undefined}>
-                {l + '\n'}
-              </span>
-            )
-          })}
-        </pre>
+        <div className="convo-ask-code-wrap">
+          <pre className="convo-pre convo-ask-block">
+            {folded.visible.map((l, i) => {
+              const m = /^\s*\d+\s?([-+])/.exec(l)
+              if (m) sign = m[1] === '+' ? 'add' : 'del'
+              else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
+              return (
+                <span key={i} className={sign ? 'convo-' + sign : undefined}>
+                  {l + '\n'}
+                </span>
+              )
+            })}
+          </pre>
+          {(folded.folded || folded.canCollapse) && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-ask-fold-btn"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((e) => !e)}
+            >
+              {expanded ? t('reply.collapseLines') : t('reply.showAllLines', { n: folded.total })}
+            </button>
+          )}
+        </div>
       )}
       {notes.map((n, i) => {
         const c = COUNTDOWN.exec(n)
@@ -1023,6 +1109,12 @@ function useFreshAsk(id: string): boolean {
 
 export function InlineReply({
   target,
+  sessionId,
+  pane,
+  agentSession,
+  username,
+  externalReceipt,
+  onReceiptConfirmed,
   onLoaded,
   resizedAt,
   active = true,
@@ -1038,6 +1130,12 @@ export function InlineReply({
   agentVersion,
 }: {
   target: ReplyTarget
+  sessionId?: string
+  pane?: string
+  agentSession?: string
+  username?: string
+  externalReceipt?: PushApprovalReceipt | null
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
@@ -1056,9 +1154,11 @@ export function InlineReply({
   const toast = useToast()
   const showTerminal = useContext(ShowTerminal)
   const [sent, setSent] = useState<string | null>(null) // (the screen answered)
+  const [localReceipt, setLocalReceipt] = useState<PushApprovalReceipt | null>(null)
   const answeredRef = useRef(onAnswered)
   answeredRef.current = onAnswered
-  useEffect(() => answeredRef.current?.(sent !== null), [sent])
+  const activeReceipt = externalReceipt ?? localReceipt
+  useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
   useEffect(() => () => answeredRef.current?.(false), [])
   const [shown, setShown] = useState(false)
   const answered = useRef('')
@@ -1073,7 +1173,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, timedOut, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1083,6 +1183,49 @@ export function InlineReply({
     guard: submitGuard,
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
+    confirmScreen: true,
+    onConfirmed: ({ choiceKey, choiceLabel, sentScreen }) => {
+      const createdAt = Date.now()
+      const optimistic: PushApprovalReceipt = {
+        id: 0,
+        session_id: sessionId ?? '',
+        pane: pane ?? '',
+        agent_session: agentSession ?? '',
+        instance_id: sentScreen.instance_id ?? '',
+        tool_name: sentScreen.log_tool_name ?? pending?.name ?? '',
+        command: sentScreen.log_command ?? pending?.detail ?? '',
+        choice_key: choiceKey,
+        choice_label: choiceLabel,
+        username: username ?? '',
+        created_at: createdAt,
+      }
+      setLocalReceipt(optimistic)
+      if (sessionId) {
+        void api<{ receipt: PushApprovalReceipt }>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/approval-receipts`, {
+          pane: pane ?? '',
+          agent_session: agentSession ?? '',
+          instance_id: sentScreen.instance_id ?? '',
+          tool_name: sentScreen.log_tool_name ?? pending?.name ?? '',
+          command: sentScreen.log_command ?? pending?.detail ?? '',
+          choice_key: choiceKey,
+          choice_label: choiceLabel,
+        }).then(
+          (res) => {
+            if (res?.receipt) {
+              setLocalReceipt(res.receipt)
+              onReceiptConfirmed?.(res.receipt)
+            } else {
+              onReceiptConfirmed?.(optimistic)
+            }
+          },
+          () => {
+            onReceiptConfirmed?.(optimistic)
+          },
+        )
+      } else {
+        onReceiptConfirmed?.(optimistic)
+      }
+    },
   })
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
@@ -1378,7 +1521,10 @@ export function InlineReply({
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
+  const confirm = useConfirm(screen, activeOpts, (keys, choice) => {
+    const keyMatch = activeOpts.find((o) => (choice && (o.rawLabel === choice || o.label === choice)) || (keys.length === 1 && o.key === keys[0]))
+    void send(choice ? { keys, choice, choiceKey: keyMatch?.key } : { keys, choiceKey: keyMatch?.key })
+  }, act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1411,13 +1557,22 @@ export function InlineReply({
     },
   )
   if (notWaitingState === 'dismissed') return null
+  if (activeReceipt) {
+    return (
+      <div className="convo-ask-receipt" role="status">
+        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
+      </div>
+    )
+  }
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // Errors are rendered at the top of the bottom-anchored card so option buttons
   // never shift upward underneath the pointer on failure.
   const activeRefusalCode = sendRefusalCode || driven.refusalCode || ''
   const needsTerminal =
+    timedOut ||
     notWaitingState === 'in_terminal' ||
+    activeRefusalCode === 'no_response_timeout' ||
     activeRefusalCode === 'cannot_verify' ||
     activeRefusalCode === 'menu_unreadable' ||
     activeRefusalCode === 'partial_sent' ||
@@ -1446,7 +1601,7 @@ export function InlineReply({
             className="btn btn-sm convo-ask-act"
             onClick={() => showTerminal()}
           >
-            {t('reply.answerInTerminal')}
+            {timedOut ? t('reply.openTerminal') : t('reply.answerInTerminal')}
           </button>
         </div>
       </div>
@@ -1573,14 +1728,29 @@ export function InlineReply({
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
-      {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
-      {logged && (
-        <div className="convo-ask-asked">
-          {logged.desc && <p className="convo-ask-desc">{logged.desc}</p>}
-          <pre className="convo-ask-block">{logged.what}</pre>
-        </div>
-      )}
-      {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
+      {(() => {
+        // C3: Prefer complete command/input from the session log over wrapped
+        // or clipped terminal screen text when available (Claude, Codex, Agy).
+        const authCmd = screen
+          ? resolveAuthoritativeCommand({
+              screenLogCommand: screen.log_command,
+              screenLogDesc: screen.log_description,
+              pending,
+              screenText: screen.text,
+            })
+          : null
+        if (authCmd) {
+          const descList = authCmd.desc ? [authCmd.desc] : block?.desc
+          return <Asked lines={authCmd.lines} desc={descList} notes={block?.notes} rawLines onOpenTerminal={showTerminal} />
+        }
+        return (
+          <>
+            {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
+            {logged && <Asked lines={logged.what.replace(/\r\n/g, '\n').split('\n')} desc={logged.desc ? [logged.desc] : undefined} rawLines onOpenTerminal={showTerminal} />}
+            {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
+          </>
+        )
+      })()}
       {codexPartial && opts.length > 0 && (
         <div className="convo-ask-conflict" role="note">
           <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
@@ -1639,8 +1809,9 @@ export function InlineReply({
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
+                const isSendingThis = busy && sendingKey === o.key
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '') + (isSendingThis ? ' is-sending' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>
@@ -1652,6 +1823,7 @@ export function InlineReply({
                         </span>
                       )}
                     </span>
+                    {isSendingThis && <span className="convo-ask-sending-tag">{t('reply.sendingChoice')}</span>}
                   </button>
                 )
               })}

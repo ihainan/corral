@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -12,7 +12,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
@@ -3020,6 +3020,31 @@ export function ConversationView({
               </span>
             )}
           </div>
+        )
+      })()}
+      {(() => {
+        if (!side || !rows.length) return null
+        const splitKeys = lineageBar?.splitKey ? new Set([lineageBar.splitKey]) : undefined
+        const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, splitKeys)
+        if (!waitingOthers.length) return null
+        const first = waitingOthers[0]
+        const headline = waitingOthers.length === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waitingOthers.length })
+        return (
+          <button
+            type="button"
+            className="convo-other-waiting"
+            aria-label={`${headline}: ${first.title}`}
+            onClick={() => first.onPick()}
+          >
+            <span className="convo-other-waiting-ic" aria-hidden="true">
+              <Bell size={14} strokeWidth={1.9} />
+            </span>
+            <span className="convo-other-waiting-label">{headline}</span>
+            <span className="convo-other-waiting-title">{first.title}</span>
+            <span className="convo-other-waiting-act" aria-hidden="true">
+              {t('convo.otherWaiting.jump')}
+            </span>
+          </button>
         )
       })()}
       {card && sessionCardData && (
@@ -6545,10 +6570,21 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
   const place = (r: ConvoListRow) => (first.includes(r.key) ? first.indexOf(r.key) : first.length)
   const [searchExpanded, setSearchExpanded] = useState(false)
   const [searchFocusTick, setSearchFocusTick] = useState(0)
-  const found = query.trim() ? rankSearchMatches(rows.filter((r) => rowMatchesQuery(r, query, matchQuery)), query) : rows
+  const [hostFilter, setHostFilter] = useState<number | null>(null)
+  const rowsByKey = useMemo(() => new Map(rows.map((r) => [r.key, r])), [rows])
+  const hostChips = useMemo(() => buildHostFilterChips(rows, rowsByKey), [rows, rowsByKey])
+  const activeHostFilter = hostFilter !== null && hostChips.some((c) => c.id === hostFilter) ? hostFilter : null
+  useEffect(() => {
+    if (hostFilter !== null && activeHostFilter === null) setHostFilter(null)
+  }, [hostFilter, activeHostFilter])
+  const hostRows = useMemo(
+    () => (activeHostFilter === null ? rows : rows.filter((r) => r.hostId === activeHostFilter)),
+    [rows, activeHostFilter],
+  )
+  const found = query.trim() ? rankSearchMatches(hostRows.filter((r) => rowMatchesQuery(r, query, matchQuery)), query) : hostRows
   const foundKeys = new Set(found.map((r) => r.key))
-  // Global approval protection: blocked agents filtered out by search remain 1 click away.
-  const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
+  // Global approval protection: blocked agents filtered out by search or host filter remain 1 click away.
+  const hiddenBlocked = query.trim() || activeHostFilter !== null ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
   const inOrder = query.trim() ? found : placed ? [...found].sort((a, b) => place(a) - place(b)) : found
   const groups: AgentGroup[] = query.trim()
     ? inOrder.length
@@ -6687,6 +6723,38 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         </div>
       )}
       {beforeGroups}
+      {hostChips.length >= 2 && (
+        <div className="convo-host-filters" role="tablist" aria-label={t('convo.hostFilter.label')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeHostFilter === null}
+            className={'convo-host-chip' + (activeHostFilter === null ? ' is-on' : '')}
+            onClick={() => setHostFilter(null)}
+          >
+            <span>{t('convo.hostFilter.all')}</span>
+          </button>
+          {hostChips.map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              role="tab"
+              aria-selected={activeHostFilter === chip.id}
+              aria-label={chip.hasPending ? t('convo.hostFilter.pending', { host: chip.name }) : chip.name}
+              className={'convo-host-chip' + (activeHostFilter === chip.id ? ' is-on' : '') + (chip.hasPending ? ' has-pending' : '')}
+              onClick={() => setHostFilter(activeHostFilter === chip.id ? null : chip.id)}
+            >
+              {chip.hasPending && (
+                <span
+                  className={'convo-host-dot ' + (chip.blockedCount > 0 ? 'is-blocked' : 'is-done')}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="convo-host-chip-name">{chip.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {showHintBanner && sideBanner}
       {hiddenBlocked.length > 0 && (
         <div className="convo-outside-blocked" role="region" aria-label={t('convo.lineage.outsideBlocked', { n: hiddenBlocked.length })}>
@@ -6718,7 +6786,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       {groups.map((g) => {
         const all: ConvoListRow[] = g.rows
           .map((p): ConvoListRow | undefined => {
-            const live = rows.find((r) => r.key === p.key)
+            const live = rowsByKey.get(p.key)
             return live
               ? {
                   ...live,
@@ -6936,14 +7004,20 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 { d: since },
               )
             : undefined
+          const reasonTag = g.kind === 'todo' ? todoReasonOf(r) : null
           const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
-            since || bgWords || drafted || (!flat && mark) ? (
+            since || bgWords || drafted || reasonTag || (!flat && mark) ? (
               <span className="convo-list-when">
                 {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
+                {reasonTag && (
+                  <span className={'convo-list-reason is-' + reasonTag.tone} data-reason={reasonTag.key}>
+                    {t(reasonTag.key)}
+                  </span>
+                )}
                 {/* (The words in their own span: a single-line row's menu button
                     takes their place on hover or focus, and its mark stays.) */}
-                {(bgWords || since || drafted) && (
+                {(bgWords || since || drafted) && !reasonTag && (
                   <span className="convo-list-when-t" title={!drafted ? sinceTip : undefined}>
                     {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '') + (bgSecondary ? ' is-secondary' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
                     {bgWords && (since || drafted) && ' · '}

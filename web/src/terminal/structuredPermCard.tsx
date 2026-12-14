@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { t } from '../i18n'
+import { relTime, t } from '../i18n'
+import { formatReceiptText } from './approvalReceiptLogic'
+import { choiceText } from './askText'
+import type { PushApprovalReceipt } from './pushEventsLogic'
 import { OwnBox } from './askCard'
 import { CodexPermissionCard } from './codexPermCard'
 import { isCodexPermissionRequest } from './codexPermLogic'
@@ -37,6 +40,7 @@ interface PermissionDecideResponse {
   id: string
   resolved_by?: string
   behavior?: string
+  receipt?: PushApprovalReceipt
 }
 
 interface PermissionReleaseResponse {
@@ -68,12 +72,16 @@ export function StructuredPermissionCard({
   sessionId,
   pane,
   request,
+  externalReceipt,
+  onReceiptConfirmed,
   onAct,
   onDone,
 }: {
   sessionId: string
   pane?: string
   request: ConvoPermissionRequest
+  externalReceipt?: PushApprovalReceipt | null
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
@@ -87,8 +95,10 @@ export function StructuredPermissionCard({
   const planReq = parseStructuredPlanRequest(request)
   const isSubagent = isSubagentPermissionRequest(request)
   const [busy, setBusy] = useState(false)
+  const [sendingBehavior, setSendingBehavior] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const [tab, setTab] = useState(0)
   const [preview, setPreview] = useState(-1)
   const [drafts, setDrafts] = useState<Map<number, QuestionAnswerDraft>>(() => createQuestionDrafts())
@@ -104,8 +114,10 @@ export function StructuredPermissionCard({
   useEffect(() => {
     const now = Date.now()
     setBusy(false)
+    setSendingBehavior(null)
     setError('')
     setResolvedStatus('')
+    setReceipt(null)
     setTab(0)
     setPreview(-1)
     setDrafts(createQuestionDrafts())
@@ -189,6 +201,7 @@ export function StructuredPermissionCard({
     if (busy) return
     onAct?.()
     setBusy(true)
+    setSendingBehavior(body.behavior)
     setError('')
     try {
       const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${sessionId}/conversation/permission`, {
@@ -196,6 +209,10 @@ export function StructuredPermissionCard({
         ...(pane ? { pane } : {}),
         ...body,
       })
+      if (res.receipt) {
+        setReceipt(res.receipt)
+        onReceiptConfirmed?.(res.receipt)
+      }
       setResolvedStatus(t('permHook.answeredHere'))
       onDone?.(res.resolved_by ?? 'corral')
     } catch (e) {
@@ -219,7 +236,17 @@ export function StructuredPermissionCard({
       }
     } finally {
       setBusy(false)
+      setSendingBehavior(null)
     }
+  }
+
+  const activeReceipt = externalReceipt ?? receipt
+  if (activeReceipt) {
+    return (
+      <div className="convo-ask-receipt" role="status">
+        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
+      </div>
+    )
   }
 
   if (resolvedStatus) {
@@ -512,7 +539,7 @@ export function StructuredPermissionCard({
       <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
         <button
           type="button"
-          className="convo-ask-opt"
+          className={'convo-ask-opt' + (busy && sendingBehavior === 'allow' ? ' is-sending' : '')}
           disabled={busy}
           onClick={() => void submitDecision({ behavior: 'allow' })}
         >
@@ -520,10 +547,11 @@ export function StructuredPermissionCard({
           <span className="convo-ask-what">
             <span className="convo-ask-label">{t('permHook.allow')}</span>
           </span>
+          {busy && sendingBehavior === 'allow' && <span className="convo-ask-sending-tag">{t('reply.sendingChoice')}</span>}
         </button>
         <button
           type="button"
-          className="convo-ask-opt"
+          className={'convo-ask-opt' + (busy && sendingBehavior === 'deny' ? ' is-sending' : '')}
           disabled={busy}
           onClick={() => void submitDecision({ behavior: 'deny', ...(cleanNote ? { message: cleanNote } : {}) })}
         >
@@ -531,6 +559,7 @@ export function StructuredPermissionCard({
           <span className="convo-ask-what">
             <span className="convo-ask-label">{t('permHook.deny')}</span>
           </span>
+          {busy && sendingBehavior === 'deny' && <span className="convo-ask-sending-tag">{t('reply.sendingChoice')}</span>}
         </button>
       </div>
       <form
@@ -571,16 +600,21 @@ export function StructuredPermissionStack({
   sessionId,
   pane,
   requests,
+  receipts,
+  onReceiptConfirmed,
   onAct,
   onDone,
 }: {
   sessionId: string
   pane?: string
   requests: readonly ConvoPermissionRequest[]
+  receipts?: readonly PushApprovalReceipt[]
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onAct?: () => void
   onDone?: (requestId: string, resolvedBy?: string) => void
 }) {
   if (requests.length === 0) return null
+  const receiptFor = (id: string) => receipts?.find((r) => r.instance_id && r.instance_id === id) ?? null
   if (requests.length === 1) {
     const req = requests[0]
     return (
@@ -589,6 +623,8 @@ export function StructuredPermissionStack({
         sessionId={sessionId}
         pane={pane}
         request={req}
+        externalReceipt={receiptFor(req.id)}
+        onReceiptConfirmed={onReceiptConfirmed}
         onAct={onAct}
         onDone={(resolvedBy) => onDone?.(req.id, resolvedBy)}
       />
@@ -602,6 +638,8 @@ export function StructuredPermissionStack({
           sessionId={sessionId}
           pane={pane}
           request={req}
+          externalReceipt={receiptFor(req.id)}
+          onReceiptConfirmed={onReceiptConfirmed}
           onAct={onAct}
           onDone={(resolvedBy) => onDone?.(req.id, resolvedBy)}
         />

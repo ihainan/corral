@@ -47,6 +47,7 @@ export interface ConvoListRow {
   bgN?: number // number of pending background subagents reported by herdr/bgProber
   model?: string // (the model its last turn was answered by, where known: said on a child's row)
   failed?: string // (done, not seen yet: the API error its turn ended on — workbench 11-23)
+  exited?: boolean // (latest agent process exited inside its pane, where known from conversation log)
   interrupted?: boolean // (latest ended turn was interrupted by the user: show "已中断" instead of "已完成")
   glance?: () => string // (what it is at — the step under way, or how its answer begins —, read only when its card is shown: doc UI item 9, 11-24)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
@@ -60,6 +61,8 @@ export interface ConvoListRow {
   pinned?: number // pinned at the top: its place among the pinned (the order they were pinned)
   projectKey?: string // normalized working directory path (for "Group by project")
   sessionGroup?: string // host + session label (for "Group by session")
+  hostId?: number // Corral host ID for host-filter chips
+  hostName?: string // display host name for host-filter chips
   parentKey?: string // agentKey of confirmed herdr parent within the same server
   lineageSource?: string
   waitKind?: string // when liveStatus === 'blocked', classified wait kind matching askTextData.json
@@ -288,6 +291,101 @@ export const isUnseenDoneRow = (r: ConvoListRow, liveKeys: { has(key: string): b
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
   isWaitingForUserRow(r) || isUnseenDoneRow(r, liveKeys)
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
+
+export type TodoReasonTag = {
+  key: 'convo.reason.approve' | 'convo.reason.question' | 'convo.reason.input' | 'convo.reason.exited' | 'convo.reason.error'
+  tone: 'blocked' | 'failed' | 'exited'
+}
+
+// Classifies the concise right-aligned reason pill shown on rows in the
+// "Needs you" group using existing live status data (no screen guessing).
+export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'lastStatus' | 'lost' | 'reconnecting' | 'waitKind' | 'failed' | 'exited'>): TodoReasonTag | null {
+  if (r.lost || r.reconnecting) {
+    if (r.status === 'unknown' && r.lastStatus === 'blocked') {
+      return { key: 'convo.reason.input', tone: 'blocked' }
+    }
+    return null
+  }
+  const st = r.liveStatus ?? r.status
+  if (st === 'blocked') {
+    switch (r.waitKind) {
+      case 'approve':
+      case 'plan':
+      case 'confirm':
+        return { key: 'convo.reason.approve', tone: 'blocked' }
+      case 'question':
+        return { key: 'convo.reason.question', tone: 'blocked' }
+      default:
+        return { key: 'convo.reason.input', tone: 'blocked' }
+    }
+  }
+  if (st === 'done' && r.failed) {
+    return { key: 'convo.reason.error', tone: 'failed' }
+  }
+  if (st === 'done' && r.exited) {
+    return { key: 'convo.reason.exited', tone: 'exited' }
+  }
+  return null
+}
+
+export interface HostFilterChip {
+  id: number
+  name: string
+  total: number
+  blockedCount: number
+  todoCount: number
+  hasPending: boolean
+}
+
+// Aggregates host filter chips for the agent list when sessions span multiple
+// hosts. Hosts with waiting/pending sessions carry hasPending=true (and
+// blockedCount>0 for urgent approval/input waits) so a dot renders before the name.
+export function buildHostFilterChips(rows: readonly ConvoListRow[], liveKeys?: { has(key: string): boolean }): HostFilterChip[] {
+  const keys = liveKeys ?? new Set(rows.map((r) => r.key))
+  const byHost = new Map<number, HostFilterChip>()
+  for (const r of rows) {
+    if (typeof r.hostId !== 'number' || r.hostId <= 0 || !r.hostName) continue
+    let chip = byHost.get(r.hostId)
+    if (!chip) {
+      chip = { id: r.hostId, name: r.hostName, total: 0, blockedCount: 0, todoCount: 0, hasPending: false }
+      byHost.set(r.hostId, chip)
+    }
+    chip.total++
+    if (!r.lost && !r.reconnecting) {
+      if (isLiveBlocked(r)) {
+        chip.blockedCount++
+        chip.todoCount++
+        chip.hasPending = true
+      } else if (isTodoRow(r, keys)) {
+        chip.todoCount++
+        chip.hasPending = true
+      }
+    }
+  }
+  if (byHost.size < 2) return []
+  return [...byHost.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) || a.id - b.id)
+}
+
+// Returns live-blocked agents other than the conversation currently viewed (and
+// any conversation currently open in a side-by-side split), newest wait first,
+// for the clickable top "N agents need you" banner.
+export function otherWaitingAgents(
+  rows: readonly ConvoListRow[],
+  currentKey: string | null,
+  splitKeys?: ReadonlySet<string>,
+): ConvoListRow[] {
+  const waiting: ConvoListRow[] = []
+  for (const r of rows) {
+    if (r.lost || r.reconnecting) continue
+    if (!isLiveBlocked(r)) continue
+    if (currentKey !== null && r.key === currentKey) continue
+    if (splitKeys?.has(r.key)) continue
+    if (r.current || r.inSplit) continue
+    waiting.push(r)
+  }
+  if (waiting.length <= 1) return waiting
+  return waiting.sort((a, b) => (b.since ?? 0) - (a.since ?? 0) || a.key.localeCompare(b.key))
+}
 
 // Group header count: for status buckets where a parent tree may pull idle/other
 // members into the group ("todo", "working"), count only rows whose own status

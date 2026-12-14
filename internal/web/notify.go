@@ -233,16 +233,18 @@ func (s *Server) agentsWaiting(user int64) int {
 // session): which wait is under way, the "needs you" alert sent for it, and
 // the single-use tokens its buttons answer with.
 type waitAlerts struct {
-	mu             sync.Mutex
-	seq            uint64
-	waiting        map[string]uint64        // tag → the wait under way
-	cancels        map[string]chan struct{} // tag → closed when that wait ends or is superseded
-	lastInput      map[string]time.Time     // tag → timestamp of last real input sent to that pane
-	sent           map[string]*waitAlert    // tag → the alert shown for it
-	tokens         map[string]*waitAlert    // a button's token → its alert
-	nowFn          func() time.Time         // overrideable in tests; defaults to time.Now
-	maxSent        int                      // fallback hard cap on sent (defaults to maxSentAlerts)
-	isSessionEnded func(user int64, sessionID string) bool
+	mu                   sync.Mutex
+	seq                  uint64
+	waiting              map[string]uint64        // tag → the wait under way
+	cancels              map[string]chan struct{} // tag → closed when that wait ends or is superseded
+	doneCancels          map[string]chan struct{} // tag → closed when a pending done settle wait is cancelled by a new turn
+	consecutiveApprovals map[string]int           // tag → consecutive approval/question count within an uninterrupted turn streak
+	lastInput            map[string]time.Time     // tag → timestamp of last real input sent to that pane
+	sent                 map[string]*waitAlert    // tag → the alert shown for it
+	tokens               map[string]*waitAlert    // a button's token → its alert
+	nowFn                func() time.Time         // overrideable in tests; defaults to time.Now
+	maxSent              int                      // fallback hard cap on sent (defaults to maxSentAlerts)
+	isSessionEnded       func(user int64, sessionID string) bool
 }
 
 const maxSentAlerts = 4096
@@ -371,6 +373,61 @@ func (a *waitAlerts) forgetPane(tag string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.lastInput, tag)
+	delete(a.consecutiveApprovals, tag)
+	if ch := a.doneCancels[tag]; ch != nil {
+		close(ch)
+		delete(a.doneCancels, tag)
+	}
+}
+
+// armDoneWait cancels any previous done-settle wait on tag and returns a fresh
+// channel that is closed immediately if a new working/blocked turn starts.
+func (a *waitAlerts) armDoneWait(tag string) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.doneCancels == nil {
+		a.doneCancels = map[string]chan struct{}{}
+	}
+	if prev := a.doneCancels[tag]; prev != nil {
+		close(prev)
+	}
+	ch := make(chan struct{})
+	a.doneCancels[tag] = ch
+	return ch
+}
+
+// cancelDoneWait cancels any in-flight done-settle wait on tag (e.g. when the
+// agent starts a new working turn within the 5-second quiet window).
+func (a *waitAlerts) cancelDoneWait(tag string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ch := a.doneCancels[tag]; ch != nil {
+		close(ch)
+		delete(a.doneCancels, tag)
+	}
+}
+
+// nextApprovalCount increments and returns the consecutive approval/question
+// count for tag (1, 2, 3, ...) until resetApprovalCount is called when the
+// session finishes its turn, goes idle, or exits.
+func (a *waitAlerts) nextApprovalCount(tag string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.consecutiveApprovals == nil {
+		a.consecutiveApprovals = map[string]int{}
+	}
+	if len(a.consecutiveApprovals) > 5000 {
+		a.consecutiveApprovals = map[string]int{}
+	}
+	a.consecutiveApprovals[tag]++
+	return a.consecutiveApprovals[tag]
+}
+
+// resetApprovalCount clears the consecutive approval counter for tag.
+func (a *waitAlerts) resetApprovalCount(tag string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.consecutiveApprovals, tag)
 }
 
 // waitAlert is a "needs you" alert sent for one wait.
@@ -530,6 +587,17 @@ func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
 			delete(a.lastInput, tag)
 		}
 	}
+	for tag := range a.doneCancels {
+		if strings.HasPrefix(tag, prefix) {
+			close(a.doneCancels[tag])
+			delete(a.doneCancels, tag)
+		}
+	}
+	for tag := range a.consecutiveApprovals {
+		if strings.HasPrefix(tag, prefix) {
+			delete(a.consecutiveApprovals, tag)
+		}
+	}
 	a.mu.Unlock()
 	var out []*waitAlert
 	for _, tag := range tags {
@@ -602,6 +670,7 @@ var (
 	waitConfirmDelays    = []time.Duration{2300 * time.Millisecond, 3000 * time.Millisecond} // cumulative ~3s, ~6s
 	waitScreenTimeout    = 5 * time.Second
 	subagentNotifyDelay  = 30 * time.Second
+	doneSettleDelay      = 5 * time.Second
 	lineageConfirmWait   = 3 * time.Second
 	herdrBellDedupWindow = 3 * time.Second
 
@@ -619,6 +688,7 @@ type notifyTimingCfg struct {
 	confirmDelays []time.Duration
 	subDelay      time.Duration
 	subDelayFn    func(seconds int) time.Duration
+	doneSettle    time.Duration
 	lineageWait   time.Duration
 	bellDedup     time.Duration
 }
@@ -631,6 +701,7 @@ func readNotifyTiming() notifyTimingCfg {
 		confirmDelays: append([]time.Duration(nil), waitConfirmDelays...),
 		subDelay:      subagentNotifyDelay,
 		subDelayFn:    subagentDelayFn,
+		doneSettle:    doneSettleDelay,
 		lineageWait:   lineageConfirmWait,
 		bellDedup:     herdrBellDedupWindow,
 	}
@@ -1304,6 +1375,12 @@ func (s *Server) probeSubagentWaitKind(sess *term.Session, tr herdr.Transition, 
 // and replaces a "needs you" alert once the agent no longer waits.
 func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
 	tag := s.paneAlertTag(sess, tr.Pane.ID)
+	if tr.To == herdr.StatusWorking || tr.To == herdr.StatusBlocked || tr.To == herdr.StatusGone {
+		s.waitAlerts.cancelDoneWait(tag)
+	}
+	if tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle || tr.To == herdr.StatusGone {
+		s.waitAlerts.resetApprovalCount(tag)
+	}
 	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
 		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
 	}
@@ -1312,7 +1389,14 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		s.waitAlerts.forgetPane(tag)
 		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, convoStateKey(sess, tr.Pane.ID))
 		if tr.From != herdr.StatusBlocked {
-			s.waitAlerts.end(tag)
+			if al := s.waitAlerts.end(tag); al != nil && (s.notifier != nil || getSendAlertHook() != nil) {
+				tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
+				note := notify.Note{
+					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+					URL: agentAddress(sess.ID, tr.Pane.ID), Tag: tag, Replace: true, Quiet: true, Kind: "handled",
+				}
+				s.replaceAlert(al.user, al, note, false)
+			}
 		}
 	} else if tr.Pane.Agent != "" && !strings.EqualFold(tr.Pane.Agent, "codex") {
 		s.codexPerms.forgetPaneKey(s, sess.OwnerID, sess.HostID, convoStateKey(sess, tr.Pane.ID))
@@ -1629,6 +1713,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 		}
 		doneAt := time.Now().UnixMilli()
+		doneCancelCh := s.waitAlerts.armDoneWait(tag)
 		// Wait for bgProber to settle (to read said/failed/bg count); still
 		// send the completion alert if background tasks are running, skipping
 		// only when another round has superseded this one (bgMoved).
@@ -1735,6 +1820,26 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				if !prefs.NotifyDone {
 					s.recordNotifySuppression(sess.OwnerID, "done", tr.Pane.Agent, "disabled_by_pref")
 					return
+				}
+				// Confirm the session stays quiet for doneSettleDelay (5s) without
+				// starting a new turn before pushing a completion alert (B2).
+				if settle := readNotifyTiming().doneSettle; settle > 0 {
+					rem := settle - time.Since(time.UnixMilli(doneAt))
+					if rem > 0 {
+						tm := time.NewTimer(rem)
+						select {
+						case <-tm.C:
+						case <-doneCancelCh:
+							tm.Stop()
+							return
+						case <-sess.Finished():
+							tm.Stop()
+							return
+						}
+					}
+					if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
+						return
+					}
 				}
 				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
 				rawSaid := outcome.said
@@ -2349,24 +2454,6 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 	}
 
 	who := s.alertWhoDetail(sess, h, tr, parentPane)
-	rawEn, rawZh := w.reasonFor(tr.Pane.Agent)
-	tEn, tZh, bEn, bZh := alertText(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, rawEn, rawZh, who.ctxEn, who.ctxZh)
-	note := notify.Note{
-		Title:       tEn,
-		TitleZh:     tZh,
-		Body:        bEn,
-		BodyZh:      bZh,
-		Detail:      inPageDetailLine(rawEn),
-		DetailZh:    inPageDetailLine(rawZh),
-		SummaryKind: notify.SummaryNeeds,
-		Subagent:    isSub,
-		URL:         agentAddress(sess.ID, tr.Pane.ID),
-		Tag:         tag,
-		Distinct:    true, // (another wait than the last alert of this pane)
-		Quiet:       false,
-		Kind:        "needs",
-	}
-	who.applyTo(&note)
 	termID, stateSeq := tr.Pane.TerminalID, tr.Pane.StateSeq
 	if hp, ok := s.herdrSocks.paneOf(sess.ID, tr.Pane.ID); ok {
 		if hp.TerminalID != "" {
@@ -2398,17 +2485,16 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		round:      s.paneRound(sess.ID, tr.Pane.ID),
 		waitRound:  s.paneWaitRound(sess.ID, tr.Pane.ID),
 	}
-	firstLine := func(s string) string {
-		if i := strings.IndexByte(s, '\n'); i >= 0 {
-			return s[:i]
-		}
-		return s
-	}
-	// Buttons are attached ONLY when the final displayed body line matches the
-	// raw unmasked, unclipped screen prompt verbatim apart from whitespace.
+	// Resolve Claude log instance up front so the notification title can use
+	// the authoritative command from the session log instead of truncated screen
+	// lines (B1), while still enforcing strict quick-button gating below.
 	allowQuickButtons := true
+	logTitleDetailEn, logTitleDetailZh := "", ""
 	if digest != "" && tr.Pane.Agent == "claude" && rawScreen != "" {
 		if match, logPath, relID, sem := s.resolveHerdrAlertInstance(context.Background(), sess, tr.Pane, rawScreen); match.Status == convo.InstanceOK && match.ID != "" {
+			if _, primary, _ := convo.ClaudeToolInputDisplay(match.ToolName, match.ToolInput); primary != "" {
+				logTitleDetailEn, logTitleDetailZh = primary, primary
+			}
 			bashMultiline := false
 			if match.ToolName == "Bash" && len(match.ToolInput) > 0 {
 				var bi struct {
@@ -2435,6 +2521,55 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			allowQuickButtons = false
 		}
 	}
+	if logTitleDetailEn == "" {
+		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
+			if w.kind == waitKindApprove && logAsk.command != "" {
+				logTitleDetailEn, logTitleDetailZh = logAsk.command, logAsk.command
+			} else if w.kind == waitKindQuestion && (logAsk.question != "" || logAsk.questionZh != "") {
+				logTitleDetailEn, logTitleDetailZh = logAsk.question, logAsk.questionZh
+			}
+		}
+	}
+	rawEn, rawZh := w.reasonFor(tr.Pane.Agent)
+	tEn, tZh, bEn, bZh := alertText(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, rawEn, rawZh, who.ctxEn, who.ctxZh)
+	titleDetailEn, titleDetailZh := logTitleDetailEn, logTitleDetailZh
+	if titleDetailEn == "" && titleDetailZh == "" {
+		switch w.kind {
+		case waitKindApprove:
+			titleDetailEn, titleDetailZh = w.command, w.command
+		case waitKindQuestion:
+			titleDetailEn, titleDetailZh = w.question, w.questionZh
+		}
+	}
+	tEn, tZh = formatWaitingAlertTitle(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, titleDetailEn, titleDetailZh, tEn, tZh)
+	if w.kind == waitKindApprove || w.kind == waitKindQuestion || w.kind == waitKindPlan {
+		approvalN := s.waitAlerts.nextApprovalCount(tag)
+		tEn, tZh = appendApprovalCountSuffix(tEn, tZh, approvalN)
+	}
+	note := notify.Note{
+		Title:       tEn,
+		TitleZh:     tZh,
+		Body:        bEn,
+		BodyZh:      bZh,
+		Detail:      inPageDetailLine(rawEn),
+		DetailZh:    inPageDetailLine(rawZh),
+		SummaryKind: notify.SummaryNeeds,
+		Subagent:    isSub,
+		URL:         agentAddress(sess.ID, tr.Pane.ID),
+		Tag:         tag,
+		Distinct:    true, // (another wait than the last alert of this pane)
+		Quiet:       false,
+		Kind:        "needs",
+	}
+	who.applyTo(&note)
+	firstLine := func(s string) string {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+	// Buttons are attached ONLY when the final displayed body line matches the
+	// raw unmasked, unclipped screen prompt verbatim apart from whitespace.
 	if allowQuickButtons && w.complete && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) && len(w.menu) >= 2 && digest != "" {
 		first, last := w.menu[0], w.menu[len(w.menu)-1]
 		firstZh, lastZh := translateChoiceZh(first.label), translateChoiceZh(last.label)

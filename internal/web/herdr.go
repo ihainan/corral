@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"sort"
@@ -2241,10 +2242,20 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
 			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
 				resp["prompt_kind"] = sem.Kind
-				if instID, instStatus := s.resolveHerdrScreenClaudeInstance(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, sem); instID != "" {
-					resp["instance_id"] = instID
-					if instStatus != "" {
-						resp["instance_status"] = instStatus
+				if info := s.resolveHerdrScreenClaudeInfo(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, sem); info.instID != "" {
+					resp["instance_id"] = info.instID
+					if info.status != "" {
+						resp["instance_status"] = info.status
+					}
+					if info.status == convo.InstanceOK && len(info.toolInput) > 0 {
+						if kind, primary, desc := convo.ClaudeToolInputDisplay(info.toolName, info.toolInput); primary != "" {
+							resp["log_tool_name"] = info.toolName
+							resp["log_command_kind"] = kind
+							resp["log_command"] = primary
+							if desc != "" {
+								resp["log_description"] = desc
+							}
+						}
 					}
 				}
 			}
@@ -2345,6 +2356,56 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		go s.syncHerdrSeen(sess, socket, pane)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
+}
+
+// POST /api/sessions/{id}/herdr/panes/{pane}/unread {"session":…}
+// Explicitly marks a completed/idle agent pane as unread for the current user,
+// persisted in SQLite (agent_seen.unread = 1) and synced across devices.
+func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
+	pane := r.PathValue("pane")
+	var b struct {
+		Session string `json:"session"`
+	}
+	if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	if len(b.Session) > 128 {
+		writeError(w, http.StatusBadRequest, "bad_request", "session is too long")
+		return
+	}
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	if !validSessionPane(sess.CurrentPersistence(), pane) {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid pane is required")
+		return
+	}
+	if sess.CurrentPersistence() == store.PersistTmux {
+		marked, err := s.tmuxWatch.markUnread(r.Context(), sess, pane, b.Session)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})
+		return
+	}
+	if sess.CurrentPersistence() != store.PersistHerdr {
+		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
+		return
+	}
+	rs := s.herdrSocks.roundsOf(sess.ID)
+	if rs == nil {
+		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
+		return
+	}
+	marked, err := rs.markUnread(pane, b.Session)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})
 }
 
 // syncHerdrSeen mirrors a Chat Mode "seen" acknowledgment to Herdr CLI so the

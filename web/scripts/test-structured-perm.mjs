@@ -1027,6 +1027,23 @@ export function normalizeInlineText(s) { return s }
 `,
   ).toString('base64')}`
 
+  const receiptLogicSrc = readFileSync(
+    fileURLToPath(new URL('../src/terminal/approvalReceiptLogic.ts', import.meta.url)),
+    'utf8',
+  )
+  const receiptLogicUrl = toDataUrl(receiptLogicSrc)
+  const askTextDataRaw = readFileSync(
+    fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)),
+    'utf8',
+  )
+  const askTextDataUrl = `data:text/javascript;base64,${Buffer.from(`export default ${askTextDataRaw}`).toString('base64')}`
+  const askTextSrc = readFileSync(
+    fileURLToPath(new URL('../src/terminal/askText.ts', import.meta.url)),
+    'utf8',
+  )
+    .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
+    .replace(/from '\.\/askTextData\.json'/g, `from '${askTextDataUrl}'`)
+  const askTextUrl = toDataUrl(askTextSrc)
   const cardRewritten =
     `import React from '${reactStubUrl}'\n` +
     cardSrc
@@ -1034,7 +1051,9 @@ export function normalizeInlineText(s) { return s }
       .replace(/from '\.\.\/api'/g, `from '${apiStubUrl}'`)
       .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
       .replace(/from '\.\/askCard'/g, `from '${ownBoxStubUrl}'`)
+      .replace(/from '\.\/askText'/g, `from '${askTextUrl}'`)
       .replace(/from '\.\/structuredPermLogic'/g, `from '${logicUrl}'`)
+      .replace(/from '\.\/approvalReceiptLogic'/g, `from '${receiptLogicUrl}'`)
       .replace(/from '\.\/(?:codexPermCard|codexPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
   const { StructuredPermissionCard } = await import(toDataUrl(cardRewritten, true))
 

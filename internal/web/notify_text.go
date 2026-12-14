@@ -52,15 +52,93 @@ var alertActions = map[alertKind]alertActionLabel{
 }
 
 const (
-	alertTitleMaxZh  = 30  // keep Chinese titles readable on phone lock screens
-	alertTaskMaxEn   = 40  // max English task name length
-	alertReasonMax   = 100 // max length for body line 1 (reason / question)
-	alertParentMaxZh = 20  // max parent task name length in context line
-	alertParentMaxEn = 30
-	inPageDetailMax  = 160 // max length for rich in-page card summary (~160 chars)
-	inPageTaskMax    = 120 // max length for rich in-page task name (2 lines)
-	inPageParentMax  = 60  // max length for rich in-page parent session name
+	alertTitleMaxZh       = 30  // keep Chinese titles readable on phone lock screens
+	alertTaskMaxEn        = 40  // max English task name length
+	alertTitleDetailMaxZh = 48  // max Chinese title length when command/question is included
+	alertTitleDetailMaxEn = 72  // max English title length when command/question is included
+	alertReasonMax        = 100 // max length for body line 1 (reason / question)
+	alertParentMaxZh      = 20  // max parent task name length in context line
+	alertParentMaxEn      = 30
+	inPageDetailMax       = 160 // max length for rich in-page card summary (~160 chars)
+	inPageTaskMax         = 120 // max length for rich in-page task name (2 lines)
+	inPageParentMax       = 60  // max length for rich in-page parent session name
 )
+
+// formatWaitingAlertTitle formats approval and question notification titles in
+// the "Task: Request to run <cmd>" / "任务名：请求运行 <cmd>" style when a
+// concrete command or question is known, keeping secrets masked before clipping.
+// Falls back to fallbackEn/fallbackZh when no detail is available.
+func formatWaitingAlertTitle(kind alertKind, subagent bool, taskEn, taskZh, detailEn, detailZh, fallbackEn, fallbackZh string) (titleEn, titleZh string) {
+	if kind != alertApprove && kind != alertQuestion {
+		return fallbackEn, fallbackZh
+	}
+	dEn := strings.TrimSpace(maskSecrets(normalizeSpace(detailEn)))
+	dZh := strings.TrimSpace(maskSecrets(normalizeSpace(detailZh)))
+	if dEn == "" && dZh == "" {
+		return fallbackEn, fallbackZh
+	}
+	if dEn == "" {
+		dEn = dZh
+	}
+	if dZh == "" {
+		dZh = dEn
+	}
+	tEn := strings.TrimSpace(maskSecrets(normalizeSpace(taskEn)))
+	tZh := strings.TrimSpace(maskSecrets(normalizeSpace(taskZh)))
+
+	var verbEn, verbZh string
+	if kind == alertApprove {
+		if subagent {
+			verbEn, verbZh = "Subagent request to run ", "子智能体请求运行 "
+		} else {
+			verbEn, verbZh = "Request to run ", "请求运行 "
+		}
+	} else {
+		if subagent {
+			verbEn, verbZh = "Subagent question: ", "子智能体提问："
+		} else {
+			verbEn, verbZh = "Question: ", "提问："
+		}
+	}
+
+	if tEn != "" {
+		clippedTask := clipWords(tEn, 28)
+		budget := alertTitleDetailMaxEn - len([]rune(clippedTask)) - 2 - len([]rune(verbEn))
+		if budget < 16 {
+			budget = 16
+		}
+		titleEn = clippedTask + ": " + verbEn + clipWords(dEn, budget)
+	} else {
+		titleEn = verbEn + clipWords(dEn, alertTitleDetailMaxEn-len([]rune(verbEn)))
+	}
+
+	if tZh != "" {
+		clippedTask := clipWords(tZh, 18)
+		budget := alertTitleDetailMaxZh - len([]rune(clippedTask)) - 1 - len([]rune(verbZh))
+		if budget < 12 {
+			budget = 12
+		}
+		titleZh = clippedTask + "：" + verbZh + clipWords(dZh, budget)
+	} else {
+		titleZh = verbZh + clipWords(dZh, alertTitleDetailMaxZh-len([]rune(verbZh)))
+	}
+	return maskSecrets(titleEn), maskSecrets(titleZh)
+}
+
+// appendApprovalCountSuffix appends " (#N)" / "（第 N 次）" to a notification
+// title for consecutive approval requests (N >= 2) on the same session pane.
+func appendApprovalCountSuffix(titleEn, titleZh string, count int) (string, string) {
+	if count < 2 {
+		return titleEn, titleZh
+	}
+	if titleEn != "" {
+		titleEn = fmt.Sprintf("%s (#%d)", titleEn, count)
+	}
+	if titleZh != "" {
+		titleZh = fmt.Sprintf("%s（第 %d 次）", titleZh, count)
+	}
+	return titleEn, titleZh
+}
 
 // clipWords shortens s to at most maxRunes runes with a trailing ellipsis,
 // avoiding cutting inside the middle of an ASCII word when a nearby boundary

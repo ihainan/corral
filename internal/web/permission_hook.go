@@ -2743,7 +2743,40 @@ func (s *Server) clearSubagentPermAlert(reqID string) {
 	if s == nil || reqID == "" {
 		return
 	}
-	s.waitAlerts.end(subagentPermAlertTag(reqID))
+	tag := subagentPermAlertTag(reqID)
+	al := s.waitAlerts.end(tag)
+	if al == nil {
+		return
+	}
+	tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
+	targetURL := "/agents"
+	if al.session != "" {
+		targetURL = agentAddress(al.session, al.pane)
+	}
+	note := notify.Note{
+		Title:   tEn,
+		TitleZh: tZh,
+		Body:    bEn,
+		BodyZh:  bZh,
+		URL:     targetURL,
+		Tag:     tag,
+		Replace: true,
+		Quiet:   true,
+		Kind:    "handled",
+	}
+	who := alertWhoMeta{
+		taskEn:   al.taskEn,
+		taskZh:   al.taskZh,
+		ctxEn:    al.ctxEn,
+		ctxZh:    al.ctxZh,
+		host:     al.host,
+		agentEn:  al.agentEn,
+		agentZh:  al.agentZh,
+		parentEn: al.parentEn,
+		parentZh: al.parentZh,
+	}
+	who.applyTo(&note)
+	s.replaceAlert(al.user, al, note, false)
 }
 
 func formatPermNotifySummary(toolName string, toolInput json.RawMessage) (en, zh string) {
@@ -3054,12 +3087,24 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	}
 	rawEn, rawZh := formatPermNotifySummary(req.ToolName, req.ToolInput)
 	tEn, tZh, bEn, bZh := alertText(kind, true, taskEn, taskZh, rawEn, rawZh, ctxEn, ctxZh)
+	titleDetailEn, titleDetailZh := "", ""
+	if kind == alertApprove {
+		if _, primary, _ := convo.ClaudeToolInputDisplay(req.ToolName, req.ToolInput); primary != "" {
+			titleDetailEn, titleDetailZh = primary, primary
+		}
+	} else if kind == alertQuestion {
+		titleDetailEn, titleDetailZh = rawEn, rawZh
+	}
+	tEn, tZh = formatWaitingAlertTitle(kind, true, taskEn, taskZh, titleDetailEn, titleDetailZh, tEn, tZh)
 
 	tag := subagentPermAlertTag(req.ID)
+	countTag := tag
 	targetURL := "/agents"
 	if parentSess != nil {
 		targetURL = agentAddress(parentSess.ID, parentPane)
+		countTag = s.paneAlertTag(parentSess, parentPane)
 	}
+	tEn, tZh = appendApprovalCountSuffix(tEn, tZh, s.waitAlerts.nextApprovalCount(countTag))
 
 	who := alertWhoMeta{
 		taskEn:   taskEn,
@@ -3104,6 +3149,40 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		return out == notify.SendSent || out == notify.SendHeld
 	}
 
+	wait := s.waitAlerts.begin(tag)
+	// Re-check pending right after begin in case resolved concurrently.
+	if lookup, found := s.permHooks.lookup(tgt.OwnerID, tgt.HostID, req.ID); !found || !lookup.pending {
+		s.waitAlerts.end(tag)
+		return
+	}
+	sessID := ""
+	if parentSess != nil {
+		sessID = parentSess.ID
+	}
+	al := &waitAlert{
+		tag:             tag,
+		wait:            wait,
+		user:            tgt.OwnerID,
+		session:         sessID,
+		pane:            parentPane,
+		taskEn:          who.taskEn,
+		taskZh:          who.taskZh,
+		ctxEn:           who.ctxEn,
+		ctxZh:           who.ctxZh,
+		host:            who.host,
+		agentEn:         who.agentEn,
+		agentZh:         who.agentZh,
+		parentEn:        who.parentEn,
+		parentZh:        who.parentZh,
+		subagent:        true,
+		permReqID:       req.ID,
+		permHostID:      tgt.HostID,
+		permHostName:    hostName,
+		permLaunchToken: req.LaunchToken,
+		permToolName:    req.ToolName,
+		permAgentType:   req.AgentType,
+	}
+
 	// Wire push quick-reply actions (Allow / Deny) for ordinary tool approvals
 	// when the full summary is displayed verbatim without secret masking or
 	// clipping AND (for file-modifying tools like Write/Edit/MultiEdit/NotebookEdit)
@@ -3112,55 +3191,20 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	if req.ToolName != "AskUserQuestion" && !prefs.NotifyTitleOnly &&
 		rawEn != "" && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) &&
 		permNotifyAllowsQuickApprove(req.ToolName, req.ToolInput, permNotifyRendered{}) {
-		wait := s.waitAlerts.begin(tag)
-		// Re-check pending right after begin in case resolved concurrently.
-		if lookup, found := s.permHooks.lookup(tgt.OwnerID, tgt.HostID, req.ID); !found || !lookup.pending {
-			s.waitAlerts.end(tag)
-			return
-		}
 		tok := randomToken()
-		sessID := ""
-		if parentSess != nil {
-			sessID = parentSess.ID
-		}
-		al := &waitAlert{
-			tag:             tag,
-			wait:            wait,
-			user:            tgt.OwnerID,
-			session:         sessID,
-			pane:            parentPane,
-			token:           tok,
-			keys:            map[string]bool{"1": true, "2": true},
-			choices:         map[string]string{"1": "Allow", "2": "Deny"},
-			taskEn:          who.taskEn,
-			taskZh:          who.taskZh,
-			ctxEn:           who.ctxEn,
-			ctxZh:           who.ctxZh,
-			host:            who.host,
-			agentEn:         who.agentEn,
-			agentZh:         who.agentZh,
-			parentEn:        who.parentEn,
-			parentZh:        who.parentZh,
-			subagent:        true,
-			permReqID:       req.ID,
-			permHostID:      tgt.HostID,
-			permHostName:    hostName,
-			permLaunchToken: req.LaunchToken,
-			permToolName:    req.ToolName,
-			permAgentType:   req.AgentType,
-		}
+		al.token = tok
+		al.keys = map[string]bool{"1": true, "2": true}
+		al.choices = map[string]string{"1": "Allow", "2": "Deny"}
 		note.Actions = []notify.Action{
 			{Action: "1", Title: "Allow", TitleZh: "允许"},
 			{Action: "2", Title: "Deny", TitleZh: "拒绝"},
 		}
 		note.Answer = tok
-		s.waitAlerts.send(al, func() bool {
-			return sendFn(note)
-		})
-		return
 	}
 
-	sendFn(note)
+	s.waitAlerts.send(al, func() bool {
+		return sendFn(note)
+	})
 }
 
 func (s *Server) answerSubagentPermFromPush(w http.ResponseWriter, r *http.Request, al *waitAlert, key string) {
@@ -3775,6 +3819,23 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if res != nil && res.ResolvedBy != "" {
 		resolvedBy = res.ResolvedBy
 	}
+	receiptChoice := choice
+	if receiptChoice == "" {
+		receiptChoice = decideParams.Behavior
+	}
+	receiptCmd := ""
+	if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
+		receiptCmd = primary
+	}
+	savedReceipt, recErr := s.recordApprovalReceipt(r.Context(), r, sess, store.ApprovalReceipt{
+		Pane:         b.Pane,
+		AgentSession: lookup.req.SessionID,
+		InstanceID:   lookup.req.ID,
+		ToolName:     lookup.req.ToolName,
+		Command:      receiptCmd,
+		ChoiceKey:    decideParams.Behavior,
+		ChoiceLabel:  receiptChoice,
+	}, "")
 	resp := map[string]any{
 		"ok":          true,
 		"id":          lookup.req.ID,
@@ -3783,6 +3844,9 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	}
 	if choice != "" {
 		resp["choice"] = choice
+	}
+	if recErr == nil && savedReceipt.ID > 0 {
+		resp["receipt"] = savedReceipt
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

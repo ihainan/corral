@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -13,7 +13,7 @@ import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
-import { getLang, hasKey, t, type I18nKey } from '../i18n'
+import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
@@ -33,6 +33,10 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
+import { formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
+import { onPushApprovalReceipt } from '../terminal/pushEvents'
+import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
+import { choiceText } from '../terminal/askText'
 import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
@@ -355,6 +359,11 @@ interface LiveAgentHandle {
 // Where an entry is, as its row says it: its host only where the list has
 // more than one; its workspace (herdr's "~" at home says nothing), or tmux.
 // Which program runs in it, its icon says (one without an icon of its own: its name).
+// Keys explicitly marked unread while currently open in the foreground so
+// auto-seen does not immediately clear the dot before the user leaves and
+// re-opens the conversation.
+const manuallyUnreadKeys = new Set<string>()
+
 const whereOf = (e: Entry, hosts: number, title = '') => {
   const host = hosts > 1 ? e.s.host_name : ''
   const r = e.row
@@ -2119,6 +2128,27 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !stack && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
+      (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && !!e.pane
+        ? {
+            label: t('agents.markUnread'),
+            icon: <CircleDot size={16} />,
+            onSelect: () => {
+              if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
+              void api('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+                session: r.a.session || '',
+              }).then(
+                () => {
+                  toast(t('agents.markedUnread'))
+                  readSessionsNow()
+                },
+                (err) => {
+                  manuallyUnreadKeys.delete(e.key)
+                  toast(errorText(err), true)
+                },
+              )
+            },
+          }
+        : null,
       { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e) })) },
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
@@ -3681,9 +3711,10 @@ function buildAgentListRows(opts: {
         reconnecting: r.reconnecting,
         lastStatus: (r.lost || r.reconnecting) && r.last && r.last !== 'unknown' ? r.last : undefined,
         lostAt: r.lost ? r.lostAt : undefined,
-        bg,
+        bg: bg,
         bgN: r.lost ? undefined : r.a.bg_n,
         failed: failedOf(r, st),
+        exited: rec.exited || undefined,
         interrupted,
         model: r.lost ? undefined : r.a.model,
         glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
@@ -3698,6 +3729,8 @@ function buildAgentListRows(opts: {
         pinned: pinAt(e.key),
         projectKey: normalizeProjectPath(r.a.cwd),
         sessionGroup: sessionGroupOf(e, all),
+        hostId: e.s.host_id,
+        hostName: e.s.host_name,
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
@@ -3758,6 +3791,8 @@ function buildAgentListRows(opts: {
       placeAs,
       pinned: pinAt(e.key),
       sessionGroup: sessionGroupOf(e, all),
+      hostId: e.s.host_id,
+      hostName: e.s.host_name,
       onPick: (how) => onPick(e, how),
       ...(menuOf ? { menu: () => menuOf(e) } : {}),
     }
@@ -4195,12 +4230,22 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // handled by doneVisit -> seenIfNone below.)
   const canSeen = (herdr || cur.s.persistence === 'tmux') && !!row
   const doneStatus = row ? agent?.status === 'done' : !agent || agent.status === 'idle' || agent.status === 'unknown'
-  const doneHere = canSeen && active && !document.hidden && someoneHere() && canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince }) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const heldUnreadHere = manuallyUnreadKeys.has(cur.key)
+  useEffect(() => {
+    if (!active) manuallyUnreadKeys.delete(cur.key)
+  }, [active, cur.key])
+  useEffect(() => {
+    const k = cur.key
+    return () => {
+      manuallyUnreadKeys.delete(k)
+    }
+  }, [cur.key])
+  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince }) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
   const [, recheck] = useReducer((n: number) => n + 1, 0)
-  const awaitingRead = canSeen && active && !doneHere && row.status === 'done' && row.a.status === 'done' && row.bg !== 'stale'
+  const awaitingRead = canSeen && active && !heldUnreadHere && !doneHere && row.status === 'done' && row.a.status === 'done' && row.bg !== 'stale'
   useEffect(() => {
     if (!awaitingRead) return
     const timer = setInterval(recheck, 2000)
@@ -4218,7 +4263,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // conversation to read — all its view would have shown — the round it was
   // in front for is marked seen. One with a conversation is not: that is to
   // be seen. (The gateway marks nothing of a round over meanwhile.)
-  const doneVisit = canSeen && active && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
+  const doneVisit = canSeen && active && !heldUnreadHere && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status
@@ -6856,12 +6901,36 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     }
     return { label: t('convo.split.open'), icon: <Columns2 size={16} />, onSelect: () => onSplitOpen(e) }
   }
+  const markUnreadItem = (e: Entry): MenuItem | null => {
+    const r = e.row
+    if ((e.s.persistence !== 'herdr' && e.s.persistence !== 'tmux') || !r || r.lost || r.status !== 'idle' || !e.pane) return null
+    return {
+      label: t('agents.markUnread'),
+      icon: <CircleDot size={16} />,
+      onSelect: () => {
+        if (e.key === cur.key) manuallyUnreadKeys.add(e.key)
+        void api('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+          session: r.a.session || '',
+        }).then(
+          () => {
+            toast(t('agents.markedUnread'))
+            readSessionsNow()
+          },
+          (err) => {
+            manuallyUnreadKeys.delete(e.key)
+            toast(errorText(err), true)
+          },
+        )
+      },
+    }
+  }
   // (Claude Code's own commands on it are not there: they are of the one
   // shown, its process known.)
   rowMenu.current = (e) => [
     onOpenTab && e.key !== cur.key && previewTabKey !== e.key
       ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
       : null,
+    markUnreadItem(e),
     { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) },
     splitRowItem(e),
     pinItem(e.key),
@@ -7118,6 +7187,56 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         : convo,
     [convo, showLocalInterrupt, recentInterrupt?.at],
   )
+  const [receipts, setReceipts] = useState<PushApprovalReceipt[]>([])
+  const [liveReceipt, setLiveReceipt] = useState<PushApprovalReceipt | null>(null)
+  const [receiptNow, setReceiptNow] = useState(() => Date.now())
+  const receiptPane = cur.pane ?? ''
+  const receiptAgentSession = convo.bind?.session || cur.row?.a.session || ''
+  useEffect(() => {
+    setLiveReceipt(null)
+    let cancelled = false
+    const qs = new URLSearchParams()
+    if (receiptPane) qs.set('pane', receiptPane)
+    if (receiptAgentSession) qs.set('agent_session', receiptAgentSession)
+    void api<{ receipts?: PushApprovalReceipt[] }>('GET', `/api/sessions/${encodeURIComponent(sid)}/approval-receipts?${qs.toString()}`)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.receipts)) setReceipts(res.receipts)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [sid, receiptPane, receiptAgentSession])
+  useEffect(() => {
+    return onPushApprovalReceipt((rec) => {
+      if (!receiptMatchesConversation(rec, { sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession })) return
+      setReceipts((prev) => mergeApprovalReceipts(prev, rec))
+      setLiveReceipt(rec)
+    })
+  }, [sid, receiptPane, receiptAgentSession])
+  useEffect(() => {
+    if (!receipts.length) return
+    const timer = window.setInterval(() => setReceiptNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [receipts.length])
+  const waitSinceKey = cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : 0
+  useEffect(() => {
+    setLiveReceipt(null)
+  }, [waitSinceKey])
+  const handleReceiptConfirmed = useCallback((rec: PushApprovalReceipt) => {
+    setReceipts((prev) => mergeApprovalReceipts(prev, rec))
+    setLiveReceipt(rec)
+  }, [])
+  const recentReceiptsNode =
+    receipts.length > 0 ? (
+      <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>
+        {receipts.slice(-3).map((rec, idx) => (
+          <div key={rec.id || `${rec.instance_id}-${rec.created_at}-${idx}`} className="convo-ask-receipt">
+            {formatReceiptText(rec, receiptNow, t, choiceText, relTime)}
+          </div>
+        ))}
+      </div>
+    ) : null
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
   const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
   return (
@@ -7182,6 +7301,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             sessionId={sid}
             pane={cur.pane}
             requests={structuredPerms}
+            receipts={receipts}
+            onReceiptConfirmed={handleReceiptConfirmed}
             onAct={onInteract}
             onDone={handlePermDone}
           />
@@ -7196,6 +7317,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             <InlineReply
               key={replyTo.key}
               target={replyTo}
+              sessionId={sid}
+              pane={cur.pane}
+              agentSession={receiptAgentSession}
+              username={me?.username ?? ''}
+              externalReceipt={liveReceipt && (!waitSinceKey || liveReceipt.created_at >= waitSinceKey - 5000) ? liveReceipt : null}
+              onReceiptConfirmed={handleReceiptConfirmed}
               resizedAt={0}
               active={kActive}
               held={() => false}
@@ -7225,10 +7352,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             />
           </>
         ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
-          <p className="convo-ask-sent" role="status">
-            {outcomeTextFor(permOutcome)}
-          </p>
-        ) : undefined
+          <>
+            {recentReceiptsNode ?? (
+              <p className="convo-ask-sent" role="status">
+                {outcomeTextFor(permOutcome)}
+              </p>
+            )}
+          </>
+        ) : recentReceiptsNode ?? undefined
       }
       renderSubAsk={(subAgentId, subExtra) => {
         const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)

@@ -1143,10 +1143,12 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 		rawStatus, waitKind := inf.status, inf.waitKind
 		wrote := procWrote(*proc, cands)
 		priorMatched := false
+		priorUnread := false
 		if priorSeen != nil {
 			if ps, ok := priorSeen[pane.PaneID]; ok {
 				if tmuxPriorSeenMatches(ps, occID, sid, wrote, inf.codexTurnMark) {
-					priorMatched = true
+					priorMatched = !ps.Unread
+					priorUnread = ps.Unread
 				} else {
 					delete(priorSeen, pane.PaneID)
 				}
@@ -1174,6 +1176,9 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 				}
 			}
 			nextStatus = rawStatus
+			if priorUnread && nextStatus == herdr.StatusIdle {
+				nextStatus = herdr.StatusDone
+			}
 			rn := tr.nextRound(allocRound, pane.ServerPID, pane.PaneID)
 			since := int64(0)
 			if tr.primed {
@@ -1283,6 +1288,9 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 			if priorMatched && nextStatus == herdr.StatusDone {
 				// Persisted agent_seen covers this turn across gateway restart.
 				nextStatus = herdr.StatusIdle
+			} else if priorUnread && nextStatus == herdr.StatusIdle {
+				// Persisted explicit "mark as unread" survives reconnect/restart.
+				nextStatus = herdr.StatusDone
 			}
 
 			if inf.codexTurnMark != "" {
@@ -1462,6 +1470,20 @@ func (tr *tmuxSessionTracker) markSeen(paneID string) ([]byte, bool) {
 	}
 	st.seenRound = st.round
 	st.status = herdr.StatusIdle
+	return tr.rebuildSummaryLocked()
+}
+
+func (tr *tmuxSessionTracker) markUnread(paneID string) ([]byte, bool) {
+	st := tr.panes[paneID]
+	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) {
+		return nil, false
+	}
+	if st.round <= 0 {
+		st.round = 1
+	}
+	st.seenRound = 0
+	st.suppressedRound = 0
+	st.status = herdr.StatusDone
 	return tr.rebuildSummaryLocked()
 }
 
@@ -2727,6 +2749,121 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 			continue
 		}
 		if pb, pchanged := peer.tracker.markSeen(paneID); pchanged && len(pb) > 0 {
+			peer.metaSeq++
+			jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
+		}
+	}
+	w.mu.Unlock()
+	var events *eventHub
+	if m.s != nil {
+		events = m.s.events
+	}
+	for _, j := range jobs {
+		j.ws.publishMeta(j.seq, j.b, events)
+	}
+	return true, nil
+}
+
+// markUnread explicitly marks a completed/idle tmux pane as unread for this
+// user, persists the unread flag in SQLite, and broadcasts the updated summary
+// to all connected devices.
+func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, paneID, session string) (bool, error) {
+	if m == nil || sess == nil || paneID == "" {
+		return false, nil
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sess.ID]
+	m.mu.Unlock()
+	if w == nil {
+		return false, nil
+	}
+	now := m.now()
+
+	w.mu.Lock()
+	ws := w.sessions[sess.ID]
+	if ws == nil || ws.tracker == nil {
+		w.mu.Unlock()
+		return false, nil
+	}
+	st := ws.tracker.panes[paneID]
+	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) {
+		w.mu.Unlock()
+		return false, nil
+	}
+	if session != "" && st.sid != "" && st.sid != session {
+		w.mu.Unlock()
+		return false, nil
+	}
+	targetSID := st.sid
+	serverPID := st.serverPID
+	if serverPID == "" {
+		serverPID = ws.tracker.serverPID
+	}
+	socketPath := ws.tracker.socketPath
+	if socketPath == "" {
+		_, socketPath = sess.CurrentTmuxServerIdentity()
+	}
+	serverKey := tmuxSeenServerKey(w.key.hostConfig, socketPath, serverPID)
+	atMs := now.UnixMilli()
+	if cur, exists := w.priorSeen[serverKey][paneID]; exists && cur.At >= atMs {
+		atMs = cur.At + 1
+	}
+	unreadRec := store.AgentSeen{
+		Session: st.sid,
+		At:      atMs,
+		Mark:    tmuxSeenMark(st.occupantID, st.lastWrote, st.codexTurnMark),
+		Unread:  true,
+	}
+	ownerID, hostID := sess.OwnerID, sess.HostID
+	w.mu.Unlock()
+
+	if m.s != nil && m.s.store != nil && ownerID > 0 && hostID > 0 && serverPID != "" {
+		kctx, kcancel := context.WithTimeout(ctx, 3*time.Second)
+		err := m.s.store.SetAgentUnread(kctx, ownerID, hostID, serverKey, paneID, unreadRec)
+		kcancel()
+		if err != nil {
+			if m.s.log != nil {
+				m.s.log.Warn("tmux agent unread not kept", "err", err)
+			}
+			return false, err
+		}
+	}
+
+	type pubJob struct {
+		ws  *tmuxWatchedSession
+		seq uint64
+		b   []byte
+	}
+	var jobs []pubJob
+	w.mu.Lock()
+	if serverPID != "" {
+		if w.priorSeen == nil {
+			w.priorSeen = map[string]map[string]store.AgentSeen{}
+		}
+		if w.priorSeen[serverKey] == nil {
+			w.priorSeen[serverKey] = map[string]store.AgentSeen{}
+		}
+		w.priorSeen[serverKey][paneID] = unreadRec
+	}
+	ws = w.sessions[sess.ID]
+	if ws == nil || ws.tracker == nil {
+		w.mu.Unlock()
+		return false, nil
+	}
+	st = ws.tracker.panes[paneID]
+	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) || st.sid != targetSID {
+		w.mu.Unlock()
+		return false, nil
+	}
+	if b, changed := ws.tracker.markUnread(paneID); changed && len(b) > 0 {
+		ws.metaSeq++
+		jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+	}
+	for id, peer := range w.sessions {
+		if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+			continue
+		}
+		if pb, pchanged := peer.tracker.markUnread(paneID); pchanged && len(pb) > 0 {
 			peer.metaSeq++
 			jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
 		}
