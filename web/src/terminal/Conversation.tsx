@@ -1613,7 +1613,8 @@ export function ConversationView({
       stuck.current = false
       did.current.glide = false
       setAway(true)
-      el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+      const topOffset = overlayPadRef.current.top > 0 ? overlayPadRef.current.top : 8
+      el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - topOffset
       did.current.set = el.scrollTop
       jumpedTo.current = to
       note()
@@ -1657,6 +1658,83 @@ export function ConversationView({
     },
     [land],
   )
+  // While an anchored overlay panel (Search / My messages) is open, reserve matching
+  // scroll padding on .convo-scroll so jumping to the very first (or last, on phone
+  // bottom sheets) message can still place the target outside the overlay's coverage.
+  const overlayPadRef = useRef({ top: 0, bottom: 0 })
+  const measureOverlayPad = useCallback((el: HTMLElement): { top: number; bottom: number } => {
+    const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
+    if (!overlay) return { top: 0, bottom: 0 }
+    const elRect = el.getBoundingClientRect()
+    const ovRect = overlay.getBoundingClientRect()
+    if (ovRect.height <= 0 || elRect.height <= 0) return { top: 0, bottom: 0 }
+    // Determine placement explicitly from the panel's declared mode (phone
+    // bottom sheet vs desktop/tablet top overlay) rather than comparing ovRect.top
+    // against the scroll viewport midpoint — a tall bottom sheet can rise above
+    // the midpoint while still anchored to the bottom.
+    const placement = overlay.dataset.placement
+    const isBottom = placement ? placement === 'bottom' : getComputedStyle(overlay).position === 'fixed'
+    if (!isBottom) {
+      const cleared = Math.round(ovRect.bottom - elRect.top) + 12
+      const maxClear = Math.max(8, Math.round(elRect.height - 32))
+      return { top: Math.max(0, Math.min(cleared, maxClear)), bottom: 0 }
+    }
+    const bottomCleared = Math.round(elRect.bottom - ovRect.top) + 12
+    const maxBottom = Math.max(0, Math.round(elRect.height - 32))
+    return { top: 0, bottom: Math.max(0, Math.min(bottomCleared, maxBottom)) }
+  }, [])
+  const syncOverlayPad = useCallback((nextTop: number, nextBottom: number) => {
+    const el = box.current
+    if (!el) return
+    const prev = overlayPadRef.current
+    if (prev.top === nextTop && prev.bottom === nextBottom) return
+    // Record scroll geometry BEFORE mutating padding so shrinking paddingTop
+    // near the bottom cannot be clamped by the browser before we subtract
+    // deltaTop (which would otherwise double-subtract and jump upward).
+    const prevScrollTop = el.scrollTop
+    const prevScrollHeight = el.scrollHeight
+    const wasAtBottom = stuck.current || (prevScrollHeight > el.clientHeight && prevScrollTop >= prevScrollHeight - el.clientHeight - 1 && prev.top === 0 && nextTop > 0)
+    const deltaTop = nextTop - prev.top
+    overlayPadRef.current = { top: nextTop, bottom: nextBottom }
+    el.style.paddingTop = nextTop > 0 ? `${nextTop}px` : ''
+    el.style.paddingBottom = nextBottom > 0 ? `${nextBottom}px` : ''
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    if (deltaTop !== 0) {
+      if (stuck.current || wasAtBottom) {
+        el.scrollTop = maxScroll
+      } else {
+        el.scrollTop = Math.min(maxScroll, Math.max(0, prevScrollTop + deltaTop))
+      }
+      did.current.set = el.scrollTop
+    } else if (nextBottom !== prev.bottom && stuck.current) {
+      el.scrollTop = maxScroll
+      did.current.set = el.scrollTop
+    }
+  }, [])
+  const overlayPanelOpen = Boolean(active && (searching || (turnsShown && convo.of)))
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el) return
+    if (!overlayPanelOpen) {
+      syncOverlayPad(0, 0)
+      return
+    }
+    const update = () => {
+      const next = measureOverlayPad(el)
+      syncOverlayPad(next.top, next.bottom)
+    }
+    update()
+    const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    if (overlay && ro) ro.observe(overlay)
+    if (ro) ro.observe(el)
+    window.addEventListener('resize', update)
+    return () => {
+      ro?.disconnect()
+      window.removeEventListener('resize', update)
+      syncOverlayPad(0, 0)
+    }
+  }, [overlayPanelOpen, measureOverlayPad, syncOverlayPad])
   // An item gone to from a search: opened where it is a run of steps (and
   // the tool card the hit is in, a summary's text), then, once laid out,
   // brought to the top of the view as jump brings one; false (or gone
@@ -1697,18 +1775,10 @@ export function ConversationView({
         stuck.current = false
         did.current.glide = false
         setAway(true)
+        const pad = measureOverlayPad(el)
+        syncOverlayPad(pad.top, pad.bottom)
         const elRect = el.getBoundingClientRect()
-        const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
-        let topOffset = 8
-        if (overlay) {
-          const ovRect = overlay.getBoundingClientRect()
-          if (ovRect.top < elRect.top + elRect.height / 2) {
-            const cleared = Math.round(ovRect.bottom - elRect.top) + 12
-            if (cleared > topOffset) {
-              topOffset = Math.min(cleared, Math.max(topOffset, Math.round(elRect.height - 32)))
-            }
-          }
-        }
+        const topOffset = pad.top > 0 ? pad.top : 8
         el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
         did.current.set = el.scrollTop
         jumpedTo.current = null
@@ -1741,7 +1811,7 @@ export function ConversationView({
       })
       return true
     },
-    [note, toggle],
+    [note, toggle, measureOverlayPad, syncOverlayPad],
   )
   // (The part before read in, with something in it: on up, once.)
   useEffect(() => {

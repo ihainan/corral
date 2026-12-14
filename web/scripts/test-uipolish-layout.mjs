@@ -4405,6 +4405,168 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1e closed search panel')
+
+      // R9-1f (Leftover Item 2): Searching the VERY FIRST message on 1440x540 — Enter, ArrowDown/ArrowUp,
+      // Prev/Next buttons, and clicking the result must ALL place the first message below the overlay panel
+      // (never hidden behind it even when already scrolled to top).
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1f first-message search')
+      await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, 'R9-1f search panel open')
+      await evalJson(`(() => {
+        const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'Hainanese');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1f Hainanese hit rendered')
+      const assertFirstMsgVisibleBelowOverlay = async (triggerLabel) => {
+        await waitFor(
+          `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`,
+          `R9-1f (${triggerLabel}) highlighted first message`,
+        )
+        const m = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+          const sc = document.querySelector('.convo-scroll');
+          const target = document.querySelector('.convo-found');
+          if (!panel || !sc || !target) return { ok: false };
+          const pr = panel.getBoundingClientRect();
+          const sr = sc.getBoundingClientRect();
+          const tr = target.getBoundingClientRect();
+          return {
+            ok: true,
+            panelBottom: Math.round(pr.bottom),
+            scrollTopEdge: Math.round(sr.top),
+            scrollBottom: Math.round(sr.bottom),
+            targetTop: Math.round(tr.top),
+            targetBottom: Math.round(tr.bottom),
+            belowPanel: tr.top >= pr.bottom - 2,
+            insideScroll: tr.top < sr.bottom - 12,
+          };
+        })()`)
+        assert.equal(m.ok, true, `[R9-1f ${triggerLabel}] panel open and first message highlighted (${JSON.stringify(m)})`)
+        assert.equal(
+          m.belowPanel && m.insideScroll,
+          true,
+          `[R9-1f ${triggerLabel}] first message must sit below overlay panel in visible area (${JSON.stringify(m)})`,
+        )
+      }
+      // 1) Enter
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`)
+      await assertFirstMsgVisibleBelowOverlay('Enter')
+      // 2) ArrowDown / ArrowUp
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('ArrowDown')
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('ArrowUp')
+      // 3) Prev / Next buttons
+      await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[0].click()`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('Prev button')
+      await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[1].click()`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('Next button')
+      // 4) Click result closes panel, removes scroll top padding, and keeps first message visible
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-hit').click()`)
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1f click hit closes panel')
+      await waitFor(`/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`, 'R9-1f click hit highlights first message')
+      const clickFirstMetrics = await evalJson(`(() => {
+        const sc = document.querySelector('.convo-scroll');
+        const target = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        return {
+          padTop: sc.style.paddingTop,
+          inView: tr.top >= sr.top - 2 && tr.top < sr.bottom - 20,
+        };
+      })()`)
+      assert.equal(clickFirstMetrics.padTop, '', '[R9-1f click] scroll top padding cleared when overlay closes')
+      assert.equal(clickFirstMetrics.inView, true, `[R9-1f click] first message visible (${JSON.stringify(clickFirstMetrics)})`)
+
+      // R9-1g (Leftover Item 1): Extremely short desktop & compact viewports (1440x300, 1024x400, 390x500)
+      // Both ConvoSearchPanel and ConvoTurnsPanel must keep input + >= 2 result rows visible & clickable, scrolling internally.
+      for (const vp of [
+        { w: 1440, h: 300, touch: false, label: '1440x300' },
+        { w: 1024, h: 400, touch: false, label: '1024x400' },
+        { w: 390, h: 500, touch: true, label: '390x500' },
+      ]) {
+        await setViewportAndTheme(vp.w, vp.h, vp.touch, 'dark')
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))))`)
+        // Check Search panel
+        await openConvoMenuAndClick('Search the conversation|在对话里搜索', `R9-1g search (${vp.label})`)
+        await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, `R9-1g search open (${vp.label})`)
+        await evalJson(`(() => {
+          const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(input, 'checkpoint');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+        await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 2`, `R9-1g search hits (${vp.label})`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const searchShort = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+          const input = panel.querySelector('.convo-search-input');
+          const hits = panel.querySelector('.convo-search-hits');
+          const rows = [...panel.querySelectorAll('.convo-search-hit')];
+          const pr = panel.getBoundingClientRect();
+          const ir = input.getBoundingClientRect();
+          const hr = hits.getBoundingClientRect();
+          const visibleRows = rows.filter((r) => {
+            const rr = r.getBoundingClientRect();
+            return rr.height >= 18 && rr.top >= hr.top - 1 && rr.bottom <= Math.min(hr.bottom, pr.bottom, window.innerHeight) + 1;
+          });
+          return {
+            vh: window.innerHeight,
+            panelRect: { top: Math.round(pr.top), bottom: Math.round(pr.bottom), height: Math.round(pr.height) },
+            inputVisible: ir.height >= 24 && ir.top >= pr.top && ir.bottom <= pr.bottom && ir.bottom <= window.innerHeight,
+            hitsHeight: Math.round(hr.height),
+            hitsOverflowY: getComputedStyle(hits).overflowY,
+            totalRows: rows.length,
+            visibleRowCount: visibleRows.length,
+          };
+        })()`)
+        assert.equal(searchShort.inputVisible, true, `[R9-1g search ${vp.label}] search input visible (${JSON.stringify(searchShort)})`)
+        assert.ok(searchShort.visibleRowCount >= 2, `[R9-1g search ${vp.label}] at least 2 result rows visible & clickable (${JSON.stringify(searchShort)})`)
+        assert.equal(searchShort.hitsOverflowY, 'auto', `[R9-1g search ${vp.label}] results scroll internally`)
+        // Click 2nd visible row to confirm it is actually interactive
+        await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit')[1].click()`)
+        await waitFor(`!document.querySelector('.convo-overlay-panel')`, `R9-1g search row 2 click closes panel (${vp.label})`)
+
+        // Check My messages (ConvoTurnsPanel)
+        await openConvoMenuAndClick('My messages|我发过的消息', `R9-1g turns (${vp.label})`)
+        await waitFor(`document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn').length === 12`, `R9-1g turns loaded (${vp.label})`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const turnsShort = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-turns');
+          const input = panel.querySelector('.convo-search-input');
+          const hits = panel.querySelector('.convo-search-hits');
+          const rows = [...panel.querySelectorAll('.convo-turn')];
+          const pr = panel.getBoundingClientRect();
+          const ir = input.getBoundingClientRect();
+          const hr = hits.getBoundingClientRect();
+          const visibleRows = rows.filter((r) => {
+            const rr = r.getBoundingClientRect();
+            return rr.height >= 18 && rr.top >= hr.top - 1 && rr.bottom <= Math.min(hr.bottom, pr.bottom, window.innerHeight) + 1;
+          });
+          return {
+            vh: window.innerHeight,
+            panelRect: { top: Math.round(pr.top), bottom: Math.round(pr.bottom), height: Math.round(pr.height) },
+            inputVisible: ir.height >= 24 && ir.top >= pr.top && ir.bottom <= pr.bottom && ir.bottom <= window.innerHeight,
+            hitsHeight: Math.round(hr.height),
+            hitsScrollHeight: Math.round(hits.scrollHeight),
+            hitsClientHeight: Math.round(hits.clientHeight),
+            hitsOverflowY: getComputedStyle(hits).overflowY,
+            visibleRowCount: visibleRows.length,
+          };
+        })()`)
+        assert.equal(turnsShort.inputVisible, true, `[R9-1g turns ${vp.label}] filter input visible (${JSON.stringify(turnsShort)})`)
+        assert.ok(turnsShort.visibleRowCount >= 2, `[R9-1g turns ${vp.label}] at least 2 turns visible & clickable (${JSON.stringify(turnsShort)})`)
+        assert.equal(turnsShort.hitsOverflowY, 'auto', `[R9-1g turns ${vp.label}] turns list scrolls internally`)
+        assert.ok(turnsShort.hitsScrollHeight > turnsShort.hitsClientHeight, `[R9-1g turns ${vp.label}] turns list actually overflows internally`)
+        await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await waitFor(`!document.querySelector('.convo-overlay-panel')`, `R9-1g turns Esc closes (${vp.label})`)
+      }
       await setViewportAndTheme(1440, 900, false, 'dark')
 
       // R9-1d (Fix 2 + Fix 3): My messages IME Esc stays open, and picking an older turn closes panel & highlights target
@@ -4443,6 +4605,194 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(turnPickVis.overlayGone, true, '[R9-1d turns] overlay closed before highlight')
       assert.equal(turnPickVis.inView, true, '[R9-1d turns] jumped older message is visible and unobstructed')
       assert.match(turnPickVis.text, /Hainanese/, '[R9-1d turns] scrolled to the picked older message')
+
+      // R9-1h (Round-2 Finding #6): Opening, growing, shrinking, and closing a desktop top overlay
+      // when .convo-scroll is positioned near the bottom (un-stuck) must compensate scrollTop from
+      // pre-mutation scrollTop — never double-subtract after browser clamping.
+      await setViewportAndTheme(1440, 540, false, 'light')
+      await waitFor(`Boolean(document.querySelector('.convo-scroll'))`, 'R9-1h convo-scroll ready at 1440x540')
+      const beforeNearBottom = await evalJson(`(async () => {
+        const sc = document.querySelector('.convo-scroll');
+        const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+        // Position ~60px above the bottom so stuck=false AND closing a ~200px overlay will clamp if miscalculated.
+        const target = Math.max(0, maxScroll - 60);
+        sc.scrollTop = target;
+        sc.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sr = sc.getBoundingClientRect();
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        // Pick a visible message near the lower half of the viewport as a visual anchor.
+        const anchorIdx = kids.findIndex((k) => {
+          const r = k.getBoundingClientRect();
+          return r.top >= sr.top + 80 && r.bottom <= sr.bottom - 10;
+        });
+        const anchor = kids[anchorIdx >= 0 ? anchorIdx : kids.length - 1];
+        return {
+          maxScroll,
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorIdx: anchorIdx >= 0 ? anchorIdx : kids.length - 1,
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(beforeNearBottom.maxScroll > 200, `[R9-1h] conversation must be scrollable (${JSON.stringify(beforeNearBottom)})`)
+
+      // 1) Open Search overlay (small height, empty query)
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1h open search')
+      await waitFor(`parseFloat(document.querySelector('.convo-scroll')?.style.paddingTop || '0') > 40`, 'R9-1h paddingTop applied on open')
+      const afterOpen = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          placement: ov?.dataset.placement ?? null,
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.equal(afterOpen.placement, 'top', '[R9-1h] desktop overlay declares data-placement=top')
+      assert.ok(
+        Math.abs(afterOpen.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h open] visual content must stay stable on open (before=${beforeNearBottom.anchorTop}, after=${afterOpen.anchorTop}, open=${JSON.stringify(afterOpen)})`,
+      )
+
+      // 2) Grow overlay by typing a query with many hits
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'checkpoint');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 2`, 'R9-1h hits expanded overlay')
+      const afterGrow = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(afterGrow.padTop > afterOpen.padTop + 40, `[R9-1h grow] overlay grew (${afterOpen.padTop} -> ${afterGrow.padTop})`)
+      assert.ok(
+        Math.abs(afterGrow.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h grow] visual content stayed stable on grow (before=${beforeNearBottom.anchorTop}, after=${afterGrow.anchorTop})`,
+      )
+
+      // 3) Shrink overlay by typing a query with 0 hits (must NOT double-subtract near bottom!)
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'zzznomatches999');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length === 0`, 'R9-1h overlay shrunk')
+      const afterShrink = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.ok(afterShrink.padTop < afterGrow.padTop - 20, `[R9-1h shrink] overlay shrunk (${afterGrow.padTop} -> ${afterShrink.padTop})`)
+      assert.ok(
+        Math.abs(afterShrink.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h shrink] visual content must NOT jump up on shrink (before=${beforeNearBottom.anchorTop}, after=${afterShrink.anchorTop}, shrink=${JSON.stringify(afterShrink)})`,
+      )
+
+      // 4) Close overlay via Escape (must NOT double-subtract near bottom!)
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1h overlay closed')
+      const afterClose = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const kids = [...sc.querySelectorAll('.convo-col > :not([data-aside])')];
+        const anchor = kids[${beforeNearBottom.anchorIdx}];
+        return {
+          scrollTop: Math.round(sc.scrollTop),
+          padTop: parseFloat(sc.style.paddingTop || '0'),
+          anchorTop: Math.round(anchor.getBoundingClientRect().top),
+        };
+      })()`)
+      assert.equal(afterClose.padTop, 0, '[R9-1h close] paddingTop cleared to 0')
+      assert.ok(
+        Math.abs(afterClose.scrollTop - beforeNearBottom.scrollTop) <= 4,
+        `[R9-1h close] scrollTop must return to pre-open ${beforeNearBottom.scrollTop} without double-subtraction jump (got ${afterClose.scrollTop})`,
+      )
+      assert.ok(
+        Math.abs(afterClose.anchorTop - beforeNearBottom.anchorTop) <= 4,
+        `[R9-1h close] visual content stayed stable on close (before=${beforeNearBottom.anchorTop}, after=${afterClose.anchorTop})`,
+      )
+
+      // R9-1i (Round-2 Finding #7): Tall phone bottom sheet (390x500) crossing the scroll viewport
+      // vertical midpoint must STILL be treated as a bottom overlay (data-placement="bottom",
+      // paddingTop='', paddingBottom > 0), and pressing Enter places the target ABOVE the sheet.
+      await setViewportAndTheme(390, 500, true, 'light')
+      await waitFor(`Boolean(document.querySelector('.convo-scroll'))`, 'R9-1i phone convo ready')
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1i open phone search')
+      await waitFor(`Boolean(document.querySelector('.convo-overlay-panel .convo-search-input'))`, 'R9-1i phone search input')
+      await evalJson(`(() => {
+        const inp = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'the');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 6`, 'R9-1i phone search hits loaded')
+      const phoneSheetState = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 40))));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const sr = sc.getBoundingClientRect();
+        const or = ov.getBoundingClientRect();
+        return {
+          placement: ov?.dataset.placement ?? null,
+          crossesMidline: or.top < sr.top + sr.height / 2,
+          ovTop: Math.round(or.top),
+          srMid: Math.round(sr.top + sr.height / 2),
+          padTop: sc.style.paddingTop,
+          padBottom: parseFloat(sc.style.paddingBottom || '0'),
+        };
+      })()`)
+      assert.equal(phoneSheetState.placement, 'bottom', `[R9-1i] phone sheet declares data-placement=bottom (${JSON.stringify(phoneSheetState)})`)
+      assert.equal(phoneSheetState.crossesMidline, true, `[R9-1i] test exercises tall bottom sheet crossing scroll midpoint (${JSON.stringify(phoneSheetState)})`)
+      assert.equal(phoneSheetState.padTop, '', `[R9-1i] tall phone bottom sheet must NOT apply paddingTop (${JSON.stringify(phoneSheetState)})`)
+      assert.ok(phoneSheetState.padBottom > 0, `[R9-1i] tall phone bottom sheet applies paddingBottom (${JSON.stringify(phoneSheetState)})`)
+
+      // Press Enter to jump to hit while tall bottom sheet stays open -> target lands visible ABOVE ovRect.top
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+      await waitFor(`Boolean(document.querySelector('.convo-found'))`, 'R9-1i Enter jumped to hit')
+      const phoneHitPos = await evalJson(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sc = document.querySelector('.convo-scroll');
+        const ov = document.querySelector('.convo-overlay-panel');
+        const hit = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const or = ov.getBoundingClientRect();
+        const hr = hit.getBoundingClientRect();
+        return {
+          srTop: Math.round(sr.top),
+          hitTop: Math.round(hr.top),
+          ovTop: Math.round(or.top),
+        };
+      })()`)
+      assert.ok(
+        phoneHitPos.hitTop >= phoneHitPos.srTop - 2 && phoneHitPos.hitTop < phoneHitPos.ovTop - 4,
+        `[R9-1i] Enter hit must sit visible ABOVE tall phone bottom sheet (${JSON.stringify(phoneHitPos)})`,
+      )
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1i closed phone search sheet')
 
       // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
       await setViewportAndTheme(1024, 768, false, 'light')
@@ -4800,20 +5150,64 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.match(r9Fourth.text, /prod-10/, `[R9-4d] 4th short notice must appear when leading 3 cannot fit (got ${JSON.stringify(r9Fourth)})`)
       await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(244)`, 'R9-4d promoted 4th notice marked seen')
 
-      // Case E (Round 3 Item 5a): Restoring window height brings back the earlier 1, 2, 3 in queue order (NOT 1, 2, 4).
+      // Case E (Round 3 Item 5a + Leftover Item 5): Focus the promoted 4th notice's close button BEFORE
+      // restoring window height; when restoring height brings back earlier 1, 2, 3 and unmounts 4th,
+      // keyboard focus must move to a visible notice's .toast-close (NOT drop to document.body).
+      await evalJson(`document.querySelector('.toasts > .toast .toast-close')?.focus()`)
+      const focusedBeforeRestore = await evalJson(`({
+        isClose: document.activeElement?.classList?.contains('toast-close') ?? false,
+        text: (document.activeElement?.closest('.toast')?.textContent || '').trim(),
+      })`)
+      assert.equal(focusedBeforeRestore.isClose, true, '[R9-4e] focus sits on promoted 4th notice close button before restore')
+      assert.match(focusedBeforeRestore.text, /prod-10/, '[R9-4e] focused toast is promoted prod-10')
       await setViewport(1024, 768, false)
       await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4e restoring height shows 3 notices')
-      const restoredTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => (el.textContent || '').trim())`)
+      // Focus recovery runs as part of the same update, but on a slow runner the notice count can
+      // reach 3 a frame before focus lands; wait for it (still a hard requirement, checked below).
+      await waitFor(
+        `Boolean(document.querySelector('.toasts')?.contains(document.activeElement)) && document.activeElement?.classList?.contains('toast-close')`,
+        'R9-4e focus settles on a visible notice close button',
+        3000,
+      ).catch(() => {})
+      const restoredState = await evalJson(`({
+        texts: [...document.querySelectorAll('.toasts > .toast')].map((el) => (el.textContent || '').trim()),
+        activeTag: document.activeElement?.tagName || '',
+        activeIsClose: document.activeElement?.classList?.contains('toast-close') ?? false,
+        activeInToasts: Boolean(document.querySelector('.toasts')?.contains(document.activeElement)),
+        activeToastText: (document.activeElement?.closest('.toast')?.textContent || '').trim(),
+      })`)
       assert.equal(
-        restoredTexts.some((t) => t.includes('prod-10')),
+        restoredState.texts.some((t) => t.includes('prod-10')),
         false,
-        `[R9-4e] restoring height must bring back earlier 1,2,3 instead of leaving 3rd queued behind 4th (${JSON.stringify(restoredTexts)})`,
+        `[R9-4e] restoring height must bring back earlier 1,2,3 instead of leaving 3rd queued behind 4th (${JSON.stringify(restoredState)})`,
       )
       assert.equal(
-        ['-01', '-02', '-03'].every((suf) => restoredTexts.some((t) => t.includes(suf))),
+        ['-01', '-02', '-03'].every((suf) => restoredState.texts.some((t) => t.includes(suf))),
         true,
-        `[R9-4e] all three earlier notices (-01, -02, -03) must return on restore (${JSON.stringify(restoredTexts)})`,
+        `[R9-4e] all three earlier notices (-01, -02, -03) must return on restore (${JSON.stringify(restoredState)})`,
       )
+      assert.notEqual(restoredState.activeTag, 'BODY', `[R9-4e Item 5] focus must NOT fall back to BODY (${JSON.stringify(restoredState)})`)
+      assert.equal(
+        restoredState.activeInToasts && restoredState.activeIsClose,
+        true,
+        `[R9-4e Item 5] focus must move to a visible notice's .toast-close button (${JSON.stringify(restoredState)})`,
+      )
+      // Also verify shrinking to 390x141 (where 0 notices fit) while focus is on .toast-close
+      // moves focus to a reasonable non-BODY fallback outside .toasts.
+      await setViewport(390, 141, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R9-4e collapsed all notices at 390x141')
+      const collapsedFocus = await evalJson(`({
+        activeTag: document.activeElement?.tagName || '',
+        inToasts: Boolean(document.querySelector('.toasts')?.contains(document.activeElement)),
+      })`)
+      assert.notEqual(
+        collapsedFocus.activeTag,
+        'BODY',
+        `[R9-4e Item 5] collapsing all notices must move focus to a sensible non-BODY fallback (${JSON.stringify(collapsedFocus)})`,
+      )
+      assert.equal(collapsedFocus.inToasts, false, '[R9-4e Item 5] focus left empty .toasts container')
+      await setViewport(1024, 768, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4e restored 3 notices before Case F cleanup')
 
       // Case F (Round 3 Item 5b): Adding a 66px fitting 4th notice while window size is STABLE at 480x141 (71px free)
       // must immediately probe and display it without requiring another resize.
