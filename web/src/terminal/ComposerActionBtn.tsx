@@ -84,10 +84,23 @@ export function ComposerActionBtn({
   }
 
   useEffect(() => {
+    const wrap = wrapRef.current
     return () => {
       clearLongTimer()
       clearDismissTimer()
       clearSuppressTimer()
+      // If this button unmounts (e.g. Queue disappears after sending) while focused,
+      // move focus back to the composer input rather than letting it drop to body.
+      if (wrap && typeof document !== 'undefined' && document.activeElement && wrap.contains(document.activeElement)) {
+        const box = wrap.closest('.composer-box')
+        const input = box?.querySelector<HTMLElement>('.composer-input')
+        if (input && !input.hasAttribute('disabled')) {
+          input.focus()
+        } else {
+          const stopBtn = box?.querySelector<HTMLElement>('.composer-send.is-stop')
+          if (stopBtn && !stopBtn.hasAttribute('disabled')) stopBtn.focus()
+        }
+      }
     }
   }, [])
 

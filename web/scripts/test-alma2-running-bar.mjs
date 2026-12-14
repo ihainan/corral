@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo } from '../src/terminal/runningStatusBar.ts'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, isPureLiveWorkItem, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressHeaderWorkingStatus, shouldSuppressInlineLiveWork } from '../src/terminal/runningStatusBar.ts'
 
 const toolName = (n) => n
 const partTime = (p) => p.ts
@@ -268,14 +268,109 @@ assert.equal(
   'post-answer task wake-up after completed answer starts a new turn timer',
 )
 
-// 6. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
+// 6. Round 2: single progress indicator & turn tokens merged into RunningStatusBar.
+assert.equal(shouldShowRunningBar({ working: true, hasAsk: false, compactIdle: false, termShown: false }), true)
+assert.equal(shouldShowRunningBar({ working: false, hasAsk: false, compactIdle: false, termShown: false }), false)
+assert.equal(shouldShowRunningBar({ working: true, hasAsk: true, compactIdle: false, termShown: false }), false)
+assert.equal(shouldShowRunningBar({ working: true, hasAsk: false, compactIdle: true, termShown: false }), false)
+assert.equal(shouldShowRunningBar({ working: true, hasAsk: false, compactIdle: false, termShown: true }), false)
+
+const syntheticWorkingItem = { kind: 'work', key: 'gt1.on', steps: [], live: true, moving: true, busy: undefined }
+const loneToolWorkItem = { kind: 'work', key: 'gw1', steps: [bashPart], live: true, moving: true, busy: bashPart }
+const loneThinkWorkItem = { kind: 'work', key: 'gw2', steps: [thinkPart], live: true, moving: true, busy: thinkPart }
+const doneToolPart = { kind: 'tool', tool: { id: 't0', name: 'Read', detail: 'a.ts', done: true } }
+const multiStepLiveWorkItem = { kind: 'work', key: 'gw3', steps: [doneToolPart, bashPart], live: true, moving: true, busy: bashPart }
+const askingWorkItem = { kind: 'work', key: 'gw4', steps: [bashPart], live: true, moving: false, busy: bashPart }
+const finishedWorkItem = { kind: 'work', key: 'gw5', steps: [doneToolPart], live: false, moving: false, busy: undefined }
+
+assert.equal(isPureLiveWorkItem(syntheticWorkingItem), true)
+assert.equal(isPureLiveWorkItem(loneToolWorkItem), true)
+assert.equal(isPureLiveWorkItem(loneThinkWorkItem), true)
+assert.equal(isPureLiveWorkItem(multiStepLiveWorkItem), false)
+assert.equal(isPureLiveWorkItem(askingWorkItem), false)
+assert.equal(isPureLiveWorkItem(finishedWorkItem), false)
+
+// When RunningStatusBar is visible, pure inline live indicators do not render.
+assert.equal(shouldSuppressInlineLiveWork(syntheticWorkingItem, true), true)
+assert.equal(shouldSuppressInlineLiveWork(loneToolWorkItem, true), true)
+assert.equal(shouldSuppressInlineLiveWork(loneThinkWorkItem, true), true)
+assert.equal(shouldSuppressInlineLiveWork(multiStepLiveWorkItem, true), false)
+assert.equal(shouldSuppressInlineLiveWork(askingWorkItem, true), false)
+// When RunningStatusBar is hidden, inline live indicators render normally.
+assert.equal(shouldSuppressInlineLiveWork(syntheticWorkingItem, false), false)
+assert.equal(shouldSuppressInlineLiveWork(loneToolWorkItem, false), false)
+assert.equal(shouldSuppressInlineLiveWork(loneThinkWorkItem, false), false)
+
+assert.equal(resolveRunningBarTokensText(undefined, (n) => `${n} tokens`), '')
+assert.equal(resolveRunningBarTokensText(0, (n) => `${n} tokens`), '')
+assert.equal(resolveRunningBarTokensText(-10, (n) => `${n} tokens`), '')
+assert.equal(resolveRunningBarTokensText(Number.NaN, (n) => `${n} tokens`), '')
+assert.equal(resolveRunningBarTokensText(2800, () => '2.8K tokens'), '2.8K tokens')
+
+// 6b. Round 3: suppress header working status + duration when RunningStatusBar is visible;
+//     keep it when runbar is hidden, when failing/stopping, or for any non-working status.
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: false, hasStopNote: false }),
+  true,
+  'header must suppress working status + duration when RunningStatusBar is visible',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: false, barPrimary: 'working', failing: false, hasStopNote: false }),
+  false,
+  'header must keep working status + duration when RunningStatusBar is hidden',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: true, hasStopNote: false }),
+  false,
+  'header must keep read-failing paused status even when runbar is visible',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: false, hasStopNote: true }),
+  false,
+  'header must keep stop feedback note even when runbar is visible',
+)
+for (const primary of ['blocked', 'done', 'failed', 'bg', 'stale', 'idle', undefined]) {
+  assert.equal(
+    shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: primary, failing: false, hasStopNote: false }),
+    false,
+    `header must keep non-working status (${String(primary)})`,
+  )
+}
+
+// 7. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
 const convoSrc = fs.readFileSync(path.join(root, 'src/terminal/Conversation.tsx'), 'utf8')
 assert.match(convoSrc, /addEventListener\('visibilitychange', sync\)/, 'useTick must re-sync on visibilitychange')
 assert.match(convoSrc, /addEventListener\('pageshow', sync\)/, 'useTick must re-sync on pageshow')
 assert.match(convoSrc, /resolveActiveTurnStart\(\{/, 'Conversation.tsx must use resolveActiveTurnStart so top header and bottom running bar share one turn start')
-assert.match(convoSrc, /<RunningStatusBar[\s\S]*?<ComposerSlotOf\.Provider/, 'RunningStatusBar must render directly above composer slot')
+assert.match(convoSrc, /const showRunbar = shouldShowRunningBar\(\{/, 'Conversation.tsx must share one showRunbar source of truth')
+assert.match(convoSrc, /shouldSuppressInlineLiveWork\(it, showRunbar\)/, 'Conversation.tsx must suppress duplicate inline live indicator when RunningStatusBar is visible')
+assert.match(
+  convoSrc,
+  /shouldSuppressHeaderWorkingStatus\(\{\s*runbarShown:\s*showRunbar,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
+  'Conversation.tsx header must return null for working status when RunningStatusBar is visible without leaving an empty element',
+)
+assert.match(convoSrc, /runbarShown: showRunbar/, 'TurnLive context must propagate runbarShown so LiveFigures omits duplicated tokens')
+assert.match(convoSrc, /live && turn\.out && !turn\.runbarShown/, 'LiveFigures must omit turn tokens when RunningStatusBar displays them')
+assert.match(convoSrc, /\{showRunbar && \(\s*<RunningStatusBar[\s\S]*?turnTokens=\{convo\.meta\?\.turn_out\}[\s\S]*?<ComposerSlotOf\.Provider/, 'RunningStatusBar must render directly above composer slot with turnTokens')
+assert.match(convoSrc, /\{tokensText && \(\s*<>\s*<span className="convo-runbar-tokens">\{tokensText\}<\/span>\s*<span className="convo-runbar-meta-sep" aria-hidden="true">·<\/span>\s*<\/>\s*\)\}/, 'token separator dot must render only when tokensText is present')
+assert.doesNotMatch(convoSrc, /convo-runbar-stop/, 'RunningStatusBar must not render a duplicate stop button')
+assert.doesNotMatch(convoSrc, /convo-runbar-dotsep/, 'RunningStatusBar must not render stray dot separators')
+assert.doesNotMatch(convoSrc, /\bonInterrupt\b/, 'ConversationView/RunningStatusBar must not accept removed onInterrupt prop')
+assert.doesNotMatch(convoSrc, /\binterruptDisabled\b/, 'ConversationView/RunningStatusBar must not accept removed interruptDisabled prop')
 
 const chatSrc = fs.readFileSync(path.join(root, 'src/pages/AgentsChat.tsx'), 'utf8')
-assert.match(chatSrc, /onInterrupt=\{!pi && canPress \? \(\) => press\('stop'\) : undefined\}/, 'RunningStatusBar stop must reuse existing press(stop) permission/interrupt path')
+assert.doesNotMatch(chatSrc, /\bonInterrupt=/, 'AgentsChat must not pass onInterrupt to ConversationView')
+assert.match(chatSrc, /const stopNote = said\?\.what === 'stop' && said\.bind === bindKey \? said\.text : undefined/, 'AgentsChat must compute stopNote for composer stop button')
+assert.match(chatSrc, /const interruptDisabled = sending \|\| !!\(said\?\.busy && said\.bind === bindKey\)/, 'AgentsChat must compute interruptDisabled for composer stop button')
+assert.match(chatSrc, /resolveComposerStopAttrs\(\{\s*interruptDisabled,\s*stopNote,/, 'composer stop button must apply interruptDisabled and stopNote via resolveComposerStopAttrs')
+
+const termCss = fs.readFileSync(path.join(root, 'src/styles/terminal.css'), 'utf8')
+assert.doesNotMatch(termCss, /\.convo-runbar-stop\b/, 'terminal.css must drop unused .convo-runbar-stop styles')
+assert.doesNotMatch(termCss, /\.convo-runbar-dotsep\b/, 'terminal.css must drop unused .convo-runbar-dotsep styles')
+assert.match(termCss, /\.convo-runbar-tokens\s*\{/, 'terminal.css must style .convo-runbar-tokens')
+assert.match(termCss, /\.convo-runbar-meta-sep\s*\{/, 'terminal.css must style .convo-runbar-meta-sep')
+
+const i18nSrc = fs.readFileSync(path.join(root, 'src/i18n.ts'), 'utf8')
+assert.doesNotMatch(i18nSrc, /'convo\.runbar\.stop'/, 'i18n.ts must drop unused convo.runbar.stop key')
 
 console.log('test-alma2-running-bar: PASS')

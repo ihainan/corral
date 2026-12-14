@@ -17,6 +17,7 @@ export interface ComposerAltTipSpec {
 }
 
 export interface ComposerSendTipPlan {
+  showPrimary: boolean
   primaryLabelKey: 'term.send' | 'convo.sendQueue' | 'convo.sendSteer'
   primaryShowLabel: boolean
   primaryTipKey: 'convo.sendTip.send' | 'convo.sendTip.queue' | 'convo.sendTip.agyQueue' | 'convo.sendTip.codexSteer'
@@ -50,16 +51,19 @@ export function resolveComposerSendTips(opts: {
   agent: ComposerTipAgent
   working: boolean
   hasDraft: boolean
+  hasUpload?: boolean
   canShowAlt: boolean
   showShortcut: boolean
   sendKey: string
   sendNowKey: string
 }): ComposerSendTipPlan {
-  const { agent, working, hasDraft, canShowAlt, showShortcut, sendKey, sendNowKey } = opts
+  const { agent, working, hasDraft, hasUpload = false, canShowAlt, showShortcut, sendKey, sendNowKey } = opts
   const primaryShortcut = showShortcut ? sendKey : undefined
+  const hasContent = hasDraft || hasUpload
 
   if (!working) {
     return {
+      showPrimary: true,
       primaryLabelKey: 'term.send',
       primaryShowLabel: false,
       primaryTipKey: 'convo.sendTip.send',
@@ -70,6 +74,7 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'claude') {
     return {
+      showPrimary: hasContent,
       primaryLabelKey: 'convo.sendQueue',
       primaryShowLabel: true,
       primaryTipKey: 'convo.sendTip.queue',
@@ -91,6 +96,7 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'agy') {
     return {
+      showPrimary: hasContent,
       primaryLabelKey: 'convo.sendQueue',
       primaryShowLabel: true,
       primaryTipKey: 'convo.sendTip.agyQueue',
@@ -112,6 +118,7 @@ export function resolveComposerSendTips(opts: {
 
   if (agent === 'codex') {
     return {
+      showPrimary: hasContent,
       primaryLabelKey: 'convo.sendSteer',
       primaryShowLabel: true,
       primaryTipKey: 'convo.sendTip.codexSteer',
@@ -132,6 +139,7 @@ export function resolveComposerSendTips(opts: {
   }
 
   return {
+    showPrimary: hasContent,
     primaryLabelKey: 'term.send',
     primaryShowLabel: false,
     primaryTipKey: 'convo.sendTip.send',
@@ -311,5 +319,25 @@ export function resolveComposerStopPlacement(opts: {
     inComposer: active && !opts.askHides,
     inHeader: active && opts.askHides,
     escStops: active && !opts.askHides && !opts.hasDraft && !opts.hasUpload && !opts.sending && !opts.sentAt,
+  }
+}
+
+export interface ComposerStopAttrs {
+  disabled: boolean
+  ariaLabel: string
+  title: string
+}
+
+export function resolveComposerStopAttrs(opts: {
+  interruptDisabled: boolean
+  stopNote?: string
+  stopLabel: string
+  showEscHint: boolean
+}): ComposerStopAttrs {
+  const note = opts.stopNote || undefined
+  return {
+    disabled: opts.interruptDisabled,
+    ariaLabel: note ?? opts.stopLabel,
+    title: note ?? (opts.stopLabel + (opts.showEscHint ? ' (Esc)' : '')),
   }
 }
