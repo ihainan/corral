@@ -16,7 +16,21 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const side = await loadTs('../src/terminal/sideState.ts')
 
 const { rowTasks, splitRowTasks, mergeAndSortChildren, splitIdleChildEntries, idleFoldLabelKey, buildAgentGroups } = order
-const { resolveAgentBgTasks, summarizeBgTasks, parentChildCounts, shouldKeepBgSheetOpen, liveRowCmds, mergeRowTasks, agentStatusMark } = side
+const {
+  resolveAgentBgTasks,
+  summarizeBgTasks,
+  conversationRunningItems,
+  parentChildCounts,
+  shouldKeepBgSheetOpen,
+  shouldShowRunningStrip,
+  isBgBadgeCoveredByRunningStrip,
+  shouldShowHeaderBgBadge,
+  shouldSuppressHeaderBgStatus,
+  shouldShowHeaderBgNote,
+  liveRowCmds,
+  mergeRowTasks,
+  agentStatusMark,
+} = side
 
 function makeSharedFixture() {
   const herdrTasks = rowTasks(
@@ -352,7 +366,39 @@ for (const state of ['working', 'blocked', 'idle']) {
     'header status text must not be replaced by hostCmds background command count',
   )
   assert.ok(convoTsx.includes('className="convo-bar-bg"'), 'header must render persistent .convo-bar-bg badge')
-  assert.ok(convoTsx.includes('bgSummary.count > 0'), 'badge must hide when N === 0')
+  assert.match(
+    convoTsx,
+    /const showRunning = shouldShowRunningStrip\(\{\s*termShown,\s*convoStatus:\s*convo\.status,\s*runningCount:\s*runningItems\.length,\s*\}\)/,
+    'Conversation.tsx must compute showRunning via single-source shouldShowRunningStrip',
+  )
+  assert.match(
+    convoTsx,
+    /const bgCoveredByRunningStrip = isBgBadgeCoveredByRunningStrip\(\{\s*runningStripShown:\s*showRunning,\s*bgSummary,\s*runningItems,\s*\}\)/,
+    'Conversation.tsx must compute bgCoveredByRunningStrip via isBgBadgeCoveredByRunningStrip',
+  )
+  assert.match(
+    convoTsx,
+    /const showBgBadge = shouldShowHeaderBgBadge\(\{\s*bgCount:\s*bgSummary\.count,\s*hasStopNote:\s*!!stop,\s*hasConvo:\s*!!convo\.of,\s*convoStatus:\s*convo\.status,\s*coveredByRunningStrip:\s*bgCoveredByRunningStrip,\s*\}\)/,
+    'Conversation.tsx must compute showBgBadge via single-source shouldShowHeaderBgBadge',
+  )
+  assert.ok(convoTsx.includes('{showBgBadge && (() => {'), 'badge JSX must reuse showBgBadge')
+  assert.ok(
+    convoTsx.includes("else if (barDisplay.primary === 'bg') {\n      if (!showBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')"),
+    'header status must omit convo.status.bg when badge or running strip covers bg work',
+  )
+  assert.ok(
+    convoTsx.includes('shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })'),
+    'barBgNote must be gated by shouldShowHeaderBgNote using showBgBadge and bgCoveredByRunningStrip',
+  )
+  assert.match(
+    convoTsx,
+    /shouldSuppressHeaderBgStatus\(\{\s*bgBadgeShown:\s*showBgBadge,\s*coveredByRunningStrip:\s*bgCoveredByRunningStrip,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
+    'Conversation.tsx must return null for .convo-bar-status when shouldSuppressHeaderBgStatus is true so no empty container or dot remains',
+  )
+  assert.ok(
+    convoTsx.includes("(tipRow.bg === 'stale' && tipMark !== 'stale')"),
+    'sidebar hover card must not duplicate convo.status.bgStale when header status is already stale',
+  )
   assert.ok(convoTsx.includes('const bgOverflowCount = bgSummary.overflowCount'), 'overflow count must come from bgSummary, not turnOver-gated hostCmds')
   assert.ok(convoTsx.includes('shouldKeepBgSheetOpen('), 'Conversation.tsx must guard bgSheet via shouldKeepBgSheetOpen')
   assert.ok(convoTsx.includes('if (bgSheet && !bgSheetOpen) setBgSheet(false)'), 'Conversation.tsx must clear bgSheet when list empties')
@@ -364,6 +410,275 @@ for (const state of ['working', 'blocked', 'idle']) {
   for (const key of ['convo.bgBadge', 'convo.bgBadgeShow', 'convo.bgBadgeShow1', 'convo.bgListTitle']) {
     const matches = i18nTs.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length ?? 0
     assert.equal(matches, 2, `i18n key ${key} must exist in both zh and en`)
+  }
+}
+
+// 7. Header background status & badge deduplication (requirements 1-4):
+//    - Single-source visibility condition shouldShowHeaderBgBadge
+//    - Badge shown: omit bg status text/dot and omit done/failed barBgNote
+//    - Badge hidden (not ready, no convo, count 0, stop): preserve both texts
+//    - bgStale ('stale') is never suppressed even when badge is shown
+{
+  // (1) Single-source badge visibility
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'ready' }), true)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 2, hasStopNote: false, hasConvo: true, convoStatus: 'none' }), true)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 0, hasStopNote: false, hasConvo: true, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: true, hasConvo: true, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: false, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'loading' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'error' }), false)
+
+  // (2) Badge shown -> suppress bg status and suppress done/failed barBgNote
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: false, hasStopNote: false }),
+    true,
+    'primary=bg must be suppressed when header bg badge is shown',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: true, barPrimary: 'done', hasBg: true }),
+    false,
+    'done barBgNote must be suppressed when header bg badge is shown',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: true, barPrimary: 'failed', hasBg: true }),
+    false,
+    'failed barBgNote must be suppressed when header bg badge is shown',
+  )
+
+  // (3) Badge hidden (loading/error/no convo/count 0) -> both texts stay visible
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: false, barPrimary: 'bg', failing: false, hasStopNote: false }),
+    false,
+    'primary=bg text stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'done', hasBg: true }),
+    true,
+    'done barBgNote stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'failed', hasBg: true }),
+    true,
+    'failed barBgNote stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'done', hasBg: false }),
+    false,
+    'done without bg work shows no barBgNote',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'working', hasBg: true }),
+    false,
+    'working primary does not append done/failed barBgNote',
+  )
+
+  // Failing / stop notes are never suppressed by bg badge
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: true, hasStopNote: false }),
+    false,
+    'failing read notice must not be suppressed',
+  )
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: false, hasStopNote: true }),
+    false,
+    'stop note must not be suppressed',
+  )
+
+  // (4) bgStale ('stale') and all other non-bg primaries are never suppressed
+  for (const primary of ['stale', 'blocked', 'done', 'failed', 'working', 'idle', 'unknown']) {
+    assert.equal(
+      shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: primary, failing: false, hasStopNote: false }),
+      false,
+      `primary=${primary} must never be suppressed by bg badge`,
+    )
+    assert.equal(
+      shouldSuppressHeaderBgStatus({ bgBadgeShown: false, coveredByRunningStrip: true, barPrimary: primary, failing: false, hasStopNote: false }),
+      false,
+      `primary=${primary} must never be suppressed by running strip`,
+    )
+  }
+}
+
+// 8. Round 2: Subagent running strip vs header "后台 N" badge coverage & three-way invariant:
+//    - Subagents-only + running strip shown -> badge hidden, header bg text/barBgNote stay hidden (strip is the single display)
+//    - Mixed (subagent + cmd) -> badge shown with total count
+//    - Commands-only -> badge shown
+//    - Subagents + ended inspectable items -> badge shown
+//    - Overflow > 0 -> badge shown
+//    - Strip not shown (terminal view, session not ready, empty runningItems) -> badge shown (or fallback text if session not ready)
+//    - Herdr-only native subagent absent from runningItems -> NOT covered, badge stays shown
+{
+  // shouldShowRunningStrip single-source checks
+  assert.equal(shouldShowRunningStrip({ termShown: false, convoStatus: 'ready', runningCount: 1 }), true)
+  assert.equal(shouldShowRunningStrip({ termShown: true, convoStatus: 'ready', runningCount: 1 }), false, 'terminal view hides running strip')
+  assert.equal(shouldShowRunningStrip({ termShown: false, convoStatus: 'none', runningCount: 1 }), false, 'convoStatus=none hides running strip')
+  assert.equal(shouldShowRunningStrip({ termShown: false, convoStatus: 'loading', runningCount: 1 }), false, 'convoStatus=loading hides running strip')
+  assert.equal(shouldShowRunningStrip({ termShown: false, convoStatus: 'ready', runningCount: 0 }), false, 'empty runningItems hides running strip')
+
+  // Helper simulating the exact Conversation.tsx wiring for all three displays
+  function evalHeaderAndStrip({ herdrTasks, convoRunning, endedCmds, rawCmds, termShown = false, convoStatus = 'ready', hasConvo = true, hasStopNote = false, failing = false, barPrimary = 'bg', hasBg = true, overflowOverride }) {
+    const bg = resolveAgentBgTasks({ herdrTasks, convoRunning, endedCmds, rawCmds, lost: false })
+    const bgSummary = overflowOverride !== undefined ? { ...bg, overflowCount: overflowOverride } : bg
+    const runningItems = conversationRunningItems(convoRunning, bgSummary.tasks)
+    const showRunning = shouldShowRunningStrip({ termShown, convoStatus, runningCount: runningItems.length })
+    const covered = isBgBadgeCoveredByRunningStrip({ runningStripShown: showRunning, bgSummary, runningItems })
+    const showBadge = shouldShowHeaderBgBadge({
+      bgCount: bgSummary.count,
+      hasStopNote,
+      hasConvo,
+      convoStatus,
+      coveredByRunningStrip: covered,
+    })
+    const suppressBgStatus = shouldSuppressHeaderBgStatus({
+      bgBadgeShown: showBadge,
+      coveredByRunningStrip: covered,
+      barPrimary,
+      failing,
+      hasStopNote,
+    })
+    const showBgNote = shouldShowHeaderBgNote({
+      bgBadgeShown: showBadge,
+      coveredByRunningStrip: covered,
+      barPrimary,
+      hasBg,
+    })
+    return { bgSummary, runningItems, showRunning, covered, showBadge, suppressBgStatus, showBgNote }
+  }
+
+  // (a) Subagents only (CLI + native) while strip is shown -> covered=true, badge hidden, bg text/note suppressed
+  {
+    const herdrTasks = rowTasks([
+      { id: 'codex-1', what: 'Review PR', since: 1700000100000, agent: 'codex' },
+    ])
+    const convoRunning = [
+      { id: 'native-1', kind: 'agent', what: 'Explore codebase', ts: new Date(1700000120000).toISOString() },
+    ]
+    const r = evalHeaderAndStrip({ herdrTasks, convoRunning, barPrimary: 'bg' })
+    assert.equal(r.bgSummary.count, 2)
+    assert.equal(r.showRunning, true)
+    assert.equal(r.covered, true, 'subagents-only with visible strip must be covered')
+    assert.equal(r.showBadge, false, 'header badge must hide when subagent strip covers everything')
+    assert.equal(r.suppressBgStatus, true, 'header bg text stays hidden while strip expresses background work')
+
+    const rDone = evalHeaderAndStrip({ herdrTasks, convoRunning, barPrimary: 'done', hasBg: true })
+    assert.equal(rDone.showBadge, false, 'done + subagents-only hides header badge')
+    assert.equal(rDone.showBgNote, false, 'done + subagents-only suppresses barBgNote while strip is shown')
+  }
+
+  // (b) Subagents + background command (mixed) -> covered=false, badge shown with total count
+  {
+    const herdrTasks = rowTasks(
+      [{ id: 'codex-1', what: 'Review PR', since: 1700000100000, agent: 'codex' }],
+      { n: 1, list: [{ task: 'cmd-1', title: 'pnpm test', desc: 'Run tests', since: 1700000200000 }] },
+    )
+    const r = evalHeaderAndStrip({ herdrTasks, barPrimary: 'bg' })
+    assert.equal(r.bgSummary.count, 2)
+    assert.equal(r.showRunning, true)
+    assert.equal(r.covered, false, 'mixed subagent + background command must NOT be marked covered')
+    assert.equal(r.showBadge, true, 'header badge must remain shown for mixed work')
+    assert.equal(r.suppressBgStatus, true, 'header bg text suppressed because badge is shown')
+
+    // Even when the command is also in convoRunning (so RunningWork displays both),
+    // mixed work still keeps the header badge visible per rule ("只要有子智能体以外的项目，胶囊照常显示").
+    const rLogCmd = evalHeaderAndStrip({
+      herdrTasks,
+      convoRunning: [{ id: 'cmd-1', kind: 'cmd', what: 'Run tests', cmd: 'pnpm test' }],
+      barPrimary: 'bg',
+    })
+    assert.equal(rLogCmd.covered, false, 'mixed log cmd + subagent must NOT hide header badge')
+    assert.equal(rLogCmd.showBadge, true, 'header badge stays visible for mixed log cmd + subagent')
+  }
+
+  // (c) Commands only -> covered=false, badge shown
+  {
+    const herdrTasks = rowTasks([], { n: 1, list: [{ task: 'cmd-only', title: 'npm run watch', since: 1700000200000 }] })
+    const rHost = evalHeaderAndStrip({ herdrTasks, barPrimary: 'bg' })
+    assert.equal(rHost.bgSummary.count, 1)
+    assert.equal(rHost.covered, false, 'host cmd-only must NOT be covered')
+    assert.equal(rHost.showBadge, true, 'header badge stays visible for host cmd-only')
+
+    const rLog = evalHeaderAndStrip({
+      convoRunning: [{ id: 'cmd-log', kind: 'cmd', what: 'Watch build', cmd: 'vite build --watch' }],
+      barPrimary: 'bg',
+    })
+    assert.equal(rLog.bgSummary.count, 1)
+    assert.equal(rLog.showRunning, true)
+    assert.equal(rLog.covered, false, 'log cmd-only must NOT hide header badge')
+    assert.equal(rLog.showBadge, true, 'header badge stays visible for log cmd-only')
+  }
+
+  // (d) Subagents + ended inspectable items -> covered=false, badge shown
+  {
+    const herdrTasks = rowTasks([{ id: 'codex-1', what: 'Review PR', since: 1700000100000, agent: 'codex' }])
+    const endedCmds = [
+      { id: 'e1', what: 'Build frontend', cmd: 'pnpm build', ts: new Date(1700000010000).toISOString(), ended_at: new Date(1700000020000).toISOString(), status: 'done', code: 0 },
+    ]
+    const r = evalHeaderAndStrip({ herdrTasks, endedCmds, barPrimary: 'bg' })
+    assert.equal(r.bgSummary.count, 1)
+    assert.equal(r.bgSummary.ended.length, 1)
+    assert.equal(r.showRunning, true)
+    assert.equal(r.covered, false, 'ended inspectable items are not in running strip -> not covered')
+    assert.equal(r.showBadge, true, 'header badge stays visible when ended inspectable items exist')
+  }
+
+  // (e) Overflow count > 0 -> covered=false, badge shown
+  {
+    const herdrTasks = rowTasks([{ id: 'codex-1', what: 'Review PR', since: 1700000100000, agent: 'codex' }])
+    const r = evalHeaderAndStrip({ herdrTasks, overflowOverride: 1, barPrimary: 'bg' })
+    assert.equal(r.covered, false, 'overflow items are not in running strip -> not covered')
+    assert.equal(r.showBadge, true, 'header badge stays visible when overflowCount > 0')
+  }
+
+  // (f) Strip NOT shown (terminal view, convoStatus=none, convoStatus=loading)
+  {
+    const herdrTasks = rowTasks([{ id: 'codex-1', what: 'Review PR', since: 1700000100000, agent: 'codex' }])
+
+    // Terminal view: strip hidden -> badge appears, bg text stays hidden
+    const rTerm = evalHeaderAndStrip({ herdrTasks, termShown: true, convoStatus: 'ready', barPrimary: 'bg' })
+    assert.equal(rTerm.showRunning, false)
+    assert.equal(rTerm.covered, false)
+    assert.equal(rTerm.showBadge, true, 'terminal view hides strip -> header badge must appear')
+    assert.equal(rTerm.suppressBgStatus, true, 'terminal view with badge suppresses duplicate bg status text')
+
+    // convoStatus='none': strip hidden -> badge appears
+    const rNone = evalHeaderAndStrip({ herdrTasks, termShown: false, convoStatus: 'none', barPrimary: 'bg' })
+    assert.equal(rNone.showRunning, false)
+    assert.equal(rNone.covered, false)
+    assert.equal(rNone.showBadge, true, 'convoStatus=none hides strip -> header badge must appear')
+
+    // convoStatus='loading': strip hidden AND badge hidden -> fallback bg text and barBgNote MUST appear!
+    const rLoading = evalHeaderAndStrip({ herdrTasks, termShown: false, convoStatus: 'loading', barPrimary: 'bg' })
+    assert.equal(rLoading.showRunning, false)
+    assert.equal(rLoading.covered, false)
+    assert.equal(rLoading.showBadge, false)
+    assert.equal(rLoading.suppressBgStatus, false, 'when neither strip nor badge is shown, header bg text must be visible')
+
+    const rLoadingDone = evalHeaderAndStrip({ herdrTasks, termShown: false, convoStatus: 'loading', barPrimary: 'done', hasBg: true })
+    assert.equal(rLoadingDone.showBadge, false)
+    assert.equal(rLoadingDone.showBgNote, true, 'when neither strip nor badge is shown, done barBgNote must be visible')
+  }
+
+  // (g) Native subagent present only in herdr tasks (absent from convo.running / runningItems) -> NOT covered, badge stays shown
+  {
+    const herdrTasks = rowTasks([{ id: 'native-herdr-only', what: 'Native subagent', since: 1700000100000 }])
+    const r = evalHeaderAndStrip({ herdrTasks, convoRunning: [], barPrimary: 'bg' })
+    assert.equal(r.bgSummary.count, 1)
+    assert.equal(r.runningItems.length, 0)
+    assert.equal(r.showRunning, false)
+    assert.equal(r.covered, false)
+    assert.equal(r.showBadge, true, 'native subagent missing from runningItems must keep header badge visible')
+
+    // Partial coverage: 1 CLI subagent in strip + 1 native herdr-only subagent NOT in strip -> NOT covered!
+    const herdrPartial = rowTasks([
+      { id: 'codex-1', what: 'CLI subagent', since: 1700000100000, agent: 'codex' },
+      { id: 'native-herdr-only', what: 'Native subagent', since: 1700000110000 },
+    ])
+    const rPartial = evalHeaderAndStrip({ herdrTasks: herdrPartial, convoRunning: [], barPrimary: 'bg' })
+    assert.equal(rPartial.bgSummary.count, 2)
+    assert.equal(rPartial.runningItems.length, 1)
+    assert.equal(rPartial.showRunning, true)
+    assert.equal(rPartial.covered, false, 'partial strip coverage must NOT hide header badge')
+    assert.equal(rPartial.showBadge, true, 'header badge must stay visible when any live subagent is missing from strip')
   }
 }
 
