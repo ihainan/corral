@@ -366,10 +366,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				return err
 			}
 			var enterErr error
-			menuCtx := convo.WithPromptCols(ctx, sessionCols(sess), func() int { return sessionCols(sess) })
 			if isEnterReply {
 				enterErr = convo.PressMenuEnterFor(
-					menuCtx,
+					ctx,
 					agentKind,
 					req.InitialScreen,
 					req.MenuWant,
@@ -379,7 +378,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				)
 			} else {
 				enterErr = convo.PressMenuDigitFor(
-					menuCtx,
+					ctx,
 					agentKind,
 					req.InitialScreen,
 					req.Keys,

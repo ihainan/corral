@@ -12,7 +12,7 @@ import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauth
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { isPendingHistoryNavigation, isServerRoute, match, navigate, safeNextPath, useHash, usePath } from './router'
+import { isServerRoute, match, navigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -357,7 +357,7 @@ function SettingsModalHost() {
       onClose={() => {
         setOpenTarget(null)
         queueMicrotask(() => {
-          if (location.pathname === '/admin/settings' && !isPendingHistoryNavigation()) navigate('/', true)
+          if (location.pathname === '/admin/settings') navigate('/', true)
         })
       }}
     />

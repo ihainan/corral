@@ -2206,11 +2206,7 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if !cut {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
-	cols := sessionCols(sess)
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
-	if cols > 0 {
-		resp["cols"] = cols
-	}
 	if agentKind == "codex" {
 		cxLog := s.codexLogPathForHerdrPane(ctx, sess, s.herdrSocks.get(sess.ID), pane)
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, cxLog)
@@ -2226,7 +2222,7 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 					screenStillSame = verr == nil && afterDigest == digest
 				}
 				if screenStillSame {
-					s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cols, cxMatch.CallID)
+					s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), full, cxMatch.CallID)
 					resp["instance_id"] = cxMatch.CallID
 					resp["instance_status"] = cxMatch.Status
 					if cxMatch.Cmd != "" {
@@ -2768,12 +2764,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	refScreenText = fullShown
-	shownCols := sessionCols(sess)
 	defer reader.Close()
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
-	if shownCols > 0 {
-		screen["cols"] = shownCols
-	}
 	if readAsOCAnsi && menuInitScreen != "" {
 		if m, ok := convo.ParseChoiceMenuFor("opencode", menuInitScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
 			screen["focused_choice"] = m.Options[m.Selected].Target
@@ -2844,7 +2836,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	verifiedDigest := digest
 	if shownDigest != digest {
 		codexResized := agentKind == "codex" && reqInstID != "" && liveCodexCallID != "" &&
-			s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), fullShown, shownCols, reqInstID, liveCodexCallID)
+			s.codexScreens.matchesResize(semScreenKey(sess.ID, pane, digest), fullShown, reqInstID, liveCodexCallID)
 		if codexResized {
 			verifiedDigest = shownDigest
 		} else if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
@@ -3466,10 +3458,9 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				if !okAfter || liveAfterSem.Kind != verifiedClaude.sem.Kind || liveAfterSem.ContentHash != verifiedClaude.sem.ContentHash || liveAfterSem.StateHash != verifiedClaude.sem.StateHash {
 					textChanged = true
 				}
-			} else if _, hasInitMenu := convo.ParseChoiceMenuForWithCols(agentKind, fullShown, shownCols); hasInitMenu {
-				afterCols := sessionCols(sess)
+			} else if _, hasInitMenu := convo.ParseChoiceMenuFor(agentKind, fullShown); hasInitMenu {
 				if (agentKind == "codex" && afterDigest != shownDigest && liveCodexCallID == "") ||
-					!convo.MenuPromptSameFor(agentKind, fullShown, shownCols, afterFull, afterCols) ||
+					!convo.MenuPromptSameFor(agentKind, fullShown, afterFull) ||
 					!convo.MenuSelectedSameFor(agentKind, fullShown, afterFull) {
 					textChanged = true
 				}
@@ -3507,9 +3498,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		if err == nil {
 			var enterTyper *herdr.Client
-			enterCtx := convo.WithPromptCols(ctx, shownCols, func() int { return sessionCols(sess) })
 			err = convo.PressMenuEnterFor(
-				enterCtx,
+				ctx,
 				agentKind,
 				menuInitScreen,
 				menuWant,
@@ -3624,9 +3614,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		// Re-read the live screen right before pressing a single digit key and
 		// verify the prompt subject, cursor state, printed digit option and the
 		// pending (or released-subagent) instance still match fullShown/menuWant.
-		digitCtx := convo.WithPromptCols(ctx, shownCols, func() int { return sessionCols(sess) })
 		err = convo.PressMenuDigitFor(
-			digitCtx,
+			ctx,
 			agentKind,
 			fullShown,
 			keys,
@@ -3753,8 +3742,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 					spaceChanged = true
 				}
 			} else if afterDigest != shownDigest {
-				afterCols := sessionCols(sess)
-				codexSame := agentKind == "codex" && liveCodexCallID != "" && convo.MenuPromptSameFor("codex", fullShown, shownCols, afterFull, afterCols) && codexCursorSame(fullShown, afterFull)
+				codexSame := agentKind == "codex" && liveCodexCallID != "" && convo.MenuPromptSameFor("codex", fullShown, afterFull) && codexCursorSame(fullShown, afterFull)
 				if !codexSame && (agyPane || devinPane || !s.countdowns.matches(digest, []byte(afterFull), time.Now())) {
 					spaceChanged = true
 				}

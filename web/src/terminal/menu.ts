@@ -1,9 +1,6 @@
 import {
   hasEarlierCursorMenu,
   isAskKeyHintLine,
-  isBoxBotLine,
-  isBoxLine,
-  isBoxTopLine,
   isDecorativeLine,
   isPreviewCutLine,
   isRuleLine,
@@ -1971,7 +1968,7 @@ export function promptBlock(text: string): PromptBlock | null {
 export type CodexAsk =
   | { kind: 'run' | 'edits' | 'trust' | 'update' | 'migration' | 'relogin' | 'notice'; question: string; lines: string[]; reason?: string; scrolled?: boolean; commandClipped?: boolean }
   | { kind: 'question'; question: string; index: number; total: number; scrolled?: boolean }
-export function codexAsk(text: string, paneCols?: number): CodexAsk | null {
+export function codexAsk(text: string): CodexAsk | null {
   const cx = codexLinesWithFooter(text)
   if (!cx) return null
   const lines = cx.lines
@@ -1990,57 +1987,25 @@ export function codexAsk(text: string, paneCols?: number): CodexAsk | null {
   // the proposed plan body where user/plan prose might mention "Sign in..." or
   // "Update available".
   if (optLabels.some((lbl) => codexPlanOptRe.test(lbl.trim()))) return null
-  // Display-only effective wrap width for multi-line header joining inside
-  // codexAsk (menuPromptSame NEVER infers width when cols <= 0).
-  let displayEffCols = 0
-  if (paneCols && paneCols > 0) {
-    displayEffCols = screenEffectiveCols(lines, paneCols, true)
-  } else {
-    let maxW = 0
-    for (const l of lines) maxW = Math.max(maxW, textCols(l.replace(/[ \t]+$/, '')))
-    displayEffCols = maxW > 4 ? maxW - 2 : maxW
-  }
-  // Display classification (does NOT affect menuPromptSame / MenuPromptSameFor
-  // security comparison): prefer the nearest (bottom-most) header whose
-  // header + body + options pass codexHeaderValidForCard AND width-gated
-  // multi-line header joining (Rule 3 & 6). Only override a closer match from
-  // an earlier `run` header when a contiguous `$ ` command line appears between
-  // them (meaning the closer match was printed inside a heredoc body).
+  // (The topmost such line of the block: the same words further down are a
+  // command's or a file's own, under its title.)
   let found: CodexAsk | null = null
-  let foundStart = -1
-  const hasContiguousCmdBetween = (fromIdx: number, toIdx: number): boolean => {
-    let sawCmd = false
-    for (let j = fromIdx; j < toIdx; j++) {
-      const clean = stripBoxLine(lines[j])
-      if (/^\$ /.test(clean)) {
-        sawCmd = true
-      } else if (sawCmd && !clean) {
-        sawCmd = false
-      }
-    }
-    return sawCmd
-  }
-  const codexWouldRunOrEditRe = /^Would you like to (run the following command|make the following edits)\?$/
   for (let i = bodyEnd - 1; i >= 0 && bodyEnd - i <= 60; i--) {
     if (/^[•■›]\s/.test(lines[i])) break
     const l = lines[i].trim()
     if (/^Implement this plan\?$/i.test(l)) return null
-    let m = codexWouldRunOrEditRe.exec(l)
+    let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     let matchedQ = l
-    let matchStart = i
     let bodyFrom = i + 1
-    if (!m && l) {
-      for (let k = i - 1; k >= 0 && i - k < 6; k--) {
-        const mh = matchWrappedCodexHeaderTs(lines, k, i + 1, codexWouldRunOrEditRe, displayEffCols)
-        if (mh && mh.afterIdx === i + 1) {
-          const pm = codexWouldRunOrEditRe.exec(mh.matched)
-          if (pm) {
-            m = pm
-            matchedQ = mh.matched
-            matchStart = k
-            bodyFrom = i + 1
-            break
-          }
+    if (!m && i > 0 && !/^[•■›]\s/.test(lines[i - 1])) {
+      const prev = lines[i - 1].trim()
+      if (prev) {
+        const pair = `${prev} ${l}`
+        const pm = /^Would you like to (run the following command|make the following edits)\?$/.exec(pair)
+        if (pm) {
+          m = pm
+          matchedQ = pair
+          bodyFrom = i + 1
         }
       }
     }
@@ -2051,28 +2016,20 @@ export function codexAsk(text: string, paneCols?: number): CodexAsk | null {
       const first = said.find((x) => x.trim()) ?? ''
       const commandClipped = said.some((x) => codexElideRe.test(x))
       if (!first || (run ? /^(?:Environment|Reason|Permission rule):|^\$ /.test(first) : /^(?:Description|Destination|Reason):/.test(first))) {
-        if (!found || (run && foundStart >= 0 && hasContiguousCmdBetween(bodyFrom, foundStart))) {
-          found = {
-            kind: run ? 'run' : 'edits',
-            question: matchedQ,
-            lines: said,
-            ...(scrolled ? { scrolled: true } : {}),
-            ...(commandClipped ? { commandClipped: true } : {}),
-          }
-          foundStart = matchStart
+        found = {
+          kind: run ? 'run' : 'edits',
+          question: matchedQ,
+          lines: said,
+          ...(scrolled ? { scrolled: true } : {}),
+          ...(commandClipped ? { commandClipped: true } : {}),
         }
       }
       continue
     }
     const q = /^Questions? (\d+)\/(\d+)\b/.exec(l)
     if (q) {
-      if (codexHeaderValidForCard(l, lines.slice(i + 1, bodyEnd), optLabels)) {
-        const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
-        if (words && !found) {
-          found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
-          foundStart = i
-        }
-      }
+      const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
+      if (words) found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
       continue
     }
     // Codex 0.172 / 0.177 folder trust dialog (including wrapped "Trust this\nfolder?"):
@@ -2081,42 +2038,30 @@ export function codexAsk(text: string, paneCols?: number): CodexAsk | null {
     //   Trust this folder? Codex can read, edit, and run files here…
     const tr = /^(Trust this folder\?)(?:\s+(.*))?$/i.exec(l)
     if (tr) {
-      if (!found && codexHeaderValidForCard('Folder access', lines.slice(i + 1, bodyEnd), optLabels)) {
-        const after = [tr[2]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
-        const pathLines: string[] = []
-        for (let k = i - 1; k >= 0 && i - k <= 8; k--) {
-          const above = lines[k].trim()
-          if (!above) continue
-          if (/^Folder access:?$/i.test(above)) break
-          if (/^[•■›]\s/.test(lines[k])) break
-          pathLines.unshift(above)
-        }
-        found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
-        foundStart = i
+      const after = [tr[2]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+      const pathLines: string[] = []
+      for (let k = i - 1; k >= 0 && i - k <= 8; k--) {
+        const above = lines[k].trim()
+        if (!above) continue
+        if (/^Folder access:?$/i.test(above)) break
+        if (/^[•■›]\s/.test(lines[k])) break
+        pathLines.unshift(above)
       }
+      found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
       continue
     }
-    if (
-      i > 0 &&
-      /^folder\?(?:\s+(.*))?$/i.test(l) &&
-      /^Trust this$/i.test(lines[i - 1].trim()) &&
-      displayEffCols > 0 &&
-      textCols(lines[i - 1].replace(/[ \t]+$/, '')) + 1 + firstTokenDisplayWidth(l) > displayEffCols
-    ) {
-      if (!found && codexHeaderValidForCard('Folder access', lines.slice(i + 1, bodyEnd), optLabels)) {
-        const tailMatch = /^folder\?(?:\s+(.*))?$/i.exec(l)
-        const after = [tailMatch?.[1]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
-        const pathLines: string[] = []
-        for (let k = i - 2; k >= 0 && i - k <= 9; k--) {
-          const above = lines[k].trim()
-          if (!above) continue
-          if (/^Folder access:?$/i.test(above)) break
-          if (/^[•■›]\s/.test(lines[k])) break
-          pathLines.unshift(above)
-        }
-        found = { kind: 'trust', question: 'Trust this folder?', lines: pathLines, ...(after ? { reason: after } : {}) }
-        foundStart = i - 1
+    if (i > 0 && /^folder\?(?:\s+(.*))?$/i.test(l) && /^Trust this$/i.test(lines[i - 1].trim())) {
+      const tailMatch = /^folder\?(?:\s+(.*))?$/i.exec(l)
+      const after = [tailMatch?.[1]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+      const pathLines: string[] = []
+      for (let k = i - 2; k >= 0 && i - k <= 9; k--) {
+        const above = lines[k].trim()
+        if (!above) continue
+        if (/^Folder access:?$/i.test(above)) break
+        if (/^[•■›]\s/.test(lines[k])) break
+        pathLines.unshift(above)
       }
+      found = { kind: 'trust', question: 'Trust this folder?', lines: pathLines, ...(after ? { reason: after } : {}) }
       continue
     }
     // Codex startup update dialog:
@@ -2126,38 +2071,21 @@ export function codexAsk(text: string, paneCols?: number): CodexAsk | null {
     //     3. Skip until next version
     const up = /^(?:[✨⚡⬆]\s*)?(Update available(?:\s*(?:[·!:]\s*\S.*))?)$/i.exec(l)
     if (up) {
-      if (!found && codexHeaderValidForCard(l, lines.slice(i + 1, bodyEnd), optLabels)) {
-        const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
-        found = { kind: 'update', question: up[1].trim(), lines: extra }
-        foundStart = i
-      }
+      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
+      found = { kind: 'update', question: up[1].trim(), lines: extra }
       continue
     }
     // Codex model migration / upgrade announcement prompt:
-    if (
-      codexMigrationHeadRe.test(l) &&
-      optLabels.some((lbl) => codexMigrationOptRe.test(lbl)) &&
-      codexHeaderValidForCard(l, lines.slice(i + 1, bodyEnd), optLabels)
-    ) {
-      if (!found) {
-        const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
-        found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
-        foundStart = i
-      }
+    if (codexMigrationHeadRe.test(l) && optLabels.some((lbl) => codexMigrationOptRe.test(lbl))) {
+      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
+      found = { kind: 'migration', question: l.replace(/^[✨⚡⬆]\s*/, ''), lines: [], ...(extra ? { reason: extra } : {}) }
       continue
     }
     // Codex login / authentication method picker (only close to the menu and
     // never from numbered/bulleted plan/prose items or overriding a match below):
-    if (
-      !found &&
-      top - i <= 12 &&
-      !/^(?:\d+[.)]|[-*•])\s/.test(l) &&
-      loginHeadRe.test(l) &&
-      codexHeaderValidForCard(l, lines.slice(i + 1, bodyEnd), optLabels)
-    ) {
+    if (!found && top - i <= 12 && !/^(?:\d+[.)]|[-*•])\s/.test(l) && loginHeadRe.test(l)) {
       const extra = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
       found = { kind: 'relogin', question: l, lines: [], ...(extra ? { reason: extra } : {}) }
-      foundStart = i
     }
   }
   if (found && scrolled && !found.scrolled) {
@@ -2255,12 +2183,12 @@ export function codexQuestionKey(text: string): string | null {
 // request_user_input question, tolerating wrap-point differences (including
 // mid-word wraps) via menuPromptSame/sameWrappedText while keeping index/total,
 // option keys/truncation, and all in-line whitespace strict.
-export function codexSameQuestion(a: string, b: string, colsA = 0, colsB = 0): boolean {
-  const qa = codexAsk(a, colsA)
-  const qb = codexAsk(b, colsB)
+export function codexSameQuestion(a: string, b: string): boolean {
+  const qa = codexAsk(a)
+  const qb = codexAsk(b)
   if (!qa || !qb || qa.kind !== 'question' || qb.kind !== 'question') return false
   if (qa.index !== qb.index || qa.total !== qb.total) return false
-  return menuPromptSame(a, b, 'codex', colsA, colsB)
+  return menuPromptSame(a, b, 'codex')
 }
 
 // isSoftWrapNewline mirrors internal/convo/menu_enter.go: a '\n' that could
@@ -2317,311 +2245,15 @@ function sameWrappedText(a: string, b: string): boolean {
 }
 
 const promptHeaderRe =
-  /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed)\?$|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
+  /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
 
-// Anchors Codex prompt subjects strictly on Codex's own top-level known headers
-// (never on "Trust this folder?", which appears BELOW the directory path in
-// Folder access cards). Kept in parity with internal/convo/menu_enter.go.
 const codexKnownHeaderRe =
-  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
+  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
 
 const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)/
-const codexCmdOnlyFieldRe = /^(?:\$ |(?:Environment|Permission rule):)/
-const codexToolOptRe = /^(?:yes,\s*proceed\b|no,\s*and\s+tell\s+codex\b)/i
-const codexUpdateOptRe = /^(?:update\s+now\b|skip(?:\s+until\b|$))/i
-const codexTrustOptRe = /\btrust\b/i
-const codexWouldHeaderRe = /^would\s+you\s+like\s+to\b/i
-const codexQuestHeaderRe = /^questions?\s+\d+\/\d+\b/i
-const codexFolderHeaderRe = /^folder\s+access:?$/i
-const codexUpdateHeaderRe = /^(?:[✨⚡⬆]\s*)?update\s+available\b/i
-const menuSpinnerLineRe = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏…]+$/
 
-type SubjectLine = {
-  text: string
-  rawWidth: number
-  hasInnerSpace: boolean
-}
-
-// screenEffectiveCols mirrors internal/convo/menu_enter.go screenEffectiveCols:
-//   - If cols <= 0 (pane width unknown), returns 0 so NO newline is treated as
-//     a soft wrap (strict exact newline comparison).
-//   - Takes max(cols, widest line on screen) because a terminal of width W can
-//     never emit a line wider than W.
-//   - For Codex approval boxes (2-column right inset), returns max(cols, maxW) - 2 when > 4.
-function screenEffectiveCols(lines: string[], cols: number, codex: boolean): number {
-  if (cols <= 0) return 0
-  let w = cols
-  for (const l of lines) {
-    const lw = textCols(l.replace(/[ \t]+$/, ''))
-    if (lw > w) w = lw
-  }
-  if (codex && w > 4) return w - 2
-  return w
-}
-
-function firstTokenDisplayWidth(s: string): number {
-  const t = s.replace(/^[ \t]+/, '')
-  if (!t) return 0
-  const sp = t.search(/[ \t]/)
-  return textCols(sp < 0 ? t : t.slice(0, sp))
-}
-
-function firstRuneDisplayWidth(s: string): number {
-  const t = s.replace(/^[ \t]+/, '')
-  if (!t) return 0
-  for (const ch of t) return textCols(ch)
-  return 0
-}
-
-function firstSubTokenDisplayWidth(s: string): number {
-  const t = s.replace(/^[ \t]+/, '')
-  if (!t) return 0
-  let sub = ''
-  let idx = 0
-  for (const ch of t) {
-    if (ch === ' ' || ch === '\t') break
-    if (idx > 0 && (ch === '/' || ch === '-')) break
-    sub += ch
-    idx++
-  }
-  return sub ? textCols(sub) : firstRuneDisplayWidth(t)
-}
-
-function isWideOrCJKChar(ch: string): boolean {
-  const cp = ch.codePointAt(0) ?? 0
-  return (
-    (cp >= 0x3001 && cp <= 0x303f) ||
-    (cp >= 0x3040 && cp <= 0x30ff) ||
-    (cp >= 0x31f0 && cp <= 0x31ff) ||
-    (cp >= 0x3400 && cp <= 0x4dbf) ||
-    (cp >= 0x4e00 && cp <= 0x9fff) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe30 && cp <= 0xfe4f) ||
-    (cp >= 0xff01 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x20000 && cp <= 0x3ffff)
-  )
-}
-
-function endsWithCJKOrWide(s: string): boolean {
-  if (!s) return false
-  const chars = Array.from(s)
-  return chars.length > 0 && isWideOrCJKChar(chars[chars.length - 1])
-}
-
-function startsWithCJKOrWide(s: string): boolean {
-  if (!s) return false
-  for (const ch of s) return isWideOrCJKChar(ch)
-  return false
-}
-
-function endsWithWrapPunct(s: string): boolean {
-  if (!s) return false
-  const last = s[s.length - 1]
-  return last === '-' || last === '/'
-}
-
-function startsWithPathPunct(s: string): boolean {
-  if (!s) return false
-  return s[0] === '.' || s[0] === '/'
-}
-
-// codexHeaderValidForCard mirrors internal/convo/menu_enter.go codexHeaderValidForCard.
-function codexHeaderValidForCard(headerText: string, bodyAfter: string[], optLabels: string[]): boolean {
-  if (codexWouldHeaderRe.test(headerText)) return true
-  let hasToolBody = false
-  let hasCmdBody = false
-  for (const l of bodyAfter) {
-    const clean = stripBoxLine(l)
-    if (codexBodyFieldRe.test(clean)) hasToolBody = true
-    if (codexCmdOnlyFieldRe.test(clean)) hasCmdBody = true
-  }
-  let hasToolOpts = false
-  let hasUpdateOpts = false
-  let hasTrustOpts = false
-  for (const o of optLabels) {
-    const t = o.trim()
-    if (codexToolOptRe.test(t)) hasToolOpts = true
-    if (codexUpdateOptRe.test(t)) hasUpdateOpts = true
-    if (codexTrustOptRe.test(t)) hasTrustOpts = true
-  }
-  if (codexQuestHeaderRe.test(headerText)) return !hasCmdBody && !hasToolOpts
-  if (codexFolderHeaderRe.test(headerText)) return !hasToolBody && !hasToolOpts && (optLabels.length === 0 || hasTrustOpts)
-  if (codexUpdateHeaderRe.test(headerText)) return !hasToolBody && !hasToolOpts && (optLabels.length === 0 || hasUpdateOpts)
-  return !hasToolBody && !hasToolOpts
-}
-
-function stripBoxSides(l: string): string {
-  const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
-  return m ? m[1] : l
-}
-
-// Leading whitespace width after stripping box side borders ("│...│"):
-// ASCII space = 1, Tab = 2, full-width ideographic space (U+3000) = 2,
-// any other Unicode whitespace = 1. Kept in strict parity with
-// MenuLineLeadIndent in internal/convo/menu_enter.go.
-export function menuLineLeadIndent(l: string): number {
-  const unboxed = stripBoxSides(l)
-  let n = 0
-  for (const ch of unboxed) {
-    if (ch === ' ') n += 1
-    else if (ch === '\t' || ch === '\u3000') n += 2
-    else if (/\s/.test(ch)) n += 1
-    else break
-  }
-  return n
-}
-
-// matchWrappedCodexHeaderTs mirrors internal/convo/menu_enter.go matchWrappedCodexHeader:
-// every multi-line join (k > start) MUST pass prevRawW + 1 + nextFirstW > effCols.
-// When effCols <= 0 (pane width unknown), ONLY single-line headers match.
-function matchWrappedCodexHeaderTs(
-  lines: string[],
-  start: number,
-  end: number,
-  re: RegExp,
-  effCols: number,
-): { matched: string; afterIdx: number } | null {
-  let acc = ''
-  let used = 0
-  for (let k = start; k < end && used < 6; k++) {
-    const l = lines[k]
-    const trimmed = l.trim()
-    if (!trimmed || isDecorativeLine(l) || isBoxLine(l) || menuSpinnerLineRe.test(trimmed)) break
-    if (k > start) {
-      if (effCols <= 0) break
-      if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) break
-      if (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) break
-    }
-    const clean = stripBoxLine(l)
-    if (!clean) break
-    if (k > start && codexBodyFieldRe.test(clean)) break
-    if (k > start) {
-      const prevRawW = textCols(lines[k - 1].replace(/[ \t]+$/, ''))
-      const nextFirstW = firstTokenDisplayWidth(clean)
-      if (prevRawW + 1 + nextFirstW <= effCols) break
-    }
-    acc = used === 0 ? clean : `${acc} ${clean}`
-    used++
-    if (re.test(acc)) return { matched: acc, afterIdx: k + 1 }
-  }
-  return null
-}
-
-function isSubjectEdgeChrome(l: string): boolean {
-  const trimmed = l.trim()
-  return !trimmed || isDecorativeLine(l) || isBoxLine(l) || menuSpinnerLineRe.test(trimmed)
-}
-
-function isSubjectInteriorFrameChrome(l: string, origLine: string, fullWidth: number): boolean {
-  const trimmed = l.trim()
-  if (menuSpinnerLineRe.test(trimmed)) return true
-  if (isBoxTopLine(l) || isBoxBotLine(l)) return true
-  if (!l.replace(/[ \t│┃|]/g, '')) return true
-  if (fullWidth > 0 && menuLineLeadIndent(l) === 0 && isRuleLine(l) && textCols(origLine.replace(/[ \t]+$/, '')) >= fullWidth) {
-    return true
-  }
-  return false
-}
-
-// menuSubjectFromLinesWithOrig mirrors internal/convo/menu_enter.go
-// menuSubjectFromLinesWithOrig: decorative/border lines are stripped ONLY at
-// outer edges or when they are box top/bottom frames, empty vertical spacers,
-// or unindented full-width rules OUTSIDE a "$ ..." command body.
-function menuSubjectFromLinesWithOrig(
-  lines: string[],
-  origLines: string[],
-  fullWidth: number,
-): { subject: string; subjectLines: SubjectLine[] } {
-  if (!lines.length) return { subject: '', subjectLines: [] }
-  const orig = origLines.length === lines.length ? origLines : lines
-  let lo = 0
-  while (lo < lines.length && isSubjectEdgeChrome(lines[lo])) lo++
-  let hi = lines.length
-  while (hi > lo && isSubjectEdgeChrome(lines[hi - 1])) hi--
-  if (lo >= hi) return { subject: '', subjectLines: [] }
-
-  const leadingSpaces = (s: string): number => {
-    let n = 0
-    while (n < s.length && s[n] === ' ') n++
-    return n
-  }
-  const stripUpToSpaces = (s: string, n: number): string => {
-    let k = 0
-    while (k < s.length && k < n && s[k] === ' ') k++
-    return s.slice(k)
-  }
-  const out: string[] = []
-  const sLines: SubjectLine[] = []
-  let inCmdBody = false
-  let cmdMargin = 0
-  let pendingBlanks = 0
-  const emit = (text: string, origLine: string) => {
-    out.push(text)
-    sLines.push({
-      text,
-      rawWidth: origLine ? textCols(origLine.replace(/[ \t]+$/, '')) : 0,
-      hasInnerSpace: /[ \t]/.test(text.trim()),
-    })
-  }
-  for (let i = lo; i < hi; i++) {
-    const l = lines[i]
-    const origL = orig[i]
-    const trimmed = l.trim()
-    if (inCmdBody) {
-      if (codexElideRe.test(trimmed)) {
-        inCmdBody = false
-        pendingBlanks = 0
-        emit(trimmed, origL)
-        continue
-      }
-      if (!trimmed) {
-        pendingBlanks++
-        continue
-      }
-      while (pendingBlanks > 0) {
-        emit('', '')
-        pendingBlanks--
-      }
-      const raw = stripBoxSides(l)
-      emit(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''), origL)
-      continue
-    }
-    if (!trimmed || isSubjectInteriorFrameChrome(l, origL, fullWidth)) continue
-    const raw = stripBoxSides(l)
-    const clean = stripBoxLine(l)
-    if (!clean) continue
-    if (clean.startsWith('$ ')) {
-      inCmdBody = true
-      cmdMargin = leadingSpaces(raw)
-      pendingBlanks = 0
-      emit(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''), origL)
-    } else {
-      emit(clean, origL)
-    }
-  }
-  return { subject: out.join('\n'), subjectLines: sLines }
-}
-
-// HARD SAFETY RULE (parity with menuPromptSubjectSliceRange in menu_enter.go):
-// Prompt comparison may ONLY reject on uncertainty (false negative), NEVER
-// equate distinct prompts (false positive). Subject slicing may ONLY expand
-// upward, NEVER shrink: when multiple header candidates appear after the turn
-// boundary, always anchor at the EARLIEST (top-most) structurally valid
-// candidate, and keep the full turn block if body cues appear above it.
-// Non-Codex agents strictly require single-line headers (Rule 7).
-function menuSubjectOf(
-  lines: string[],
-  top: number,
-  codex: boolean,
-  effCols: number,
-  fullWidth: number,
-  optLabels: string[],
-  origLines?: string[],
-): { subject: string; subjectLines: SubjectLine[] } {
-  let end = Math.min(top, lines.length)
-  if (end <= 0) return { subject: '', subjectLines: [] }
-  const srcOrig = origLines && origLines.length >= end ? origLines : lines
+function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
+  let end = top
   if (codex) {
     while (end > 0 && isCodexScrollArrow(lines[end - 1])) end--
     let turnBound = 0
@@ -2630,7 +2262,7 @@ function menuSubjectOf(
     for (let i = end - 1; i >= 0; i--) {
       const l = lines[i]
       const trimmed = l.trim()
-      if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) {
+      if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
         if (seenContent) {
           turnBound = i + 1
           break
@@ -2644,14 +2276,23 @@ function menuSubjectOf(
         }
         continue
       }
-      if (!trimmed || isDecorativeLine(l) || isBoxLine(l) || menuSpinnerLineRe.test(trimmed)) continue
+      if (!trimmed || isDecorativeLine(l)) continue
       seenContent = true
-      if (matchWrappedCodexHeaderTs(lines, i, end, /^implement\s+this\s+plan\?$/i, effCols)) {
-        return menuSubjectFromLinesWithOrig(lines.slice(0, end), srcOrig.slice(0, end), fullWidth)
+      const clean = stripBoxLine(l)
+      if (/^implement\s+this\s+plan\?$/i.test(clean)) {
+        turnBound = 0
+        topHeader = -1
+        break
       }
-      const mh = matchWrappedCodexHeaderTs(lines, i, end, codexKnownHeaderRe, effCols)
-      if (mh && codexHeaderValidForCard(mh.matched, lines.slice(mh.afterIdx, end), optLabels)) {
+      if (codexKnownHeaderRe.test(clean)) {
         topHeader = i
+        continue
+      }
+      if (i + 1 < end) {
+        const nextClean = stripBoxLine(lines[i + 1])
+        if (nextClean && codexKnownHeaderRe.test(`${clean} ${nextClean}`)) {
+          topHeader = i
+        }
       }
     }
     let start = turnBound
@@ -2665,258 +2306,134 @@ function menuSubjectOf(
       }
       if (!bodyAbove) start = topHeader
     }
-    return menuSubjectFromLinesWithOrig(lines.slice(start, end), srcOrig.slice(start, end), fullWidth)
+    const stripBoxSides = (l: string): string => {
+      const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
+      return m ? m[1] : l
+    }
+    const leadingSpaces = (s: string): number => {
+      let n = 0
+      while (n < s.length && s[n] === ' ') n++
+      return n
+    }
+    const stripUpToSpaces = (s: string, n: number): string => {
+      let k = 0
+      while (k < s.length && k < n && s[k] === ' ') k++
+      return s.slice(k)
+    }
+    const out: string[] = []
+    let inCmdBody = false
+    let cmdMargin = 0
+    let pendingBlanks = 0
+    for (const l of lines.slice(start, end)) {
+      const t = l.trim()
+      if (inCmdBody) {
+        if (codexElideRe.test(t)) {
+          inCmdBody = false
+          pendingBlanks = 0
+          out.push(t)
+          continue
+        }
+        if (!t) {
+          pendingBlanks++
+          continue
+        }
+        if (isDecorativeLine(l)) continue
+        while (pendingBlanks > 0) {
+          out.push('')
+          pendingBlanks--
+        }
+        const raw = stripBoxSides(l)
+        out.push(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''))
+        continue
+      }
+      if (!t || isDecorativeLine(l)) continue
+      const raw = stripBoxSides(l)
+      const clean = stripBoxLine(l)
+      if (!clean) continue
+      if (clean.startsWith('$ ')) {
+        inCmdBody = true
+        cmdMargin = leadingSpaces(raw)
+        pendingBlanks = 0
+        out.push(stripUpToSpaces(raw, cmdMargin).replace(/[ \t]+$/, ''))
+      } else {
+        out.push(clean)
+      }
+    }
+    return out.join('\n')
   }
-  let turnBound = 0
-  let topHeader = -1
-  let boxDepth = 0
+  let bound = 0
   let seenContent = false
   for (let i = end - 1; i >= 0; i--) {
     const l = lines[i]
     const trimmed = l.trim()
-    if (isBoxBotLine(l)) {
-      boxDepth++
-      continue
-    }
-    if (isBoxTopLine(l)) {
-      if (boxDepth > 0) {
-        boxDepth--
-        continue
-      }
-      turnBound = i
-      break
-    }
-    if (boxDepth > 0) continue
-    if (menuLineLeadIndent(l) < 2 && isSolidRuleLine(l)) {
+    if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
       if (seenContent) {
-        turnBound = i + 1
+        bound = i + 1
         break
       }
       continue
     }
     if (/^(?:● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
       if (seenContent) {
-        turnBound = i + 1
+        bound = i + 1
         break
       }
       continue
     }
-    if (!trimmed || isDecorativeLine(l) || isBoxLine(l) || menuSpinnerLineRe.test(trimmed)) continue
+    if (!trimmed || isDecorativeLine(l)) continue
     seenContent = true
     const clean = stripBoxLine(l)
-    const leadIndent = menuLineLeadIndent(l)
-    if (leadIndent <= 1 && /^implement\s+this\s+plan\?$/i.test(clean)) {
-      return menuSubjectFromLinesWithOrig(lines.slice(0, end), srcOrig.slice(0, end), fullWidth)
+    const leadSpaces = /^ */.exec(l)![0].length
+    if (leadSpaces <= 1 && /^implement\s+this\s+plan\?$/i.test(clean)) {
+      bound = 0
+      break
     }
-    if (leadIndent <= 1 && promptHeaderRe.test(clean)) {
-      topHeader = i
-    }
-  }
-  let start = turnBound
-  if (topHeader >= 0) {
-    let bodyAbove = false
-    for (let j = turnBound; j < topHeader; j++) {
-      if (codexBodyFieldRe.test(stripBoxLine(lines[j]))) {
-        bodyAbove = true
-        break
-      }
-    }
-    if (!bodyAbove) start = topHeader
-  }
-  return menuSubjectFromLinesWithOrig(lines.slice(start, end), srcOrig.slice(start, end), fullWidth)
-}
-
-function buildSubjectWrapFlags(
-  lines: SubjectLine[],
-  effCols: number,
-): { text: string; wordWrap: Set<number>; hardWrap: Set<number> } {
-  const wordWrap = new Set<number>()
-  const hardWrap = new Set<number>()
-  if (!lines.length) return { text: '', wordWrap, hardWrap }
-  let text = ''
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i]
-    if (i > 0) {
-      const nlIdx = text.length
-      text += '\n'
-      if (effCols > 0) {
-        const prev = lines[i - 1]
-        if (prev.text && l.text && l.text[0] !== ' ' && l.text[0] !== '\t') {
-          if (prev.rawWidth + 1 + firstTokenDisplayWidth(l.text) > effCols) {
-            wordWrap.add(nlIdx)
-          }
-          const firstRuneW = firstRuneDisplayWidth(l.text)
-          if (
-            (!prev.hasInnerSpace && prev.rawWidth + firstRuneW > effCols) ||
-            ((endsWithCJKOrWide(prev.text) || startsWithCJKOrWide(l.text)) && prev.rawWidth + firstRuneW > effCols) ||
-            ((endsWithWrapPunct(prev.text) || startsWithPathPunct(l.text)) && prev.rawWidth + firstSubTokenDisplayWidth(l.text) > effCols)
-          ) {
-            hardWrap.add(nlIdx)
-          }
-        }
-      }
-    }
-    text += l.text
-  }
-  return { text, wordWrap, hardWrap }
-}
-
-// sameWrappedSubject mirrors internal/convo/menu_enter.go sameWrappedSubject:
-// compares two prompt subjects using each screen's own effective pane width.
-// When EITHER width is unknown (<= 0), ALL newlines are compared literally.
-function sameWrappedSubject(linesA: SubjectLine[], effColsA: number, linesB: SubjectLine[], effColsB: number): boolean {
-  if (effColsA <= 0 || effColsB <= 0) {
-    return linesA.map((l) => l.text).join('\n') === linesB.map((l) => l.text).join('\n')
-  }
-  const fa = buildSubjectWrapFlags(linesA, effColsA)
-  const fb = buildSubjectWrapFlags(linesB, effColsB)
-  const a = fa.text
-  const b = fb.text
-  if (a === b) return true
-  if (!a || !b) return false
-  const visited = new Set<number>()
-  const stride = b.length + 1
-  const stack: [number, number][] = [[0, 0]]
-  while (stack.length) {
-    if (visited.size >= 20000) return false
-    let [i, j] = stack.pop()!
-    while (i < a.length && j < b.length && a[i] !== '\n' && b[j] !== '\n') {
-      if (a[i] !== b[j]) break
-      i++
-      j++
-    }
-    if (i === a.length && j === b.length) return true
-    const key = i * stride + j
-    if (visited.has(key)) continue
-    visited.add(key)
-    if (i < a.length && j < b.length && a[i] === '\n' && b[j] === '\n') {
-      stack.push([i + 1, j + 1])
-      continue
-    }
-    if (i < a.length && j < b.length && a[i] === b[j]) stack.push([i + 1, j + 1])
-    if (i < a.length && a[i] === '\n') {
-      if (fa.hardWrap.has(i)) stack.push([i + 1, j])
-      if (fa.wordWrap.has(i) && j < b.length && b[j] === ' ') stack.push([i + 1, j + 1])
-    }
-    if (j < b.length && b[j] === '\n') {
-      if (fb.hardWrap.has(j)) stack.push([i, j + 1])
-      if (fb.wordWrap.has(j) && i < a.length && a[i] === ' ') stack.push([i + 1, j + 1])
+    if (leadSpaces <= 1 && promptHeaderRe.test(clean)) {
+      bound = i
+      break
     }
   }
-  return false
-}
-
-const ocLeftBarStripRe = /^[ \t]*[┃│][ \t]?/
-const ocHorizHintTailRe = /\s{2,}(?:ctrl\+\S|⇆|←|→|enter\s+confirm\b|esc\s+dismiss\b)/i
-const ocHorizHintCueRe = /\benter\s+confirm\b|⇆\s*select|\besc\s+dismiss\b/i
-const ocActionLabelRe = /^(?:allow\s+once|always\s+allow|allow\s+always|reject|deny|allow|once|always)$/i
-
-function parseOpenCodeHorizForCompare(text: string, cols: number): { opts: Choice[]; subjectLines: SubjectLine[]; effCols: number } | null {
-  const plainLines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-  let end = plainLines.length
-  while (end > 0 && !plainLines[end - 1].trim()) end--
-  if (end <= 0) return null
-  const minRow = Math.max(0, end - 15)
-  for (let rowIdx = end - 1; rowIdx >= minRow; rowIdx--) {
-    const pl = plainLines[rowIdx]
-    if (!pl.trim()) continue
-    const rest = pl.replace(ocLeftBarStripRe, '')
-    const hasRowHint = ocHorizHintCueRe.test(rest)
-    const hloc = ocHorizHintTailRe.exec(rest)
-    const seg = (hloc ? rest.slice(0, hloc.index) : rest).trim()
-    if (!seg) continue
-    const parts = seg
-      .split(/\s{2,}/)
-      .map((p) => p.trim().replace(/^[❯>▸▶●]\s*/, '').replace(/^\[([^\[\]]+)\]$/, '$1').trim())
-      .filter(Boolean)
-    if (parts.length < 2 || parts.length > 4) continue
-    if (parts.filter((p) => ocActionLabelRe.test(p)).length < 2) continue
-    let hasHint = hasRowHint
-    for (let k = rowIdx + 1; k < end && k <= rowIdx + 3; k++) {
-      if (ocHorizHintCueRe.test(plainLines[k])) hasHint = true
-    }
-    let hasPerm = false
-    for (let k = rowIdx - 1; k >= Math.max(0, rowIdx - 30); k--) {
-      if (/(?:^|[\s┃│])(?:△\s*)?permission\s+required\b/i.test(plainLines[k])) hasPerm = true
-    }
-    if (!hasHint && !hasPerm) continue
-    const opts: Choice[] = parts.map((lbl, idx) => ({ key: String(idx + 1), label: lbl, rawLabel: lbl }))
-    const effCols = screenEffectiveCols(plainLines, cols, false)
-    const strippedAbove = plainLines.slice(0, rowIdx).map((l) => l.replace(ocLeftBarStripRe, ''))
-    const subj = menuSubjectOf(strippedAbove, rowIdx, false, effCols, effCols, parts, plainLines.slice(0, rowIdx))
-    return { opts, subjectLines: subj.subjectLines, effCols }
-  }
-  return null
+  return lines
+    .slice(bound, end)
+    .filter((l) => {
+      const t = l.trim()
+      return t && !isDecorativeLine(l)
+    })
+    .map((l) => stripBoxLine(l))
+    .filter(Boolean)
+    .join('\n')
 }
 
 // menuPromptSame mirrors Go's MenuPromptSameFor: compares two screens of the
-// same agent's menu using each screen's own pane column width (colsA, colsB).
-// When either colsA or colsB is <= 0, ALL newlines are compared literally.
-export function menuPromptSame(a: string, b: string, agent?: string, colsA = 0, colsB = 0): boolean {
-  const ag = (agent ?? '').trim().toLowerCase()
-  const codex = ag === 'codex'
-  const parse = (text: string, cols: number): { opts: Choice[]; subjectLines: SubjectLine[]; effCols: number } | null => {
-    if (ag === 'devin') {
-      const dv = devinAsk(text)
-      if (!dv || !dv.options.length) return null
-      const plainLines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-      const effCols = screenEffectiveCols(plainLines, cols, false)
-      const rawWidthOf = (t: string): number => {
-        for (const pl of plainLines) {
-          const trimPl = pl.replace(/[ \t]+$/, '')
-          if (trimPl.endsWith(t)) return textCols(trimPl)
-        }
-        return textCols(t)
-      }
-      const sLines: SubjectLine[] = []
-      const add = (s: string) => {
-        const t = s.trim()
-        if (!t) return
-        sLines.push({ text: t, rawWidth: rawWidthOf(t), hasInnerSpace: /[ \t]/.test(t) })
-      }
-      add(dv.kind)
-      add(dv.title)
-      for (const l of dv.lines) add(l)
-      return { opts: dv.options, subjectLines: sLines, effCols }
-    }
+// same agent's menu allowing whitespace differences ONLY at '\n' wrap points
+// (both subject and option labels), while staying strict on option count,
+// option numbers, truncation state, and all in-line whitespace.
+export function menuPromptSame(a: string, b: string, agent?: string): boolean {
+  const codex = agent === 'codex'
+  const parse = (text: string) => {
     if (codex) {
       const cx = codexLinesWithFooter(text)
       if (!cx) return null
       const m = menuAt(cx.lines, true, false, cx.footer, cx.scrolled)
       if (m.top < 0 || !m.out.length) return null
-      const effCols = screenEffectiveCols(cx.lines, cols, true)
-      const fullWidth = screenEffectiveCols(cx.lines, cols, false)
-      const optLabels = m.out.map((o) => o.rawLabel ?? o.label)
-      const subj = menuSubjectOf(cx.lines, m.top, true, effCols, fullWidth, optLabels)
-      return { opts: m.out, subjectLines: subj.subjectLines, effCols }
+      return { opts: m.out, subject: menuSubjectOf(cx.lines, m.top, true) }
     }
     const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-    const m = menuAt(lines, false, ag === 'agy')
-    if (m.top >= 0 && m.out.length) {
-      const effCols = screenEffectiveCols(lines, cols, false)
-      const optLabels = m.out.map((o) => o.rawLabel ?? o.label)
-      const subj = menuSubjectOf(lines, m.top, false, effCols, effCols, optLabels)
-      return { opts: m.out, subjectLines: subj.subjectLines, effCols }
-    }
-    if (ag === 'opencode' || !ag) {
-      return parseOpenCodeHorizForCompare(text, cols)
-    }
-    return null
+    const m = menuAt(lines, false, agent === 'agy')
+    if (m.top < 0 || !m.out.length) return null
+    return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
   }
-  const pa = parse(a, colsA)
-  const pb = parse(b, colsB)
+  const pa = parse(a)
+  const pb = parse(b)
   if (!pa || !pb || pa.opts.length !== pb.opts.length) return false
-  const allowWrap = pa.effCols > 0 && pb.effCols > 0
   for (let i = 0; i < pa.opts.length; i++) {
     if (pa.opts[i].key !== pb.opts[i].key) return false
     if (!!pa.opts[i].truncated !== !!pb.opts[i].truncated) return false
     const la = pa.opts[i].wrappedLabel ?? pa.opts[i].rawLabel ?? pa.opts[i].label
     const lb = pb.opts[i].wrappedLabel ?? pb.opts[i].rawLabel ?? pb.opts[i].label
-    if (!la) return false
-    if (la === lb) continue
-    if (!allowWrap || !sameWrappedText(la, lb)) return false
+    if (!la || !sameWrappedText(la, lb)) return false
   }
-  return sameWrappedSubject(pa.subjectLines, pa.effCols, pb.subjectLines, pb.effCols)
+  return sameWrappedText(pa.subject, pb.subject)
 }
 
 // A Codex question's choices: each one's label and description, drawn in

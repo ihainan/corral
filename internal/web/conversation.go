@@ -8483,7 +8483,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					liveCodexCallID = ""
 					semInstanceID = ""
 				}
-				wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, sessionCols(sess), b.Digest, b.Keys, b.Choice, strings.TrimSpace(b.InstanceID), liveCodexCallID)
+				wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, b.Digest, b.Keys, b.Choice, strings.TrimSpace(b.InstanceID), liveCodexCallID)
 				if !ok {
 					replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
 					ended.Done()

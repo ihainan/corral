@@ -7,7 +7,6 @@ import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
-import { pushHistoryState, replaceHistoryState } from '../router'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
@@ -1070,7 +1069,7 @@ export function ConversationView({
   useEffect(() => {
     const open = !!subs?.length || !!bgCmd
     if (open && !subEntry.current && active && isCoarse()) {
-      pushHistoryState({ ...(history.state ?? {}), corralSub: true }, '')
+      history.pushState({ ...(history.state ?? {}), corralSub: true }, '')
       subEntry.current = true
     } else if (!open && subEntry.current) {
       subEntry.current = false
@@ -1082,7 +1081,7 @@ export function ConversationView({
     // another agent with it open, in place of its entry: the mark taken off.)
     if (activeRef.current && !subEntry.current && history.state?.corralSub) {
       const { corralSub: _, ...rest } = history.state
-      replaceHistoryState(rest, '')
+      history.replaceState(rest, '')
     }
     const onPop = () => {
       if (!subEntry.current || !activeRef.current) return

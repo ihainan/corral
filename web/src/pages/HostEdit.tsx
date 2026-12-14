@@ -521,7 +521,7 @@ export function HostEditPage({ id }: { id?: number }) {
     params.delete('switchKey')
     params.delete('tab')
     const qs = params.toString()
-    window.history.replaceState(window.history.state, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash)
+    window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash)
     if (wantSwitchKey) {
       setTab('connection')
       openSwitchToKeyRef.current()

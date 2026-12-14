@@ -19,20 +19,9 @@ const (
 
 type codexScreenEntry struct {
 	screen  string
-	cols    int
 	callID  string
 	paneKey string
 	at      time.Time
-}
-
-func sessionCols(sess *term.Session) int {
-	if sess == nil {
-		return 0
-	}
-	if info := sess.Info(); info.Cols > 0 {
-		return info.Cols
-	}
-	return 0
 }
 
 func codexPaneKey(sessionID, pane string) string {
@@ -51,16 +40,16 @@ type codexScreenStore struct {
 	m  map[string]codexScreenEntry
 }
 
-func (s *codexScreenStore) remember(key, paneKey, screen string, cols int, callID string) {
-	s.rememberAt(key, paneKey, screen, cols, callID, time.Now())
+func (s *codexScreenStore) remember(key, paneKey, screen, callID string) {
+	s.rememberAt(key, paneKey, screen, callID, time.Now())
 }
 
-func (s *codexScreenStore) rememberAt(key, paneKey, screen string, cols int, callID string, now time.Time) {
+func (s *codexScreenStore) rememberAt(key, paneKey, screen, callID string, now time.Time) {
 	callID = strings.TrimSpace(callID)
 	if s == nil || key == "" || screen == "" || callID == "" {
 		return
 	}
-	if _, ok := convo.ParseChoiceMenuForWithCols("codex", screen, cols); !ok {
+	if _, ok := convo.ParseChoiceMenuFor("codex", screen); !ok {
 		return
 	}
 	s.mu.Lock()
@@ -80,7 +69,7 @@ func (s *codexScreenStore) rememberAt(key, paneKey, screen string, cols int, cal
 			delete(s.m, k)
 		}
 	}
-	s.m[key] = codexScreenEntry{screen: screen, cols: cols, callID: callID, paneKey: paneKey, at: now}
+	s.m[key] = codexScreenEntry{screen: screen, callID: callID, paneKey: paneKey, at: now}
 	for len(s.m) > maxCodexScreenKeys {
 		var oldestKey string
 		var oldestAt time.Time
@@ -168,11 +157,11 @@ func codexCursorSame(prevScreen, liveScreen string) bool {
 // in-line whitespace, and cursor position) as the screen remembered under key,
 // AND both the remembered entry and the live rollout log are bound to the
 // exact same still-pending call_id.
-func (s *codexScreenStore) matchesResize(key, liveScreen string, liveCols int, wantCallID, liveCallID string) bool {
-	return s.matchesResizeAt(key, liveScreen, liveCols, wantCallID, liveCallID, time.Now())
+func (s *codexScreenStore) matchesResize(key, liveScreen, wantCallID, liveCallID string) bool {
+	return s.matchesResizeAt(key, liveScreen, wantCallID, liveCallID, time.Now())
 }
 
-func (s *codexScreenStore) matchesResizeAt(key, liveScreen string, liveCols int, wantCallID, liveCallID string, now time.Time) bool {
+func (s *codexScreenStore) matchesResizeAt(key, liveScreen, wantCallID, liveCallID string, now time.Time) bool {
 	wantCallID = strings.TrimSpace(wantCallID)
 	liveCallID = strings.TrimSpace(liveCallID)
 	if wantCallID == "" || liveCallID == "" || wantCallID != liveCallID {
@@ -186,7 +175,7 @@ func (s *codexScreenStore) matchesResizeAt(key, liveScreen string, liveCols int,
 		s.invalidateKey(key)
 		return false
 	}
-	if !convo.MenuPromptSameFor("codex", e.screen, e.cols, liveScreen, liveCols) {
+	if !convo.MenuPromptSameFor("codex", e.screen, liveScreen) {
 		return false
 	}
 	return codexCursorSame(e.screen, liveScreen)

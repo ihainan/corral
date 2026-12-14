@@ -77,17 +77,13 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	_, digest, _ := screenOf(shown)
 	s.countdowns.remember(digest, shown)
 	text, _, cut := screenOf([]byte(joined))
-	cols := sessionCols(sess)
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
-	if cols > 0 {
-		resp["cols"] = cols
-	}
 	if agent == "codex" {
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
 		switch cxMatch.Status {
 		case convo.InstanceOK:
 			if cxMatch.CallID != "" && convo.CodexPendingCallMatchesScreen(cxMatch, string(shown)) {
-				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cols, cxMatch.CallID)
+				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
 				resp["instance_id"] = cxMatch.CallID
 				resp["instance_status"] = cxMatch.Status
 				if cxMatch.Cmd != "" {
@@ -480,7 +476,7 @@ func (s *Server) replyMenuTargetForScreen(agent string, rawScreen []byte, wantDi
 	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd, nil)
 }
 
-func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []byte, liveCols int, wantDigest string, keys []string, wantChoice, wantCallID, liveCallID string) (wantTarget, curDigest, code, msg string, ok bool) {
+func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice, wantCallID, liveCallID string) (wantTarget, curDigest, code, msg string, ok bool) {
 	var cd *screenCountdowns
 	var codexResizeOK func(livePlain string) bool
 	if s != nil {
@@ -488,7 +484,7 @@ func (s *Server) replyMenuTargetForPane(sessID, pane, agent string, rawScreen []
 		if agent == "codex" && sessID != "" && pane != "" && wantDigest != "" && wantCallID != "" && liveCallID != "" {
 			key := semScreenKey(sessID, pane, wantDigest)
 			codexResizeOK = func(livePlain string) bool {
-				return s.codexScreens.matchesResize(key, livePlain, liveCols, wantCallID, liveCallID)
+				return s.codexScreens.matchesResize(key, livePlain, wantCallID, liveCallID)
 			}
 		}
 	}

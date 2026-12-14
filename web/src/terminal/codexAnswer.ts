@@ -1,6 +1,6 @@
 import type { ReplyTarget } from './ReplyDialog'
 
-type Screen = { text: string; digest: string; cut?: boolean; cols?: number; instance_id?: string }
+type Screen = { text: string; digest: string; cut?: boolean; instance_id?: string }
 import { codexCursor, codexQuestionKey, codexSameQuestion } from './menu'
 import { ApiError } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
@@ -36,7 +36,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   if (!clean) throw new ApiError(400, 'text_invalid', 'the reply text is empty or cannot be sent')
   const q0 = qOf(from.text)
   if (!q0) throw new NotAsShown()
-  const sameQ = (x: Screen) => qOf(x.text) === q0 || codexSameQuestion(from.text, x.text, from.cols ?? 0, x.cols ?? 0)
+  const sameQ = (text: string) => qOf(text) === q0 || codexSameQuestion(from.text, text)
   const inst0 = from.instance_id?.trim() || ''
   let s = from
   let pressed = false
@@ -74,7 +74,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
       if ((x.instance_id?.trim() || '') !== inst0) {
         throw new NotAsShown()
       }
-      if (sameQ(x) && codexCursor(x.text) === want) {
+      if (sameQ(x.text) && codexCursor(x.text) === want) {
         got = x
         break
       }
@@ -83,7 +83,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
     s = got
   }
   if ((s.instance_id?.trim() || '') !== inst0) throw new NotAsShown()
-  if (codexCursor(s.text) !== n || !sameQ(s)) throw pressed ? new Unsure() : new NotAsShown()
+  if (codexCursor(s.text) !== n || !sameQ(s.text)) throw pressed ? new Unsure() : new NotAsShown()
   if (!alive()) throw pressed ? new Unsure() : new NotAsShown()
   try {
     await target.reply({ digest: s.digest, ...(inst0 ? { instance_id: inst0 } : {}), text: clean, once: true })
