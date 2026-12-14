@@ -24,6 +24,7 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 	origScreen := waitScreenDelay
 	origConfirm := waitConfirmDelays
 	origSub := subagentNotifyDelay
+	origDoneSettle := doneSettleDelay
 	origLineage := lineageConfirmWait
 	origScreenHook := waitScreenHook
 	origSendHook := sendAlertHook
@@ -31,6 +32,7 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 	waitScreenDelay = 15 * time.Millisecond
 	waitConfirmDelays = []time.Duration{25 * time.Millisecond, 25 * time.Millisecond}
 	subagentNotifyDelay = 70 * time.Millisecond
+	doneSettleDelay = 15 * time.Millisecond
 	lineageConfirmWait = 80 * time.Millisecond
 	waitScreenHook = screenFn
 
@@ -49,6 +51,7 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 		waitScreenDelay = origScreen
 		waitConfirmDelays = origConfirm
 		subagentNotifyDelay = origSub
+		doneSettleDelay = origDoneSettle
 		lineageConfirmWait = origLineage
 		waitScreenHook = origScreenHook
 		sendAlertHook = origSendHook
@@ -274,7 +277,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 		t.Fatalf("expected 1 subagent alert, got %d", len(got))
 	}
 	n := got[0]
-	if n.TitleZh != "子智能体需要批准：WP2 下载按钮" || n.Title != "Subagent approval needed: WP2 下载按钮" {
+	if n.TitleZh != "WP2 下载按钮：子智能体请求运行 npm test" || n.Title != "WP2 下载按钮: Subagent request to run npm test" {
 		t.Fatalf("subagent titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
 	if n.BodyZh != "Codex 要运行命令：npm test\n由「博客改版」派出 · Codex · 101" {
@@ -470,7 +473,7 @@ func TestClaudePendingLogAsk(t *testing.T) {
 		t.Fatalf("expected 1 question alert, got %d", len(got))
 	}
 	n := got[0]
-	if n.TitleZh != "需要回答：博客改版" || n.Title != "Question: 博客改版" {
+	if n.TitleZh != "博客改版：提问：首页用哪种布局？" || n.Title != "博客改版: Question: 首页用哪种布局？" {
 		t.Fatalf("question titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
 	if n.BodyZh != "首页用哪种布局？（3 个选项）\nClaude Code · 101 · Acme-Blog" {
@@ -664,7 +667,7 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 		t.Fatalf("case 2: expected 1 alert, got %d", len(got))
 	}
 	n = got[0]
-	if n.TitleZh != "需要批准：博客改版" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "部署到哪个环境") {
+	if n.TitleZh != "博客改版：请求运行 rm -rf build" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("stale AskUserQuestion polluted live Bash approval: title=%q body=%q", n.TitleZh, n.BodyZh)
 	}
 	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" {
@@ -886,7 +889,7 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 		s.noteHerdrPaneEvent(sessID, "pane_updated", json.RawMessage(`{"pane_id":"w1:p2"}`))
 	}
 	got := waitForNotes(t, notes, mu, 1, 150*time.Millisecond)
-	if len(got) != 1 || got[0].TitleZh != "子智能体需要批准：WP2 下载按钮" {
+	if len(got) != 1 || got[0].TitleZh != "WP2 下载按钮：子智能体请求运行 npm test" {
 		t.Fatalf("pane_updated must NOT postpone subagent alert, got %+v", got)
 	}
 
@@ -908,7 +911,7 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 		t.Fatalf("subagent alert fired early despite pane_input at 55ms: %d", earlyCount)
 	}
 	got = waitForNotes(t, notes, mu, 1, 200*time.Millisecond)
-	if len(got) != 1 || got[0].TitleZh != "子智能体需要批准：WP2 下载按钮" {
+	if len(got) != 1 || got[0].TitleZh != "WP2 下载按钮：子智能体请求运行 npm test（第 2 次）" {
 		t.Fatalf("expected subagent alert 100ms after pane_input, got %+v", got)
 	}
 

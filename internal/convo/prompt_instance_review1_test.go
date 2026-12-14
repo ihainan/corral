@@ -52,3 +52,52 @@ func TestVerifyClaudePromptAgainstLogAmbiguousAllCandidatesMatch(t *testing.T) {
 		t.Fatalf("disjoint candidates: got (%+v, mismatch=%v), want InstanceAmbiguous AllCandidatesMatch=false mismatch=true", mNone, misNone)
 	}
 }
+
+// Round 6 Item 2: ContainsStrictToolResult parses each complete JSONL line
+// (ignoring incomplete trailing lines) and requires a non-sidechain type="user"
+// message containing a content block with exact type=="tool_result" and exact
+// tool_use_id match; raw byte matches in prose/assistant/truncated lines fail.
+func TestPromptInstanceContainsStrictToolResult(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			"raw_bytes_in_assistant_text",
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_strict_1\"}"}]}}` + "\n",
+		},
+		{
+			"raw_bytes_in_user_plain_string",
+			`{"type":"user","message":{"content":"please inspect \"tool_use_id\":\"toolu_strict_1\""}}` + "\n",
+		},
+		{
+			"sidechain_user_tool_result",
+			`{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_strict_1","content":"ok"}]}}` + "\n",
+		},
+		{
+			"server_tool_result_not_exact_tool_result",
+			`{"type":"user","message":{"content":[{"type":"web_search_tool_result","tool_use_id":"toolu_strict_1","content":"ok"}]}}` + "\n",
+		},
+		{
+			"different_tool_use_id",
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_other_2","content":"ok"}]}}` + "\n",
+		},
+		{
+			"incomplete_trailing_json_line",
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_strict_1","content":"trunc`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if ContainsStrictToolResult([]byte(tc.raw), "toolu_strict_1") {
+				t.Fatalf("ContainsStrictToolResult(%s) = true, want false", tc.name)
+			}
+		})
+	}
+
+	valid := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_strict_1","name":"Bash","input":{"command":"npm test"}}]}}` + "\n" +
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_strict_1","content":"PASS"}]}}` + "\n" +
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"incomplete trailing`
+	if !ContainsStrictToolResult([]byte(valid), "toolu_strict_1") {
+		t.Fatal("ContainsStrictToolResult must return true for complete user tool_result with exact tool_use_id")
+	}
+}

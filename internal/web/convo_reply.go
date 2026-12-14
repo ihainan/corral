@@ -41,21 +41,27 @@ func (s *Server) apiConversationReply(w http.ResponseWriter, r *http.Request) {
 	s.convoPress(w, r, "reply")
 }
 
-func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath string, outcome, reason *string, release func()) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+// execConvoScreenJoined reads a tmux pane's visible and wrapped-joined screen
+// through the single reviewed convoScreenJoinedForSession call site.
+func (s *Server) execConvoScreenJoined(ctx context.Context, sess *term.Session, pane, socket string, release func()) ([]byte, string, error) {
 	if sess.CurrentPersistence() == "tmux" {
 		s.ensureTmuxTarget(ctx, sess)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), convoScreenJoinedForSession(sess, pane, socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Release: release, Interactive: true, AwaitSlot: 2 * time.Second})
-	var shown []byte
-	var joined string
-	if err == nil {
-		var ok bool
-		if shown, joined, ok = screenJoined(res.Out); !ok {
-			err = errors.New("the screen's read is not framed")
-		}
+	if err != nil {
+		return nil, "", err
 	}
+	shown, joined, ok := screenJoined(res.Out)
+	if !ok {
+		return nil, "", errors.New("the screen's read is not framed")
+	}
+	return shown, joined, nil
+}
+
+func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath string, outcome, reason *string, release func()) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	shown, joined, err := s.execConvoScreenJoined(ctx, sess, pane, socket, release)
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"

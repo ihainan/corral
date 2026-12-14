@@ -1647,6 +1647,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	}
 
 	// blocked->done with bgRunning then bg.setBack replay delivers "Done".
+	env.h.srv.doneSettleDelay = 20 * time.Millisecond
 	notifyTimingMu.Lock()
 	waitScreenDelay = time.Millisecond
 	notifyTimingMu.Unlock()
@@ -1678,7 +1679,11 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	tr4.From = herdr.StatusBlocked
 	tr4.To = herdr.StatusDone
 	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
-	time.Sleep(50 * time.Millisecond)
+	// Upgraded waiting -> done notification now also delivers to webhooks (Alma1 Round 3 #2).
+	whUp := waitWebhook(t, env.webhooks, 3*time.Second)
+	if whUp.Title != "Done: bg-legacy" || !strings.Contains(whUp.Body, "Background tasks still running") {
+		t.Fatalf("expected upgraded done webhook on blocked->done, got %+v", whUp)
+	}
 
 	freshN, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
 		LoginValid:      env.h.auth.LoginValid,
@@ -1698,8 +1703,8 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	tr4.From = herdr.StatusWorking
 	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
 	whFin := waitWebhook(t, env.webhooks, 3*time.Second)
-	if whFin.Title != "Done: bg-legacy" || !strings.Contains(whFin.Body, "Subagents completed.") {
-		t.Fatalf("expected finished alert on bg.setBack replay, got %+v", whFin)
+	if whFin.Title != "Done: bg-legacy (#2)" || !strings.Contains(whFin.Body, "Subagents completed.") {
+		t.Fatalf("expected finished alert (#2) on bg.setBack replay, got %+v", whFin)
 	}
 
 	// Old herdr across fresh sessions delivers working -> blocked.

@@ -967,6 +967,11 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.newAgents.forgetSession(id)
+	if s.store != nil {
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+		_ = s.store.DeleteApprovalReceiptsBySession(dctx, id)
+		dcancel()
+	}
 	s.audit(r, "session.close", id, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1421,7 +1426,14 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 	s.endSession(w, r, sess, endSessionOpts{
 		auditAction: "session.end",
 		closeReason: term.ReasonUserClosed,
-		closeLocal:  func() { _ = s.terms.Remove(u.ID, id) },
+		closeLocal: func() {
+			_ = s.terms.Remove(u.ID, id)
+			if s.store != nil {
+				dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = s.store.DeleteApprovalReceiptsBySession(dctx, id)
+				dcancel()
+			}
+		},
 	})
 }
 

@@ -110,12 +110,15 @@ type Server struct {
 	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
 	rec                      *recState                                                                 // recordings being made, and their pruning
 	notifier                 *notify.Notifier                                                          // nil disables push
+	doneSettleDelay          time.Duration                                                             // quiet settle delay before sending turn-done notifications (0 uses default 5s)
 	fwd                      *forwarder
 	code                     codeServers
 	vis                      visibility
 	looks                    paneLooks        // (agents shown on an agents page now: see paneWatched)
 	waitAlerts               waitAlerts       // "needs you" alerts shown, to replace when no longer true
 	notifyWg                 sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
+	approvalReceiptsEnabled  bool             // defaults to false (off in Batch 1): gates approval receipt recording, broadcast, and listing
+	receiptVerifyWg          sync.WaitGroup   // tracks server-side post-reply log-result verification goroutines
 	closed                   atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
 	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete
 	notifyPrefsCache         notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
@@ -475,6 +478,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/herdr/panes/{pane}/screen", SignedIn, s.apiHerdrScreen)
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/reply", SignedIn, s.apiHerdrReply)
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/seen", SignedIn, s.apiHerdrSeen)
+	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/unread", SignedIn, s.apiHerdrUnread)
+	s.handle("GET /api/sessions/{id}/approval-receipts", SignedIn, s.apiListApprovalReceipts)
 	s.handle("POST /api/alerts/answer", SignedIn, s.apiAlertAnswer)
 	s.handle("POST /api/telemetry/screen-fallback", SignedIn, s.apiScreenFallback)
 	s.handle("GET /api/sessions/{id}/complete", SignedIn, s.apiComplete)

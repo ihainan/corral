@@ -534,9 +534,14 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 	h.srv.permHooks.updateTmuxLaunch(launchTok, "$9", "%1")
 
 	gotNotifyCh := make(chan notify.Note, 8)
+	gotHandledCh := make(chan notify.Note, 8)
 	setSendAlertHook(t, func(userID int64, note notify.Note) bool {
 		if userID == aliceID {
-			gotNotifyCh <- note
+			if note.Replace && note.Kind == "handled" {
+				gotHandledCh <- note
+			} else {
+				gotNotifyCh <- note
+			}
 			return true
 		}
 		return false
@@ -587,6 +592,14 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 	case <-time.After(3 * time.Second):
 		t.Fatal("subagent 1 hook did not unblock")
 	}
+	select {
+	case h1 := <-gotHandledCh:
+		if !h1.Replace || h1.Kind != "handled" {
+			t.Fatalf("expected handled replacement for subagent 1, got %+v", h1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing handled replacement for subagent 1")
+	}
 
 	// 2. Subagent request released via "Move to terminal" button -> releases immediately & audits session.permission_to_terminal.
 	hookRes2 := make(chan proto.PermissionRegisterResult, 1)
@@ -631,6 +644,14 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("subagent 2 hook did not release immediately")
+	}
+	select {
+	case h2 := <-gotHandledCh:
+		if !h2.Replace || h2.Kind != "handled" {
+			t.Fatalf("expected handled replacement for subagent 2, got %+v", h2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing handled replacement for subagent 2")
 	}
 
 	// 3. Subagent request answered via push quick-reply button (POST /api/alerts/answer).

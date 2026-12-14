@@ -40,6 +40,28 @@ export interface PushSessionStateMsg {
   reason_code?: string
 }
 
+export interface PushApprovalReceipt {
+  id: number
+  session_id: string
+  owner_id?: number
+  host_id?: number
+  pane?: string
+  agent_session?: string
+  instance_id?: string
+  tool_name?: string
+  command?: string
+  choice_key?: string
+  choice_label: string
+  user_id?: number
+  username: string
+  created_at: number
+}
+
+export interface PushApprovalReceiptMsg {
+  t: 'approval_receipt'
+  receipt: PushApprovalReceipt
+}
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
@@ -47,6 +69,7 @@ export type PushServerMsg =
   | { t: 'alert_dismiss'; tag: string; seq?: number }
   | PushInPageAlertMsg
   | PushSessionStateMsg
+  | PushApprovalReceiptMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -149,6 +172,38 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           if (typeof v.reason === 'string' && v.reason) msg.reason = v.reason
           if (typeof v.reason_code === 'string' && v.reason_code) msg.reason_code = v.reason_code
           return msg
+        }
+        return null
+      }
+      case 'approval_receipt': {
+        const rec = v.receipt as Record<string, unknown> | undefined
+        if (
+          rec &&
+          typeof rec === 'object' &&
+          typeof rec.session_id === 'string' &&
+          typeof rec.choice_label === 'string' &&
+          rec.choice_label &&
+          typeof rec.username === 'string' &&
+          typeof rec.created_at === 'number' &&
+          Number.isFinite(rec.created_at)
+        ) {
+          const receipt: PushApprovalReceipt = {
+            id: typeof rec.id === 'number' && Number.isFinite(rec.id) ? rec.id : 0,
+            session_id: rec.session_id,
+            choice_label: rec.choice_label,
+            username: rec.username,
+            created_at: rec.created_at,
+          }
+          if (typeof rec.owner_id === 'number' && Number.isFinite(rec.owner_id)) receipt.owner_id = rec.owner_id
+          if (typeof rec.host_id === 'number' && Number.isFinite(rec.host_id)) receipt.host_id = rec.host_id
+          if (typeof rec.pane === 'string' && rec.pane) receipt.pane = rec.pane
+          if (typeof rec.agent_session === 'string' && rec.agent_session) receipt.agent_session = rec.agent_session
+          if (typeof rec.instance_id === 'string' && rec.instance_id) receipt.instance_id = rec.instance_id
+          if (typeof rec.tool_name === 'string' && rec.tool_name) receipt.tool_name = rec.tool_name
+          if (typeof rec.command === 'string' && rec.command) receipt.command = rec.command
+          if (typeof rec.choice_key === 'string' && rec.choice_key) receipt.choice_key = rec.choice_key
+          if (typeof rec.user_id === 'number' && Number.isFinite(rec.user_id)) receipt.user_id = rec.user_id
+          return { t: 'approval_receipt', receipt }
         }
         return null
       }
@@ -331,6 +386,7 @@ export class PushEventClient {
   private alertDismissListeners = new Set<(tag: string, seq?: number) => void>()
   private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
+  private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -417,6 +473,11 @@ export class PushEventClient {
   onAgents(fn: (host: number) => void): () => void {
     this.agentsListeners.add(fn)
     return () => void this.agentsListeners.delete(fn)
+  }
+
+  onApprovalReceipt(fn: (receipt: PushApprovalReceipt) => void): () => void {
+    this.approvalReceiptListeners.add(fn)
+    return () => void this.approvalReceiptListeners.delete(fn)
   }
 
   onAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
@@ -597,6 +658,10 @@ export class PushEventClient {
         }
         case 'session_state': {
           this.sessionStateListeners.forEach((fn) => fn(msg))
+          break
+        }
+        case 'approval_receipt': {
+          this.approvalReceiptListeners.forEach((fn) => fn(msg.receipt))
           break
         }
         case 'pong':

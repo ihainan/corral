@@ -1611,6 +1611,9 @@ func TestIdleCompactReview5_TmuxWidenedReadPerAttemptTimeoutAndFailureParity(t *
 	oldTmuxWait := tmuxTailReadWait
 	tmuxTailReadWait = 180 * time.Millisecond
 	defer func() { tmuxTailReadWait = oldTmuxWait }()
+	// The fake SSH handler can still be sleeping when the deferred restore runs,
+	// so it uses this copy rather than reading the package variable.
+	farTimeoutSleep := tmuxTailReadWait + 120*time.Millisecond
 
 	oldRetry := bgRetry
 	bgRetry = 15 * time.Millisecond
@@ -1648,7 +1651,7 @@ func TestIdleCompactReview5_TmuxWidenedReadPerAttemptTimeoutAndFailureParity(t *
 				content := curLog
 				cfgMu.Unlock()
 				if tail == bgFar && mode == "timeout" {
-					time.Sleep(tmuxTailReadWait + 120*time.Millisecond)
+					time.Sleep(farTimeoutSleep)
 				} else if delay > 0 {
 					time.Sleep(delay)
 				}
