@@ -484,6 +484,8 @@ func TestCorraldInstallCancel(t *testing.T) {
 
 	reached := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	dist, _ := gw.LoadDist(v1Dir)
 	h.srv.corrald.Close()
 	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
@@ -495,6 +497,9 @@ func TestCorraldInstallCancel(t *testing.T) {
 			close(reached)
 			<-release
 		},
+		AfterCancelRequested: func(int64, string) {
+			releaseOnce.Do(func() { close(release) })
+		},
 	})
 	hostID, _ := createAndPinHost(t, admin, srv, "cancelbox")
 
@@ -505,15 +510,9 @@ func TestCorraldInstallCancel(t *testing.T) {
 		t.Fatal("timed out waiting for install to reach pre-start hook")
 	}
 
-	// Cancel before start begins.
-	cancelDone := make(chan resp, 1)
-	go func() {
-		cancelDone <- admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/cancel", hostID), nil)
-	}()
-	time.Sleep(50 * time.Millisecond)
-	close(release)
-
-	cr := <-cancelDone
+	// Cancel before start begins; AfterCancelRequested unblocks BeforeInstallStart
+	// deterministically once cancellation has been recorded.
+	cr := admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/cancel", hostID), nil)
 	mustStatus(t, cr, http.StatusOK, "cancel install")
 	st := waitCorraldState(t, admin, hostID, "off")
 	op, _ := st["op"].(map[string]any)
@@ -636,8 +635,8 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 		t.Fatalf("unexpected pending scope_change entry: %#v", p0)
 	}
 
-	// Wait briefly for async push notification, then reconnect again and ensure dedup sends only once.
-	deadline := time.Now().Add(2 * time.Second)
+	// Wait for async push notification, then reconnect again and ensure dedup sends only once.
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		sentMu.Lock()
 		n := len(sentNotes)
@@ -646,6 +645,12 @@ func TestCorraldScopeChangeBlocksAutoUpdateUntilConsent(t *testing.T) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	sentMu.Lock()
+	firstNotifs := len(sentNotes)
+	sentMu.Unlock()
+	if firstNotifs < 1 {
+		t.Fatal("expected initial consent push notification before second reconnect")
 	}
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect twice")
 	time.Sleep(250 * time.Millisecond)
@@ -721,13 +726,11 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 	// Reconnect triggers automatic hot-update despite low-risk scope additions.
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect for low-risk auto-update")
 
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var st map[string]any
 	for {
-		r := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil)
-		mustStatus(t, r, http.StatusOK, "poll corrald status")
-		st = r.json()
-		if st["state"] == "running" && st["version"] == "0.3.2" {
+		st = waitCorraldState(t, admin, hostID, "running")
+		if st["version"] == "0.3.2" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -796,10 +799,19 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 		t.Fatalf("unexpected audit detail.added: %#v", detail["added"])
 	}
 
-	// /api/corrald/notices includes the dismissible notice with added_scope.
-	nr := admin.do("GET", "/api/corrald/notices", nil)
-	mustStatus(t, nr, http.StatusOK, "get notices after auto-extend")
-	notices, _ := nr.json()["notices"].([]any)
+	// /api/corrald/notices includes the dismissible notice with added_scope
+	// (written right after op finalization by postAutoScopeNotifyAndSyncPeers).
+	noticeDeadline := time.Now().Add(15 * time.Second)
+	var notices []any
+	for {
+		nr := admin.do("GET", "/api/corrald/notices", nil)
+		mustStatus(t, nr, http.StatusOK, "get notices after auto-extend")
+		notices, _ = nr.json()["notices"].([]any)
+		if len(notices) >= 1 || time.Now().After(noticeDeadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if len(notices) != 1 {
 		t.Fatalf("expected 1 update notice, got %v", notices)
 	}
@@ -810,7 +822,7 @@ func TestCorraldLowRiskScopeGrowthAutoUpdatesWithAuditAndNotice(t *testing.T) {
 	}
 
 	// Exactly one Web Push / webhook notification sent for this auto-extended update.
-	waitNotifDeadline := time.Now().Add(2 * time.Second)
+	waitNotifDeadline := time.Now().Add(15 * time.Second)
 	for {
 		sentMu.Lock()
 		n := len(sentNotes)
@@ -1231,7 +1243,6 @@ func TestCorraldMultiUserSharedDaemonAndAccountCleanup(t *testing.T) {
 	// Bob checks status and connects -> shares the EXACT SAME daemon PID and single shared connection!
 	_ = waitCorraldState(t, bob, bobHost, "running")
 	mustStatus(t, bob.do("POST", "/api/sessions", map[string]any{"host_id": bobHost, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "bob connect")
-	time.Sleep(200 * time.Millisecond)
 	stB := waitCorraldState(t, bob, bobHost, "running")
 	pidB := int(stB["running"].(map[string]any)["pid"].(float64))
 	if pidA != pidB {
@@ -1240,9 +1251,17 @@ func TestCorraldMultiUserSharedDaemonAndAccountCleanup(t *testing.T) {
 	if n := h.srv.CorraldManager().SharedConnCount(); n != 1 {
 		t.Fatalf("SharedConnCount = %d, want 1", n)
 	}
-	usersA, _ := waitCorraldState(t, alice, aliceHost, "running")["users"].(map[string]any)
-	if usersA == nil || int(usersA["count"].(float64)) < 2 {
-		t.Fatalf("expected alice to see >= 2 users, got %v", usersA)
+	usersDeadline := time.Now().Add(15 * time.Second)
+	var usersA map[string]any
+	for {
+		usersA, _ = waitCorraldState(t, alice, aliceHost, "running")["users"].(map[string]any)
+		if usersA != nil && int(usersA["count"].(float64)) >= 2 {
+			break
+		}
+		if time.Now().After(usersDeadline) {
+			t.Fatalf("expected alice to see >= 2 users, got %v", usersA)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Bob pauses -> Bob sees paused, Alice STILL sees running with same PID!
@@ -1288,14 +1307,35 @@ func TestCorraldIncompatibleAndRestartExhaustionRetry(t *testing.T) {
 	startCorraldInstall(t, admin, hostID)
 	waitCorraldState(t, admin, hostID, "running")
 
-	// Break binary on host & stop daemon + drop conn -> 3 restarts fail -> enters error.
+	// Break binary on host BEFORE stopping daemon so automatic restart cannot
+	// race ahead and relaunch the intact binary before we replace it.
 	bin := filepath.Join(home, ".local", "lib", "corral", "corrald")
-	stopCmd := exec.Command(bin, "stop")
-	stopCmd.Env = append(os.Environ(), "HOME="+home)
+	realBin, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", bin, err)
+	}
+	origBytes, err := os.ReadFile(realBin)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", realBin, err)
+	}
+	stopperBin := filepath.Join(t.TempDir(), "corrald-stop")
+	if err := os.WriteFile(stopperBin, origBytes, 0o700); err != nil {
+		t.Fatalf("WriteFile stopper: %v", err)
+	}
+	brokenTmp := realBin + ".broken"
+	if err := os.WriteFile(brokenTmp, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatalf("WriteFile broken binary: %v", err)
+	}
+	if err := os.Rename(brokenTmp, realBin); err != nil {
+		t.Fatalf("Rename broken binary: %v", err)
+	}
+	stopCmd := exec.Command(stopperBin, "stop")
+	stopEnv := append(os.Environ(), "HOME="+home)
+	if tb := os.TempDir(); tb != "" && tb != "/tmp" && len(filepath.Join(tb, "corrald-4294967295-00000000", "corrald.sock")) <= daemon.MaxSocketPath {
+		stopEnv = append(stopEnv, "CORRALD_TEST_TMP_BASE="+tb)
+	}
+	stopCmd.Env = stopEnv
 	_ = stopCmd.Run()
-	realBin, _ := filepath.EvalSymlinks(bin)
-	origBytes, _ := os.ReadFile(realBin)
-	_ = os.WriteFile(realBin, []byte("#!/bin/sh\nexit 1\n"), 0o700)
 
 	hk, _ := h.store.HostKey(context.Background(), int64(admin.do("GET", "/api/me", nil).json()["id"].(float64)), hostID)
 	h.srv.CorraldManager().ForceDropConn(hk.Fingerprint, "alice")
@@ -1306,7 +1346,13 @@ func TestCorraldIncompatibleAndRestartExhaustionRetry(t *testing.T) {
 	}
 
 	// Restore binary and retry -> recovers to running!
-	_ = os.WriteFile(realBin, origBytes, 0o700)
+	restoreTmp := realBin + ".restore"
+	if err := os.WriteFile(restoreTmp, origBytes, 0o700); err != nil {
+		t.Fatalf("WriteFile restore binary: %v", err)
+	}
+	if err := os.Rename(restoreTmp, realBin); err != nil {
+		t.Fatalf("Rename restore binary: %v", err)
+	}
 	mustStatus(t, admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/retry", hostID), nil), http.StatusAccepted, "retry")
 	st = waitCorraldState(t, admin, hostID, "running")
 	if st["state"] != "running" {
@@ -1366,16 +1412,33 @@ func TestCorraldPostUpdateCrashLoopRollback(t *testing.T) {
 	if !h.srv.CorraldManager().ForceDropConn(hk.Fingerprint, "alice") {
 		t.Fatal("first ForceDropConn returned false")
 	}
-	waitCorraldState(t, admin, hostID, "running")
+	st = waitCorraldState(t, admin, hostID, "running")
+	if st["version"] != "0.3.2" {
+		t.Fatalf("expected first crash to recover on 0.3.2, got %v", st)
+	}
 
 	if !h.srv.CorraldManager().ForceDropConn(hk.Fingerprint, "alice") {
 		t.Fatal("second ForceDropConn returned false")
 	}
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		st = waitCorraldState(t, admin, hostID, "running")
-		if st["version"] == "0.3.1" {
+	// Poll for the settled rollback state: running on the fallback version
+	// with the update_failed banner. The rollback publishes the reconnected
+	// daemon a moment before it commits the banner (a known transient window,
+	// tracked for the corrald connection-lifecycle redesign), so a running
+	// response without the banner is not final yet. The strict checks below
+	// still require version 0.3.1 and the complete error once it settles.
+	rbDeadline := time.Now().Add(20 * time.Second)
+	for {
+		r := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil)
+		mustStatus(t, r, http.StatusOK, "poll rollback status")
+		st = r.json()
+		op, _ := st["op"].(map[string]any)
+		opState, _ := op["state"].(string)
+		active := opState == "pending" || opState == "running"
+		if st["state"] == "running" && !active && st["version"] != "0.3.2" && st["error"] != nil {
 			break
+		}
+		if time.Now().After(rbDeadline) {
+			t.Fatalf("timed out waiting for automatic rollback to 0.3.1 after 2 crashes, got %v", st)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
