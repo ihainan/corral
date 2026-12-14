@@ -106,6 +106,7 @@ type ManagerConfig struct {
 	OnEvent                  func(fingerprint, sshUser string, ev proto.Event)
 	OnResync                 func(fingerprint, sshUser string)
 	BeforeInstallStart       func(hostID int64, opID string)
+	AfterCancelRequested     func(hostID int64, opID string)
 	BeforeUpdateStage        func(hostID int64, opID string)
 	BeforeRebindMark         func(hostID int64, source string)
 	AfterScopeClaim          func(hostID int64, opID string)
@@ -1239,6 +1240,9 @@ func (m *Manager) CancelInstall(ctx context.Context, userID, hostID int64) (*OpV
 		}
 	}
 	m.mu.Unlock()
+	if rop != nil && m.cfg.AfterCancelRequested != nil {
+		m.cfg.AfterCancelRequested(hostID, op.ID)
+	}
 
 	if rop != nil {
 		select {
