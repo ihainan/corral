@@ -2022,11 +2022,12 @@ export function EmptyState(props: { icon: ReactNode; title: string; body?: strin
   )
 }
 
-export function LoadError({ onRetry, text }: { onRetry: () => void; text?: string }) {
+export function LoadError({ onRetry, text, extra }: { onRetry: () => void; text?: string; extra?: ReactNode }) {
   return (
     <div className="inline-error" role="alert">
       <CircleAlert size={16} className="inline-error-ic" aria-hidden="true" />
       <span className="inline-error-text">{text ?? t('common.loadFailed')}</span>
+      {extra}
       <button type="button" className="btn btn-sm inline-error-retry" onClick={onRetry}>
         {t('common.retry')}
       </button>

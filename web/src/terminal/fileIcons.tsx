@@ -26,6 +26,7 @@ export function iconOf(name: string, dir = false): string {
 export function FileTypeIcon({ name, dir = false, size = 18 }: { name: string; dir?: boolean; size?: number }) {
   usePrefs() // (drawn again when the theme changes: some have a darker drawing for a light one)
   const icon = iconOf(name, dir)
-  const src = (!isDark() && ICON_LIGHT[icon] && urlOf(ICON_LIGHT[icon])) || urlOf(icon) || urlOf('file')
+  const darkSurface = isDark() || (typeof document !== 'undefined' && document.documentElement.classList.contains('term-dark'))
+  const src = (!darkSurface && ICON_LIGHT[icon] && urlOf(ICON_LIGHT[icon])) || urlOf(icon) || urlOf('file')
   return <img className="file-type-icon" src={src} width={size} height={size} alt="" draggable={false} />
 }

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Download, Eye, FileCode2, BookOpen, RotateCw } from 'lucide-react'
+import { Download, Eye, FileCode2, BookOpen, RotateCw, WrapText } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { Dialog, DialogHead, HeadTool } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
-import { Code } from './Code'
+import { local } from '../storage'
+import { PreviewCodeBody } from './Code'
 import { Markdown } from './markdown'
 import { FileTools, fileWhere, useDownload } from './picture'
 import { FileTypeIcon } from './fileIcons'
@@ -12,14 +13,14 @@ import { formatSize } from './FilesDialog'
 import type { LineSpan } from './paths'
 
 // A text file of the host looked at in the page (GET …/files/text: its
-// words as JSON, up to a megabyte — a longer one's beginning, said so).
-// Code coloured by its language where it is known; Markdown drawn, its
-// source a tap away; anything else as it is. HTML and SVG open as source
-// by default, with an opt-in preview: HTML via a sandboxed iframe
+// words as JSON, up to a megabyte — a longer one's beginning, said so, with
+// a jump to its end via tail=1). Code coloured by its language where it is
+// known; Markdown drawn, its source a tap away; anything else as it is. HTML
+// opens as source by default with an opt-in sandboxed iframe preview
 // (sandbox="allow-scripts", no allow-same-origin, served from …/files/html
-// under a strict CSP), and SVG via <img src="…/files/svg"> served under a
-// scriptless opaque-origin sandbox CSP so opening it in a new tab cannot run
-// scripts under the gateway origin.
+// under a strict CSP); SVG opens as its graphic preview by default via
+// <img src="…/files/svg"> served under a scriptless opaque-origin sandbox CSP
+// so opening it in a new tab cannot run scripts under the gateway origin.
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i
 export const HTML_EXT = /\.html?$/i
@@ -109,6 +110,14 @@ export function htmlPreviewError(status: number, code: string): string {
 }
 
 const MD_DRAWN_MAX = 300_000
+const WRAP_KEY = 'corral.preview.wrap'
+
+function initialPreviewWrap(): boolean {
+  const saved = local.get(WRAP_KEY)
+  if (saved === '1') return true
+  if (saved === '0') return false
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 520px)').matches
+}
 
 // Its lines' numbers, one a line; those marked in a block of their own.
 // (No line break after the block: it ends its line already — one there
@@ -127,28 +136,42 @@ function nums(n: number, marked: LineSpan | null): ReactNode {
 
 // tail: its end (a command's output, a log: the newest), read again on asking,
 // shown scrolled to the bottom. lines: those a reference named ("a.go:12",
-// "paradigm.md:82-103"), shown scrolled to and marked — a Markdown file then
+// "paradigm.md:82-103"), shown scrolled to and marked — a Markdown/SVG file then
 // as its source, where its lines are (not with tail: its lines are not counted).
 // docked: in the dock's Files tab, its frame the tab's (its close: back to the folder).
 // (asked: each ask of it, counted — the same lines asked again are scrolled to again.)
-export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onReveal, docked = false, asked = 0 }: { sid: string; path: string; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; docked?: boolean; asked?: number }) {
+export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose, onReveal, docked = false, asked = 0 }: { sid: string; path: string; size?: number; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; docked?: boolean; asked?: number }) {
   usePrefs() // (its colours follow the theme)
   const download = useDownload()
   const [read, setRead] = useState<Read | null>(null)
   const [error, setError] = useState('')
+  const [errorCode, setErrorCode] = useState('')
+  const [errorSize, setErrorSize] = useState<number | undefined>(undefined)
   const [again, setAgain] = useState(0)
+  const [wrap, setWrap] = useState<boolean>(initialPreviewWrap)
+  const toggleWrap = () => {
+    setWrap((w) => {
+      const next = !w
+      local.set(WRAP_KEY, next ? '1' : '0')
+      return next
+    })
+  }
   const lang = langOf(path)
   const name0 = baseName(path)
-  const at = tail ? undefined : at0
-  const isHtml = !tail && HTML_EXT.test(name0)
-  const isSvg = !tail && SVG_EXT.test(name0)
+  const tailKey = [sid, path, tail ? '1' : '0', at0?.from ?? '', at0?.to ?? '', asked].join('\0')
+  const [tailState, setTailState] = useState<{ key: string; tail: boolean }>(() => ({ key: tailKey, tail }))
+  const effectiveTail = tailState.key === tailKey ? tailState.tail : tail
+  const setTailMode = (next: boolean) => setTailState({ key: tailKey, tail: next })
+  const at = effectiveTail ? undefined : at0
+  const isHtml = !effectiveTail && HTML_EXT.test(name0)
+  const isSvg = !effectiveTail && SVG_EXT.test(name0)
   const atFrom = at?.from
   const atTo = at?.to
   // (Another file, refresh, or lines asked for in the same view: reset immediately on
   // render so an HTML preview iframe never flashes for the new path; returning from a
   // background tab keeps the same key and preserves the user's mode — review 6.)
   const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again].join('\0')
-  const defaultSource = at !== undefined || isHtml || isSvg
+  const defaultSource = at !== undefined || isHtml
   const [mode, setMode] = useState<{ key: string; source: boolean }>(() => ({ key: modeKey, source: defaultSource }))
   const source = mode.key === modeKey ? mode.source : defaultSource
   const [htmlTry, setHtmlTry] = useState(0)
@@ -169,25 +192,34 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
     const ctl = new AbortController()
     // (Read again from its end, or shown again from a tab behind: what is shown stays till the newer comes — not
     // a moment's "loading" in its place, its reading place lost with it: review 6.)
-    const of = [sid, path, again, tail].join('\0')
-    if (!tail && of !== readOf.current) setRead(null)
+    const of = [sid, path, again, effectiveTail].join('\0')
+    if (!effectiveTail && of !== readOf.current) setRead(null)
     readOf.current = of
     setError('')
-    api<Read>('GET', `/api/sessions/${sid}/files/text?path=` + encodeURIComponent(path) + (tail ? '&tail=1' : ''), undefined, { signal: ctl.signal }).then(
+    setErrorCode('')
+    setErrorSize(undefined)
+    api<Read>('GET', `/api/sessions/${sid}/files/text?path=` + encodeURIComponent(path) + (effectiveTail ? '&tail=1' : ''), undefined, { signal: ctl.signal }).then(
       (r) => !ctl.signal.aborted && setRead(r),
-      (e) => !ctl.signal.aborted && setError(readError(e)),
+      (e) => {
+        if (ctl.signal.aborted) return
+        setError(readError(e))
+        setErrorCode(e instanceof ApiError ? e.code : '')
+        setErrorSize(e instanceof ApiError && typeof e.extra?.size === 'number' ? e.extra.size : undefined)
+      },
     )
     return () => ctl.abort()
-  }, [sid, path, again, tail])
-  // (From its end: the bottom in sight, as it is read, and again.)
+  }, [sid, path, again, effectiveTail])
+  // (From its end: the bottom in sight, as it is read, and again; returning to head scrolls to top.)
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (tail && read && box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [tail, read])
+    if (!read || !box.current) return
+    if (effectiveTail) box.current.scrollTop = box.current.scrollHeight
+    else if (!at) box.current.scrollTop = 0
+  }, [effectiveTail, read, at])
   const name = name0
   const Frame = docked ? DockedFrame : Dialog
   // (Markdown drawn up to so long; a longer one shown as its source: drawing it would hold the page.)
-  const md = lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
+  const md = !effectiveTail && lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
   const canToggle = md || isHtml || isSvg
   const htmlPreview = isHtml && !source && !!read && read.text !== '' && read.size <= HTML_PREVIEW_MAX
   const htmlFrameActive = htmlPreview && !htmlErr
@@ -219,6 +251,8 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const marked = at && at.from <= lines ? { from: at.from, to: Math.min(at.to, lines) } : null
   const previewing = (md && !source) || htmlPreview || htmlTooLarge || svgPreview || svgTooLarge
   const asSource = !!read && read.text !== '' && !previewing
+  const knownSize = read?.size ?? errorSize ?? size
+  const bodyDark = docked ? isDark() : isDark() || (typeof document !== 'undefined' && document.documentElement.classList.contains('term-dark'))
   const band = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const b = box.current
@@ -235,7 +269,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
     // (A short range a third down; a long one from its first line, three lines above it in sight.)
     const above = h < room * 0.6 ? (room - h) / 3 : 3 * lh
     b.scrollTop += m.getBoundingClientRect().top - b.getBoundingClientRect().top - above
-  }, [read, asSource, atFrom, atTo, asked])
+  }, [read, asSource, atFrom, atTo, asked, wrap])
   // (In the dock, each ask of it: the focus to it, for its Esc — back to the folder.)
   useEffect(() => {
     if (docked) box.current?.closest<HTMLElement>('.text-preview-docked')?.focus()
@@ -249,7 +283,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
         oneLine
         sub={fileWhere(
           path,
-          read ? formatSize(read.size) : undefined,
+          knownSize !== undefined ? formatSize(knownSize) : undefined,
           // (Lines it does not have — changed since they were named: how many it has, not lines not shown.)
           at && (read && !read.cut && at.from > lines ? t('preview.onlyLines', { n: lines }) : at.to > at.from ? t('preview.lines', { from: at.from, to: at.to }) : t('preview.line', { n: at.from })),
         )}
@@ -261,14 +295,19 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
             onReveal={onReveal}
             extra={
               <>
-                {tail && (
+                {effectiveTail && (
                   <HeadTool label={t('preview.reload')} onClick={() => setAgain((n) => n + 1)}>
                     <RotateCw size={16} />
                   </HeadTool>
                 )}
+                {asSource && (
+                  <HeadTool label={t('preview.wrap')} pressed={wrap} onClick={toggleWrap}>
+                    <WrapText size={16} />
+                  </HeadTool>
+                )}
                 {/* (Drawn/preview or its source: words, not an icon — a touch screen shows no hint.) */}
                 {canToggle && read && (
-                  <button type="button" className="btn btn-ghost text-preview-mode" aria-pressed={md ? source : !source} onClick={() => setSource(!source)}>
+                  <button type="button" className="btn btn-ghost text-preview-mode" aria-pressed={md || isSvg ? source : !source} onClick={() => setSource(!source)}>
                     {source ? (md ? <BookOpen size={15} /> : <Eye size={15} />) : <FileCode2 size={15} />} {t(source ? (md ? 'preview.drawn' : 'preview.view') : 'preview.source')}
                   </button>
                 )}
@@ -278,14 +317,22 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
         }
         onClose={onClose}
       />
-      <div className={'text-preview term-vars ' + (isDark() ? 'dark' : 'light') + (htmlFrameActive ? ' is-html-preview' : '')} ref={box}>
+      <div className={'text-preview term-vars ' + (bodyDark ? 'dark' : 'light') + (htmlFrameActive ? ' is-html-preview' : '')} ref={box}>
         {/* (Its end shown: what is left out is above.) */}
-        {tail && read?.cut && <p className="text-preview-cut">{t('preview.cutTail', { all: formatSize(read.size) })}</p>}
+        {effectiveTail && read?.cut && (
+          <p className="text-preview-cut">
+            <span>{t('preview.cutTail', { all: formatSize(read.size) })}</span>
+            <button type="button" className="link-btn text-preview-cut-act" onClick={() => setTailMode(false)}>{t('preview.jumpStart')}</button>
+          </p>
+        )}
         {error ? (
           <div className="picture-note" role="alert">
             <p>{error}</p>
+            {errorCode === 'not_text' && knownSize !== undefined && <p className="picture-meta">{formatSize(knownSize)}</p>}
             <span className="picture-acts">
-              <button type="button" className="btn" onClick={() => setAgain((n) => n + 1)}>{t('common.retry')}</button>
+              {errorCode !== 'not_text' && (
+                <button type="button" className="btn" onClick={() => setAgain((n) => n + 1)}>{t('common.retry')}</button>
+              )}
               <button type="button" className="btn" onClick={() => download(sid, path)}><Download size={15} /> {t('convo.path.download')}</button>
             </span>
           </div>
@@ -355,15 +402,23 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
             </div>
           )
         ) : (
-          <div className="text-preview-code">
+          <div
+            className={'text-preview-code' + (wrap ? ' is-wrap' : '')}
+            style={wrap ? ({ '--num-ch': String(Math.max(1, lines)).length } as CSSProperties) : undefined}
+          >
             {/* (Lines counted from a cut-off start would not be the file's: none then.) */}
             {/* (The lines asked for: a band behind them, their numbers marked too — the numbers' column covers the band.) */}
-            {marked && <div className="text-preview-mark" ref={band} aria-hidden="true" style={{ '--mark-at': marked.from - 1, '--mark-n': marked.to - marked.from + 1 } as CSSProperties} />}
-            {!(tail && read.cut) && <pre className="text-preview-nums" aria-hidden="true">{nums(lines, marked)}</pre>}
-            <pre className="text-preview-text"><Code text={read.text} lang={lang} /></pre>
+            {!wrap && marked && <div className="text-preview-mark" ref={band} aria-hidden="true" style={{ '--mark-at': marked.from - 1, '--mark-n': marked.to - marked.from + 1 } as CSSProperties} />}
+            {!wrap && !(effectiveTail && read.cut) && <pre className="text-preview-nums" aria-hidden="true">{nums(lines, marked)}</pre>}
+            <PreviewCodeBody text={read.text} lang={lang} wrap={wrap} showNums={!(effectiveTail && read.cut)} marked={marked} markRef={band} />
           </div>
         )}
-        {!tail && read?.cut && !htmlPreview && !htmlTooLarge && !svgTooLarge && <p className="text-preview-cut is-end">{t('preview.cut', { all: formatSize(read.size) })}</p>}
+        {!effectiveTail && read?.cut && !htmlPreview && !htmlTooLarge && !svgTooLarge && (
+          <p className="text-preview-cut is-end">
+            <span>{t('preview.cut', { all: formatSize(read.size) })}</span>
+            <button type="button" className="link-btn text-preview-cut-act" onClick={() => setTailMode(true)}>{t('preview.jumpEnd')}</button>
+          </p>
+        )}
       </div>
     </Frame>
   )

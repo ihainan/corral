@@ -88,8 +88,18 @@ func TestFilesText(t *testing.T) {
 		"gbk.txt":  {0xd6, 0xd0, 0xce, 0xc4},
 		"bad.json": append([]byte(`{"a":`), 0xff, '}'),
 	} {
-		if st, _, body, _ := read(name, data); st != 415 || !bytes.Contains(body, []byte(`"not_text"`)) {
+		st, _, body, _ := read(name, data)
+		if st != 415 || !bytes.Contains(body, []byte(`"not_text"`)) {
 			t.Errorf("%s: %d %.80q", name, st, body)
+		}
+		var errResp struct {
+			Error string `json:"error"`
+			Extra struct {
+				Size int64 `json:"size"`
+			} `json:"extra"`
+		}
+		if err := json.Unmarshal(body, &errResp); err != nil || errResp.Extra.Size != int64(len(data)) {
+			t.Errorf("%s: expected not_text extra.size=%d, got %q (err=%v)", name, len(data), body, err)
 		}
 	}
 	os.Mkdir(filepath.Join(e.root, "dir.txt"), 0o755)

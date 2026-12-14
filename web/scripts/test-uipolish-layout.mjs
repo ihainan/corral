@@ -432,6 +432,7 @@ function createMockApiHandler() {
   let currentRole = 'admin'
   let currentLang = 'en'
   let currentTheme = 'light'
+  let currentScheme = ''
   const currentMe = () =>
     currentRole === 'admin'
       ? me
@@ -611,10 +612,11 @@ function createMockApiHandler() {
           if (body?.role === 'admin' || body?.role === 'member') currentRole = body.role
           if (body?.lang === 'zh-CN' || body?.lang === 'en') currentLang = body.lang
           if (body?.theme === 'light' || body?.theme === 'dark') currentTheme = body.theme
+          if (typeof body?.scheme === 'string') currentScheme = body.scheme
         } catch {
           // ignore
         }
-        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme })
+        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme, scheme: currentScheme })
       })
       return
     }
@@ -634,7 +636,11 @@ function createMockApiHandler() {
         rejectNextSettingsPut = false
         return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
       }
-      return sendJson(res, { seq: 1, prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true } })
+      return sendJson(res, {
+        seq: 1,
+        prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true },
+        ...(currentScheme ? { lang: currentLang, theme: currentTheme, termTheme: currentScheme, onboardingDismissed: true } : {}),
+      })
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
     if (p === '/api/hosts') return sendJson(res, hosts)
@@ -728,6 +734,44 @@ function createMockApiHandler() {
         cut: false,
         from: 0,
       })
+    }
+    if (p === '/api/sessions/sess-1/files/cwd') {
+      return sendJson(res, { path: '/srv/corral' })
+    }
+    if (p === '/api/sessions/sess-1/files') {
+      return sendJson(res, {
+        path: '/srv/corral',
+        truncated: false,
+        entries: [
+          { name: 'src', type: 'dir', size: 4096, mtime: nowSec - 120 },
+          { name: 'README.md', type: 'file', size: 280, mtime: nowSec - 60 },
+          { name: 'long-line.ts', type: 'file', size: 512, mtime: nowSec - 90 },
+          { name: 'diagram.svg', type: 'file', size: 120, mtime: nowSec - 100 },
+        ],
+      })
+    }
+    if (p === '/api/sessions/sess-1/files/text') {
+      const fp = url.searchParams.get('path') || ''
+      if (fp.endsWith('README.md')) {
+        const mdText = '# Corral Layout Test\n\nSee https://example.com/very/long/unbroken/url/segment/for/mobile/wrap/verification/index.html?token=abcdefghijklmnopqrstuvwxyz0123456789\n'
+        return sendJson(res, { path: fp, size: mdText.length, text: mdText, cut: false, tail: false })
+      }
+      if (fp.endsWith('long-line.ts')) {
+        const tsText = 'export const veryLongIdentifier = "' + 'abcdefghijklmnopqrstuvwxyz0123456789_'.repeat(12) + '"\nexport const nextLine = 1\n'
+        return sendJson(res, { path: fp, size: tsText.length, text: tsText, cut: false, tail: false })
+      }
+      if (fp.endsWith('diagram.svg')) {
+        const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#3b68dc"/></svg>'
+        return sendJson(res, { path: fp, size: svgText.length, text: svgText, cut: false, tail: false })
+      }
+      return sendJson(res, { path: fp, size: 6, text: 'hello\n', cut: false, tail: false })
+    }
+    if (p === '/api/sessions/sess-1/files/svg') {
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'image/svg+xml')
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+      res.end('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#3b68dc"/></svg>')
+      return
     }
     if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
@@ -4193,6 +4237,130 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R9-5 closed settings modal cleanly without unsaved warning')
 
       if (onlyR9) return
+
+      // (6b) Files browser & file preview layout matrix:
+      //      390 / 820 / 1440 x light / dark / light-UI+dark-terminal x zh-CN / en
+      //      Checks zero horizontal overflow, >= 44px touch targets, Markdown long URL wrap,
+      //      code auto-wrap toggle (default ON on phone, OFF on tablet/desktop), and theme parity.
+      const filesCases = [
+        { width: 390, height: 844, touch: true, theme: 'light', scheme: 'corral-dark', lang: 'zh-CN', label: '390-lightUI-darkTerm-zh' },
+        { width: 390, height: 844, touch: true, theme: 'dark', scheme: 'corral-dark', lang: 'en', label: '390-dark-en' },
+        { width: 820, height: 1180, touch: true, theme: 'light', scheme: 'corral-light', lang: 'en', label: '820-light-en' },
+        { width: 820, height: 1180, touch: true, theme: 'light', scheme: 'corral-dark', lang: 'zh-CN', label: '820-lightUI-darkTerm-zh' },
+        { width: 1440, height: 900, touch: false, theme: 'light', scheme: 'corral-dark', lang: 'en', label: '1440-lightUI-darkTerm-en' },
+        { width: 1440, height: 900, touch: false, theme: 'dark', scheme: 'corral-dark', lang: 'zh-CN', label: '1440-dark-zh' },
+      ]
+      for (const fc of filesCases) {
+        await setViewport(fc.width, fc.height, fc.touch)
+        await fetch(`${appBaseUrl}/api/_test/set-role`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'admin', lang: fc.lang, theme: fc.theme, scheme: fc.scheme }),
+        })
+        await evalJson(`localStorage.clear()`)
+        await navigateLiveApp('/t/sess-1?files=1')
+        await waitFor(`document.querySelector('.files-dialog [data-name="README.md"]')`, `[Files ${fc.label}] listing mounted`)
+        await new Promise((r) => setTimeout(r, 80))
+
+        const dlgGeo = await evalJson(`(() => {
+          const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+          const dlg = document.querySelector('.dialog.files-dialog');
+          const dlgRect = dlg.getBoundingClientRect();
+          const rootCrumb = document.querySelector('.files-crumbs > .crumb')?.getBoundingClientRect();
+          const twisty = document.querySelector('[data-name="src"] .files-twisty-btn')?.getBoundingClientRect();
+          const more = document.querySelector('[data-name="src"] .files-more')?.getBoundingClientRect();
+          const toolBtns = [...document.querySelectorAll('.files-tools .icon-btn')]
+            .filter((b) => b.getBoundingClientRect().width > 0)
+            .map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; });
+          return {
+            docOverflow,
+            dlgH: Math.round(dlgRect.height),
+            dlgOverflow: dlg.scrollWidth - dlg.clientWidth,
+            crumbW: rootCrumb ? Math.round(rootCrumb.width) : 0,
+            crumbH: rootCrumb ? Math.round(rootCrumb.height) : 0,
+            twistyW: twisty ? Math.round(twisty.width) : 0,
+            twistyH: twisty ? Math.round(twisty.height) : 0,
+            moreW: more ? Math.round(more.width) : 0,
+            moreH: more ? Math.round(more.height) : 0,
+            toolBtns,
+          };
+        })()`)
+        assert.ok(dlgGeo.docOverflow <= 1, `[Files ${fc.label}] page must not overflow horizontally (${dlgGeo.docOverflow})`)
+        assert.ok(dlgGeo.dlgOverflow <= 1, `[Files ${fc.label}] dialog must not overflow horizontally (${dlgGeo.dlgOverflow})`)
+        if (fc.width === 820 && fc.height === 1180) {
+          assert.ok(dlgGeo.dlgH > 750, `[Files ${fc.label}] tablet portrait FilesDialog must exceed 680px cap (got ${dlgGeo.dlgH}px)`)
+        }
+        if (fc.touch) {
+          assert.ok(dlgGeo.crumbW >= 44 && dlgGeo.crumbH >= 44, `[Files ${fc.label}] root '/' crumb < 44px (${dlgGeo.crumbW}x${dlgGeo.crumbH})`)
+          assert.ok(dlgGeo.twistyW >= 44 && dlgGeo.twistyH >= 44, `[Files ${fc.label}] folder twisty < 44px (${dlgGeo.twistyW}x${dlgGeo.twistyH})`)
+          assert.ok(dlgGeo.moreW >= 44 && dlgGeo.moreH >= 44, `[Files ${fc.label}] row more button < 44px (${dlgGeo.moreW}x${dlgGeo.moreH})`)
+          for (const tb of dlgGeo.toolBtns) {
+            assert.ok(tb.w >= 44 && tb.h >= 44, `[Files ${fc.label}] toolbar icon-btn < 44px (${tb.w}x${tb.h})`)
+          }
+        }
+
+        // Open Markdown preview -> long URL wraps with zero horizontal overflow + theme matches terminal scheme
+        await evalJson(`document.querySelector('.files-dialog [data-name="README.md"] .files-entry').click()`)
+        await waitFor(`document.querySelector('.text-preview-md')`, `[Files ${fc.label}] Markdown preview mounted`)
+        await new Promise((r) => setTimeout(r, 60))
+        const mdGeo = await evalJson(`(() => {
+          const box = document.querySelector('.text-preview');
+          const bg = getComputedStyle(box).backgroundColor;
+          const headBtns = [...document.querySelectorAll('.text-preview-dialog .dlg-head .icon-btn')]
+            .filter((b) => b.getBoundingClientRect().width > 0)
+            .map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; });
+          return { overflow: box.scrollWidth - box.clientWidth, bg, headBtns };
+        })()`)
+        assert.ok(mdGeo.overflow <= 1, `[Files ${fc.label}] Markdown long URL must wrap without horizontal overflow (overflow=${mdGeo.overflow})`)
+        if (fc.scheme === 'corral-dark') {
+          assert.equal(mdGeo.bg, 'rgb(15, 17, 21)', `[Files ${fc.label}] preview body must follow dark terminal dialog (got ${mdGeo.bg})`)
+        } else {
+          assert.equal(mdGeo.bg, 'rgb(255, 255, 255)', `[Files ${fc.label}] preview body must follow light terminal dialog (got ${mdGeo.bg})`)
+        }
+        if (fc.touch) {
+          for (const hb of mdGeo.headBtns) {
+            assert.ok(hb.w >= 44 && hb.h >= 44, `[Files ${fc.label}] preview head icon-btn < 44px (${hb.w}x${hb.h})`)
+          }
+        }
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, `[Files ${fc.label}] Markdown preview closed`)
+
+        // Open code preview -> check default wrap state (ON on 390, OFF on 820/1440) and toggle behavior
+        await evalJson(`document.querySelector('.files-dialog [data-name="long-line.ts"] .files-entry').click()`)
+        await waitFor(`document.querySelector('.text-preview-code')`, `[Files ${fc.label}] code preview mounted`)
+        await new Promise((r) => setTimeout(r, 60))
+        const codeGeo = await evalJson(`(async () => {
+          const box = document.querySelector('.text-preview');
+          const wrapBtn = [...document.querySelectorAll('.text-preview-dialog .dlg-tools .icon-btn')].find((b) => b.hasAttribute('aria-pressed'));
+          const initPressed = wrapBtn?.getAttribute('aria-pressed');
+          const initOverflow = box.scrollWidth - box.clientWidth;
+          wrapBtn.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const toggledPressed = wrapBtn.getAttribute('aria-pressed');
+          const toggledOverflow = box.scrollWidth - box.clientWidth;
+          return { initPressed, initOverflow, toggledPressed, toggledOverflow };
+        })()`)
+        const expectDefaultWrap = fc.width <= 520 ? 'true' : 'false'
+        assert.equal(codeGeo.initPressed, expectDefaultWrap, `[Files ${fc.label}] code wrap initial state mismatch`)
+        if (expectDefaultWrap === 'true') {
+          assert.ok(codeGeo.initOverflow <= 1, `[Files ${fc.label}] wrapped code must not overflow horizontally (${codeGeo.initOverflow})`)
+          assert.equal(codeGeo.toggledPressed, 'false')
+          assert.ok(codeGeo.toggledOverflow > 100, `[Files ${fc.label}] unwrapped code must overflow horizontally`)
+        } else {
+          assert.ok(codeGeo.initOverflow > 100, `[Files ${fc.label}] unwrapped code must overflow horizontally`)
+          assert.equal(codeGeo.toggledPressed, 'true')
+          assert.ok(codeGeo.toggledOverflow <= 1, `[Files ${fc.label}] toggled-on wrapped code must not overflow horizontally (${codeGeo.toggledOverflow})`)
+        }
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, `[Files ${fc.label}] code preview closed`)
+      }
+      await fetch(`${appBaseUrl}/api/_test/set-role`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'admin', lang: 'en', theme: 'light', scheme: '' }),
+      })
+      await evalJson(`localStorage.clear()`)
+
       await navigateLiveApp('/')
       await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
 

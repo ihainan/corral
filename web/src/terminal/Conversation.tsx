@@ -2905,6 +2905,9 @@ export function ConversationView({
                   // (Only where the bar shows no ⓘ for it, as the menu opens: beside the dock's button, a way to its info
                   // tab; a phone's width or a split, where terminal.css hides the ⓘ. Doc item 38, 11-24: the menu said
                   // again what the button next to it does; review of 11-24: then a phone, a split, had no way to it.)
+                  ...(!dockable && files?.open
+                    ? [{ label: t('files.title'), icon: <FolderOpen size={16} />, onSelect: () => files.open!('.') }]
+                    : []),
                   ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
                     ? [{
                         label: t('card.open'),
