@@ -1605,7 +1605,7 @@ details.adv > .form { margin-top: 16px; }
 /* (At its own size: from its corner, scrolled about; centred where it is smaller than the stage.) */
 .picture-body.is-whole { place-items: start; }
 .picture-body.is-whole .picture-img { max-width: none; max-height: none; margin: auto; cursor: zoom-out; }
-.picture-step { position: absolute; top: 50%; z-index: 1; display: grid; place-items: center; width: 40px; height: 40px; margin-top: -20px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--bg); color: var(--fg); box-shadow: var(--shadow-pop); cursor: pointer; }
+.picture-step { position: absolute; top: 50%; transform: translateY(-50%); z-index: 1; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--bg); color: var(--fg); box-shadow: var(--shadow-pop); cursor: pointer; }
 .picture-step.is-prev { left: 12px; }
 .picture-step.is-next { right: 12px; }
 .picture-step:hover { background: var(--bg-hover); }
@@ -1613,6 +1613,7 @@ details.adv > .form { margin-top: 16px; }
 .picture-img { display: block; max-width: 100%; max-height: calc(var(--vv-h, 100dvh) - 120px); object-fit: contain;
   background: repeating-conic-gradient(var(--bg-hover) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
 .picture-note { padding: 32px 20px; text-align: center; display: grid; gap: 12px; justify-items: center; color: var(--fg-2); }
+.picture-meta { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3, var(--fg-3)); font-variant-numeric: tabular-nums; }
 .picture-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 .picture-acts .btn { gap: 6px; }
 @media (max-width: 520px) {
@@ -1639,23 +1640,39 @@ details.adv > .form { margin-top: 16px; }
 @media (max-width: 520px), (pointer: coarse) {
   .text-preview-mode { min-height: 44px; min-width: 44px; }
 }
-.text-preview { position: relative; flex: 1 1 auto; min-height: 160px; overflow: auto; overscroll-behavior: contain; background: var(--term-bg); color: var(--term-fg); border-top: 1px solid var(--line); }
+.text-preview { position: relative; flex: 1 1 auto; min-height: 160px; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--term-bg); color: var(--term-fg); border-top: 1px solid var(--line); }
 .text-preview.is-html-preview { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
 .text-preview-html-note { flex: none; margin: 0; padding: 8px 16px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); background: var(--term-chrome); border-bottom: 1px solid var(--term-line); }
 .text-preview-html-frame { display: block; flex: 1 1 auto; width: 100%; max-width: 100%; min-width: 0; min-height: 0; border: 0; background: #ffffff; }
 .text-preview-svg { min-height: 100%; padding: 20px; display: grid; place-items: center; }
-.text-preview-svg-img { display: block; max-width: 100%; max-height: calc(var(--vv-h, 100dvh) - 160px); object-fit: contain; border-radius: var(--r-sm); background: repeating-conic-gradient(var(--bg-hover) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+.text-preview-svg-img { display: block; max-width: 100%; max-height: calc(var(--vv-h, 100dvh) - 160px); object-fit: contain; border-radius: var(--r-sm); background: repeating-conic-gradient(var(--term-line) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
 .text-preview-code { position: relative; display: grid; grid-template-columns: auto 1fr; min-width: max-content; font: var(--fs-sub)/var(--lh-sub) var(--font-mono); }
-.text-preview-nums { position: sticky; left: 0; margin: 0; padding: 12px 10px 12px 16px; text-align: right; color: var(--term-fg-3); background: var(--term-bg); border-right: 1px solid var(--term-line); user-select: none; }
+.text-preview-code.is-wrap { display: block; min-width: 0; width: 100%; padding: 12px 0; }
+.text-preview-wline { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+.text-preview-wline.is-no-nums { grid-template-columns: minmax(0, 1fr); }
+.text-preview-wline.is-marked { background: var(--term-accent-soft); }
+.text-preview-wline.is-marked .text-preview-wnum { color: var(--term-accent-text); }
+.text-preview-wnum { padding: 0 10px 0 16px; min-width: calc(var(--num-ch, 1) * 1ch + 28px); text-align: right; color: var(--term-fg-3); border-right: 1px solid var(--term-line); user-select: none; box-sizing: border-box; font-variant-numeric: tabular-nums; }
+.text-preview-wtext { padding: 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; min-width: 0; }
+.text-preview-nums { position: sticky; left: 0; margin: 0; padding: 12px 10px 12px 16px; min-width: calc(var(--num-ch, 1) * 1ch + 28px); box-sizing: border-box; text-align: right; color: var(--term-fg-3); background: var(--term-bg); border-right: 1px solid var(--term-line); user-select: none; font-variant-numeric: tabular-nums; }
 .text-preview-text { position: relative; margin: 0; padding: 12px 16px; white-space: pre; tab-size: 4; }
+.text-preview-vspacer { height: 0; pointer-events: none; }
+.text-preview-hspacer { display: inline-block; pointer-events: none; }
+.text-preview-chunk { height: calc(var(--chunk-lines, 160) * var(--lh-sub)); content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--chunk-lines, 160) * var(--lh-sub)); }
+.text-preview-wchunk { content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--chunk-lines, 160) * var(--lh-sub)); }
 /* The lines a reference named: a band behind them across the text (lines are
    one --lh-sub each, nothing wraps), their numbers marked in the column. */
 .text-preview-mark { position: absolute; left: 0; right: 0; top: calc(12px + var(--mark-at) * var(--lh-sub)); height: calc(var(--mark-n) * var(--lh-sub)); background: var(--term-accent-soft); pointer-events: none; }
 .text-preview-nums .is-marked { display: block; margin: 0 -10px 0 -16px; padding: 0 10px 0 16px; color: var(--term-accent-text); background: var(--term-accent-soft); }
 .text-preview-text code { font: inherit; background: none; padding: 0; }
-.text-preview-md { max-width: 760px; margin: 0 auto; padding: 20px 24px 32px; font-size: var(--fs-body); line-height: var(--lh-body); }
-.text-preview-cut { position: sticky; left: 0; top: 0; z-index: 1; margin: 0; padding: 8px 16px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-warn-text); background: var(--term-chrome); border-bottom: 1px solid var(--term-line); }
+.text-preview-md { max-width: 760px; margin: 0 auto; padding: 20px 24px 32px; font-size: var(--fs-body); line-height: var(--lh-body); overflow-wrap: anywhere; }
+.text-preview-md .md-table { max-width: 100%; overflow-x: auto; }
+.text-preview-md .md-table table { overflow-wrap: normal; }
+.text-preview-md .md-code { max-width: 100%; }
+.text-preview-md .md-code pre { overflow-x: auto; overflow-wrap: normal; }
+.text-preview-cut { position: sticky; left: 0; top: 0; z-index: 1; margin: 0; padding: 8px 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-warn-text); background: var(--term-chrome); border-bottom: 1px solid var(--term-line); }
 .text-preview-cut.is-end { top: auto; bottom: 0; border-bottom: 0; border-top: 1px solid var(--term-line); }
+.text-preview-cut-act { color: var(--term-accent-text); font-size: inherit; line-height: inherit; font-weight: 500; }
 .text-preview .picture-note { color: var(--term-fg-2); }
 /* The Changes view (terminal.css: its body): as tall as it may be, so its tabs do not move as each is read. */
 /* A side question (sideQuestion.tsx): the questions asked, each with its answer, over the box to ask in. */
@@ -1696,7 +1713,7 @@ details.adv > .form { margin-top: 16px; }
 
 /* File panel */
 .files-dialog { container-type: inline-size; container-name: files-dialog; }
-.dialog.files-dialog { max-width: 760px; height: min(680px, calc(var(--vv-h, 100dvh) - 32px)); padding: 14px 0 0; gap: 0; overflow: hidden; }
+.dialog.files-dialog { max-width: 760px; height: min(900px, calc(var(--vv-h, 100dvh) - 64px)); padding: 14px 0 0; gap: 0; overflow: hidden; }
 .files-head { display: flex; align-items: center; justify-content: space-between; padding: 0 12px 0 20px; }
 /* (Its name as the other viewers' heads have theirs: .dlg-title.) */
 .files-head h2 { margin: 0; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; }
@@ -1742,25 +1759,35 @@ details.adv > .form { margin-top: 16px; }
 .files-progress i { display: block; height: 100%; background: var(--accent); transition: width 0.2s linear; }
 .files-upload-err { flex: 1; min-width: 0; color: var(--danger); font-size: var(--fs-note); line-height: var(--lh-note); }
 .files-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.files-list { list-style: none; margin: 0; padding: 4px 8px 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; min-height: 0; }
+.files-list { list-style: none; margin: 0; padding: 4px 8px 12px; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; scrollbar-gutter: stable; min-height: 0; flex: 1; }
+.files-list:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .files-list.loading { opacity: 0.55; transition: opacity 0.15s 0.2s; }
-.files-row { display: flex; align-items: center; border-radius: var(--r); }
+.files-vspacer { height: 0; padding: 0; margin: 0; pointer-events: none; }
+.files-row { display: flex; align-items: center; border-radius: var(--r); box-sizing: border-box; }
+.files-row:not(.files-tree-note) { height: var(--files-row-h, 44px); padding-left: calc(4px + var(--depth) * 16px); }
 .files-row:hover { background: var(--bg-hover); }
 .files-row.is-marked { background: var(--accent-soft); } /* (a tint only: no bar at its edge — the user's rule, 11-04) */
+.files-twisty-btn {
+  display: inline-grid; place-items: center; flex: none; width: 24px; height: 28px; padding: 0;
+  border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;
+}
+.files-twisty-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.files-twisty-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.files-twisty-slot { flex: none; width: 24px; }
 .files-entry {
-  flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 4px 6px 12px;
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; height: 100%; min-height: 44px; padding: 6px 4px;
   border: 0; background: none; color: var(--fg); text-align: left; cursor: pointer; border-radius: var(--r); font-size: var(--fs-ui); line-height: var(--lh-ui);
 }
+.files-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .files-icon { display: flex; color: var(--fg-3); flex: none; }
 .files-lead { display: flex; align-items: center; gap: 2px; flex: none; }
 /* (A tree, as VS Code's explorer: a level in for each folder opened, its chevron turned.) */
 .files-row { --depth: 0; }
-.files-row > .files-entry, .files-tree-note { padding-left: calc(4px + var(--depth) * 16px); }
+.files-tree-note { height: 36px; min-height: 36px; padding-right: 12px; padding-left: calc(4px + var(--depth) * 16px + 28px); color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); gap: 6px; flex-wrap: nowrap; overflow: hidden; }
 .files-twisty { display: flex; width: 16px; justify-content: center; color: var(--fg-3); transition: transform 0.12s; }
 .files-twisty.is-open { transform: rotate(90deg); }
-.files-tree-note { min-height: 32px; padding-right: 12px; padding-left: calc(4px + var(--depth) * 16px + 18px); color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); gap: 6px; flex-wrap: wrap; }
 .files-tree-note:hover { background: none; }
-.files-tree-error { color: var(--danger); overflow-wrap: anywhere; }
+.files-tree-error { color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .files-twisty { transition: none; } }
 .file-type-icon { display: block; flex: none; user-select: none; }
 .files-icon.dir { color: var(--fg-3); } /* (Not a colour of its own: its shape says folder — ux1101 T37.) */
@@ -1779,9 +1806,17 @@ details.adv > .form { margin-top: 16px; }
   color: var(--accent-text); font-weight: 500; text-align: center; overflow-wrap: anywhere;
 }
 @media (pointer: coarse), (any-pointer: coarse) {
-  .crumb { min-height: 44px; padding: 12px 8px; }
+  .crumb { min-width: 44px; min-height: 44px; padding: 12px 8px; display: inline-flex; align-items: center; justify-content: center; }
   .files-filter-box, .files-order { height: 44px; }
   .crumb-edit { width: 44px; height: 44px; }
+  .picture-step { width: 44px; height: 44px; }
+  .files-dialog .icon-btn, .text-preview-dialog .dlg-head .icon-btn, .picture-dialog .dlg-head .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .files-dialog .icon-btn::after, .text-preview-dialog .dlg-head .icon-btn::after, .picture-dialog .dlg-head .icon-btn::after { inset: 0; }
+  .files-dialog .btn, .text-preview-dialog .btn, .picture-dialog .btn { min-height: 44px; min-width: 44px; }
+  .files-dialog .link-btn, .text-preview-dialog .link-btn, .picture-dialog .link-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0 8px; }
+  .files-tree-note { height: 44px; min-height: 44px; }
+  .files-twisty-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+  .files-twisty-slot { width: 12px; }
   .files-tools .files-upload { height: 44px; }
   .files-entry { min-height: 56px; }
 }

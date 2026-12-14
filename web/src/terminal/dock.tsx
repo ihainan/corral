@@ -34,7 +34,7 @@ export type DockSink = { file: (path: string, lines?: LineSpan) => void; files: 
 const against = new Map<string, ChangesAgainst>()
 const tapTaken = new Map<string, number>()
 // The Files tab's, per conversation: the folder it was in, the file it showed.
-const filesKept = new Map<string, { dir?: string; file?: { path: string; lines?: LineSpan } }>()
+const filesKept = new Map<string, { dir?: string; file?: { path: string; size?: number; lines?: LineSpan } }>()
 const askTaken = new Map<string, number>()
 
 // The base the card names (the remote's default branch): asked as the card
@@ -327,12 +327,13 @@ function DockFiles({
           sessionId={sid}
           start={view.start ?? cwd}
           reveal={view.reveal}
+          insertTarget="composer"
           pane={pane || null}
           go={view.n}
           active={active}
           onPath={(p) => filesKept.set(mem, { ...(filesKept.get(mem) ?? {}), dir: p })}
           onInsert={onInsert}
-          onFile={(p) => setView((v) => ({ ...v, file: { path: p } }))}
+          onFile={(p, size) => setView((v) => ({ ...v, file: { path: p, size } }))}
           onUploadingChange={onUploadingChange}
         />
       </div>
@@ -341,6 +342,7 @@ function DockFiles({
           key={view.file.path + ':' + (view.file.lines?.from ?? '')}
           sid={sid}
           path={view.file.path}
+          size={view.file.size}
           lines={view.file.lines}
           asked={view.asked}
           docked
@@ -352,7 +354,7 @@ function DockFiles({
   )
 }
 
-function fromAsk(a: FilesAsk, kept: { dir?: string }): { start: string | null; reveal?: string; file?: { path: string; lines?: LineSpan }; n: number; asked: number } {
+function fromAsk(a: FilesAsk, kept: { dir?: string }): { start: string | null; reveal?: string; file?: { path: string; size?: number; lines?: LineSpan }; n: number; asked: number } {
   if (a.kind === 'file') return { start: kept.dir ?? null, reveal: undefined, file: { path: a.path, lines: a.lines }, n: 0, asked: 0 }
   if (a.kind === 'open') return { start: a.path, reveal: undefined, file: undefined, n: 0, asked: 0 }
   return { start: null, reveal: a.path, file: undefined, n: 0, asked: 0 }

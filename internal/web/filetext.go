@@ -130,7 +130,7 @@ func (s *Server) apiFilesText(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if bytes.IndexByte(data[:min(len(data), textSniff)], 0) >= 0 || !utf8.Valid(data) {
-			writeError(w, http.StatusUnsupportedMediaType, "not_text", "this file is not text that can be shown")
+			writeErrorExtra(w, http.StatusUnsupportedMediaType, "not_text", "this file is not text that can be shown", map[string]any{"size": fi.Size()})
 			return
 		}
 		s.audit(r, "file.text", sess.HostName, map[string]any{"session": sess.ID, "path": p, "bytes": len(data), "cut": cut, "tail": tail})

@@ -6,6 +6,7 @@ import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, HeadTool, useToast } from '../components/ui'
 import { isSafeImageBlob, isSafeRasterImageType, SAFE_RASTER_IMAGE_TYPES, toSafeImageBlob } from '../imageBlob'
 import { FileTypeIcon } from './fileIcons'
+import { formatSize } from './fileSize'
 
 export { isSafeImageBlob, isSafeRasterImageType, SAFE_RASTER_IMAGE_TYPES, toSafeImageBlob }
 
@@ -241,12 +242,13 @@ export function FileTools({ sid, path, onReveal, extra }: { sid: string; path: s
 // buttons at its sides, the arrow keys, a swipe on a phone — "2 of 3" said
 // over its name. A tap on the picture shows it at its own size, to be
 // scrolled about; another, the whole of it again.
-export function PictureDialog({ sid, path, group, onGo, onClose, onReveal }: { sid: string; path: string; group?: string[]; onGo?: (path: string) => void; onClose: () => void; onReveal?: () => void }) {
+export function PictureDialog({ sid, path, size, group, onGo, onClose, onReveal }: { sid: string; path: string; size?: number; group?: string[]; onGo?: (path: string) => void; onClose: () => void; onReveal?: () => void }) {
   const [blob, setBlob] = useState<Blob | null>(null)
   const [error, setError] = useState('')
   const [again, setAgain] = useState(0)
   const [whole, setWhole] = useState(false) // (at its own size)
   const [big, setBig] = useState(false) // (larger than it is shown: worth a tap)
+  const [dims, setDims] = useState<{ path: string; w: number; h: number } | null>(null)
   const url = useObjectURL(blob)
   const at = group && onGo ? group.indexOf(path) : -1
   const many = at >= 0 && group!.length > 1
@@ -272,6 +274,7 @@ export function PictureDialog({ sid, path, group, onGo, onClose, onReveal }: { s
     setBlob(null)
     setError('')
     setWhole(false)
+    setDims(null)
     lookAt(sid, path, { first: true, signal: ctl.signal, fresh: true }).then(
       (b) => !ctl.signal.aborted && setBlob(b),
       (e) => !ctl.signal.aborted && setError(pictureError(e)),
@@ -280,9 +283,14 @@ export function PictureDialog({ sid, path, group, onGo, onClose, onReveal }: { s
   }, [sid, path, again])
   const logged = isLogPic(path)
   const name = logged ? t('picture.inLog') : path.slice(path.lastIndexOf('/') + 1)
+  const fileSize = size ?? (blob ? blob.size : undefined)
+  const dimText = dims && dims.path === path && dims.w > 0 && dims.h > 0 ? `${dims.w} × ${dims.h}` : undefined
+  const sub = logged
+    ? [t('picture.inLogSub'), fileSize !== undefined ? formatSize(fileSize) : undefined, dimText].filter(Boolean).join(' · ')
+    : fileWhere(path, fileSize !== undefined ? formatSize(fileSize) : undefined, dimText)
   return (
     <Dialog title={name} onClose={onClose} wide hideTitle className="dlg picture-dialog">
-      <DialogHead icon={<FileTypeIcon name={logged ? 'x.png' : name} />} eyebrow={many ? t('picture.ofN', { i: at + 1, n: group!.length }) : undefined} title={name} titleText={logged ? undefined : path} oneLine sub={logged ? t('picture.inLogSub') : fileWhere(path)} subText={logged ? undefined : path} tools={<FileTools sid={sid} path={path} onReveal={logged ? undefined : onReveal} />} onClose={onClose} />
+      <DialogHead icon={<FileTypeIcon name={logged ? 'x.png' : name} />} eyebrow={many ? t('picture.ofN', { i: at + 1, n: group!.length }) : undefined} title={name} titleText={logged ? undefined : path} oneLine sub={sub} subText={logged ? undefined : path} tools={<FileTools sid={sid} path={path} onReveal={logged ? undefined : onReveal} />} onClose={onClose} />
       {/* (Its buttons over the stage, not in what scrolls: a picture at its own size is scrolled about under them.) */}
       <div className="picture-stage">
         {many && (
@@ -319,6 +327,7 @@ export function PictureDialog({ sid, path, group, onGo, onClose, onReveal }: { s
             onLoad={(e) => {
               const im = e.currentTarget
               setBig(im.naturalWidth > im.clientWidth + 1 || im.naturalHeight > im.clientHeight + 1)
+              setDims({ path, w: im.naturalWidth, h: im.naturalHeight })
             }}
             onClick={() => (big || whole) && setWhole(!whole)}
             onError={() => {

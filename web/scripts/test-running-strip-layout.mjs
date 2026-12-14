@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
+import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -308,8 +309,7 @@ window.__measureAt = function(containerWidth, theme) {
 
   try {
     const cdpPort = new URL(wsUrl).port
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()
-    const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
+    const pageTarget = await waitPageTarget(cdpPort)
     const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       ws.addEventListener('open', res, { once: true })
