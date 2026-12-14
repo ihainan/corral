@@ -373,6 +373,8 @@ const uiSrc = readSrc('../src/components/ui.tsx')
   .replaceAll("'../linkPolicy'", `'${stubMod('export const isPlainPrimaryClick = () => true;')}'`)
   .replaceAll("'../prefs'", `'${stubMod('export const refreshChromeColor = () => {};')}'`)
   .replaceAll("'./AppLink'", `'${stubMod('const R = globalThis.__TEST_REACT__; export const AppLink = ({ children, ...p }) => R.createElement("a", p, children);')}'`)
+  // (The real dismissal rule, as its own module: a data: module cannot import a sibling file.)
+  .replaceAll("'./popoverScroll'", `'${stubMod(transpile(readSrc('../src/components/popoverScroll.ts')))}'`)
 const { MenuEntry } = await import(toDataUrl(`const React = globalThis.__TEST_REACT__\n` + transpile(uiSrc, true)))
 
 const renderedWithHint = renderToStaticMarkup(
