@@ -276,7 +276,8 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	if !ok {
 		return nil, false
 	}
-	if HasEarlierCursorMenu(workLines, block.firstOptLine) {
+	dialogFloor := max(searchFloor, ActiveDialogFloor(workLines, block.firstOptLine))
+	if HasEarlierCursorMenuInRange(workLines, dialogFloor, block.firstOptLine) {
 		return nil, false
 	}
 
@@ -424,6 +425,33 @@ func stripBoxBorders(l string) string {
 	return l
 }
 
+func optLineDigitCol(l string) int {
+	idx := semOptLineRe.FindStringSubmatchIndex(l)
+	if idx == nil || idx[4] < 0 {
+		return -1
+	}
+	return wrapWidth(wrapExpandTabs(l[:idx[4]]))
+}
+
+// isIndentedContNumberedLine reports whether l matches semOptLineRe solely
+// because an option's wrapped description/label continuation begins with a
+// literal numbered token (e.g. "     1. Keep snapshot copies" indented at least
+// 2 columns deeper than the menu's option digit column, with no cursor or
+// scroll arrow).
+func isIndentedContNumberedLine(l string, baseDigitCol int) bool {
+	if baseDigitCol < 0 {
+		return false
+	}
+	idx := semOptLineRe.FindStringSubmatchIndex(l)
+	if idx == nil || idx[4] < 0 {
+		return false
+	}
+	if idx[2] >= 0 || menuScrolledRowRe.MatchString(l) {
+		return false
+	}
+	return wrapWidth(wrapExpandTabs(l[:idx[4]])) >= baseDigitCol+2
+}
+
 func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if i <= optLine || i >= len(lines) {
 		return false
@@ -436,10 +464,11 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if IsRuleLine(l) || IsBoxLine(l) {
 		return false
 	}
-	if semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
+	optDigitCol := optLineDigitCol(stripBoxBorders(lines[optLine]))
+	if (semOptLineRe.MatchString(l) && !isIndentedContNumberedLine(l, optDigitCol)) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
 		return false
 	}
-	if semHintLineRe.MatchString(l) || IsAskKeyHintLine(l) || menuKeyHintRe.MatchString(l) || menuBareCutRe.MatchString(l) || IsScrollHint(l) {
+	if IsAskKeyHintLine(trimmed) || isCompleteMenuFooter(trimmed) || menuBareCutRe.MatchString(l) || IsScrollHint(l) {
 		return false
 	}
 	if strings.Contains(l, "❯") {
@@ -469,19 +498,76 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	return true
 }
 
+func isBottomDialogBoundary(lines []string, i int) bool {
+	if i < 0 || i >= len(lines) {
+		return false
+	}
+	l := lines[i]
+	if IsBoxTopLine(l) {
+		return true
+	}
+	if !IsUnindentedSolidPureRule(l) && !IsOverlineChrome(lines, i) {
+		return false
+	}
+	fb := i + 1
+	for fb < len(lines) && (IsBlankLine(lines[fb]) || IsScrollHint(lines[fb]) || IsBoxLine(lines[fb])) {
+		fb++
+	}
+	if fb >= len(lines) {
+		return false
+	}
+	return isRecognizedRuledDialogStart(lines, fb, len(lines), false)
+}
+
+// isInBottomAgentList reports whether lines[idx] belongs to Claude Code's
+// bottom subagent switcher list (a contiguous run of boundsAgentRow lines
+// containing a "● main" / "◯ main" row, matching AskDialogBounds).
+func isInBottomAgentList(lines []string, idx int) bool {
+	if idx < 0 || idx >= len(lines) || !boundsAgentRow.MatchString(lines[idx]) {
+		return false
+	}
+	hasMain := boundsAgentMain.MatchString(lines[idx])
+	for j := idx - 1; j >= 0 && boundsAgentRow.MatchString(lines[j]); j-- {
+		if boundsAgentMain.MatchString(lines[j]) {
+			hasMain = true
+		}
+	}
+	for j := idx + 1; j < len(lines) && boundsAgentRow.MatchString(lines[j]); j++ {
+		if boundsAgentMain.MatchString(lines[j]) {
+			hasMain = true
+		}
+	}
+	return hasMain
+}
+
 func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
 	n := len(lines)
 	for anchor := n - 1; anchor >= floor; anchor-- {
 		if previewOnly != nil && previewOnly[anchor] {
 			continue
 		}
-		l := stripBoxBorders(lines[anchor])
+		raw := lines[anchor]
+		l := stripBoxBorders(raw)
 		isAnchor := semOptLineRe.MatchString(l) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l)
-		if !isAnchor {
+		if isAnchor {
+			if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
+				return blk, true
+			}
+		}
+		if isInBottomAgentList(lines, anchor) {
 			continue
 		}
-		if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
-			return blk, true
+		// Never cross an assistant reply, tool output, spinner summary, user turn
+		// line, or bottom dialog's top border into an earlier finished dialog.
+		trimmedLeft := strings.TrimLeft(raw, " \t")
+		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "✻ ") ||
+			strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") ||
+			strings.HasPrefix(trimmedLeft, "⎿ ") ||
+			(!isAnchor && (strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "› "))) {
+			break
+		}
+		if isBottomDialogBoundary(lines, anchor) {
+			break
 		}
 	}
 	return promptMenuBlock{}, false
@@ -523,14 +609,17 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		limit = floor
 	}
 
+	optDigitCol := -1
 	for i := anchor; i >= limit; i-- {
 		if previewOnly != nil && previewOnly[i] {
 			continue
 		}
 		l := stripBoxBorders(lines[i])
 
-		// Check numbered option row (which also matches numbered "N. Chat about this").
-		if idx := semOptLineRe.FindStringSubmatchIndex(l); idx != nil {
+		// Check numbered option row (which also matches numbered "N. Chat about this"),
+		// skipping deeply indented wrapped description/label continuations whose
+		// text happens to start with "1. ..." without a cursor or scroll arrow.
+		if idx := semOptLineRe.FindStringSubmatchIndex(l); idx != nil && !isIndentedContNumberedLine(l, optDigitCol) {
 			sub := func(g int) string {
 				if idx[2*g] < 0 {
 					return ""
@@ -544,6 +633,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			lbl := strings.TrimSpace(sub(4))
 			lblIndent := wrapWidth(wrapExpandTabs(l[:idx[8]]))
 			isChat := strings.EqualFold(lbl, "Chat about this")
+			if optDigitCol < 0 && idx[4] >= 0 && !menuScrolledRowRe.MatchString(l) {
+				optDigitCol = wrapWidth(wrapExpandTabs(l[:idx[4]]))
+			}
 
 			// Verify strictly descending numbering against previously collected numbered row,
 			// allowing a gap ONLY directly above a trailing "Chat about this" row (when
@@ -657,7 +749,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		}
 		// Check if line is a continuation/description of an earlier numbered option.
 		if len(rows) > 0 {
-			optAbove := findNearestOptionAbove(lines, i, limit)
+			optAbove := findNearestOptionAbove(lines, i, limit, optDigitCol)
 			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside) {
 				pendingExtra = append([]string{trimmed}, pendingExtra...)
 				pendingExtraIndents = append([]int{lineLeadWidth(l)}, pendingExtraIndents...)
@@ -813,14 +905,14 @@ func firstNumberedRowNum(rows []rawPromptRow) int {
 	return 0
 }
 
-func findNearestOptionAbove(lines []string, from, floor int) int {
+func findNearestOptionAbove(lines []string, from, floor, baseDigitCol int) int {
 	lim := from - maxMenuContLines
 	if lim < floor {
 		lim = floor
 	}
 	for j := from - 1; j >= lim; j-- {
 		l := stripBoxBorders(lines[j])
-		if semOptLineRe.MatchString(l) {
+		if semOptLineRe.MatchString(l) && !isIndentedContNumberedLine(l, baseDigitCol) {
 			return j
 		}
 		if IsBlankLine(l) || IsRuleLine(l) || IsBoxTopLine(l) {
@@ -870,7 +962,8 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			break
 		}
 		clean := stripBoxBorders(l)
-		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean)) {
+		trimmedClean := strings.TrimSpace(clean)
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || menuKeyHintRe.MatchString(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
 			break
 		}
 		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
