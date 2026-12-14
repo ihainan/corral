@@ -424,6 +424,10 @@ function createMockApiHandler() {
     },
   ]
   let sessions = defaultSessions
+  let sessionsGen = 0
+  let servedSessionsGen = 0
+  let hostsGen = 0
+  let servedHostsGen = 0
   const sysSettings = {
     settings: [
       { key: 'recording_days', env: 'CORRAL_RECORDING_DAYS', group: 'storage', type: 'int', value: 30, default_value: 30, min: 1, max: 3650, source: 'default', locked: false },
@@ -643,11 +647,32 @@ function createMockApiHandler() {
       void readBody(req).then((raw) => {
         try {
           const body = JSON.parse(raw)
-          sessions = Array.isArray(body?.sessions) ? body.sessions : defaultSessions
+          if (Array.isArray(body?.sessions)) {
+            sessions = body.sessions
+          } else if (typeof body?.pane1Status === 'string') {
+            sessions = defaultSessions.map((s) =>
+              s.id !== 'sess-1'
+                ? s
+                : {
+                    ...s,
+                    meta: {
+                      ...s.meta,
+                      waiting: body.pane1Status === 'blocked' ? 1 : 0,
+                      workspaces: s.meta.workspaces.map((w) => ({
+                        ...w,
+                        agents: w.agents.map((a) => (a.pane_id === 'pane-1' ? { ...a, status: body.pane1Status, since: Date.now() } : a)),
+                      })),
+                    },
+                  },
+            )
+          } else {
+            sessions = defaultSessions
+          }
         } catch {
           sessions = defaultSessions
         }
-        sendJson(res, { ok: true, count: sessions.length })
+        sessionsGen++
+        sendJson(res, { ok: true, count: sessions.length, gen: sessionsGen })
       })
       return
     }
@@ -659,9 +684,13 @@ function createMockApiHandler() {
         } catch {
           hosts = defaultHosts
         }
-        sendJson(res, { ok: true, count: hosts.length })
+        hostsGen++
+        sendJson(res, { ok: true, count: hosts.length, gen: hostsGen })
       })
       return
+    }
+    if (p === '/api/_test/sync-state') {
+      return sendJson(res, { sessionsGen, servedSessionsGen, hostsGen, servedHostsGen })
     }
     if (p === '/api/_test/session-ops') {
       if (req.method === 'POST') {
@@ -707,10 +736,16 @@ function createMockApiHandler() {
       })
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
-    if (p === '/api/hosts') return sendJson(res, hosts)
+    if (p === '/api/hosts') {
+      servedHostsGen = hostsGen
+      return sendJson(res, hosts)
+    }
     if (p === '/api/hosts/1') return sendJson(res, hosts[0])
     if (p === '/api/shared') return sendJson(res, [])
-    if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, sessions)
+    if (p === '/api/sessions' && req.method === 'GET') {
+      servedSessionsGen = sessionsGen
+      return sendJson(res, sessions)
+    }
     if (p === '/api/sessions' && req.method === 'POST') {
       void readBody(req).then((raw) => {
         let body = {}
@@ -2153,6 +2188,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     await cdp('Page.enable')
     await cdp('Runtime.enable')
+    const cpuThrottle = Number(process.env.CORRAL_TEST_CPU_THROTTLE || '0')
+    if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {
+      await cdp('Emulation.setCPUThrottlingRate', { rate: cpuThrottle })
+    }
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })
     await waitFor(`typeof window.__measureToastStack === 'function'`, 'harness page ready', CHECK_TIMEOUT_MS)
 
@@ -2507,40 +2546,82 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       }
 
       const setLiveSessions = async (list) => {
-        await evalJson(`(async () => {
-          await fetch('/api/_test/set-sessions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessions: ${JSON.stringify(list)} }),
-          });
-        })()`)
+        const res = await fetch(`${appBaseUrl}/api/_test/set-sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessions: list }),
+        })
+        if (!res.ok) throw new Error(`setLiveSessions failed: ${res.status}`)
       }
 
       const setLiveHosts = async (list) => {
-        await evalJson(`(async () => {
-          await fetch('/api/_test/set-hosts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: ${JSON.stringify(list)} }),
-          });
-        })()`)
+        const res = await fetch(`${appBaseUrl}/api/_test/set-hosts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hosts: list }),
+        })
+        if (!res.ok) throw new Error(`setLiveHosts failed: ${res.status}`)
       }
 
       const setSessionOps = async (payload) => {
-        await evalJson(`(async () => {
-          await fetch('/api/_test/session-ops', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(${JSON.stringify(payload)}),
-          });
-        })()`)
+        const res = await fetch(`${appBaseUrl}/api/_test/session-ops`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        if (!res.ok) throw new Error(`setSessionOps failed: ${res.status}`)
       }
 
-      const getSessionOps = async () =>
-        evalJson(`(async () => (await fetch('/api/_test/session-ops')).json())()`)
+      const getSessionOps = async () => {
+        const res = await fetch(`${appBaseUrl}/api/_test/session-ops`)
+        if (!res.ok) throw new Error(`getSessionOps failed: ${res.status}`)
+        return res.json()
+      }
+
+      const getSyncState = async () => {
+        const res = await fetch(`${appBaseUrl}/api/_test/sync-state`)
+        if (!res.ok) throw new Error(`getSyncState failed: ${res.status}`)
+        return res.json()
+      }
 
       const triggerSessionsRefresh = async () => {
-        await evalJson(`document.dispatchEvent(new Event('visibilitychange'))`)
+        const deadline = Date.now() + CHECK_TIMEOUT_MS
+        while (Date.now() < deadline) {
+          await evalJson(`document.dispatchEvent(new Event('visibilitychange'))`)
+          const st = await getSyncState()
+          if (st.servedSessionsGen >= st.sessionsGen) {
+            await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+            return
+          }
+          await new Promise((r) => setTimeout(r, 80))
+        }
+        throw new Error('Timed out waiting for /api/sessions refresh to serve latest sessionsGen')
+      }
+
+      const waitHostsSynced = async () => {
+        const deadline = Date.now() + CHECK_TIMEOUT_MS
+        while (Date.now() < deadline) {
+          const st = await getSyncState()
+          if (st.servedHostsGen >= st.hostsGen) {
+            await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+            return
+          }
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        throw new Error('Timed out waiting for /api/hosts to serve latest hostsGen')
+      }
+
+      const focusAndWait = async (id, label) => {
+        await evalJson(`document.getElementById(${JSON.stringify(id)})?.focus()`)
+        await waitFor(`document.activeElement?.id === ${JSON.stringify(id)}`, label)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        // Re-assert focus in case a post-mount focus trap effect moved it on the first frame.
+        const stillFocused = await evalJson(`document.activeElement?.id === ${JSON.stringify(id)}`)
+        if (!stillFocused) {
+          await evalJson(`document.getElementById(${JSON.stringify(id)})?.focus()`)
+          await waitFor(`document.activeElement?.id === ${JSON.stringify(id)}`, `${label} (refocus)`)
+          await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        }
       }
 
       try {
@@ -2570,10 +2651,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
         await setLiveSessions([sBeta, sAlpha, sAlpine, sWork])
         await triggerSessionsRefresh()
-        await new Promise((r) => setTimeout(r, 120))
         // Open NewAgentDialog via NEW_AGENT event
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live: NewAgentDialog ListboxSelect mounted')
+        await waitFor(
+          `(document.getElementById('new-agent-session-select')?.textContent || '').includes('beta')`,
+          'mux live: NewAgentDialog ListboxSelect mounted with beta',
+        )
+        await waitHostsSynced()
 
         // Finding 7 (desktop): aria-haspopup must be "listbox"
         assert.equal(
@@ -2583,7 +2667,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         )
 
         // Finding 8: Closed Home / End jump to last / first option
-        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await focusAndWait('new-agent-session-select', 'mux live F8: trigger focused')
         await pressKey('End', 'End', 35)
         await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('workstation')`, 'mux live F8: closed End selects last option')
         await pressKey('Home', 'Home', 36)
@@ -2592,7 +2676,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Finding 2: Closed rapid multi-char prefix "al" selects "alpha" once (never jumps to "alpine")
         await pressKey('a', 'KeyA', 65, 'a')
         await pressKey('l', 'KeyL', 76, 'l')
-        await new Promise((r) => setTimeout(r, 60))
+        await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('alpha')`, 'mux live F2: closed "al" selects alpha')
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
         const afterAl = await evalJson(`document.getElementById('new-agent-session-select')?.textContent || ''`)
         assert.ok(afterAl.includes('alpha') && !afterAl.includes('alpine'), `[mux live F2] closed "al" must stay on alpha, not jump to alpine (got "${afterAl}")`)
 
@@ -2688,8 +2773,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Finding 1: Open [sBeta, sAlpha, sAlpine], highlight sAlpha (index 1), remove sBeta -> Enter confirms sAlpha (NOT sAlpine!)
         await setLiveSessions([sBeta, sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await new Promise((r) => setTimeout(r, 120))
-        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await focusAndWait('new-agent-session-select', 'mux live F1: trigger focused')
         await pressKey('Home', 'Home', 36)
         await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('beta')`, 'mux live F1: selected beta')
         await pressKey('ArrowDown', 'ArrowDown', 40)
@@ -2724,15 +2808,23 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Round 3 Item 2: Opening RemoteDirPickerDialog and refreshing sessions down to 1 must NOT steal focus from the directory picker
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2: session picker restored with 2 sessions')
-        await evalJson(`document.querySelector('.new-agent-dir-browse').click()`)
-        await waitFor(`Boolean(document.querySelector('.dir-picker-dialog')) && document.querySelectorAll('.dir-picker-row').length >= 1`, 'mux live R3-2: RemoteDirPickerDialog opened with entries')
-        await new Promise((r) => setTimeout(r, 50))
+        await waitFor(
+          `Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.querySelector('.new-agent-dir-browse:not(:disabled)'))`,
+          'mux live R3-2: session picker restored with 2 sessions and Browse enabled',
+        )
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        await evalJson(`document.querySelector('.new-agent-dir-browse:not(:disabled)').click()`)
+        await waitFor(`Boolean(document.querySelector('.dir-picker-dialog'))`, 'mux live R3-2: RemoteDirPickerDialog mounted')
+        await waitFor(
+          `Boolean(document.querySelector('.dir-picker-list:not(.is-loading)')) && document.querySelectorAll('.dir-picker-row').length >= 1 && Boolean(document.querySelector('.dir-picker-dialog')?.contains(document.activeElement))`,
+          'mux live R3-2: RemoteDirPickerDialog opened with entries and focus',
+        )
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
         // Drop sAlpha so only sAlpine (currently selected) remains -> NewAgentDialog replaces ListboxSelect with static label in background
         await setLiveSessions([sAlpine])
         await triggerSessionsRefresh()
         await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2: background session picker collapsed to static label')
-        await new Promise((r) => setTimeout(r, 80))
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
         const dirPickerAfterRefresh = await evalJson(`(() => {
           const dp = document.querySelector('.dir-picker-dialog');
           const ae = document.activeElement;
@@ -2756,11 +2848,14 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
         await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2b: session picker restored')
-        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await focusAndWait('new-agent-session-select', 'mux live R3-2b: session picker focused')
         await setLiveSessions([sAlpine])
         await triggerSessionsRefresh()
         await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2b: collapsed to static while picker focused')
-        await new Promise((r) => setTimeout(r, 50))
+        await waitFor(
+          `document.activeElement === document.querySelector('.new-agent-session-static')`,
+          'mux live R3-2b: focus recovered to static label',
+        )
         const recoveredToStatic = await evalJson(`(() => {
           const st = document.querySelector('.new-agent-session-static');
           return Boolean(st && document.activeElement === st);
@@ -2774,7 +2869,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setViewport(510, 700, false)
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await new Promise((r) => setTimeout(r, 120))
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
         await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'dialog'`, 'mux live R3-5: 510px closed reports dialog')
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
@@ -2818,7 +2912,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setViewport(390, 700, true)
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await new Promise((r) => setTimeout(r, 150))
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
         await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live F7 touch: dialog opened on 390x700')
         assert.equal(
@@ -4673,6 +4766,58 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
       // R9-1: "My messages" panel (390x844 phone sheet, 820x1180 tablet overlay, 1440x900 desktop overlay)
       // in light and dark mode, plus "Search the conversation" panel parity.
+      // Keep pane-1 idle during R9-1 overlay checks so InlineReply's 3.5s empty-screen
+      // fallback timer never expands the dock mid-search on short viewports.
+      await fetch(`${appBaseUrl}/api/_test/set-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pane1Status: 'idle' }),
+      })
+      const waitConvoGeometryStable = async (requirePanel, requireTarget) =>
+        evalJson(`(async () => {
+          const snap = () => {
+            const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+            const sc = document.querySelector('.convo-scroll');
+            const target = document.querySelector('.convo-found');
+            if (!sc) return null;
+            if (${requirePanel ? 'true' : 'false'} && !panel) return null;
+            if (${requireTarget ? 'true' : 'false'} && !target) return null;
+            const pr = panel ? panel.getBoundingClientRect() : null;
+            const sr = sc.getBoundingClientRect();
+            const tr = target ? target.getBoundingClientRect() : null;
+            return {
+              panelBottom: pr ? Math.round(pr.bottom) : null,
+              scrollTopEdge: Math.round(sr.top),
+              scrollBottom: Math.round(sr.bottom),
+              scrollTop: Math.round(sc.scrollTop),
+              padTop: sc.style.paddingTop,
+              padBottom: sc.style.paddingBottom,
+              targetTop: tr ? Math.round(tr.top) : null,
+              targetBottom: tr ? Math.round(tr.bottom) : null,
+            };
+          };
+          const same = (a, b) =>
+            a &&
+            b &&
+            a.panelBottom === b.panelBottom &&
+            a.scrollTopEdge === b.scrollTopEdge &&
+            a.scrollBottom === b.scrollBottom &&
+            a.scrollTop === b.scrollTop &&
+            a.padTop === b.padTop &&
+            a.padBottom === b.padBottom &&
+            a.targetTop === b.targetTop &&
+            a.targetBottom === b.targetBottom;
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+          const deadline = performance.now() + 5000;
+          let prev = null;
+          while (performance.now() < deadline) {
+            await nextFrame();
+            const cur = snap();
+            if (same(prev, cur)) return cur;
+            prev = cur;
+          }
+          return prev;
+        })()`)
       const setViewportAndTheme = async (w, h, touch, theme) => {
         await evalJson(`(async () => {
           await fetch('/api/_test/set-role', {
@@ -4917,6 +5062,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // R9-1e (Round 3 Item 3b): On a short window (1440x540), Enter / ArrowDown / Next inside the search box
       // keep the panel open AND scroll the highlighted target into the visible area BELOW the panel.
       await setViewportAndTheme(1440, 540, false, 'dark')
+      await navigateLiveApp('/agents?s=sess-1&pane=pane-1')
+      await waitFor(
+        `document.querySelector('.convo-bar-more') && document.querySelectorAll('.convo-user').length >= 1`,
+        'R9-1e convo ready at 1440x540',
+      )
+      await waitConvoGeometryStable(false, false)
       await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1e short-window search')
       await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, 'R9-1e search panel open')
       await evalJson(`(() => {
@@ -4926,17 +5077,23 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`)
       await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 2`, 'R9-1e search hits rendered')
+      await waitConvoGeometryStable(true, false)
       // Step with Enter, ArrowDown, and Next button (keeps panel open) to reach the later hit (turn 8)
       await evalJson(`(() => {
         const input = document.querySelector('.convo-overlay-panel .convo-search-input');
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       })()`)
       await waitFor(`Boolean(document.querySelector('.convo-found'))`, 'R9-1e Enter highlighted first hit')
+      await waitConvoGeometryStable(true, true)
       await evalJson(`(() => {
         const input = document.querySelector('.convo-overlay-panel .convo-search-input');
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       })()`)
-      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await waitFor(
+        `document.querySelectorAll('.convo-overlay-panel .convo-search-hit')[1]?.getAttribute('aria-current') === 'true'`,
+        'R9-1e ArrowDown moved to hit 1',
+      )
+      await waitConvoGeometryStable(true, true)
       await evalJson(`(() => {
         const navs = document.querySelectorAll('.convo-overlay-panel .convo-search-nav');
         navs[1]?.click();
@@ -4945,6 +5102,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         `/Export the best checkpoint/.test(document.querySelector('.convo-found')?.textContent || '')`,
         'R9-1e Next highlighted later checkpoint hit (turn 8)',
       )
+      await waitConvoGeometryStable(true, true)
       const shortStepMetrics = await evalJson(`(() => {
         const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
         const sc = document.querySelector('.convo-scroll');
@@ -4985,11 +5143,17 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`)
       await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1f Hainanese hit rendered')
-      const assertFirstMsgVisibleBelowOverlay = async (triggerLabel) => {
+      await waitConvoGeometryStable(true, false)
+      const assertFirstMsgVisibleBelowOverlay = async (triggerLabel, expectedHitIdx, expectAssistant) => {
         await waitFor(
-          `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`,
-          `R9-1f (${triggerLabel}) highlighted first message`,
+          `document.querySelectorAll('.convo-overlay-panel .convo-search-hit')[${expectedHitIdx}]?.getAttribute('aria-current') === 'true'`,
+          `R9-1f (${triggerLabel}) active hit index ${expectedHitIdx}`,
         )
+        const targetCond = expectAssistant
+          ? `/Understood\\. Working on:.*Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`
+          : `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '') && !/Understood\\. Working on:/.test(document.querySelector('.convo-found')?.textContent || '')`
+        await waitFor(targetCond, `R9-1f (${triggerLabel}) highlighted expected Hainanese message`)
+        await waitConvoGeometryStable(true, true)
         const m = await evalJson(`(() => {
           const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
           const sc = document.querySelector('.convo-scroll');
@@ -5016,27 +5180,24 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           `[R9-1f ${triggerLabel}] first message must sit below overlay panel in visible area (${JSON.stringify(m)})`,
         )
       }
-      // 1) Enter
+      // 1) Enter -> hit 0 (very first user message)
       await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`)
-      await assertFirstMsgVisibleBelowOverlay('Enter')
-      // 2) ArrowDown / ArrowUp
+      await assertFirstMsgVisibleBelowOverlay('Enter', 0, false)
+      // 2) ArrowDown -> hit 1 (assistant reply), ArrowUp -> hit 0 (first user message)
       await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`)
-      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
-      await assertFirstMsgVisibleBelowOverlay('ArrowDown')
+      await assertFirstMsgVisibleBelowOverlay('ArrowDown', 1, true)
       await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))`)
-      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
-      await assertFirstMsgVisibleBelowOverlay('ArrowUp')
-      // 3) Prev / Next buttons
+      await assertFirstMsgVisibleBelowOverlay('ArrowUp', 0, false)
+      // 3) Prev -> wraps to hit 1, Next -> wraps back to hit 0
       await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[0].click()`)
-      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
-      await assertFirstMsgVisibleBelowOverlay('Prev button')
+      await assertFirstMsgVisibleBelowOverlay('Prev button', 1, true)
       await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[1].click()`)
-      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
-      await assertFirstMsgVisibleBelowOverlay('Next button')
+      await assertFirstMsgVisibleBelowOverlay('Next button', 0, false)
       // 4) Click result closes panel, removes scroll top padding, and keeps first message visible
       await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-hit').click()`)
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1f click hit closes panel')
       await waitFor(`/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`, 'R9-1f click hit highlights first message')
+      await waitConvoGeometryStable(false, true)
       const clickFirstMetrics = await evalJson(`(() => {
         const sc = document.querySelector('.convo-scroll');
         const target = document.querySelector('.convo-found');
@@ -5177,7 +5338,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // when .convo-scroll is positioned near the bottom (un-stuck) must compensate scrollTop from
       // pre-mutation scrollTop — never double-subtract after browser clamping.
       await setViewportAndTheme(1440, 540, false, 'light')
-      await waitFor(`Boolean(document.querySelector('.convo-scroll'))`, 'R9-1h convo-scroll ready at 1440x540')
+      await navigateLiveApp('/agents?s=sess-1&pane=pane-1')
+      await waitFor(
+        `document.querySelector('.convo-bar-more') && document.querySelectorAll('.convo-user').length >= 1`,
+        'R9-1h convo-scroll ready at 1440x540',
+      )
+      await waitConvoGeometryStable(false, false)
       const beforeNearBottom = await evalJson(`(async () => {
         const sc = document.querySelector('.convo-scroll');
         const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
@@ -5360,6 +5526,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1i closed phone search sheet')
+      // Restore default sessions after R9-1 overlay checks.
+      await fetch(`${appBaseUrl}/api/_test/set-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
 
       // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
       await setViewportAndTheme(1024, 768, false, 'light')

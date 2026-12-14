@@ -760,6 +760,10 @@ async function runBrowserTests(bin) {
 
     await cdp('Page.enable')
     await cdp('Runtime.enable')
+    const cpuThrottle = Number(process.env.CORRAL_TEST_CPU_THROTTLE || '0')
+    if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {
+      await cdp('Emulation.setCPUThrottlingRate', { rate: cpuThrottle })
+    }
     await cdp('Page.addScriptToEvaluateOnNewDocument', {
       source: `
         window.__longTasks = [];
@@ -905,7 +909,13 @@ async function runBrowserTests(bin) {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         await new Promise(r => setTimeout(r, 25));
       }
-      await new Promise(r => setTimeout(r, 300));
+      const filterDeadline = performance.now() + 5000;
+      while (performance.now() < filterDeadline) {
+        const curSize = document.querySelector('.files-dialog .files-row')?.getAttribute('aria-setsize');
+        if (curSize && curSize !== '5000') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const tasks = window.__longTasks.slice(before);
       const firstRow = document.querySelector('.files-dialog .files-row');
       return {
@@ -919,35 +929,52 @@ async function runBrowserTests(bin) {
     stage('Test A: H1 300KB TS Worker highlight')
     // H1: Open 300 KB TypeScript file and verify virtualised Web Worker highlighting & non-blocking main thread
     const h1 = await evalJson(`(async () => {
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const input = document.querySelector('.files-filter-box input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       setter.call(input, '000-big-300kb.ts');
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      await new Promise(r => setTimeout(r, 250));
-      const btn = document.querySelector('.files-dialog .files-entry');
+      const filterDeadline = performance.now() + 8000;
+      let btn = null;
+      while (performance.now() < filterDeadline) {
+        btn = document.querySelector('.files-dialog [data-name="000-big-300kb.ts"] .files-entry');
+        if (btn) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      if (!btn) return { missingEntry: true };
       const before = window.__longTasks.length;
       btn.click();
-      const deadline = performance.now() + 8000;
-      let lastSpans = 0, stableSince = 0;
+      const deadline = performance.now() + 12000;
+      let highlightState = null;
       while (performance.now() < deadline) {
-        const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
-        if (spans > 0) {
-          if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
-          else if (performance.now() - stableSince >= 300) break;
+        const pre = document.querySelector('.text-preview-text');
+        const st = pre?.getAttribute('data-highlight-state');
+        if (st && st !== 'pending') {
+          highlightState = st;
+          break;
         }
         await new Promise(r => setTimeout(r, 25));
       }
+      await waitFrames();
       const tasks = window.__longTasks.slice(before);
       const box = document.querySelector('.text-preview');
       const topSpans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      const beforeFirstNum = (document.querySelector('.text-preview-nums')?.textContent || '').trim().split('\\n')[0];
       box.scrollTop = 30000;
       box.dispatchEvent(new Event('scroll'));
-      await new Promise(r => setTimeout(r, 120));
+      const scrollDeadline = performance.now() + 5000;
+      while (performance.now() < scrollDeadline) {
+        const curFirstNum = (document.querySelector('.text-preview-nums')?.textContent || '').trim().split('\\n')[0];
+        if (curFirstNum && curFirstNum !== beforeFirstNum) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await waitFrames();
       const deepSpans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
       const previewBg = getComputedStyle(box).backgroundColor;
       const headBg = getComputedStyle(document.querySelector('.text-preview-dialog .dlg-head')).backgroundColor;
       const dlgBg = getComputedStyle(document.querySelector('.text-preview-dialog')).backgroundColor;
       return {
+        highlightState,
         spans: topSpans,
         deepSpans,
         maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0),
@@ -956,6 +983,7 @@ async function runBrowserTests(bin) {
         dlgBg,
       };
     })()`)
+    assert.equal(h1.highlightState, 'ready', `H1: 300 KB TS highlight must reach ready state (got ${JSON.stringify(h1)})`)
     assert.ok(h1.spans > 200 && h1.spans < 5000, `H1: 300 KB TS visible chunk must be highlighted and bounded (got ${h1.spans} spans)`)
     assert.ok(h1.deepSpans > 200, `H1: scrolling down 300 KB TS must highlight deeper chunks (got ${h1.deepSpans} spans)`)
     assert.ok(h1.maxLongTask < 500, `H1: 300 KB highlighting must not block main thread (got ${h1.maxLongTask}ms)`)
@@ -970,33 +998,51 @@ async function runBrowserTests(bin) {
     stage('Test A: #2 300KB single-line JS desktop')
     // #2: 300 KB single-line minified JS (desktop unwrapped) -> horizontal token windowing, < 100ms long task
     const r2SingleDesktop = await evalJson(`(async () => {
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const input = document.querySelector('.files-filter-box input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       setter.call(input, '001-minified-300kb.js');
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      await new Promise(r => setTimeout(r, 250));
+      const filterDeadline = performance.now() + 8000;
+      let btn = null;
+      while (performance.now() < filterDeadline) {
+        btn = document.querySelector('.files-dialog [data-name="001-minified-300kb.js"] .files-entry');
+        if (btn) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      if (!btn) return { missingEntry: true };
       const before = window.__longTasks.length;
-      document.querySelector('.files-dialog .files-entry').click();
-      const deadline = performance.now() + 8000;
-      let lastSpans = 0, stableSince = 0;
+      btn.click();
+      const deadline = performance.now() + 12000;
+      let highlightState = null;
       while (performance.now() < deadline) {
-        const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
-        if (spans > 0) {
-          if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
-          else if (performance.now() - stableSince >= 300) break;
+        const pre = document.querySelector('.text-preview-text');
+        const st = pre?.getAttribute('data-highlight-state');
+        if (st && st !== 'pending') {
+          highlightState = st;
+          break;
         }
         await new Promise(r => setTimeout(r, 25));
       }
+      await waitFrames();
       const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
       const box = document.querySelector('.text-preview');
       box.scrollLeft = 40000;
       box.dispatchEvent(new Event('scroll'));
-      await new Promise(r => setTimeout(r, 120));
+      const scrollDeadline = performance.now() + 5000;
+      while (performance.now() < scrollDeadline) {
+        const firstChild = document.querySelector('.text-preview-chunk')?.firstElementChild;
+        if (firstChild && firstChild.classList.contains('text-preview-hspacer')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await waitFrames();
       const spansAfterScroll = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
       const tasks = window.__longTasks.slice(before);
       document.querySelector('.text-preview-dialog .dlg-close').click();
-      return { spans, spansAfterScroll, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+      return { highlightState, spans, spansAfterScroll, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
     })()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, '#2 desktop preview closed')
+    assert.equal(r2SingleDesktop.highlightState, 'ready', `#2: 300 KB single-line JS highlight must reach ready state (got ${JSON.stringify(r2SingleDesktop)})`)
     assert.ok(r2SingleDesktop.spans > 50 && r2SingleDesktop.spans < 5000, `#2: 300 KB single-line JS must window highlighted spans (got ${r2SingleDesktop.spans})`)
     assert.ok(r2SingleDesktop.spansAfterScroll > 50 && r2SingleDesktop.spansAfterScroll < 5000, `#2: scrolling horizontally must keep bounded highlights (got ${r2SingleDesktop.spansAfterScroll})`)
     assert.ok(r2SingleDesktop.maxLongTask < 100, `#2: 300 KB single-line JS max long task must be < 100ms (got ${r2SingleDesktop.maxLongTask}ms)`)
@@ -1012,24 +1058,40 @@ async function runBrowserTests(bin) {
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('.files-dialog .files-row')`, '#6 fresh page for worker failure test')
     const r6Fail = await evalJson(`(async () => {
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const input = document.querySelector('.files-filter-box input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       setter.call(input, '002-worker-fail.ts');
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      await new Promise(r => setTimeout(r, 250));
-      const before = window.__longTasks.length;
-      document.querySelector('.files-dialog .files-entry').click();
-      const deadline = performance.now() + 5000;
-      while (performance.now() < deadline) {
-        if (document.querySelector('.text-preview-text')) break;
+      const filterDeadline = performance.now() + 8000;
+      let btn = null;
+      while (performance.now() < filterDeadline) {
+        btn = document.querySelector('.files-dialog [data-name="002-worker-fail.ts"] .files-entry');
+        if (btn) break;
         await new Promise(r => setTimeout(r, 25));
       }
-      await new Promise(r => setTimeout(r, 500));
+      if (!btn) return { missingEntry: true };
+      const before = window.__longTasks.length;
+      btn.click();
+      const deadline = performance.now() + 8000;
+      let highlightState = null;
+      while (performance.now() < deadline) {
+        const pre = document.querySelector('.text-preview-text');
+        const st = pre?.getAttribute('data-highlight-state');
+        if (st && st !== 'pending') {
+          highlightState = st;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await waitFrames();
       const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
       const tasks = window.__longTasks.slice(before);
       document.querySelector('.text-preview-dialog .dlg-close').click();
-      return { spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+      return { highlightState, spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
     })()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, '#6 fail preview closed')
+    assert.equal(r6Fail.highlightState, 'failed', `#6: failed Worker highlight must report failed state (got ${JSON.stringify(r6Fail)})`)
     assert.equal(r6Fail.spans, 0, '#6: large file must stay plain text (no main-thread fallback) when Worker fails to load')
     assert.ok(r6Fail.maxLongTask < 100, `#6: failed Worker load must not freeze main thread (got ${r6Fail.maxLongTask}ms)`)
 
@@ -1040,17 +1102,26 @@ async function runBrowserTests(bin) {
     })
     await new Promise((r) => setTimeout(r, 1700)) // wait past 1500ms initial backoff
     const r6Recover = await evalJson(`(async () => {
-      document.querySelector('.files-dialog .files-entry').click();
-      const deadline = performance.now() + 8000;
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.querySelector('.files-dialog [data-name="002-worker-fail.ts"] .files-entry').click();
+      const deadline = performance.now() + 12000;
+      let highlightState = null;
       while (performance.now() < deadline) {
-        const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
-        if (spans > 200) break;
-        await new Promise(r => setTimeout(r, 30));
+        const pre = document.querySelector('.text-preview-text');
+        const st = pre?.getAttribute('data-highlight-state');
+        if (st && st !== 'pending') {
+          highlightState = st;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 25));
       }
+      await waitFrames();
       const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
       document.querySelector('.text-preview-dialog .dlg-close')?.click();
-      return { spans };
+      return { highlightState, spans };
     })()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, '#6 recover preview closed')
+    assert.equal(r6Recover.highlightState, 'ready', `#6: recovered Worker highlight must reach ready state (got ${JSON.stringify(r6Recover)})`)
     assert.ok(r6Recover.spans > 200, `#6: Worker must recover after backoff and highlight the previously failed file (got ${r6Recover.spans} spans)`)
 
     // ------------------------------------------------------------------------
@@ -1437,12 +1508,19 @@ async function runBrowserTests(bin) {
       // Scroll halfway down and confirm deep lines (> 10000) mount smoothly!
       box.scrollTop = Math.floor(box.scrollHeight / 2);
       box.dispatchEvent(new Event('scroll'));
-      await new Promise(r => setTimeout(r, 150));
+      const deepDeadline = performance.now() + 5000;
+      while (performance.now() < deepDeadline) {
+        const firstNum = Number(dlg.querySelector('.text-preview-wnum')?.textContent);
+        if (Number.isFinite(firstNum) && firstNum > 100) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const nums = [...dlg.querySelectorAll('.text-preview-wnum')].map(el => Number(el.textContent));
       const maxNum = nums.reduce((m, n) => Math.max(m, Number.isFinite(n) ? n : 0), 0);
       dlg.querySelector('.dlg-close')?.click();
       return { domNodes, wlines, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0), maxNum };
     })()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, '#1 phone log preview closed')
     assert.ok(r1PhoneLog.domNodes < 3000, `#1: 85k-line log on phone must virtualise DOM (got ${r1PhoneLog.domNodes} nodes)`)
     assert.ok(r1PhoneLog.wlines > 20 && r1PhoneLog.wlines < 500, `#1: 85k-line log must mount bounded wrapped lines (got ${r1PhoneLog.wlines})`)
     assert.ok(r1PhoneLog.maxLongTask < 100, `#1: 85k-line log on phone max long task must be < 100ms (got ${r1PhoneLog.maxLongTask}ms)`)
@@ -1450,24 +1528,29 @@ async function runBrowserTests(bin) {
 
     // #2 (phone wrap ON): 300 KB single-line minified JS splits into 2000-char virtual segments, < 100ms long task!
     const r2SinglePhone = await evalJson(`(async () => {
+      const waitFrames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const before = window.__longTasks.length;
       document.querySelector('[data-name="minified-300kb.js"] .files-entry').click();
-      const deadline = performance.now() + 8000;
-      let lastSpans = 0, stableSince = 0;
+      const deadline = performance.now() + 12000;
+      let highlightState = null;
       while (performance.now() < deadline) {
-        const spans = document.querySelectorAll('.text-preview-wtext span[class*="hljs"]').length;
-        if (spans > 0) {
-          if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
-          else if (performance.now() - stableSince >= 300) break;
+        const chunk = document.querySelector('.text-preview-wchunk');
+        const st = chunk?.getAttribute('data-highlight-state');
+        if (st && st !== 'pending') {
+          highlightState = st;
+          break;
         }
         await new Promise(r => setTimeout(r, 25));
       }
+      await waitFrames();
       const wlines = document.querySelectorAll('.text-preview-wline').length;
       const spans = document.querySelectorAll('.text-preview-wtext span[class*="hljs"]').length;
       const tasks = window.__longTasks.slice(before);
       document.querySelector('.text-preview-dialog .dlg-close')?.click();
-      return { wlines, spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+      return { highlightState, wlines, spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
     })()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, '#2 phone wrap preview closed')
+    assert.equal(r2SinglePhone.highlightState, 'ready', `#2 phone wrap: highlight must reach ready state (got ${JSON.stringify(r2SinglePhone)})`)
     assert.ok(r2SinglePhone.wlines > 0 && r2SinglePhone.wlines < 50, `#2 phone wrap: single-line 300 KB JS must mount bounded segments (got ${r2SinglePhone.wlines})`)
     assert.ok(r2SinglePhone.spans > 50 && r2SinglePhone.spans < 5000, `#2 phone wrap: single-line 300 KB JS must highlight bounded spans (got ${r2SinglePhone.spans})`)
     assert.ok(r2SinglePhone.maxLongTask < 100, `#2 phone wrap: max long task must be < 100ms (got ${r2SinglePhone.maxLongTask}ms)`)
