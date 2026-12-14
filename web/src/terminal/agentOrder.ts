@@ -1,5 +1,6 @@
 import type { MenuItem } from '../components/ui'
 import type { I18nKey } from '../i18n'
+import type { MuxKind } from './sessionName'
 
 // The agents page's list: its rows, their groups and their order (plain,
 // for the list, the switcher and Alt+Up/Down alike; tested on its own).
@@ -30,7 +31,7 @@ export interface ConvoListRow {
   where: string // its workspace or session (its host too, where there are several)
   now?: string // what it is about now, where known: waits to be allowed, the step under way, how its answer begins
   program?: string // the program in it, for its icon
-  mux?: 'tmux' // subtle badge distinguishing tmux pane rows from herdr rows
+  mux?: MuxKind // multiplexer type for session badge and group icons
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
   // Real-time status distinct from frozen placeAs.status so approval alerts
   // ("blocked") always surface immediately in the uncollapsible attention group.
@@ -61,9 +62,11 @@ export interface ConvoListRow {
   placeAs?: { status: ConvoListRow['status']; since?: number; cmds?: RowCmds } // (the one shown: where it is placed meanwhile, see asHeld)
   pinned?: number // pinned at the top: its place among the pinned (the order they were pinned)
   projectKey?: string // normalized working directory path (for "Group by project")
-  sessionGroup?: string // host + session label (for "Group by session")
   hostId?: number // Corral host ID for host-filter chips
   hostName?: string // display host name for host-filter chips
+  sessionGroup?: string // host + session display label (for "Group by session")
+  sessionGroupKey?: string // canonical session identity key (prevents merging distinct sessions with identical labels)
+  sessionGroupLegacy?: string // legacy pre-muxicon display label ("host · sessionWhich") for fold-state migration
   parentKey?: string // agentKey of confirmed herdr parent within the same server
   lineageSource?: string
   waitKind?: string // when liveStatus === 'blocked', classified wait kind matching askTextData.json
@@ -228,10 +231,13 @@ export function visibleChildTasks(r: ConvoListRow, query: string, collapsed: boo
 
 export interface AgentGroup {
   id: string
+  /** Legacy display-text group IDs that map to this canonical group ID (for migrating persisted fold state). */
+  legacyIds?: string[]
   label?: string
   labelKey?: I18nKey
   sub?: string
   kind: 'pinned' | 'todo' | 'working' | 'idle' | 'other' | 'project' | 'session'
+  mux?: MuxKind
   rows: ConvoListRow[]
   /** Count shown in the group header: own-status members for todo/working, top-level rows for other groups. */
   headerCount: number
@@ -1318,7 +1324,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
   // stay nested under their parent (and remain visible even if the bucket/parent is collapsed).
   const isProject = groupMode === 'project'
   const bucketKeyOf = (r: ConvoListRow) => {
-    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroup ?? '')
+    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroupKey || r.sessionGroup || '')
     return rawKey || '__other__'
   }
   const remByKey = new Map<string, ConvoListRow>()
@@ -1365,7 +1371,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
   const buckets = new Map<string, { label?: string; labelKey?: I18nKey; sub?: string; rows: ConvoListRow[]; isFallback: boolean }>()
 
   for (const r of nonBlocked) {
-    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroup ?? '')
+    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroupKey || r.sessionGroup || '')
     const isFallback = !rawKey
     const mapKey = isFallback ? '__other__' : rawKey
     let b = buckets.get(mapKey)
@@ -1374,7 +1380,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         ? { labelKey: 'convo.group.other', rows: [], isFallback: true }
         : isProject
           ? { label: labels?.get(rawKey) ?? rawKey, sub: rawKey === '~' ? undefined : rawKey, rows: [], isFallback: false }
-          : { label: rawKey, rows: [], isFallback: false }
+          : { label: r.sessionGroup || rawKey, rows: [], isFallback: false }
       buckets.set(mapKey, b)
     }
     b.rows.push(r)
@@ -1393,17 +1399,35 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     }
     const kind = (b.isFallback ? 'other' : isProject ? 'project' : 'session') as AgentGroup['kind']
     const counts = groupCounts(sorted, liveParentKeys)
+    const groupId = (isProject ? 'proj:' : 'sess:') + k
+    let legacyIds: string[] | undefined
+    if (kind === 'session') {
+      const legacySet = new Set<string>()
+      for (const r of b.rows) {
+        if (r.sessionGroup) {
+          const lid = 'sess:' + r.sessionGroup
+          if (lid !== groupId) legacySet.add(lid)
+        }
+        if (r.sessionGroupLegacy) {
+          const lid = 'sess:' + r.sessionGroupLegacy
+          if (lid !== groupId) legacySet.add(lid)
+        }
+      }
+      if (legacySet.size) legacyIds = [...legacySet]
+    }
     return {
       k,
       idx,
       maxSince,
       bestRank,
       group: {
-        id: (isProject ? 'proj:' : 'sess:') + k,
+        id: groupId,
+        ...(legacyIds ? { legacyIds } : {}),
         label: b.label,
         labelKey: b.labelKey,
         sub: b.sub,
         kind,
+        mux: kind === 'session' ? sorted.find((r) => r.mux)?.mux : undefined,
         rows: sorted,
         headerCount: groupHeaderCount({ kind, rows: sorted }, liveParentKeys),
         collapsible: true,
@@ -1429,6 +1453,49 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
   for (const e of entries) out.push(e.group)
   return out
+}
+
+// Migrates saved group IDs (e.g. legacy display-text `sess:<label>` entries
+// persisted before canonical `sess:<sessionGroupKey>` IDs were introduced) to
+// the matching current group IDs while preserving unmatched IDs (such as
+// offline hosts or project groups).
+export function migrateLegacyGroupIds(
+  saved: readonly string[],
+  groups: readonly Pick<AgentGroup, 'id' | 'legacyIds'>[],
+): { next: string[]; changed: boolean } {
+  if (!saved.length || !groups.length) return { next: [...saved], changed: false }
+  const legacyToNew = new Map<string, string[]>()
+  for (const g of groups) {
+    if (!g.legacyIds?.length) continue
+    for (const lid of g.legacyIds) {
+      let targets = legacyToNew.get(lid)
+      if (!targets) {
+        targets = []
+        legacyToNew.set(lid, targets)
+      }
+      if (!targets.includes(g.id)) targets.push(g.id)
+    }
+  }
+  if (!legacyToNew.size) return { next: [...saved], changed: false }
+  let changed = false
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  for (const id of saved) {
+    const mapped = legacyToNew.get(id)
+    if (mapped) {
+      changed = true
+      for (const nextId of mapped) pushUnique(nextId)
+    } else {
+      pushUnique(id)
+    }
+  }
+  return { next: out, changed }
 }
 
 export type NavEntry =

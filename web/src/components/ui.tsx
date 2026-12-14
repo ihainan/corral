@@ -121,7 +121,7 @@ export function restoreFocus(
 // Open layers, innermost last. Only the top one reacts to Tab and Escape, so a
 // dialog opened over a sheet does not fight it for focus.
 const layers: object[] = []
-function useLayer() {
+export function useLayer() {
   const id = useRef({}).current
   useEffect(() => {
     layers.push(id)

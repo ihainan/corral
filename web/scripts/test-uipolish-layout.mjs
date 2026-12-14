@@ -18,6 +18,7 @@ const repeatArg = Number(cliArgs.find((a) => a.startsWith('--repeat='))?.slice('
 const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(repeatArg) : 1
 const onlyB3 = onlyArg === 'b3'
 const onlyR9 = onlyArg === 'r9'
+const onlyMux = onlyArg === 'mux'
 const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
@@ -311,7 +312,7 @@ function createMockApiHandler() {
         }
       : {}),
   }))
-  const sessions = [
+  const defaultSessions = [
     {
       id: 'sess-1',
       host_id: 1,
@@ -405,6 +406,7 @@ function createMockApiHandler() {
       },
     },
   ]
+  let sessions = defaultSessions
   const sysSettings = {
     settings: [
       { key: 'recording_days', env: 'CORRAL_RECORDING_DAYS', group: 'storage', type: 'int', value: 30, default_value: 30, min: 1, max: 3650, source: 'default', locked: false },
@@ -618,6 +620,18 @@ function createMockApiHandler() {
       })
       return
     }
+    if (p === '/api/_test/set-sessions') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          sessions = Array.isArray(body?.sessions) ? body.sessions : defaultSessions
+        } catch {
+          sessions = defaultSessions
+        }
+        sendJson(res, { ok: true, count: sessions.length })
+      })
+      return
+    }
     if (p === '/api/_test/reject-next-prefs') {
       rejectNextSettingsPut = true
       return sendJson(res, { ok: true })
@@ -641,8 +655,25 @@ function createMockApiHandler() {
     if (p === '/api/hosts/1') return sendJson(res, hosts[0])
     if (p === '/api/shared') return sendJson(res, [])
     if (p === '/api/sessions') return sendJson(res, sessions)
-    if (p === '/api/sessions/sess-1') return sendJson(res, sessions[0])
-    if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions[1])
+    if (p === '/api/sessions/sess-1') return sendJson(res, sessions.find((x) => x.id === 'sess-1') ?? defaultSessions[0])
+    if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions.find((x) => x.id === 'a1b2c3d4') ?? defaultSessions[1])
+    if (/^\/api\/sessions\/[^/]+\/models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
+    if (/^\/api\/sessions\/[^/]+\/worktrees$/.test(p)) return sendJson(res, { repo: false, worktrees: [] })
+    if (/^\/api\/sessions\/[^/]+\/files$/.test(p)) {
+      return sendJson(res, {
+        path: url.searchParams.get('path') || '/home/dev',
+        truncated: false,
+        entries: [
+          { name: 'proj-alpha', type: 'dir', link: false, size: 0, mtime: 0, mode: 'drwxr-xr-x' },
+          { name: 'proj-beta', type: 'dir', link: false, size: 0, mtime: 0, mode: 'drwxr-xr-x' },
+        ],
+      })
+    }
+    if (/^\/api\/sessions\/[^/]+$/.test(p)) {
+      const sid = p.slice('/api/sessions/'.length)
+      const hit = sessions.find((x) => x.id === sid)
+      return hit ? sendJson(res, hit) : sendJson(res, { error: 'not found' }, 404)
+    }
     if (p.endsWith('/screen')) return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
     if (p === '/api/sessions/a1b2c3d4/conversation' || p === '/api/sessions/sess-1/conversation') {
       const pane = url.searchParams.get('pane') || 'pane-1'
@@ -1087,6 +1118,260 @@ window.__measureDirInput = function() {
   return {
     selectH: Math.round(rect(document.querySelector('.select')).height),
     dirInputH: Math.round(rect(document.querySelector('.new-agent-dir-row > .input')).height),
+  };
+};
+
+window.__measureMuxSessionPicker = function(lang, sheetMode) {
+  document.documentElement.lang = lang;
+  document.documentElement.classList.add('term-mode');
+  const isZh = lang === 'zh-CN';
+  const HERDR_SVG = '<svg class="mux-icon is-herdr session-opt-ic" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2.2"/><path d="M5.5 2v12"/><circle cx="3.5" cy="5.5" r="0.85" fill="currentColor" stroke="none"/><circle cx="3.5" cy="8.5" r="0.85" fill="currentColor" stroke="none"/><path d="M8 6.2L9.8 8 8 9.8"/><path d="M10.6 9.8h1.7"/></svg>';
+  const TMUX_SVG = '<svg class="mux-icon is-tmux session-opt-ic" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="1.8"/><path d="M1.5 11.2h13"/><rect x="2.1" y="11.6" width="11.8" height="1.8" rx="0.4" fill="currentColor" fill-opacity="0.28" stroke="none"/><path d="M8 2v9.2"/><path d="M8 6.6h6.5"/></svg>';
+  const HERDR_SM = HERDR_SVG.replace(/width="16" height="16"/, 'width="12" height="12"').replace('session-opt-ic', 'mux-badge-ic');
+  const TMUX_SM = TMUX_SVG.replace(/width="16" height="16"/, 'width="12" height="12"').replace('session-opt-ic', 'mux-badge-ic');
+  const HERDR_G = HERDR_SVG.replace(/width="16" height="16"/, 'width="15" height="15"').replace('session-opt-ic', 'convo-list-gic');
+  const TMUX_G = TMUX_SVG.replace(/width="16" height="16"/, 'width="15" height="15"').replace('session-opt-ic', 'convo-list-gic');
+  const CHECK_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+  const CARET_SVG = '<svg class="listbox-select-caret" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+
+  const rows = [
+    { host: 'Home Services', name: isZh ? '默认会话' : 'default session', mux: 'herdr', selected: false },
+    { host: '101', name: 'ZGCAI Services', mux: 'herdr', selected: true },
+    { host: '101', name: 'corral-ihainan-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
+    { host: 'gpu-node-alpha', name: 'training-pipeline-multi-gpu-tmux-session-long-identifier-9876543210', mux: 'tmux', selected: false, isLong: true },
+  ];
+  const optRowHtml = (r) =>
+    '<span class="session-opt" data-mux="' + r.mux + '">' +
+      (r.mux === 'herdr' ? HERDR_SVG : TMUX_SVG) +
+      '<span class="session-opt-main mux-name">' +
+        '<span class="session-opt-host">' + r.host + '</span>' +
+        '<span class="session-opt-sep" aria-hidden="true"> · </span>' +
+        '<span class="session-opt-name">' + r.name + '</span>' +
+      '</span>' +
+      '<span class="session-opt-kind">' + r.mux + '</span>' +
+    '</span>';
+  const optionsHtml = rows.map((r, i) =>
+    '<div id="mux-opt-' + i + '" role="option" aria-selected="' + (r.selected ? 'true' : 'false') + '" class="listbox-select-opt' + (sheetMode ? ' is-sheet' : '') + (r.selected ? ' is-selected is-active' : '') + '"' + (r.isLong ? ' data-long="1"' : '') + '>' +
+      '<span class="listbox-select-opt-body">' + optRowHtml(r) + '</span>' +
+      '<span class="listbox-select-opt-check" aria-hidden="true">' + (r.selected ? CHECK_SVG : '') + '</span>' +
+    '</div>'
+  ).join('');
+
+  const dialogTitle = isZh ? '新建智能体' : 'New agent';
+  const fieldLabel = isZh ? '在哪个会话里' : 'Start in session';
+  const cancelLabel = isZh ? '取消' : 'Cancel';
+
+  const sidePreview = !sheetMode
+    ? '<aside class="convo-side" style="position:fixed;top:16px;left:16px;width:270px;height:360px;border:1px solid var(--term-line);border-radius:var(--r-lg);padding:8px;">' +
+        '<div class="convo-list-group is-tree">' +
+          '<button type="button" class="convo-list-head is-tree">' +
+            HERDR_G +
+            '<span class="convo-list-gname mux-name">101 · ZGCAI Services · herdr</span>' +
+            '<span class="convo-list-gcount">1</span>' +
+          '</button>' +
+          '<div class="convo-list-tree">' +
+            '<button type="button" class="convo-list-row is-working">' +
+              '<span class="convo-list-text"><span class="convo-list-line">' +
+                '<span class="convo-list-title mux-name">corral-frontend-long-workspace-title</span>' +
+                '<span class="convo-list-mux" data-mux="herdr">' + HERDR_SM + '<span class="mux-badge-text">herdr</span></span>' +
+              '</span></span>' +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="convo-list-group is-tree">' +
+          '<button type="button" class="convo-list-head is-tree">' +
+            TMUX_G +
+            '<span class="convo-list-gname mux-name">gpu-node · work · tmux</span>' +
+            '<span class="convo-list-gcount">1</span>' +
+          '</button>' +
+          '<div class="convo-list-tree">' +
+            '<button type="button" class="convo-list-row is-idle">' +
+              '<span class="convo-list-text"><span class="convo-list-line">' +
+                '<span class="convo-list-title mux-name">train-model</span>' +
+                '<span class="convo-list-mux" data-mux="tmux">' + TMUX_SM + '<span class="mux-badge-text">tmux</span></span>' +
+              '</span></span>' +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</aside>'
+    : '';
+
+  document.body.innerHTML =
+    sidePreview +
+    '<div class="overlay" style="background:transparent;' + (sheetMode ? 'place-items:end stretch;padding:0;' : '') + '">' +
+      '<div class="dialog new-agent-dialog" style="width:min(540px,calc(100vw - 32px));padding:20px;">' +
+        '<h2>' + dialogTitle + '</h2>' +
+        '<div class="new-agent">' +
+          '<div class="field">' +
+            '<span id="mux-lbl">' + fieldLabel + '</span>' +
+            '<button type="button" id="mux-trigger" role="combobox" aria-haspopup="listbox" aria-expanded="true" aria-controls="mux-list" aria-activedescendant="mux-opt-1" aria-labelledby="mux-lbl" class="input listbox-select-trigger">' +
+              '<span class="listbox-select-val">' + optRowHtml(rows[1]) + '</span>' +
+              CARET_SVG +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    (sheetMode
+      ? '<div class="overlay sheet-mode" style="z-index:140;place-items:end stretch;padding:0;">' +
+          '<div class="dialog listbox-select-sheet" role="dialog" style="width:100%;max-width:none;border-radius:var(--r-xl) var(--r-xl) 0 0;padding:16px;">' +
+            '<div class="handle" aria-hidden="true"></div>' +
+            '<div class="sheet-heading">' + fieldLabel + '</div>' +
+            '<div id="mux-list" role="listbox" aria-label="' + fieldLabel + '" class="listbox-select-list is-sheet">' + optionsHtml + '</div>' +
+            '<button type="button" class="btn btn-block">' + cancelLabel + '</button>' +
+          '</div>' +
+        '</div>'
+      : '<div id="mux-list" role="listbox" aria-label="' + fieldLabel + '" class="listbox-select-pop">' + optionsHtml + '</div>');
+
+  const trigger = document.getElementById('mux-trigger');
+  const list = document.getElementById('mux-list');
+  if (!sheetMode) {
+    const tr = rect(trigger);
+    const maxW = Math.max(120, window.innerWidth - 16);
+    const w = Math.min(Math.max(tr.width, 180), maxW);
+    const left = Math.min(Math.max(8, tr.left), window.innerWidth - w - 8);
+    const top = tr.bottom + 6;
+    const maxH = Math.max(96, Math.min(320, window.innerHeight - top - 8));
+    list.style.top = Math.round(top) + 'px';
+    list.style.left = Math.round(left) + 'px';
+    list.style.width = Math.round(w) + 'px';
+    list.style.maxHeight = Math.round(maxH) + 'px';
+  }
+
+  const listR = rect(list);
+  const trR = rect(trigger);
+  const trIc = rect(trigger.querySelector('.session-opt-ic'));
+  const trMain = rect(trigger.querySelector('.session-opt-main'));
+  const trKind = rect(trigger.querySelector('.session-opt-kind'));
+
+  const optEls = [...list.querySelectorAll('[role="option"]')];
+  const optStats = optEls.map((el) => {
+    const r = rect(el);
+    const ic = rect(el.querySelector('.session-opt-ic'));
+    const mainEl = el.querySelector('.session-opt-main');
+    const mainR = rect(mainEl);
+    const kindR = rect(el.querySelector('.session-opt-kind'));
+    const cs = getComputedStyle(mainEl);
+    const icCy = ic.top + ic.height / 2;
+    const mainCy = mainR.top + mainR.height / 2;
+    const kindCy = kindR.top + kindR.height / 2;
+    return {
+      isLong: el.hasAttribute('data-long'),
+      height: Math.round(r.height),
+      overflowsListX: r.right > listR.right + 1 || r.left < listR.left - 1,
+      iconCenterDelta: Math.abs(icCy - mainCy),
+      kindCenterDelta: Math.abs(icCy - kindCy),
+      kindWidth: Math.round(kindR.width),
+      kindInsideRow: kindR.right <= r.right + 1 && kindR.left >= r.left - 1,
+      mainScrollW: mainEl.scrollWidth,
+      mainClientW: mainEl.clientWidth,
+      mainTextOverflow: cs.textOverflow,
+      mainOverflow: cs.overflow,
+    };
+  });
+
+  const sideBadges = [...document.querySelectorAll('.convo-list-mux')].map((b) => {
+    const ic = rect(b.querySelector('svg'));
+    const tx = rect(b.querySelector('.mux-badge-text'));
+    return Math.abs((ic.top + ic.height / 2) - (tx.top + tx.height / 2));
+  });
+  const groupHeads = [...document.querySelectorAll('.convo-list-head')].map((h) => {
+    const ic = rect(h.querySelector('.convo-list-gic'));
+    const tx = rect(h.querySelector('.convo-list-gname'));
+    return Math.abs((ic.top + ic.height / 2) - (tx.top + tx.height / 2));
+  });
+
+  return {
+    vw: window.innerWidth,
+    vh: window.innerHeight,
+    listRect: { top: listR.top, bottom: listR.bottom, left: listR.left, right: listR.right },
+    listInsideViewport: listR.left >= -1 && listR.right <= window.innerWidth + 1 && listR.top >= -1 && listR.bottom <= window.innerHeight + 1,
+    listOverflowX: list.scrollWidth > list.clientWidth + 1,
+    triggerIconCenterDelta: Math.abs((trIc.top + trIc.height / 2) - (trMain.top + trMain.height / 2)),
+    triggerKindCenterDelta: Math.abs((trIc.top + trIc.height / 2) - (trKind.top + trKind.height / 2)),
+    triggerKindVisible: trKind.width >= 24 && trKind.right <= trR.right + 1,
+    optCount: optStats.length,
+    optStats,
+    sideBadges,
+    groupHeads,
+  };
+};
+
+window.__measureMuxChromeStress = function(lang) {
+  document.documentElement.lang = lang;
+  document.documentElement.classList.add('term-mode');
+  const long240 = 'w'.repeat(240);
+  const TMUX_13 = '<svg class="mux-icon is-tmux" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="1.8"/><path d="M1.5 11.2h13"/><path d="M8 2v9.2"/><path d="M8 6.6h6.5"/></svg>';
+  const TMUX_16 = '<svg class="mux-icon is-tmux" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="1.8"/><path d="M1.5 11.2h13"/><path d="M8 2v9.2"/><path d="M8 6.6h6.5"/></svg>';
+  document.body.innerHTML =
+    '<div class="term-bar" style="position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;gap:6px;padding:0 8px;background:var(--term-chrome);">' +
+      '<nav class="term-tabs" style="flex:1;min-width:0;display:flex;align-items:center;">' +
+        '<div class="term-tab has-x" id="stress-tab" aria-current="page" style="max-width:220px;">' +
+          '<button type="button" class="term-tab-main">' +
+            TMUX_13 +
+            '<span class="term-tab-name"><span class="term-tab-host">gpu-node</span><span class="term-tab-which mux-name">' + long240 + '</span></span>' +
+          '</button>' +
+          '<button type="button" class="term-tab-x" id="stress-tab-x" aria-label="Close">×</button>' +
+        '</div>' +
+      '</nav>' +
+      '<button type="button" class="icon-btn term-tab-new" id="stress-tab-new" aria-label="New">+</button>' +
+    '</div>' +
+    '<div class="dialog picker" id="stress-picker" style="position:fixed;top:60px;left:16px;width:min(440px,calc(100vw - 32px));">' +
+      '<ul class="pick-list">' +
+        '<li>' +
+          '<button type="button" class="pick-item" id="stress-pick-item">' +
+            '<span class="pick-icon">' + TMUX_16 + '</span>' +
+            '<span class="pick-main">' +
+              '<span class="pick-title-row is-nowrap">' +
+                '<span class="pick-title mux-name" id="stress-pick-title">' + long240 + '</span>' +
+                '<span class="sr-only">, </span>' +
+                '<span class="session-opt-kind" id="stress-pick-kind">tmux</span>' +
+              '</span>' +
+            '</span>' +
+            '<span class="pick-meta">2m</span>' +
+          '</button>' +
+        '</li>' +
+      '</ul>' +
+    '</div>' +
+    '<footer class="wb-status" id="stress-status">' +
+      '<div class="wb-status-left" id="stress-status-left">' +
+        '<span class="wb-status-item wb-status-session" id="stress-status-sess">' +
+          '<span class="wb-status-mark is-on" aria-hidden="true"></span>' +
+          TMUX_13 +
+          '<span class="wb-status-session-main mux-name" id="stress-status-main">gpu-node<span aria-hidden="true"> · </span>' + long240 + '</span>' +
+          '<span class="wb-status-session-kind" id="stress-status-kind">tmux</span>' +
+        '</span>' +
+        '<button type="button" class="wb-status-item is-btn" id="stress-corrald">corrald v0.2</button>' +
+      '</div>' +
+      '<span class="wb-status-gap"></span>' +
+      '<span class="wb-status-counts" id="stress-counts">1 working</span>' +
+    '</footer>';
+
+  const statusLeftR = rect(document.getElementById('stress-status-left'));
+  const sessR = rect(document.getElementById('stress-status-sess'));
+  const sessIcR = rect(document.querySelector('#stress-status-sess svg'));
+  const sessMainEl = document.getElementById('stress-status-main');
+  const sessKindR = rect(document.getElementById('stress-status-kind'));
+  const corraldR = rect(document.getElementById('stress-corrald'));
+  const tabR = rect(document.getElementById('stress-tab'));
+  const tabXR = rect(document.getElementById('stress-tab-x'));
+  const tabNewR = rect(document.getElementById('stress-tab-new'));
+  const pickItemR = rect(document.getElementById('stress-pick-item'));
+  const pickTitleEl = document.getElementById('stress-pick-title');
+  const pickKindR = rect(document.getElementById('stress-pick-kind'));
+  return {
+    vw: window.innerWidth,
+    statusLeftR: { left: Math.round(statusLeftR.left), right: Math.round(statusLeftR.right), width: Math.round(statusLeftR.width) },
+    sessR: { left: Math.round(sessR.left), right: Math.round(sessR.right), width: Math.round(sessR.width) },
+    corraldR: { left: Math.round(corraldR.left), right: Math.round(corraldR.right), width: Math.round(corraldR.width) },
+    statusMainTruncated: sessMainEl.scrollWidth > sessMainEl.clientWidth,
+    statusIcVisible: sessIcR.width >= 12 && sessIcR.right <= sessR.right + 1,
+    statusKindVisible: sessKindR.width >= 24 && sessKindR.right <= sessR.right + 1,
+    corraldInsideStatusLeft: corraldR.width >= 40 && corraldR.left >= statusLeftR.left - 1 && corraldR.right <= statusLeftR.right + 7,
+    tabCloseVisible: tabXR.width > 0 && tabXR.right <= tabR.right + 1 && tabXR.right <= window.innerWidth + 1,
+    tabNewVisible: tabNewR.width >= 20 && tabNewR.right <= window.innerWidth + 1,
+    pickTitleTruncated: pickTitleEl.scrollWidth > pickTitleEl.clientWidth,
+    pickKindVisible: pickKindR.width >= 24 && pickKindR.right <= pickItemR.right + 1,
   };
 };
 
@@ -1733,6 +2018,82 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     if (!onlyB3 && !onlyR9) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
+      const assertMuxPicker = async (width, height, touch, sheetMode) => {
+        await setViewport(width, height, touch)
+        for (const lang of ['zh-CN', 'en']) {
+          const m = await evalJson(`window.__measureMuxSessionPicker(${JSON.stringify(lang)}, ${JSON.stringify(sheetMode)})`)
+          const ctx = `[${theme} ${lang} ${width} mux-picker]`
+          assert.ok(m.optCount === 4, `${ctx} renders all 4 session options`)
+          assert.equal(m.listInsideViewport, true, `${ctx} dropdown list stays inside viewport (${JSON.stringify(m.listRect)} vs ${m.vw}x${m.vh})`)
+          assert.equal(m.listOverflowX, false, `${ctx} dropdown list has no horizontal scroll overflow`)
+          assert.ok(m.triggerIconCenterDelta <= 1.5, `${ctx} trigger icon and text vertically centered (delta=${m.triggerIconCenterDelta.toFixed(2)})`)
+          assert.ok(m.triggerKindCenterDelta <= 1.5, `${ctx} trigger icon and kind pill vertically centered (delta=${m.triggerKindCenterDelta.toFixed(2)})`)
+          assert.equal(m.triggerKindVisible, true, `${ctx} trigger mux type label stays visible`)
+          const heights = m.optStats.map((o) => o.height)
+          assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, `${ctx} long session names must not wrap/stretch option height (heights=${JSON.stringify(heights)})`)
+          for (const [idx, o] of m.optStats.entries()) {
+            assert.equal(o.overflowsListX, false, `${ctx} opt[${idx}] stays inside listbox width`)
+            assert.ok(o.iconCenterDelta <= 1.5, `${ctx} opt[${idx}] icon and text vertically centered (delta=${o.iconCenterDelta.toFixed(2)})`)
+            assert.ok(o.kindCenterDelta <= 1.5, `${ctx} opt[${idx}] icon and mux text vertically centered (delta=${o.kindCenterDelta.toFixed(2)})`)
+            assert.ok(o.kindWidth >= 24 && o.kindInsideRow, `${ctx} opt[${idx}] mux type text visible inside row (w=${o.kindWidth})`)
+            if (o.isLong) {
+              assert.equal(o.mainTextOverflow, 'ellipsis', `${ctx} opt[${idx}] long name uses text-overflow: ellipsis`)
+              assert.equal(o.mainOverflow, 'hidden', `${ctx} opt[${idx}] long name hides overflow`)
+              assert.ok(o.mainScrollW > o.mainClientW, `${ctx} opt[${idx}] long name actually truncates (${o.mainScrollW} > ${o.mainClientW})`)
+            }
+          }
+          for (const d of m.sideBadges) {
+            assert.ok(d <= 1.5, `${ctx} sidebar mux badge icon & text vertically centered (delta=${d.toFixed(2)})`)
+          }
+          for (const d of m.groupHeads) {
+            assert.ok(d <= 1.5, `${ctx} session group header icon & label vertically centered (delta=${d.toFixed(2)})`)
+          }
+          if (shotsDirArg) {
+            await new Promise((r) => setTimeout(r, 260))
+            mkdirSync(shotsDirArg, { recursive: true })
+            const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+            writeFileSync(join(shotsDirArg, `mux-${width}-${theme}-${lang}.png`), Buffer.from(data, 'base64'))
+          }
+        }
+      }
+
+      if (onlyMux) {
+        await assertMuxPicker(390, 844, true, true)
+        await assertMuxPicker(820, 1180, true, false)
+        await assertMuxPicker(1440, 900, false, false)
+        for (const [w, h, touch] of [[390, 844, true], [820, 1180, true], [1440, 900, false]]) {
+          await setViewport(w, h, touch)
+          const st = await evalJson(`window.__measureMuxChromeStress('en')`)
+          const ctx = `[${theme} ${w} mux-240-stress]`
+          assert.equal(st.statusMainTruncated, true, `${ctx} 240-char tmux name truncates in status bar`)
+          assert.equal(st.statusIcVisible, true, `${ctx} status bar mux icon stays visible`)
+          assert.equal(st.statusKindVisible, true, `${ctx} status bar mux kind text stays visible`)
+          assert.equal(st.corraldInsideStatusLeft, true, `${ctx} following Corrald status button stays visible inside status bar`)
+          assert.equal(st.tabCloseVisible, true, `${ctx} terminal tab close button stays visible`)
+          assert.equal(st.tabNewVisible, true, `${ctx} terminal tab new button stays visible`)
+          assert.equal(st.pickTitleTruncated, true, `${ctx} 240-char tmux name truncates in OpenPicker`)
+          assert.equal(st.pickKindVisible, true, `${ctx} OpenPicker mux kind text stays visible`)
+        }
+        continue
+      }
+
+      await assertMuxPicker(390, 844, true, true)
+      await assertMuxPicker(820, 1180, true, false)
+      await assertMuxPicker(1440, 900, false, false)
+      for (const [w, h, touch] of [[390, 844, true], [820, 1180, true], [1440, 900, false]]) {
+        await setViewport(w, h, touch)
+        const st = await evalJson(`window.__measureMuxChromeStress('en')`)
+        const ctx = `[${theme} ${w} mux-240-stress]`
+        assert.equal(st.statusMainTruncated, true, `${ctx} 240-char tmux name truncates in status bar`)
+        assert.equal(st.statusIcVisible, true, `${ctx} status bar mux icon stays visible`)
+        assert.equal(st.statusKindVisible, true, `${ctx} status bar mux kind text stays visible`)
+        assert.equal(st.corraldInsideStatusLeft, true, `${ctx} following Corrald status button stays visible inside status bar`)
+        assert.equal(st.tabCloseVisible, true, `${ctx} terminal tab close button stays visible`)
+        assert.equal(st.tabNewVisible, true, `${ctx} terminal tab new button stays visible`)
+        assert.equal(st.pickTitleTruncated, true, `${ctx} 240-char tmux name truncates in OpenPicker`)
+        assert.equal(st.pickKindVisible, true, `${ctx} OpenPicker mux kind text stays visible`)
+      }
+
       // --- Phone 390x844 (touch) ---
       await setViewport(390, 844, true)
       for (const lang of ['zh-CN', 'en']) {
@@ -1905,6 +2266,467 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assertConvoState(csSplit, `[${theme} ${lang} 1440-split convo-state new]`, 'new', false)
       }
     }
+
+    // Live React interactive + Accessibility Tree checks for ListboxSelect & NewAgentDialog
+    // (Findings 1, 2, 3, 6, 7, 8, 9 in real Chromium)
+    if (!onlyB3 && !onlyR9) {
+      const mkLiveSess = (id, hostId, hostName, persistence, muxSession, displayName) => ({
+        id,
+        host_id: hostId,
+        host_name: hostName,
+        state: 'running',
+        persistence,
+        mux_session: muxSession,
+        ...(displayName ? { display_name: displayName } : {}),
+        created_at: Math.floor(Date.now() / 1000) - 120,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: hostName,
+        meta:
+          persistence === 'herdr'
+            ? {
+                t: 'herdr',
+                session: muxSession || 'default',
+                version: '0.1.0',
+                waiting: 0,
+                workspaces: [
+                  {
+                    id: 'ws-' + id,
+                    label: 'proj',
+                    number: 1,
+                    status: 'active',
+                    focused: true,
+                    agents: [
+                      { pane_id: 'p-' + id, agent: 'claude', status: 'idle', title: 'Idle ' + id, since: Date.now() - 5000, cwd: '/srv/' + id },
+                    ],
+                  },
+                ],
+              }
+            : {
+                t: 'tmux',
+                session: muxSession,
+                session_id: '$1',
+                socket_path: '/tmp/tmux-1000/default',
+                server_pid: 999,
+                workspaces: [
+                  {
+                    id: 'ws-' + id,
+                    label: 'work',
+                    number: 1,
+                    status: 'active',
+                    focused: true,
+                    agents: [
+                      { pane_id: '%1', agent: 'claude', status: 'idle', title: 'Tmux ' + id, since: Date.now() - 5000, cwd: '/srv/' + id },
+                    ],
+                  },
+                ],
+              },
+      })
+
+      const pressKey = async (key, code, vk, text) => {
+        await cdp('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key,
+          code,
+          windowsVirtualKeyCode: vk,
+          ...(text ? { text, unmodifiedText: text } : {}),
+        })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk })
+      }
+
+      const setLiveSessions = async (list) => {
+        await evalJson(`(async () => {
+          await fetch('/api/_test/set-sessions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessions: ${JSON.stringify(list)} }),
+          });
+        })()`)
+      }
+
+      const triggerSessionsRefresh = async () => {
+        await evalJson(`document.dispatchEvent(new Event('visibilitychange'))`)
+      }
+
+      try {
+        await setViewport(1440, 900, false)
+        await navigateLiveApp('/agents', { warmup: true })
+        await waitFor(`document.querySelector('.convo-side')`, 'mux live: desktop agents loaded')
+
+        const sBeta = mkLiveSess('s-beta', 1, 'beta', 'herdr', 'default')
+        const sAlpha = mkLiveSess('s-alpha', 2, 'alpha', 'herdr', 'default')
+        const sAlpine = mkLiveSess('s-alpine', 3, 'alpine', 'tmux', 'work')
+        const sWork = mkLiveSess('s-work', 4, 'workstation', 'tmux', 'alpha')
+
+        await setLiveSessions([sBeta, sAlpha, sAlpine, sWork])
+        await triggerSessionsRefresh()
+        await new Promise((r) => setTimeout(r, 120))
+        // Open NewAgentDialog via NEW_AGENT event
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live: NewAgentDialog ListboxSelect mounted')
+
+        // Finding 7 (desktop): aria-haspopup must be "listbox"
+        assert.equal(
+          await evalJson(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup')`),
+          'listbox',
+          '[mux live F7] desktop mouse trigger must declare aria-haspopup="listbox"',
+        )
+
+        // Finding 8: Closed Home / End jump to last / first option
+        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await pressKey('End', 'End', 35)
+        await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('workstation')`, 'mux live F8: closed End selects last option')
+        await pressKey('Home', 'Home', 36)
+        await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('beta')`, 'mux live F8: closed Home selects first option')
+
+        // Finding 2: Closed rapid multi-char prefix "al" selects "alpha" once (never jumps to "alpine")
+        await pressKey('a', 'KeyA', 65, 'a')
+        await pressKey('l', 'KeyL', 76, 'l')
+        await new Promise((r) => setTimeout(r, 60))
+        const afterAl = await evalJson(`document.getElementById('new-agent-session-select')?.textContent || ''`)
+        assert.ok(afterAl.includes('alpha') && !afterAl.includes('alpine'), `[mux live F2] closed "al" must stay on alpha, not jump to alpine (got "${afterAl}")`)
+
+        // Finding 6 & Finding 9: Open desktop popover -> verify DOM inside aria-modal dialog AND AX tree containment + separated AX names
+        await pressKey('ArrowDown', 'ArrowDown', 40)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, 'mux live F6: desktop popover opened')
+        const domContained = await evalJson(`(() => {
+          const dlg = document.querySelector('.new-agent-dialog[aria-modal="true"]');
+          const lb = document.querySelector('.listbox-select-pop[role="listbox"]');
+          return Boolean(dlg && lb && dlg.contains(lb));
+        })()`)
+        assert.equal(domContained, true, '[mux live F6] desktop listbox must mount inside aria-modal="true" dialog')
+
+        const axRes = await cdp('Accessibility.getFullAXTree', {})
+        const axNodes = axRes.nodes || []
+        const byId = new Map(axNodes.map((n) => [n.nodeId, n]))
+        const lbNode = axNodes.find((n) => n.role?.value === 'listbox')
+        assert.ok(lbNode, '[mux live F6] AX tree must expose listbox node')
+        let curAx = lbNode
+        let insideDialogAx = false
+        while (curAx?.parentId) {
+          const parent = byId.get(curAx.parentId)
+          if (parent?.role?.value === 'dialog') {
+            insideDialogAx = true
+            break
+          }
+          curAx = parent
+        }
+        assert.equal(insideDialogAx, true, '[mux live F6] listbox AX node must be a descendant of dialog AX node')
+
+        // Finding 9: AX option name for workstation / alpha / tmux must NOT concatenate host & session
+        const optAxNames = axNodes.filter((n) => n.role?.value === 'option').map((n) => n.name?.value || '')
+        const workOptAx = optAxNames.find((s) => s.includes('workstation'))
+        assert.ok(workOptAx, `[mux live F9] workstation option present in AX tree (${JSON.stringify(optAxNames)})`)
+        assert.ok(!workOptAx.includes('workstationalpha'), `[mux live F9] host and session must not concatenate in AX name (got "${workOptAx}")`)
+        assert.match(workOptAx, /workstation[,\s]+alpha[,\s]+tmux/, `[mux live F9] AX name cleanly separates host, session, and mux (got "${workOptAx}")`)
+
+        // Round 3 Item 5 (aria-owns): combobox AX value/name must NOT duplicate the selected value while desktop listbox is open
+        assert.equal(
+          await evalJson(`document.getElementById('new-agent-session-select')?.hasAttribute('aria-owns')`),
+          false,
+          '[mux live R3-5] trigger button must not set redundant aria-owns when listbox is inside modal DOM',
+        )
+        const comboNode = axNodes.find((n) => n.role?.value === 'combobox')
+        assert.ok(comboNode, '[mux live R3-5] AX tree must expose combobox node')
+        const comboText = String(comboNode.value?.value || comboNode.name?.value || '')
+        const alphaHits = (comboText.match(/alpha/g) || []).length
+        assert.equal(alphaHits, 1, `[mux live R3-5] combobox AX text must expose selected session value once, not twice (got "${comboText}")`)
+
+        // Close popover via Escape without closing NewAgentDialog
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-pop') && Boolean(document.querySelector('.new-agent-dialog'))`, 'mux live: Esc closes only popover')
+
+        // Round 3 Item 1: Short viewports (820x390, 1440x600) keep sticky Cancel/Start buttons inside dialog viewport when dropdown opens
+        for (const [vw, vh] of [
+          [820, 390],
+          [1440, 600],
+        ]) {
+          await setViewport(vw, vh, false)
+          await new Promise((r) => setTimeout(r, 60))
+          await evalJson(`document.getElementById('new-agent-session-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, `mux live R3-1 ${vw}x${vh}: popover opened`)
+          const footerCheck = await evalJson(`(() => {
+            const dlg = document.querySelector('.new-agent-dialog');
+            const actions = dlg?.querySelector('.dialog-actions');
+            const btns = [...(actions?.querySelectorAll('button') ?? [])];
+            const dRect = dlg.getBoundingClientRect();
+            const aRect = actions.getBoundingClientRect();
+            const aStyle = getComputedStyle(actions);
+            return {
+              sticky: aStyle.position === 'sticky',
+              btnCount: btns.length,
+              actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+              actionsInsideViewport: aRect.top >= 0 && aRect.bottom <= window.innerHeight + 1,
+              btnsVisible: btns.every((b) => {
+                const r = b.getBoundingClientRect();
+                return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+              }),
+            };
+          })()`)
+          assert.equal(footerCheck.sticky, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays position:sticky with popover open`)
+          assert.ok(footerCheck.btnCount >= 2, `[mux live R3-1 ${vw}x${vh}] Cancel and Start buttons present`)
+          assert.equal(footerCheck.actionsInsideDialog, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within dialog visible rect (${JSON.stringify(footerCheck)})`)
+          assert.equal(footerCheck.actionsInsideViewport, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within viewport (${JSON.stringify(footerCheck)})`)
+          assert.equal(footerCheck.btnsVisible, true, `[mux live R3-1 ${vw}x${vh}] Cancel/Start buttons remain visible inside dialog (${JSON.stringify(footerCheck)})`)
+          await pressKey('Escape', 'Escape', 27)
+          await waitFor(`!document.querySelector('.listbox-select-pop')`, `mux live R3-1 ${vw}x${vh}: popover closed`)
+        }
+
+        await setViewport(1440, 900, false)
+        await new Promise((r) => setTimeout(r, 60))
+
+        // Finding 1: Open [sBeta, sAlpha, sAlpine], highlight sAlpha (index 1), remove sBeta -> Enter confirms sAlpha (NOT sAlpine!)
+        await setLiveSessions([sBeta, sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await new Promise((r) => setTimeout(r, 120))
+        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await pressKey('Home', 'Home', 36)
+        await waitFor(`(document.getElementById('new-agent-session-select')?.textContent || '').includes('beta')`, 'mux live F1: selected beta')
+        await pressKey('ArrowDown', 'ArrowDown', 40)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop'))`, 'mux live F1: opened')
+        await pressKey('ArrowDown', 'ArrowDown', 40)
+        await waitFor(`(document.querySelector('.listbox-select-opt.is-active')?.textContent || '').includes('alpha')`, 'mux live F1: alpha highlighted')
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`document.querySelectorAll('.listbox-select-opt').length === 2`, 'mux live F1: list refreshed to 2 options')
+        await pressKey('Enter', 'Enter', 13)
+        await waitFor(`!document.querySelector('.listbox-select-pop')`, 'mux live F1: committed via Enter')
+        const committedAfterRefresh = await evalJson(`document.getElementById('new-agent-session-select')?.textContent || ''`)
+        assert.ok(committedAfterRefresh.includes('alpha') && !committedAfterRefresh.includes('alpine'), `[mux live F1] Enter after list refresh must confirm alpha, not shift to alpine (got "${committedAfterRefresh}")`)
+
+        // Finding 3 (desktop 1440): Selected session disappears leaving 1 sole session -> pick with Enter -> focus stays inside dialog!
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-field-err'))`, 'mux live F3 desktop: sessionGone warning visible')
+        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await pressKey('ArrowDown', 'ArrowDown', 40)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop'))`, 'mux live F3 desktop: opened sole option')
+        await pressKey('Enter', 'Enter', 13)
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live F3 desktop: replaced with static session box')
+        await new Promise((r) => setTimeout(r, 50))
+        const focusInsideDesk = await evalJson(`(() => {
+          const dlg = document.querySelector('.new-agent-dialog');
+          const ae = document.activeElement;
+          return { inside: Boolean(dlg && ae && dlg.contains(ae)), tag: ae?.tagName || '', cls: ae?.className || '' };
+        })()`)
+        assert.equal(focusInsideDesk.inside, true, `[mux live F3 desktop] focus must stay inside NewAgentDialog after sole session selected (${JSON.stringify(focusInsideDesk)})`)
+
+        // Round 3 Item 2: Opening RemoteDirPickerDialog and refreshing sessions down to 1 must NOT steal focus from the directory picker
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2: session picker restored with 2 sessions')
+        await evalJson(`document.querySelector('.new-agent-dir-browse').click()`)
+        await waitFor(`Boolean(document.querySelector('.dir-picker-dialog')) && document.querySelectorAll('.dir-picker-row').length >= 1`, 'mux live R3-2: RemoteDirPickerDialog opened with entries')
+        await new Promise((r) => setTimeout(r, 50))
+        // Drop sAlpha so only sAlpine (currently selected) remains -> NewAgentDialog replaces ListboxSelect with static label in background
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2: background session picker collapsed to static label')
+        await new Promise((r) => setTimeout(r, 80))
+        const dirPickerAfterRefresh = await evalJson(`(() => {
+          const dp = document.querySelector('.dir-picker-dialog');
+          const ae = document.activeElement;
+          return {
+            open: Boolean(dp),
+            focusInsideDirPicker: Boolean(dp && ae && dp.contains(ae)),
+            activeTag: ae?.tagName || '',
+            activeCls: ae?.className || '',
+          };
+        })()`)
+        assert.equal(dirPickerAfterRefresh.open, true, '[mux live R3-2] RemoteDirPickerDialog stays open after background session refresh')
+        assert.equal(
+          dirPickerAfterRefresh.focusInsideDirPicker,
+          true,
+          `[mux live R3-2] background session refresh must NOT steal focus from RemoteDirPickerDialog (${JSON.stringify(dirPickerAfterRefresh)})`,
+        )
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.dir-picker-dialog')`, 'mux live R3-2: closed RemoteDirPickerDialog')
+
+        // Also verify when focus IS on the session picker itself and a background refresh drops other sessions, focus still recovers cleanly to static label
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2b: session picker restored')
+        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2b: collapsed to static while picker focused')
+        await new Promise((r) => setTimeout(r, 50))
+        const recoveredToStatic = await evalJson(`(() => {
+          const st = document.querySelector('.new-agent-session-static');
+          return Boolean(st && document.activeElement === st);
+        })()`)
+        assert.equal(recoveredToStatic, true, '[mux live R3-2b] when session picker itself held focus, refresh recovers focus to static label')
+
+        // Close dialog, test Round 3 Item 5 (510 <-> 530 resize breakpoint) on mouse narrow viewport
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed desktop dialog')
+
+        await setViewport(510, 700, false)
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await new Promise((r) => setTimeout(r, 120))
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'dialog'`, 'mux live R3-5: 510px closed reports dialog')
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-sheet[role="dialog"]'))`, 'mux live R3-5: 510px opened sheet dialog')
+        await setViewport(530, 700, false)
+        await new Promise((r) => setTimeout(r, 80))
+        const afterWiden = await evalJson(`(() => {
+          const trig = document.getElementById('new-agent-session-select');
+          const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
+          return {
+            hasPopup: trig?.getAttribute('aria-haspopup'),
+            ctrlRole: ctrl?.getAttribute('role'),
+          };
+        })()`)
+        assert.equal(afterWiden.hasPopup, 'dialog', `[mux live R3-5] widening 510->530 while sheet open keeps aria-haspopup="dialog" (${JSON.stringify(afterWiden)})`)
+        assert.equal(afterWiden.ctrlRole, 'dialog', '[mux live R3-5] controlled popup remains role="dialog"')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-sheet')`, 'mux live R3-5: sheet closed at 530px')
+        await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'listbox'`, 'mux live R3-5: closed at 530px switches to listbox')
+
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, 'mux live R3-5: 530px opened desktop listbox')
+        await setViewport(510, 700, false)
+        await new Promise((r) => setTimeout(r, 80))
+        const afterNarrow = await evalJson(`(() => {
+          const trig = document.getElementById('new-agent-session-select');
+          const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
+          return {
+            hasPopup: trig?.getAttribute('aria-haspopup'),
+            ctrlRole: ctrl?.getAttribute('role'),
+          };
+        })()`)
+        assert.equal(afterNarrow.hasPopup, 'listbox', `[mux live R3-5] narrowing 530->510 while popover open keeps aria-haspopup="listbox" (${JSON.stringify(afterNarrow)})`)
+        assert.equal(afterNarrow.ctrlRole, 'listbox', '[mux live R3-5] controlled popup remains role="listbox"')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-pop')`, 'mux live R3-5: popover closed at 510px')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live R3-5: closed 510px dialog')
+
+        // Test Finding 7, Round 3 Item 1 (390x700 touch), & Finding 3 on touch bottom sheet
+        await setViewport(390, 700, true)
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await new Promise((r) => setTimeout(r, 150))
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live F7 touch: dialog opened on 390x700')
+        assert.equal(
+          await evalJson(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup')`),
+          'dialog',
+          '[mux live F7 touch] coarse/narrow trigger must declare aria-haspopup="dialog"',
+        )
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-sheet [role="listbox"]'))`, 'mux live F7 touch: bottom sheet opened')
+
+        // Round 3 Item 1 (390x700 touch): both underlying dialog footer buttons and sheet Cancel remain inside their dialogs & viewport
+        const touchFooterCheck = await evalJson(`(() => {
+          const dlg = document.querySelector('.new-agent-dialog');
+          const actions = dlg?.querySelector('.dialog-actions');
+          const dRect = dlg.getBoundingClientRect();
+          const aRect = actions.getBoundingClientRect();
+          const btns = [...(actions?.querySelectorAll('button') ?? [])];
+          const sheet = document.querySelector('.listbox-select-sheet');
+          const sRect = sheet.getBoundingClientRect();
+          const cancelBtn = sheet.querySelector('button.btn-block');
+          const cRect = cancelBtn.getBoundingClientRect();
+          return {
+            dlgBtnsVisible: btns.length >= 2 && btns.every((b) => {
+              const r = b.getBoundingClientRect();
+              return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+            }),
+            actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+            sheetCancelVisible: cRect.height >= 28 && cRect.top >= sRect.top - 1 && cRect.bottom <= sRect.bottom + 1 && cRect.bottom <= window.innerHeight + 1,
+          };
+        })()`)
+        assert.equal(touchFooterCheck.actionsInsideDialog, true, `[mux live R3-1 390x700] dialog footer stays inside dialog (${JSON.stringify(touchFooterCheck)})`)
+        assert.equal(touchFooterCheck.dlgBtnsVisible, true, `[mux live R3-1 390x700] Cancel/Start buttons stay inside dialog viewport (${JSON.stringify(touchFooterCheck)})`)
+        assert.equal(touchFooterCheck.sheetCancelVisible, true, `[mux live R3-1 390x700] sheet Cancel button stays visible (${JSON.stringify(touchFooterCheck)})`)
+        await pressKey('Tab', 'Tab', 9)
+        await new Promise((r) => setTimeout(r, 50))
+        const afterTab1 = await evalJson(`(() => {
+          const sheet = document.querySelector('.listbox-select-sheet');
+          const ae = document.activeElement;
+          return { sheetOpen: Boolean(sheet), isCancel: Boolean(sheet && ae && ae.tagName === 'BUTTON' && sheet.contains(ae)), text: ae?.textContent?.trim() || '' };
+        })()`)
+        assert.equal(afterTab1.sheetOpen, true, '[mux live F7 touch] Tab must not close bottom sheet')
+        assert.equal(afterTab1.isCancel, true, `[mux live F7 touch] Tab must move focus to Cancel button (${JSON.stringify(afterTab1)})`)
+        await pressKey('Tab', 'Tab', 9)
+        await new Promise((r) => setTimeout(r, 50))
+        const afterTab2 = await evalJson(`document.activeElement?.getAttribute('role') || ''`)
+        assert.equal(afterTab2, 'listbox', `[mux live F7 touch] second Tab wraps focus back to listbox (got "${afterTab2}")`)
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-sheet')`, 'mux live F7 touch: closed sheet')
+
+        // Finding 3 (touch 390): sole session picked in sheet -> focus stays inside NewAgentDialog
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-field-err'))`, 'mux live F3 touch: sessionGone warning visible')
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-sheet [role="listbox"]'))`, 'mux live F3 touch: sheet opened')
+        await pressKey('Enter', 'Enter', 13)
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live F3 touch: replaced with static session box')
+        await new Promise((r) => setTimeout(r, 50))
+        const focusInsideTouch = await evalJson(`(() => {
+          const dlg = document.querySelector('.new-agent-dialog');
+          const ae = document.activeElement;
+          return { inside: Boolean(dlg && ae && dlg.contains(ae)), tag: ae?.tagName || '', cls: ae?.className || '' };
+        })()`)
+        assert.equal(focusInsideTouch.inside, true, `[mux live F3 touch] focus must stay inside NewAgentDialog after sole session selected in sheet (${JSON.stringify(focusInsideTouch)})`)
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed touch dialog')
+
+        // Round 3 Item 3 (live sidebar fold migration): legacy saved display-text fold ID keeps group collapsed after upgrade and migrates to canonical key
+        await setViewport(1440, 900, false)
+        await setLiveSessions([sBeta, sAlpha])
+        await evalJson(`(() => {
+          for (const pk of ['corral.prefs.1', 'corral.prefs.last']) {
+            const prefs = JSON.parse(localStorage.getItem(pk) || '{}');
+            prefs.sidebarGroup = 'session';
+            localStorage.setItem(pk, JSON.stringify(prefs));
+          }
+          const legacyFold = JSON.stringify(['sess:beta · herdr', 'sess:offline-host · kept']);
+          localStorage.setItem('corral.u.1.convo.sideFold', legacyFold);
+          localStorage.setItem('corral.convo.sideFold', legacyFold);
+        })()`)
+        await navigateLiveApp('/agents', { warmup: false })
+        await waitFor(`Boolean(document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]'))`, 'mux live R3-3: session groups rendered')
+        const foldMigrated = await evalJson(`(() => {
+          const grp = document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]');
+          const head = grp?.querySelector('.convo-list-head');
+          const rows = grp?.querySelectorAll('.convo-list-row').length ?? -1;
+          const stored = JSON.parse(localStorage.getItem('corral.u.1.convo.sideFold') || '[]');
+          return {
+            expanded: head?.getAttribute('aria-expanded'),
+            rows,
+            stored,
+          };
+        })()`)
+        assert.equal(foldMigrated.expanded, 'false', `[mux live R3-3] legacy folded session group must remain collapsed after upgrade (${JSON.stringify(foldMigrated)})`)
+        assert.equal(foldMigrated.rows, 0, '[mux live R3-3] collapsed session group hides its rows')
+        assert.ok(Array.isArray(foldMigrated.stored) && foldMigrated.stored.includes('sess:1|herdr|'), `[mux live R3-3] legacy fold ID migrated to canonical ID (${JSON.stringify(foldMigrated.stored)})`)
+        assert.ok(foldMigrated.stored.includes('sess:offline-host · kept'), '[mux live R3-3] unrelated saved fold IDs preserved')
+        assert.ok(!foldMigrated.stored.includes('sess:beta · herdr'), '[mux live R3-3] old display-text fold ID removed after migration')
+        // Clicking header expands cleanly
+        await evalJson(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head').click()`)
+        await waitFor(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head')?.getAttribute('aria-expanded') === 'true'`, 'mux live R3-3: clicking migrated header expands group')
+        // Restore sidebarGroup to default so subsequent checks aren't affected
+        await evalJson(`(() => {
+          for (const pk of ['corral.prefs.1', 'corral.prefs.last']) {
+            const prefs = JSON.parse(localStorage.getItem(pk) || '{}');
+            prefs.sidebarGroup = 'status';
+            localStorage.setItem(pk, JSON.stringify(prefs));
+          }
+          localStorage.removeItem('corral.u.1.convo.sideFold');
+          localStorage.removeItem('corral.convo.sideFold');
+        })()`)
+      } finally {
+        await setLiveSessions(null)
+      }
+    }
+
+    if (onlyMux) return
 
     // ------------------------------------------------------------------------
     // Part 2B: Live React app checks in headless Chromium (one warmed SPA page)

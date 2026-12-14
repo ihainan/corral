@@ -100,7 +100,8 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { agentKey, sessionGroupKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { MuxIcon } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
@@ -375,7 +376,9 @@ const whereOf = (e: Entry, hosts: number, title = '') => {
 // Its tab's name, where its workspace has more than one (one alone says nothing).
 const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : '')
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
-const sessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
+  sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${sessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
 // it runs in, before its program's name — several "claude" are not told
@@ -2286,6 +2289,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         title: row?.title ?? e.row?.a.agent ?? e.s.host_name,
         where: row?.where ?? '',
         program: row?.program ?? e.row?.a.agent ?? kept?.bind?.agent,
+        mux: sessionMuxKind(e.s),
         identity: broadcastIdentityFromBind(live?.bind ?? kept?.bind, fallbackIdentity),
         eligibility,
       }
@@ -3397,12 +3401,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {wbOn && <Rail active="agents" shown={active} />}
       {wbOn && (
         <StatusBar>
-          {cur && (
-            <StatusItem mark={failed ? 'trouble' : 'on'} title={failed ? t('agents.failed') : undefined}>
-              {cur.s.host_name}
-              {cur.s.display_name ? ' · ' + cur.s.display_name : cur.s.persistence && cur.s.persistence !== 'none' ? ' · ' + cur.s.persistence : ''}
-            </StatusItem>
-          )}
+          {cur && (() => {
+            const parts = sessionOptionParts(cur.s)
+            const tip = failed ? t('agents.failed') : parts.fullText
+            return (
+              <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
+                {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
+                <span className="wb-status-session-main mux-name">
+                  {parts.host}
+                  {parts.name ? (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span className="sr-only">, </span>
+                      {parts.name}
+                    </>
+                  ) : null}
+                </span>
+                {parts.mux && (
+                  <>
+                    <span className="sr-only">, </span>
+                    <span className="wb-status-session-kind">{parts.mux}</span>
+                  </>
+                )}
+              </StatusItem>
+            )
+          })()}
           {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
           {/* (The focused conversation fills this: its branch, the quota.) */}
           <span className="wb-status-slot" />
@@ -3740,7 +3763,7 @@ function buildAgentListRows(opts: {
         ...rowLabel,
         now: waitNow,
         program: r.a.agent,
-        mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
+        mux: sessionMuxKind(e.s),
         status: st,
         liveStatus: st,
         lost: r.lost,
@@ -3773,6 +3796,8 @@ function buildAgentListRows(opts: {
         sessionGroup: sessionGroupOf(e, all),
         hostId: e.s.host_id,
         hostName: e.s.host_name,
+        sessionGroupKey: sessionGroupKey(e.s),
+        sessionGroupLegacy: legacySessionGroupOf(e, all),
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
@@ -3818,7 +3843,7 @@ function buildAgentListRows(opts: {
       where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
-      mux: e.s.persistence === 'tmux' ? 'tmux' : undefined,
+      mux: sessionMuxKind(e.s),
       status: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
       liveStatus: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
       reconnecting: e.s.state === 'reconnecting' || undefined,
@@ -3836,6 +3861,8 @@ function buildAgentListRows(opts: {
       sessionGroup: sessionGroupOf(e, all),
       hostId: e.s.host_id,
       hostName: e.s.host_name,
+      sessionGroupKey: sessionGroupKey(e.s),
+      sessionGroupLegacy: legacySessionGroupOf(e, all),
       onPick: (how) => onPick(e, how),
       ...(menuOf ? { menu: () => menuOf(e) } : {}),
     }
