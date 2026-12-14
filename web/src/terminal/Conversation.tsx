@@ -7380,7 +7380,15 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 ) : (
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
-                <span className="convo-list-gname mux-name">{label}</span>
+                {g.kind === 'session' && g.mux && label.endsWith(` · ${g.mux}`) ? (
+                  <>
+                    <span className="convo-list-gname mux-name">{label.slice(0, -(g.mux.length + 3))}</span>
+                    <span className="sr-only">, </span>
+                    <span className="convo-list-gmux">{g.mux}</span>
+                  </>
+                ) : (
+                  <span className="convo-list-gname mux-name">{label}</span>
+                )}
                 <span className="convo-list-gcount">{g.headerCount}</span>
                 <span className="convo-list-gend">
                   {collapsedDot && <span className={'convo-list-gdot is-' + collapsedDot} aria-hidden="true" />}

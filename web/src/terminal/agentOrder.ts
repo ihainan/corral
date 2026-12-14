@@ -60,7 +60,8 @@ export interface ConvoListRow {
   placeAs?: { status: ConvoListRow['status']; since?: number; cmds?: RowCmds } // (the one shown: where it is placed meanwhile, see asHeld)
   pinned?: number // pinned at the top: its place among the pinned (the order they were pinned)
   projectKey?: string // normalized working directory path (for "Group by project")
-  sessionGroup?: string // host + session label (for "Group by session")
+  sessionGroup?: string // host + session display label (for "Group by session")
+  sessionGroupKey?: string // canonical session identity key (prevents merging distinct sessions with identical labels)
   parentKey?: string // agentKey of confirmed herdr parent within the same server
   lineageSource?: string
   waitKind?: string // when liveStatus === 'blocked', classified wait kind matching askTextData.json
@@ -1155,7 +1156,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
   // stay nested under their parent (and remain visible even if the bucket/parent is collapsed).
   const isProject = groupMode === 'project'
   const bucketKeyOf = (r: ConvoListRow) => {
-    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroup ?? '')
+    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroupKey || r.sessionGroup || '')
     return rawKey || '__other__'
   }
   const remByKey = new Map<string, ConvoListRow>()
@@ -1202,7 +1203,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
   const buckets = new Map<string, { label?: string; labelKey?: I18nKey; sub?: string; rows: ConvoListRow[]; isFallback: boolean }>()
 
   for (const r of nonBlocked) {
-    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroup ?? '')
+    const rawKey = isProject ? (r.projectKey ?? '') : (r.sessionGroupKey || r.sessionGroup || '')
     const isFallback = !rawKey
     const mapKey = isFallback ? '__other__' : rawKey
     let b = buckets.get(mapKey)
@@ -1211,7 +1212,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         ? { labelKey: 'convo.group.other', rows: [], isFallback: true }
         : isProject
           ? { label: labels?.get(rawKey) ?? rawKey, sub: rawKey === '~' ? undefined : rawKey, rows: [], isFallback: false }
-          : { label: rawKey, rows: [], isFallback: false }
+          : { label: r.sessionGroup || rawKey, rows: [], isFallback: false }
       buckets.set(mapKey, b)
     }
     b.rows.push(r)

@@ -80,6 +80,8 @@ export function MuxBadge({
 
 // Unified single-line session row content: mux icon + host + session name +
 // explicit mux type text (never truncated even for long session names).
+// Includes visually hidden ", " separators so screen readers announce host,
+// session name, and multiplexer type distinctly instead of concatenating them.
 export function SessionOptionRow({
   session,
   hostOnly,
@@ -98,11 +100,17 @@ export function SessionOptionRow({
         {parts.name && (
           <>
             <span className="session-opt-sep" aria-hidden="true"> · </span>
+            <span className="sr-only">, </span>
             <span className="session-opt-name">{parts.name}</span>
           </>
         )}
       </span>
-      {parts.mux && <span className="session-opt-kind">{parts.mux}</span>}
+      {parts.mux && (
+        <>
+          <span className="sr-only">, </span>
+          <span className="session-opt-kind">{parts.mux}</span>
+        </>
+      )}
     </span>
   )
 }

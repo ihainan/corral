@@ -368,12 +368,24 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
    into): what is past its room is cut at the left part's end, the quota last of it; a long branch takes no more
    than its share; narrower, the quota's times to reset go, then the quota (it is in the context's details too) — 11-23. */
 .wb-status-left .wb-status-item, .wb-status-left .convo-runs.in-status, .wb-status-counts { flex: none; }
+.wb-status-left > .wb-status-item.wb-status-session { flex: 0 1 auto; min-width: 0; max-width: min(320px, 38vw); }
+.wb-status-session-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.wb-status-session-kind {
+  flex: none; display: inline-flex; align-items: center;
+  padding: 0 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--wb-fg-3, var(--fg-3)) 14%, transparent);
+  color: var(--wb-fg-2, var(--fg-2));
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  white-space: nowrap;
+}
+@media (forced-colors: active) { .wb-status-session-kind { border: 1px solid CanvasText; } }
 .wb-status-branch { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1099px) { .wb-quota-until { display: none; } }
 @media (max-width: 959px) {
   .wb-status { gap: 10px; }
   .wb-status-left { gap: 10px; }
   .wb-status-left > .wb-status-item:first-child { flex: 0 1 auto; max-width: 120px; }
+  .wb-status-left > .wb-status-item.wb-status-session { max-width: min(200px, 34vw); }
   .wb-status-branch { max-width: 104px; }
   .wb-quota { gap: 8px; }
   .wb-quota-label-text { display: none; }
@@ -6903,6 +6915,13 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.pick-title-row.is-nowrap {
+  flex-wrap: nowrap;
+}
+.pick-title-row.is-nowrap > .pick-title {
+  flex: 0 1 auto;
   min-width: 0;
 }
 .pick-rec-badge {

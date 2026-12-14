@@ -24,7 +24,7 @@ import {
   validateTmuxSessionName,
 } from '../terminal/sessionRenamePolicy'
 import { MuxIcon } from '../terminal/muxIcons'
-import { runningChoiceLabel } from '../terminal/sessionName'
+import { runningChoiceLabel, runningChoiceName } from '../terminal/sessionName'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -307,22 +307,35 @@ export function OpenPicker(props: {
           <h3 id="pick-running">{t('picker.running')}</h3>
           <ul className="pick-list">
             {found.running.map((r) => {
+              const runName = runningChoiceName(r)
               const what = runningChoiceLabel(r)
+              const muxKind = r.kind === 'herdr' || r.kind === 'tmux' ? r.kind : null
               const when = relTime(r.created_at)
               const anotherChoice = openAnotherTabChoice(r)
+              const mainTitle = r.title || runName || what
               return (
                 <li key={r.id} className={anotherChoice ? 'pick-row-with-menu' : undefined}>
                   <button type="button" className="pick-item" disabled={props.busy} onClick={() => navigate('/t/' + r.id)}>
                     <span className="pick-icon">
-                      {r.kind === 'herdr' || r.kind === 'tmux' ? (
-                        <MuxIcon kind={r.kind} size={16} />
+                      {muxKind ? (
+                        <MuxIcon kind={muxKind} size={16} />
                       ) : (
                         <CornerDownRight size={16} />
                       )}
                     </span>
                     <span className="pick-main">
-                      <span className="pick-title mux-name">{r.title || what}</span>
-                      {r.title && <span className="pick-sub">{what}</span>}
+                      <span className="pick-title-row is-nowrap">
+                        <span className="pick-title mux-name">{mainTitle}</span>
+                        {muxKind && (
+                          <>
+                            <span className="sr-only">, </span>
+                            <span className="session-opt-kind">{muxKind}</span>
+                          </>
+                        )}
+                      </span>
+                      {r.title && runName && runName !== r.title && (
+                        <span className="pick-sub mux-name">{runName}</span>
+                      )}
                     </span>
                     <span className="pick-meta">{when}</span>
                   </button>

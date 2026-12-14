@@ -1,18 +1,22 @@
 // Reusable accessible select dropdown with a custom listbox (ARIA Select-Only
-// Combobox on desktop/tablet, bottom-sheet Dialog listbox on touch/narrow
-// phones so soft keyboards and viewport edges never cover the list).
+// Combobox on desktop/tablet portaled inside the active modal dialog when
+// opened inside one, and a bottom-sheet Dialog listbox on touch/narrow phones
+// so soft keyboards and viewport edges never cover the list).
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
 import { t } from '../i18n'
-import { CLOSE_MENUS, Dialog, isCoarse, leaveField, swallowNextClick, useLayer } from './ui'
+import { CLOSE_MENUS, Dialog, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
 import {
   computePopoverPosition,
   findFirstEnabledIndex,
   findLastEnabledIndex,
   findNextEnabledIndex,
-  findTypeaheadMatch,
+  resolveActiveValue,
+  stepTypeahead,
+  TYPEAHEAD_WINDOW_MS,
   type PopoverPlacement,
+  type TypeaheadState,
   type ViewportRect,
 } from './listboxSelectLogic'
 
@@ -38,6 +42,8 @@ export interface ListboxSelectProps<T extends string = string> {
   disabled?: boolean
   invalid?: boolean
   className?: string
+  /** Fallback focus target if the trigger unmounts immediately after selection. */
+  fallbackFocus?: () => HTMLElement | null
   onChange: (value: T) => void
 }
 
@@ -54,11 +60,6 @@ function readViewport(): ViewportRect {
   }
 }
 
-function shouldUseSheet(): boolean {
-  if (typeof window === 'undefined') return false
-  return isCoarse() || window.innerWidth <= 520
-}
-
 export function ListboxSelect<T extends string = string>({
   id,
   label,
@@ -69,23 +70,40 @@ export function ListboxSelect<T extends string = string>({
   disabled,
   invalid,
   className,
+  fallbackFocus,
   onChange,
 }: ListboxSelectProps<T>) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const listId = `lb-${uid}-list`
+  const sheetDialogId = `lb-${uid}-sheet`
   const optId = (idx: number) => `lb-${uid}-opt-${idx}`
 
+  const coarse = useMedia('(pointer: coarse)')
+  const narrow = useMedia('(max-width: 520px)')
+  const useSheetMode = coarse || narrow
+
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const sheetListRef = useRef<HTMLDivElement>(null)
+  const fallbackFocusRef = useRef(fallbackFocus)
+  fallbackFocusRef.current = fallbackFocus
+
   const [open, setOpen] = useState(false)
   const [sheet, setSheet] = useState(false)
   const [anchor, setAnchor] = useState<DOMRect | null>(null)
-  const [activeIdx, setActiveIdx] = useState(-1)
+  const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null)
+  // Track highlighted option by its stable value (never its array index) so
+  // live list refreshes cannot silently shift Enter onto a different option.
+  const [activeValue, setActiveValue] = useState<T | null>(null)
 
-  const typeBufRef = useRef('')
+  const typeStateRef = useRef<TypeaheadState>({ buffer: '', lastAt: 0 })
   const typeTimerRef = useRef<number | null>(null)
+  // Synchronous selected value ref so rapid multi-char keystrokes before React
+  // commits still match against the latest committed selection.
+  const committedValueRef = useRef<T>(value)
+  committedValueRef.current = value
 
   const clearTypeahead = useCallback(() => {
-    typeBufRef.current = ''
+    typeStateRef.current = { buffer: '', lastAt: 0 }
     if (typeTimerRef.current !== null) {
       window.clearTimeout(typeTimerRef.current)
       typeTimerRef.current = null
@@ -97,52 +115,103 @@ export function ListboxSelect<T extends string = string>({
   const selectedIdx = options.findIndex((o) => o.value === value)
   const selectedOption = selectedIdx >= 0 ? options[selectedIdx] : null
 
+  const resolvedActiveValue = resolveActiveValue(options, activeValue)
+  const activeIdx =
+    resolvedActiveValue !== null
+      ? options.findIndex((o) => o.value === resolvedActiveValue && !o.disabled)
+      : -1
+
+  // Clear activeValue if the previously highlighted option disappeared or became disabled.
+  useEffect(() => {
+    if (!open) return
+    if (activeValue !== resolvedActiveValue) {
+      setActiveValue(resolvedActiveValue)
+    }
+  }, [open, activeValue, resolvedActiveValue])
+
+  const restoreTriggerOrFallback = useCallback(() => {
+    const tryFocus = () => {
+      const trig = triggerRef.current
+      if (trig && trig.isConnected) {
+        trig.focus()
+        return
+      }
+      const fb = fallbackFocusRef.current?.()
+      if (fb && fb.isConnected) fb.focus()
+    }
+    tryFocus()
+    // Re-check after React commits in case selecting the sole remaining option
+    // unmounted the trigger in the same update.
+    queueMicrotask(() => {
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      const trig = triggerRef.current
+      if (trig && trig.isConnected) {
+        if (active !== trig) trig.focus()
+        return
+      }
+      if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
+        const fb = fallbackFocusRef.current?.()
+        if (fb && fb.isConnected) fb.focus()
+      }
+    })
+  }, [])
+
   const close = useCallback(
     (refocus = false) => {
       setOpen(false)
       setAnchor(null)
+      setPortalTarget(null)
+      setActiveValue(null)
       clearTypeahead()
-      if (refocus) triggerRef.current?.focus()
+      if (refocus) restoreTriggerOrFallback()
     },
-    [clearTypeahead],
+    [clearTypeahead, restoreTriggerOrFallback],
   )
 
   const openMenu = useCallback(
     (initialIdx?: number) => {
       if (disabled) return
-      const useSheet = shouldUseSheet()
-      if (useSheet) leaveField()
-      const rect = triggerRef.current?.getBoundingClientRect() ?? null
-      const fallback =
+      if (useSheetMode) leaveField()
+      const trig = triggerRef.current
+      const rect = trig?.getBoundingClientRect() ?? null
+      const modalHost = trig?.closest<HTMLElement>('[aria-modal="true"]') ?? null
+      const fallbackIdx =
         selectedIdx >= 0 && !options[selectedIdx]?.disabled
           ? selectedIdx
           : findFirstEnabledIndex(options)
-      setActiveIdx(initialIdx !== undefined && initialIdx >= 0 ? initialIdx : fallback)
-      setSheet(useSheet)
+      const targetIdx = initialIdx !== undefined && initialIdx >= 0 ? initialIdx : fallbackIdx
+      setActiveValue(targetIdx >= 0 && options[targetIdx] && !options[targetIdx].disabled ? options[targetIdx].value : null)
+      setSheet(useSheetMode)
       setAnchor(rect)
+      setPortalTarget(modalHost)
       setOpen(true)
     },
-    [disabled, options, selectedIdx],
+    [disabled, options, selectedIdx, useSheetMode],
+  )
+
+  const commitValue = useCallback(
+    (nextVal: T) => {
+      if (nextVal !== committedValueRef.current) {
+        committedValueRef.current = nextVal
+        onChange(nextVal)
+      }
+    },
+    [onChange],
   )
 
   const commit = useCallback(
     (nextVal: T) => {
       close(true)
-      if (nextVal !== value) onChange(nextVal)
+      commitValue(nextVal)
     },
-    [close, onChange, value],
+    [close, commitValue],
   )
 
-  // Keep activeIdx valid if options change while open.
+  // Focus sheet listbox on open and scroll active option into view.
   useEffect(() => {
-    if (!open) return
-    if (activeIdx >= 0 && activeIdx < options.length && !options[activeIdx].disabled) return
-    const next =
-      selectedIdx >= 0 && !options[selectedIdx]?.disabled
-        ? selectedIdx
-        : findFirstEnabledIndex(options)
-    setActiveIdx(next)
-  }, [open, activeIdx, options, selectedIdx])
+    if (!open || !sheet) return
+    sheetListRef.current?.focus({ preventScroll: true })
+  }, [open, sheet])
 
   useEffect(() => {
     if (!open || !sheet || activeIdx < 0) return
@@ -151,33 +220,37 @@ export function ListboxSelect<T extends string = string>({
 
   const runTypeahead = useCallback(
     (char: string, applyDirectly: boolean) => {
-      const ch = char.toLowerCase()
-      const prev = typeBufRef.current
-      const repeatingSame = prev.length === 1 && prev === ch
-      const nextBuf = repeatingSame ? ch : prev + ch
-      typeBufRef.current = nextBuf
+      const now = Date.now()
+      const curIdx = applyDirectly
+        ? options.findIndex((o) => o.value === committedValueRef.current)
+        : activeIdx
+      const { nextIndex, nextState } = stepTypeahead(
+        options,
+        curIdx,
+        char,
+        typeStateRef.current,
+        now,
+        TYPEAHEAD_WINDOW_MS,
+      )
+      typeStateRef.current = nextState
       if (typeTimerRef.current !== null) window.clearTimeout(typeTimerRef.current)
       typeTimerRef.current = window.setTimeout(() => {
-        typeBufRef.current = ''
+        typeStateRef.current = { buffer: '', lastAt: 0 }
         typeTimerRef.current = null
-      }, 650)
+      }, TYPEAHEAD_WINDOW_MS)
 
-      const cur = applyDirectly ? selectedIdx : activeIdx
-      let idx = findTypeaheadMatch(options, cur, nextBuf, repeatingSame || applyDirectly)
-      if (idx < 0 && nextBuf.length > 1) {
-        typeBufRef.current = ch
-        idx = findTypeaheadMatch(options, cur, ch, true)
-      }
-      if (idx >= 0) {
-        if (applyDirectly) {
-          const opt = options[idx]
-          if (opt && !opt.disabled && opt.value !== value) onChange(opt.value)
-        } else {
-          setActiveIdx(idx)
+      if (nextIndex >= 0) {
+        const opt = options[nextIndex]
+        if (opt && !opt.disabled) {
+          if (applyDirectly) {
+            commitValue(opt.value)
+          } else {
+            setActiveValue(opt.value)
+          }
         }
       }
     },
-    [activeIdx, onChange, options, selectedIdx, value],
+    [activeIdx, commitValue, options],
   )
 
   const handleOpenKeyDown = useCallback(
@@ -185,30 +258,32 @@ export function ListboxSelect<T extends string = string>({
       if (e.nativeEvent.isComposing) return
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setActiveIdx((cur) => findNextEnabledIndex(options, cur, 1))
+        const nextIdx = findNextEnabledIndex(options, activeIdx, 1)
+        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setActiveIdx((cur) => findNextEnabledIndex(options, cur, -1))
+        const nextIdx = findNextEnabledIndex(options, activeIdx, -1)
+        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
         return
       }
       if (e.key === 'Home') {
         e.preventDefault()
-        setActiveIdx(findFirstEnabledIndex(options))
+        const nextIdx = findFirstEnabledIndex(options)
+        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
         return
       }
       if (e.key === 'End') {
         e.preventDefault()
-        setActiveIdx(findLastEnabledIndex(options))
+        const nextIdx = findLastEnabledIndex(options)
+        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
         return
       }
-      if (e.key === 'Enter' || (e.key === ' ' && !typeBufRef.current)) {
+      if (e.key === 'Enter' || (e.key === ' ' && !typeStateRef.current.buffer)) {
         e.preventDefault()
         if (activeIdx >= 0 && options[activeIdx] && !options[activeIdx].disabled) {
           commit(options[activeIdx].value)
-        } else {
-          close(true)
         }
         return
       }
@@ -219,7 +294,9 @@ export function ListboxSelect<T extends string = string>({
         return
       }
       if (e.key === 'Tab') {
-        close(false)
+        // In popover mode, Tab closes the dropdown and moves focus on.
+        // In modal sheet mode, let Dialog's focus trap cycle Tab to the Cancel button.
+        if (!sheet) close(false)
         return
       }
       if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -227,7 +304,7 @@ export function ListboxSelect<T extends string = string>({
         runTypeahead(e.key, false)
       }
     },
-    [activeIdx, close, commit, options, runTypeahead],
+    [activeIdx, close, commit, options, runTypeahead, sheet],
   )
 
   const onTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
@@ -246,6 +323,18 @@ export function ListboxSelect<T extends string = string>({
       openMenu(selectedIdx >= 0 ? selectedIdx : findLastEnabledIndex(options))
       return
     }
+    if (e.key === 'Home') {
+      e.preventDefault()
+      const idx = findFirstEnabledIndex(options)
+      if (idx >= 0) commitValue(options[idx].value)
+      return
+    }
+    if (e.key === 'End') {
+      e.preventDefault()
+      const idx = findLastEnabledIndex(options)
+      if (idx >= 0) commitValue(options[idx].value)
+      return
+    }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       openMenu()
@@ -258,6 +347,7 @@ export function ListboxSelect<T extends string = string>({
   }
 
   const triggerOf = useCallback(() => triggerRef.current, [])
+  const fallbackOf = useCallback(() => fallbackFocusRef.current?.() ?? null, [])
 
   const renderOptions = (inSheet: boolean) =>
     options.map((opt, idx) => {
@@ -279,7 +369,7 @@ export function ListboxSelect<T extends string = string>({
             (opt.disabled ? ' is-disabled' : '')
           }
           onMouseDown={(e) => e.preventDefault()}
-          onMouseEnter={() => !opt.disabled && setActiveIdx(idx)}
+          onMouseEnter={() => !opt.disabled && setActiveValue(opt.value)}
           onClick={() => !opt.disabled && commit(opt.value)}
         >
           <span className="listbox-select-opt-body">{opt.render ?? opt.text}</span>
@@ -298,9 +388,10 @@ export function ListboxSelect<T extends string = string>({
         type="button"
         role="combobox"
         className={'input listbox-select-trigger' + (className ? ' ' + className : '')}
-        aria-haspopup="listbox"
+        aria-haspopup={useSheetMode ? 'dialog' : 'listbox'}
         aria-expanded={open}
-        aria-controls={open ? listId : undefined}
+        aria-controls={open ? (sheet ? sheetDialogId : listId) : undefined}
+        aria-owns={open && !sheet ? listId : undefined}
         aria-activedescendant={open && !sheet && activeIdx >= 0 ? optId(activeIdx) : undefined}
         aria-labelledby={labelledBy}
         aria-label={labelledBy ? undefined : label}
@@ -326,12 +417,14 @@ export function ListboxSelect<T extends string = string>({
           sheet
           onClose={() => close(false)}
           returnFocus={triggerOf}
+          fallbackFocus={fallbackOf}
           className="listbox-select-sheet"
-          pinFocus={`#${listId}`}
+          dialogProps={{ id: sheetDialogId }}
         >
           <div className="handle" aria-hidden="true" />
           <div className="sheet-heading">{label}</div>
           <div
+            ref={sheetListRef}
             id={listId}
             role="listbox"
             tabIndex={0}
@@ -342,7 +435,7 @@ export function ListboxSelect<T extends string = string>({
           >
             {renderOptions(true)}
           </div>
-          <button type="button" className="btn btn-block" onClick={() => close(false)}>
+          <button type="button" className="btn btn-block" onClick={() => close(true)}>
             {t('common.cancel')}
           </button>
         </Dialog>
@@ -353,6 +446,7 @@ export function ListboxSelect<T extends string = string>({
           listId={listId}
           label={label}
           anchor={anchor}
+          portalTarget={portalTarget}
           activeId={activeIdx >= 0 ? optId(activeIdx) : undefined}
           trigger={triggerOf}
           onClose={(refocus) => close(refocus)}
@@ -368,6 +462,7 @@ function ListboxPopover({
   listId,
   label,
   anchor,
+  portalTarget,
   activeId,
   trigger,
   onClose,
@@ -376,6 +471,7 @@ function ListboxPopover({
   listId: string
   label: string
   anchor: DOMRect
+  portalTarget: HTMLElement | null
   activeId?: string
   trigger: () => HTMLElement | null
   onClose: (refocus: boolean) => void
@@ -460,6 +556,7 @@ function ListboxPopover({
     }
   }, [])
 
+  const mountNode = portalTarget && portalTarget.isConnected ? portalTarget : document.body
   return createPortal(
     <div
       ref={ref}
@@ -476,6 +573,6 @@ function ListboxPopover({
     >
       {children}
     </div>,
-    document.body,
+    mountNode,
   )
 }

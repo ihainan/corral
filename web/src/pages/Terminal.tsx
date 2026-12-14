@@ -58,7 +58,7 @@ import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenReque
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
-import { agentKey, sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/sessionName'
+import { agentKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
 import { MuxIcon } from '../terminal/muxIcons'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
@@ -3508,10 +3508,37 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               }}
             >
               <span className="term-host">
-                {info && sessionMuxKind(info) && <MuxIcon kind={sessionMuxKind(info)!} size={14} className="term-host-mux-ic" />}
-                <span className="term-host-name mux-name">
-                  {info ? (sessionMuxKind(info) ? sessionOptionLabel(info) : `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}`) : ''}
-                </span>
+                {info && (() => {
+                  const parts = sessionOptionParts(info)
+                  const fallback = `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}`
+                  return (
+                    <>
+                      {parts.mux && <MuxIcon kind={parts.mux} size={14} className="term-host-mux-ic" />}
+                      <span className="term-host-name mux-name">
+                        {parts.mux
+                          ? (
+                            <>
+                              {parts.host}
+                              {parts.name ? (
+                                <>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="sr-only">, </span>
+                                  {parts.name}
+                                </>
+                              ) : null}
+                            </>
+                          )
+                          : fallback}
+                      </span>
+                      {parts.mux && (
+                        <>
+                          <span className="sr-only">, </span>
+                          <span className="term-host-mux-kind">{parts.mux}</span>
+                        </>
+                      )}
+                    </>
+                  )
+                })()}
                 <ChevronDown size={12} strokeWidth={2.25} aria-hidden="true" />
               </span>
               <span className={'term-status ' + statusClass} aria-live="polite">
@@ -4081,11 +4108,42 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {wbOn && <Rail active="terminals" shown={active} />}
       {wbOn && (
         <StatusBar>
-          <StatusItem mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'} title={statusText}>
-            {info && sessionMuxKind(info) && <MuxIcon kind={sessionMuxKind(info)!} size={13} />}
-            <span className="mux-name">
-              {info ? (sessionMuxKind(info) ? sessionOptionLabel(info) : `${info.host_name} · ${sessionWhich(info, [info])}`) : ''}
-            </span>
+          <StatusItem
+            className="wb-status-session"
+            mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'}
+            title={info ? [sessionMuxKind(info) ? sessionOptionLabel(info) : `${info.host_name} · ${sessionWhich(info, [info])}`, statusText].filter(Boolean).join(' · ') : statusText}
+          >
+            {info && (() => {
+              const parts = sessionOptionParts(info)
+              const fallback = `${info.host_name} · ${sessionWhich(info, [info])}`
+              return (
+                <>
+                  {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
+                  <span className="wb-status-session-main mux-name">
+                    {parts.mux
+                      ? (
+                        <>
+                          {parts.host}
+                          {parts.name ? (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="sr-only">, </span>
+                              {parts.name}
+                            </>
+                          ) : null}
+                        </>
+                      )
+                      : fallback}
+                  </span>
+                  {parts.mux && (
+                    <>
+                      <span className="sr-only">, </span>
+                      <span className="wb-status-session-kind">{parts.mux}</span>
+                    </>
+                  )}
+                </>
+              )
+            })()}
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && !paused && <span>{statusText}</span>}

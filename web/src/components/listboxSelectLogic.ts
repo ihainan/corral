@@ -1,7 +1,10 @@
-// Pure keyboard navigation, typeahead, and viewport-clamped popover geometry
-// for ListboxSelect.
+// Pure keyboard navigation, typeahead, active-value resolution, and
+// viewport-clamped popover geometry for ListboxSelect.
 
-export interface ListboxNavOption {
+export const TYPEAHEAD_WINDOW_MS = 500
+
+export interface ListboxNavOption<T extends string = string> {
+  value?: T
   text: string
   disabled?: boolean
 }
@@ -35,11 +38,24 @@ export function findNextEnabledIndex(
   return -1
 }
 
+// Keep active highlight bound to the option's value (never its array index)
+// when options refresh while open. If the highlighted option was removed or
+// disabled, clear highlight to null rather than silently targeting another item.
+export function resolveActiveValue<T extends string>(
+  options: readonly (ListboxNavOption<T> & { value: T })[],
+  activeValue: T | null,
+): T | null {
+  if (activeValue === null) return null
+  const found = options.find((o) => o.value === activeValue && !o.disabled)
+  return found ? found.value : null
+}
+
 // Typeahead search (first-letter jump & multi-character prefix match):
-// - When `cycleFromCurrent` is true (e.g. pressing the same single character
-//   repeatedly), search starts after `currentIndex` and wraps around.
-// - Otherwise search starts at `currentIndex` (or 0 if none) so typing "ho"
-//   keeps the current match "Home Services" instead of skipping past it.
+// - When `cycleFromCurrent` is true (single-char jump or repeating the same
+//   single character), search starts after `currentIndex` and wraps around.
+// - When `cycleFromCurrent` is false (accumulated multi-character prefix like
+//   "al"), search starts at `currentIndex` so an already-matching option
+//   ("alpha") stays matched instead of jumping to "alpine".
 export function findTypeaheadMatch(
   options: readonly ListboxNavOption[],
   currentIndex: number,
@@ -61,6 +77,42 @@ export function findTypeaheadMatch(
     if (opt.text.trim().toLowerCase().startsWith(q)) return idx
   }
   return -1
+}
+
+export interface TypeaheadState {
+  buffer: string
+  lastAt: number
+}
+
+// Pure stateful typeahead step shared by closed and open ListboxSelect modes.
+// Accumulates characters typed within `windowMs` (500 ms) into a single prefix
+// so typing "al" with candidates [alpha, alpine] matches "alpha" once without
+// jumping to "alpine" on the second keystroke.
+export function stepTypeahead(
+  options: readonly ListboxNavOption[],
+  currentIndex: number,
+  char: string,
+  state: TypeaheadState,
+  now: number,
+  windowMs = TYPEAHEAD_WINDOW_MS,
+): { nextIndex: number; nextState: TypeaheadState } {
+  const ch = char.toLowerCase()
+  const expired = !state.buffer || now - state.lastAt > windowMs
+  const prev = expired ? '' : state.buffer
+  const repeatingSame = prev.length === 1 && prev === ch
+  const nextBuf = repeatingSame ? ch : prev + ch
+  const cycle = nextBuf.length === 1
+
+  let idx = findTypeaheadMatch(options, currentIndex, nextBuf, cycle)
+  let finalBuf = nextBuf
+  if (idx < 0 && nextBuf.length > 1) {
+    finalBuf = ch
+    idx = findTypeaheadMatch(options, currentIndex, ch, true)
+  }
+  return {
+    nextIndex: idx,
+    nextState: { buffer: idx >= 0 ? finalBuf : '', lastAt: now },
+  }
 }
 
 export interface PopoverAnchor {

@@ -96,7 +96,7 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/sessionName'
+import { agentKey, sessionGroupKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
 import { MuxIcon } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
@@ -3364,12 +3364,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {wbOn && <Rail active="agents" shown={active} />}
       {wbOn && (
         <StatusBar>
-          {cur && (
-            <StatusItem mark={failed ? 'trouble' : 'on'} title={failed ? t('agents.failed') : undefined}>
-              {sessionMuxKind(cur.s) && <MuxIcon kind={sessionMuxKind(cur.s)!} size={13} />}
-              <span>{sessionMuxKind(cur.s) ? sessionOptionLabel(cur.s) : cur.s.host_name}</span>
-            </StatusItem>
-          )}
+          {cur && (() => {
+            const parts = sessionOptionParts(cur.s)
+            const tip = failed ? t('agents.failed') : parts.fullText
+            return (
+              <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
+                {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
+                <span className="wb-status-session-main mux-name">
+                  {parts.host}
+                  {parts.name ? (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span className="sr-only">, </span>
+                      {parts.name}
+                    </>
+                  ) : null}
+                </span>
+                {parts.mux && (
+                  <>
+                    <span className="sr-only">, </span>
+                    <span className="wb-status-session-kind">{parts.mux}</span>
+                  </>
+                )}
+              </StatusItem>
+            )
+          })()}
           {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
           {/* (The focused conversation fills this: its branch, the quota.) */}
           <span className="wb-status-slot" />
@@ -3701,6 +3720,7 @@ function buildAgentListRows(opts: {
         pinned: pinAt(e.key),
         projectKey: normalizeProjectPath(r.a.cwd),
         sessionGroup: sessionGroupOf(e, all),
+        sessionGroupKey: sessionGroupKey(e.s),
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
@@ -3761,6 +3781,7 @@ function buildAgentListRows(opts: {
       placeAs,
       pinned: pinAt(e.key),
       sessionGroup: sessionGroupOf(e, all),
+      sessionGroupKey: sessionGroupKey(e.s),
       onPick: (how) => onPick(e, how),
       ...(menuOf ? { menu: () => menuOf(e) } : {}),
     }
