@@ -3913,7 +3913,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	resp := map[string]any{"ok": true}
-	if choiceKey, ok := isApprovalChoiceReply(keys, text); ok && still == nil {
+	if choiceKey, ok := isApprovalChoiceReply(keys, text); ok && still == nil && answeredInstID != "" {
 		choiceLabel := verifiedChoiceLabelFromScreen(agentKind, fullShown, choiceKey, menuWant)
 		if choiceLabel != "" {
 			u := currentUser(r)
@@ -3934,13 +3934,13 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			if agentSID == "" {
 				agentSID = agentSession(hp)
 			}
-			verifyID := s.startScreenApprovalConfirm(screenReceiptConfirmReq{
+			s.startLogApprovalConfirm(logReceiptConfirmReq{
 				sess:          sess,
 				socket:        socket,
 				pane:          pane,
 				agentKind:     agentKind,
 				agentSession:  agentSID,
-				origScreen:    fullShown,
+				logPath:       verifiedClaude.logPath,
 				origInstID:    answeredInstID,
 				toolName:      receiptTool,
 				command:       receiptCmd,
@@ -3948,17 +3948,8 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				choiceLabel:   choiceLabel,
 				actorID:       actorID,
 				actorUsername: actorUser,
-				readAsAgy:     readAsAgy,
-				readAsOCAnsi:  readAsOCAnsi,
 				isHerdr:       true,
 			})
-			if verifyID != "" {
-				resp["receipt_pending"] = true
-				resp["receipt_verify_id"] = verifyID
-				if answeredInstID != "" {
-					resp["receipt_instance_id"] = answeredInstID
-				}
-			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

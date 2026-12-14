@@ -62,19 +62,6 @@ export interface PushApprovalReceiptMsg {
   receipt: PushApprovalReceipt
 }
 
-export interface PushApprovalReceiptStatus {
-  session_id: string
-  pane?: string
-  instance_id?: string
-  verify_id?: string
-  status: 'timeout' | 'unconfirmed'
-}
-
-export interface PushApprovalReceiptStatusMsg {
-  t: 'approval_receipt_status'
-  status: PushApprovalReceiptStatus
-}
-
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
@@ -83,7 +70,6 @@ export type PushServerMsg =
   | PushInPageAlertMsg
   | PushSessionStateMsg
   | PushApprovalReceiptMsg
-  | PushApprovalReceiptStatusMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -218,26 +204,6 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           if (typeof rec.choice_key === 'string' && rec.choice_key) receipt.choice_key = rec.choice_key
           if (typeof rec.user_id === 'number' && Number.isFinite(rec.user_id)) receipt.user_id = rec.user_id
           return { t: 'approval_receipt', receipt }
-        }
-        return null
-      }
-      case 'approval_receipt_status': {
-        const st = v.status as Record<string, unknown> | undefined
-        if (
-          st &&
-          typeof st === 'object' &&
-          typeof st.session_id === 'string' &&
-          st.session_id &&
-          (st.status === 'timeout' || st.status === 'unconfirmed')
-        ) {
-          const out: PushApprovalReceiptStatus = {
-            session_id: st.session_id,
-            status: st.status,
-          }
-          if (typeof st.pane === 'string' && st.pane) out.pane = st.pane
-          if (typeof st.instance_id === 'string' && st.instance_id) out.instance_id = st.instance_id
-          if (typeof st.verify_id === 'string' && st.verify_id) out.verify_id = st.verify_id
-          return { t: 'approval_receipt_status', status: out }
         }
         return null
       }
@@ -421,7 +387,6 @@ export class PushEventClient {
   private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
   private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
-  private approvalReceiptStatusListeners = new Set<(st: PushApprovalReceiptStatus) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -513,11 +478,6 @@ export class PushEventClient {
   onApprovalReceipt(fn: (receipt: PushApprovalReceipt) => void): () => void {
     this.approvalReceiptListeners.add(fn)
     return () => void this.approvalReceiptListeners.delete(fn)
-  }
-
-  onApprovalReceiptStatus(fn: (st: PushApprovalReceiptStatus) => void): () => void {
-    this.approvalReceiptStatusListeners.add(fn)
-    return () => void this.approvalReceiptStatusListeners.delete(fn)
   }
 
   onAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
@@ -702,10 +662,6 @@ export class PushEventClient {
         }
         case 'approval_receipt': {
           this.approvalReceiptListeners.forEach((fn) => fn(msg.receipt))
-          break
-        }
-        case 'approval_receipt_status': {
-          this.approvalReceiptStatusListeners.forEach((fn) => fn(msg.status))
           break
         }
         case 'pong':

@@ -19,17 +19,13 @@ const pushLogic = await loadTs('../src/terminal/pushEventsLogic.ts')
 const { buildAgentGroups, buildHostFilterChips, hostFilterAriaKey, isTodoRow, isWaitingForUserRow, otherWaitingAgents, todoReasonOf, waitingBannerTarget } = agentOrder
 const {
   COMMAND_FOLD_LINES,
-  RECEIPT_CONFIRM_TIMEOUT_MS,
-  externalReceiptKey,
   foldCommandLines,
   formatReceiptText,
   formatReceiptWhen,
-  isDifferentPromptScreen,
   mergeApprovalReceipts,
   receiptMatchesActivePrompt,
   receiptMatchesConversation,
   resolveAuthoritativeCommand,
-  shouldShowExternalReceiptAfterReread,
 } = receiptLogic
 const { parsePushMessage } = pushLogic
 
@@ -167,11 +163,10 @@ assert.deepEqual(
 }
 
 // ============================================================================
-// C1/C2/C3/C4: Approval receipt logic, >12-line folding, screen confirmation,
-// log-authoritative command, and multi-user WS parsing
+// C1/C3/C4: Approval receipt logic, >12-line folding, log-authoritative command,
+// and multi-user WS parsing
 // ============================================================================
 assert.equal(COMMAND_FOLD_LINES, 12)
-assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
 
 {
   const lines12 = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`)
@@ -258,49 +253,11 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
 }
 
 {
-  // Review #4: Consecutive prompt A -> B detection and strict instance_id matching.
-  const promptA = { digest: 'd1', instance_id: 'toolu_A', text: 'Run npm test\n1. Yes\n2. No' }
-  const promptB = { digest: 'd2', instance_id: 'toolu_B', text: 'Run git push\n1. Yes\n2. No' }
-  assert.equal(isDifferentPromptScreen(promptA, { digest: 'd1', instance_id: 'toolu_A', text: promptA.text }), false)
-  assert.equal(isDifferentPromptScreen(promptA, { digest: 'd2', instance_id: 'toolu_A', text: promptA.text + '\n ' }), false)
-  assert.equal(isDifferentPromptScreen(promptA, promptB), true)
-  assert.equal(isDifferentPromptScreen({ digest: 'd1', text: 'A' }, { digest: 'd2', text: 'B' }), true)
-
+  // Strict instance_id matching for server-confirmed receipts (hard log/RPC evidence).
   assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, 'toolu_A'), true)
   assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, 'toolu_B'), false)
   assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, ''), false)
   assert.equal(receiptMatchesActivePrompt({ instance_id: '' }, 'toolu_A'), false)
-
-  // Round 3 Item 4: Bystander tab re-read verification for externalReceipt.
-  assert.equal(
-    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: '', hasChoices: false }),
-    true,
-    'bystander shows receipt after re-read confirms prompt A cleared cleanly',
-  )
-  assert.equal(
-    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: 'toolu_B', hasChoices: true }),
-    false,
-    'bystander must NOT hide prompt B buttons when fresh screen has toolu_B',
-  )
-  assert.equal(
-    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', { instance_id: '', hasChoices: true }),
-    false,
-    'bystander must NOT hide buttons when fresh screen shows unidentified choices',
-  )
-  assert.equal(
-    shouldShowExternalReceiptAfterReread({ instance_id: '' }, 'toolu_A', { instance_id: '', hasChoices: false }),
-    false,
-    'receipt without instance_id never matches',
-  )
-  assert.equal(
-    shouldShowExternalReceiptAfterReread({ instance_id: 'toolu_A' }, 'toolu_A', null),
-    false,
-    'failed re-read never blocks buttons',
-  )
-  assert.equal(
-    externalReceiptKey({ id: 7, instance_id: 'toolu_A', created_at: 12345 }),
-    '7:toolu_A:12345',
-  )
 }
 
 {
@@ -345,7 +302,7 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1' }), false)
   assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p2' }), false)
 
-  // Round 3 Items 4, 6, 8 wiring guards.
+  // Round 3/5 wiring guards: unread rejection, agent_session filter, and no screen-timeout receipt path.
   const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
   const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
   assert.equal(
@@ -358,27 +315,17 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
     'GET approval-receipts must pass agent_session filter',
   )
   assert.ok(
-    replyDialogSrc.includes('shouldShowExternalReceiptAfterReread(externalReceipt, prevInst, freshScreen)'),
-    'InlineReply must verify externalReceipt against a fresh screen re-read',
+    replyDialogSrc.includes('receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)'),
+    'InlineReply must match server-confirmed receipts strictly by instance_id',
+  )
+  assert.ok(
+    !replyDialogSrc.includes('timeoutNoResponse') && !replyDialogSrc.includes('sentUnconfirmed') && !replyDialogSrc.includes('onPushApprovalReceiptStatus'),
+    'InlineReply must not show screen-confirmation timeout or unconfirmed errors',
   )
   assert.ok(
     replyDialogSrc.includes('const pollActive = sent !== null || activeReceipt !== null'),
     'InlineReply must keep polling while showing a receipt so a new prompt clears it',
   )
-
-  const statusMsg = parsePushMessage(JSON.stringify({
-    t: 'approval_receipt_status',
-    status: {
-      verify_id: 'v-123',
-      session_id: 'sess-alice',
-      pane: 'w1:p1',
-      instance_id: 'toolu_7',
-      status: 'unconfirmed',
-    },
-  }))
-  assert.equal(statusMsg?.t, 'approval_receipt_status')
-  assert.equal(statusMsg.status.status, 'unconfirmed')
-  assert.equal(statusMsg.status.verify_id, 'v-123')
 
   const merged1 = mergeApprovalReceipts([], { ...wsMsg.receipt, id: 0 })
   const merged2 = mergeApprovalReceipts(merged1, wsMsg.receipt)

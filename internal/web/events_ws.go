@@ -585,18 +585,6 @@ func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) map[stri
 	return delivered
 }
 
-// ApprovalReceiptStatusEvent notifies the sender when server-side post-reply
-// screen verification ends without confirming the choice (either timed out with
-// the prompt still visible, or unconfirmed because a different prompt appeared
-// or the screen did not stabilize cleanly).
-type ApprovalReceiptStatusEvent struct {
-	SessionID  string `json:"session_id"`
-	Pane       string `json:"pane,omitempty"`
-	InstanceID string `json:"instance_id,omitempty"`
-	VerifyID   string `json:"verify_id,omitempty"`
-	Status     string `json:"status"` // "timeout" | "unconfirmed"
-}
-
 // BroadcastApprovalReceipt pushes a server-verified approval receipt over
 // /api/events/ws strictly to authorized viewers of the owning Corral session.
 func (h *eventHub) BroadcastApprovalReceipt(userIDs []int64, receipt store.ApprovalReceipt) {
@@ -609,25 +597,6 @@ func (h *eventHub) BroadcastApprovalReceipt(userIDs []int64, receipt store.Appro
 	}{
 		T:       "approval_receipt",
 		Receipt: receipt,
-	})
-	if err != nil {
-		return
-	}
-	h.broadcastRawToUsers(userIDs, payload)
-}
-
-// BroadcastApprovalReceiptStatus pushes a non-confirmed terminal outcome
-// ("timeout" or "unconfirmed") for a server-side approval verification attempt.
-func (h *eventHub) BroadcastApprovalReceiptStatus(userIDs []int64, ev ApprovalReceiptStatusEvent) {
-	if h == nil || len(userIDs) == 0 || ev.SessionID == "" || ev.Status == "" {
-		return
-	}
-	payload, err := json.Marshal(struct {
-		T      string                     `json:"t"`
-		Status ApprovalReceiptStatusEvent `json:"status"`
-	}{
-		T:      "approval_receipt_status",
-		Status: ev,
 	})
 	if err != nil {
 		return

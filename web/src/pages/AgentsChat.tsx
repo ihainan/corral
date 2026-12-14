@@ -7394,10 +7394,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             <InlineReply
               key={replyTo.key}
               target={replyTo}
-              sessionId={sid}
-              pane={cur.pane}
               externalReceipt={liveReceipt}
-              onReceiptConfirmed={handleReceiptConfirmed}
               resizedAt={0}
               active={kActive}
               held={() => false}

@@ -9361,7 +9361,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			s.waitAlerts.resetApprovalCount(tag)
 			s.waitAlerts.resetDoneCount(tag)
 		}
-		if what == "reply" {
+		if what == "reply" && semInstanceID != "" {
 			if choiceKey, ok := isApprovalChoiceReply(b.Keys, text); ok {
 				choiceLabel := verifiedChoiceLabelFromScreen(front.agent, initialReplyScreen, choiceKey, b.Choice)
 				if choiceLabel != "" {
@@ -9372,14 +9372,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						actorID = u.ID
 						actorUser = u.Username
 					}
-					verifyID := s.startScreenApprovalConfirm(screenReceiptConfirmReq{
+					s.startLogApprovalConfirm(logReceiptConfirmReq{
 						sess:          sess,
 						socket:        socket,
 						pane:          b.Pane,
 						agentKind:     front.agent,
 						agentSession:  front.sid,
 						logPath:       front.log,
-						origScreen:    initialReplyScreen,
 						origInstID:    semInstanceID,
 						choiceKey:     choiceKey,
 						choiceLabel:   choiceLabel,
@@ -9387,13 +9386,6 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						actorUsername: actorUser,
 						isHerdr:       sess.CurrentPersistence() == store.PersistHerdr,
 					})
-					if verifyID != "" {
-						resp["receipt_pending"] = true
-						resp["receipt_verify_id"] = verifyID
-						if semInstanceID != "" {
-							resp["receipt_instance_id"] = semInstanceID
-						}
-					}
 				}
 			}
 		}

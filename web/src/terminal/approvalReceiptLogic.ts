@@ -5,10 +5,6 @@ import type { PushApprovalReceipt } from './pushEventsLogic'
 // folding with a "Show all (N lines)" toggle (C3).
 export const COMMAND_FOLD_LINES = 12
 
-// Client safety fallback timeout (slightly above the server's 5s verification
-// window) so the card never stays stuck in "Sending..." if the WS drops.
-export const RECEIPT_CONFIRM_TIMEOUT_MS = 6500
-
 export interface FoldedLines {
   visible: string[]
   total: number
@@ -108,23 +104,9 @@ export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): A
   return { lines: null, fromLog: false }
 }
 
-// Reports whether freshScreen shows a different prompt than prevScreen (e.g.
-// prompt B appeared after prompt A), so the card immediately clears A's receipt
-// and never lets A's receipt hide B's buttons.
-export function isDifferentPromptScreen(
-  prev: { digest: string; instance_id?: string; text?: string } | null | undefined,
-  fresh: { digest: string; instance_id?: string; text?: string } | null | undefined,
-): boolean {
-  if (!prev || !fresh) return false
-  if (prev.instance_id && fresh.instance_id) return prev.instance_id !== fresh.instance_id
-  if (!prev.instance_id && fresh.instance_id) return true
-  if (prev.instance_id && !fresh.instance_id && prev.digest !== fresh.digest) return true
-  if (prev.digest === fresh.digest) return false
-  return (prev.text ?? '').trim() !== (fresh.text ?? '').trim()
-}
-
-// Checks whether a server receipt belongs strictly to the active prompt on screen
-// (requires matching non-empty instance_id; never matches by time window).
+// Checks whether a server-confirmed receipt (backed by hard session-log result
+// or structured corrald RPC evidence) belongs strictly to the active prompt on
+// screen (requires matching non-empty instance_id; never matches by time window).
 export function receiptMatchesActivePrompt(
   receipt: Pick<PushApprovalReceipt, 'instance_id'> | null | undefined,
   screenInstanceId?: string,
@@ -134,31 +116,6 @@ export function receiptMatchesActivePrompt(
   const scrInst = screenInstanceId?.trim() ?? ''
   if (!recInst || !scrInst) return false
   return recInst === scrInst
-}
-
-export function externalReceiptKey(receipt: Pick<PushApprovalReceipt, 'id' | 'instance_id' | 'created_at'> | null | undefined): string {
-  if (!receipt) return ''
-  return `${receipt.id}:${receipt.instance_id ?? ''}:${receipt.created_at}`
-}
-
-// Evaluates whether a bystander tab may display externalReceipt AFTER re-reading
-// the live screen. Never trusts stale pre-receipt cached screen; missing
-// instance_id on either side is always treated as a non-match so a receipt can
-// never block buttons on a newer or unidentified prompt.
-export function shouldShowExternalReceiptAfterReread(
-  receipt: Pick<PushApprovalReceipt, 'instance_id'> | null | undefined,
-  prevScreenInstanceId: string | undefined,
-  freshScreen: { instance_id?: string; hasChoices?: boolean } | null | undefined,
-): boolean {
-  if (!receipt || !freshScreen) return false
-  const recInst = receipt.instance_id?.trim() ?? ''
-  if (!recInst) return false
-  const freshInst = freshScreen.instance_id?.trim() ?? ''
-  if (freshInst) {
-    return freshInst === recInst
-  }
-  if (freshScreen.hasChoices) return false
-  return (prevScreenInstanceId?.trim() ?? '') === recInst
 }
 
 export function formatReceiptWhen(

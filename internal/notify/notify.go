@@ -1615,16 +1615,14 @@ func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, 
 	pushIdle = n.pushes.add(userID, item)
 	// Quiet dismissal replacements ("handled" / "session_ended") are for push
 	// devices only; waiting -> done/failed upgrades are emitted to webhooks as
-	// independent completion/failure events. Clear Replace on the webhook copy
-	// so queued completions for the same pane/tag are never coalesced by
-	// lines.add when a slow webhook receiver backs up (push channels keep
-	// Replace intact).
+	// independent completion/failure events. Mark the webhook copy noCoalesce
+	// while keeping Replace intact so queued completions for the same pane are
+	// never merged in lines.add AND retain eviction protection under backlog
+	// (push channels keep Replace coalescing unchanged).
 	hookEligible := !note.Replace || note.Kind == "done" || note.Kind == "failed"
 	if hookEligible {
 		hookItem := item
-		if hookItem.note.Replace {
-			hookItem.note.Replace = false
-		}
+		hookItem.noCoalesce = true
 		hookIdle = n.hooks.add(userID, hookItem)
 	}
 	return pushIdle, hookIdle
@@ -1745,10 +1743,10 @@ func (l *lines) add(userID int64, q queued) bool {
 		*l = lines{}
 	}
 	line, busy := (*l)[userID]
-	if q.note.Replace {
+	if q.note.Replace && !q.noCoalesce {
 		// A replacement waiting for the same alert is replaced by this one.
 		for i, w := range line {
-			if w.note.Replace && w.note.Tag == q.note.Tag {
+			if w.note.Replace && !w.noCoalesce && w.note.Tag == q.note.Tag {
 				line = append(line[:i:i], line[i+1:]...)
 				break
 			}
@@ -1756,11 +1754,14 @@ func (l *lines) add(userID int64, q queued) bool {
 	}
 	if len(line) >= queueMax {
 		// This slow: the oldest note waiting gives way, a plain one first
-		// (a replacement dropped leaves an alert no longer true), and any
-		// past twice the bound.
+		// (a replacement or webhook completion/failure event is protected up to
+		// twice the bound), and any past twice the bound.
+		isProtected := func(w queued) bool {
+			return w.note.Replace || (w.noCoalesce && (w.note.Kind == "done" || w.note.Kind == "failed"))
+		}
 		dropped := false
 		for i, w := range line {
-			if !w.note.Replace {
+			if !isProtected(w) {
 				line, dropped = append(line[:i:i], line[i+1:]...), true
 				break
 			}
@@ -1777,9 +1778,10 @@ func (l *lines) add(userID int64, q queued) bool {
 const queueMax = 30
 
 type queued struct {
-	ctx  context.Context
-	gen  uint64
-	note Note
+	ctx        context.Context
+	gen        uint64
+	note       Note
+	noCoalesce bool
 }
 
 // drain sends a user's notes of a line in order until none is left.

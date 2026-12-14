@@ -26,8 +26,7 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
-import { externalReceiptKey, foldCommandLines, formatReceiptText, isDifferentPromptScreen, RECEIPT_CONFIRM_TIMEOUT_MS, receiptMatchesActivePrompt, receiptMatchesConversation, resolveAuthoritativeCommand, shouldShowExternalReceiptAfterReread } from './approvalReceiptLogic'
-import { onPushApprovalReceipt, onPushApprovalReceiptStatus } from './pushEvents'
+import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
 
@@ -188,10 +187,6 @@ export function useReply(
     guard,
     isBusy,
     quiet,
-    confirmScreen,
-    sessionId,
-    pane,
-    onReceiptConfirmed,
   }: {
     onLoaded?: () => void
     resizedAt?: number
@@ -202,10 +197,6 @@ export function useReply(
     guard?: AskSubmitGuard
     isBusy?: () => boolean
     quiet?: boolean
-    confirmScreen?: boolean
-    sessionId?: string
-    pane?: string
-    onReceiptConfirmed?: (receipt: PushApprovalReceipt, sentScreen: Screen) => void
   },
 ) {
   const toast = useToast()
@@ -219,8 +210,6 @@ export function useReply(
   const [notWaitingState, setNotWaitingState] = useState<'' | 'dismissed' | 'in_terminal'>('')
   const [busy, setBusy] = useState(false)
   const [sendingKey, setSendingKey] = useState<string | null>(null)
-  const [timedOut, setTimedOut] = useState(false)
-  const [unconfirmedNotice, setUnconfirmedNotice] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
   // is in the back (in memory, as the composer's drafts).
@@ -259,17 +248,15 @@ export function useReply(
   guardRef.current = guard
   const isBusyRef = useRef(isBusy)
   isBusyRef.current = isBusy
-  const receiptConfirmedRef = useRef(onReceiptConfirmed)
-  receiptConfirmedRef.current = onReceiptConfirmed
   const inFlightRef = useRef(false)
 
-  const load = async (): Promise<Screen | null> => {
+  const load = async () => {
     const n = ++seq.current
     setFailed(false)
     setReading(true)
     try {
       const s = await targetRef.current.screen()
-      if (n !== seq.current) return null
+      if (n !== seq.current) return
       loadedRef.current?.()
       setScreen(s)
       setChanged('')
@@ -277,7 +264,6 @@ export function useReply(
       setRefusalCode('')
       setRefusalRecorded(false)
       setError('')
-      return s
     } catch (e) {
       if (n === seq.current) {
         if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) {
@@ -286,7 +272,6 @@ export function useReply(
         }
         setFailed(true)
       }
-      return null
     } finally {
       if (n === seq.current && live.current) setReading(false)
     }
@@ -344,8 +329,6 @@ export function useReply(
     inFlightRef.current = true
     startRef.current?.()
     setBusy(true)
-    setTimedOut(false)
-    setUnconfirmedNotice(false)
     setError('')
     setRefusalCode('')
     setRefusalRecorded(false)
@@ -359,84 +342,18 @@ export function useReply(
       const apiBody = 'keys' in body
         ? { keys: body.keys, ...(body.choice ? { choice: body.choice } : {}) }
         : { text: body.text }
-      const replyRes = (await targetRef.current.reply({
+      await targetRef.current.reply({
         digest: sentScreen.digest,
         ...(sentScreen.instance_id ? { instance_id: sentScreen.instance_id } : {}),
         alive: () => live.current,
         ...apiBody,
-      })) as { ok?: boolean; receipt_pending?: boolean; receipt_verify_id?: string; receipt_instance_id?: string } | undefined
+      })
       // The text sent goes from what is kept for the pane (not a newer one
       // typed while this answer was on its way).
       if ('text' in body && normalizeInlineText(getReplyDraft(draftKey)).trim() === body.text) {
         keepReplyDraft(draftKey, '')
         // (Shown too, not only kept: the next question here starts empty.)
         if (live.current) setTextState((v) => (normalizeInlineText(v).trim() === body.text ? '' : v))
-      }
-      // Wait for server-side post-reply screen verification over /api/events/ws
-      // (the client NEVER self-declares a receipt or writes /approval-receipts).
-      if (confirmScreen && live.current && replyRes?.receipt_pending && replyRes.receipt_verify_id && sessionId) {
-        const verifyId = replyRes.receipt_verify_id
-        const expectedInst = replyRes.receipt_instance_id || sentScreen.instance_id || ''
-        const outcome = await new Promise<
-          | { kind: 'receipt'; receipt: PushApprovalReceipt }
-          | { kind: 'status'; status: 'timeout' | 'unconfirmed' }
-          | { kind: 'fallback' }
-        >((resolveWait) => {
-          let settled = false
-          const finish = (v: { kind: 'receipt'; receipt: PushApprovalReceipt } | { kind: 'status'; status: 'timeout' | 'unconfirmed' } | { kind: 'fallback' }) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            offRec()
-            offStatus()
-            resolveWait(v)
-          }
-          const offRec = onPushApprovalReceipt((rec) => {
-            if (!receiptMatchesConversation(rec, { sessionId, pane })) return
-            if (expectedInst && rec.instance_id && rec.instance_id !== expectedInst) return
-            finish({ kind: 'receipt', receipt: rec })
-          })
-          const offStatus = onPushApprovalReceiptStatus((st) => {
-            if (st.session_id !== sessionId) return
-            if (st.verify_id && st.verify_id !== verifyId) return
-            if (pane && st.pane && st.pane !== pane) return
-            finish({ kind: 'status', status: st.status })
-          })
-          const timer = setTimeout(() => finish({ kind: 'fallback' }), RECEIPT_CONFIRM_TIMEOUT_MS)
-        })
-        if (!live.current) return
-        if (outcome.kind === 'receipt') {
-          receiptConfirmedRef.current?.(outcome.receipt, sentScreen)
-          if (!quiet) toast(t('reply.sent'))
-          if (live.current) onSent()
-          return
-        }
-        // Reload fresh screen immediately so a newer prompt B appears without delay.
-        let fresh: Screen | null = null
-        try {
-          fresh = await targetRef.current.screen()
-        } catch {
-          fresh = null
-        }
-        if (!live.current) return
-        if (fresh) setScreen(fresh)
-        guardRef.current?.reset?.()
-        const isTimeout =
-          outcome.kind === 'status'
-            ? outcome.status === 'timeout'
-            : !!fresh && fresh.digest === sentScreen.digest
-        if (isTimeout) {
-          setTimedOut(true)
-          setRefusalCode('no_response_timeout')
-          setError(t('reply.timeoutNoResponse'))
-        } else {
-          // Honest neutral status: keys were sent, server could not confirm
-          // that our choice took effect (e.g. another prompt appeared or screen
-          // did not stabilize cleanly). Never display "Allowed".
-          setUnconfirmedNotice(true)
-          setError(t('reply.sentUnconfirmed'))
-        }
-        return
       }
       if (!quiet) toast(t('reply.sent'))
       if (live.current) onSent()
@@ -534,7 +451,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, timedOut, unconfirmedNotice, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -1126,10 +1043,7 @@ function useFreshAsk(id: string): boolean {
 
 export function InlineReply({
   target,
-  sessionId,
-  pane,
   externalReceipt,
-  onReceiptConfirmed,
   onLoaded,
   resizedAt,
   active = true,
@@ -1145,10 +1059,7 @@ export function InlineReply({
   agentVersion,
 }: {
   target: ReplyTarget
-  sessionId?: string
-  pane?: string
   externalReceipt?: PushApprovalReceipt | null
-  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
@@ -1182,7 +1093,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, timedOut, unconfirmedNotice, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1192,75 +1103,18 @@ export function InlineReply({
     guard: submitGuard,
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
-    confirmScreen: true,
-    sessionId,
-    pane,
-    onReceiptConfirmed: (receipt, sentScreen) => {
-      receiptScreenRef.current = sentScreen
-      setLocalReceipt(receipt)
-      onReceiptConfirmed?.(receipt)
-    },
   })
-  const [localReceipt, setLocalReceipt] = useState<PushApprovalReceipt | null>(null)
-  const receiptScreenRef = useRef<Screen | null>(null)
   const loadRef = useRef(load)
   loadRef.current = load
-  // Item 4: Never let prompt A's receipt hide a newer prompt B.
-  // For an external receipt on a bystander tab, re-read the live screen first
-  // and ONLY show the receipt once the fresh screen confirms it still applies
-  // (missing instance_id on either side never matches and never blocks buttons).
-  const [verifiedExternalKey, setVerifiedExternalKey] = useState('')
-  const externalVerifySeq = useRef(0)
-  const screenInstRef = useRef<string | undefined>(screen?.instance_id)
-  screenInstRef.current = screen?.instance_id
-  const extKey = externalReceiptKey(externalReceipt)
-  useEffect(() => {
-    const seq = ++externalVerifySeq.current
-    if (!extKey || !externalReceipt?.instance_id?.trim()) {
-      setVerifiedExternalKey('')
-      return
-    }
-    setVerifiedExternalKey('')
-    const prevInst = screenInstRef.current
-    void Promise.resolve(loadRef.current()).then((fresh) => {
-      if (seq !== externalVerifySeq.current) return
-      const freshScreen = fresh
-        ? { instance_id: fresh.instance_id, hasChoices: choices(fresh.text, target.agent).length > 0 }
-        : null
-      setVerifiedExternalKey(shouldShowExternalReceiptAfterReread(externalReceipt, prevInst, freshScreen) ? extKey : '')
-    })
-  }, [extKey, externalReceipt, target.agent])
-  const matchedExternalReceipt =
-    externalReceipt &&
-    verifiedExternalKey === extKey &&
-    (!screen ||
-      (opts.length > 0
-        ? receiptMatchesActivePrompt(externalReceipt, screen.instance_id)
-        : !screen.instance_id || receiptMatchesActivePrompt(externalReceipt, screen.instance_id)))
+  // Only show a server-confirmed receipt (backed by hard log result or
+  // structured RPC evidence) when its non-empty instance_id strictly matches
+  // the currently active prompt; never infer confirmation from screen text.
+  const activeReceipt =
+    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)
       ? externalReceipt
       : null
-  const localReceiptValid =
-    localReceipt &&
-    (!screen ||
-      (!isDifferentPromptScreen(receiptScreenRef.current, screen) &&
-        !(screen !== receiptScreenRef.current && opts.length > 0 && !receiptMatchesActivePrompt(localReceipt, screen.instance_id))))
-      ? localReceipt
-      : null
-  const activeReceipt = matchedExternalReceipt ?? localReceiptValid
   useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
   useEffect(() => () => answeredRef.current?.(false), [])
-  useEffect(() => {
-    if (
-      localReceipt &&
-      screen &&
-      (isDifferentPromptScreen(receiptScreenRef.current, screen) ||
-        (screen !== receiptScreenRef.current && opts.length > 0 && !receiptMatchesActivePrompt(localReceipt, screen.instance_id)))
-    ) {
-      setLocalReceipt(null)
-      receiptScreenRef.current = null
-      setSent(null)
-    }
-  }, [localReceipt, screen, opts.length])
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
   // failed: said so, not offered again on this prompt.
@@ -1377,7 +1231,7 @@ export function InlineReply({
   const driven = useDrive(
     screen,
     setScreen,
-    () => load().then(() => {}),
+    load,
     () => setSent(answered.current),
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
@@ -1434,12 +1288,8 @@ export function InlineReply({
     if (otherReads.current > 0 && (opts.length > 0 || otherReads.current >= 2)) {
       otherReads.current = 0
       setSent(null)
-      if (localReceipt && isDifferentPromptScreen(receiptScreenRef.current, screen)) {
-        setLocalReceipt(null)
-        receiptScreenRef.current = null
-      }
     }
-  }, [sent, screen, opts.length, localReceipt])
+  }, [sent, screen, opts.length])
   const pre = useRef<HTMLPreElement>(null)
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
@@ -1613,10 +1463,7 @@ export function InlineReply({
   // never shift upward underneath the pointer on failure.
   const activeRefusalCode = sendRefusalCode || driven.refusalCode || ''
   const needsTerminal =
-    timedOut ||
-    unconfirmedNotice ||
     notWaitingState === 'in_terminal' ||
-    activeRefusalCode === 'no_response_timeout' ||
     activeRefusalCode === 'cannot_verify' ||
     activeRefusalCode === 'menu_unreadable' ||
     activeRefusalCode === 'partial_sent' ||
@@ -1645,7 +1492,7 @@ export function InlineReply({
             className="btn btn-sm convo-ask-act"
             onClick={() => showTerminal()}
           >
-            {timedOut ? t('reply.openTerminal') : t('reply.answerInTerminal')}
+            {t('reply.answerInTerminal')}
           </button>
         </div>
       </div>

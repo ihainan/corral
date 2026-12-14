@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/notify"
@@ -18,31 +16,24 @@ import (
 
 const approvalReceiptMaxAge = 14 * 24 * time.Hour
 
-// Package-level timing & read hook for server-side post-reply screen
-// confirmation (overrideable in unit tests).
+// Package-level timing & read hook for server-side post-reply session-log
+// confirmation (overrideable in unit tests). Only hard log evidence
+// (tool_result matching tool_use_id for Claude, or function_call_output
+// matching call_id for Codex) may confirm a receipt; screen scraping is never
+// used.
 var (
-	receiptConfirmMu          sync.RWMutex
-	receiptConfirmDelays      = []time.Duration{200 * time.Millisecond, 350 * time.Millisecond, 500 * time.Millisecond, 700 * time.Millisecond, 900 * time.Millisecond, 1100 * time.Millisecond, 1250 * time.Millisecond}
-	receiptConfirmStableDelay = 250 * time.Millisecond
-	receiptConfirmReadHook    func(ctx context.Context, req screenReceiptConfirmReq) (screenConfirmSample, bool)
+	receiptConfirmMu      sync.RWMutex
+	receiptConfirmDelays  = []time.Duration{250 * time.Millisecond, 400 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond, 1200 * time.Millisecond, 1650 * time.Millisecond}
+	receiptLogConfirmHook func(ctx context.Context, req logReceiptConfirmReq) bool
 )
 
-type screenConfirmSample struct {
-	screenText      string
-	liveInstanceID  string
-	logStillPending bool
-	logAnswered     bool
-}
-
-type screenReceiptConfirmReq struct {
-	verifyID      string
+type logReceiptConfirmReq struct {
 	sess          *term.Session
 	socket        string // herdr socket when herdr persistence, else tmux socket
 	pane          string
 	agentKind     string
 	agentSession  string
 	logPath       string
-	origScreen    string
 	origInstID    string
 	toolName      string
 	command       string
@@ -50,8 +41,6 @@ type screenReceiptConfirmReq struct {
 	choiceLabel   string
 	actorID       int64
 	actorUsername string
-	readAsAgy     bool
-	readAsOCAnsi  bool
 	isHerdr       bool
 }
 
@@ -289,412 +278,53 @@ func verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, verifiedTar
 	return ""
 }
 
-// startScreenApprovalConfirm launches server-side post-reply screen
-// verification after Corral itself typed keys into the remote pane.
-// Returns the opaque verifyID returned in the reply JSON so the client can
-// correlate timeout/unconfirmed status events.
-func (s *Server) startScreenApprovalConfirm(req screenReceiptConfirmReq) string {
+// canConfirmApprovalFromLog reports whether req has the exact call/tool ID
+// required to verify an approval result in the agent's session log.
+func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
+	instID := strings.TrimSpace(req.origInstID)
+	if instID == "" || strings.HasPrefix(instID, "herdr-ambiguous:") {
+		return false
+	}
+	if _, isSub := convo.ParseReleasedSubagentInstanceID(instID); isSub {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(req.agentKind)) {
+	case "claude", "codex":
+		return true
+	default:
+		return false
+	}
+}
+
+// startLogApprovalConfirm launches background post-reply verification against
+// the agent's session log ONLY when an exact call_id / tool_use_id is bound.
+// If no hard log evidence is available or no result appears within the window,
+// it exits silently without writing a receipt or emitting any error status.
+func (s *Server) startLogApprovalConfirm(req logReceiptConfirmReq) {
 	if s == nil || req.sess == nil || req.choiceLabel == "" || s.closed.Load() {
-		return ""
+		return
 	}
-	if req.verifyID == "" {
-		req.verifyID = randomToken()
+	if !canConfirmApprovalFromLog(req) {
+		return
 	}
+	req.agentKind = strings.ToLower(strings.TrimSpace(req.agentKind))
+	req.origInstID = strings.TrimSpace(req.origInstID)
 	s.receiptVerifyWg.Add(1)
 	go func() {
 		defer s.receiptVerifyWg.Done()
-		s.runScreenApprovalConfirm(req)
+		s.runLogApprovalConfirm(req)
 	}()
-	return req.verifyID
 }
 
-type screenConfirmVerdict int
-
-const (
-	confirmWait        screenConfirmVerdict = iota // still pending / ambiguous redraw; keep polling
-	confirmConfirmed                               // original prompt confirmed gone
-	confirmUnconfirmed                             // new prompt appeared or ambiguous change; do NOT claim allowed
-	confirmSameStill                               // original prompt still visibly on screen
-)
-
-var (
-	receiptAnsiRe          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	receiptChoiceLineRe    = regexp.MustCompile(`^[❯›>▶•*\[\(\s]*\d+[\.\)]\s+\S`)
-	receiptDigitsRe        = regexp.MustCompile(`\d+`)
-	receiptClockTimerRe    = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
-	receiptDurationRe      = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|m|min|mins|h|hr|hrs)\b`)
-	receiptTokenCountRe    = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*[kKmM]?\s*(?:tokens?|tok|ctx)\b`)
-	receiptPercentCtxRe    = regexp.MustCompile(`\b\d{1,3}%\s*(?:ctx|context|used|left|remaining)?\b`)
-	receiptCostRe          = regexp.MustCompile(`\$\d+(?:\.\d+)?`)
-	receiptSpinnerPrefixRe = regexp.MustCompile(`^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒✳✶✻✽✢·●○•|/\-\\]+\s*`)
-)
-
-// normalizeScreenContentLine strips ANSI escape sequences and collapses
-// whitespace so screen comparisons check substantive text.
-func normalizeScreenContentLine(line string) string {
-	line = receiptAnsiRe.ReplaceAllString(line, "")
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return ""
-	}
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.ToLower(strings.Join(fields, " "))
-}
-
-// stripLeadingPromptDecor strips cursor/border glyphs from a normalized line
-// so "❯ 1. yes" and "1. yes" normalize to the same anchor form.
-func stripLeadingPromptDecor(norm string) string {
-	return strings.TrimSpace(strings.TrimLeft(norm, "❯›>▶•*│┃|+-[]( "))
-}
-
-// lineDigitSkeleton replaces runs of digits with '#' and strips leading spinner
-// glyphs so lines that differ only by a ticking timer, spinner frame, or token
-// counter collapse to the same skeleton.
-func lineDigitSkeleton(norm string) string {
-	s := receiptSpinnerPrefixRe.ReplaceAllString(norm, "")
-	s = receiptDigitsRe.ReplaceAllString(s, "#")
-	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
-}
-
-// isVolatileStatusLine reports whether a normalized line looks like a frame-by-
-// frame volatile status bar, timer, spinner, token/context/cost meter, or
-// keyboard shortcut footer that changes even while the original prompt is still
-// waiting on screen.
-func isVolatileStatusLine(norm string) bool {
-	if norm == "" {
-		return true
-	}
-	// Strip known footer/shortcut phrases.
-	for _, frag := range []string{
-		"? for shortcuts",
-		"esc to interrupt",
-		"esc to cancel",
-		"esc to skip",
-		"esc to dismiss",
-		"enter to select",
-		"enter to confirm",
-		"enter to continue",
-		"tab to amend",
-		"shift+tab",
-		"ctrl+c",
-		"↑/↓",
-		"↑↓",
-		"auto-deny",
-		"auto-reject",
-	} {
-		if strings.Contains(norm, frag) {
-			return true
-		}
-	}
-	// Token/context/cost status bars (e.g. "1.2k tokens", "ctx 42%", "$0.04").
-	if receiptTokenCountRe.MatchString(norm) || receiptCostRe.MatchString(norm) {
-		return true
-	}
-	// Clock/timer/duration/spinner-only lines: strip spinner, timers, durations,
-	// percentages, and generic status keywords; if nothing substantive remains,
-	// treat the line as volatile chrome.
-	rem := receiptSpinnerPrefixRe.ReplaceAllString(norm, "")
-	rem = receiptClockTimerRe.ReplaceAllString(rem, " ")
-	rem = receiptDurationRe.ReplaceAllString(rem, " ")
-	rem = receiptPercentCtxRe.ReplaceAllString(rem, " ")
-	rem = receiptDigitsRe.ReplaceAllString(rem, " ")
-	volatileWords := map[string]struct{}{
-		"waiting": {}, "elapsed": {}, "time": {}, "timer": {}, "remaining": {},
-		"left": {}, "used": {}, "in": {}, "for": {}, "auto": {}, "timeout": {},
-		"tokens": {}, "token": {}, "tok": {}, "ctx": {}, "context": {}, "cost": {},
-		"thinking": {}, "working": {}, "loading": {}, "streaming": {}, "pending": {},
-		"connecting": {}, "reconnecting": {}, "pondering": {}, "brewing": {},
-		"clauding": {}, "churning": {}, "mulling": {}, "processing": {}, "running": {},
-		"mode": {}, "plan": {}, "normal": {}, "auto-accept": {}, "accept": {},
-		"edits": {}, "bypass": {}, "permissions": {}, "permission": {}, "status": {},
-		"you": {}, "user": {}, "input": {}, "approval": {}, "confirm": {},
-		"claude": {}, "codex": {}, "devin": {}, "opencode": {}, "agy": {},
-		"sonnet": {}, "opus": {}, "haiku": {}, "gpt": {}, "model": {},
-	}
-	substantiveWords := 0
-	for _, tok := range strings.FieldsFunc(rem, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-'
-	}) {
-		w := strings.Trim(tok, "-")
-		if w == "" {
-			continue
-		}
-		if _, ok := volatileWords[w]; ok {
-			continue
-		}
-		if len([]rune(w)) >= 2 {
-			substantiveWords++
-		}
-	}
-	return substantiveWords == 0
-}
-
-// isSubstantiveScreenLine reports whether a normalized line carries actual
-// non-volatile content rather than empty prompt chrome, box borders, timers,
-// spinners, token meters, or footer hints.
-func isSubstantiveScreenLine(norm string) bool {
-	if len([]rune(norm)) < 3 {
-		return false
-	}
-	hasAlphaNum := false
-	for _, r := range norm {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			hasAlphaNum = true
-			break
-		}
-	}
-	if !hasAlphaNum {
-		return false
-	}
-	return !isVolatileStatusLine(norm)
-}
-
-// extractOrigPromptAnchors extracts normalized anchor strings (prompt
-// question/title lines and option lines) from origScreen. Every extracted
-// anchor must be absent from nextScreen before screen evidence can confirm
-// that the prompt was dismissed.
-func extractOrigPromptAnchors(agentKind, origScreen string) []string {
-	seen := make(map[string]struct{})
-	var anchors []string
-	add := func(s string) {
-		norm := stripLeadingPromptDecor(normalizeScreenContentLine(s))
-		if len([]rune(norm)) < 3 {
-			return
-		}
-		if _, ok := seen[norm]; ok {
-			return
-		}
-		seen[norm] = struct{}{}
-		anchors = append(anchors, norm)
-	}
-
-	rawLines := strings.Split(origScreen, "\n")
-	if menu, ok := convo.ParseChoiceMenuFor(agentKind, origScreen); ok && menu != nil {
-		for _, opt := range menu.Options {
-			lbl := normalizeScreenContentLine(opt.Label)
-			if opt.Number > 0 && lbl != "" {
-				add(fmt.Sprintf("%d. %s", opt.Number, lbl))
-				add(fmt.Sprintf("%d) %s", opt.Number, lbl))
-			}
-			if len([]rune(lbl)) >= 4 {
-				add(lbl)
-			}
-		}
-		// Nearest non-empty line above the menu block is the prompt question/heading.
-		if menu.MenuTop > 0 && menu.MenuTop <= len(rawLines) {
-			for i := menu.MenuTop - 1; i >= 0; i-- {
-				norm := normalizeScreenContentLine(rawLines[i])
-				if len([]rune(norm)) >= 3 {
-					add(norm)
-					break
-				}
-			}
-		}
-	}
-	if agentKind == "claude" {
-		if sem, ok := convo.ParseClaudePromptSemantic(origScreen); ok && sem != nil {
-			add(sem.RawQuestion)
-			for _, ql := range sem.QuestionLines {
-				add(ql)
-			}
-		}
-	}
-	for _, raw := range rawLines {
-		norm := normalizeScreenContentLine(raw)
-		if norm == "" {
-			continue
-		}
-		if receiptChoiceLineRe.MatchString(norm) {
-			add(norm)
-			continue
-		}
-		if strings.HasSuffix(norm, "?") || strings.HasSuffix(norm, "？") {
-			add(norm)
-			continue
-		}
-		switch norm {
-		case "bash command", "edit file", "write file", "permission required", "run command", "allow command":
-			add(norm)
-		}
-	}
-	return anchors
-}
-
-// origPromptAnchorsStillVisible reports whether any anchor from origScreen
-// (prompt question/title line or option line) is still visible on nextScreen.
-// For example, a narrow pane where only the question and the first option
-// remain visible (so full menu parsing fails) still matches its anchors and
-// MUST NOT confirm the approval receipt.
-func origPromptAnchorsStillVisible(agentKind, origScreen, nextScreen string) (anchorsFound bool, stillVisible bool) {
-	anchors := extractOrigPromptAnchors(agentKind, origScreen)
-	if len(anchors) == 0 {
-		return false, false
-	}
-	for _, raw := range strings.Split(nextScreen, "\n") {
-		norm := normalizeScreenContentLine(raw)
-		if norm == "" {
-			continue
-		}
-		stripped := stripLeadingPromptDecor(norm)
-		for _, anc := range anchors {
-			if norm == anc || stripped == anc || strings.Contains(stripped, anc) {
-				return true, true
-			}
-		}
-	}
-	return true, false
-}
-
-// screenShowsNewUnrelatedContent reports whether nextScreen provides positive
-// evidence that ALL original prompt anchors disappeared AND substantive,
-// non-volatile new content unrelated to origScreen appeared on screen.
-// Blank screens, partial redraws, narrow panes still showing the prompt or
-// first option, subsets/truncations of origScreen lines, timers, spinners,
-// token counters, and status-bar chrome all return false.
-func screenShowsNewUnrelatedContent(agentKind, origScreen, nextScreen string) bool {
-	if strings.TrimSpace(nextScreen) == "" {
-		return false
-	}
-	anchorsFound, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, nextScreen)
-	if !anchorsFound || stillVisible {
-		return false
-	}
-	var origLines []string
-	origSet := make(map[string]struct{})
-	origSkeletons := make(map[string]struct{})
-	for _, raw := range strings.Split(origScreen, "\n") {
-		if norm := normalizeScreenContentLine(raw); norm != "" {
-			origLines = append(origLines, norm)
-			origSet[norm] = struct{}{}
-			if sk := lineDigitSkeleton(norm); sk != "" {
-				origSkeletons[sk] = struct{}{}
-			}
-		}
-	}
-	for _, raw := range strings.Split(nextScreen, "\n") {
-		norm := normalizeScreenContentLine(raw)
-		if !isSubstantiveScreenLine(norm) {
-			continue
-		}
-		if _, seen := origSet[norm]; seen {
-			continue
-		}
-		// Reject lines that differ from origScreen only in ticking numbers/spinners.
-		if sk := lineDigitSkeleton(norm); sk != "" {
-			if _, seen := origSkeletons[sk]; seen {
-				continue
-			}
-		}
-		// Reject truncated/wrapped slices of lines that were already part of origScreen.
-		partOfOrig := false
-		for _, orig := range origLines {
-			if strings.Contains(orig, norm) {
-				partOfOrig = true
-				break
-			}
-		}
-		if !partOfOrig {
-			return true
-		}
-	}
-	return false
-}
-
-// evaluateScreenConfirmSample applies strict positive-evidence criteria:
-//   - With stable origInstID:
-//   - same instance still pending in log or on screen -> confirmSameStill
-//   - a DIFFERENT non-empty instance ID appeared -> confirmUnconfirmed (never claim our choice took effect)
-//   - a menu is present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - original prompt anchors (question/title or any option line) still visible -> confirmSameStill
-//   - no menu & no original prompt anchors on screen AND !logStillPending:
-//   - logAnswered (tool_result recorded for origInstID) -> confirmConfirmed immediately
-//   - substantive non-volatile new unrelated content on screen stably across 2 reads -> confirmConfirmed
-//   - blank/redraw/timer-only/unchanged screen -> confirmWait (never confirms; better no receipt than false receipt)
-//   - Without stable origInstID:
-//   - menu present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - original prompt anchors still visible -> confirmSameStill
-//   - no menu & all original prompt anchors gone -> confirmConfirmed ONLY when substantive non-volatile new unrelated content appears stably across 2 reads
-func evaluateScreenConfirmSample(
-	agentKind, origScreen, origInstID string,
-	sample screenConfirmSample,
-	consecutiveClear int,
-) (verdict screenConfirmVerdict, nextClear int) {
-	// Parse any menu currently visible on screen.
-	_, hasMenu := convo.ParseChoiceMenuFor(agentKind, sample.screenText)
-	if !hasMenu && agentKind == "claude" {
-		if _, ok := convo.ParseClaudePromptSemantic(sample.screenText); ok {
-			hasMenu = true
-		}
-	}
-
-	if origInstID != "" {
-		if sample.liveInstanceID != "" && sample.liveInstanceID != origInstID {
-			return confirmUnconfirmed, 0
-		}
-		if sample.liveInstanceID == origInstID || sample.logStillPending {
-			return confirmSameStill, 0
-		}
-		if hasMenu {
-			if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
-				return confirmSameStill, 0
-			}
-			// A different menu appeared without proving our choice applied.
-			return confirmUnconfirmed, 0
-		}
-		if _, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, sample.screenText); stillVisible {
-			return confirmSameStill, 0
-		}
-		if sample.logAnswered {
-			return confirmConfirmed, consecutiveClear + 1
-		}
-		if screenShowsNewUnrelatedContent(agentKind, origScreen, sample.screenText) {
-			nextClear = consecutiveClear + 1
-			if nextClear >= 2 {
-				return confirmConfirmed, nextClear
-			}
-			return confirmWait, nextClear
-		}
-		return confirmWait, 0
-	}
-
-	// No stable instance ID: require menu gone, ALL original prompt anchors
-	// gone, AND substantive non-volatile new unrelated screen content stably
-	// across 2 reads.
-	if hasMenu {
-		if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
-			return confirmSameStill, 0
-		}
-		return confirmUnconfirmed, 0
-	}
-	if _, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, sample.screenText); stillVisible {
-		return confirmSameStill, 0
-	}
-	if screenShowsNewUnrelatedContent(agentKind, origScreen, sample.screenText) {
-		nextClear = consecutiveClear + 1
-		if nextClear >= 2 {
-			return confirmConfirmed, nextClear
-		}
-		return confirmWait, nextClear
-	}
-	return confirmWait, 0
-}
-
-func (s *Server) runScreenApprovalConfirm(req screenReceiptConfirmReq) {
+func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 	receiptConfirmMu.RLock()
 	delays := append([]time.Duration(nil), receiptConfirmDelays...)
-	stableDelay := receiptConfirmStableDelay
-	readHook := receiptConfirmReadHook
+	readHook := receiptLogConfirmHook
 	receiptConfirmMu.RUnlock()
 
 	if len(delays) == 0 {
 		return
 	}
-
-	consecutiveClear := 0
-	lastVerdict := confirmWait
 
 	sleepWait := func(d time.Duration) bool {
 		if d <= 0 {
@@ -710,150 +340,71 @@ func (s *Server) runScreenApprovalConfirm(req screenReceiptConfirmReq) {
 		}
 	}
 
-	for i := 0; i < len(delays); i++ {
-		waitDur := delays[i]
-		if consecutiveClear > 0 && stableDelay > 0 && stableDelay < waitDur {
-			waitDur = stableDelay
-		}
+	for _, waitDur := range delays {
 		if !sleepWait(waitDur) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		var sample screenConfirmSample
-		var ok bool
+		var answered bool
 		if readHook != nil {
-			sample, ok = readHook(ctx, req)
+			answered = readHook(ctx, req)
 		} else {
-			sample, ok = s.readScreenForReceiptConfirm(ctx, req)
+			answered = s.checkLogCallAnswered(ctx, req)
 		}
 		cancel()
-		if !ok {
-			consecutiveClear = 0
-			lastVerdict = confirmWait
+		if !answered {
 			continue
 		}
-		verdict, nextClear := evaluateScreenConfirmSample(req.agentKind, req.origScreen, req.origInstID, sample, consecutiveClear)
-		consecutiveClear = nextClear
-		lastVerdict = verdict
-		switch verdict {
-		case confirmConfirmed:
-			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _, _ = s.recordApprovalReceipt(rctx, req.actorID, req.actorUsername, nil, req.sess, store.ApprovalReceipt{
-				Pane:         req.pane,
-				AgentSession: req.agentSession,
-				InstanceID:   req.origInstID,
-				ToolName:     req.toolName,
-				Command:      req.command,
-				ChoiceKey:    req.choiceKey,
-				ChoiceLabel:  req.choiceLabel,
-			}, "approval.confirmed")
-			rcancel()
-			return
-		case confirmUnconfirmed:
-			if s.events != nil {
-				s.events.BroadcastApprovalReceiptStatus([]int64{req.actorID}, ApprovalReceiptStatusEvent{
-					SessionID:  req.sess.ID,
-					Pane:       req.pane,
-					InstanceID: req.origInstID,
-					VerifyID:   req.verifyID,
-					Status:     "unconfirmed",
-				})
-			}
-			return
-		}
-	}
-
-	// Timed out without confirming dismissal: emit timeout if the same prompt
-	// was still visibly waiting, otherwise neutral "unconfirmed".
-	status := "unconfirmed"
-	if lastVerdict == confirmSameStill {
-		status = "timeout"
-	}
-	if s.events != nil {
-		s.events.BroadcastApprovalReceiptStatus([]int64{req.actorID}, ApprovalReceiptStatusEvent{
-			SessionID:  req.sess.ID,
-			Pane:       req.pane,
-			InstanceID: req.origInstID,
-			VerifyID:   req.verifyID,
-			Status:     status,
-		})
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, _ = s.recordApprovalReceipt(rctx, req.actorID, req.actorUsername, nil, req.sess, store.ApprovalReceipt{
+			Pane:         req.pane,
+			AgentSession: req.agentSession,
+			InstanceID:   req.origInstID,
+			ToolName:     req.toolName,
+			Command:      req.command,
+			ChoiceKey:    req.choiceKey,
+			ChoiceLabel:  req.choiceLabel,
+		}, "approval.confirmed")
+		rcancel()
+		return
 	}
 }
 
-func (s *Server) readScreenForReceiptConfirm(ctx context.Context, req screenReceiptConfirmReq) (screenConfirmSample, bool) {
-	var sample screenConfirmSample
+// checkLogCallAnswered checks strictly for a recorded tool/call result matching
+// req.origInstID in the session log (Claude tool_result for tool_use_id, or
+// Codex function_call_output for call_id). It never inspects terminal screen text.
+func (s *Server) checkLogCallAnswered(ctx context.Context, req logReceiptConfirmReq) bool {
 	if req.sess == nil || req.sess.State() != term.StateRunning || req.sess.Client() == nil {
-		return sample, false
+		return false
 	}
-	if req.isHerdr {
-		c, err := herdrDialWaitFn(ctx, req.sess.Client(), req.socket, 2*time.Second)
-		if err != nil {
-			return sample, false
+	switch req.agentKind {
+	case "claude":
+		if strings.TrimSpace(req.logPath) == "" {
+			return false
 		}
-		defer c.Close()
-		var full string
-		if req.readAsOCAnsi {
-			if ansiRaw, aerr := c.ReadPaneANSI(ctx, req.pane, "visible", 0); aerr == nil {
-				menu := strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
-				full = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(menu), ""), " \t\n")
+		raw, ok := s.readClaudeInstanceLogTail(ctx, req.sess, req.logPath)
+		if !ok {
+			return false
+		}
+		return convo.ContainsToolResult(raw, req.origInstID)
+	case "codex":
+		logPath := strings.TrimSpace(req.logPath)
+		if logPath == "" && req.isHerdr {
+			logPath = s.codexLogPathForHerdrPane(ctx, req.sess, req.socket, req.pane)
+		}
+		if logPath == "" {
+			codexInstanceLogMu.RLock()
+			hasHook := codexInstanceLogHook != nil
+			codexInstanceLogMu.RUnlock()
+			if !hasHook {
+				return false
 			}
 		}
-		if full == "" {
-			var rerr error
-			full, _, _, _, rerr = paneScreenFullFor(ctx, c, req.pane, req.readAsAgy)
-			if rerr != nil {
-				return sample, false
-			}
-		}
-		sample.screenText = full
-	} else {
-		shown, _, err := s.execConvoScreenJoined(ctx, req.sess, req.pane, req.socket, nil)
-		if err != nil {
-			return sample, false
-		}
-		sample.screenText = string(shown)
+		m := s.verifyCodexLiveCall(ctx, req.sess, req.pane, logPath, req.origInstID)
+		return m.Status == convo.InstanceAnswered
+	default:
+		return false
 	}
-
-	// Enrich with authoritative log-side instance check when available.
-	if req.origInstID != "" {
-		switch req.agentKind {
-		case "claude":
-			if sem, semOK := convo.ParseClaudePromptSemantic(sample.screenText); semOK {
-				if req.logPath != "" {
-					m, _ := s.verifyClaudePromptAgainstLogWithWant(ctx, req.sess, req.logPath, sem, req.origInstID)
-					if m.Status == convo.InstanceOK && m.ID != "" {
-						sample.liveInstanceID = m.ID
-						if m.ID == req.origInstID {
-							sample.logStillPending = true
-						}
-					} else if m.Status == convo.InstanceAnswered {
-						sample.logAnswered = true
-					}
-				} else if req.isHerdr {
-					hp, _ := s.herdrSocks.paneOf(req.sess.ID, req.pane)
-					if info := s.resolveHerdrScreenClaudeInfo(ctx, req.sess, req.socket, req.pane, hp, sem); info.instID != "" {
-						sample.liveInstanceID = info.instID
-						if info.instID == req.origInstID {
-							sample.logStillPending = true
-						}
-					}
-				}
-			} else if req.logPath != "" {
-				if s.claudeInstanceAlreadyAnsweredInLog(ctx, req.sess, req.logPath, req.origInstID) {
-					sample.logAnswered = true
-				}
-			}
-		case "codex":
-			cx := s.resolveCodexPendingCall(ctx, req.sess, req.pane, req.logPath)
-			if cx.Status == convo.InstanceOK && cx.CallID != "" {
-				sample.liveInstanceID = cx.CallID
-				if cx.CallID == req.origInstID {
-					sample.logStillPending = true
-				}
-			}
-		}
-	}
-	return sample, true
 }
 
 // GET /api/sessions/{id}/approval-receipts?pane=...&agent_session=...

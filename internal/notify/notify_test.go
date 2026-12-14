@@ -2168,3 +2168,120 @@ func TestUpgradeReplaceWebhookBacklogDoesNotCoalesceDone(t *testing.T) {
 		t.Fatalf("push queue Replace coalescing changed unexpectedly: %+v", pushQ[u.ID])
 	}
 }
+
+// Round 5 Item 3: When 30 different-pane webhook events back up behind a slow
+// receiver and a 31st event arrives, the earliest completion event MUST NOT be
+// evicted (it keeps queue eviction protection while still not coalescing with
+// other completions for the same pane).
+func TestWebhookBacklog30DifferentPanesProtectsEarliestDone(t *testing.T) {
+	firstArrived := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var reqCount atomic.Int32
+	gotCh := make(chan string, 64)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Title string `json:"title"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		if reqCount.Add(1) == 1 {
+			select {
+			case firstArrived <- struct{}{}:
+			default:
+			}
+			<-releaseFirst
+		}
+		gotCh <- p.Title
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}})
+	n.http.Transport = srv.Client().Transport
+	n.minGap = 0
+	n.rateMax = 200
+	n.rateWindow = time.Minute
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "backlog-evict-user", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`); err != nil {
+		t.Fatalf("SaveUserSettings: %v", err)
+	}
+
+	// Block the webhook drain goroutine on an initial event.
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Blocking-0", URL: "/agents", Tag: "pane-block", Kind: "needs"}); got != SendSent {
+		t.Fatalf("blocking outcome = %v, want SendSent", got)
+	}
+	select {
+	case <-firstArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocking webhook")
+	}
+
+	// Queue 30 different-pane events where the earliest queued item (#1) is an
+	// upgraded Done event and items #2..#30 are plain needs events, then add #31.
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Earliest Done", URL: "/agents", Tag: "pane-done-0", Kind: "done", Replace: true, Quiet: true}); got != SendSent {
+		t.Fatalf("earliest done outcome = %v, want SendSent", got)
+	}
+	for i := 1; i < queueMax; i++ {
+		tag := fmt.Sprintf("pane-other-%d", i)
+		if got := n.SendWithOutcome(ctx, u.ID, Note{Title: fmt.Sprintf("Needs %d", i), URL: "/agents", Tag: tag, Kind: "needs"}); got != SendSent {
+			t.Fatalf("needs %d outcome = %v, want SendSent", i, got)
+		}
+	}
+	// 31st event pushes backlog past queueMax (30): plain "Needs 1" must give
+	// way first, keeping "Earliest Done" intact!
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Overflow Event 31", URL: "/agents", Tag: "pane-overflow", Kind: "needs"}); got != SendSent {
+		t.Fatalf("overflow event outcome = %v, want SendSent", got)
+	}
+
+	n.mu.Lock()
+	snap := append([]queued(nil), n.hooks[u.ID]...)
+	n.mu.Unlock()
+	if len(snap) != queueMax {
+		close(releaseFirst)
+		t.Fatalf("queued webhook len = %d, want %d", len(snap), queueMax)
+	}
+	if snap[0].note.Title != "Earliest Done" {
+		close(releaseFirst)
+		t.Fatalf("earliest completion event was evicted! snap[0] = %q, want Earliest Done", snap[0].note.Title)
+	}
+
+	// Also verify a 30-item backlog of ALL upgraded Done events across different
+	// panes retains the earliest Done when a 31st arrives (up to 2*queueMax).
+	var allDoneQ lines
+	for i := 0; i < queueMax; i++ {
+		allDoneQ.add(u.ID, queued{
+			note:       Note{Tag: fmt.Sprintf("p-%d", i), Kind: "done", Title: fmt.Sprintf("Done %d", i), Replace: true},
+			noCoalesce: true,
+		})
+	}
+	allDoneQ.add(u.ID, queued{
+		note:       Note{Tag: "p-30", Kind: "done", Title: "Done 30", Replace: true},
+		noCoalesce: true,
+	})
+	if len(allDoneQ[u.ID]) != queueMax+1 || allDoneQ[u.ID][0].note.Title != "Done 0" {
+		close(releaseFirst)
+		t.Fatalf("all-done webhook backlog dropped earliest Done: len=%d first=%q", len(allDoneQ[u.ID]), allDoneQ[u.ID][0].note.Title)
+	}
+
+	close(releaseFirst)
+	// Confirm "Earliest Done" is actually delivered to the webhook server.
+	foundEarliest := false
+	for i := 0; i < queueMax+1; i++ {
+		select {
+		case title := <-gotCh:
+			if title == "Earliest Done" {
+				foundEarliest = true
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for webhook delivery #%d", i+1)
+		}
+	}
+	if !foundEarliest {
+		t.Fatal("Earliest Done was never delivered to webhook")
+	}
+}

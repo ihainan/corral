@@ -593,19 +593,16 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 	notes, mu := withNotifyTestTiming(t, nil)
 
-	// Speed up server-side receipt verification timers for tests.
+	// Speed up server-side log-result receipt verification timers for tests.
 	receiptConfirmMu.Lock()
 	origDelays := receiptConfirmDelays
-	origStable := receiptConfirmStableDelay
-	origHook := receiptConfirmReadHook
+	origHook := receiptLogConfirmHook
 	receiptConfirmDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
-	receiptConfirmStableDelay = 5 * time.Millisecond
 	receiptConfirmMu.Unlock()
 	t.Cleanup(func() {
 		receiptConfirmMu.Lock()
 		receiptConfirmDelays = origDelays
-		receiptConfirmStableDelay = origStable
-		receiptConfirmReadHook = origHook
+		receiptLogConfirmHook = origHook
 		receiptConfirmMu.Unlock()
 	})
 
@@ -689,17 +686,18 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 		instanceID: "toolu_99", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 
-	// 1. Server-side verification CONFIRMS toolu_99 when original prompt is gone & log answered.
+	// 1. Server-side log-result verification CONFIRMS toolu_99 when exact
+	// tool_use_id result appears in the session log.
 	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
 	receiptConfirmMu.Lock()
-	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
-		return screenConfirmSample{screenText: "Running npm test...", logAnswered: true}, true
+	receiptLogConfirmHook = func(_ context.Context, req logReceiptConfirmReq) bool {
+		return req.origInstID == "toolu_99"
 	}
 	receiptConfirmMu.Unlock()
 
-	h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
 		sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99",
-		origScreen: origScreen, origInstID: "toolu_99", toolName: "Bash", command: "npm test",
+		logPath: "/tmp/claude-99.jsonl", origInstID: "toolu_99", toolName: "Bash", command: "npm test",
 		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
 	})
 	h.srv.receiptVerifyWg.Wait()
@@ -788,39 +786,26 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 		t.Fatalf("Review #5: expected exactly 1 approval.confirmed audit entry, got %d", confirmAudits)
 	}
 
-	// 3. Review #3: New instance_id (toolu_B) appearing while verifying toolu_A
-	// MUST emit "unconfirmed" (NEVER "confirmed"), write NO receipt, and MUST NOT
-	// retract toolu_B's pending alert!
+	// 3. Round 5 #1/#2: When no exact log result appears for toolu_A, write NO
+	// receipt, emit NO error/timeout WS status event, and do NOT retract toolu_B's alert.
 	waitB := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: waitB, user: aliceID, session: aliceSess.ID, pane: "w1:p1",
 		instanceID: "toolu_B", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 	receiptConfirmMu.Lock()
-	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
-		return screenConfirmSample{
-			screenText:     "Bash command\n\n  git push\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n",
-			liveInstanceID: "toolu_B",
-		}, true
-	}
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool { return false }
 	receiptConfirmMu.Unlock()
-	vidB := h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
 		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
-		origScreen: origScreen, origInstID: "toolu_A", toolName: "Bash", command: "npm test",
+		logPath: "/tmp/claude-a.jsonl", origInstID: "toolu_A", toolName: "Bash", command: "npm test",
 		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
 	})
 	h.srv.receiptVerifyWg.Wait()
 	select {
 	case raw := <-aliceSub.sendCh:
-		var msg struct {
-			T      string                     `json:"t"`
-			Status ApprovalReceiptStatusEvent `json:"status"`
-		}
-		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" || msg.Status.Status != "unconfirmed" || msg.Status.VerifyID != vidB {
-			t.Fatalf("Review #3: expected unconfirmed status event for new instance_id, got %s", string(raw))
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected unconfirmed status WS event")
+		t.Fatalf("Round 5 #2: unconfirmed log poll must stay silent (no receipt, no timeout/error status), got %s", string(raw))
+	case <-time.After(50 * time.Millisecond):
 	}
 	// Verify toolu_B's alert is STILL alive (was NOT retracted by toolu_A)!
 	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "toolu_A"); al != nil {
@@ -830,60 +815,26 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 		t.Fatalf("Review #3: toolu_B alert should still be active")
 	}
 
-	// 4. Review #3: Same prompt remaining on screen until timeout emits "timeout" and NO receipt.
+	// 4. Round 5 #1: Without an exact call_id/tool_use_id (empty, ambiguous,
+	// released subagent, or non-log agent like devin), never poll or write a receipt.
+	var called atomic.Int32
 	receiptConfirmMu.Lock()
-	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
-		return screenConfirmSample{screenText: origScreen, liveInstanceID: "toolu_timeout"}, true
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool {
+		called.Add(1)
+		return true
 	}
 	receiptConfirmMu.Unlock()
-	vidT := h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
-		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
-		origScreen: origScreen, origInstID: "toolu_timeout", toolName: "Bash", command: "npm test",
-		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
-	})
-	h.srv.receiptVerifyWg.Wait()
-	select {
-	case raw := <-aliceSub.sendCh:
-		var msg struct {
-			T      string                     `json:"t"`
-			Status ApprovalReceiptStatusEvent `json:"status"`
-		}
-		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" || msg.Status.Status != "timeout" || msg.Status.VerifyID != vidT {
-			t.Fatalf("Review #3: expected timeout status event, got %s", string(raw))
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected timeout status WS event")
+	for _, tc := range []logReceiptConfirmReq{
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: "", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: "herdr-ambiguous:abc", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: convo.FormatReleasedSubagentInstanceID("sub-1"), choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "devin", origInstID: "call_1", choiceLabel: "Yes", actorID: aliceID},
+	} {
+		h.srv.startLogApprovalConfirm(tc)
 	}
-
-	// 5. Review #3: Without stable instance_id, requires 2 consecutive clear reads!
-	var noInstCalls atomic.Int32
-	receiptConfirmMu.Lock()
-	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
-		n := noInstCalls.Add(1)
-		if n == 1 {
-			// Single transient blank/redraw followed by menu still there on read #2 -> NOT confirmed!
-			return screenConfirmSample{screenText: ""}, true
-		}
-		return screenConfirmSample{screenText: origScreen}, true
-	}
-	receiptConfirmMu.Unlock()
-	h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
-		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
-		origScreen: origScreen, origInstID: "", toolName: "Bash", command: "npm test",
-		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
-	})
 	h.srv.receiptVerifyWg.Wait()
-	select {
-	case raw := <-aliceSub.sendCh:
-		var msg struct {
-			T      string                     `json:"t"`
-			Status ApprovalReceiptStatusEvent `json:"status"`
-		}
-		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" {
-			t.Fatalf("Review #3: transient empty read without instance_id must NOT confirm, got %s", string(raw))
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected non-confirmed status when menu reappears after 1 empty read")
+	if called.Load() != 0 {
+		t.Fatalf("Round 5 #1: non-log or missing-ID requests must never poll log hook, got %d calls", called.Load())
 	}
 
 	// 6. Review #7: Free-text / choice reply classifier rejects free-text inputs.
@@ -1119,107 +1070,75 @@ func TestAlma1ConsecutiveDoneCountAndSeenRetract(t *testing.T) {
 	}
 }
 
-// Round 3 Item 4: Positive evidence required for screen approval confirmation
-// (blank/redraw screens never confirm even after 2 reads), and waitAlerts.endIfMatch
-// strictly rejects missing instance_id on either side.
-func TestAlma1ScreenConfirmRequiresPositiveEvidenceAndStrictInstanceID(t *testing.T) {
-	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
-
-	// 1. Blank screen, pure box-drawing/chrome, or subset/truncation of origScreen
-	// MUST NOT confirm even across 3 consecutive reads (both with and without instance_id).
-	for _, origInst := range []string{"", "toolu_pos_1"} {
-		for _, badScreen := range []string{
-			"",
-			"   \n──────────\n│        │\n",
-			"Bash command\n\n  npm test\n",
-			"? for shortcuts\nesc to interrupt\n",
-		} {
-			clear := 0
-			for i := 0; i < 3; i++ {
-				v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: badScreen}, clear)
-				clear = next
-				if v == confirmConfirmed {
-					t.Fatalf("Item 4: non-positive screen %q (origInst=%q) must NOT confirm on read %d", badScreen, origInst, i+1)
-				}
-			}
-		}
+// Round 5 #1: Approval receipt confirmation uses ONLY hard log evidence
+// (exact call_id / tool_use_id result record), never screen heuristics, and
+// waitAlerts.endIfMatch strictly rejects missing instance_id on either side.
+func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
+	// 1. Codex hard log confirmation: exact function_call_output for call_id confirms;
+	// pending call or output for a different call_id does NOT confirm.
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sshSrv := h.sshServer(t.TempDir())
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "codex-log-box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sess, err := h.srv.terms.Get(uid, sr.json()["id"].(string))
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
 	}
 
-	// 2. Positive evidence: substantive new unrelated content stably across 2 reads confirms.
-	v1, c1 := evaluateScreenConfirmSample("claude", origScreen, "", screenConfirmSample{screenText: "⏺ Running npm test...\n  PASS src/auth.test.ts\n"}, 0)
-	if v1 != confirmWait || c1 != 1 {
-		t.Fatalf("Item 4: first positive screen read = (%v, %d), want (confirmWait, 1)", v1, c1)
+	var logPayload []byte
+	codexInstanceLogMu.Lock()
+	origCodexHook := codexInstanceLogHook
+	codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+		return logPayload, true
 	}
-	v2, c2 := evaluateScreenConfirmSample("claude", origScreen, "", screenConfirmSample{screenText: "⏺ Running npm test...\n  PASS src/auth.test.ts\n"}, c1)
-	if v2 != confirmConfirmed || c2 != 2 {
-		t.Fatalf("Item 4: second positive screen read = (%v, %d), want (confirmConfirmed, 2)", v2, c2)
+	codexInstanceLogMu.Unlock()
+	t.Cleanup(func() {
+		codexInstanceLogMu.Lock()
+		codexInstanceLogHook = origCodexHook
+		codexInstanceLogMu.Unlock()
+	})
+
+	req := logReceiptConfirmReq{sess: sess, pane: "w1:p1", agentKind: "codex", origInstID: "call_target_1"}
+	// Pending call with no output yet -> false.
+	logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n")
+	if h.srv.checkLogCallAnswered(context.Background(), req) {
+		t.Fatal("pending Codex call without function_call_output must not confirm")
+	}
+	// Output for a DIFFERENT call_id -> false.
+	logPayload = append(logPayload, []byte(`{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"ok"}}`+"\n")...)
+	if h.srv.checkLogCallAnswered(context.Background(), req) {
+		t.Fatal("output for different Codex call_id must not confirm call_target_1")
+	}
+	// Exact matching function_call_output for call_target_1 -> true!
+	logPayload = append(logPayload, []byte(`{"timestamp":"2026-12-14T01:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_target_1","output":"PASS"}}`+"\n")...)
+	if !h.srv.checkLogCallAnswered(context.Background(), req) {
+		t.Fatal("exact matching Codex function_call_output must confirm")
 	}
 
-	// 3. Positive evidence via log tool_result confirms immediately with origInstID.
-	vLog, _ := evaluateScreenConfirmSample("claude", origScreen, "toolu_log_ok", screenConfirmSample{screenText: "", logAnswered: true}, 0)
-	if vLog != confirmConfirmed {
-		t.Fatalf("Item 4: logAnswered=true must confirm immediately, got %v", vLog)
-	}
-
-	// 4. endIfMatch strictly rejects missing instance_id on EITHER side.
+	// 2. endIfMatch strictly rejects missing instance_id on EITHER side.
 	var wa waitAlerts
 	w1 := wa.begin("tag-1")
 	wa.send(&waitAlert{tag: "tag-1", wait: w1, session: "s1", instanceID: "toolu_A"}, func() bool { return true })
 	if al := wa.endIfMatch("tag-1", "s1", ""); al != nil {
-		t.Fatalf("Item 4: endIfMatch with empty caller instanceID must return nil, got %+v", al)
+		t.Fatalf("endIfMatch with empty caller instanceID must return nil, got %+v", al)
 	}
 	w2 := wa.begin("tag-2")
 	wa.send(&waitAlert{tag: "tag-2", wait: w2, session: "s1", instanceID: ""}, func() bool { return true })
 	if al := wa.endIfMatch("tag-2", "s1", "toolu_A"); al != nil {
-		t.Fatalf("Item 4: endIfMatch against alert with empty instanceID must return nil, got %+v", al)
+		t.Fatalf("endIfMatch against alert with empty instanceID must return nil, got %+v", al)
 	}
 	if al := wa.endIfMatch("tag-2", "s1", ""); al != nil {
-		t.Fatalf("Item 4: endIfMatch with both instanceIDs empty must return nil, got %+v", al)
+		t.Fatalf("endIfMatch with both instanceIDs empty must return nil, got %+v", al)
 	}
 	if al := wa.endIfMatch("tag-1", "s1", "toolu_A"); al == nil {
-		t.Fatalf("Item 4: endIfMatch with matching non-empty instanceID must succeed")
-	}
-}
-
-// Round 4 Item 1: Narrow pane retaining the original prompt and first option
-// while only a timer / spinner / token counter ticks across frames MUST NOT
-// confirm an approval receipt (neither with nor without origInstID).
-func TestAlma1NarrowPaneTimerDoesNotConfirmReceipt(t *testing.T) {
-	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
-
-	// 1. Narrow pane: prompt + first option still visible (2nd option clipped off
-	// so ParseChoiceMenuFor returns false), only waiting timer changes between frames.
-	narrowFrames := []string{
-		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:01\n",
-		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:02\n",
-		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:03 · 1.2k tokens\n",
-	}
-	for _, origInst := range []string{"", "toolu_narrow_1"} {
-		clear := 0
-		for i, frame := range narrowFrames {
-			v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: frame}, clear)
-			clear = next
-			if v != confirmSameStill || next != 0 {
-				t.Fatalf("Round 4 #1: narrow frame %d (origInst=%q) = (%v, %d), want (confirmSameStill, 0)", i+1, origInst, v, next)
-			}
-		}
-	}
-
-	// 2. Even if prompt anchors scrolled off, frame-by-frame volatile status lines
-	// (spinners, timers, token/context/cost bars) MUST NOT count as positive new content.
-	volatileFrames := []string{
-		"⠋ Thinking (12s · 1.2k tokens)\n00:12\nctx 42% · $0.04\n",
-		"⠙ Thinking (13s · 1.3k tokens)\n00:13\nctx 43% · $0.05\n",
-		"⠹ Working 14s\nAuto-deny in 00:46\n",
-	}
-	for _, origInst := range []string{"", "toolu_volatile_1"} {
-		clear := 0
-		for i, frame := range volatileFrames {
-			v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: frame}, clear)
-			clear = next
-			if v == confirmConfirmed {
-				t.Fatalf("Round 4 #1: volatile status frame %d (origInst=%q) must NOT confirm receipt", i+1, origInst)
-			}
-		}
+		t.Fatalf("endIfMatch with matching non-empty instanceID must succeed")
 	}
 }
