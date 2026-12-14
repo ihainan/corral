@@ -374,22 +374,6 @@ export function buildStatusFilterChips(
   return chips
 }
 
-// Determines which edges of a horizontally scrollable filter strip should show
-// a soft alpha fade mask. Returns both false whenever content fits without
-// overflow; otherwise shows left fade once scrolled past 1px and right fade
-// until within 1px of the trailing edge.
-export function computeHorizontalFade(
-  scrollLeft: number,
-  clientWidth: number,
-  scrollWidth: number,
-): { left: boolean; right: boolean } {
-  if (scrollWidth <= clientWidth + 1) return { left: false, right: false }
-  return {
-    left: scrollLeft > 1,
-    right: scrollLeft + clientWidth < scrollWidth - 1,
-  }
-}
-
 // Aggregates host filter chips for the agent list when sessions span multiple
 // hosts. Uses the exact same waiting/unseen predicates (`isWaitingForUserRow`
 // and `isUnseenDoneRow`) as the "Needs you" group, mobile waiting count, and

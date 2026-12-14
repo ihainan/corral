@@ -12,7 +12,8 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, buildHostFilterChips, computeHorizontalFade, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
+import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
+import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
@@ -6677,20 +6678,9 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
     }
     const el = filterStripRef.current
     if (!el) return
-    const update = () => {
-      const { left, right } = computeHorizontalFade(el.scrollLeft, el.clientWidth, el.scrollWidth)
-      const next = (left ? ' fade-l' : '') + (right ? ' fade-r' : '')
-      setFilterFade((cur) => (cur === next ? cur : next))
-    }
-    update()
-    el.addEventListener('scroll', update, { passive: true })
-    const ro = new ResizeObserver(update)
-    ro.observe(el)
-    for (const c of el.children) ro.observe(c)
-    return () => {
-      el.removeEventListener('scroll', update)
-      ro.disconnect()
-    }
+    return attachFilterStrip(el, {
+      onFadeChange: (next) => setFilterFade((cur) => (cur === next ? cur : next)),
+    })
   }, [showFilterBar, hasStatusFilters, hasHostFilters, hostChipsSig])
   const activeHostFilter = hostFilter !== null && hostChips.some((c) => c.id === hostFilter) ? hostFilter : null
   useEffect(() => {
@@ -6868,10 +6858,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           ref={filterStripRef}
           className={'convo-host-filters' + filterFade}
           onFocus={(e) => {
-            const chip = (e.target as HTMLElement | null)?.closest?.('.convo-host-chip')
-            if (chip && typeof chip.scrollIntoView === 'function') {
-              chip.scrollIntoView({ inline: 'nearest', block: 'nearest' })
-            }
+            revealFocusedFilterChip(e.target)
           }}
         >
           {hasStatusFilters && (

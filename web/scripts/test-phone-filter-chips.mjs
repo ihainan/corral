@@ -24,7 +24,9 @@ function loadTs(rel) {
 // 1. Unit tests: status filter chip visibility rule (consistent waiting & unseen)
 // ============================================================================
 const agentOrder = await loadTs('../src/terminal/agentOrder.ts')
-const { buildStatusFilterChips, buildHostFilterChips, computeHorizontalFade } = agentOrder
+const filterStripMod = await loadTs('../src/terminal/filterStrip.ts')
+const { buildStatusFilterChips, buildHostFilterChips } = agentOrder
+const { computeHorizontalFade, filterFadeClassName } = filterStripMod
 
 {
   // Neither waiting nor unseen when counts are 0 and unselected.
@@ -86,6 +88,10 @@ const { buildStatusFilterChips, buildHostFilterChips, computeHorizontalFade } = 
   assert.deepEqual(computeHorizontalFade(40, 300, 480), { left: true, right: true }, 'both fades when scrolled in middle')
   assert.deepEqual(computeHorizontalFade(180, 300, 480), { left: true, right: false }, 'left fade only at scroll end')
   assert.deepEqual(computeHorizontalFade(179.5, 300, 480), { left: true, right: false }, 'right fade clears within 1px of end')
+  assert.equal(filterFadeClassName({ left: false, right: false }), '')
+  assert.equal(filterFadeClassName({ left: false, right: true }), ' fade-r')
+  assert.equal(filterFadeClassName({ left: true, right: true }), ' fade-l fade-r')
+  assert.equal(filterFadeClassName({ left: true, right: false }), ' fade-l')
 }
 
 // ============================================================================
@@ -94,6 +100,7 @@ const { buildStatusFilterChips, buildHostFilterChips, computeHorizontalFade } = 
 {
   const chatSrc = readFileSync(join(webDir, 'src/pages/AgentsChat.tsx'), 'utf8')
   const convoSrc = readFileSync(join(webDir, 'src/terminal/Conversation.tsx'), 'utf8')
+  const filterStripSrc = readFileSync(join(webDir, 'src/terminal/filterStrip.ts'), 'utf8')
   const termCss = readFileSync(join(webDir, 'src/styles/terminal.css'), 'utf8')
   const i18nSrc = readFileSync(join(webDir, 'src/i18n.ts'), 'utf8')
 
@@ -103,15 +110,19 @@ const { buildStatusFilterChips, buildHostFilterChips, computeHorizontalFade } = 
   assert.doesNotMatch(chatSrc, /agents-phone-mine/, 'old square phone filter button class must be removed')
   assert.doesNotMatch(chatSrc, /agents-phone-filters/, 'old separate phone filter row must be removed')
 
-  // AgentList combines statusFilters and hostChips into one .convo-host-filters row with a separator only when both exist.
+  // AgentList wires the shared filterStrip module for fade + focus reveal and separates status/host groups cleanly.
+  assert.match(convoSrc, /import \{ attachFilterStrip, revealFocusedFilterChip \} from '\.\/filterStrip'/)
   assert.match(convoSrc, /className=\{'convo-host-filters' \+ filterFade\}/)
-  assert.match(convoSrc, /computeHorizontalFade\(el\.scrollLeft,\s*el\.clientWidth,\s*el\.scrollWidth\)/)
-  assert.match(convoSrc, /el\.addEventListener\('scroll',\s*update,\s*\{\s*passive:\s*true\s*\}\)/)
-  assert.match(convoSrc, /new ResizeObserver\(update\)/)
-  assert.match(convoSrc, /chip\.scrollIntoView\(\{\s*inline:\s*'nearest',\s*block:\s*'nearest'\s*\}\)/)
+  assert.match(convoSrc, /attachFilterStrip\(el,\s*\{/)
+  assert.match(convoSrc, /revealFocusedFilterChip\(e\.target\)/)
   assert.match(convoSrc, /\{hasStatusFilters && hasHostFilters && \(\s*<span className="convo-filter-sep" aria-hidden="true" \/>\s*\)\}/)
   // "All" host chip only resets hostFilter (independent status x host semantics preserved).
   assert.match(convoSrc, /onClick=\{\(\) => setHostFilter\(null\)\}/)
+
+  // Shared filterStrip module implements scroll listener + ResizeObserver + scrollIntoView nearest.
+  assert.match(filterStripSrc, /el\.addEventListener\('scroll',\s*update,\s*\{\s*passive:\s*true\s*\}\)/)
+  assert.match(filterStripSrc, /new ResizeObserver\(update\)/)
+  assert.match(filterStripSrc, /chip\.scrollIntoView\(\{\s*inline:\s*'nearest',\s*block:\s*'nearest'\s*\}\)/)
 
   // Dead CSS classes removed, unified pill class keeps tabular-nums, and fade masks + scroll-padding are defined.
   assert.doesNotMatch(termCss, /\.agents-phone-mine\b/)
@@ -158,6 +169,9 @@ function findChromium() {
 async function runBrowserChecks(bin) {
   const appCss = readFileSync(join(webDir, 'src/styles/app.css'), 'utf8')
   const termCss = readFileSync(join(webDir, 'src/styles/terminal.css'), 'utf8')
+  const filterStripJs = ts.transpileModule(readFileSync(join(webDir, 'src/terminal/filterStrip.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
   const shotsDir = process.env.PHONECHIPS_SHOTS_DIR || ''
   if (shotsDir) mkdirSync(shotsDir, { recursive: true })
 
@@ -178,6 +192,10 @@ async function runBrowserChecks(bin) {
   .desk-stage { width: 100%; height: 100vh; display: flex; background: var(--term-bg); color: var(--term-fg); }
   .desk-main { flex: 1; background: var(--term-bg); }
 </style>
+<script type="module">
+import { attachFilterStrip, syncFilterStripFade } from '/filterStrip.js';
+window.__filterStrip = { attachFilterStrip, syncFilterStripFade };
+</script>
 <script>
 const SVG_SEARCH = ${JSON.stringify(SVG_SEARCH)};
 const SVG_ORDER = ${JSON.stringify(SVG_ORDER)};
@@ -389,6 +407,11 @@ window.__renderUnified = function(mode, theme, lang, variant) {
   const searchRect = rect(search);
   const groupsRect = rect(groups);
 
+  if (window.__detachFilterStrip) {
+    window.__detachFilterStrip();
+    window.__detachFilterStrip = null;
+  }
+
   if (!stripEl) {
     return {
       hasStrip: false,
@@ -397,25 +420,12 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     };
   }
 
-  function applyFade(el) {
-    const overflows = el.scrollWidth > el.clientWidth + 1;
-    const l = overflows && el.scrollLeft > 1;
-    const r = overflows && el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
-    el.classList.toggle('fade-l', l);
-    el.classList.toggle('fade-r', r);
-  }
+  const { attachFilterStrip, syncFilterStripFade } = window.__filterStrip;
   function maskOf(el) {
     const cs = getComputedStyle(el);
     return cs.maskImage || cs.webkitMaskImage || 'none';
   }
-  stripEl.addEventListener('scroll', () => applyFade(stripEl), { passive: true });
-  stripEl.addEventListener('focusin', (ev) => {
-    const chip = ev.target && ev.target.closest ? ev.target.closest('.convo-host-chip') : null;
-    if (chip && typeof chip.scrollIntoView === 'function') {
-      chip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-    }
-  });
-  applyFade(stripEl);
+  window.__detachFilterStrip = attachFilterStrip(stripEl, { listenFocus: true });
 
   const initialFade = {
     fadeL: stripEl.classList.contains('fade-l'),
@@ -429,31 +439,40 @@ window.__renderUnified = function(mode, theme, lang, variant) {
   const maxScroll = Math.max(0, stripEl.scrollWidth - stripEl.clientWidth);
   if (maxScroll > 4) {
     stripEl.scrollLeft = Math.round(maxScroll / 2);
-    applyFade(stripEl);
+    syncFilterStripFade(stripEl);
     midFade = {
       fadeL: stripEl.classList.contains('fade-l'),
       fadeR: stripEl.classList.contains('fade-r'),
       mask: maskOf(stripEl),
     };
     stripEl.scrollLeft = maxScroll;
-    applyFade(stripEl);
+    syncFilterStripFade(stripEl);
     endFade = {
       fadeL: stripEl.classList.contains('fade-l'),
       fadeR: stripEl.classList.contains('fade-r'),
       mask: maskOf(stripEl),
     };
-    // Reset to start and verify focusing the rightmost chip scrolls it into view.
+    // Reset to start and verify focusing the rightmost chip scrolls it into view via product attachFilterStrip.
     stripEl.scrollLeft = 0;
-    applyFade(stripEl);
+    syncFilterStripFade(stripEl);
     const lastChip = chips[chips.length - 1];
     lastChip.focus();
-    applyFade(stripEl);
     const lr = lastChip.getBoundingClientRect();
     const sr = stripEl.getBoundingClientRect();
     focusScrolledIntoView = lr.right <= sr.right + 1 && lr.left >= sr.left - 1 && stripEl.scrollLeft > 0;
+    window.__focusDiag = {
+      hasFocus: document.hasFocus(),
+      lr: [lr.left, lr.right],
+      sr: [sr.left, sr.right],
+      scrollLeft: stripEl.scrollLeft,
+      maxScroll,
+      active: document.activeElement === lastChip,
+      tag: lastChip.tagName,
+      text: lastChip.textContent,
+    };
     lastChip.blur();
     stripEl.scrollLeft = 0;
-    applyFade(stripEl);
+    syncFilterStripFade(stripEl);
   }
 
   window.__setFilterScroll = function(pos) {
@@ -461,7 +480,7 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     if (!el) return null;
     const max = Math.max(0, el.scrollWidth - el.clientWidth);
     el.scrollLeft = pos === 'end' ? max : pos === 'mid' ? Math.round(max / 2) : Number(pos) || 0;
-    applyFade(el);
+    syncFilterStripFade(el);
     return {
       scrollLeft: el.scrollLeft,
       fadeL: el.classList.contains('fade-l'),
@@ -519,6 +538,7 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     midFade,
     endFade,
     focusScrolledIntoView,
+    focusDiag: window.__focusDiag,
     overlapsToolbar: stripRect.top < tbRect.bottom - 0.5,
     overlapsGroups: stripRect.bottom > groupsRect.top + 0.5,
     minHitW: Number(Math.min(...hitRects.map((h) => h.width)).toFixed(1)),
@@ -539,7 +559,12 @@ window.__renderUnified = function(mode, theme, lang, variant) {
 <body></body>
 </html>`
 
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/filterStrip.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' })
+      res.end(filterStripJs)
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(html)
   })
@@ -637,8 +662,59 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     }
 
     await cdp('Page.enable')
+    // Full Chromium --headless starts pages unfocused (document.hasFocus() === false),
+    // which suppresses focusin dispatch and scroll-on-focus; activate the target first.
+    await cdp('Page.bringToFront')
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })
-    await new Promise((r) => setTimeout(r, 250))
+    for (let i = 0; i < 40; i++) {
+      const ready = await evalJson(`Boolean(window.__filterStrip) && document.hasFocus()`)
+      if (ready) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.equal(await evalJson(`Boolean(window.__filterStrip)`), true, 'product filterStrip module loaded')
+    assert.equal(await evalJson(`document.hasFocus()`), true, 'page target must have focus before keyboard focus checks')
+
+    const verifyKeyboardTabReveal = async (ctx) => {
+      await evalJson(`(() => {
+        const s = document.querySelector('.convo-host-filters');
+        const chips = [...s.querySelectorAll('.convo-host-chip')];
+        // Emulate roving tabindex with the last occluded chip as the tabbable target.
+        for (const c of chips) c.tabIndex = -1;
+        chips[0].tabIndex = 0;
+        chips[chips.length - 1].tabIndex = 0;
+        s.scrollLeft = 0;
+        window.__filterStrip.syncFilterStripFade(s);
+        chips[0].focus();
+      })()`)
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 })
+      const tabRes = await evalJson(`(() => {
+        const s = document.querySelector('.convo-host-filters');
+        const chips = [...s.querySelectorAll('.convo-host-chip')];
+        const last = chips[chips.length - 1];
+        const lr = last.getBoundingClientRect();
+        const sr = s.getBoundingClientRect();
+        return {
+          active: document.activeElement === last,
+          scrollLeft: s.scrollLeft,
+          fadeL: s.classList.contains('fade-l'),
+          fadeR: s.classList.contains('fade-r'),
+          visible: lr.right <= sr.right + 1 && lr.left >= sr.left - 1,
+          lr: [lr.left, lr.right],
+          sr: [sr.left, sr.right],
+        };
+      })()`)
+      assert.equal(tabRes.active, true, `[${ctx}] Tab must focus occluded chip (${JSON.stringify(tabRes)})`)
+      assert.equal(tabRes.visible && tabRes.scrollLeft > 0, true, `[${ctx}] Tab onto occluded chip must scroll it into view (${JSON.stringify(tabRes)})`)
+      assert.equal(tabRes.fadeL, true, `[${ctx}] Tab reveal to end keeps left fade (${JSON.stringify(tabRes)})`)
+      assert.equal(tabRes.fadeR, false, `[${ctx}] Tab reveal to end clears right fade (${JSON.stringify(tabRes)})`)
+      await evalJson(`(() => {
+        const s = document.querySelector('.convo-host-filters');
+        if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+        s.scrollLeft = 0;
+        window.__filterStrip.syncFilterStripFade(s);
+      })()`)
+    }
 
     const themes = ['light', 'dark']
     const langs = ['zh-CN', 'en']
@@ -691,7 +767,8 @@ window.__renderUnified = function(mode, theme, lang, variant) {
             assert.ok(m.midFade.mask.includes('linear-gradient'), `[${ctx}] mid-scroll must apply both-edge mask-image`)
             assert.equal(m.endFade.fadeL, true, `[${ctx}] right-end scroll must keep left fade`)
             assert.equal(m.endFade.fadeR, false, `[${ctx}] right-end scroll must clear right fade`)
-            assert.equal(m.focusScrolledIntoView, true, `[${ctx}] focusing occluded chip must scroll it into view`)
+            assert.equal(m.focusScrolledIntoView, true, `[${ctx}] focusing occluded chip must scroll it into view ${JSON.stringify(m.focusDiag)}`)
+            await verifyKeyboardTabReveal(ctx)
           } else {
             assert.equal(m.initialFade.fadeL, false, `[${ctx}] non-overflow must not have left fade`)
             assert.equal(m.initialFade.fadeR, false, `[${ctx}] non-overflow must not have right fade`)
@@ -766,7 +843,8 @@ window.__renderUnified = function(mode, theme, lang, variant) {
         assert.equal(m.initialFade.fadeR, true, `[${ctx}] tablet touch start has right fade`)
         assert.ok(m.initialFade.mask.includes('linear-gradient'), `[${ctx}] tablet touch has fade mask`)
         assert.equal(m.endFade.fadeR, false, `[${ctx}] tablet touch end clears right fade`)
-        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] tablet touch focus scrolls occluded chip into view`)
+        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] tablet touch focus scrolls occluded chip into view ${JSON.stringify(m.focusDiag)}`)
+        await verifyKeyboardTabReveal(ctx)
 
         if (shotsDir) {
           await new Promise((r) => setTimeout(r, 30))
@@ -815,7 +893,8 @@ window.__renderUnified = function(mode, theme, lang, variant) {
         assert.ok(m.initialFade.mask.includes('linear-gradient'), `[${ctx}] desktop start has fade mask`)
         assert.equal(m.endFade.fadeL, true, `[${ctx}] desktop end has left fade`)
         assert.equal(m.endFade.fadeR, false, `[${ctx}] desktop end clears right fade`)
-        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] desktop focus scrolls occluded chip into view`)
+        assert.equal(m.focusScrolledIntoView, true, `[${ctx}] desktop focus scrolls occluded chip into view ${JSON.stringify(m.focusDiag)}`)
+        await verifyKeyboardTabReveal(ctx)
         assert.ok(m.activeContrast >= 4.5, `[${ctx}] selected chip contrast >= 4.5 (got ${m.activeContrast})`)
 
         if (shotsDir) {
