@@ -1922,6 +1922,9 @@ func (m *tmuxWatchManager) evalClaudeCompactForRound(
 	}
 
 	if r.compactOnly && r.compactAfterTurn && sameBase {
+		// bgCompactKeys(r) returns only the latest compaction segment's marker
+		// UUIDs, so an earlier already-consumed compaction under the same
+		// baseline does not block suppressing a subsequent compaction.
 		keys := bgCompactKeys(r)
 		if len(keys) > 0 && !m.takenCompact.hasAny(scope, keys) {
 			m.takenCompact.addAll(scope, keys)
