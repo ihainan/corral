@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
+import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -672,8 +673,7 @@ async function runBrowserTests(bin) {
       })
     })
     console.log('[files-ux] stage 3: connecting to Chromium CDP')
-    const targets = await (await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/list`)).json()
-    ws = new WebSocket((targets.find((t) => t.type === 'page') ?? targets[0]).webSocketDebuggerUrl)
+    ws = new WebSocket((await waitPageTarget(new URL(wsUrl).port)).webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       const t = setTimeout(() => rej(new Error('WebSocket open timeout')), 15000)
       ws.addEventListener('open', () => { clearTimeout(t); res() }, { once: true })

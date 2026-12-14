@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
+import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -1868,8 +1869,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
   let ws = null
   try {
     const cdpPort = new URL(wsUrl).port
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()
-    const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
+    const pageTarget = await waitPageTarget(cdpPort)
     ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       ws.addEventListener('open', res, { once: true })
