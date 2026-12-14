@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/herdr"
 )
 
@@ -49,7 +50,7 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true, ExitCode: intPtr(0)}},
 				Agents:     []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true, ExitCode: intPtr(0)}},
 			}
-			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false)
+			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false, true)
 			if len(sum.Workspaces) != 1 || len(sum.Workspaces[0].Agents) != 1 {
 				t.Fatalf("unexpected workspaces: %+v", sum.Workspaces)
 			}
@@ -65,7 +66,7 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true, ExitCode: intPtr(1)}},
 				Agents:     []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true, ExitCode: intPtr(1)}},
 			}
-			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false)
+			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false, true)
 			got := sum.Workspaces[0].Agents[0]
 			if !got.Exited || !got.ExitAbnormal || got.Status != herdr.StatusDone || got.Failed != "exit_code:1" {
 				t.Fatalf("%s abnormal exit = %+v, want Exited=true ExitAbnormal=true Status=done Failed=exit_code:1", ag, got)
@@ -78,7 +79,7 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true}},
 				Agents:     []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true}},
 			}
-			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false)
+			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false, true)
 			got := sum.Workspaces[0].Agents[0]
 			if !got.Exited || got.ExitAbnormal || got.Status != herdr.StatusIdle {
 				t.Fatalf("%s unknown exit = %+v, want Exited=true ExitAbnormal=false Status=idle", ag, got)
@@ -88,7 +89,7 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 }
 
 func TestHerdrPaneExitedEventDecoratesSummary(t *testing.T) {
-	srv := &Server{}
+	srv := &Server{cfg: &config.Config{ExitedAgents: true}}
 
 	// Abnormal pane.exited with SIGKILL -> done + failed + Exited + ExitAbnormal.
 	srv.noteHerdrPaneEvent("s1", "pane.exited", json.RawMessage(`{"pane_id":"w1:p1","signal":"SIGKILL"}`))
@@ -149,10 +150,11 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 	for _, ag := range []string{"claude", "codex", "devin", "opencode", "agy"} {
 		t.Run(ag+"_tmux_dead_lifecycle", func(t *testing.T) {
 			tr := &tmuxSessionTracker{
-				primed:      true,
-				sessionID:   "$0",
-				sessionName: "dev",
-				serverPID:   "1234",
+				primed:              true,
+				exitedAgentsEnabled: true,
+				sessionID:           "$0",
+				sessionName:         "dev",
+				serverPID:           "1234",
 				panes: map[string]*tmuxPaneState{
 					"%1": {
 						occupantID: ag + ":100:200",
@@ -229,7 +231,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })
 
-	srv := &Server{}
+	srv := &Server{cfg: &config.Config{ExitedAgents: true}}
 	sessID := "sess-herdr-removed-exit"
 	times := &agentTimes{at: map[string]agentTime{}}
 
@@ -240,7 +242,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 			{ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "claude-task", Cwd: "/repo", TerminalID: "tid-2"},
 		},
 	}
-	sum1 := summarize("s", snapLive, times, false)
+	sum1 := summarize("s", snapLive, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum1)
 
 	srv.noteHerdrPaneEvent(sessID, "pane_exited", json.RawMessage(`{"pane_id":"w1:p1","signal":"SIGKILL"}`))
@@ -249,7 +251,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 	srv.noteHerdrPaneEvent(sessID, "pane_removed", json.RawMessage(`{"pane_id":"w1:p2"}`))
 
 	snapEmpty := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "work"}}}
-	sum2 := summarize("s", snapEmpty, times, false)
+	sum2 := summarize("s", snapEmpty, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum2)
 
 	byPane := map[string]herdrAgent{}
@@ -268,7 +270,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 	}
 
 	now = now.Add(exitedAgentRetention + time.Second)
-	sum3 := summarize("s", snapEmpty, times, false)
+	sum3 := summarize("s", snapEmpty, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum3)
 	byPane = map[string]herdrAgent{}
 	for _, ws := range sum3.Workspaces {
@@ -286,7 +288,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 	if !srv.herdrSocks.markExitSeen(sessID, "w1:p1") {
 		t.Fatal("markExitSeen should return true for unseen abnormal exit")
 	}
-	sum4 := summarize("s", snapEmpty, times, false)
+	sum4 := summarize("s", snapEmpty, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum4)
 	if len(sum4.Workspaces) != 1 || len(sum4.Workspaces[0].Agents) != 1 || sum4.Workspaces[0].Agents[0].Status != herdr.StatusIdle || !sum4.Workspaces[0].Agents[0].Exited {
 		t.Fatalf("after markExitSeen w1:p1 = %+v", sum4.Workspaces)
@@ -295,7 +297,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 		Workspaces: []herdr.Workspace{{ID: "w1", Label: "work"}},
 		Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "opencode", AgentStatus: herdr.StatusWorking, Label: "new-task", TerminalID: "tid-9"}},
 	}
-	sum5 := summarize("s", snapRestart, times, false)
+	sum5 := summarize("s", snapRestart, times, false, true)
 	srv.herdrSocks.decorateExits(sessID, &sum5)
 	if ag := sum5.Workspaces[0].Agents[0]; ag.Exited || ag.Agent != "opencode" || ag.Status != herdr.StatusWorking {
 		t.Fatalf("restarted pane w1:p1 should supersede exited record, got %+v", ag)
@@ -313,6 +315,7 @@ func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
 	t.Cleanup(func() { exitedNowFn = prevNow })
 
 	tr := newTmuxSessionTracker()
+	tr.exitedAgentsEnabled = true
 	paneLive := tmuxPaneRecord{
 		SocketPath: "/tmp/tmux-1000/default", ServerPID: "1234", SessionID: "$0", SessionName: "dev",
 		WindowID: "@0", WindowIndex: 0, WindowName: "work", WindowActive: true,
@@ -340,6 +343,7 @@ func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
 
 	code7 := 7
 	tr2 := newTmuxSessionTracker()
+	tr2.exitedAgentsEnabled = true
 	tr2.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
 	paneDead := paneLive
 	paneDead.PaneDead = true
@@ -360,5 +364,91 @@ func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
 	}
 	if tr2.exited["%5"].status != herdr.StatusIdle {
 		t.Fatalf("after markSeen retained abnormal status = %q, want idle", tr2.exited["%5"].status)
+	}
+}
+
+// Round 3: when CORRAL_EXITED_AGENTS is off (default), the exact same event
+// sequence across herdr and tmux must match the 9344b4eb baseline:
+//   - no exit records retained
+//   - no synthetic exited rows generated
+//   - seen/unread semantics unchanged
+//   - pane_exited ignored; pane_closed clears pane wait/perm state only
+//   - dead/disappeared tmux panes are removed immediately (only live agents remain)
+func TestExitedAgentsFlagOffMatchesBaseline9344b4eb(t *testing.T) {
+	// 1. Herdr path with default flag OFF (cfg.ExitedAgents == false).
+	srv := &Server{cfg: &config.Config{ExitedAgents: false}}
+	if srv.exitedAgentsEnabled() {
+		t.Fatal("default Server must have exitedAgentsEnabled() == false")
+	}
+	times := &agentTimes{at: map[string]agentTime{}}
+	sessID := "sess-baseline-9344b4eb"
+
+	snapLive := &herdr.Snapshot{
+		Version: "1",
+		Workspaces: []herdr.Workspace{
+			{ID: "w1", Label: "work", Number: 1},
+		},
+		Panes: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusWorking, Label: "codex-task", Cwd: "/repo", TerminalID: "tid-1"},
+			{ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: "exited", Exited: true, ExitCode: intPtr(1), Label: "claude-crashed", Cwd: "/repo", TerminalID: "tid-2"},
+		},
+	}
+	// In 9344b4eb, summarize passed through p.AgentStatus verbatim without
+	// setting Exited / ExitAbnormal / Failed or mutating status to done/idle.
+	sumLive := summarize("dev", snapLive, times, false, srv.exitedAgentsEnabled())
+	if len(sumLive.Workspaces) != 1 || len(sumLive.Workspaces[0].Agents) != 2 {
+		t.Fatalf("baseline live summary unexpected: %+v", sumLive.Workspaces)
+	}
+	ag2 := sumLive.Workspaces[0].Agents[1]
+	if ag2.Exited || ag2.ExitAbnormal || ag2.Failed != "" || ag2.Status != "exited" {
+		t.Fatalf("flag OFF must match 9344b4eb summarize (no Exited/ExitAbnormal/Failed/Status rewrite), got %+v", ag2)
+	}
+
+	// Send pane_exited + pane_removed events with flag OFF.
+	srv.noteHerdrPaneEvent(sessID, "pane_exited", json.RawMessage(`{"pane_id":"w1:p1","signal":"SIGKILL"}`))
+	srv.noteHerdrPaneEvent(sessID, "pane_removed", json.RawMessage(`{"pane_id":"w1:p1"}`))
+	if len(srv.herdrSocks.exits) != 0 {
+		t.Fatalf("flag OFF must not retain herdr exit records, got %+v", srv.herdrSocks.exits)
+	}
+	// Next snapshot after pane removal has 0 agents, matching 9344b4eb.
+	snapEmpty := &herdr.Snapshot{Version: "2", Workspaces: []herdr.Workspace{{ID: "w1", Label: "work", Number: 1}}}
+	sumEmpty := summarize("dev", snapEmpty, times, false, srv.exitedAgentsEnabled())
+	if srv.exitedAgentsEnabled() {
+		srv.herdrSocks.decorateExits(sessID, &sumEmpty)
+	}
+	if len(sumEmpty.Workspaces) != 1 || len(sumEmpty.Workspaces[0].Agents) != 0 {
+		t.Fatalf("flag OFF must not synthesize exited herdr rows after removal, got %+v", sumEmpty.Workspaces)
+	}
+
+	// 2. Tmux path with default flag OFF (tr.exitedAgentsEnabled == false).
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	tr := newTmuxSessionTracker()
+	if tr.exitedAgentsEnabled {
+		t.Fatal("default tmuxSessionTracker must have exitedAgentsEnabled == false")
+	}
+	paneLive := tmuxPaneRecord{
+		SocketPath: "/tmp/tmux-1000/default", ServerPID: "1234", SessionID: "$0", SessionName: "dev",
+		WindowID: "@0", WindowIndex: 0, WindowName: "work", WindowActive: true,
+		PaneID: "%5", PaneIndex: 0, PanePID: 100, PaneTTY: "/dev/pts/5",
+		CurrentCmd: "codex", CurrentPath: "/repo", PaneTitle: "Codex Task",
+	}
+	proc := &convoProc{pid: 200, start: 50, agent: "codex", sid: "codex-s1", cwd: "/repo", procStatus: "busy"}
+	tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
+
+	// Dead pane with exit code 7 arrives: with flag OFF it is ignored and emits gone, leaving 0 workspaces (matching 9344b4eb).
+	code7 := 7
+	paneDead := paneLive
+	paneDead.PaneDead = true
+	paneDead.DeadStatus = &code7
+	now = now.Add(2 * time.Second)
+	resDead := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil)
+	if len(resDead.summary.Workspaces) != 0 {
+		t.Fatalf("flag OFF must not retain dead tmux pane as exited row, got %+v", resDead.summary.Workspaces)
+	}
+	if len(resDead.transitions) != 1 || resDead.transitions[0].tr.To != herdr.StatusGone {
+		t.Fatalf("flag OFF must still emit gone transition like 9344b4eb, got %+v", resDead.transitions)
+	}
+	if len(tr.exited) != 0 {
+		t.Fatalf("flag OFF must not populate tr.exited, got %+v", tr.exited)
 	}
 }

@@ -829,23 +829,24 @@ type tmuxExitedAgent struct {
 }
 
 type tmuxSessionTracker struct {
-	primed        bool
-	roundSeq      int64
-	serverPID     string
-	socketPath    string
-	sessionID     string
-	sessionName   string
-	serverLost    bool
-	focusedWindow string
-	focusedPane   string
-	focusedCmd    string
-	inView        map[string]bool
-	panes         map[string]*tmuxPaneState
-	exited        map[string]*tmuxExitedAgent
-	lastSummary   *tmuxSummary
-	lastJSON      []byte
-	scanSeq       uint64
-	fgInputSeq    uint64
+	primed              bool
+	exitedAgentsEnabled bool
+	roundSeq            int64
+	serverPID           string
+	socketPath          string
+	sessionID           string
+	sessionName         string
+	serverLost          bool
+	focusedWindow       string
+	focusedPane         string
+	focusedCmd          string
+	inView              map[string]bool
+	panes               map[string]*tmuxPaneState
+	exited              map[string]*tmuxExitedAgent
+	lastSummary         *tmuxSummary
+	lastJSON            []byte
+	scanSeq             uint64
+	fgInputSeq          uint64
 }
 
 func newTmuxSessionTracker() *tmuxSessionTracker {
@@ -1216,7 +1217,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 			// Dead pane (remain-on-exit): if we previously tracked an agent in
 			// this pane, retain it as an exited agent classified as normal vs
 			// abnormal from tmux's pane_dead_status / pane_dead_signal.
-			if pane.PaneDead {
+			if tr.exitedAgentsEnabled && pane.PaneDead {
 				if prev := tr.panes[pane.PaneID]; prev != nil && prev.agent != "" {
 					presentAgents[pane.PaneID] = true
 					if tr.exited != nil {
@@ -1646,7 +1647,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 				serverPID: prev.serverPID,
 				round:     prev.round,
 			})
-			if prev.agent != "" {
+			if tr.exitedAgentsEnabled && prev.agent != "" {
 				winID := prev.lastWindowID
 				if winID == "" {
 					winID = fmt.Sprintf("@exited-%s", paneID)
@@ -1701,59 +1702,61 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 	}
 
 	// Prune expired exited records and emit retained ones into workspaces.
-	var exitedIDs []string
-	for paneID, ex := range tr.exited {
-		if ex.expiresAt > 0 && nowMs >= ex.expiresAt {
-			delete(tr.exited, paneID)
-			continue
-		}
-		if presentAgents[paneID] {
-			delete(tr.exited, paneID)
-			continue
-		}
-		exitedIDs = append(exitedIDs, paneID)
-	}
-	sort.Strings(exitedIDs)
-	for _, paneID := range exitedIDs {
-		ex := tr.exited[paneID]
-		ws := wsMap[ex.windowID]
-		if ws == nil {
-			ws = &herdrWorkspace{
-				ID:     ex.windowID,
-				Label:  ex.windowName,
-				Number: ex.windowIdx,
-				Status: herdr.StatusUnknown,
+	if tr.exitedAgentsEnabled {
+		var exitedIDs []string
+		for paneID, ex := range tr.exited {
+			if ex.expiresAt > 0 && nowMs >= ex.expiresAt {
+				delete(tr.exited, paneID)
+				continue
 			}
-			wsMap[ex.windowID] = ws
-			wsOrder = append(wsOrder, ex.windowID)
+			if presentAgents[paneID] {
+				delete(tr.exited, paneID)
+				continue
+			}
+			exitedIDs = append(exitedIDs, paneID)
 		}
-		ws.Status = higherAgentStatus(ws.Status, ex.status)
-		pIdx := ex.paneIdx
-		thread, bare := codexTitleParts(ex.agent, ex.title, ex.cwd)
-		var wt *agentWorktree
-		if lookupWorktree != nil && ex.cwd != "" {
-			wt = lookupWorktree(ex.cwd)
+		sort.Strings(exitedIDs)
+		for _, paneID := range exitedIDs {
+			ex := tr.exited[paneID]
+			ws := wsMap[ex.windowID]
+			if ws == nil {
+				ws = &herdrWorkspace{
+					ID:     ex.windowID,
+					Label:  ex.windowName,
+					Number: ex.windowIdx,
+					Status: herdr.StatusUnknown,
+				}
+				wsMap[ex.windowID] = ws
+				wsOrder = append(wsOrder, ex.windowID)
+			}
+			ws.Status = higherAgentStatus(ws.Status, ex.status)
+			pIdx := ex.paneIdx
+			thread, bare := codexTitleParts(ex.agent, ex.title, ex.cwd)
+			var wt *agentWorktree
+			if lookupWorktree != nil && ex.cwd != "" {
+				wt = lookupWorktree(ex.cwd)
+			}
+			ws.Agents = append(ws.Agents, herdrAgent{
+				PaneID:       ex.paneID,
+				PaneIndex:    &pIdx,
+				Agent:        ex.agent,
+				Status:       ex.status,
+				Title:        ex.title,
+				ThreadTitle:  truncate(thread, 120),
+				BareTitle:    bare,
+				Cwd:          ex.cwd,
+				Session:      ex.sid,
+				Since:        ex.since,
+				Round:        ex.round,
+				TerminalID:   tmuxTerminalID(ex.serverPID, ex.paneID, &convoProc{agent: ex.agent, pid: ex.pid, start: ex.start}),
+				Failed:       ex.failed,
+				Exited:       true,
+				ExitCode:     ex.exitCode,
+				ExitSignal:   ex.exitSignal,
+				ExitAbnormal: ex.exitAbnormal,
+				Worktree:     wt,
+			})
 		}
-		ws.Agents = append(ws.Agents, herdrAgent{
-			PaneID:       ex.paneID,
-			PaneIndex:    &pIdx,
-			Agent:        ex.agent,
-			Status:       ex.status,
-			Title:        ex.title,
-			ThreadTitle:  truncate(thread, 120),
-			BareTitle:    bare,
-			Cwd:          ex.cwd,
-			Session:      ex.sid,
-			Since:        ex.since,
-			Round:        ex.round,
-			TerminalID:   tmuxTerminalID(ex.serverPID, ex.paneID, &convoProc{agent: ex.agent, pid: ex.pid, start: ex.start}),
-			Failed:       ex.failed,
-			Exited:       true,
-			ExitCode:     ex.exitCode,
-			ExitSignal:   ex.exitSignal,
-			ExitAbnormal: ex.exitAbnormal,
-			Worktree:     wt,
-		})
 	}
 
 	tr.primed = true
@@ -1795,14 +1798,16 @@ func (tr *tmuxSessionTracker) markSeen(paneID string) ([]byte, bool) {
 		st.status = herdr.StatusIdle
 		return tr.rebuildSummaryLocked()
 	}
-	if ex := tr.exited[paneID]; ex != nil {
-		if ex.status != herdr.StatusDone || ex.seenRound >= ex.round {
-			return nil, false
+	if tr.exitedAgentsEnabled {
+		if ex := tr.exited[paneID]; ex != nil {
+			if ex.status != herdr.StatusDone || ex.seenRound >= ex.round {
+				return nil, false
+			}
+			ex.seenRound = ex.round
+			ex.status = herdr.StatusIdle
+			ex.expiresAt = exitedNow().UnixMilli() + exitedAgentRetention.Milliseconds()
+			return tr.rebuildSummaryLocked()
 		}
-		ex.seenRound = ex.round
-		ex.status = herdr.StatusIdle
-		ex.expiresAt = exitedNow().UnixMilli() + exitedAgentRetention.Milliseconds()
-		return tr.rebuildSummaryLocked()
 	}
 	return nil, false
 }
@@ -1921,10 +1926,12 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 				na.Since = ps.since
 				na.WaitKind = ps.waitKind
 				na.Interrupted = ps.interrupted
-			} else if ex := tr.exited[a.PaneID]; ex != nil {
-				na.Status = ex.status
-				na.Round = ex.round
-				na.Since = ex.since
+			} else if tr.exitedAgentsEnabled {
+				if ex := tr.exited[a.PaneID]; ex != nil {
+					na.Status = ex.status
+					na.Round = ex.round
+					na.Since = ex.since
+				}
 			}
 			if lookup != nil {
 				na.Worktree = lookup(na.Cwd)
@@ -2370,10 +2377,12 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 		prev.stopInputNudgeLocked()
 		prev.markRemoved()
 	}
+	tr := newTmuxSessionTracker()
+	tr.exitedAgentsEnabled = m.s.exitedAgentsEnabled()
 	ws := &tmuxWatchedSession{
 		sess:    sess,
 		host:    h,
-		tracker: newTmuxSessionTracker(),
+		tracker: tr,
 		removed: make(chan struct{}),
 	}
 	w.sessions[sess.ID] = ws
@@ -3038,7 +3047,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		return false, nil
 	}
 	st := ws.tracker.panes[paneID]
-	ex := ws.tracker.exited[paneID]
+	var ex *tmuxExitedAgent
+	if ws.tracker.exitedAgentsEnabled {
+		ex = ws.tracker.exited[paneID]
+	}
 	if st == nil && ex == nil {
 		w.mu.Unlock()
 		return false, nil
@@ -3597,7 +3609,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		w.handleFailure(now)
 		return
 	}
-	panes := parseTmuxListPanesWithDead(located.tmuxPanesRaw)
+	var panes []tmuxPaneRecord
+	if w.mgr != nil && w.mgr.s.exitedAgentsEnabled() {
+		panes = parseTmuxListPanesWithDead(located.tmuxPanesRaw)
+	} else {
+		panes = parseTmuxListPanes(located.tmuxPanesRaw)
+	}
 	w.mu.Lock()
 	prevNonEmpty := len(w.lastPanes) > 0
 	w.mu.Unlock()

@@ -70,36 +70,39 @@ const FOLD_CATEGORY_ORDER = ['cmd', 'edit', 'read', 'search', 'web', 'agent', 'o
  * (e.g. OpenCode `call_1` / `call_1#1` or Codex shared `call_1`) map to the
  * same logical invocation when counting calls, errors, and user rejections.
  */
-export function canonicalCallId(id?: string): string {
-  if (!id) return ''
-  return id.replace(/#\d+$/, '')
-}
-
 export interface FoldToolInput {
   id?: string
+  call_group?: string
   name: string
   error?: boolean
   rejected?: boolean
 }
 
+/**
+ * Collapses per-file Tool entries that were explicitly split from a single
+ * multi-file invocation (sharing a non-empty `call_group`) into one call.
+ * Independent invocations whose raw IDs happen to contain `#N` or share an
+ * outer code-mode script ID keep `call_group` empty or distinct and are never
+ * merged.
+ */
 export function deduplicateToolCalls<T extends FoldToolInput>(
   tools: readonly T[],
   categoryOf: (name: string) => string,
 ): { cat: string; error: boolean; rejected: boolean }[] {
   const out: { cat: string; error: boolean; rejected: boolean }[] = []
-  const byCall = new Map<string, number>()
+  const byGroup = new Map<string, number>()
   for (const tl of tools) {
     const cat = categoryOf(tl.name)
-    const cid = canonicalCallId(tl.id)
-    if (cid) {
-      const k = `${cat}\0${cid}`
-      const idx = byCall.get(k)
+    const grp = tl.call_group?.trim() ?? ''
+    if (grp) {
+      const k = `${cat}\0${grp}`
+      const idx = byGroup.get(k)
       if (idx !== undefined) {
         if (tl.rejected) out[idx].rejected = true
         if (tl.error) out[idx].error = true
         continue
       }
-      byCall.set(k, out.length)
+      byGroup.set(k, out.length)
     }
     out.push({ cat, error: !!tl.error, rejected: !!tl.rejected })
   }

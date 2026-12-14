@@ -1193,6 +1193,9 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	case "pane_input", "pane.input":
 		isInput = true
 	case "pane_exited", "pane.exited":
+		if !s.exitedAgentsEnabled() {
+			return
+		}
 		isClosed = true
 		isExited = true
 	case "pane_closed", "pane.closed", "pane_removed", "pane.removed":

@@ -105,7 +105,7 @@ export function computeFolds(
       if (list[j].kind === 'work' || list[j].kind === 'text') way.push(j)
     }
     if (way.length === 0) return
-    const tools: { id?: string; name: string; error?: boolean; rejected?: boolean }[] = []
+    const tools: { id?: string; call_group?: string; name: string; error?: boolean; rejected?: boolean }[] = []
     let textCount = 0
     for (const j of way) {
       const it = list[j]

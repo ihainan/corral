@@ -629,9 +629,12 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if len(n.Actions) != 0 || n.Answer != "" {
 		t.Fatalf("push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
 	}
-	// In-app screen parsing still preserves live screen choices Production/Test.
-	if wLive := waitQuestionFor("claude", dbDeleteScr); len(wLive.menu) != 2 || wLive.menu[0].label != "Production" || wLive.menu[1].label != "Test" {
-		t.Fatalf("expected live in-app menu Production/Test, got %+v", wLive.menu)
+	// Exercise notify.go:2973-2984 combined cached-log + live-screen path directly:
+	// cached log question "部署到哪个环境" (Staging / Production) MUST NOT pollute
+	// the live screen's question "删除哪个数据库" or menu (Production / Test).
+	wLive, digLive := s.readWaitAsk(sess, pane)
+	if digLive != "dig-db" || !strings.Contains(wLive.questionZh, "删除哪个数据库") || strings.Contains(wLive.questionZh, "部署到哪个环境") || len(wLive.menu) != 2 || wLive.menu[0].label != "Production" || wLive.menu[1].label != "Test" {
+		t.Fatalf("readWaitAsk combined path leaked cached log onto live menu: w=%+v dig=%q", wLive, digLive)
 	}
 
 	// Case 2: Live screen shows Bash command approval with verified pending
@@ -677,8 +680,9 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if len(n.Actions) != 0 || n.Answer != "" {
 		t.Fatalf("live Bash push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
 	}
-	if wBash := waitQuestionFor("claude", approveScr); len(wBash.menu) != 2 || wBash.menu[0].label != "Yes" || wBash.menu[1].label != "No" {
-		t.Fatalf("expected live in-app Bash menu Yes/No, got %+v", wBash.menu)
+	wBash, digBash := s.readWaitAsk(sess, pane)
+	if digBash != "dig-bash" || !strings.Contains(wBash.command, "rm -rf build") || strings.Contains(wBash.questionZh, "部署到哪个环境") || len(wBash.menu) != 2 || wBash.menu[0].label != "Yes" || wBash.menu[1].label != "No" {
+		t.Fatalf("readWaitAsk combined path leaked cached log onto live Bash menu: w=%+v dig=%q", wBash, digBash)
 	}
 
 	// Case 3: Live screen has NO menu (status bar only) -> uses log question as text, NO buttons and NO digest.

@@ -375,7 +375,8 @@ func classifyAgentExit(code *int, signal, reason string) (abnormal bool, failKin
 	return false, ""
 }
 
-func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) herdrSummary {
+func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, exitedEnabled ...bool) herdrSummary {
+	trackExits := len(exitedEnabled) > 0 && exitedEnabled[0]
 	out := herdrSummary{T: "herdr", Session: session, Version: s.Version, Workspaces: []herdrWorkspace{}}
 	idx := map[string]int{}
 	for _, w := range s.Workspaces {
@@ -427,7 +428,7 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) h
 		}
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
 			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
-		if p.Exited || p.AgentStatus == "exited" {
+		if trackExits && (p.Exited || p.AgentStatus == "exited") {
 			abnormal, failKind := classifyAgentExit(p.ExitCode, p.ExitSignal, p.ExitReason)
 			ag.Exited = true
 			ag.ExitCode = p.ExitCode
@@ -1712,7 +1713,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
 		told := rounds.withSeen(sum)
-		s.herdrSocks.applyExitSeen(sess.ID, &told)
+		if s.exitedAgentsEnabled() {
+			s.herdrSocks.applyExitSeen(sess.ID, &told)
+		}
 		bg.decorate(&told)
 		cmds.decorate(&told)
 		chimes.decorate(&told)
@@ -1783,8 +1786,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			s.herdrSocks.setSids(sess.ID, snap)
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
-			sum := summarize(name, snap, times, false)
-			s.herdrSocks.decorateExits(sess.ID, &sum)
+			sum := summarize(name, snap, times, false, s.exitedAgentsEnabled())
+			if s.exitedAgentsEnabled() {
+				s.herdrSocks.decorateExits(sess.ID, &sum)
+			}
 			// Prefer /proc-located session ID over lagging herdr agent_session
 			// for Claude Code / agy panes so rounds, bg/cmd decorators, and
 			// frontend state all follow /branch and /clear immediately.
@@ -2081,7 +2086,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				LostReason: w.LostReason(),
 			}
 		} else {
-			sum = summarize(name, snap, times, true)
+			sum = summarize(name, snap, times, true, s.exitedAgentsEnabled())
 			rounds.number(&sum, true)
 			sum.Lost = true
 			sum.LostReason = w.LostReason()
@@ -2721,7 +2726,10 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	exitMarked := s.herdrSocks.markExitSeen(sess.ID, pane)
+	exitMarked := false
+	if s.exitedAgentsEnabled() {
+		exitMarked = s.herdrSocks.markExitSeen(sess.ID, pane)
+	}
 	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, b.Round, b.Session)
 	if err != nil && !exitMarked {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")

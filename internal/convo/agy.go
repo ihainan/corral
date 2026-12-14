@@ -691,16 +691,16 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 	case "Edit":
 		t.Detail = d(str("Path", "TargetFile", "file_path", "path"))
 		if editsRaw, ok := args["Edits"].([]any); ok && len(editsRaw) > 0 {
-			var pairs [][2]string
+			var chunks []agyEditChunk
 			for _, ed := range editsRaw {
 				if m, ok := ed.(map[string]any); ok {
 					o, _ := m["Target"].(string)
 					n, _ := m["Replacement"].(string)
-					pairs = append(pairs, [2]string{o, n})
+					chunks = append(chunks, agyEditChunk{old: o, new: n, startLine: agyIntArg(m, "StartLine", "start_line")})
 				}
 			}
-			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(pairs)
-			if t.Add == 0 && t.Del == 0 && len(pairs) > 0 {
+			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(chunks)
+			if t.Add == 0 && t.Del == 0 && len(chunks) > 0 {
 				t.Same = true
 			}
 		} else {
@@ -712,23 +712,24 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 					t.New = d(newStr)
 					t.Same = true
 				} else {
-					t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks([][2]string{{oldStr, newStr}})
+					startLine := agyIntArg(args, "StartLine", "start_line")
+					t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks([]agyEditChunk{{old: oldStr, new: newStr, startLine: startLine}})
 				}
 			}
 		}
 	case "MultiEdit":
 		t.Detail = d(str("Path", "TargetFile", "file_path", "path"))
-		if chunks, ok := args["ReplacementChunks"].([]any); ok {
-			var pairs [][2]string
-			for _, ch := range chunks {
+		if chunksRaw, ok := args["ReplacementChunks"].([]any); ok {
+			var chunks []agyEditChunk
+			for _, ch := range chunksRaw {
 				if m, ok := ch.(map[string]any); ok {
 					o, _ := m["TargetContent"].(string)
 					n, _ := m["ReplacementContent"].(string)
-					pairs = append(pairs, [2]string{o, n})
+					chunks = append(chunks, agyEditChunk{old: o, new: n, startLine: agyIntArg(m, "StartLine", "start_line")})
 				}
 			}
-			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(pairs)
-			if t.Add == 0 && t.Del == 0 && len(pairs) > 0 {
+			t.Patch, t.Add, t.Del, t.PatchCut = agyEditHunks(chunks)
+			if t.Add == 0 && t.Del == 0 && len(chunks) > 0 {
 				t.Same = true
 			}
 		}
@@ -784,11 +785,36 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 	return t
 }
 
-// agyEditHunks turns one or more (old, new) replacement chunks into unified
-// diff Hunks whose added/removed line counts match replaced(old, new) exactly,
-// keeping unchanged prefix/suffix context lines as neutral context (' ') and
+type agyEditChunk struct {
+	old       string
+	new       string
+	startLine int // 1-based original file line when supplied by the tool args; 0 when unknown
+}
+
+func agyIntArg(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		case int:
+			if v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+// agyEditHunks turns one or more replacement chunks into unified diff Hunks
+// whose added/removed line counts match replaced(old, new) exactly, keeping
+// unchanged prefix/suffix context lines as neutral context (' ') and
 // separating distinct chunks into separate Hunks without synthetic separators.
-func agyEditHunks(pairs [][2]string) (hunks []Hunk, add, del int, short bool) {
+// When StartLine is present (> 0), OldStart/NewStart are populated accurately;
+// when unknown (0), they remain 0 so the UI omits line numbers instead of
+// rendering synthetic 0s.
+func agyEditHunks(chunks []agyEditChunk) (hunks []Hunk, add, del int, short bool) {
 	split := func(s string) []string {
 		if s == "" {
 			return nil
@@ -796,8 +822,9 @@ func agyEditHunks(pairs [][2]string) (hunks []Hunk, add, del int, short bool) {
 		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 	}
 	size := 0
-	for _, p := range pairs {
-		o, n := p[0], p[1]
+	delta := 0
+	for _, ch := range chunks {
+		o, n := ch.old, ch.new
 		if o == n {
 			continue
 		}
@@ -815,7 +842,21 @@ func agyEditHunks(pairs [][2]string) (hunks []Hunk, add, del int, short bool) {
 		del += len(midA)
 		add += len(midB)
 
+		// Keep up to 3 lines of leading/trailing context as neutral (' ') lines.
+		preStart := 0
+		if pre > 3 {
+			preStart = pre - 3
+		}
 		h := Hunk{}
+		if ch.startLine > 0 {
+			h.OldStart = ch.startLine + preStart
+			ns := ch.startLine + delta + preStart
+			if ns < 1 {
+				ns = 1
+			}
+			h.NewStart = ns
+		}
+		delta += len(midB) - len(midA)
 		push := func(prefix byte, line string) {
 			l, c := cut(string(prefix)+clean(line), maxPatchLine)
 			if size+len(l) > maxPatch {
@@ -825,11 +866,6 @@ func agyEditHunks(pairs [][2]string) (hunks []Hunk, add, del int, short bool) {
 			size += len(l)
 			h.Lines = append(h.Lines, l)
 			short = short || c
-		}
-		// Keep up to 3 lines of leading/trailing context as neutral (' ') lines.
-		preStart := 0
-		if pre > 3 {
-			preStart = pre - 3
 		}
 		for _, l := range a[preStart:pre] {
 			push(' ', l)

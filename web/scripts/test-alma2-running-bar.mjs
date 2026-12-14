@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeElapsedMs, formatElapsedClock, resolveRunningBarInfo } from '../src/terminal/runningStatusBar.ts'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveRunningBarInfo } from '../src/terminal/runningStatusBar.ts'
 
 const toolName = (n) => n
 const partTime = (p) => p.ts
@@ -165,6 +165,68 @@ const schedNoNoteTs = resolveRunningBarInfo({
   partTimeOf: partTime,
 })
 assert.equal(schedNoNoteTs.startedAt, Date.parse('2026-12-14T11:00:00Z'))
+
+// 5d. Round 3 Review2 #14: Background task completion arriving MID-TURN while
+//     a foreground Bash tool is still running MUST NOT reset the turn timer
+//     (10:00 user -> 10:01 sleep 240 running -> 10:02 bg task done -> 10:02:10
+//     must display 2:10, NOT 0:10, and still show Bash: sleep 240).
+const fgSleepTool = {
+  kind: 'tool',
+  tool: { id: 'fg_sleep', name: 'Bash', detail: 'sleep 240', done: false },
+  ts: '2026-12-14T10:01:00Z',
+}
+const midTurnTaskNote = {
+  seq: 3,
+  role: 'note',
+  ts: '2026-12-14T10:02:00Z',
+  parts: [{ kind: 'event', event: { kind: 'task', task: 'cmd', task_id: 'b1', status: 'done', code: 0, text: 'tests' } }],
+}
+const midTurnEntries = [
+  { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'run task' }] },
+  { seq: 2, role: 'assistant', ts: '2026-12-14T10:01:00Z', parts: [fgSleepTool] },
+  midTurnTaskNote,
+]
+assert.equal(
+  findCurrentTurnStartTs(midTurnEntries),
+  Date.parse('2026-12-14T10:00:00Z'),
+  'Review2 #14: findCurrentTurnStartTs must ignore mid-turn bg task completion note',
+)
+const midTurnInfo = resolveRunningBarInfo({
+  list: [
+    { kind: 'user', e: midTurnEntries[0] },
+    { kind: 'work', key: 'w-fg', steps: [fgSleepTool], live: true, busy: fgSleepTool },
+    { kind: 'note', e: midTurnTaskNote },
+  ],
+  fallbackStartedAt: findCurrentTurnStartTs(midTurnEntries),
+  agentSince: Date.parse('2026-12-14T10:00:00Z'),
+  thinkingLabel: 'Thinking',
+  workingLabel: 'Working',
+  toolDisplayName: toolName,
+  thoughtTitleOf: (s) => s,
+  partTimeOf: partTime,
+})
+assert.equal(midTurnInfo.startedAt, Date.parse('2026-12-14T10:00:00Z'))
+assert.equal(
+  formatElapsedClock(computeElapsedMs(midTurnInfo.startedAt, Date.parse('2026-12-14T10:02:10Z'))),
+  '2:10',
+  'Review2 #14: timer must remain 2:10 after mid-turn bg task completion, not reset to 0:10',
+)
+assert.equal(midTurnInfo.isTool, true)
+assert.equal(midTurnInfo.toolLabel, 'Bash')
+assert.equal(midTurnInfo.desc, 'sleep 240')
+
+// 5e. Background task completion arriving AFTER a completed answer (waking an
+//     idle agent into a new turn) DOES start a new turn timer.
+const postAnswerTaskEntries = [
+  { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'start build' }] },
+  { seq: 2, role: 'assistant', ts: '2026-12-14T10:00:10Z', parts: [{ kind: 'text', text: 'Build running in background.' }] },
+  { seq: 3, role: 'note', ts: '2026-12-14T10:05:00Z', parts: [{ kind: 'event', event: { kind: 'task', task: 'cmd', task_id: 'b2', status: 'done', code: 0, text: 'build' } }] },
+]
+assert.equal(
+  findCurrentTurnStartTs(postAnswerTaskEntries),
+  Date.parse('2026-12-14T10:05:00Z'),
+  'post-answer task wake-up after idle turn should start a new turn timer',
+)
 
 // 6. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
 const convoSrc = fs.readFileSync(path.join(root, 'src/terminal/Conversation.tsx'), 'utf8')

@@ -121,13 +121,23 @@ async function main() {
   const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
   assert.match(
     agentsChatSrc,
-    /abnormalExitSeen:\s*!\(row\.a\.exited && row\.a\.exit_abnormal\)\s*\?\s*true\s*:\s*row\.a\.status === 'idle'/,
-    'AgentsChat must not flip viewStatus to idle before /seen fires on backend abnormal exits',
+    /const exitedAgentsOn = !!sessionCtx\.boot\?\.exited_agents/,
+    'AgentsChat must gate exited-agent list behavior behind boot.exited_agents',
   )
   assert.match(
     agentsChatSrc,
-    /const exitedAbnormalDone = !!\(row\?\.a\.exited && row\.a\.exit_abnormal && row\.a\.status === 'done'\)/,
-    'AgentsChat must allow /seen on backend abnormal exited panes even if pane log is gone',
+    /exited:\s*exitedAgentsOn\s*\?\s*\(rec\.exited \|\| undefined\)\s*:\s*undefined/,
+    'AgentsChat must omit exited row badges when boot.exited_agents is off',
+  )
+  assert.match(
+    agentsChatSrc,
+    /abnormalExitSeen:\s*exitedAgentsOn\s*\?\s*\(!\(row\.a\.exited && row\.a\.exit_abnormal\)\s*\?\s*true\s*:\s*row\.a\.status === 'idle'\)\s*:\s*undefined/,
+    'AgentsChat must gate abnormalExitSeen behind exitedAgentsOn and not flip viewStatus before /seen fires',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const exitedAbnormalDone = exitedAgentsOn && !!\(row\?\.a\.exited && row\.a\.exit_abnormal && row\.a\.status === 'done'\)/,
+    'AgentsChat must gate exitedAbnormalDone behind exitedAgentsOn',
   )
 
   console.log('alma2 exited agents tests: all passed')

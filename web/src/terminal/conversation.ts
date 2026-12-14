@@ -19,6 +19,7 @@ import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolve
 
 export interface ConvoTool {
   id?: string
+  call_group?: string // explicit group key for multi-file patch splits from one invocation
   name: string
   title?: string
   detail?: string

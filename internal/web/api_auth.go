@@ -87,6 +87,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		"herdr_install":          s.herdrDist != nil,
 		"corrald_admin_disabled": s.corraldAdminDisabled(),
 		"personal_access_tokens": s.sysSettings.PersonalAccessTokens(),
+		"exited_agents":          s.exitedAgentsEnabled(),
 	}
 	if s.herdrDist != nil {
 		out["herdr_version"] = s.herdrDist.Version

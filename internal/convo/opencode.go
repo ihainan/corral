@@ -29,6 +29,7 @@ type OpenCode struct {
 	// message, kept until it comes (bounded).
 	orphans map[string]map[string]ocPart
 	title   string
+	cwd     string // workspace working directory from message path metadata
 	meta    Meta
 	// Session-level overrides from OpenCode 2's session_v2 table (authoritative
 	// immediately after model/variant/agent switches, before any new reply).
@@ -145,7 +146,11 @@ type ocMessage struct {
 		ModelID string `json:"modelID"`
 	} `json:"model"`
 	Finish string `json:"finish"`
-	Time   struct {
+	Path   *struct {
+		Cwd  string `json:"cwd"`
+		Root string `json:"root"`
+	} `json:"path"`
+	Time struct {
 		Created   int64 `json:"created"`
 		Completed int64 `json:"completed"`
 	} `json:"time"`
@@ -497,6 +502,11 @@ func (c *OpenCode) message(r OpenCodeRow) *ocMsg {
 		delete(c.orphans, r.ID)
 	}
 	m.updated, m.data, m.raw = r.U, d, r.D
+	if d.Path != nil {
+		if p := cleanSlashPath(firstNonEmpty(d.Path.Cwd, d.Path.Root)); p != "" {
+			c.cwd = p
+		}
+	}
 	if r.O > 0 {
 		m.order = r.O
 	}
@@ -733,8 +743,12 @@ func (c *OpenCode) tools(p ocPartData, at int64) []*Tool {
 		_ = json.Unmarshal(st.Input, &in)
 		ts := patchTools(firstNonEmpty(in.Patch, in.PatchText))
 		if len(ts) > 0 {
-			enrichOpenCodePatchTools(ts, st.Metadata)
+			enrichOpenCodePatchTools(ts, st.Metadata, c.cwd)
 			baseID := clip(p.CallID, maxID)
+			groupID := baseID
+			if groupID == "" && at > 0 {
+				groupID = "oc-patch:" + strconv.FormatInt(at, 10)
+			}
 			for i, t := range ts {
 				if baseID != "" {
 					if i == 0 {
@@ -742,6 +756,9 @@ func (c *OpenCode) tools(p ocPartData, at int64) []*Tool {
 					} else {
 						t.ID = clip(baseID+"#"+strconv.Itoa(i), maxID)
 					}
+				}
+				if len(ts) > 1 && groupID != "" {
+					t.CallGroup = groupID
 				}
 				c.done(t, st)
 			}
@@ -844,7 +861,8 @@ func isOpenCodeRejectedResult(errText string) bool {
 // enrichOpenCodePatchTools backfills per-file hunks and line counts (notably
 // for `*** Delete File:` declarations whose patch text carries no body lines)
 // from OpenCode's apply_patch metadata (`metadata.files`, `metadata.diff`, or
-// `metadata.filediff`).
+// `metadata.filediff`). Paths are normalized relative to the workspace root
+// and matched strictly by exact equality (never loose suffix matching).
 func enrichOpenCodePatchTools(ts []*Tool, md *struct {
 	Exit     *int   `json:"exit"`
 	Diff     string `json:"diff"`
@@ -863,21 +881,59 @@ func enrichOpenCodePatchTools(ts []*Tool, md *struct {
 		Additions    int    `json:"additions"`
 		Deletions    int    `json:"deletions"`
 	} `json:"files"`
-}) {
+}, cwd string) {
 	if md == nil || len(ts) == 0 {
 		return
 	}
-	pathMatches := func(toolPath, candA, candB string) bool {
-		if toolPath == "" {
+	root := cleanSlashPath(cwd)
+	if root == "" {
+		for _, f := range md.Files {
+			fp := cleanSlashPath(f.FilePath)
+			rp := cleanSlashPath(f.RelativePath)
+			if strings.HasPrefix(fp, "/") && rp != "" && !strings.HasPrefix(rp, "/") && strings.HasSuffix(fp, "/"+rp) {
+				r := fp[:len(fp)-len(rp)-1]
+				if r == "" {
+					r = "/"
+				}
+				root = r
+				break
+			}
+		}
+	}
+	var perFile map[string]string
+	if md.Diff != "" {
+		perFile = splitUnifiedDiffByFile(md.Diff)
+	}
+	if root == "" {
+		var toolPaths, metaPaths []string
+		for _, t := range ts {
+			toolPaths = append(toolPaths, t.Detail)
+		}
+		for _, f := range md.Files {
+			if f.FilePath != "" {
+				metaPaths = append(metaPaths, f.FilePath)
+			}
+		}
+		for p := range perFile {
+			metaPaths = append(metaPaths, p)
+		}
+		root = inferCommonRoot(toolPaths, metaPaths)
+	}
+	canonMatches := func(toolPath, candPath, candRel string) bool {
+		tk := canonicalRelPath(toolPath, root)
+		if tk == "" {
 			return false
 		}
-		for _, c := range []string{candA, candB} {
-			if c == "" {
-				continue
-			}
-			if c == toolPath || strings.HasSuffix(c, "/"+toolPath) || strings.HasSuffix(toolPath, "/"+c) {
+		if candRel != "" {
+			if canonicalRelPath(candRel, root) == tk {
 				return true
 			}
+			// When relativePath is explicitly provided, do not fall back to a
+			// differently-rooted filePath.
+			return false
+		}
+		if candPath != "" {
+			return canonicalRelPath(candPath, root) == tk
 		}
 		return false
 	}
@@ -887,7 +943,7 @@ func enrichOpenCodePatchTools(ts []*Tool, md *struct {
 			continue
 		}
 		for _, f := range md.Files {
-			if !pathMatches(t.Detail, f.FilePath, f.RelativePath) {
+			if !canonMatches(t.Detail, f.FilePath, f.RelativePath) {
 				continue
 			}
 			if f.Diff != "" {
@@ -909,14 +965,13 @@ func enrichOpenCodePatchTools(ts []*Tool, md *struct {
 		}
 	}
 	// 2. Combined unified diff in metadata.diff (split per file header).
-	if md.Diff != "" {
-		perFile := splitUnifiedDiffByFile(md.Diff)
+	if len(perFile) > 0 {
 		for _, t := range ts {
 			if t.Add > 0 || t.Del > 0 || len(t.Patch) > 0 {
 				continue
 			}
-			for path, chunk := range perFile {
-				if !pathMatches(t.Detail, path, "") {
+			for p, chunk := range perFile {
+				if !canonMatches(t.Detail, p, "") {
 					continue
 				}
 				if hunks, add, del, short := unifiedHunks(chunk); len(hunks) > 0 || add > 0 || del > 0 {
@@ -939,16 +994,22 @@ func enrichOpenCodePatchTools(ts []*Tool, md *struct {
 	}
 }
 
+var unifiedHunkRangeRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
 func splitUnifiedDiffByFile(diff string) map[string]string {
 	out := map[string]string{}
 	var curPath string
 	var cur []string
+	oldRem, newRem := 0, 0
+	hasHunk, seenPlus := false, false
 	flush := func() {
 		if curPath != "" && len(cur) > 0 {
 			out[curPath] = strings.Join(cur, "\n")
 		}
 		curPath = ""
 		cur = nil
+		oldRem, newRem = 0, 0
+		hasHunk, seenPlus = false, false
 	}
 	stripPrefix := func(p string) string {
 		p = strings.TrimSpace(p)
@@ -960,7 +1021,57 @@ func splitUnifiedDiffByFile(diff string) map[string]string {
 		}
 		return p
 	}
+	parseCount := func(s string) int {
+		if s == "" {
+			return 1
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
 	for _, line := range strings.Split(diff, "\n") {
+		if oldRem > 0 || newRem > 0 {
+			// Inside a hunk: consume strictly according to @@ line counts so
+			// deleted lines starting with "-- " (rendered as "--- ...") are
+			// never mistaken for a new file header.
+			cur = append(cur, line)
+			switch {
+			case line == "":
+				if oldRem > 0 {
+					oldRem--
+				}
+				if newRem > 0 {
+					newRem--
+				}
+			case line[0] == '-':
+				if oldRem > 0 {
+					oldRem--
+				}
+			case line[0] == '+':
+				if newRem > 0 {
+					newRem--
+				}
+			case line[0] == ' ':
+				if oldRem > 0 {
+					oldRem--
+				}
+				if newRem > 0 {
+					newRem--
+				}
+			case line[0] == '\\':
+				// "\ No newline at end of file" does not consume hunk lines.
+			}
+			continue
+		}
+		if m := unifiedHunkRangeRe.FindStringSubmatch(line); m != nil {
+			oldRem = parseCount(m[2])
+			newRem = parseCount(m[4])
+			hasHunk = true
+			cur = append(cur, line)
+			continue
+		}
 		switch {
 		case strings.HasPrefix(line, "Index: "):
 			flush()
@@ -969,7 +1080,7 @@ func splitUnifiedDiffByFile(diff string) map[string]string {
 			flush()
 		case strings.HasPrefix(line, "--- "):
 			p := stripPrefix(strings.TrimPrefix(line, "--- "))
-			if curPath != "" && len(cur) > 0 {
+			if hasHunk || seenPlus {
 				flush()
 			}
 			if p != "" && p != "/dev/null" {
@@ -978,6 +1089,7 @@ func splitUnifiedDiffByFile(diff string) map[string]string {
 			cur = append(cur, line)
 		case strings.HasPrefix(line, "+++ "):
 			p := stripPrefix(strings.TrimPrefix(line, "+++ "))
+			seenPlus = true
 			if curPath == "" && p != "" && p != "/dev/null" {
 				curPath = p
 			}

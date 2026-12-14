@@ -42,6 +42,7 @@ type Codex struct {
 	itemCmds   bool
 	orphans    map[string]codexOut
 	meta       Meta
+	cwd        string // session/turn working directory for canonical path matching
 	title      string // (its first message: Codex names no session)
 	working    bool
 	known      bool // (a row said whether it works)
@@ -803,6 +804,9 @@ func (c *Codex) line(b []byte) {
 	c.rowAt = r.Timestamp // (when what is told now was written: codex_bg.go)
 	switch r.Type {
 	case "session_meta":
+		if cpath := cleanSlashPath(p.Cwd); cpath != "" {
+			c.cwd = cpath
+		}
 		if p.Git != nil && p.Git.Branch != "" {
 			c.meta.Branch = clip(p.Git.Branch, maxMeta)
 		}
@@ -813,6 +817,9 @@ func (c *Codex) line(b []byte) {
 			c.meta.Forked = true
 		}
 	case "turn_context":
+		if cpath := cleanSlashPath(p.Cwd); cpath != "" {
+			c.cwd = cpath
+		}
 		c.settings(p.Model, p.ApprovalPolicy, p.ApprovalsReviewer, p.Effort)
 	case "compacted":
 		if t := strings.TrimSpace(p.Message); t != "" {
@@ -1163,15 +1170,30 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 	ts, more := changeTools(changes)
 	if was, ok := c.tools[id]; ok && len(was) > 0 {
 		at := was[0].at
+		root := c.cwd
+		if root == "" {
+			var wasPaths, chPaths []string
+			for _, x := range was {
+				wasPaths = append(wasPaths, x.Detail)
+			}
+			for _, t := range ts {
+				chPaths = append(chPaths, t.Detail)
+			}
+			root = inferCommonRoot(wasPaths, chPaths)
+		}
 		byPath := map[string]*Tool{}
 		for _, t := range was {
-			byPath[t.Detail] = t
+			key := canonicalRelPath(t.Detail, root)
+			if key != "" {
+				byPath[key] = t
+			}
 			if !t.waits { // (a question its script put: the person answers it)
 				t.Done, t.Error = true, t.Error || failed
 			}
 		}
 		for _, t := range ts {
-			if old := byPath[t.Detail]; old != nil {
+			key := canonicalRelPath(t.Detail, root)
+			if old := byPath[key]; old != nil {
 				if strings.Contains(t.Title, " → ") {
 					old.Title = t.Title
 				}
@@ -1180,24 +1202,30 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 				}
 				continue
 			}
-			for _, x := range was {
-				if strings.HasSuffix(t.Detail, "/"+x.Detail) && x.Detail != "" {
-					if strings.Contains(t.Title, " → ") {
-						x.Title = t.Title
-					}
-					if x.Add == 0 && x.Del == 0 && (t.Add > 0 || t.Del > 0 || len(t.Patch) > 0) {
-						x.Patch, x.Add, x.Del, x.PatchCut = t.Patch, t.Add, t.Del, t.PatchCut
-					}
-					t = nil
-					break
-				}
-			}
-			if t == nil || at == nil || len(at.Parts) >= maxParts {
+			if at == nil || len(at.Parts) >= maxParts {
 				continue
 			}
 			t.ID, t.Done, t.Error, t.at = id, true, failed, at
+			if was[0].CallGroup != "" {
+				t.CallGroup = was[0].CallGroup
+			} else if len(was) == 1 && (was[0].Name == "Edit" || was[0].Name == "Write") {
+				was[0].CallGroup = id
+				t.CallGroup = id
+			}
+			// If the original apply_patch truncated files into MoreFiles,
+			// appending one of those omitted files satisfies one slot so the
+			// combined file total never exceeds the actual patch size.
+			for _, w := range was {
+				if w.MoreFiles > 0 {
+					w.MoreFiles--
+					break
+				}
+			}
 			at.Parts = append(at.Parts, Part{Kind: KindTool, Tool: t})
 			c.tools[id] = append(c.tools[id], t)
+			if key != "" {
+				byPath[key] = t
+			}
 		}
 		c.touch(c.tools[id])
 		return
@@ -1209,6 +1237,9 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 	var parts []Part
 	for _, t := range ts {
 		t.ID, t.Done, t.Error = id, true, failed
+		if len(ts) > 1 {
+			t.CallGroup = id
+		}
 		parts = append(parts, Part{Kind: KindTool, Tool: t})
 	}
 	if more > 0 && len(ts) > 0 {
@@ -1496,6 +1527,9 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 		provisional := false
 		for _, t := range tools {
 			t.ID = id
+			if t.CallGroup != "" && id != "" {
+				t.CallGroup = clip(id+":"+t.CallGroup, maxID)
+			}
 			if t.fromCall && c.itemCmds {
 				// (Each of its things is told of on its own, once done: its
 				// commands shown meanwhile, while it is out, as running —
@@ -1745,6 +1779,11 @@ func codexTools(name, src string) []*Tool {
 	// (apply_patch called on its own: its input the patch.)
 	if name == "apply_patch" && strings.Contains(src, "*** Begin Patch") {
 		if out = patchTools(src); len(out) > 0 {
+			if len(out) > 1 {
+				for _, t := range out {
+					t.CallGroup = "patch#0"
+				}
+			}
 			return out
 		}
 	}
@@ -1765,13 +1804,27 @@ func codexTools(name, src string) []*Tool {
 	patches := 0
 	for _, m := range patchStr.FindAllStringIndex(src, -1) {
 		if patch, ok := jsUnquote(src[m[0]:m[1]]); ok && readable(m[0]) && patches < 8 {
-			out = append(out, patchTools(patch)...)
+			pts := patchTools(patch)
+			if len(pts) > 1 {
+				tag := "patch#" + strconv.Itoa(patches)
+				for _, t := range pts {
+					t.CallGroup = tag
+				}
+			}
+			out = append(out, pts...)
 			patches++
 		}
 	}
 	for _, m := range patchTmpl.FindAllStringIndex(src, -1) {
 		if patch, ok := jsTemplate(src[m[0]:m[1]]); ok && readable(m[0]) && patches < 8 {
-			out = append(out, patchTools(patch)...)
+			pts := patchTools(patch)
+			if len(pts) > 1 {
+				tag := "patch#" + strconv.Itoa(patches)
+				for _, t := range pts {
+					t.CallGroup = tag
+				}
+			}
+			out = append(out, pts...)
 			patches++
 		}
 	}

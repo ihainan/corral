@@ -40,7 +40,7 @@ async function main() {
     './stepFormat': stepFormatUrl,
   })
 
-  const { items, createItemsCache } = await import(convoItemsUrl)
+  const { items, createItemsCache, describeEditsBadge } = await import(convoItemsUrl)
   const { computeFolds } = await import(convoFoldsUrl)
 
   // 1. Latest finished turn folds with categorized counts + rejected badge + edits + duration_ms.
@@ -233,7 +233,50 @@ async function main() {
   assert.ok(patchAns?.edits, '21-file patch should produce edits')
   assert.equal(patchAns.edits.files.length, 20)
   assert.equal(patchAns.edits.more, 1, 'Review #6: more_files on non-nested edit tool must propagate to edits.more')
+  assert.equal(patchAns.edits.uncounted, 1, 'Round 3 Orig #6: more_files must enter uncounted file count')
   assert.equal(patchAns.edits.files.length + patchAns.edits.more, 21)
+  i18n.setLang('zh-CN')
+  const badgeZh21 = describeEditsBadge(patchAns.edits, i18n.t)
+  assert.equal(badgeZh21.totalFiles, 21)
+  assert.match(badgeZh21.uncountedNote, /另有 1 个文件未计行数/, 'zh-CN badge must note uncounted more_files')
+  i18n.setLang('en')
+  const badgeEn21 = describeEditsBadge(patchAns.edits, i18n.t)
+  assert.equal(badgeEn21.totalFiles, 21)
+  assert.match(badgeEn21.uncountedNote, /1 more file uncounted/i, 'EN badge must note uncounted more_files')
+
+  // 6b. Round 3 Orig #5: bare "*** Delete File:" without deleted line content
+  //     must NOT display as 0 lines changed; marks deleted + uncounted.
+  const delOnlyList = items(
+    [
+      { seq: 1, rev: 1, id: 'u-del', role: 'user', ts: '2026-12-14T11:05:00Z', parts: [{ kind: 'text', text: 'delete old file' }] },
+      {
+        seq: 2,
+        rev: 1,
+        id: 'a-del',
+        role: 'assistant',
+        ts: '2026-12-14T11:05:02Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'del1', name: 'Edit', title: 'delete', detail: 'obsolete.txt', add: 0, del: 0, done: true } },
+          { kind: 'text', text: 'Deleted obsolete.txt.' },
+        ],
+      },
+    ],
+    false,
+    false,
+  )
+  const delOnlyAns = delOnlyList.find((it) => it.kind === 'answer')
+  assert.ok(delOnlyAns?.edits, 'bare delete turn must still produce edits')
+  assert.equal(delOnlyAns.edits.files[0].deleted, true)
+  assert.equal(delOnlyAns.edits.files[0].uncounted, true)
+  assert.equal(delOnlyAns.edits.uncounted, 1)
+  i18n.setLang('zh-CN')
+  const delBadgeZh = describeEditsBadge(delOnlyAns.edits, i18n.t)
+  assert.equal(delBadgeZh.allDeletedUncounted, true)
+  assert.match(delBadgeZh.uncountedNote, /未计行数/)
+  i18n.setLang('en')
+  const delBadgeEn = describeEditsBadge(delOnlyAns.edits, i18n.t)
+  assert.equal(delBadgeEn.allDeletedUncounted, true)
+  assert.match(delBadgeEn.uncountedNote, /lines not counted/i)
 
   // 7. Review #7: Unfinished/running write interrupted by abort (done=false)
   //    must NOT be counted as modified in turn edits summary.
@@ -256,9 +299,11 @@ async function main() {
   const abortedFooter = abortedWriteList.find((it) => it.kind === 'turnFooter' || it.kind === 'answer')
   assert.equal(abortedFooter?.edits ?? null, null, 'Review #7: unfinished write (done=false) must not appear in turn edits')
 
-  // 8. Review #8: Single multi-file OpenCode apply_patch rejected once (callID
-  //    split into oc_rej & oc_rej#1) must count as 1 edit call and 1 rejection,
-  //    NOT 2 edits and 2 rejections.
+  // 8. Review #8 + Round 3 Review2 #10:
+  //    - Single multi-file OpenCode apply_patch split with explicit call_group
+  //      counts as 1 edit call and 1 rejection, NOT 2.
+  //    - Independent calls whose raw IDs end with "#1"/"#2" (no call_group)
+  //      and two Codex apply_patch calls sharing an outer ID MUST NOT merge!
   const rejMultiList = items(
     [
       { seq: 1, rev: 1, id: 'u-rej', role: 'user', ts: '2026-12-14T11:20:00Z', parts: [{ kind: 'text', text: 'patch a and b' }] },
@@ -269,8 +314,8 @@ async function main() {
         role: 'assistant',
         ts: '2026-12-14T11:20:02Z',
         parts: [
-          { kind: 'tool', tool: { id: 'oc_rej', name: 'Edit', detail: 'a.go', add: 1, del: 1, done: true, error: true, rejected: true } },
-          { kind: 'tool', tool: { id: 'oc_rej#1', name: 'Edit', detail: 'b.go', add: 1, del: 1, done: true, error: true, rejected: true } },
+          { kind: 'tool', tool: { id: 'oc_rej', call_group: 'oc_rej', name: 'Edit', detail: 'a.go', add: 1, del: 1, done: true, error: true, rejected: true } },
+          { kind: 'tool', tool: { id: 'oc_rej#1', call_group: 'oc_rej', name: 'Edit', detail: 'b.go', add: 1, del: 1, done: true, error: true, rejected: true } },
           { kind: 'text', text: 'Patch was denied.' },
         ],
       },
@@ -283,9 +328,64 @@ async function main() {
   const [rejMultiEntry] = [...rejMultiFolds.at.values()]
   assert.equal(rejMultiEntry.summary.rejectedTotal, 1, 'Review #8: 1 rejected multi-file apply_patch must count as 1 rejection, not 2')
   assert.equal(rejMultiEntry.summary.parts[0].rejected, 1)
-  assert.match(rejMultiEntry.summary.parts[0].text, /\b1\b/, 'Review #8: call count for 1 split callID must be 1, not 2')
+  assert.match(rejMultiEntry.summary.parts[0].text, /\b1\b/, 'Review #8: call count for 1 split call_group must be 1, not 2')
   const rejMultiAns = rejMultiList.find((it) => it.kind === 'answer')
   assert.equal(rejMultiAns?.edits ?? null, null, 'rejected multi-file patch must not count as edited files')
+
+  // Round 3 Review2 #10: independent OpenCode Bash call#1 (failed) + call#2 (denied)
+  const hashCmdList = items(
+    [
+      { seq: 1, rev: 1, id: 'u-hash', role: 'user', ts: '2026-12-14T11:25:00Z', parts: [{ kind: 'text', text: 'run pwd and ls' }] },
+      {
+        seq: 2,
+        rev: 1,
+        id: 'a-hash',
+        role: 'assistant',
+        ts: '2026-12-14T11:25:02Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'call#1', name: 'Bash', detail: 'pwd', done: true, error: true } },
+          { kind: 'tool', tool: { id: 'call#2', name: 'Bash', detail: 'ls', done: true, error: true, rejected: true } },
+          { kind: 'text', text: 'Both stopped.' },
+        ],
+      },
+    ],
+    false,
+    false,
+  )
+  const hashCmdFolds = computeFolds(hashCmdList, i18n.t, { foldLatest: true, lang: 'en' })
+  const [hashCmdEntry] = [...hashCmdFolds.at.values()]
+  assert.equal(hashCmdEntry.summary.failedTotal, 1, 'Review2 #10: call#1 failure must not be hidden')
+  assert.equal(hashCmdEntry.summary.rejectedTotal, 1, 'Review2 #10: call#2 denial must be counted separately')
+  assert.match(hashCmdEntry.summary.parts[0].text, /\b2\b/, 'Review2 #10: call#1 and call#2 must count as 2 commands')
+
+  // Round 3 Review2 #10: two independent Codex apply_patch calls sharing outer script ID
+  const twoCodexPatches = items(
+    [
+      { seq: 1, rev: 1, id: 'u-cx2', role: 'user', ts: '2026-12-14T11:30:00Z', parts: [{ kind: 'text', text: 'two patches' }] },
+      {
+        seq: 2,
+        rev: 1,
+        id: 'a-cx2',
+        role: 'assistant',
+        ts: '2026-12-14T11:30:02Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'code_exec_1', name: 'Edit', detail: 'a.go', add: 1, del: 1, done: true } },
+          { kind: 'tool', tool: { id: 'code_exec_1', name: 'Edit', detail: 'b.go', add: 1, del: 1, done: true } },
+          { kind: 'text', text: 'Updated both.' },
+        ],
+      },
+    ],
+    false,
+    false,
+  )
+  const twoCodexFolds = computeFolds(twoCodexPatches, i18n.t, { foldLatest: true, lang: 'en' })
+  const [twoCodexEntry] = [...twoCodexFolds.at.values()]
+  assert.match(twoCodexEntry.summary.parts[0].text, /\b2\b/, 'Review2 #10: two apply_patch calls in one Codex script must count as 2 edits')
+
+  // Round 3 Review2 #15: hunks.tsx suppresses line numbers when old_start===0 && new_start===0.
+  const hunksSrc = readFileSync(fileURLToPath(new URL('../src/terminal/hunks.tsx', import.meta.url)), 'utf8')
+  assert.match(hunksSrc, /const hasLineNumbers = h\.old_start > 0 \|\| h\.new_start > 0/)
+  assert.match(hunksSrc, /hasLineNumbers && <span className="convo-hunk-no">\{no\}<\/span>/)
 
   assert.equal(lastCached.length, lastUncached.length, 'cached incremental output must match uncached output length')
   // Verify earlier completed turns keep identical object references across streaming ticks!

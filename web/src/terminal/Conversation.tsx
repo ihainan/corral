@@ -65,7 +65,7 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { category, createItemsCache, describeEditsBadge, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
@@ -78,7 +78,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
-import { computeElapsedMs, formatElapsedClock, isWakeEntryParts, resolveRunningBarInfo } from './runningStatusBar'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveRunningBarInfo } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -1177,18 +1177,7 @@ export function ConversationView({
   // How long this turn has gone on: from the last user prompt OR the latest
   // wake-up event (scheduled task / peer / background completion), whichever
   // started the current turn most recently.
-  const lastUser = useMemo(() => {
-    for (let i = convo.entries.length - 1; i >= 0; i--) {
-      const e = convo.entries[i]
-      if (e.gone) continue
-      if (e.role === 'user' && !e.mid) return ms(e.ts)
-      if (e.role === 'note' && isWakeEntryParts(e.parts)) {
-        const ts = ms(e.ts)
-        if (ts > 0) return ts
-      }
-    }
-    return 0
-  }, [convo.entries])
+  const lastUser = useMemo(() => findCurrentTurnStartTs(convo.entries), [convo.entries])
 
   // Another conversation in front (another pane, another tab's, or another
   // log of the same pane: /clear, /resume): from its end, nothing of the one
@@ -10188,8 +10177,9 @@ function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string
 function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow: (key: string, path?: string) => void }) {
   const [open, setOpen] = useState(false)
   const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
-  const totalFiles = edits.files.length + (edits.more ?? 0)
+  const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
   const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+  const showLines = edits.add > 0 || edits.del > 0
   return (
     <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
       <button
@@ -10198,11 +10188,21 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <LineCounts add={edits.add} del={edits.del} />
-        {(edits.add > 0 || edits.del > 0) && <span className="convo-edits-dot" aria-hidden="true">·</span>}
+        {allDeletedUncounted ? (
+          <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+        ) : (
+          <LineCounts add={edits.add} del={edits.del} />
+        )}
+        {(showLines || allDeletedUncounted) && <span className="convo-edits-dot" aria-hidden="true">·</span>}
         <span className="convo-edits-count">
           {t(totalFiles === 1 ? 'convo.changesBadge1' : 'convo.changesBadge', { n: totalFiles })}
         </span>
+        {uncountedNote && (
+          <>
+            <span className="convo-edits-dot" aria-hidden="true">·</span>
+            <span className="convo-edits-uncounted">{uncountedNote}</span>
+          </>
+        )}
         <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
       </button>
       {open && (
@@ -10210,7 +10210,12 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           <div className="convo-changes-head">
             <span>
               {t(totalFiles === 1 ? 'convo.changes1' : 'convo.changes', { n: totalFiles })}{' '}
-              <LineCounts add={edits.add} del={edits.del} />
+              {allDeletedUncounted ? (
+                <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+              ) : (
+                <LineCounts add={edits.add} del={edits.del} />
+              )}
+              {uncountedNote && <span className="convo-edits-uncounted"> · {uncountedNote}</span>}
             </span>
             <button type="button" className="btn btn-ghost convo-changes-see" onClick={() => onShow(turnKey)}>
               {t('convo.changesOpenPanel')}
@@ -10218,6 +10223,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           </div>
           {edits.files.map((f) => {
             const fileOpen = !!openFiles[f.path]
+            const deletedNoLines = !!f.deleted && !!f.uncounted && f.add === 0 && f.del === 0
             return (
               <div key={f.path} className={'convo-changes-file-wrap' + (fileOpen ? ' is-open' : '')}>
                 <button
@@ -10229,7 +10235,14 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
                 >
                   <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
                   <span className="convo-changes-path">{shortPath(f.path)}</span>
-                  <LineCounts add={f.add} del={f.del} />
+                  {deletedNoLines ? (
+                    <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+                  ) : (
+                    <>
+                      {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+                      <LineCounts add={f.add} del={f.del} />
+                    </>
+                  )}
                 </button>
                 {fileOpen && (
                   <div className="convo-inline-diff" data-inline-diff={f.path}>
@@ -10242,6 +10255,8 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
                             <div className="convo-hunk-gap">{t('convo.noChange')}</div>
                           ) : h?.length ? (
                             <Hunks hunks={h} cut={tl.patch_cut} />
+                          ) : isDeleteWithoutLines(tl) ? (
+                            <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
                           ) : tl.patch_cut ? (
                             <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
                           ) : (
@@ -11226,10 +11241,20 @@ function ChangesPanel({ edits, focus, onClose, active, onCopy }: { edits: Edits;
       <div className="convo-panel-head">
         <div className="convo-panel-headtext">
           <h2 className="convo-panel-title">{t('convo.changesTitle')}</h2>
-          <span className="convo-panel-sub">
-            {t(edits.files.length === 1 ? 'convo.changes1' : 'convo.changes', { n: edits.files.length })}
-            <LineCounts add={edits.add} del={edits.del} />
-          </span>
+          {(() => {
+            const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
+            return (
+              <span className="convo-panel-sub">
+                {t(totalFiles === 1 ? 'convo.changes1' : 'convo.changes', { n: totalFiles })}
+                {allDeletedUncounted ? (
+                  <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+                ) : (
+                  <LineCounts add={edits.add} del={edits.del} />
+                )}
+                {uncountedNote && <span className="convo-edits-uncounted"> · {uncountedNote}</span>}
+              </span>
+            )
+          })()}
         </div>
         <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close') + ' (Esc)'}>
           <X size={18} />
@@ -11240,7 +11265,11 @@ function ChangesPanel({ edits, focus, onClose, active, onCopy }: { edits: Edits;
         {edits.files.map((f) => (
           <button key={f.path} type="button" className="convo-changes-file" onClick={() => box.current?.querySelector(`[data-file="${CSS.escape(f.path)}"]`)?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })} title={f.path}>
             <span className="convo-changes-path">{shortPath(f.path)}</span>
-            <LineCounts add={f.add} del={f.del} />
+            {f.deleted && f.uncounted && f.add === 0 && f.del === 0 ? (
+              <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+            ) : (
+              <LineCounts add={f.add} del={f.del} />
+            )}
           </button>
         ))}
       </div>}
@@ -11254,7 +11283,8 @@ function ChangesPanel({ edits, focus, onClose, active, onCopy }: { edits: Edits;
               <span className="convo-panel-file-name">{baseName(f.path)}</span>
               <span className="convo-panel-file-dir">{shortPath(f.path.slice(0, f.path.lastIndexOf('/') + 1) || '/')}</span>
               {madeFile(f.tools[0]) && <span className="convo-new-tag">{t('convo.newFile')}</span>}
-              <LineCounts add={f.add} del={f.del} />
+              {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+              {!(f.deleted && f.uncounted && f.add === 0 && f.del === 0) && <LineCounts add={f.add} del={f.del} />}
               <FileHeadTools path={f.path} onCopy={onCopy} />
             </div>
             {f.tools.map((tl, i) => {
@@ -11266,6 +11296,8 @@ function ChangesPanel({ edits, focus, onClose, active, onCopy }: { edits: Edits;
                     <div className="convo-hunk-gap">{t('convo.noChange')}</div>
                   ) : h?.length ? (
                     <Hunks hunks={h} cut={tl.patch_cut} />
+                  ) : isDeleteWithoutLines(tl) ? (
+                    <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
                   ) : tl.patch_cut ? (
                     <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
                   ) : (

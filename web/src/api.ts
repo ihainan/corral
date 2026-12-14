@@ -46,6 +46,7 @@ export interface Bootstrap {
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
   personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
+  exited_agents?: boolean // experimental: retain exited agent rows (CORRAL_EXITED_AGENTS)
 }
 
 export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'

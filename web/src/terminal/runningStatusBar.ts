@@ -1,4 +1,4 @@
-import type { ConvoPart, ConvoTool } from './conversation'
+import type { ConvoEntry, ConvoPart, ConvoTool } from './conversation'
 import type { Item } from './convoItems'
 
 export interface RunningBarInfo {
@@ -63,18 +63,86 @@ function describeToolForBar(tool: ConvoTool, toolDisplayName: (name: string) => 
   return { label, desc, fullText }
 }
 
-const WAKE_EVENT_KINDS = new Set(['peer', 'task', 'scheduled'])
+const NON_SCHEDULED_WAKE_KINDS = new Set(['peer', 'task'])
 const WAKE_SAID_ICONS = new Set(['monitor', 'bg', 'agent', 'goal'])
+
+export function isScheduledWakeParts(parts: readonly ConvoPart[]): boolean {
+  for (const p of parts) {
+    if (p.kind === 'event' && p.event?.kind === 'scheduled') return true
+  }
+  return false
+}
 
 export function isWakeEntryParts(parts: readonly ConvoPart[]): boolean {
   for (const p of parts) {
     if (p.kind !== 'event' || !p.event) continue
     const ev = p.event
-    if (WAKE_EVENT_KINDS.has(ev.kind)) return true
+    if (ev.kind === 'scheduled' || NON_SCHEDULED_WAKE_KINDS.has(ev.kind)) return true
     if (ev.kind === 'goal' && !ev.set) return true
     if (ev.kind === 'said' && !!ev.ic && WAKE_SAID_ICONS.has(ev.ic)) return true
   }
   return false
+}
+
+// Reports whether a non-scheduled wake note at list[idx] arrived after the
+// previous turn had already completed (so it actually woke an idle agent into
+// a new turn), rather than arriving mid-turn while the current turn is still
+// running (e.g. a background command completing while a foreground Bash call
+// is still executing).
+function wakeNoteStartsNewTurnInList(list: readonly Item[], idx: number): boolean {
+  for (let j = idx - 1; j >= 0; j--) {
+    const prev = list[j]
+    if (prev.kind === 'answer' || prev.kind === 'turnFooter') return true
+    if (prev.kind === 'work' || prev.kind === 'user' || prev.kind === 'text') return false
+    if (prev.kind === 'note' && isScheduledWakeParts(prev.e.parts)) return false
+  }
+  return false
+}
+
+// Reports whether a non-scheduled wake note at entries[idx] arrived after the
+// previous turn had already completed (an assistant text reply with no open
+// tools in the turn), rather than mid-turn while a foreground tool or step is
+// still running.
+function wakeNoteStartsNewTurnInEntries(entries: readonly ConvoEntry[], idx: number): boolean {
+  let sawCompletedAnswer = false
+  for (let j = idx - 1; j >= 0; j--) {
+    const prev = entries[j]
+    if (prev.gone) continue
+    if (prev.role === 'user' && !prev.mid) break
+    if (prev.role === 'note' && isScheduledWakeParts(prev.parts)) break
+    if (prev.role === 'assistant') {
+      const hasOpenTool = prev.parts.some((p) => p.kind === 'tool' && p.tool && !p.tool.done)
+      if (hasOpenTool) return false
+      if (!sawCompletedAnswer) {
+        const hasText = prev.parts.some((p) => p.kind === 'text' && (p.text ?? '').trim() !== '')
+        if (!hasText) return false
+        sawCompletedAnswer = true
+      }
+    }
+  }
+  return sawCompletedAnswer
+}
+
+export function findCurrentTurnStartTs(entries: readonly ConvoEntry[]): number {
+  const parseTs = (ts?: string): number => {
+    if (!ts) return 0
+    const v = Date.parse(ts)
+    return Number.isFinite(v) && v > 0 ? v : 0
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    if (e.role === 'user' && !e.mid) return parseTs(e.ts)
+    if (e.role === 'note' && isScheduledWakeParts(e.parts)) {
+      const ts = parseTs(e.ts)
+      if (ts > 0) return ts
+    }
+    if (e.role === 'note' && isWakeEntryParts(e.parts) && wakeNoteStartsNewTurnInEntries(entries, i)) {
+      const ts = parseTs(e.ts)
+      if (ts > 0) return ts
+    }
+  }
+  return 0
 }
 
 export function resolveRunningBarInfo(input: {
@@ -114,7 +182,13 @@ export function resolveRunningBarInfo(input: {
       boundaryTs = parseTs(it.e.ts)
       break
     }
-    if (it.kind === 'note' && isWakeEntryParts(it.e.parts)) {
+    if (it.kind === 'note' && isScheduledWakeParts(it.e.parts)) {
+      segStart = i + 1
+      boundaryKind = 'wake'
+      boundaryTs = parseTs(it.e.ts)
+      break
+    }
+    if (it.kind === 'note' && isWakeEntryParts(it.e.parts) && wakeNoteStartsNewTurnInList(list, i)) {
       segStart = i + 1
       boundaryKind = 'wake'
       boundaryTs = parseTs(it.e.ts)
@@ -140,8 +214,8 @@ export function resolveRunningBarInfo(input: {
         if ('role' in st) noteTs(parseTs(st.ts))
         else noteTs(parseTs(partTimeOf(st)))
       }
-      if (it.live && !busy) {
-        if (it.busy) {
+      if (!busy) {
+        if (it.live && it.busy) {
           busy = it.busy
         } else {
           for (let j = it.steps.length - 1; j >= 0; j--) {

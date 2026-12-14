@@ -2346,6 +2346,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* An edit's hunks: the lines' numbers, what was removed and added */
 .convo-hunks { border: 1px solid var(--term-line); border-radius: var(--r); background: var(--term-chrome); font: var(--fs-sub)/var(--lh-sub) var(--font-mono); max-height: 360px; overflow: auto; tab-size: 4; }
 .convo-hunk-line { display: grid; grid-template-columns: 3.4em 1.4em minmax(0, 1fr); }
+.convo-hunk-line.no-lineno { grid-template-columns: 1.4em minmax(0, 1fr); padding-left: 8px; }
 .convo-hunk-line.is-add { background: var(--term-add-bg); }
 .convo-hunk-line.is-del { background: var(--term-del-bg); }
 .convo-hunk-no { padding-right: 6px; text-align: right; color: var(--term-fg-3); user-select: none; font-variant-numeric: tabular-nums; }
@@ -2423,6 +2424,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-panel-file-name { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; color: var(--term-fg); }
 .convo-panel-file-dir { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-new-tag { flex: none; padding: 0 6px; border-radius: var(--r-xs); background: color-mix(in srgb, var(--term-ok-text) 14%, transparent); color: var(--term-ok-text); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; }
+.convo-del-tag { flex: none; padding: 0 6px; border-radius: var(--r-xs); background: color-mix(in srgb, var(--term-danger-text) 14%, transparent); color: var(--term-danger-text); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; }
+.convo-edits-uncounted { color: var(--term-fg-3); font-size: var(--fs-note); }
 .convo-file-tools { flex: none; display: flex; margin-left: auto; } /* (wraps under the name where the row is too narrow) */
 .convo-file-tools .icon-btn { width: 28px; height: 28px; color: var(--term-fg-3); }
 .convo-file-tools .icon-btn:hover { color: var(--term-fg); background: var(--term-hover); }

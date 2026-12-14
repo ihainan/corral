@@ -201,6 +201,26 @@ See [Single Sign-On](single-sign-on.md) for setup instructions, account linking,
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | — (embedded web UI) | Serve the web interface from this directory on disk instead of the embedded build. Intended for frontend development. | No |
 
+## Experimental Features
+
+| Variable | Default | Description | Locks Admin UI |
+|---|---|---|---|
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` or `off`/`false`/`0`. Experimental feature that classifies and retains exited agent rows in memory (normal exits leave **Needs you** and appear marked **Exited**; abnormal exits stay in **Needs you** with an **Error** tag until viewed). **Disabled by default** because multiple timing and state-synchronization edge cases require a redesign before enabling by default; when `off`, agent list, seen/unread, and pane-exit behavior match the pre-feature baseline with zero extra UI elements. | No |
+
+### Known Issues When `CORRAL_EXITED_AGENTS=on`
+
+The following issues remain open in the experimental implementation and are scheduled for a ground-up redesign in a future batch:
+
+1. `[P1]` (`herdr`): A stale `/seen` request can clear a newer abnormal exit (`markExitSeen` runs before checking round/session).
+2. `[P1]` (`herdr`): A new agent started in the same pane can inherit the previous agent's exit status (`summarize` does not populate `TerminalID` before `decorateExits` compares it).
+3. `[P1]` (`herdr`): Already-observed explicit abnormal exit metadata can be overwritten by a bare `pane_exited` event, and snapshot `exit_code` is not copied into the retained record upon pane removal.
+4. `[P1]` (`herdr`): A concurrent older `working` snapshot can clear a freshly received `pane_exited` abnormal exit event.
+5. `[P2]` (`herdr` & `tmux`): Moving a still-running pane across workspaces or sessions synthesizes a false `Exited` row at the previous location.
+6. `[P2]` (`herdr`): A subsequent shell's non-zero exit (e.g. `exit 7` within 30 minutes) can be attributed to a previously exited Codex agent via `old.lastAgent`.
+7. `[P2]` (`herdr`): Unsampled abnormal exit records (short-lived panes exiting with a non-zero code between snapshots, leaving `lastAgent=nil` and `expiresAt=0`) can accumulate unboundedly for the lifetime of the session.
+8. `[P2]` (`tmux`): Removing a pane while `/seen` is writing to SQLite moves the pane from `tracker.panes` to `tracker.exited`, causing the post-write lock check to miss it and `Error` to reappear.
+9. `[P2]` (`herdr` & `tmux`): Removed abnormal exit records cannot be cleanly marked unread again (`herdr` `applyExitSeen` overrides `rounds.withSeen` back to `idle`; `tmux` `markUnread` only checks `tracker.panes`).
+
 ## `corralctl` CLI
 
 See [Script API and `corralctl`](api.md) for usage examples and exit codes.

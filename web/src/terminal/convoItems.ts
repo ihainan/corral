@@ -32,12 +32,15 @@ export interface Edits {
   files: FileEdits[]
   add: number
   del: number
-  more?: number // (files a command changed beyond those kept)
+  more?: number // (files a command/patch changed beyond those kept; line counts unknown)
+  uncounted?: number // (total files whose line counts are unavailable: `more` + deleted-without-lines)
 }
 export interface FileEdits {
   path: string
   add: number
   del: number
+  deleted?: boolean // file was deleted in this turn
+  uncounted?: boolean // deletion had no content in log so deleted lines could not be counted
   tools: ConvoTool[]
 }
 
@@ -458,6 +461,40 @@ export const isTaskCall = (s: Step) => !isNote(s) && !!s.tool && verbOf(s.tool.n
 
 export const isText = (s: Step) => !isNote(s) && s.kind === 'text'
 
+export function isDeleteWithoutLines(tl: ConvoTool): boolean {
+  return tl.title === 'delete' && !(tl.add ?? 0) && !(tl.del ?? 0) && !(tl.patch?.length)
+}
+
+export interface EditsBadgePresentation {
+  totalFiles: number
+  allDeletedUncounted: boolean
+  uncountedNote: string
+}
+
+export function describeEditsBadge(
+  ed: Edits,
+  tr: (key: I18nKey, vars?: Record<string, string | number>) => string = t,
+): EditsBadgePresentation {
+  const more = ed.more ?? 0
+  const uncounted = ed.uncounted ?? more
+  const totalFiles = ed.files.length + more
+  const allDeletedUncounted =
+    ed.add === 0 &&
+    ed.del === 0 &&
+    more === 0 &&
+    ed.files.length > 0 &&
+    ed.files.every((f) => !!f.deleted && !!f.uncounted)
+  let uncountedNote = ''
+  if (allDeletedUncounted) {
+    uncountedNote = tr('convo.editsAllUncounted')
+  } else if (more > 0 && uncounted === more) {
+    uncountedNote = tr(more === 1 ? 'convo.editsMoreUncounted1' : 'convo.editsMoreUncounted', { n: more })
+  } else if (uncounted > 0) {
+    uncountedNote = tr(uncounted === 1 ? 'convo.editsSomeUncounted1' : 'convo.editsSomeUncounted', { n: uncounted })
+  }
+  return { totalFiles, allDeletedUncounted, uncountedNote }
+}
+
 export function edits(steps: Step[]): Edits | null {
   const files = new Map<string, FileEdits>()
   let add = 0
@@ -468,6 +505,8 @@ export function edits(steps: Step[]): Edits | null {
     if (!f) files.set(path, (f = { path, add: 0, del: 0, tools: [] }))
     f.add += a
     f.del += d
+    if (tl.title === 'delete') f.deleted = true
+    if (isDeleteWithoutLines(tl)) f.uncounted = true
     f.tools.push(tl)
     add += a
     del += d
@@ -489,7 +528,13 @@ export function edits(steps: Step[]): Edits | null {
     more += tl.more_files ?? 0
     put(tl.detail ?? '', tl.add ?? 0, tl.del ?? 0, tl)
   }
-  return files.size ? { files: [...files.values()], add, del, more } : null
+  if (!files.size) return null
+  const fileList = [...files.values()]
+  let uncounted = more
+  for (const f of fileList) {
+    if (f.uncounted) uncounted++
+  }
+  return { files: fileList, add, del, more, uncounted }
 }
 
 // A command's files, each as an edit of its own (the same ones each time,
@@ -502,7 +547,22 @@ function perFile(tl: ConvoTool): ConvoTool[] {
 }
 
 export const sameEdits = (a: Edits | null, b: Edits | null) =>
-  a === b || (!!a && !!b && a.add === b.add && a.del === b.del && a.more === b.more && a.files.length === b.files.length && a.files.every((f, i) => f.path === b.files[i].path && f.tools.length === b.files[i].tools.length && f.tools.every((t, j) => t === b.files[i].tools[j])))
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.add === b.add &&
+    a.del === b.del &&
+    a.more === b.more &&
+    a.uncounted === b.uncounted &&
+    a.files.length === b.files.length &&
+    a.files.every(
+      (f, i) =>
+        f.path === b.files[i].path &&
+        f.deleted === b.files[i].deleted &&
+        f.uncounted === b.files[i].uncounted &&
+        f.tools.length === b.files[i].tools.length &&
+        f.tools.every((t, j) => t === b.files[i].tools[j]),
+    ))
 
 export type Category = 'cmd' | 'read' | 'edit' | 'search' | 'web' | 'agent' | 'other'
 
