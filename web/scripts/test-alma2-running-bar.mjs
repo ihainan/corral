@@ -274,8 +274,22 @@ assert.match(convoSrc, /addEventListener\('visibilitychange', sync\)/, 'useTick 
 assert.match(convoSrc, /addEventListener\('pageshow', sync\)/, 'useTick must re-sync on pageshow')
 assert.match(convoSrc, /resolveActiveTurnStart\(\{/, 'Conversation.tsx must use resolveActiveTurnStart so top header and bottom running bar share one turn start')
 assert.match(convoSrc, /<RunningStatusBar[\s\S]*?<ComposerSlotOf\.Provider/, 'RunningStatusBar must render directly above composer slot')
+assert.doesNotMatch(convoSrc, /convo-runbar-stop/, 'RunningStatusBar must not render a duplicate stop button')
+assert.doesNotMatch(convoSrc, /convo-runbar-dotsep/, 'RunningStatusBar must not render stray dot separators')
+assert.doesNotMatch(convoSrc, /\bonInterrupt\b/, 'ConversationView/RunningStatusBar must not accept removed onInterrupt prop')
+assert.doesNotMatch(convoSrc, /\binterruptDisabled\b/, 'ConversationView/RunningStatusBar must not accept removed interruptDisabled prop')
 
 const chatSrc = fs.readFileSync(path.join(root, 'src/pages/AgentsChat.tsx'), 'utf8')
-assert.match(chatSrc, /onInterrupt=\{!pi && canPress \? \(\) => press\('stop'\) : undefined\}/, 'RunningStatusBar stop must reuse existing press(stop) permission/interrupt path')
+assert.doesNotMatch(chatSrc, /\bonInterrupt=/, 'AgentsChat must not pass onInterrupt to ConversationView')
+assert.match(chatSrc, /const stopNote = said\?\.what === 'stop' && said\.bind === bindKey \? said\.text : undefined/, 'AgentsChat must compute stopNote for composer stop button')
+assert.match(chatSrc, /const interruptDisabled = sending \|\| !!\(said\?\.busy && said\.bind === bindKey\)/, 'AgentsChat must compute interruptDisabled for composer stop button')
+assert.match(chatSrc, /resolveComposerStopAttrs\(\{\s*interruptDisabled,\s*stopNote,/, 'composer stop button must apply interruptDisabled and stopNote via resolveComposerStopAttrs')
+
+const termCss = fs.readFileSync(path.join(root, 'src/styles/terminal.css'), 'utf8')
+assert.doesNotMatch(termCss, /\.convo-runbar-stop\b/, 'terminal.css must drop unused .convo-runbar-stop styles')
+assert.doesNotMatch(termCss, /\.convo-runbar-dotsep\b/, 'terminal.css must drop unused .convo-runbar-dotsep styles')
+
+const i18nSrc = fs.readFileSync(path.join(root, 'src/i18n.ts'), 'utf8')
+assert.doesNotMatch(i18nSrc, /'convo\.runbar\.stop'/, 'i18n.ts must drop unused convo.runbar.stop key')
 
 console.log('test-alma2-running-bar: PASS')

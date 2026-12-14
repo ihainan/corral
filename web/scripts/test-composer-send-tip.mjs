@@ -10,6 +10,7 @@ const { outputText } = ts.transpileModule(src, {
 })
 const {
   resolveComposerSendTips,
+  resolveComposerStopAttrs,
   resolveComposerStopPlacement,
   shouldShowSendNowLabel,
   SEND_NOW_LABEL_MIN_W,
@@ -119,7 +120,59 @@ const touchClaude = resolveComposerSendTips({
 assert.equal(touchClaude.primaryShortcut, undefined)
 assert.equal(touchClaude.alt?.shortcut, undefined)
 
-// 6. Empty draft or idle state hides alt button; idle primary uses normal send tip
+// 6. Empty draft hides Queue/Steer primary button while working (only Stop stays),
+//    while non-empty text OR an upload restores Queue/Steer; idle always shows Send.
+for (const agent of ['claude', 'agy', 'codex', 'other']) {
+  const workingEmpty = resolveComposerSendTips({
+    agent,
+    working: true,
+    hasDraft: false,
+    hasUpload: false,
+    canShowAlt: true,
+    showShortcut: true,
+    sendKey: 'Enter',
+    sendNowKey: 'Ctrl+Enter',
+  })
+  assert.equal(workingEmpty.showPrimary, false, `${agent}: working + empty input must hide primary button`)
+  assert.equal(workingEmpty.alt, null, `${agent}: working + empty input must hide alt button`)
+
+  const workingDraft = resolveComposerSendTips({
+    agent,
+    working: true,
+    hasDraft: true,
+    hasUpload: false,
+    canShowAlt: true,
+    showShortcut: true,
+    sendKey: 'Enter',
+    sendNowKey: 'Ctrl+Enter',
+  })
+  assert.equal(workingDraft.showPrimary, true, `${agent}: working + draft must show primary button`)
+
+  const workingUpload = resolveComposerSendTips({
+    agent,
+    working: true,
+    hasDraft: false,
+    hasUpload: true,
+    canShowAlt: false,
+    showShortcut: true,
+    sendKey: 'Enter',
+    sendNowKey: 'Ctrl+Enter',
+  })
+  assert.equal(workingUpload.showPrimary, true, `${agent}: working + attachment upload must show primary button`)
+
+  const idleEmpty = resolveComposerSendTips({
+    agent,
+    working: false,
+    hasDraft: false,
+    hasUpload: false,
+    canShowAlt: true,
+    showShortcut: true,
+    sendKey: 'Enter',
+    sendNowKey: 'Ctrl+Enter',
+  })
+  assert.equal(idleEmpty.showPrimary, true, `${agent}: idle + empty input must still render Send button`)
+}
+
 const claudeNoDraft = resolveComposerSendTips({
   agent: 'claude',
   working: true,
@@ -129,6 +182,7 @@ const claudeNoDraft = resolveComposerSendTips({
   sendKey: 'Enter',
   sendNowKey: 'Ctrl+Enter',
 })
+assert.equal(claudeNoDraft.showPrimary, false)
 assert.equal(claudeNoDraft.alt, null)
 assert.equal(claudeNoDraft.primaryTipKey, 'convo.sendTip.queue')
 
@@ -141,6 +195,7 @@ const claudeIdle = resolveComposerSendTips({
   sendKey: 'Enter',
   sendNowKey: 'Ctrl+Enter',
 })
+assert.equal(claudeIdle.showPrimary, true)
 assert.equal(claudeIdle.alt, null)
 assert.equal(claudeIdle.primaryTipKey, 'convo.sendTip.send')
 
@@ -237,8 +292,20 @@ const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx'
 assert.doesNotMatch(chatSrc, /\bZap\b/, 'AgentsChat.tsx must not use Zap lightning icon')
 assert.match(chatSrc, /CornerRightUp/)
 assert.match(chatSrc, /ComposerActionBtn/)
+assert.match(chatSrc, /\{tipPlan\.showPrimary && \(\s*<ComposerActionBtn/, 'primary Send/Queue button must be gated on tipPlan.showPrimary')
+assert.match(
+  chatSrc,
+  /<ComposerModelSlot[^>]*\/>\s*<MicButton[^>]*\/>\s*<div className="spacer" \/>/,
+  'Mode/Model slot and MicButton must sit before the spacer so showing/hiding Queue never shifts them',
+)
+assert.match(
+  chatSrc,
+  /className="composer-send is-stop"\s*disabled=\{stopAttrs\.disabled\}\s*onClick=\{\(\) => press\('stop'\)\}\s*aria-label=\{stopAttrs\.ariaLabel\}\s*title=\{stopAttrs\.title\}/,
+  'composer stop button must wire interruptDisabled and stopNote via stopAttrs',
+)
 
 const btnSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ComposerActionBtn.tsx', import.meta.url)), 'utf8')
+assert.match(btnSrc, /wrap\.contains\(document\.activeElement\)/, 'ComposerActionBtn must rescue focus when unmounting while focused')
 assert.doesNotMatch(btnSrc, /\btitle=/, 'ComposerActionBtn must not use native title attribute')
 assert.match(btnSrc, /role="tooltip"/)
 assert.match(btnSrc, /aria-describedby/)
@@ -292,6 +359,33 @@ assert.deepEqual(
 assert.deepEqual(
   resolveComposerStopPlacement({ pi: true, canPress: true, askHides: false, sending: false, sentAt: 0, hasDraft: false, hasUpload: false }),
   { inComposer: false, inHeader: false, escStops: false },
+)
+
+// Composer Stop inherits interruptDisabled and stopNote (aria-label + title) from the removed status-bar Stop button.
+assert.deepEqual(
+  resolveComposerStopAttrs({ interruptDisabled: false, stopNote: undefined, stopLabel: 'Stop', showEscHint: true }),
+  { disabled: false, ariaLabel: 'Stop', title: 'Stop (Esc)' },
+)
+assert.deepEqual(
+  resolveComposerStopAttrs({ interruptDisabled: false, stopNote: undefined, stopLabel: '停止', showEscHint: false }),
+  { disabled: false, ariaLabel: '停止', title: '停止' },
+)
+assert.deepEqual(
+  resolveComposerStopAttrs({ interruptDisabled: true, stopNote: 'Sending stop…', stopLabel: 'Stop', showEscHint: true }),
+  { disabled: true, ariaLabel: 'Sending stop…', title: 'Sending stop…' },
+)
+assert.deepEqual(
+  resolveComposerStopAttrs({
+    interruptDisabled: false,
+    stopNote: 'That pane is no longer running this agent, so nothing was sent.',
+    stopLabel: 'Stop',
+    showEscHint: true,
+  }),
+  {
+    disabled: false,
+    ariaLabel: 'That pane is no longer running this agent, so nothing was sent.',
+    title: 'That pane is no longer running this agent, so nothing was sent.',
+  },
 )
 
 // Semantic labels distinguish Claude interrupt-and-send from Antigravity/Codex steer-this-turn (019).

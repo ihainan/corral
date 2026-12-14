@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, Square, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -414,8 +414,6 @@ export function ConversationView({
   awaitingApprovalSince,
   renderSubAsk,
   onStop,
-  onInterrupt,
-  interruptDisabled,
   stop,
   side,
   externalSide,
@@ -483,8 +481,6 @@ export function ConversationView({
   awaitingApprovalSince?: number // (when the waiting approval request was created, ms)
   renderSubAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode
   onStop?: () => void // (it works: press Esc in its pane)
-  onInterrupt?: () => void // (running status bar Stop: reuses the exact same interrupt handler & permissions)
-  interruptDisabled?: boolean
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
@@ -3460,9 +3456,6 @@ export function ConversationView({
             fallbackStartedAt={lastUser || agent?.since || 0}
             agentSince={agent?.since}
             now={now}
-            onInterrupt={onInterrupt}
-            interruptDisabled={interruptDisabled}
-            stopNote={stop}
           />
         )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
@@ -3743,24 +3736,18 @@ function AskDock({ children }: { children: ReactNode }) {
 }
 
 // Compact single-row status bar above the composer while the agent is working:
-// current tool + description (truncatable, tap to view full text) · elapsed
-// wall-clock time · Stop (reuses the conversation's existing interrupt path).
+// current tool + description (truncatable, tap to view full text) and elapsed
+// wall-clock time. Interrupt stays anchored in the composer toolbar.
 function RunningStatusBar({
   list,
   fallbackStartedAt,
   agentSince,
   now,
-  onInterrupt,
-  interruptDisabled,
-  stopNote,
 }: {
   list: readonly Item[]
   fallbackStartedAt: number
   agentSince?: number
   now: number
-  onInterrupt?: () => void
-  interruptDisabled?: boolean
-  stopNote?: string
 }) {
   const mountedAtRef = useRef(Date.now())
   const [expanded, setExpanded] = useState(false)
@@ -3875,22 +3862,6 @@ function RunningStatusBar({
           <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
             {elapsedText}
           </span>
-          {onInterrupt && (
-            <>
-              <span className="convo-runbar-dotsep" aria-hidden="true">·</span>
-              <button
-                type="button"
-                className="convo-runbar-stop"
-                onClick={onInterrupt}
-                disabled={interruptDisabled}
-                aria-label={stopNote || t('convo.runbar.stop')}
-                title={stopNote || t('convo.stop')}
-              >
-                <Square size={10} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-                <span>{t('convo.runbar.stop')}</span>
-              </button>
-            </>
-          )}
         </span>
       </div>
     </div>

@@ -152,7 +152,6 @@ window.__renderAlma2 = function(theme, lang, width) {
   const editsCount = isZh ? '2 个文件' : '2 files';
   const workedText = isZh ? '工作了 1 分 12 秒' : 'Worked for 1m 12s';
   const runSep = isZh ? '：' : ': ';
-  const stopLabel = isZh ? '停止' : 'Stop';
   const longCmd = 'go test -v -count=1 ./internal/convo ./internal/web -run "TestTurnSummaryAndRejectedTools|TestExitedAgentsAcrossAllFiveProviders" --extra-flag=very-long-argument-that-must-truncate-cleanly';
   const errTag = isZh ? '出错' : 'Error';
   const exitedTag = isZh ? '已退出' : 'Exited';
@@ -239,8 +238,6 @@ window.__renderAlma2 = function(theme, lang, width) {
                 '</button>' +
                 '<span class="convo-runbar-meta">' +
                   '<span class="convo-runbar-time">0:42</span>' +
-                  '<span class="convo-runbar-dotsep">·</span>' +
-                  '<button type="button" class="convo-runbar-stop">' + stopLabel + '</button>' +
                 '</span>' +
               '</div>' +
             '</div>' +
@@ -258,6 +255,7 @@ window.__renderAlma2 = function(theme, lang, width) {
   const runText = document.querySelector('.convo-runbar-text');
   const runTime = document.querySelector('.convo-runbar-time');
   const runStop = document.querySelector('.convo-runbar-stop');
+  const runDotsep = document.querySelector('.convo-runbar-dotsep');
   const runClose = document.querySelector('.convo-runbar-detail-close');
   const runDetail = document.querySelector('.convo-runbar-detail');
   const composer = document.querySelector('.alma2-composer');
@@ -270,11 +268,9 @@ window.__renderAlma2 = function(theme, lang, width) {
   const rRow = rect(runRow);
   const rInfo = rect(runInfo);
   const rTime = rect(runTime);
-  const rStop = rect(runStop);
   const rComposer = rect(composer);
   const rDetail = rect(runDetail);
   const hInfo = hitBox(runInfo);
-  const hStop = hitBox(runStop);
   const hClose = hitBox(runClose);
   const hEdits = hitBox(editsPill);
 
@@ -284,16 +280,15 @@ window.__renderAlma2 = function(theme, lang, width) {
     runRowOverflowX: runRow.scrollWidth > runRow.clientWidth + 1,
     runTextLines: linesOf(runText),
     runTextTruncated: runText.scrollWidth > runText.clientWidth,
-    runStopLines: linesOf(runStop),
+    runHasStop: !!runStop,
+    runHasDotsep: !!runDotsep,
     runTimeLines: linesOf(runTime),
-    infoStopOverlap: rInfo.right > rStop.left - 1,
-    hitInfoStopOverlap: hInfo.right > hStop.left - 1,
+    infoTimeOverlap: rInfo.right > rTime.left - 1,
     runAboveComposer: rRow.bottom <= rComposer.top + 1,
     detailAboveRow: rDetail.bottom <= rRow.top + 1,
     composerHeight: rComposer.height,
     hitHeights: {
       runInfo: hInfo.height,
-      runStop: hStop.height,
       runClose: hClose.height,
       editsPill: hEdits.height,
     },
@@ -304,7 +299,6 @@ window.__renderAlma2 = function(theme, lang, width) {
     contrasts: {
       runTool: Number(elementContrast(document.querySelector('.convo-runbar-tool')).toFixed(2)),
       runTime: Number(elementContrast(runTime).toFixed(2)),
-      runStop: Number(elementContrast(runStop).toFixed(2)),
       exited: Number(elementContrast(exitedBadge).toFixed(2)),
       err: Number(elementContrast(errBadge).toFixed(2)),
       rejected: Number(elementContrast(rejectedBadge).toFixed(2)),
@@ -421,10 +415,10 @@ window.__renderAlma2 = function(theme, lang, width) {
           assert.equal(m.runRowOverflowX, false, `[${ctx}] running status bar row overflowed horizontally`)
           assert.ok(m.runRowHeight <= 44, `[${ctx}] running bar row must stay compact (height=${m.runRowHeight})`)
           assert.equal(m.runTextLines, 1, `[${ctx}] running bar text must stay single-line`)
-          assert.equal(m.runStopLines, 1, `[${ctx}] stop button label must not wrap`)
+          assert.equal(m.runHasStop, false, `[${ctx}] running bar must not render a duplicate stop button`)
+          assert.equal(m.runHasDotsep, false, `[${ctx}] running bar must not render a stray dot separator`)
           assert.equal(m.runTimeLines, 1, `[${ctx}] elapsed timer must not wrap`)
-          assert.equal(m.infoStopOverlap, false, `[${ctx}] running bar info overlapped Stop button`)
-          assert.equal(m.hitInfoStopOverlap, false, `[${ctx}] expanded touch hit areas overlapped`)
+          assert.equal(m.infoTimeOverlap, false, `[${ctx}] running bar info overlapped elapsed timer`)
           assert.equal(m.runAboveComposer, true, `[${ctx}] running status bar must sit above composer without occluding it`)
           assert.equal(m.detailAboveRow, true, `[${ctx}] running bar detail panel must sit above the row`)
           assert.ok(m.composerHeight >= 44, `[${ctx}] composer squeezed below 44px (${m.composerHeight})`)
