@@ -341,6 +341,82 @@ class CheckDocsI18nTest(unittest.TestCase):
             errs = mod.run_checks(root)
             self.assertTrue(any("语言切换行" in e and "CHANGELOG.md" in e for e in errs), errs)
 
+    def test_changelog_bullet_markers_dash_star_plus(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cl = (
+                "**English** | [简体中文](CHANGELOG.zh-CN.md)\n\n"
+                "# Changelog\n\n"
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### Added\n\n"
+                "- Dash item.\n"
+                "  + Nested plus item.\n"
+                "* Star item.\n"
+                "  * Nested star item.\n"
+                "+ Plus item.\n"
+                "  - Nested dash item.\n"
+            )
+            # First test: ZH missing the '+' top-level and nested items -> MUST fail!
+            zh_missing = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_cl)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### 新增\n\n"
+                "- 破折号项。\n"
+                "* 星号项。\n"
+                "  * 嵌套星号项。\n"
+            )
+            write(root / "CHANGELOG.md", en_cl)
+            write(root / "CHANGELOG.zh-CN.md", zh_missing)
+            errs = mod.run_checks(root)
+            self.assertTrue(
+                any("0.6.0" in e and "一级列表项" in e and "3" in e and "2" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("0.6.0" in e and "嵌套列表项" in e and "3" in e and "1" in e for e in errs),
+                errs,
+            )
+
+            # Second test: ZH matches all 3 top-level and 3 nested items (mixing -, *, +) -> passes!
+            zh_ok = (
+                f"<!-- i18n-source: CHANGELOG.md sha256:{sha12(en_cl)} -->\n"
+                "[English](CHANGELOG.md) | **简体中文**\n\n"
+                "# 更新日志\n\n"
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### 新增\n\n"
+                "+ 第一项。\n"
+                "  + 子项一。\n"
+                "* 第二项。\n"
+                "  - 子项二。\n"
+                "- 第三项。\n"
+                "  * 子项三。\n"
+            )
+            write(root / "CHANGELOG.zh-CN.md", zh_ok)
+            self.assertEqual(mod.run_checks(root), [])
+
+    def test_broken_reference_link_definition_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.make_valid_repo(root)
+            en_cfg = (
+                "**English** | [简体中文](zh-CN/configuration.md)\n\n"
+                "# Configuration\n\n"
+                "`CORRAL_PUBLIC_URL`\n\n"
+                "See [Missing][missing-ref].\n\n"
+                "[missing-ref]: does-not-exist-ref.md#top\n"
+                "```md\n"
+                "[fenced-ref]: ignored-in-fence.md\n"
+                "```\n"
+            )
+            write(root / "docs" / "configuration.md", en_cfg)
+            mod.update_hash(root, ["docs/zh-CN/configuration.md"])
+            errs = mod.run_checks(root)
+            self.assertTrue(any("does-not-exist-ref.md#top" in e for e in errs), errs)
+            self.assertFalse(any("ignored-in-fence.md" in e for e in errs), errs)
+
 
 class ReleaseNotesTest(unittest.TestCase):
     def run_builder(
@@ -491,6 +567,140 @@ class ReleaseNotesTest(unittest.TestCase):
                         "https://github.com/ihainan/corral/blob/v0.4.0/docs/zh-CN/api.md",
                         text,
                     )
+
+    def test_same_name_ref_links_disambiguated_between_en_and_zh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(
+                en,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### Added\n\n"
+                "- See [Operations][ops], [sec][], [guide], and [Shared][shared].\n\n"
+                "[ops]: docs/operations.md\n"
+                "[sec]: docs/security.md\n"
+                "[guide]: docs/hosts.md\n"
+                "[shared]: https://example.com/shared\n",
+            )
+            write(
+                zh,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### 新增\n\n"
+                "- 详见[运维][OPS]、[sec][]、[guide]、[已有][ops-zh]、[内联](https://example.com/ops) 与 [共享][shared]。\n\n"
+                "[ops]: docs/zh-CN/operations.md\n"
+                "[ops-zh]: docs/zh-CN/configuration.md\n"
+                "[sec]: docs/zh-CN/security.md\n"
+                "[guide]: docs/zh-CN/hosts.md\n"
+                "[shared]: https://example.com/shared\n",
+            )
+            proc, notes_path, _ = self.run_builder("v0.6.0", "ihainan/corral", en, zh, root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = notes_path.read_text(encoding="utf-8")
+            base = "https://github.com/ihainan/corral/blob/v0.6.0"
+
+            # English definitions remain untouched.
+            self.assertIn(f"[ops]: {base}/docs/operations.md", text)
+            self.assertIn(f"[sec]: {base}/docs/security.md", text)
+            self.assertIn(f"[guide]: {base}/docs/hosts.md", text)
+
+            # Chinese colliding definitions are disambiguated without clobbering existing [ops-zh].
+            self.assertIn(f"[ops-zh]: {base}/docs/zh-CN/configuration.md", text)
+            self.assertIn(f"[ops-zh-2]: {base}/docs/zh-CN/operations.md", text)
+            self.assertIn("[运维][ops-zh-2]", text)
+            self.assertIn(f"[sec-zh]: {base}/docs/zh-CN/security.md", text)
+            self.assertIn("[sec][sec-zh]", text)
+            self.assertIn(f"[guide-zh]: {base}/docs/zh-CN/hosts.md", text)
+            self.assertIn("[guide][guide-zh]", text)
+
+            # Inline link kept intact; identical [shared] definition deduplicated to one copy.
+            self.assertIn("[内联](https://example.com/ops)", text)
+            self.assertEqual(text.count("[shared]: https://example.com/shared"), 1)
+
+    def test_code_blocks_and_inline_code_preserved_verbatim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(
+                en,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### Changed\n\n"
+                "- Example `[Inline](docs/operations.md)` and real [Ops][ops]:\n\n"
+                "```markdown\n"
+                "## Fake heading inside fence\n"
+                "[FencedInline](docs/operations.md)\n"
+                "[ops]: docs/operations.md\n"
+                "```\n\n"
+                "~~~md\n"
+                "[TildeFenced](README.md)\n"
+                "[ops]: ./docs/security.md\n"
+                "~~~\n\n"
+                "- Indented fence inside list item:\n\n"
+                "  ```markdown\n"
+                "  ## Indented fake heading\n"
+                "  [Indented](docs/hosts.md)\n"
+                "  ```\n\n"
+                "[ops]: docs/operations.md\n",
+            )
+            write(
+                zh,
+                "## [0.6.0] - 2026-12-25\n\n"
+                "### 变更\n\n"
+                "- 示例 `[Inline](docs/zh-CN/operations.md)` 与 `[ops]`，真正链接 [运维][ops]：\n\n"
+                "```markdown\n"
+                "## 代码块内的标题\n"
+                "See [ops] and [Ops](docs/zh-CN/operations.md)\n"
+                "[ops]: docs/zh-CN/operations.md\n"
+                "```\n\n"
+                "[ops]: docs/zh-CN/operations.md\n",
+            )
+            proc, notes_path, _ = self.run_builder("v0.6.0", "ihainan/corral", en, zh, root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = notes_path.read_text(encoding="utf-8")
+            base = "https://github.com/ihainan/corral/blob/v0.6.0"
+
+            # Fenced code blocks (backtick and tilde) including ## headings, inline links,
+            # and reference definitions/uses MUST remain verbatim.
+            self.assertIn(
+                "```markdown\n"
+                "## Fake heading inside fence\n"
+                "[FencedInline](docs/operations.md)\n"
+                "[ops]: docs/operations.md\n"
+                "```",
+                text,
+            )
+            self.assertIn(
+                "~~~md\n"
+                "[TildeFenced](README.md)\n"
+                "[ops]: ./docs/security.md\n"
+                "~~~",
+                text,
+            )
+            self.assertIn(
+                "  ```markdown\n"
+                "  ## Indented fake heading\n"
+                "  [Indented](docs/hosts.md)\n"
+                "  ```",
+                text,
+            )
+            self.assertIn(
+                "```markdown\n"
+                "## 代码块内的标题\n"
+                "See [ops] and [Ops](docs/zh-CN/operations.md)\n"
+                "[ops]: docs/zh-CN/operations.md\n"
+                "```",
+                text,
+            )
+            # Inline code spans MUST remain verbatim.
+            self.assertIn("`[Inline](docs/operations.md)`", text)
+            self.assertIn("`[Inline](docs/zh-CN/operations.md)`", text)
+            self.assertIn("`[ops]`", text)
+
+            # Real links outside code blocks ARE rewritten and disambiguated.
+            self.assertIn(f"[ops]: {base}/docs/operations.md", text)
+            self.assertIn(f"[ops-zh]: {base}/docs/zh-CN/operations.md", text)
+            self.assertIn("[运维][ops-zh]", text)
 
 
 if __name__ == "__main__":

@@ -3583,6 +3583,168 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1e closed search panel')
+
+      // R9-1f (Leftover Item 2): Searching the VERY FIRST message on 1440x540 — Enter, ArrowDown/ArrowUp,
+      // Prev/Next buttons, and clicking the result must ALL place the first message below the overlay panel
+      // (never hidden behind it even when already scrolled to top).
+      await openConvoMenuAndClick('Search the conversation|在对话里搜索', 'R9-1f first-message search')
+      await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, 'R9-1f search panel open')
+      await evalJson(`(() => {
+        const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'Hainanese');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1f Hainanese hit rendered')
+      const assertFirstMsgVisibleBelowOverlay = async (triggerLabel) => {
+        await waitFor(
+          `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`,
+          `R9-1f (${triggerLabel}) highlighted first message`,
+        )
+        const m = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+          const sc = document.querySelector('.convo-scroll');
+          const target = document.querySelector('.convo-found');
+          if (!panel || !sc || !target) return { ok: false };
+          const pr = panel.getBoundingClientRect();
+          const sr = sc.getBoundingClientRect();
+          const tr = target.getBoundingClientRect();
+          return {
+            ok: true,
+            panelBottom: Math.round(pr.bottom),
+            scrollTopEdge: Math.round(sr.top),
+            scrollBottom: Math.round(sr.bottom),
+            targetTop: Math.round(tr.top),
+            targetBottom: Math.round(tr.bottom),
+            belowPanel: tr.top >= pr.bottom - 2,
+            insideScroll: tr.top < sr.bottom - 12,
+          };
+        })()`)
+        assert.equal(m.ok, true, `[R9-1f ${triggerLabel}] panel open and first message highlighted (${JSON.stringify(m)})`)
+        assert.equal(
+          m.belowPanel && m.insideScroll,
+          true,
+          `[R9-1f ${triggerLabel}] first message must sit below overlay panel in visible area (${JSON.stringify(m)})`,
+        )
+      }
+      // 1) Enter
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`)
+      await assertFirstMsgVisibleBelowOverlay('Enter')
+      // 2) ArrowDown / ArrowUp
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('ArrowDown')
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('ArrowUp')
+      // 3) Prev / Next buttons
+      await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[0].click()`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('Prev button')
+      await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-nav')[1].click()`)
+      await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      await assertFirstMsgVisibleBelowOverlay('Next button')
+      // 4) Click result closes panel, removes scroll top padding, and keeps first message visible
+      await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-hit').click()`)
+      await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1f click hit closes panel')
+      await waitFor(`/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`, 'R9-1f click hit highlights first message')
+      const clickFirstMetrics = await evalJson(`(() => {
+        const sc = document.querySelector('.convo-scroll');
+        const target = document.querySelector('.convo-found');
+        const sr = sc.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        return {
+          padTop: sc.style.paddingTop,
+          inView: tr.top >= sr.top - 2 && tr.top < sr.bottom - 20,
+        };
+      })()`)
+      assert.equal(clickFirstMetrics.padTop, '', '[R9-1f click] scroll top padding cleared when overlay closes')
+      assert.equal(clickFirstMetrics.inView, true, `[R9-1f click] first message visible (${JSON.stringify(clickFirstMetrics)})`)
+
+      // R9-1g (Leftover Item 1): Extremely short desktop & compact viewports (1440x300, 1024x400, 390x500)
+      // Both ConvoSearchPanel and ConvoTurnsPanel must keep input + >= 2 result rows visible & clickable, scrolling internally.
+      for (const vp of [
+        { w: 1440, h: 300, touch: false, label: '1440x300' },
+        { w: 1024, h: 400, touch: false, label: '1024x400' },
+        { w: 390, h: 500, touch: true, label: '390x500' },
+      ]) {
+        await setViewportAndTheme(vp.w, vp.h, vp.touch, 'dark')
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))))`)
+        // Check Search panel
+        await openConvoMenuAndClick('Search the conversation|在对话里搜索', `R9-1g search (${vp.label})`)
+        await waitFor(`document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)')`, `R9-1g search open (${vp.label})`)
+        await evalJson(`(() => {
+          const input = document.querySelector('.convo-overlay-panel .convo-search-input');
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(input, 'checkpoint');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+        await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 2`, `R9-1g search hits (${vp.label})`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const searchShort = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
+          const input = panel.querySelector('.convo-search-input');
+          const hits = panel.querySelector('.convo-search-hits');
+          const rows = [...panel.querySelectorAll('.convo-search-hit')];
+          const pr = panel.getBoundingClientRect();
+          const ir = input.getBoundingClientRect();
+          const hr = hits.getBoundingClientRect();
+          const visibleRows = rows.filter((r) => {
+            const rr = r.getBoundingClientRect();
+            return rr.height >= 18 && rr.top >= hr.top - 1 && rr.bottom <= Math.min(hr.bottom, pr.bottom, window.innerHeight) + 1;
+          });
+          return {
+            vh: window.innerHeight,
+            panelRect: { top: Math.round(pr.top), bottom: Math.round(pr.bottom), height: Math.round(pr.height) },
+            inputVisible: ir.height >= 24 && ir.top >= pr.top && ir.bottom <= pr.bottom && ir.bottom <= window.innerHeight,
+            hitsHeight: Math.round(hr.height),
+            hitsOverflowY: getComputedStyle(hits).overflowY,
+            totalRows: rows.length,
+            visibleRowCount: visibleRows.length,
+          };
+        })()`)
+        assert.equal(searchShort.inputVisible, true, `[R9-1g search ${vp.label}] search input visible (${JSON.stringify(searchShort)})`)
+        assert.ok(searchShort.visibleRowCount >= 2, `[R9-1g search ${vp.label}] at least 2 result rows visible & clickable (${JSON.stringify(searchShort)})`)
+        assert.equal(searchShort.hitsOverflowY, 'auto', `[R9-1g search ${vp.label}] results scroll internally`)
+        // Click 2nd visible row to confirm it is actually interactive
+        await evalJson(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit')[1].click()`)
+        await waitFor(`!document.querySelector('.convo-overlay-panel')`, `R9-1g search row 2 click closes panel (${vp.label})`)
+
+        // Check My messages (ConvoTurnsPanel)
+        await openConvoMenuAndClick('My messages|我发过的消息', `R9-1g turns (${vp.label})`)
+        await waitFor(`document.querySelectorAll('.convo-overlay-panel.convo-turns .convo-turn').length === 12`, `R9-1g turns loaded (${vp.label})`)
+        await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+        const turnsShort = await evalJson(`(() => {
+          const panel = document.querySelector('.convo-overlay-panel.convo-turns');
+          const input = panel.querySelector('.convo-search-input');
+          const hits = panel.querySelector('.convo-search-hits');
+          const rows = [...panel.querySelectorAll('.convo-turn')];
+          const pr = panel.getBoundingClientRect();
+          const ir = input.getBoundingClientRect();
+          const hr = hits.getBoundingClientRect();
+          const visibleRows = rows.filter((r) => {
+            const rr = r.getBoundingClientRect();
+            return rr.height >= 18 && rr.top >= hr.top - 1 && rr.bottom <= Math.min(hr.bottom, pr.bottom, window.innerHeight) + 1;
+          });
+          return {
+            vh: window.innerHeight,
+            panelRect: { top: Math.round(pr.top), bottom: Math.round(pr.bottom), height: Math.round(pr.height) },
+            inputVisible: ir.height >= 24 && ir.top >= pr.top && ir.bottom <= pr.bottom && ir.bottom <= window.innerHeight,
+            hitsHeight: Math.round(hr.height),
+            hitsScrollHeight: Math.round(hits.scrollHeight),
+            hitsClientHeight: Math.round(hits.clientHeight),
+            hitsOverflowY: getComputedStyle(hits).overflowY,
+            visibleRowCount: visibleRows.length,
+          };
+        })()`)
+        assert.equal(turnsShort.inputVisible, true, `[R9-1g turns ${vp.label}] filter input visible (${JSON.stringify(turnsShort)})`)
+        assert.ok(turnsShort.visibleRowCount >= 2, `[R9-1g turns ${vp.label}] at least 2 turns visible & clickable (${JSON.stringify(turnsShort)})`)
+        assert.equal(turnsShort.hitsOverflowY, 'auto', `[R9-1g turns ${vp.label}] turns list scrolls internally`)
+        assert.ok(turnsShort.hitsScrollHeight > turnsShort.hitsClientHeight, `[R9-1g turns ${vp.label}] turns list actually overflows internally`)
+        await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+        await waitFor(`!document.querySelector('.convo-overlay-panel')`, `R9-1g turns Esc closes (${vp.label})`)
+      }
       await setViewportAndTheme(1440, 900, false, 'dark')
 
       // R9-1d (Fix 2 + Fix 3): My messages IME Esc stays open, and picking an older turn closes panel & highlights target
@@ -3978,20 +4140,57 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.match(r9Fourth.text, /prod-10/, `[R9-4d] 4th short notice must appear when leading 3 cannot fit (got ${JSON.stringify(r9Fourth)})`)
       await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(244)`, 'R9-4d promoted 4th notice marked seen')
 
-      // Case E (Round 3 Item 5a): Restoring window height brings back the earlier 1, 2, 3 in queue order (NOT 1, 2, 4).
+      // Case E (Round 3 Item 5a + Leftover Item 5): Focus the promoted 4th notice's close button BEFORE
+      // restoring window height; when restoring height brings back earlier 1, 2, 3 and unmounts 4th,
+      // keyboard focus must move to a visible notice's .toast-close (NOT drop to document.body).
+      await evalJson(`document.querySelector('.toasts > .toast .toast-close')?.focus()`)
+      const focusedBeforeRestore = await evalJson(`({
+        isClose: document.activeElement?.classList?.contains('toast-close') ?? false,
+        text: (document.activeElement?.closest('.toast')?.textContent || '').trim(),
+      })`)
+      assert.equal(focusedBeforeRestore.isClose, true, '[R9-4e] focus sits on promoted 4th notice close button before restore')
+      assert.match(focusedBeforeRestore.text, /prod-10/, '[R9-4e] focused toast is promoted prod-10')
       await setViewport(1024, 768, false)
       await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4e restoring height shows 3 notices')
-      const restoredTexts = await evalJson(`[...document.querySelectorAll('.toasts > .toast')].map((el) => (el.textContent || '').trim())`)
+      const restoredState = await evalJson(`({
+        texts: [...document.querySelectorAll('.toasts > .toast')].map((el) => (el.textContent || '').trim()),
+        activeTag: document.activeElement?.tagName || '',
+        activeIsClose: document.activeElement?.classList?.contains('toast-close') ?? false,
+        activeInToasts: Boolean(document.querySelector('.toasts')?.contains(document.activeElement)),
+        activeToastText: (document.activeElement?.closest('.toast')?.textContent || '').trim(),
+      })`)
       assert.equal(
-        restoredTexts.some((t) => t.includes('prod-10')),
+        restoredState.texts.some((t) => t.includes('prod-10')),
         false,
-        `[R9-4e] restoring height must bring back earlier 1,2,3 instead of leaving 3rd queued behind 4th (${JSON.stringify(restoredTexts)})`,
+        `[R9-4e] restoring height must bring back earlier 1,2,3 instead of leaving 3rd queued behind 4th (${JSON.stringify(restoredState)})`,
       )
       assert.equal(
-        ['-01', '-02', '-03'].every((suf) => restoredTexts.some((t) => t.includes(suf))),
+        ['-01', '-02', '-03'].every((suf) => restoredState.texts.some((t) => t.includes(suf))),
         true,
-        `[R9-4e] all three earlier notices (-01, -02, -03) must return on restore (${JSON.stringify(restoredTexts)})`,
+        `[R9-4e] all three earlier notices (-01, -02, -03) must return on restore (${JSON.stringify(restoredState)})`,
       )
+      assert.notEqual(restoredState.activeTag, 'BODY', `[R9-4e Item 5] focus must NOT fall back to BODY (${JSON.stringify(restoredState)})`)
+      assert.equal(
+        restoredState.activeInToasts && restoredState.activeIsClose,
+        true,
+        `[R9-4e Item 5] focus must move to a visible notice's .toast-close button (${JSON.stringify(restoredState)})`,
+      )
+      // Also verify shrinking to 390x141 (where 0 notices fit) while focus is on .toast-close
+      // moves focus to a reasonable non-BODY fallback outside .toasts.
+      await setViewport(390, 141, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 0`, 'R9-4e collapsed all notices at 390x141')
+      const collapsedFocus = await evalJson(`({
+        activeTag: document.activeElement?.tagName || '',
+        inToasts: Boolean(document.querySelector('.toasts')?.contains(document.activeElement)),
+      })`)
+      assert.notEqual(
+        collapsedFocus.activeTag,
+        'BODY',
+        `[R9-4e Item 5] collapsing all notices must move focus to a sensible non-BODY fallback (${JSON.stringify(collapsedFocus)})`,
+      )
+      assert.equal(collapsedFocus.inToasts, false, '[R9-4e Item 5] focus left empty .toasts container')
+      await setViewport(1024, 768, false)
+      await waitFor(`document.querySelectorAll('.toasts > .toast').length === 3`, 'R9-4e restored 3 notices before Case F cleanup')
 
       // Case F (Round 3 Item 5b): Adding a 66px fitting 4th notice while window size is STABLE at 480x141 (71px free)
       // must immediately probe and display it without requiring another resize.
@@ -4186,6 +4385,67 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`),
         '30',
         '[R9-5c] reopened custom input must show saved value 30, not discarded 42',
+      )
+
+      // Leftover Item 3 (R9-5d): On #sys-section-storage with unsaved draft, press Forward -> confirm Discard ->
+      // lands on #storage; pressing Forward AGAIN must NOT jump back to #sys-section-storage.
+      await evalJson(`(() => {
+        const inp = document.querySelector('.dialog.settings-modal input[type="number"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, '55');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value === '55'`, 'R9-5d draft edited to 55')
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'R9-5d Forward with draft opens confirm')
+      await evalJson(`document.querySelector('.dialog:not(.settings-modal) .btn-danger').click()`)
+      await waitFor(
+        `!document.querySelector('.dialog:not(.settings-modal)') && location.pathname === '/admin/settings' && location.hash === '#storage'`,
+        'R9-5d confirmed Forward landed on #storage',
+      )
+      await evalJson(`history.forward()`)
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(
+        await evalJson(`location.pathname + location.hash`),
+        '/admin/settings#storage',
+        '[R9-5d Item 3] pressing Forward again after confirmed Forward must NOT bounce back to #sys-section-storage',
+      )
+
+      // Leftover Item 4 (R9-5e): From / -> /admin/settings#storage, edit draft, press Back -> confirm Discard ->
+      // lands on / and modal closes; pressing Forward must open /admin/settings#storage (NOT /).
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+      await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R9-5d closed settings modal cleanly')
+      await navigateLiveApp('/')
+      await waitFor(`document.querySelector('.wb-rail')`, 'R9-5e on /')
+      await spaNavigate('/admin/settings#storage')
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal .preset-chip[aria-expanded]'))`,
+        'R9-5e opened /admin/settings#storage from /',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal .preset-chip[aria-expanded]').click()`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal input[type="number"]'))`, 'R9-5e custom input open')
+      await evalJson(`(() => {
+        const inp = document.querySelector('.dialog.settings-modal input[type="number"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, '77');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value === '77'`, 'R9-5e draft edited to 77')
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'R9-5e Back from /admin/settings#storage opens confirm')
+      await evalJson(`document.querySelector('.dialog:not(.settings-modal) .btn-danger').click()`)
+      await waitFor(
+        `!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`,
+        'R9-5e confirmed Back landed on / and closed modal',
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      await evalJson(`history.forward()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'R9-5e Item 4: Forward after leaving /admin/settings#storage must reopen /admin/settings#storage (not /)',
       )
 
       await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })

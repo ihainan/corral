@@ -257,7 +257,7 @@ const harness = createReactHarness()
 globalThis.__stReact = harness.React
 globalThis.__stI18n = { subscribeLang, t }
 
-const { ToastProvider, clearAllToasts, clipToastsToHeight, replaceToastItem, selectHeightFittedToasts } = await import(toDataUrl(transformedUi, true))
+const { ToastProvider, appendToastItem, clearAllToasts, clipToastsToHeight, replaceToastItem, selectHeightFittedToasts } = await import(toDataUrl(transformedUi, true))
 
 const origSetTimeout = globalThis.setTimeout
 const origClearTimeout = globalThis.clearTimeout
@@ -907,6 +907,44 @@ try {
     false,
     'ToastProvider must not overwrite prevVisibleIdsRef with promoted waiting items so restoring height restores queue order',
   )
+
+  // Leftover Item 6: A promoted waiting plain status toast currently displayed on screen must NEVER be evicted
+  // by MAX_QUEUED_EPHEMERAL when 6+ new plain status toasts arrive.
+  {
+    let queue = [
+      { id: 1, text: 'tall-notice-1', notice: true, sticky: true, durationMs: null },
+      { id: 2, text: 'tall-notice-2', notice: true, sticky: true, durationMs: null },
+      { id: 3, text: 'tall-notice-3', notice: true, sticky: true, durationMs: null },
+      { id: 4, text: 'promoted-plain-status', durationMs: 2600 },
+    ]
+    // Simulate short window where leading 3 tall notices do not fit and 4th plain status toast is promoted to visible.
+    const baseArrival = queue.slice(0, 3)
+    const fit = selectHeightFittedToasts(queue, baseArrival, 71, (it) => (it.id <= 3 ? 106 : 48), null, 3)
+    assert.deepEqual(fit.fitted.map((x) => x.id), [4], 'plain status toast #4 promoted in short window')
+    const protectedVisibleIds = new Set([...baseArrival.map((x) => x.id), ...fit.fitted.map((x) => x.id)])
+    // Push 8 more plain status toasts while #4 is still displayed on screen
+    for (let id = 5; id <= 12; id++) {
+      queue = appendToastItem(queue, { id, text: `extra-${id}`, durationMs: 2600 }, protectedVisibleIds)
+    }
+    assert.equal(
+      queue.some((x) => x.id === 4),
+      true,
+      'Item 6: currently displayed promoted plain status toast (#4) must NOT be evicted by queue cap',
+    )
+    // Unshown plain status toasts (#5..#12) are still bounded by MAX_QUEUED_EPHEMERAL (6)
+    const unshownPlain = queue.filter((x) => !x.notice && !x.sticky && !protectedVisibleIds.has(x.id))
+    assert.equal(unshownPlain.length, 6, 'Item 6: unshown plain status toasts remain bounded by MAX_QUEUED_EPHEMERAL')
+    assert.deepEqual(
+      unshownPlain.map((x) => x.id),
+      [7, 8, 9, 10, 11, 12],
+      'Item 6: oldest unshown plain toasts (#5, #6) are evicted, not the displayed #4',
+    )
+    assert.match(
+      rawUiSrc,
+      /new Set\(\[\.\.\.prevVisibleIdsRef\.current,\s*\.\.\.renderedVisibleIdsRef\.current\]\)/,
+      'ToastProvider passes both unclamped queue slots and actually rendered visible IDs (including promoted items) to appendToastItem',
+    )
+  }
   const appCss = readRel('../src/styles/app.css')
   assert.match(
     appCss,

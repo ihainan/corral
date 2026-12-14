@@ -2412,8 +2412,8 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   data-setting-item="onboardingGuide"
                   onClick={() => {
                     setPrefs({ onboardingDismissed: false })
-                    onClose?.()
                     navigate('/?guide=1')
+                    onClose?.()
                   }}
                 >
                   <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
@@ -2981,10 +2981,11 @@ function SettingsWorkbench({
   useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
   useEffect(() => {
-    return registerNavGuard((to, proceed) => {
+    return registerNavGuard((to, proceed, from) => {
       if (!hasDirtyRef.current) return false
       const targetPath = to.split(/[?#]/)[0]
-      const fromAdminSettings = modal && location.pathname === '/admin/settings'
+      const sourcePath = from.split(/[?#]/)[0]
+      const fromAdminSettings = modal && sourcePath === '/admin/settings'
       const staysInAdminModal = fromAdminSettings && targetPath === '/admin/settings'
       setLeaveAction(() => () => {
         if (staysInAdminModal) {
@@ -2993,7 +2994,8 @@ function SettingsWorkbench({
           return
         }
         // When leaving /admin/settings, app.tsx closes the modal once path changes;
-        // calling onClose() before an async history.back() would run navigate('/', true).
+        // calling onClose() before an async history.go() would run navigate('/', true)
+        // and overwrite the /admin/settings history entry.
         if (modal && !fromAdminSettings) onCloseRef.current?.()
         proceed()
       })
@@ -3172,8 +3174,8 @@ function SettingsWorkbench({
     if (hasDirty) {
       e.preventDefault()
       setLeaveAction(() => () => {
-        onClose?.()
         navigate(href, false, null, true)
+        onClose?.()
       })
     } else {
       onClose?.()

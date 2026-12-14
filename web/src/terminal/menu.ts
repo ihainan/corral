@@ -1997,15 +1997,19 @@ export function codexAsk(text: string): CodexAsk | null {
     let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     let matchedQ = l
     let bodyFrom = i + 1
-    if (!m && i > 0 && !/^[•■›]\s/.test(lines[i - 1])) {
-      const prev = lines[i - 1].trim()
-      if (prev) {
-        const pair = `${prev} ${l}`
-        const pm = /^Would you like to (run the following command|make the following edits)\?$/.exec(pair)
+    if (!m && l) {
+      let acc = l
+      for (let k = i - 1; k >= 0 && i - k < 6; k--) {
+        if (/^[•■›]\s/.test(lines[k])) break
+        const prev = lines[k].trim()
+        if (!prev || isDecorativeLine(lines[k]) || codexBodyFieldRe.test(prev)) break
+        acc = `${prev} ${acc}`
+        const pm = /^Would you like to (run the following command|make the following edits)\?$/.exec(acc)
         if (pm) {
           m = pm
-          matchedQ = pair
+          matchedQ = acc
           bodyFrom = i + 1
+          break
         }
       }
     }
@@ -2252,6 +2256,28 @@ const codexKnownHeaderRe =
 
 const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)/
 
+function matchWrappedHeaderTs(lines: string[], start: number, end: number, re: RegExp, codex: boolean): boolean {
+  let acc = ''
+  let used = 0
+  for (let k = start; k < end && used < 6; k++) {
+    const l = lines[k]
+    const trimmed = l.trim()
+    if (!trimmed || isDecorativeLine(l)) break
+    if (k > start) {
+      if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) break
+      if (codex && (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l)))) break
+      if (!codex && (/^(?:● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l)))) break
+    }
+    const clean = stripBoxLine(l)
+    if (!clean) break
+    if (k > start && codex && codexBodyFieldRe.test(clean)) break
+    acc = used === 0 ? clean : `${acc} ${clean}`
+    used++
+    if (re.test(acc)) return true
+  }
+  return false
+}
+
 function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
   let end = top
   if (codex) {
@@ -2278,21 +2304,13 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       }
       if (!trimmed || isDecorativeLine(l)) continue
       seenContent = true
-      const clean = stripBoxLine(l)
-      if (/^implement\s+this\s+plan\?$/i.test(clean)) {
+      if (matchWrappedHeaderTs(lines, i, end, /^implement\s+this\s+plan\?$/i, true)) {
         turnBound = 0
         topHeader = -1
         break
       }
-      if (codexKnownHeaderRe.test(clean)) {
+      if (matchWrappedHeaderTs(lines, i, end, codexKnownHeaderRe, true)) {
         topHeader = i
-        continue
-      }
-      if (i + 1 < end) {
-        const nextClean = stripBoxLine(lines[i + 1])
-        if (nextClean && codexKnownHeaderRe.test(`${clean} ${nextClean}`)) {
-          topHeader = i
-        }
       }
     }
     let start = turnBound
@@ -2382,13 +2400,15 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     }
     if (!trimmed || isDecorativeLine(l)) continue
     seenContent = true
-    const clean = stripBoxLine(l)
     const leadSpaces = /^ */.exec(l)![0].length
-    if (leadSpaces <= 1 && /^implement\s+this\s+plan\?$/i.test(clean)) {
+    if (leadSpaces <= 1 && matchWrappedHeaderTs(lines, i, end, /^implement\s+this\s+plan\?$/i, false)) {
       bound = 0
       break
     }
-    if (leadSpaces <= 1 && promptHeaderRe.test(clean)) {
+    if (leadSpaces <= 1 && matchWrappedHeaderTs(lines, i, end, promptHeaderRe, false)) {
+      if (i > 0 && /^ */.exec(lines[i - 1])![0].length <= 1 && matchWrappedHeaderTs(lines, i - 1, end, promptHeaderRe, false)) {
+        continue
+      }
       bound = i
       break
     }

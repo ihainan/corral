@@ -33,6 +33,7 @@ EN_SWITCHER_RE = re.compile(r"^\*\*English\*\*\s*\|\s*\[简体中文\]\(([^)]+)\
 ZH_SWITCHER_RE = re.compile(r"^\[English\]\(([^)]+)\)\s*\|\s*\*\*简体中文\*\*\s*$")
 
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+MD_REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(<[^>\n]+>|[^\s]+)")
 HTML_LINK_RE = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""")
 GO_CORRAL_LITERAL_RE = re.compile(r'"(CORRAL_[A-Z0-9_]+)"')
 DOC_CORRAL_VAR_RE = re.compile(r"\b(CORRAL_[A-Z0-9_]+)\b(\*)?")
@@ -235,6 +236,9 @@ def check_relative_links(path: Path, root: Path) -> list[str]:
         targets: list[str] = []
         for m in MD_LINK_RE.finditer(line):
             targets.append(m.group(1))
+        m_ref = MD_REF_DEF_RE.match(line)
+        if m_ref:
+            targets.append(m_ref.group(1))
         for m in HTML_LINK_RE.finditer(line):
             targets.append(m.group(1))
 
@@ -427,13 +431,13 @@ def parse_changelog_versions(path: Path) -> list[dict[str, object]]:
             sections = current["sections"]
             assert isinstance(sections, list)
             sections.append([0, 0])
-        elif re.match(r"^[-*]\s+", raw_line):
+        elif re.match(r"^[-*+]\s+", raw_line):
             current["top_items"] = int(current["top_items"]) + 1
             sections = current["sections"]
             assert isinstance(sections, list)
             if sections:
                 sections[-1][0] += 1
-        elif re.match(r"^[ \t]+[-*]\s+", raw_line):
+        elif re.match(r"^[ \t]+[-*+]\s+", raw_line):
             current["nested_items"] = int(current["nested_items"]) + 1
             sections = current["sections"]
             assert isinstance(sections, list)

@@ -69,6 +69,15 @@ for (const tc of cases) {
   const cx40 = codexAsk(narrowCJK)
   assert.ok(cx40 && cx40.kind === 'run', 'codexAsk must parse 40-col wrapped Would you like to run header')
   assert.equal(cx40.question, 'Would you like to run the following command?')
+
+  // 22-col real Codex 0.177 fixture: 3-line wrapped header, CJK Reason, and mid-path hard wraps.
+  const narrow53 = readFileSync(join(parityDir, '../codex-narrow-53.txt'), 'utf8')
+  const narrow22 = readFileSync(join(parityDir, '../codex-narrow-22.txt'), 'utf8')
+  assert.equal(menuPromptSame(narrow53, narrow22, 'codex'), true, 'TS menuPromptSame must match 53-col and 22-col Codex approval screens')
+  assert.equal(menuPromptSame(narrow22, narrow53, 'codex'), true, 'TS menuPromptSame must be symmetric for 22-col and 53-col Codex screens')
+  const cx22 = codexAsk(narrow22)
+  assert.ok(cx22 && cx22.kind === 'run', 'codexAsk must parse 3-line wrapped header at 22 cols')
+  assert.equal(cx22.question, 'Would you like to run the following command?')
   const cxLong = codexAsk(veryLong40)
   assert.ok(cxLong && cxLong.kind === 'run' && cxLong.scrolled && cxLong.commandClipped, 'codexAsk must mark elided 40x40 very-long as scrolled + commandClipped')
   assert.equal(

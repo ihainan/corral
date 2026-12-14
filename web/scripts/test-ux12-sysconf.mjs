@@ -612,74 +612,286 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 }
 
 // ============================================================================
-// Review #9 (Round 3): Back discard resets same-subpage draft & does not duplicate history
+// Review #9 (Round 3 + Leftover Items 3 & 4): Leave guard + browser history rules
+// Back / Forward / go(delta) / Link / Close modal (Cancel & Discard) must leave
+// the exact same history stack & index as navigating with no guard.
 // ============================================================================
 {
   assert.ok(
     settingsSrc.includes('key={discardNonce}') && settingsSrc.includes('setDiscardNonce((n) => n + 1)'),
     'Settings remounts SettingsCategoryContent via discardNonce on discard confirm so same-subpage drafts reset',
   )
+  assert.ok(
+    settingsSrc.includes("const sourcePath = from.split(/[?#]/)[0]") &&
+      settingsSrc.includes("const fromAdminSettings = modal && sourcePath === '/admin/settings'"),
+    'Settings nav guard uses router-supplied `from` URL (not mutated location.pathname) to detect leaving /admin/settings',
+  )
+  assert.ok(
+    appSrc.includes('!isPendingHistoryNavigation()'),
+    'app.tsx SettingsDialog onClose does not overwrite /admin/settings with / while a guarded history navigation is in flight',
+  )
 
-  // Real history stack simulation for router.ts popstate discard -> history.back()
-  const stack = ['/']
-  let idx = 0
   const savedHistory = { ...globalThis.history }
-  const setFromEntry = (u) => applyStubUrl(u)
-  globalThis.history = {
-    get state() {
-      return curState
-    },
-    pushState(s, _t, url) {
-      curState = s
-      stack.splice(idx + 1)
-      stack.push(String(url))
-      idx = stack.length - 1
-      setFromEntry(url)
-    },
-    replaceState(s, _t, url) {
-      curState = s
-      stack[idx] = String(url)
-      setFromEntry(url)
-    },
-    back() {
-      if (idx > 0) {
-        idx -= 1
-        setFromEntry(stack[idx])
+  function createMockBrowserHistory(initialUrl = '/', asyncGo = false) {
+    const entries = [{ url: initialUrl, state: null }]
+    let idx = 0
+    const pendingTasks = []
+    const syncLoc = () => {
+      curState = entries[idx].state
+      applyStubUrl(entries[idx].url)
+    }
+    const flushOne = () => {
+      const fn = pendingTasks.shift()
+      if (fn) fn()
+    }
+    const flush = () => {
+      while (pendingTasks.length > 0) flushOne()
+    }
+    const go = (delta) => {
+      const next = idx + delta
+      if (next < 0 || next >= entries.length) return
+      const run = () => {
+        idx = next
+        syncLoc()
         for (const fn of popListeners) fn()
       }
-    },
+      if (asyncGo) pendingTasks.push(run)
+      else run()
+    }
+    const hist = {
+      get state() {
+        return entries[idx].state
+      },
+      get length() {
+        return entries.length
+      },
+      pushState(s, _t, url) {
+        const nextUrl = url === '' || url == null ? entries[idx].url : String(url)
+        entries.splice(idx + 1)
+        entries.push({ url: nextUrl, state: s })
+        idx = entries.length - 1
+        syncLoc()
+      },
+      replaceState(s, _t, url) {
+        const nextUrl = url === '' || url == null ? entries[idx].url : String(url)
+        entries[idx] = { url: nextUrl, state: s }
+        syncLoc()
+      },
+      go,
+      back() {
+        go(-1)
+      },
+      forward() {
+        go(1)
+      },
+      // Simulate native location.hash = '#...' pushing an unstamped entry (state = null)
+      nativeHashPush(hash) {
+        const base = entries[idx].url.split('#')[0]
+        entries.splice(idx + 1)
+        entries.push({ url: base + hash, state: null })
+        idx = entries.length - 1
+        syncLoc()
+        for (const fn of popListeners) fn()
+      },
+      urls: () => entries.map((e) => e.url),
+      index: () => idx,
+      flush,
+      flushOne,
+    }
+    syncLoc()
+    return hist
   }
+
   try {
-    setFromEntry('/')
-    router.navigate('/admin/settings#security')
-    router.navigate('/admin/settings#storage')
-    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'])
-    assert.equal(idx, 2)
+    // --- Mode A: Synchronous history.go (Back, Forward, go(±2), Link, Cancel & Discard) ---
+    {
+      const hist = createMockBrowserHistory('/', false)
+      globalThis.history = hist
+      router.navigate('/admin/settings#security')
+      router.navigate('/admin/settings#storage')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      assert.equal(hist.index(), 2)
 
-    let pendingProceed = null
-    const off = router.registerNavGuard((_to, proceed) => {
-      pendingProceed = proceed
-      return true
-    })
+      let pendingProceed = null
+      let lastFrom = ''
+      let lastTo = ''
+      const off = router.registerNavGuard((to, proceed, from) => {
+        lastTo = to
+        lastFrom = from
+        pendingProceed = proceed
+        return true
+      })
 
-    // User presses Back while dirty -> blocked & restored to index 2 (#storage)
-    globalThis.history.back()
-    assert.equal(curPath + curHash, '/admin/settings#storage')
-    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'])
-    assert.equal(idx, 2)
-    assert.equal(typeof pendingProceed, 'function')
+      // 1) Back with draft -> Cancel (Keep editing): stack & index unchanged
+      globalThis.history.back()
+      assert.equal(lastFrom, '/admin/settings#storage', 'Back guard sees source URL #storage')
+      assert.equal(lastTo, '/admin/settings#security', 'Back guard sees target URL #security')
+      assert.equal(curPath + curHash, '/admin/settings#storage')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      assert.equal(hist.index(), 2)
+      pendingProceed = null // user clicked Cancel
 
-    // User confirms discard -> router pops temporary entry via history.back(), landing at index 1 (#security)
-    off()
-    pendingProceed()
-    assert.equal(curPath + curHash, '/admin/settings#security', 'confirmed Back lands on #security')
-    assert.deepEqual(stack, ['/', '/admin/settings#security', '/admin/settings#storage'], 'history stack has no duplicate #security entry')
-    assert.equal(idx, 1, 'history index is at #security')
+      // 2) Back with draft -> Discard: lands on #security, forward entry #storage preserved
+      globalThis.history.back()
+      assert.equal(typeof pendingProceed, 'function')
+      off()
+      pendingProceed()
+      assert.equal(curPath + curHash, '/admin/settings#security', 'confirmed Back lands on #security')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'], 'no duplicate #security')
+      assert.equal(hist.index(), 1)
 
-    // Next Back goes straight to '/' (index 0)
-    globalThis.history.back()
-    assert.equal(curPath + curHash, '/', 'second Back goes straight to /')
-    assert.equal(idx, 0)
+      // 3) Item 3: Forward with draft from #security -> #storage -> Cancel, then Discard
+      let fwdProceed = null
+      const offFwd = router.registerNavGuard((to, proceed, from) => {
+        lastTo = to
+        lastFrom = from
+        fwdProceed = proceed
+        return true
+      })
+      // Cancel on Forward: stays on #security, forward #storage intact, back / intact
+      globalThis.history.forward()
+      assert.equal(lastFrom, '/admin/settings#security', 'Forward guard sees source #security')
+      assert.equal(lastTo, '/admin/settings#storage', 'Forward guard sees target #storage')
+      assert.equal(curPath + curHash, '/admin/settings#security')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      assert.equal(hist.index(), 1)
+      fwdProceed = null
+
+      // Discard on Forward: lands on #storage (index 2), pressing Forward again is a NO-OP (does NOT return to #security!)
+      globalThis.history.forward()
+      offFwd()
+      fwdProceed()
+      assert.equal(curPath + curHash, '/admin/settings#storage', 'confirmed Forward lands on #storage')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'], 'no extra entry left after #storage')
+      assert.equal(hist.index(), 2)
+      globalThis.history.forward()
+      assert.equal(curPath + curHash, '/admin/settings#storage', 'Forward again stays on #storage (does not bounce back to #security)')
+      assert.equal(hist.index(), 2)
+
+      // 4) Multi-step history.go(-2) with draft -> Cancel & Discard
+      let goProceed = null
+      const offGo = router.registerNavGuard((to, proceed, from) => {
+        lastFrom = from
+        lastTo = to
+        goProceed = proceed
+        return true
+      })
+      globalThis.history.go(-2)
+      assert.equal(lastFrom, '/admin/settings#storage')
+      assert.equal(lastTo, '/')
+      assert.equal(hist.index(), 2)
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      offGo()
+      goProceed()
+      assert.equal(curPath + curHash, '/')
+      assert.equal(hist.index(), 0)
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      // Subsequent Forward goes straight to #security, then #storage
+      globalThis.history.forward()
+      assert.equal(curPath + curHash, '/admin/settings#security')
+      globalThis.history.forward()
+      assert.equal(curPath + curHash, '/admin/settings#storage')
+
+      // 5) Link click (navigate) with draft -> Cancel keeps stack, Discard pushes once
+      let linkProceed = null
+      const offLink = router.registerNavGuard((to, proceed, from) => {
+        lastFrom = from
+        lastTo = to
+        linkProceed = proceed
+        return true
+      })
+      router.navigate('/admin/users')
+      assert.equal(lastFrom, '/admin/settings#storage')
+      assert.equal(lastTo, '/admin/users')
+      assert.equal(curPath + curHash, '/admin/settings#storage', 'blocked link does not mutate URL')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage'])
+      assert.equal(hist.index(), 2)
+      offLink()
+      linkProceed()
+      assert.equal(curPath + curHash, '/admin/users', 'confirmed link lands on /admin/users')
+      assert.deepEqual(hist.urls(), ['/', '/admin/settings#security', '/admin/settings#storage', '/admin/users'])
+      assert.equal(hist.index(), 3)
+      globalThis.history.back()
+      assert.equal(curPath + curHash, '/admin/settings#storage')
+
+      // 6) Native hash push (location.hash = '#features') with draft -> Cancel & Discard
+      let hashProceed = null
+      const offHash = router.registerNavGuard((to, proceed, from) => {
+        lastFrom = from
+        lastTo = to
+        hashProceed = proceed
+        return true
+      })
+      hist.nativeHashPush('#features')
+      assert.equal(lastFrom, '/admin/settings#storage')
+      assert.equal(lastTo, '/admin/settings#features')
+      assert.equal(curPath + curHash, '/admin/settings#storage', 'blocked native hash push reverts to #storage')
+      offHash()
+      hashProceed()
+      assert.equal(curPath + curHash, '/admin/settings#features', 'confirmed native hash push lands on #features')
+      globalThis.history.back()
+      assert.equal(curPath + curHash, '/admin/settings#storage')
+
+      // 7) pushHistoryState / replaceHistoryState keep history index in sync for Back/Forward
+      router.pushHistoryState({ corralSub: true }, '')
+      assert.equal(hist.index(), 3)
+      globalThis.history.back()
+      assert.equal(hist.index(), 2)
+      assert.equal(curPath + curHash, '/admin/settings#storage')
+    }
+
+    // --- Mode B: Asynchronous history.go (Item 4: leaving /admin/settings via Back) ---
+    {
+      const hist = createMockBrowserHistory('/hosts', true)
+      globalThis.history = hist
+      router.navigate('/admin/settings#storage')
+      assert.deepEqual(hist.urls(), ['/hosts', '/admin/settings#storage'])
+      assert.equal(hist.index(), 1)
+
+      let modalOpen = true
+      let sawFromAdminSettings = false
+      let pendingProceed = null
+      const off = router.registerNavGuard((to, proceed, from) => {
+        const sourcePath = from.split(/[?#]/)[0]
+        sawFromAdminSettings = sourcePath === '/admin/settings'
+        pendingProceed = () => {
+          // Even if a caller erroneously tried onClose while history navigation is pending,
+          // isPendingHistoryNavigation() blocks overwriting /admin/settings with /.
+          proceed()
+          if (location.pathname === '/admin/settings' && !router.isPendingHistoryNavigation()) {
+            router.navigate('/', true)
+          }
+        }
+        return true
+      })
+      const unsub = router.onNavigate(() => {
+        if (location.pathname !== '/admin/settings') modalOpen = false
+      })
+
+      // User presses Back from /admin/settings#storage -> /hosts (async!)
+      globalThis.history.back()
+      hist.flushOne() // delivers initial Back popstate (blocked -> schedules async revert)
+      assert.equal(sawFromAdminSettings, true, 'Item 4: guard receives from="/admin/settings#storage" even though location is already /hosts')
+      assert.equal(router.isPendingHistoryNavigation(), true, 'pendingRevert is active while async revert is in flight')
+
+      // Even if Discard is clicked BEFORE async revert settles, router queues proceed cleanly!
+      off()
+      pendingProceed()
+      assert.equal(router.isPendingHistoryNavigation(), true)
+      hist.flush() // completes revert -> triggers proceed -> completes Back to /hosts
+      unsub()
+
+      assert.equal(curPath + curHash, '/hosts', 'Item 4: confirmed Back lands on /hosts')
+      assert.equal(modalOpen, false, 'Item 4: modal closes once path leaves /admin/settings')
+      assert.deepEqual(hist.urls(), ['/hosts', '/admin/settings#storage'], 'Item 4: /admin/settings#storage entry is NOT overwritten with /')
+      assert.equal(hist.index(), 0)
+
+      // Pressing Forward must reopen /admin/settings#storage, NOT /!
+      globalThis.history.forward()
+      hist.flush()
+      assert.equal(curPath + curHash, '/admin/settings#storage', 'Item 4: Forward after leaving /admin/settings returns to /admin/settings#storage')
+      assert.equal(hist.index(), 1)
+    }
   } finally {
     globalThis.history = savedHistory
   }

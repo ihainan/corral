@@ -14,7 +14,7 @@ import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUn
 import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
 import { getLang, hasKey, t, type I18nKey } from '../i18n'
-import { navigate, onNavigate } from '../router'
+import { navigate, onNavigate, pushHistoryState, replaceHistoryState } from '../router'
 import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -657,8 +657,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     if (!stack || screen !== 'chat' || fromList()) return
     const at = location.pathname + location.search
-    history.replaceState(null, '', '/agents')
-    history.pushState(FROM_LIST, '', at)
+    replaceHistoryState(null, '/agents')
+    pushHistoryState(FROM_LIST, at)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

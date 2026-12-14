@@ -725,6 +725,68 @@ func menuPromptSubjectSlice(lines []string, top int) []string {
 	return menuPromptSubjectSliceFor(lines, top, false)
 }
 
+// matchWrappedHeader checks whether 1..maxLines consecutive non-blank,
+// non-boundary lines starting at lines[start] (below end) join into a prompt
+// header matching re. In Codex mode, accumulation also stops at Codex body
+// field cues ("$ ", "Environment:", "Reason:", ...) so a header cannot swallow
+// body lines.
+func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex bool) bool {
+	const maxLines = 6
+	var acc string
+	used := 0
+	for k := start; k < end && used < maxLines; k++ {
+		l := lines[k]
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+			break
+		}
+		if k > start {
+			indented := strings.HasPrefix(l, "  ") || strings.HasPrefix(l, "\t")
+			if !indented && IsSolidRuleLine(l) {
+				break
+			}
+			if codex && isCodexTurnBoundary(l) {
+				break
+			}
+			if !codex && isMenuTurnBoundary(l) {
+				break
+			}
+		}
+		clean := strings.TrimSpace(stripBoxBorders(l))
+		if clean == "" {
+			break
+		}
+		if k > start && codex && codexBodyFieldRe.MatchString(clean) {
+			break
+		}
+		if used == 0 {
+			acc = clean
+		} else {
+			acc += " " + clean
+		}
+		used++
+		if re.MatchString(acc) {
+			return true
+		}
+	}
+	return false
+}
+
+func lineLeadSpaces(l string) int {
+	unboxed := stripBoxBorders(l)
+	n := 0
+	for _, r := range unboxed {
+		if r == ' ' {
+			n++
+		} else if r == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
 func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 	if top <= 0 || len(lines) == 0 {
 		return nil
@@ -768,22 +830,14 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 				continue
 			}
 			seenContent = true
-			clean := strings.TrimSpace(stripBoxBorders(l))
-			if menuCodexPlanHeaderRe.MatchString(clean) {
+			if matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, true) {
 				// Codex plan cards render the proposed plan body ABOVE
 				// "Implement this plan?" — keep the full prefix so any change to
 				// the plan body is detected before confirming.
 				return lines[:top]
 			}
-			if codexKnownHeaderRe.MatchString(clean) {
+			if matchWrappedHeader(lines, i, top, codexKnownHeaderRe, true) {
 				topHeader = i
-				continue
-			}
-			if i+1 < top {
-				nextClean := strings.TrimSpace(stripBoxBorders(lines[i+1]))
-				if nextClean != "" && codexKnownHeaderRe.MatchString(clean+" "+nextClean) {
-					topHeader = i
-				}
 			}
 		}
 		if topHeader >= 0 {
@@ -846,23 +900,17 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			bound = i
 			break
 		}
-		leadSpaces := 0
-		for _, r := range unboxed {
-			if r == ' ' {
-				leadSpaces++
-			} else if r == '\t' {
-				leadSpaces += 2
-			} else {
-				break
-			}
-		}
-		if leadSpaces <= 1 && menuCodexPlanHeaderRe.MatchString(clean) {
+		leadSpaces := lineLeadSpaces(l)
+		if leadSpaces <= 1 && matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, false) {
 			// Codex plan cards render the proposed plan body ABOVE
 			// "Implement this plan?" — keep the full prefix so any change to
 			// the plan body is detected before confirming.
 			return lines[:top]
 		}
-		if leadSpaces <= 1 && menuPromptHeaderRe.MatchString(clean) {
+		if leadSpaces <= 1 && matchWrappedHeader(lines, i, top, menuPromptHeaderRe, false) {
+			if i > 0 && lineLeadSpaces(lines[i-1]) <= 1 && matchWrappedHeader(lines, i-1, top, menuPromptHeaderRe, false) {
+				continue
+			}
 			bound = i
 			break
 		}

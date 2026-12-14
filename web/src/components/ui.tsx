@@ -7,7 +7,8 @@ import { isPlainPrimaryClick } from '../linkPolicy'
 import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
 
-export const isCoarse = () => window.matchMedia('(pointer: coarse)').matches
+export const isCoarse = () =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
 
 // Whether a media query matches, kept up to date (a window resized, a tablet turned).
 export function useMedia(query: string): boolean {
@@ -66,7 +67,7 @@ export function restoreFocus(
   // Give focus back only if it was ours to give: a layer that closes
   // underneath another must not pull focus out of the one on top.
   const a = document.activeElement
-  if (a && a !== document.body && !root?.contains(a)) return
+  if (a && a !== document.body && a !== document.documentElement && !root?.contains(a)) return
   if (isCoarse() && !lastWasKey && isTextEntry(prev)) {
     if (a && a !== document.body) (a as HTMLElement).blur()
     return
@@ -1219,6 +1220,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const nextId = useRef(1)
   const toastsRef = useRef<HTMLDivElement | null>(null)
   const prevVisibleIdsRef = useRef<number[]>([])
+  const renderedVisibleIdsRef = useRef<number[]>([])
+  const prevRenderedVisibleIdsRef = useRef<number[]>([])
+  const prevFocusBeforeToastRef = useRef<HTMLElement | null>(null)
+  const focusedControlRoleRef = useRef<'close' | 'action' | 'link' | null>(null)
   const itemHeightsRef = useRef<Map<number, { h: number; wKey: string }>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
@@ -1242,6 +1247,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     shownIdsRef.current.clear()
     itemHeightsRef.current.clear()
     prevVisibleIdsRef.current = []
+    renderedVisibleIdsRef.current = []
+    prevRenderedVisibleIdsRef.current = []
+    prevFocusBeforeToastRef.current = null
+    focusedControlRoleRef.current = null
     settledVisibleIdsRef.current = null
     setHovered(false)
     setFocused(false)
@@ -1317,7 +1326,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           appendToastItem(
             xs,
             { id, text, error, action, link: opts?.link, sticky, durationMs, onShown: opts?.onShown },
-            new Set(prevVisibleIdsRef.current),
+            new Set([...prevVisibleIdsRef.current, ...renderedVisibleIdsRef.current]),
           ),
         )
       },
@@ -1341,7 +1350,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 durationMs,
                 onShown: n.onShown,
               },
-              new Set(prevVisibleIdsRef.current),
+              new Set([...prevVisibleIdsRef.current, ...renderedVisibleIdsRef.current]),
             ),
           )
           return Object.assign(() => drop(id), {
@@ -1655,9 +1664,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   // Keep prevVisibleIdsRef aligned with the unclamped queue slots so temporary
   // height clamping (including promoting a shorter waiting item while leading
-  // tall items do not fit) never evicts earlier items once room returns.
+  // tall items do not fit) never evicts earlier items once room returns, while
+  // renderedVisibleIdsRef protects every currently displayed toast (including
+  // promoted waiting items) from ephemeral queue-cap eviction.
   useLayoutEffect(() => {
     prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
+    renderedVisibleIdsRef.current = visible.map((x) => x.id)
     const root = toastsRef.current
     if (!root || typeof root.querySelectorAll !== 'function') {
       settledVisibleIdsRef.current = awaitingAnchor ? null : visibleIdsKey
@@ -1698,15 +1710,94 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     if (changed || needsReclip) setHeightTick((n) => n + 1)
   }, [items, allItemIdsKey, probeIdsKey, baseCandidateIdsKey, visibleIdsKey, availableH, awaitingAnchor, heightTick, focusedToastId, layoutWKey])
 
-  // Clear focused flag if the focused toast was dismissed/unmounted.
-  useEffect(() => {
+  // Recover keyboard focus if the focused toast was dismissed, collapsed, or
+  // unmounted (e.g. a promoted waiting toast displaced when window height returns):
+  // move focus to the same button type on the next still-visible toast, or else
+  // back to a sensible place before the toast region rather than dropping to body.
+  useLayoutEffect(() => {
+    const prevOrder = prevRenderedVisibleIdsRef.current
+    const nextOrder = visible.map((x) => x.id)
+    prevRenderedVisibleIdsRef.current = nextOrder
     if (!focused || typeof document === 'undefined') return
     const root = toastsRef.current
-    if (!root || !root.contains(document.activeElement)) {
+    if (!root || typeof root.contains !== 'function') return
+    const active = document.activeElement
+    if (active && root.contains(active)) return
+    const lostToBody =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !(active as HTMLElement).isConnected
+    if (!lostToBody) {
       setFocused(false)
       setFocusedToastId(null)
+      focusedControlRoleRef.current = null
+      prevFocusBeforeToastRef.current = null
+      return
     }
-  }, [focused, visibleIdsKey])
+    if (root && nextOrder.length > 0 && typeof root.querySelector === 'function') {
+      const oldIdx = focusedToastId != null ? prevOrder.indexOf(focusedToastId) : -1
+      const nextSet = new Set(nextOrder)
+      const candidateIds: number[] = []
+      if (oldIdx >= 0) {
+        for (let i = oldIdx + 1; i < prevOrder.length; i++) {
+          if (nextSet.has(prevOrder[i])) candidateIds.push(prevOrder[i])
+        }
+        for (let i = oldIdx - 1; i >= 0; i--) {
+          if (nextSet.has(prevOrder[i])) candidateIds.push(prevOrder[i])
+        }
+      }
+      for (const id of nextOrder) {
+        if (!candidateIds.includes(id)) candidateIds.push(id)
+      }
+      const roleSel =
+        focusedControlRoleRef.current === 'close'
+          ? '.toast-close'
+          : focusedControlRoleRef.current === 'action'
+            ? '.toast-action'
+            : focusedControlRoleRef.current === 'link'
+              ? '.toast-link'
+              : null
+      let movedToId: number | null = null
+      const tryFocusInCard = (sel: string): boolean => {
+        for (const id of candidateIds) {
+          const card = root.querySelector<HTMLElement>(`:scope > .toast[data-toast-id="${id}"]`)
+          const ctrl = card?.querySelector<HTMLElement>(sel) ?? null
+          if (ctrl && isFocusableVisible(ctrl)) {
+            ctrl.focus({ preventScroll: true })
+            if (document.activeElement === ctrl) {
+              movedToId = id
+              return true
+            }
+          }
+        }
+        return false
+      }
+      const moved =
+        (roleSel ? tryFocusInCard(roleSel) : false) ||
+        tryFocusInCard('.toast-close, .toast-action, .toast-link, button:not(:disabled), a[href]')
+      if (moved && movedToId !== null) {
+        setFocusedToastId(movedToId)
+        return
+      }
+    }
+    const prevBefore = prevFocusBeforeToastRef.current
+    setFocused(false)
+    setFocusedToastId(null)
+    focusedControlRoleRef.current = null
+    prevFocusBeforeToastRef.current = null
+    restoreFocus(prevBefore, root, () => {
+      if (typeof document.querySelectorAll !== 'function') return null
+      const candidates = document.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      )
+      for (const el of candidates) {
+        if (root && root.contains(el)) continue
+        if (isFocusableVisible(el)) return el
+      }
+      return null
+    })
+  }, [focused, focusedToastId, visibleIdsKey])
 
   // Start lifetime timers only when an item is actually rendered visible in a
   // foreground tab after clipping, fire onShown once on first settled foreground
@@ -1878,15 +1969,33 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         onFocus={(e) => {
+          const root = toastsRef.current
+          const rel = (e?.relatedTarget as HTMLElement | null) ?? null
+          if (
+            rel &&
+            rel !== document.body &&
+            rel !== document.documentElement &&
+            rel.isConnected &&
+            !root?.contains?.(rel)
+          ) {
+            prevFocusBeforeToastRef.current = rel
+          }
           setFocused(true)
-          const toastEl = (e?.target as HTMLElement | null)?.closest?.<HTMLElement>('.toast[data-toast-id]')
+          const target = e?.target as HTMLElement | null
+          const toastEl = target?.closest?.<HTMLElement>('.toast[data-toast-id]')
           const id = toastEl ? Number(toastEl.dataset.toastId) : null
           setFocusedToastId(id && id > 0 ? id : null)
+          if (target?.closest?.('.toast-close')) focusedControlRoleRef.current = 'close'
+          else if (target?.closest?.('.toast-action')) focusedControlRoleRef.current = 'action'
+          else if (target?.closest?.('.toast-link')) focusedControlRoleRef.current = 'link'
+          else focusedControlRoleRef.current = null
         }}
         onBlur={(e) => {
           if (!e.currentTarget?.contains?.(e.relatedTarget as Node | null)) {
             setFocused(false)
             setFocusedToastId(null)
+            focusedControlRoleRef.current = null
+            prevFocusBeforeToastRef.current = null
           }
         }}
       >

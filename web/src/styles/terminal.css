@@ -3792,7 +3792,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-picker-title { padding: 4px 4px 8px 10px; font-weight: 600; font-size: var(--fs-h3); line-height: var(--lh-h3); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* The list over the conversation, with a keyboard to hand: a quick switcher, as the palette (11-23). Its search the
    head, the order and "new" as the side list's icons beside it, the side list's rows, its keys at the foot. */
-@media (min-width: 641px) { .convo-picker.is-keyed { top: 44px; width: min(420px, calc(100% - 24px)); max-height: min(72%, 600px); padding: 0; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08); } } /* (narrower: the sheet from the bottom, as on a phone — review of 11-23) */
+@media (min-width: 641px) { .convo-picker.is-keyed { top: 44px; width: min(420px, calc(100% - 24px)); max-height: min(max(200px, 72%), calc(100% - 52px), 600px); padding: 0; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08); } } /* (narrower: the sheet from the bottom, as on a phone — review of 11-23) */
 .convo-picker.is-keyed > .list-toolbar { height: 48px; box-sizing: border-box; margin: 0; padding: 0 8px 0 16px; gap: 4px; border-bottom: 1px solid var(--term-line); }
 .convo-picker.is-keyed .list-search,
 .convo-picker.is-keyed .list-search:focus-within { flex: 1; height: 100%; padding: 0; gap: 10px; border: 0; border-radius: 0; background: none; }
@@ -4853,7 +4853,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-overlay-panel {
   position: absolute; z-index: 13; top: 8px; left: 16px; right: 16px;
-  width: min(680px, calc(100% - 32px)); max-height: min(72%, calc(100% - 20px), 520px);
+  width: min(680px, calc(100% - 32px)); max-height: min(max(220px, 72%), calc(100% - 16px), 520px);
   margin-inline: auto; box-sizing: border-box;
   display: flex; flex-direction: column; overflow: hidden;
   border: 1px solid var(--term-panel-border); border-radius: var(--r-lg);
@@ -4862,7 +4862,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 @media (min-width: 641px) {
   .convo-overlay-panel.convo-search:not(.convo-turns) {
-    max-height: min(45%, calc(100% - 20px), 340px);
+    max-height: min(max(220px, 45%), calc(100% - 16px), 340px);
   }
 }
 .convo-overlay-panel:focus { outline: none; }
@@ -4907,6 +4907,23 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   padding: 6px 16px 10px; border-top: 1px solid var(--term-line);
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); box-sizing: border-box;
+}
+@media (min-width: 641px) and (max-height: 420px) {
+  .convo-overlay-panel {
+    top: 4px;
+    max-height: calc(100% - 8px);
+  }
+  .convo-overlay-panel.convo-search:not(.convo-turns) {
+    max-height: min(max(220px, 60%), calc(100% - 8px), 340px);
+  }
+  .convo-overlay-head { padding: 4px 8px 4px 12px; }
+  .convo-overlay-close { width: 28px; height: 28px; }
+  .convo-search-bar { padding: 6px 12px; }
+  .convo-search-input { height: 28px; }
+  .convo-search-nav { width: 28px; height: 28px; }
+  .convo-search-hits { padding: 0 6px 6px; }
+  .convo-search-hit { padding: 4px 8px; }
+  .convo-search-foot { padding: 4px 12px 6px; }
 }
 @media (pointer: coarse), (any-pointer: coarse) {
   .convo-search-hit { padding: 10px 8px; }
