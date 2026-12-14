@@ -209,8 +209,8 @@ func TestReview3_CrossHostOpaqueInstanceIDsDistinct(t *testing.T) {
 	}
 }
 
-// Review #4: after gateway restart, launchSeq is restored from SQLite so a new
-// agent on the same pane gets launchSeq=2 and its exit_code=7 is NOT swallowed by old exit_code=0.
+// Review #4: after gateway restart, a new agent session/process on the same pane
+// gets a distinct process-based instance ID so its exit_code=7 is NOT swallowed by old exit_code=0.
 func TestReview4_RestartRestoresLaunchSeq(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 	me := h.admin()

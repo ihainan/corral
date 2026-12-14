@@ -610,13 +610,6 @@ func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExit
 	return al
 }
 
-// takeSentDone resets the consecutive completion counter for tag and pops the
-// last delivered completion alert (if any) so the caller can retract it on
-// other devices via a quiet "handled" replacement.
-func (a *waitAlerts) takeSentDone(tag string) *waitAlert {
-	return a.takeSentDoneForInstance(tag, "", false)
-}
-
 // endIfMatch ends and returns the active sent waitAlert on tag ONLY when it
 // belongs to sessionID and BOTH sides carry a matching non-empty instanceID.
 // Missing instanceID on either side is always treated as a non-match so a
