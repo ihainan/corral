@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, type MutableRefObject, type ReactNode } from 'react'
 import { X } from 'lucide-react'
+import { useMedia } from '../components/ui'
 import { t } from '../i18n'
 
 const FOCUSABLE =
@@ -40,6 +41,7 @@ export function ConvoOverlayPanel({
   children: ReactNode
 }) {
   const titleId = useId()
+  const isSheet = useMedia('(max-width: 640px)')
   const boxRef = useRef<HTMLDivElement | null>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
   const closeRef = useRef(onClose)
@@ -158,6 +160,7 @@ export function ConvoOverlayPanel({
       <div
         ref={setRef}
         className={'convo-overlay-panel' + (className ? ' ' + className : '')}
+        data-placement={isSheet ? 'bottom' : 'top'}
         role="dialog"
         aria-modal="true"
         aria-labelledby={ariaLabel ? undefined : titleId}
