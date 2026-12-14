@@ -12,6 +12,17 @@ import { build as viteBuild } from 'vite'
 import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
+
+// Chromium's helper processes can still be writing to the profile for a moment after
+// the browser process is killed (ENOTEMPTY on a busy build server). A leftover temp
+// profile must not fail a run whose checks passed.
+function removeChromeProfile(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (err) {
+    console.warn(`warning: could not remove Chromium profile ${dir}: ${err.code || err.message}`)
+  }
+}
 const webDir = resolve(here, '..')
 const cliArgs = process.argv.slice(2)
 const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? ''
@@ -1819,7 +1830,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     ])
   } catch (err) {
     rmSync(buildOutDir, { recursive: true, force: true })
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    removeChromeProfile(chromeUserDataDir)
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     throw err
   } finally {
@@ -5679,7 +5690,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await exitDone
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     await new Promise((resolveClose) => appServer.close(() => resolveClose()))
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    removeChromeProfile(chromeUserDataDir)
     rmSync(buildOutDir, { recursive: true, force: true })
   }
 }
