@@ -702,14 +702,14 @@ func TestExitedAgentsConfig(t *testing.T) {
 		t.Fatal("CORRAL_EXITED_AGENTS must default to off (false)")
 	}
 
-	for _, truthy := range []string{"on", "true", "1", "ON", ""} {
+	for _, truthy := range []string{"on", "true", "1", "ON"} {
 		t.Setenv("CORRAL_EXITED_AGENTS", truthy)
 		c, err = Load()
 		if err != nil || !c.ExitedAgents {
 			t.Fatalf("CORRAL_EXITED_AGENTS=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ExitedAgents, err)
 		}
 	}
-	for _, falsy := range []string{"off", "false", "0", "OFF"} {
+	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
 		t.Setenv("CORRAL_EXITED_AGENTS", falsy)
 		c, err = Load()
 		if err != nil || c.ExitedAgents {

@@ -354,7 +354,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		tr.exitedAgentsEnabled = true
 		now := time.Date(2026, 12, 15, 11, 10, 0, 0, time.UTC)
 		pane := tmuxPaneRecord{ServerPID: "888", ServerStart: "1700000000", SocketPath: "/tmp/s", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%0", PanePID: 500, PaneTTY: "/dev/pts/1", CurrentCmd: "codex"}
-		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo", procStatus: "busy"}
+		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo", wrote: now.UnixMilli()}
 		tr.applyScanFull("dev", "$0", "888", "/tmp/s", []tmuxPaneRecord{pane}, map[string]*convoProc{tmuxPaneMatchKey("888", "%0"): &proc}, nil, now.UnixMilli(), now, nil, nil, nil, nil)
 		tr.panes["%0"].exitTok = "cdown000000000000"
 		instID := tr.panes["%0"].instanceID
