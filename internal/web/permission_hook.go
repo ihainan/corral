@@ -2516,7 +2516,9 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 		}
 		s.codexPerms.onHostDisconnected(ref.UserID, ref.HostID)
 		s.ocBridgeNudge.forgetHost(ref.UserID, ref.HostID)
-		s.waitAlerts.endPermHost(ref.UserID, ref.HostID)
+		for _, al := range s.waitAlerts.endPermHost(ref.UserID, ref.HostID) {
+			s.sendHandledReplacement(al, "")
+		}
 		affected, affectedOCSessions := s.permHooks.onHostDisconnected(ref.UserID, ref.HostID)
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
@@ -3082,13 +3084,17 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	ctxEn, ctxZh := subagentContextLine(parentEn, parentZh, progEn, progZh, hostName)
 
 	kind := alertApprove
-	if req.ToolName == "AskUserQuestion" {
+	if req.ToolName == "AskUserQuestion" ||
+		req.ToolName == proto.CodexToolQuestion ||
+		req.ToolName == proto.CodexToolElicitation ||
+		req.Kind == proto.PermissionKindForm {
 		kind = alertQuestion
 	}
+	isPlanConfirm := req.ToolName == "ExitPlanMode"
 	rawEn, rawZh := formatPermNotifySummary(req.ToolName, req.ToolInput)
 	tEn, tZh, bEn, bZh := alertText(kind, true, taskEn, taskZh, rawEn, rawZh, ctxEn, ctxZh)
 	titleDetailEn, titleDetailZh := "", ""
-	if kind == alertApprove {
+	if kind == alertApprove && !isPlanConfirm {
 		if _, primary, _ := convo.ClaudeToolInputDisplay(req.ToolName, req.ToolInput); primary != "" {
 			titleDetailEn, titleDetailZh = primary, primary
 		}
@@ -3098,13 +3104,29 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	tEn, tZh = formatWaitingAlertTitle(kind, true, taskEn, taskZh, titleDetailEn, titleDetailZh, tEn, tZh)
 
 	tag := subagentPermAlertTag(req.ID)
-	countTag := tag
 	targetURL := "/agents"
+	parentSessID := ""
+	approvalCountKey := ""
+	approvalCountN := 0
 	if parentSess != nil {
 		targetURL = agentAddress(parentSess.ID, parentPane)
-		countTag = s.paneAlertTag(parentSess, parentPane)
+		parentSessID = parentSess.ID
 	}
-	tEn, tZh = appendApprovalCountSuffix(tEn, tZh, s.waitAlerts.nextApprovalCount(countTag))
+	if kind == alertApprove && !isPlanConfirm {
+		// Scope consecutive count strictly per individual subagent (never
+		// mixing sibling subagents under the same parent pane).
+		baseTag := tag
+		if parentSess != nil {
+			baseTag = s.paneAlertTag(parentSess, parentPane)
+		}
+		if subID := strings.TrimSpace(req.AgentID); subID != "" {
+			approvalCountKey = baseTag + "\x00sub:" + subID
+		} else {
+			approvalCountKey = baseTag + "\x00req:" + req.ID
+		}
+		approvalCountN = s.waitAlerts.peekNextApprovalCount(approvalCountKey)
+		tEn, tZh = appendApprovalCountSuffix(tEn, tZh, approvalCountN)
+	}
 
 	who := alertWhoMeta{
 		taskEn:   taskEn,
@@ -3202,9 +3224,11 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		note.Answer = tok
 	}
 
-	s.waitAlerts.send(al, func() bool {
+	if s.waitAlerts.send(al, func() bool {
 		return sendFn(note)
-	})
+	}) && approvalCountKey != "" {
+		s.waitAlerts.commitApprovalCount(approvalCountKey, parentSessID, approvalCountN)
+	}
 }
 
 func (s *Server) answerSubagentPermFromPush(w http.ResponseWriter, r *http.Request, al *waitAlert, key string) {
@@ -3819,15 +3843,36 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if res != nil && res.ResolvedBy != "" {
 		resolvedBy = res.ResolvedBy
 	}
-	receiptChoice := choice
-	if receiptChoice == "" {
-		receiptChoice = decideParams.Behavior
-	}
+	isQuestionLike := lookup.req.ToolName == "AskUserQuestion" ||
+		lookup.req.ToolName == proto.CodexToolQuestion ||
+		lookup.req.ToolName == proto.CodexToolElicitation ||
+		lookup.req.Kind == proto.PermissionKindForm
+	receiptChoice := ""
 	receiptCmd := ""
-	if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
-		receiptCmd = primary
+	if isQuestionLike {
+		if decideParams.Behavior == proto.PermissionBehaviorDeny || decideParams.Behavior == proto.PermissionBehaviorCancel || decideParams.Behavior == proto.PermissionBehaviorReject {
+			receiptChoice = "Declined"
+		} else {
+			// Never store free-text user answers in receipts or audit logs.
+			receiptChoice = "Answered"
+		}
+	} else {
+		receiptChoice = choice
+		if receiptChoice == "" {
+			receiptChoice = decideParams.Behavior
+		}
+		if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
+			receiptCmd = primary
+		}
 	}
-	savedReceipt, recErr := s.recordApprovalReceipt(r.Context(), r, sess, store.ApprovalReceipt{
+	u := currentUser(r)
+	var actorID int64
+	actorUsername := ""
+	if u != nil {
+		actorID = u.ID
+		actorUsername = u.Username
+	}
+	savedReceipt, _, recErr := s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
 		Pane:         b.Pane,
 		AgentSession: lookup.req.SessionID,
 		InstanceID:   lookup.req.ID,

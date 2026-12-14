@@ -2,93 +2,208 @@ package store
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 )
 
-func TestApprovalReceiptsPersistenceAndMultiUserLookup(t *testing.T) {
+func TestApprovalReceiptsUniqueDedupeSessionIsolationPruneAndCascade(t *testing.T) {
 	ctx := context.Background()
-	s, err := OpenMemory()
+	st, err := Open(t.TempDir())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
-	r1, err := s.CreateApprovalReceipt(ctx, ApprovalReceipt{
-		SessionID:    "sess-alice",
-		HostID:       10,
-		ServerKey:    "dev-box:22|default",
-		Pane:         "w1:p1",
-		AgentSession: "claude-sid-1",
-		InstanceID:   "toolu_01",
-		ToolName:     "Bash",
-		Command:      "npm test",
-		ChoiceKey:    "1",
-		ChoiceLabel:  "Yes",
-		UserID:       1,
-		Username:     "alice",
-		CreatedAt:    1000,
+	admin, err := st.CreateUser(ctx, "admin", "Admin", "hash-admin", RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	alice, err := st.CreateUser(ctx, "alice", "Alice", "hash-alice", RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := st.CreateUser(ctx, "bob", "Bob", "hash-bob", RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	hostAlice, err := st.CreateHost(ctx, &Host{
+		OwnerID: alice.ID, Name: "dev-a", Address: "10.0.0.10", Port: 22, Username: "dev", Auth: AuthPassword,
 	})
 	if err != nil {
-		t.Fatalf("CreateApprovalReceipt: %v", err)
-	}
-	if r1.ID <= 0 {
-		t.Fatalf("expected positive ID, got %+v", r1)
+		t.Fatalf("CreateHost alice: %v", err)
 	}
 
-	// Duplicate instance_id on same server_key + pane returns existing receipt.
-	dup, err := s.CreateApprovalReceipt(ctx, ApprovalReceipt{
-		SessionID:   "sess-bob",
-		ServerKey:   "dev-box:22|default",
-		Pane:        "w1:p1",
-		InstanceID:  "toolu_01",
-		ChoiceLabel: "No",
-		UserID:      2,
-		Username:    "bob",
-		CreatedAt:   1500,
-	})
+	now := time.Now()
+	t1 := now.Add(-10 * time.Second).UnixMilli()
+	t2 := now.Add(-5 * time.Second).UnixMilli()
+
+	// 1. Atomic UNIQUE dedupe under concurrent calls for the same (session_id, pane, instance_id).
+	var wg sync.WaitGroup
+	insertedCount := 0
+	var mu sync.Mutex
+	var results []ApprovalReceipt
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			user := alice
+			choice := "Yes"
+			if idx%2 == 1 {
+				user = bob
+				choice = "No"
+			}
+			r, ins, err := st.CreateApprovalReceipt(ctx, ApprovalReceipt{
+				SessionID:    "sess-alice",
+				OwnerID:      alice.ID,
+				HostID:       hostAlice.ID,
+				Pane:         "w1:p1",
+				AgentSession: "claude-sid-1",
+				InstanceID:   "toolu_race",
+				ToolName:     "Bash",
+				Command:      "npm test",
+				ChoiceKey:    "1",
+				ChoiceLabel:  choice,
+				UserID:       user.ID,
+				Username:     user.Username,
+				CreatedAt:    t1,
+			})
+			if err != nil {
+				t.Errorf("CreateApprovalReceipt concurrent: %v", err)
+				return
+			}
+			mu.Lock()
+			if ins {
+				insertedCount++
+			}
+			results = append(results, r)
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	if insertedCount != 1 {
+		t.Fatalf("expected exactly 1 concurrent insert, got %d", insertedCount)
+	}
+	firstID := results[0].ID
+	for _, r := range results {
+		if r.ID != firstID || r.Username != results[0].Username || r.ChoiceLabel != results[0].ChoiceLabel {
+			t.Fatalf("concurrent receipts disagreed: want %+v, got %+v", results[0], r)
+		}
+	}
+
+	// 2. Strict session isolation: another session on the same pane/host does NOT see sess-alice's receipt.
+	bobList, err := st.ListApprovalReceipts(ctx, "sess-bob", "w1:p1", "claude-sid-1", 30)
 	if err != nil {
-		t.Fatalf("duplicate CreateApprovalReceipt: %v", err)
+		t.Fatalf("ListApprovalReceipts bob: %v", err)
 	}
-	if dup.ID != r1.ID || dup.Username != "alice" || dup.ChoiceLabel != "Yes" {
-		t.Fatalf("expected deduplicated receipt %+v, got %+v", r1, dup)
+	if len(bobList) != 0 {
+		t.Fatalf("expected 0 receipts for other session, got %+v", bobList)
 	}
 
-	// Second receipt on same pane, later timestamp.
-	r2, err := s.CreateApprovalReceipt(ctx, ApprovalReceipt{
+	// 3. Second distinct instance in same session lists chronologically.
+	_, ins2, err := st.CreateApprovalReceipt(ctx, ApprovalReceipt{
 		SessionID:    "sess-alice",
-		HostID:       10,
-		ServerKey:    "dev-box:22|default",
+		OwnerID:      alice.ID,
+		HostID:       hostAlice.ID,
 		Pane:         "w1:p1",
 		AgentSession: "claude-sid-1",
-		InstanceID:   "toolu_02",
-		ToolName:     "Bash",
-		Command:      "git status",
-		ChoiceKey:    "3",
+		InstanceID:   "toolu_2",
 		ChoiceLabel:  "No",
-		UserID:       2,
-		Username:     "bob",
-		CreatedAt:    2000,
+		UserID:       alice.ID,
+		Username:     "alice",
+		CreatedAt:    t2,
+	})
+	if err != nil || !ins2 {
+		t.Fatalf("second insert: ins=%v err=%v", ins2, err)
+	}
+	aliceList, err := st.ListApprovalReceipts(ctx, "sess-alice", "w1:p1", "claude-sid-1", 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts alice: %v", err)
+	}
+	if len(aliceList) != 2 || aliceList[0].InstanceID != "toolu_race" || aliceList[1].InstanceID != "toolu_2" {
+		t.Fatalf("unexpected chronological list: %+v", aliceList)
+	}
+
+	// 4. 14-day retention prune deletes only expired rows.
+	oldAt := now.Add(-15 * 24 * time.Hour).UnixMilli()
+	_, insOld, err := st.CreateApprovalReceipt(ctx, ApprovalReceipt{
+		SessionID:   "sess-old",
+		OwnerID:     alice.ID,
+		HostID:      hostAlice.ID,
+		Pane:        "w1:p1",
+		InstanceID:  "toolu_old",
+		ChoiceLabel: "Yes",
+		UserID:      alice.ID,
+		Username:    "alice",
+		CreatedAt:   oldAt,
+	})
+	if err != nil || !insOld {
+		t.Fatalf("old insert: ins=%v err=%v", insOld, err)
+	}
+	pruned, err := st.PruneApprovalReceipts(ctx, now, 14*24*time.Hour)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneApprovalReceipts = (%d, %v), want (1, nil)", pruned, err)
+	}
+	oldList, _ := st.ListApprovalReceipts(ctx, "sess-old", "w1:p1", "", 30)
+	if len(oldList) != 0 {
+		t.Fatalf("expired receipt survived prune: %+v", oldList)
+	}
+
+	// 5. Cascade delete on session close.
+	if err := st.DeleteApprovalReceiptsBySession(ctx, "sess-alice"); err != nil {
+		t.Fatalf("DeleteApprovalReceiptsBySession: %v", err)
+	}
+	afterSessDel, _ := st.ListApprovalReceipts(ctx, "sess-alice", "w1:p1", "", 30)
+	if len(afterSessDel) != 0 {
+		t.Fatalf("session receipts survived DeleteApprovalReceiptsBySession: %+v", afterSessDel)
+	}
+
+	// 6. Cascade delete on DeleteHost.
+	_, _, err = st.CreateApprovalReceipt(ctx, ApprovalReceipt{
+		SessionID:   "sess-host-del",
+		OwnerID:     alice.ID,
+		HostID:      hostAlice.ID,
+		Pane:        "w1:p1",
+		InstanceID:  "toolu_h",
+		ChoiceLabel: "Yes",
+		UserID:      alice.ID,
+		Username:    "alice",
+		CreatedAt:   t2,
 	})
 	if err != nil {
-		t.Fatalf("second CreateApprovalReceipt: %v", err)
+		t.Fatalf("insert host receipt: %v", err)
+	}
+	if err := st.DeleteHost(ctx, alice.ID, hostAlice.ID); err != nil {
+		t.Fatalf("DeleteHost: %v", err)
+	}
+	afterHostDel, _ := st.ListApprovalReceipts(ctx, "sess-host-del", "w1:p1", "", 30)
+	if len(afterHostDel) != 0 {
+		t.Fatalf("host receipts survived DeleteHost: %+v", afterHostDel)
 	}
 
-	// Bob opens a different Corral session attached to the same server_key + pane
-	// and sees both receipts in chronological order.
-	list, err := s.ListApprovalReceipts(ctx, "sess-bob", "dev-box:22|default", "w1:p1", "claude-sid-1", 20)
+	// 7. Cascade delete on DeleteUserGuarded.
+	_, _, err = st.CreateApprovalReceipt(ctx, ApprovalReceipt{
+		SessionID:   "sess-user-del",
+		OwnerID:     bob.ID,
+		HostID:      0,
+		Pane:        "w1:p1",
+		InstanceID:  "toolu_u",
+		ChoiceLabel: "Yes",
+		UserID:      bob.ID,
+		Username:    "bob",
+		CreatedAt:   t2,
+	})
 	if err != nil {
-		t.Fatalf("ListApprovalReceipts: %v", err)
+		t.Fatalf("insert user receipt: %v", err)
 	}
-	if len(list) != 2 || list[0].ID != r1.ID || list[1].ID != r2.ID {
-		t.Fatalf("unexpected receipts list: %+v", list)
+	if err := st.SetDisabled(ctx, bob.ID, true); err != nil {
+		t.Fatalf("SetDisabled bob: %v", err)
 	}
-
-	// Different pane is isolated.
-	other, err := s.ListApprovalReceipts(ctx, "sess-bob", "dev-box:22|default", "w1:p2", "claude-sid-1", 20)
-	if err != nil {
-		t.Fatalf("ListApprovalReceipts other pane: %v", err)
+	if _, err := st.DeleteUserGuarded(ctx, bob.ID, admin.ID); err != nil {
+		t.Fatalf("DeleteUserGuarded bob: %v", err)
 	}
-	if len(other) != 0 {
-		t.Fatalf("expected 0 receipts on other pane, got %+v", other)
+	afterUserDel, _ := st.ListApprovalReceipts(ctx, "sess-user-del", "w1:p1", "", 30)
+	if len(afterUserDel) != 0 {
+		t.Fatalf("user receipts survived DeleteUserGuarded: %+v", afterUserDel)
 	}
 }

@@ -5,57 +5,62 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
-// approvalServerKey returns a canonical remote-target key independent of
-// per-user host row IDs so two Corral users attached to the same remote host
-// and herdr/tmux server share approval receipts on the same pane.
-func (s *Server) approvalServerKey(ctx context.Context, sess *term.Session) string {
-	if s == nil || sess == nil {
-		return ""
-	}
-	pers, muxName := sess.MuxSnapshot()
-	mux := ""
-	switch pers {
-	case store.PersistHerdr:
-		mux = strings.TrimSpace(s.herdrSocks.get(sess.ID))
-		if mux == "" {
-			mux = strings.TrimSpace(sess.CurrentHerdrSession())
-		}
-	case store.PersistTmux:
-		_, sock := sess.CurrentTmuxServerIdentity()
-		if sock != "" {
-			mux = sock
-		} else {
-			mux = strings.TrimSpace(sess.CurrentTmuxSession())
-		}
-	default:
-		mux = strings.TrimSpace(muxName)
-	}
-	if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
-		if h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID); err == nil && h != nil {
-			return fmt.Sprintf("%s@%s:%d|%s|%s",
-				strings.TrimSpace(h.Username),
-				strings.ToLower(strings.TrimSpace(h.Address)),
-				h.Port,
-				pers,
-				mux,
-			)
-		}
-	}
-	return fmt.Sprintf("host:%d|%s|%s", sess.HostID, pers, mux)
+const approvalReceiptMaxAge = 14 * 24 * time.Hour
+
+// Package-level timing & read hook for server-side post-reply screen
+// confirmation (overrideable in unit tests).
+var (
+	receiptConfirmMu          sync.RWMutex
+	receiptConfirmDelays      = []time.Duration{200 * time.Millisecond, 350 * time.Millisecond, 500 * time.Millisecond, 700 * time.Millisecond, 900 * time.Millisecond, 1100 * time.Millisecond, 1250 * time.Millisecond}
+	receiptConfirmStableDelay = 250 * time.Millisecond
+	receiptConfirmReadHook    func(ctx context.Context, req screenReceiptConfirmReq) (screenConfirmSample, bool)
+)
+
+type screenConfirmSample struct {
+	screenText      string
+	liveInstanceID  string
+	logStillPending bool
+	logAnswered     bool
 }
 
-// approvalReceiptViewers returns all user IDs that should receive a live
-// approval_receipt event for (sess, serverKey): the session owner, any
-// read-only share watchers, and owners of other running sessions connected to
-// the same canonical remote serverKey.
-func (s *Server) approvalReceiptViewers(ctx context.Context, sess *term.Session, serverKey string) []int64 {
+type screenReceiptConfirmReq struct {
+	verifyID      string
+	sess          *term.Session
+	socket        string // herdr socket when herdr persistence, else tmux socket
+	pane          string
+	agentKind     string
+	agentSession  string
+	logPath       string
+	origScreen    string
+	origInstID    string
+	toolName      string
+	command       string
+	choiceKey     string
+	choiceLabel   string
+	actorID       int64
+	actorUsername string
+	actorIP       string
+	actorUA       string
+	readAsAgy     bool
+	readAsOCAnsi  bool
+	isHerdr       bool
+}
+
+// approvalReceiptViewers returns ONLY the users authorized to read this
+// specific Corral session: its owner and users explicitly granted read-only
+// share access to this session. It never correlates across different users'
+// sessions by shared host address, port, or tmux/herdr socket.
+func (s *Server) approvalReceiptViewers(sess *term.Session) []int64 {
 	if s == nil || sess == nil {
 		return nil
 	}
@@ -73,56 +78,47 @@ func (s *Server) approvalReceiptViewers(ctx context.Context, sess *term.Session,
 	}
 	add(sess.OwnerID)
 	for uid := range sess.Watchers() {
-		add(uid)
-	}
-	if serverKey != "" && s.terms != nil {
-		for _, other := range s.terms.RunningAll() {
-			if other == nil || other.ID == sess.ID {
-				continue
-			}
-			if _, ok := seen[other.OwnerID]; ok {
-				continue
-			}
-			if s.approvalServerKey(ctx, other) == serverKey {
-				add(other.OwnerID)
-			}
+		if sess.Granted(uid) {
+			add(uid)
 		}
 	}
 	return out
 }
 
-// recordApprovalReceipt persists a confirmed approval receipt, appends a
-// metadata-only audit log entry, retracts any active waiting push/in-page
-// alert for the pane across devices, and broadcasts the receipt over
-// /api/events/ws to concurrent viewers.
+// recordApprovalReceipt persists a server-verified approval receipt atomically.
+// Audit logging, alert retraction, and WS broadcast occur ONLY when this call
+// actually inserted the row (inserted == true), preventing duplicate audit
+// attribution on concurrent retries.
 func (s *Server) recordApprovalReceipt(
 	ctx context.Context,
+	actorID int64,
+	actorUsername string,
 	r *http.Request,
 	sess *term.Session,
 	receipt store.ApprovalReceipt,
 	auditAction string,
-) (store.ApprovalReceipt, error) {
+) (store.ApprovalReceipt, bool, error) {
 	if s == nil || sess == nil {
-		return store.ApprovalReceipt{}, fmt.Errorf("missing session")
+		return store.ApprovalReceipt{}, false, fmt.Errorf("missing session")
 	}
-	if u := currentUser(r); u != nil {
-		if receipt.UserID == 0 {
-			receipt.UserID = u.ID
-		}
-		if strings.TrimSpace(receipt.Username) == "" {
-			receipt.Username = u.Username
+	if actorID <= 0 && r != nil {
+		if u := currentUser(r); u != nil {
+			actorID = u.ID
+			if strings.TrimSpace(actorUsername) == "" {
+				actorUsername = u.Username
+			}
 		}
 	}
-	if strings.TrimSpace(receipt.Username) == "" && receipt.UserID > 0 && s.store != nil {
-		if u, err := s.store.UserByID(ctx, receipt.UserID); err == nil && u != nil {
-			receipt.Username = u.Username
+	if strings.TrimSpace(actorUsername) == "" && actorID > 0 && s.store != nil {
+		if u, err := s.store.UserByID(ctx, actorID); err == nil && u != nil {
+			actorUsername = u.Username
 		}
 	}
 	receipt.SessionID = sess.ID
+	receipt.OwnerID = sess.OwnerID
 	receipt.HostID = sess.HostID
-	if strings.TrimSpace(receipt.ServerKey) == "" {
-		receipt.ServerKey = s.approvalServerKey(ctx, sess)
-	}
+	receipt.UserID = actorID
+	receipt.Username = strings.TrimSpace(actorUsername)
 	receipt.ChoiceLabel = clipWords(maskSecrets(normalizeSpace(receipt.ChoiceLabel)), 160)
 	if receipt.Command != "" {
 		receipt.Command = clipWords(maskSecrets(normalizeSpace(receipt.Command)), 200)
@@ -132,15 +128,19 @@ func (s *Server) recordApprovalReceipt(
 	}
 
 	saved := receipt
+	inserted := true
 	if s.store != nil {
 		var err error
-		saved, err = s.store.CreateApprovalReceipt(ctx, receipt)
+		saved, inserted, err = s.store.CreateApprovalReceipt(ctx, receipt)
 		if err != nil {
-			return store.ApprovalReceipt{}, err
+			return store.ApprovalReceipt{}, false, err
 		}
 	}
+	if !inserted {
+		return saved, false, nil
+	}
 
-	if auditAction != "" && r != nil {
+	if auditAction != "" && s.store != nil {
 		detail := map[string]any{
 			"session":   sess.ID,
 			"pane":      saved.Pane,
@@ -157,42 +157,60 @@ func (s *Server) recordApprovalReceipt(
 			detail["instance_id"] = saved.InstanceID
 		}
 		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		s.audit(r.WithContext(actx), auditAction, sess.HostName, detail)
+		if r != nil {
+			s.audit(r.WithContext(actx), auditAction, sess.HostName, detail)
+		} else {
+			uid := saved.UserID
+			_ = s.store.Audit(actx, &uid, saved.Username, auditAction, sess.HostName, "", detail)
+		}
 		acancel()
 	}
 
-	// Retract any active wait alert for this pane across all of the owner's
-	// devices immediately once the approval is confirmed (B4).
+	// Retract ONLY the alert matching this session + pane + instance (never
+	// blindly clearing a newer prompt's alert on the same pane).
 	if saved.Pane != "" {
-		s.retractPaneWaitAlert(sess, saved.Pane)
+		s.retractPaneWaitAlertForInstance(sess, saved.Pane, saved.InstanceID)
 	}
 
-	// Push to all connected tabs of all viewers (including multi-user peers
-	// attached to the same remote server_key) over /api/events/ws (C4).
+	// Broadcast strictly to authorized viewers of THIS Corral session.
 	if s.events != nil {
-		viewers := s.approvalReceiptViewers(ctx, sess, saved.ServerKey)
+		viewers := s.approvalReceiptViewers(sess)
 		s.events.BroadcastApprovalReceipt(viewers, saved)
 	}
 
-	return saved, nil
+	return saved, true, nil
 }
 
-// retractPaneWaitAlert sends a quiet "handled" replacement for any still-open
-// waitAlert on (sess, pane) so other devices clear the notification immediately.
-func (s *Server) retractPaneWaitAlert(sess *term.Session, pane string) {
+// retractPaneWaitAlertForInstance sends a quiet "handled" replacement ONLY if
+// the currently active waitAlert on (sess, pane) belongs to this session and
+// (when both have an instance ID) matches instanceID.
+func (s *Server) retractPaneWaitAlertForInstance(sess *term.Session, pane, instanceID string) {
 	if s == nil || sess == nil || pane == "" {
 		return
 	}
 	tag := s.paneAlertTag(sess, pane)
-	al := s.waitAlerts.end(tag)
+	al := s.waitAlerts.endIfMatch(tag, sess.ID, strings.TrimSpace(instanceID))
 	if al == nil {
 		return
+	}
+	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+}
+
+func (s *Server) sendHandledReplacement(al *waitAlert, addr string) {
+	if s == nil || al == nil {
+		return
+	}
+	if addr == "" {
+		addr = "/agents"
+		if al.session != "" {
+			addr = agentAddress(al.session, al.pane)
+		}
 	}
 	tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
 	note := notify.Note{
 		Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-		URL:     agentAddress(sess.ID, pane),
-		Tag:     tag,
+		URL:     addr,
+		Tag:     al.tag,
 		Replace: true,
 		Quiet:   true,
 		Kind:    "handled",
@@ -212,13 +230,343 @@ func (s *Server) retractPaneWaitAlert(sess *term.Session, pane string) {
 	s.replaceAlert(al.user, al, note, false)
 }
 
-// GET /api/sessions/{id}/approval-receipts?pane=...&agent_session=...
-// Returns recent confirmed approval receipts for this pane (including receipts
-// recorded by other Corral users connected to the same remote server pane).
-func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.runningSession(w, r)
-	if !ok {
+// isApprovalChoiceReply reports whether keys represent a choice submission
+// (digit key, Enter on a menu, or Esc cancel) rather than cursor navigation or
+// checkbox toggling, and extracts the canonical choice key.
+func isApprovalChoiceReply(keys []string, text string) (choiceKey string, ok bool) {
+	if strings.TrimSpace(text) != "" || len(keys) == 0 {
+		return "", false
+	}
+	if convo.IsMenuDigitKeys(keys) {
+		return keys[0], true
+	}
+	if keysHasEnter(keys) {
+		return "enter", true
+	}
+	if len(keys) == 1 && (keys[0] == "esc" || keys[0] == "Escape") {
+		return "esc", true
+	}
+	return "", false
+}
+
+// verifiedChoiceLabelFromScreen extracts the server-verified option label from
+// the parsed on-screen menu for choiceKey, ensuring client-supplied text cannot
+// forge arbitrary receipt labels or sneak free-text content into receipts.
+func verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, verifiedTarget string) string {
+	if choiceKey == "esc" {
+		return "Cancel"
+	}
+	menu, ok := convo.ParseChoiceMenuFor(agentKind, screenText)
+	if !ok || menu == nil || len(menu.Options) == 0 {
+		return ""
+	}
+	if len(choiceKey) == 1 && choiceKey[0] >= '1' && choiceKey[0] <= '9' {
+		wantNum := int(choiceKey[0] - '0')
+		for _, o := range menu.Options {
+			if o.Number == wantNum && strings.TrimSpace(o.Label) != "" {
+				return strings.TrimSpace(o.Label)
+			}
+		}
+		if wantNum >= 1 && wantNum <= len(menu.Options) && strings.TrimSpace(menu.Options[wantNum-1].Label) != "" {
+			return strings.TrimSpace(menu.Options[wantNum-1].Label)
+		}
+		return ""
+	}
+	wantNorm := strings.ToLower(normalizeSpace(verifiedTarget))
+	if wantNorm != "" {
+		for _, o := range menu.Options {
+			if strings.ToLower(normalizeSpace(o.Target)) == wantNorm || strings.ToLower(normalizeSpace(o.Label)) == wantNorm {
+				if lbl := strings.TrimSpace(o.Label); lbl != "" {
+					return lbl
+				}
+			}
+		}
+	}
+	for _, o := range menu.Options {
+		if o.Selected && strings.TrimSpace(o.Label) != "" {
+			return strings.TrimSpace(o.Label)
+		}
+	}
+	return ""
+}
+
+// startScreenApprovalConfirm launches server-side post-reply screen
+// verification after Corral itself typed keys into the remote pane.
+// Returns the opaque verifyID returned in the reply JSON so the client can
+// correlate timeout/unconfirmed status events.
+func (s *Server) startScreenApprovalConfirm(req screenReceiptConfirmReq) string {
+	if s == nil || req.sess == nil || req.choiceLabel == "" || s.closed.Load() {
+		return ""
+	}
+	if req.verifyID == "" {
+		req.verifyID = randomToken()
+	}
+	s.receiptVerifyWg.Add(1)
+	go func() {
+		defer s.receiptVerifyWg.Done()
+		s.runScreenApprovalConfirm(req)
+	}()
+	return req.verifyID
+}
+
+type screenConfirmVerdict int
+
+const (
+	confirmWait        screenConfirmVerdict = iota // still pending / ambiguous redraw; keep polling
+	confirmConfirmed                               // original prompt confirmed gone
+	confirmUnconfirmed                             // new prompt appeared or ambiguous change; do NOT claim allowed
+	confirmSameStill                               // original prompt still visibly on screen
+)
+
+// evaluateScreenConfirmSample applies the strict effectiveness criteria:
+//   - With stable origInstID:
+//   - same instance still pending in log or on screen -> confirmSameStill
+//   - a DIFFERENT non-empty instance ID appeared -> confirmUnconfirmed (never claim our choice took effect)
+//   - a menu is present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
+//   - no menu on screen AND !logStillPending -> confirmConfirmed when logAnswered or after 2 consecutive menu-absent reads
+//   - Without stable origInstID:
+//   - menu present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
+//   - no menu on screen -> confirmConfirmed ONLY after 2 consecutive menu-absent reads (stable cleared screen)
+func evaluateScreenConfirmSample(
+	agentKind, origScreen, origInstID string,
+	sample screenConfirmSample,
+	consecutiveClear int,
+) (verdict screenConfirmVerdict, nextClear int) {
+	// Parse any menu currently visible on screen.
+	_, hasMenu := convo.ParseChoiceMenuFor(agentKind, sample.screenText)
+	if !hasMenu && agentKind == "claude" {
+		if _, ok := convo.ParseClaudePromptSemantic(sample.screenText); ok {
+			hasMenu = true
+		}
+	}
+
+	if origInstID != "" {
+		if sample.liveInstanceID != "" && sample.liveInstanceID != origInstID {
+			return confirmUnconfirmed, 0
+		}
+		if sample.liveInstanceID == origInstID || sample.logStillPending {
+			return confirmSameStill, 0
+		}
+		if hasMenu {
+			if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
+				return confirmSameStill, 0
+			}
+			// A different menu appeared without proving our choice applied.
+			return confirmUnconfirmed, 0
+		}
+		nextClear = consecutiveClear + 1
+		if sample.logAnswered || nextClear >= 2 {
+			return confirmConfirmed, nextClear
+		}
+		return confirmWait, nextClear
+	}
+
+	// No stable instance ID: require menu gone and stably absent across 2 reads.
+	if hasMenu {
+		if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
+			return confirmSameStill, 0
+		}
+		return confirmUnconfirmed, 0
+	}
+	nextClear = consecutiveClear + 1
+	if nextClear >= 2 {
+		return confirmConfirmed, nextClear
+	}
+	return confirmWait, nextClear
+}
+
+func (s *Server) runScreenApprovalConfirm(req screenReceiptConfirmReq) {
+	receiptConfirmMu.RLock()
+	delays := append([]time.Duration(nil), receiptConfirmDelays...)
+	stableDelay := receiptConfirmStableDelay
+	readHook := receiptConfirmReadHook
+	receiptConfirmMu.RUnlock()
+
+	if len(delays) == 0 {
 		return
+	}
+
+	consecutiveClear := 0
+	lastVerdict := confirmWait
+
+	sleepWait := func(d time.Duration) bool {
+		if d <= 0 {
+			return true
+		}
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+			return !s.closed.Load() && req.sess.State() == term.StateRunning
+		case <-req.sess.Finished():
+			return false
+		}
+	}
+
+	for i := 0; i < len(delays); i++ {
+		waitDur := delays[i]
+		if consecutiveClear > 0 && stableDelay > 0 && stableDelay < waitDur {
+			waitDur = stableDelay
+		}
+		if !sleepWait(waitDur) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		var sample screenConfirmSample
+		var ok bool
+		if readHook != nil {
+			sample, ok = readHook(ctx, req)
+		} else {
+			sample, ok = s.readScreenForReceiptConfirm(ctx, req)
+		}
+		cancel()
+		if !ok {
+			consecutiveClear = 0
+			lastVerdict = confirmWait
+			continue
+		}
+		verdict, nextClear := evaluateScreenConfirmSample(req.agentKind, req.origScreen, req.origInstID, sample, consecutiveClear)
+		consecutiveClear = nextClear
+		lastVerdict = verdict
+		switch verdict {
+		case confirmConfirmed:
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _, _ = s.recordApprovalReceipt(rctx, req.actorID, req.actorUsername, nil, req.sess, store.ApprovalReceipt{
+				Pane:         req.pane,
+				AgentSession: req.agentSession,
+				InstanceID:   req.origInstID,
+				ToolName:     req.toolName,
+				Command:      req.command,
+				ChoiceKey:    req.choiceKey,
+				ChoiceLabel:  req.choiceLabel,
+			}, "approval.confirmed")
+			rcancel()
+			return
+		case confirmUnconfirmed:
+			if s.events != nil {
+				s.events.BroadcastApprovalReceiptStatus([]int64{req.actorID}, ApprovalReceiptStatusEvent{
+					SessionID:  req.sess.ID,
+					Pane:       req.pane,
+					InstanceID: req.origInstID,
+					VerifyID:   req.verifyID,
+					Status:     "unconfirmed",
+				})
+			}
+			return
+		}
+	}
+
+	// Timed out without confirming dismissal: emit timeout if the same prompt
+	// was still visibly waiting, otherwise neutral "unconfirmed".
+	status := "unconfirmed"
+	if lastVerdict == confirmSameStill {
+		status = "timeout"
+	}
+	if s.events != nil {
+		s.events.BroadcastApprovalReceiptStatus([]int64{req.actorID}, ApprovalReceiptStatusEvent{
+			SessionID:  req.sess.ID,
+			Pane:       req.pane,
+			InstanceID: req.origInstID,
+			VerifyID:   req.verifyID,
+			Status:     status,
+		})
+	}
+}
+
+func (s *Server) readScreenForReceiptConfirm(ctx context.Context, req screenReceiptConfirmReq) (screenConfirmSample, bool) {
+	var sample screenConfirmSample
+	if req.sess == nil || req.sess.State() != term.StateRunning || req.sess.Client() == nil {
+		return sample, false
+	}
+	if req.isHerdr {
+		c, err := herdrDialWaitFn(ctx, req.sess.Client(), req.socket, 2*time.Second)
+		if err != nil {
+			return sample, false
+		}
+		defer c.Close()
+		var full string
+		if req.readAsOCAnsi {
+			if ansiRaw, aerr := c.ReadPaneANSI(ctx, req.pane, "visible", 0); aerr == nil {
+				menu := strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
+				full = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(menu), ""), " \t\n")
+			}
+		}
+		if full == "" {
+			var rerr error
+			full, _, _, _, rerr = paneScreenFullFor(ctx, c, req.pane, req.readAsAgy)
+			if rerr != nil {
+				return sample, false
+			}
+		}
+		sample.screenText = full
+	} else {
+		res, err := sshx.Exec(ctx, req.sess.Client(), convoScreenJoinedForSession(req.sess, req.pane, req.socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+		if err != nil {
+			return sample, false
+		}
+		shown, _, ok := screenJoined(res.Out)
+		if !ok {
+			return sample, false
+		}
+		sample.screenText = string(shown)
+	}
+
+	// Enrich with authoritative log-side instance check when available.
+	if req.origInstID != "" {
+		switch req.agentKind {
+		case "claude":
+			if sem, semOK := convo.ParseClaudePromptSemantic(sample.screenText); semOK {
+				if req.logPath != "" {
+					m, _ := s.verifyClaudePromptAgainstLogWithWant(ctx, req.sess, req.logPath, sem, req.origInstID)
+					if m.Status == convo.InstanceOK && m.ID != "" {
+						sample.liveInstanceID = m.ID
+						if m.ID == req.origInstID {
+							sample.logStillPending = true
+						}
+					} else if m.Status == convo.InstanceAnswered {
+						sample.logAnswered = true
+					}
+				} else if req.isHerdr {
+					hp, _ := s.herdrSocks.paneOf(req.sess.ID, req.pane)
+					if info := s.resolveHerdrScreenClaudeInfo(ctx, req.sess, req.socket, req.pane, hp, sem); info.instID != "" {
+						sample.liveInstanceID = info.instID
+						if info.instID == req.origInstID {
+							sample.logStillPending = true
+						}
+					}
+				}
+			} else if req.logPath != "" {
+				if s.claudeInstanceAlreadyAnsweredInLog(ctx, req.sess, req.logPath, req.origInstID) {
+					sample.logAnswered = true
+				}
+			}
+		case "codex":
+			cx := s.resolveCodexPendingCall(ctx, req.sess, req.pane, req.logPath)
+			if cx.Status == convo.InstanceOK && cx.CallID != "" {
+				sample.liveInstanceID = cx.CallID
+				if cx.CallID == req.origInstID {
+					sample.logStillPending = true
+				}
+			}
+		}
+	}
+	return sample, true
+}
+
+// GET /api/sessions/{id}/approval-receipts?pane=...&agent_session=...
+// Returns recent server-verified approval receipts strictly for this Corral
+// session. Accessible only to the session owner or a user explicitly granted
+// read-only share access to this session.
+func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
+	if err != nil {
+		sess, err = s.terms.GetShared(u.ID, id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "no such session")
+			return
+		}
 	}
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
 	agentSession := strings.TrimSpace(r.URL.Query().Get("agent_session"))
@@ -226,55 +574,15 @@ func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid query parameter")
 		return
 	}
-	serverKey := s.approvalServerKey(r.Context(), sess)
-	list, err := s.store.ListApprovalReceipts(r.Context(), sess.ID, serverKey, pane, agentSession, 30)
+	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
+		return
+	}
+	list, err := s.store.ListApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "failed to load approval receipts")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"receipts": list})
-}
-
-// POST /api/sessions/{id}/approval-receipts
-// Records a screen-confirmed approval receipt after Corral sent the keypress
-// and verified on a subsequent screen read that the approval prompt disappeared.
-func (s *Server) apiCreateApprovalReceipt(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.runningSession(w, r)
-	if !ok {
-		return
-	}
-	var b struct {
-		Pane         string `json:"pane"`
-		AgentSession string `json:"agent_session"`
-		InstanceID   string `json:"instance_id"`
-		ToolName     string `json:"tool_name"`
-		Command      string `json:"command"`
-		ChoiceKey    string `json:"choice_key"`
-		ChoiceLabel  string `json:"choice_label"`
-	}
-	if err := readJSON(r, &b); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
-		return
-	}
-	b.Pane = strings.TrimSpace(b.Pane)
-	b.ChoiceLabel = strings.TrimSpace(b.ChoiceLabel)
-	if b.ChoiceLabel == "" || len(b.ChoiceLabel) > 256 || len(b.Pane) > 128 || len(b.AgentSession) > 128 || len(b.InstanceID) > 128 {
-		writeError(w, http.StatusBadRequest, "bad_request", "choice_label is required")
-		return
-	}
-	saved, err := s.recordApprovalReceipt(r.Context(), r, sess, store.ApprovalReceipt{
-		Pane:         b.Pane,
-		AgentSession: strings.TrimSpace(b.AgentSession),
-		InstanceID:   strings.TrimSpace(b.InstanceID),
-		ToolName:     strings.TrimSpace(b.ToolName),
-		Command:      b.Command,
-		ChoiceKey:    strings.TrimSpace(b.ChoiceKey),
-		ChoiceLabel:  b.ChoiceLabel,
-	}, "approval.confirmed")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "failed to save approval receipt")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"receipt": saved})
 }

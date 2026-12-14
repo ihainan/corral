@@ -12,7 +12,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, visibleChildTasks, waitingBannerTarget, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
@@ -3029,18 +3029,24 @@ export function ConversationView({
         if (!waitingOthers.length) return null
         const first = waitingOthers[0]
         const headline = waitingOthers.length === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waitingOthers.length })
+        const target = waitingBannerTarget(first, rows)
+        const ariaLabel = target.where
+          ? t('convo.otherWaiting.aria', { count: headline, title: first.title, where: target.where })
+          : `${headline}: ${first.title}`
         return (
           <button
             type="button"
             className="convo-other-waiting"
-            aria-label={`${headline}: ${first.title}`}
+            aria-label={ariaLabel}
             onClick={() => first.onPick()}
           >
             <span className="convo-other-waiting-ic" aria-hidden="true">
               <Bell size={14} strokeWidth={1.9} />
             </span>
             <span className="convo-other-waiting-label">{headline}</span>
-            <span className="convo-other-waiting-title">{first.title}</span>
+            <span className="convo-other-waiting-title" title={target.where ? `${first.title} · ${target.where}` : first.title}>
+              {target.displayTitle}
+            </span>
             <span className="convo-other-waiting-act" aria-hidden="true">
               {t('convo.otherWaiting.jump')}
             </span>
@@ -6724,35 +6730,70 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       )}
       {beforeGroups}
       {hostChips.length >= 2 && (
-        <div className="convo-host-filters" role="tablist" aria-label={t('convo.hostFilter.label')}>
+        <div
+          className="convo-host-filters"
+          role="tablist"
+          aria-label={t('convo.hostFilter.label')}
+          onKeyDown={(e) => {
+            if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
+            const isLeft = e.key === 'ArrowLeft'
+            const isRight = e.key === 'ArrowRight'
+            const isHome = e.key === 'Home'
+            const isEnd = e.key === 'End'
+            if (!isLeft && !isRight && !isHome && !isEnd) return
+            const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+            if (!tabs.length) return
+            const curIdx = tabs.indexOf(document.activeElement as HTMLButtonElement)
+            const selectedIdx = activeHostFilter === null ? 0 : Math.max(0, hostChips.findIndex((c) => c.id === activeHostFilter) + 1)
+            const baseIdx = curIdx >= 0 ? curIdx : selectedIdx
+            const nextIdx = isHome
+              ? 0
+              : isEnd
+                ? tabs.length - 1
+                : isRight
+                  ? (baseIdx + 1) % tabs.length
+                  : (baseIdx - 1 + tabs.length) % tabs.length
+            e.preventDefault()
+            e.stopPropagation()
+            const nextFilter = nextIdx === 0 ? null : hostChips[nextIdx - 1]?.id ?? null
+            setHostFilter(nextFilter)
+            tabs[nextIdx]?.focus()
+          }}
+        >
           <button
             type="button"
             role="tab"
+            tabIndex={activeHostFilter === null ? 0 : -1}
             aria-selected={activeHostFilter === null}
             className={'convo-host-chip' + (activeHostFilter === null ? ' is-on' : '')}
             onClick={() => setHostFilter(null)}
           >
             <span>{t('convo.hostFilter.all')}</span>
           </button>
-          {hostChips.map((chip) => (
-            <button
-              key={chip.id}
-              type="button"
-              role="tab"
-              aria-selected={activeHostFilter === chip.id}
-              aria-label={chip.hasPending ? t('convo.hostFilter.pending', { host: chip.name }) : chip.name}
-              className={'convo-host-chip' + (activeHostFilter === chip.id ? ' is-on' : '') + (chip.hasPending ? ' has-pending' : '')}
-              onClick={() => setHostFilter(activeHostFilter === chip.id ? null : chip.id)}
-            >
-              {chip.hasPending && (
-                <span
-                  className={'convo-host-dot ' + (chip.blockedCount > 0 ? 'is-blocked' : 'is-done')}
-                  aria-hidden="true"
-                />
-              )}
-              <span className="convo-host-chip-name">{chip.name}</span>
-            </button>
-          ))}
+          {hostChips.map((chip) => {
+            const ariaKey = hostFilterAriaKey(chip)
+            const active = activeHostFilter === chip.id
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                role="tab"
+                tabIndex={active ? 0 : -1}
+                aria-selected={active}
+                aria-label={ariaKey ? t(ariaKey, { host: chip.name }) : chip.name}
+                className={'convo-host-chip' + (active ? ' is-on' : '') + (chip.hasPending ? ' has-pending' : '')}
+                onClick={() => setHostFilter(active ? null : chip.id)}
+              >
+                {chip.hasPending && (
+                  <span
+                    className={'convo-host-dot ' + (chip.blockedCount > 0 ? 'is-blocked' : 'is-done')}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="convo-host-chip-name">{chip.name}</span>
+              </button>
+            )
+          })}
         </div>
       )}
       {showHintBanner && sideBanner}

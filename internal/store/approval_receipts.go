@@ -2,17 +2,19 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strings"
+	"time"
 )
 
-// ApprovalReceipt records one confirmed approval card decision so it stays
-// visible in the conversation across page refreshes and syncs to other users
-// viewing the same session or underlying server pane.
+// ApprovalReceipt records one server-verified approval card decision scoped
+// strictly to a single Corral session so it stays visible across page refreshes
+// and syncs to authorized viewers of that same session.
 type ApprovalReceipt struct {
 	ID           int64  `json:"id"`
 	SessionID    string `json:"session_id"`
+	OwnerID      int64  `json:"owner_id,omitempty"`
 	HostID       int64  `json:"host_id,omitempty"`
-	ServerKey    string `json:"server_key,omitempty"`
 	Pane         string `json:"pane,omitempty"`
 	AgentSession string `json:"agent_session,omitempty"`
 	InstanceID   string `json:"instance_id,omitempty"`
@@ -25,83 +27,76 @@ type ApprovalReceipt struct {
 	CreatedAt    int64  `json:"created_at"` // unix ms
 }
 
-// CreateApprovalReceipt inserts a confirmed approval receipt and returns the
-// persisted record (with ID populated). When a receipt with the same non-empty
-// instance_id already exists for the same session/server+pane, returns the
-// existing record instead of duplicating it.
-func (s *Store) CreateApprovalReceipt(ctx context.Context, r ApprovalReceipt) (ApprovalReceipt, error) {
+// CreateApprovalReceipt atomically inserts a server-verified approval receipt.
+// When a non-empty instance_id already exists for the same (session_id, pane),
+// the partial UNIQUE index prevents duplicates: inserted is false and the
+// existing row is returned without overwriting it.
+func (s *Store) CreateApprovalReceipt(ctx context.Context, r ApprovalReceipt) (ApprovalReceipt, bool, error) {
 	if r.CreatedAt <= 0 {
 		r.CreatedAt = s.now().UnixMilli()
 	}
-	if inst := strings.TrimSpace(r.InstanceID); inst != "" {
-		var existing ApprovalReceipt
-		var rowQuery string
-		var args []any
-		if strings.TrimSpace(r.ServerKey) != "" {
-			rowQuery = `SELECT id, session_id, host_id, server_key, pane, agent_session, instance_id, tool_name, command, choice_key, choice_label, user_id, username, created_at
-				FROM approval_receipts
-				WHERE instance_id = ? AND pane = ? AND (session_id = ? OR server_key = ?)
-				ORDER BY id DESC LIMIT 1`
-			args = []any{inst, r.Pane, r.SessionID, r.ServerKey}
-		} else {
-			rowQuery = `SELECT id, session_id, host_id, server_key, pane, agent_session, instance_id, tool_name, command, choice_key, choice_label, user_id, username, created_at
-				FROM approval_receipts
-				WHERE instance_id = ? AND pane = ? AND session_id = ?
-				ORDER BY id DESC LIMIT 1`
-			args = []any{inst, r.Pane, r.SessionID}
+	r.InstanceID = strings.TrimSpace(r.InstanceID)
+	r.Pane = strings.TrimSpace(r.Pane)
+	r.AgentSession = strings.TrimSpace(r.AgentSession)
+
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO approval_receipts (
+			session_id, owner_id, host_id, pane, agent_session, instance_id,
+			tool_name, command, choice_key, choice_label, user_id, username, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.SessionID, r.OwnerID, r.HostID, r.Pane, r.AgentSession, r.InstanceID,
+		r.ToolName, r.Command, r.ChoiceKey, r.ChoiceLabel, r.UserID, r.Username, r.CreatedAt,
+	)
+	if err != nil {
+		return ApprovalReceipt{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		if id, err := res.LastInsertId(); err == nil {
+			r.ID = id
 		}
-		err := s.db.QueryRowContext(ctx, rowQuery, args...).Scan(
-			&existing.ID, &existing.SessionID, &existing.HostID, &existing.ServerKey,
+		return r, true, nil
+	}
+	if r.InstanceID != "" {
+		var existing ApprovalReceipt
+		err := s.db.QueryRowContext(ctx,
+			`SELECT id, session_id, owner_id, host_id, pane, agent_session, instance_id,
+			        tool_name, command, choice_key, choice_label, user_id, username, created_at
+			 FROM approval_receipts
+			 WHERE session_id = ? AND pane = ? AND instance_id = ?
+			 LIMIT 1`,
+			r.SessionID, r.Pane, r.InstanceID,
+		).Scan(
+			&existing.ID, &existing.SessionID, &existing.OwnerID, &existing.HostID,
 			&existing.Pane, &existing.AgentSession, &existing.InstanceID, &existing.ToolName,
 			&existing.Command, &existing.ChoiceKey, &existing.ChoiceLabel, &existing.UserID,
 			&existing.Username, &existing.CreatedAt,
 		)
 		if err == nil {
-			return existing, nil
+			return existing, false, nil
+		}
+		if err != sql.ErrNoRows {
+			return ApprovalReceipt{}, false, err
 		}
 	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO approval_receipts (session_id, host_id, server_key, pane, agent_session, instance_id, tool_name, command, choice_key, choice_label, user_id, username, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.SessionID, r.HostID, r.ServerKey, r.Pane, r.AgentSession, r.InstanceID,
-		r.ToolName, r.Command, r.ChoiceKey, r.ChoiceLabel, r.UserID, r.Username, r.CreatedAt,
-	)
-	if err != nil {
-		return ApprovalReceipt{}, err
-	}
-	id, err := res.LastInsertId()
-	if err == nil {
-		r.ID = id
-	}
-	return r, nil
+	return r, false, nil
 }
 
-// ListApprovalReceipts returns recent confirmed approval receipts for a
-// conversation pane (matching session_id or shared server_key + pane, optionally
-// filtered to a specific agent_session when both are known), oldest first so
-// callers can render them chronologically.
-func (s *Store) ListApprovalReceipts(ctx context.Context, sessionID, serverKey, pane, agentSession string, limit int) ([]ApprovalReceipt, error) {
+// ListApprovalReceipts returns recent confirmed approval receipts strictly for
+// a single Corral session + pane (optionally narrowed by agent_session), ordered
+// chronologically (oldest first).
+func (s *Store) ListApprovalReceipts(ctx context.Context, sessionID, pane, agentSession string, limit int) ([]ApprovalReceipt, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	var (
-		q    string
-		args []any
-	)
-	if strings.TrimSpace(serverKey) != "" {
-		q = `SELECT id, session_id, host_id, server_key, pane, agent_session, instance_id, tool_name, command, choice_key, choice_label, user_id, username, created_at
-			FROM approval_receipts
-			WHERE pane = ? AND (session_id = ? OR server_key = ?)`
-		args = append(args, pane, sessionID, serverKey)
-	} else {
-		q = `SELECT id, session_id, host_id, server_key, pane, agent_session, instance_id, tool_name, command, choice_key, choice_label, user_id, username, created_at
-			FROM approval_receipts
-			WHERE pane = ? AND session_id = ?`
-		args = append(args, pane, sessionID)
-	}
-	if strings.TrimSpace(agentSession) != "" {
+	q := `SELECT id, session_id, owner_id, host_id, pane, agent_session, instance_id,
+	             tool_name, command, choice_key, choice_label, user_id, username, created_at
+	      FROM approval_receipts
+	      WHERE session_id = ? AND pane = ?`
+	args := []any{sessionID, strings.TrimSpace(pane)}
+	if as := strings.TrimSpace(agentSession); as != "" {
 		q += ` AND (agent_session = '' OR agent_session = ?)`
-		args = append(args, agentSession)
+		args = append(args, as)
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
@@ -114,7 +109,7 @@ func (s *Store) ListApprovalReceipts(ctx context.Context, sessionID, serverKey, 
 	for rows.Next() {
 		var r ApprovalReceipt
 		if err := rows.Scan(
-			&r.ID, &r.SessionID, &r.HostID, &r.ServerKey, &r.Pane, &r.AgentSession,
+			&r.ID, &r.SessionID, &r.OwnerID, &r.HostID, &r.Pane, &r.AgentSession,
 			&r.InstanceID, &r.ToolName, &r.Command, &r.ChoiceKey, &r.ChoiceLabel,
 			&r.UserID, &r.Username, &r.CreatedAt,
 		); err != nil {
@@ -125,9 +120,32 @@ func (s *Store) ListApprovalReceipts(ctx context.Context, sessionID, serverKey, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Reverse to chronological (oldest -> newest).
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, nil
+}
+
+// PruneApprovalReceipts deletes receipts older than maxAge relative to now.
+func (s *Store) PruneApprovalReceipts(ctx context.Context, now time.Time, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	cutoff := now.Add(-maxAge).UnixMilli()
+	res, err := s.db.ExecContext(ctx, `DELETE FROM approval_receipts WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// DeleteApprovalReceiptsBySession removes all approval receipts belonging to
+// a Corral session when that session is closed/deleted.
+func (s *Store) DeleteApprovalReceiptsBySession(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM approval_receipts WHERE session_id = ?`, sessionID)
+	return err
 }

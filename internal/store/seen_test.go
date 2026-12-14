@@ -42,17 +42,29 @@ func TestAgentsSeen(t *testing.T) {
 		t.Fatalf("another server: %+v", got)
 	}
 
-	// Mark as unread: persists per-user without affecting other users, and is
-	// cleared again when the user opens/marks the pane as seen.
-	must(s.SetAgentUnread(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3000, Mark: "term_1#7"}))
-	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); !got["w1:p1"].Unread {
-		t.Fatalf("expected Unread=true after SetAgentUnread, got %+v", got["w1:p1"])
+	// Mark as unread: persists per-user without affecting other users, respects
+	// monotonic version ordering against stale concurrent writes, and is cleared
+	// when the user marks seen with a higher version.
+	must(s.SetAgentUnread(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3000, Mark: "term_1#7", Unread: true, Version: 100}))
+	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); !got["w1:p1"].Unread || got["w1:p1"].Version != 100 {
+		t.Fatalf("expected Unread=true Version=100 after SetAgentUnread, got %+v", got["w1:p1"])
 	}
 	if gotOther, _ := s.AgentsSeen(ctx, 9, 2, "a", 0); gotOther["w1:p1"].Unread {
 		t.Fatalf("other user must stay unaffected, got %+v", gotOther["w1:p1"])
 	}
-	must(s.SetAgentSeen(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3001, Mark: "term_1#7"}))
-	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); got["w1:p1"].Unread {
-		t.Fatalf("expected Unread=false after SetAgentSeen, got %+v", got["w1:p1"])
+	must(s.SetAgentSeen(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3001, Mark: "term_1#7", Unread: false, Version: 200}))
+	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); got["w1:p1"].Unread || got["w1:p1"].Version != 200 {
+		t.Fatalf("expected Unread=false Version=200 after SetAgentSeen, got %+v", got["w1:p1"])
+	}
+	// Stale concurrent unread (Version=150 < 200) must NOT overwrite v200.
+	must(s.SetAgentUnread(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3002, Mark: "term_1#7", Unread: true, Version: 150}))
+	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); got["w1:p1"].Unread || got["w1:p1"].Version != 200 {
+		t.Fatalf("stale v150 overwrote newer v200: %+v", got["w1:p1"])
+	}
+	// PruneAgentSeen preserves explicitly unread rows.
+	must(s.SetAgentUnread(ctx, 1, 2, "a", "w1:p1", AgentSeen{Session: "s3", At: 3000, Mark: "term_1#7", Unread: true, Version: 300}))
+	must(s.PruneAgentSeen(ctx, 999999))
+	if got, _ := s.AgentsSeen(ctx, 1, 2, "a", 0); !got["w1:p1"].Unread {
+		t.Fatalf("PruneAgentSeen deleted explicit unread row: %+v", got)
 	}
 }

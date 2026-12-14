@@ -2347,12 +2347,12 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	marked, err := rs.markSeen(pane, b.Round, b.Session)
+	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, b.Round, b.Session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
-	if marked {
+	if marked && wasHerdrDone {
 		go s.syncHerdrSeen(sess, socket, pane)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -3839,11 +3839,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	case err != nil:
 		outcome = "unknown"
 	}
+	var answeredInstID string
 	if outcome != "refused" {
 		if verifiedClaude.relSubagentID != "" {
 			s.permHooks.consumeReleasedSubagent(sess.OwnerID, sess.HostID, verifiedClaude.relSubagentID)
 		}
-		answeredInstID := reqInstID
+		answeredInstID = reqInstID
 		if answeredInstID == "" {
 			if verifiedClaude.relSubagentID != "" {
 				answeredInstID = convo.FormatReleasedSubagentInstanceID(verifiedClaude.relSubagentID)
@@ -3905,5 +3906,54 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		writeHerdrError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if choiceKey, ok := isApprovalChoiceReply(keys, text); ok && still == nil {
+		choiceLabel := verifiedChoiceLabelFromScreen(agentKind, fullShown, choiceKey, menuWant)
+		if choiceLabel != "" {
+			u := currentUser(r)
+			var actorID int64
+			actorUser := ""
+			if u != nil {
+				actorID = u.ID
+				actorUser = u.Username
+			}
+			receiptTool := verifiedClaude.toolName
+			receiptCmd := ""
+			if len(verifiedClaude.toolInput) > 0 {
+				if kind, primary, _ := convo.ClaudeToolInputDisplay(verifiedClaude.toolName, verifiedClaude.toolInput); kind == "run" && primary != "" {
+					receiptCmd = primary
+				}
+			}
+			agentSID := verifiedClaude.sid
+			if agentSID == "" {
+				agentSID = agentSession(hp)
+			}
+			verifyID := s.startScreenApprovalConfirm(screenReceiptConfirmReq{
+				sess:          sess,
+				socket:        socket,
+				pane:          pane,
+				agentKind:     agentKind,
+				agentSession:  agentSID,
+				origScreen:    fullShown,
+				origInstID:    answeredInstID,
+				toolName:      receiptTool,
+				command:       receiptCmd,
+				choiceKey:     choiceKey,
+				choiceLabel:   choiceLabel,
+				actorID:       actorID,
+				actorUsername: actorUser,
+				readAsAgy:     readAsAgy,
+				readAsOCAnsi:  readAsOCAnsi,
+				isHerdr:       true,
+			})
+			if verifyID != "" {
+				resp["receipt_pending"] = true
+				resp["receipt_verify_id"] = verifyID
+				if answeredInstID != "" {
+					resp["receipt_instance_id"] = answeredInstID
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

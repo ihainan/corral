@@ -116,6 +116,7 @@ type Server struct {
 	looks                    paneLooks        // (agents shown on an agents page now: see paneWatched)
 	waitAlerts               waitAlerts       // "needs you" alerts shown, to replace when no longer true
 	notifyWg                 sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
+	receiptVerifyWg          sync.WaitGroup   // tracks server-side post-reply screen verification goroutines
 	closed                   atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
 	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete
 	notifyPrefsCache         notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
@@ -477,7 +478,6 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/seen", SignedIn, s.apiHerdrSeen)
 	s.handle("POST /api/sessions/{id}/herdr/panes/{pane}/unread", SignedIn, s.apiHerdrUnread)
 	s.handle("GET /api/sessions/{id}/approval-receipts", SignedIn, s.apiListApprovalReceipts)
-	s.handle("POST /api/sessions/{id}/approval-receipts", SignedIn, s.apiCreateApprovalReceipt)
 	s.handle("POST /api/alerts/answer", SignedIn, s.apiAlertAnswer)
 	s.handle("POST /api/telemetry/screen-fallback", SignedIn, s.apiScreenFallback)
 	s.handle("GET /api/sessions/{id}/complete", SignedIn, s.apiComplete)

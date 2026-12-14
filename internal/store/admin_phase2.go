@@ -98,6 +98,9 @@ func (s *Store) DeleteUserGuarded(ctx context.Context, id, actorID int64) (*Dele
 			return nil, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM approval_receipts WHERE owner_id = ? OR user_id = ?`, id, id); err != nil {
+		return nil, err
+	}
 
 	// Clear self-referential jump_host_id links on this user's hosts so the
 	// cascading host delete never hits row-order FK issues.

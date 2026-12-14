@@ -26,7 +26,8 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
-import { foldCommandLines, formatReceiptText, isPromptDismissed, RECEIPT_POLL_DELAYS_MS, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import { foldCommandLines, formatReceiptText, isDifferentPromptScreen, RECEIPT_CONFIRM_TIMEOUT_MS, receiptMatchesActivePrompt, receiptMatchesConversation, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import { onPushApprovalReceipt, onPushApprovalReceiptStatus } from './pushEvents'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
 
@@ -56,6 +57,7 @@ interface Screen {
   log_command_kind?: string
   log_command?: string
   log_description?: string
+  content_mismatch?: boolean
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -187,7 +189,9 @@ export function useReply(
     isBusy,
     quiet,
     confirmScreen,
-    onConfirmed,
+    sessionId,
+    pane,
+    onReceiptConfirmed,
   }: {
     onLoaded?: () => void
     resizedAt?: number
@@ -199,7 +203,9 @@ export function useReply(
     isBusy?: () => boolean
     quiet?: boolean
     confirmScreen?: boolean
-    onConfirmed?: (info: { choiceKey: string; choiceLabel: string; sentScreen: Screen }) => void
+    sessionId?: string
+    pane?: string
+    onReceiptConfirmed?: (receipt: PushApprovalReceipt, sentScreen: Screen) => void
   },
 ) {
   const toast = useToast()
@@ -214,6 +220,7 @@ export function useReply(
   const [busy, setBusy] = useState(false)
   const [sendingKey, setSendingKey] = useState<string | null>(null)
   const [timedOut, setTimedOut] = useState(false)
+  const [unconfirmedNotice, setUnconfirmedNotice] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
   // is in the back (in memory, as the composer's drafts).
@@ -252,8 +259,8 @@ export function useReply(
   guardRef.current = guard
   const isBusyRef = useRef(isBusy)
   isBusyRef.current = isBusy
-  const confirmedRef = useRef(onConfirmed)
-  confirmedRef.current = onConfirmed
+  const receiptConfirmedRef = useRef(onReceiptConfirmed)
+  receiptConfirmedRef.current = onReceiptConfirmed
   const inFlightRef = useRef(false)
 
   const load = async () => {
@@ -336,17 +343,13 @@ export function useReply(
     startRef.current?.()
     setBusy(true)
     setTimedOut(false)
+    setUnconfirmedNotice(false)
     setError('')
     setRefusalCode('')
     setRefusalRecorded(false)
     setNotWaitingState('')
     const sentScreen = screen
-    const sentOpts = choices(sentScreen.text, targetRef.current.agent)
     const chosenKey = 'keys' in body ? (body.choiceKey ?? (body.keys.length === 1 ? body.keys[0] : null)) : null
-    const chosenLabel =
-      'keys' in body
-        ? (body.choice || sentOpts.find((o) => o.key === chosenKey)?.label || body.keys.join(' '))
-        : body.text
     setSendingKey(chosenKey)
     seq.current++ // a refresh still on its way must not replace what this answer meets
     setReading(false)
@@ -354,12 +357,12 @@ export function useReply(
       const apiBody = 'keys' in body
         ? { keys: body.keys, ...(body.choice ? { choice: body.choice } : {}) }
         : { text: body.text }
-      await targetRef.current.reply({
+      const replyRes = (await targetRef.current.reply({
         digest: sentScreen.digest,
         ...(sentScreen.instance_id ? { instance_id: sentScreen.instance_id } : {}),
         alive: () => live.current,
         ...apiBody,
-      })
+      })) as { ok?: boolean; receipt_pending?: boolean; receipt_verify_id?: string; receipt_instance_id?: string } | undefined
       // The text sent goes from what is kept for the pane (not a newer one
       // typed while this answer was on its way).
       if ('text' in body && normalizeInlineText(getReplyDraft(draftKey)).trim() === body.text) {
@@ -367,43 +370,71 @@ export function useReply(
         // (Shown too, not only kept: the next question here starts empty.)
         if (live.current) setTextState((v) => (normalizeInlineText(v).trim() === body.text ? '' : v))
       }
-      if (confirmScreen && live.current) {
-        let dismissed = false
-        let lastFresh: Screen | null = null
-        for (const delay of RECEIPT_POLL_DELAYS_MS) {
-          await new Promise<void>((r) => setTimeout(r, delay))
-          if (!live.current) return
-          try {
-            const fresh = await targetRef.current.screen()
-            if (!live.current) return
-            lastFresh = fresh
-            const freshOpts = choices(fresh.text, targetRef.current.agent)
-            if (isPromptDismissed(sentScreen, fresh, sentOpts, freshOpts)) {
-              dismissed = true
-              break
-            }
-          } catch (screenErr) {
-            if (screenErr instanceof ApiError && screenErr.code === 'not_waiting') {
-              dismissed = true
-              break
-            }
-            // Transient screen read failure: keep trying until timeout budget ends.
+      // Wait for server-side post-reply screen verification over /api/events/ws
+      // (the client NEVER self-declares a receipt or writes /approval-receipts).
+      if (confirmScreen && live.current && replyRes?.receipt_pending && replyRes.receipt_verify_id && sessionId) {
+        const verifyId = replyRes.receipt_verify_id
+        const expectedInst = replyRes.receipt_instance_id || sentScreen.instance_id || ''
+        const outcome = await new Promise<
+          | { kind: 'receipt'; receipt: PushApprovalReceipt }
+          | { kind: 'status'; status: 'timeout' | 'unconfirmed' }
+          | { kind: 'fallback' }
+        >((resolveWait) => {
+          let settled = false
+          const finish = (v: { kind: 'receipt'; receipt: PushApprovalReceipt } | { kind: 'status'; status: 'timeout' | 'unconfirmed' } | { kind: 'fallback' }) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            offRec()
+            offStatus()
+            resolveWait(v)
           }
+          const offRec = onPushApprovalReceipt((rec) => {
+            if (!receiptMatchesConversation(rec, { sessionId, pane })) return
+            if (expectedInst && rec.instance_id && rec.instance_id !== expectedInst) return
+            finish({ kind: 'receipt', receipt: rec })
+          })
+          const offStatus = onPushApprovalReceiptStatus((st) => {
+            if (st.session_id !== sessionId) return
+            if (st.verify_id && st.verify_id !== verifyId) return
+            if (pane && st.pane && st.pane !== pane) return
+            finish({ kind: 'status', status: st.status })
+          })
+          const timer = setTimeout(() => finish({ kind: 'fallback' }), RECEIPT_CONFIRM_TIMEOUT_MS)
+        })
+        if (!live.current) return
+        if (outcome.kind === 'receipt') {
+          receiptConfirmedRef.current?.(outcome.receipt, sentScreen)
+          if (!quiet) toast(t('reply.sent'))
+          if (live.current) onSent()
+          return
+        }
+        // Reload fresh screen immediately so a newer prompt B appears without delay.
+        let fresh: Screen | null = null
+        try {
+          fresh = await targetRef.current.screen()
+        } catch {
+          fresh = null
         }
         if (!live.current) return
-        if (!dismissed) {
-          if (lastFresh) setScreen(lastFresh)
-          guardRef.current?.reset?.()
+        if (fresh) setScreen(fresh)
+        guardRef.current?.reset?.()
+        const isTimeout =
+          outcome.kind === 'status'
+            ? outcome.status === 'timeout'
+            : !!fresh && fresh.digest === sentScreen.digest
+        if (isTimeout) {
           setTimedOut(true)
           setRefusalCode('no_response_timeout')
           setError(t('reply.timeoutNoResponse'))
-          return
+        } else {
+          // Honest neutral status: keys were sent, server could not confirm
+          // that our choice took effect (e.g. another prompt appeared or screen
+          // did not stabilize cleanly). Never display "Allowed".
+          setUnconfirmedNotice(true)
+          setError(t('reply.sentUnconfirmed'))
         }
-        confirmedRef.current?.({
-          choiceKey: chosenKey ?? '',
-          choiceLabel: chosenLabel,
-          sentScreen,
-        })
+        return
       }
       if (!quiet) toast(t('reply.sent'))
       if (live.current) onSent()
@@ -501,7 +532,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, timedOut, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, timedOut, unconfirmedNotice, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -1056,33 +1087,17 @@ function useAnswerKeys(
   }, [on, list])
 }
 
-// What a permission asks, from the log, where the screen shows its end: the
-// last call's command (Bash) or file (an edit), if the last of its words —
-// spaces and the box's own lines aside, as the screen wraps them — are on the
-// screen. null: not that call, or none.
-const SPACES = /[\s│|]+/g
-function fromLog(call: ConvoTool | undefined, screen: string): { kind: 'run' | 'edit'; what: string; desc?: string } | null {
-  if (!call?.detail) return null
-  const run = call.name === 'Bash'
-  const edit = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/.test(call.name)
-  if (!run && !edit) return null
-  const tail = call.detail.replace(SPACES, '').slice(-24)
-  if (tail.length < 4 || !screen.replace(SPACES, '').includes(tail)) return null
-  return { kind: run ? 'run' : 'edit', what: call.detail, desc: run ? call.title : undefined }
-}
-
 // The same, in the conversation, over the composer: the question, what it is
-// of (from the log), its choices (keys 1–9, Esc), a line of text, and the
-// screen itself on demand.
+// of (from the server-verified log command or screen), its choices (keys 1–9,
+// Esc), a line of text, and the screen itself on demand.
 // call: what the log says is asked (the last call of the agent's, not
 // come back): a question of Claude Code's or a plan, drawn from it where
 // the screen shows that very one (see askCard).
 // onAnswered: told when it has been answered here (and when that no longer
 // holds: another question came), so the page says so before the agent's
 // state, read every few seconds, does.
-// pending: the agent's last call not come back, whatever it is — what a
-// permission asks of, drawn from the log where the screen does not show its
-// start (fromLog).
+// pending: the agent's last call not come back, used ONLY when its id matches
+// the server-verified screen instance_id (never fuzzy substring matching).
 // A question's card fades in once, as it comes (motion-1105): the one thing
 // on the page that waits for the person. Once a question (its agent, and
 // the call asking where the log says) — not again as its screen is read
@@ -1111,8 +1126,6 @@ export function InlineReply({
   target,
   sessionId,
   pane,
-  agentSession,
-  username,
   externalReceipt,
   onReceiptConfirmed,
   onLoaded,
@@ -1132,8 +1145,6 @@ export function InlineReply({
   target: ReplyTarget
   sessionId?: string
   pane?: string
-  agentSession?: string
-  username?: string
   externalReceipt?: PushApprovalReceipt | null
   onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onLoaded?: () => void
@@ -1154,12 +1165,8 @@ export function InlineReply({
   const toast = useToast()
   const showTerminal = useContext(ShowTerminal)
   const [sent, setSent] = useState<string | null>(null) // (the screen answered)
-  const [localReceipt, setLocalReceipt] = useState<PushApprovalReceipt | null>(null)
   const answeredRef = useRef(onAnswered)
   answeredRef.current = onAnswered
-  const activeReceipt = externalReceipt ?? localReceipt
-  useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
-  useEffect(() => () => answeredRef.current?.(false), [])
   const [shown, setShown] = useState(false)
   const answered = useRef('')
   const lastSubmitAt = useRef(0)
@@ -1173,7 +1180,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, timedOut, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, timedOut, unconfirmedNotice, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1184,49 +1191,33 @@ export function InlineReply({
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
     confirmScreen: true,
-    onConfirmed: ({ choiceKey, choiceLabel, sentScreen }) => {
-      const createdAt = Date.now()
-      const optimistic: PushApprovalReceipt = {
-        id: 0,
-        session_id: sessionId ?? '',
-        pane: pane ?? '',
-        agent_session: agentSession ?? '',
-        instance_id: sentScreen.instance_id ?? '',
-        tool_name: sentScreen.log_tool_name ?? pending?.name ?? '',
-        command: sentScreen.log_command ?? pending?.detail ?? '',
-        choice_key: choiceKey,
-        choice_label: choiceLabel,
-        username: username ?? '',
-        created_at: createdAt,
-      }
-      setLocalReceipt(optimistic)
-      if (sessionId) {
-        void api<{ receipt: PushApprovalReceipt }>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/approval-receipts`, {
-          pane: pane ?? '',
-          agent_session: agentSession ?? '',
-          instance_id: sentScreen.instance_id ?? '',
-          tool_name: sentScreen.log_tool_name ?? pending?.name ?? '',
-          command: sentScreen.log_command ?? pending?.detail ?? '',
-          choice_key: choiceKey,
-          choice_label: choiceLabel,
-        }).then(
-          (res) => {
-            if (res?.receipt) {
-              setLocalReceipt(res.receipt)
-              onReceiptConfirmed?.(res.receipt)
-            } else {
-              onReceiptConfirmed?.(optimistic)
-            }
-          },
-          () => {
-            onReceiptConfirmed?.(optimistic)
-          },
-        )
-      } else {
-        onReceiptConfirmed?.(optimistic)
-      }
+    sessionId,
+    pane,
+    onReceiptConfirmed: (receipt, sentScreen) => {
+      receiptScreenRef.current = sentScreen
+      setLocalReceipt(receipt)
+      onReceiptConfirmed?.(receipt)
     },
   })
+  const [localReceipt, setLocalReceipt] = useState<PushApprovalReceipt | null>(null)
+  const receiptScreenRef = useRef<Screen | null>(null)
+  // Item 4: Never let prompt A's receipt hide a newer prompt B.
+  // Clear localReceipt immediately when a fresh screen shows a different prompt,
+  // and ONLY bind externalReceipt when its instance_id matches the active prompt.
+  const matchedExternalReceipt =
+    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id) ? externalReceipt : null
+  const localReceiptValid =
+    localReceipt && (!screen || !isDifferentPromptScreen(receiptScreenRef.current, screen)) ? localReceipt : null
+  const activeReceipt = matchedExternalReceipt ?? localReceiptValid
+  useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
+  useEffect(() => () => answeredRef.current?.(false), [])
+  useEffect(() => {
+    if (localReceipt && screen && isDifferentPromptScreen(receiptScreenRef.current, screen)) {
+      setLocalReceipt(null)
+      receiptScreenRef.current = null
+      setSent(null)
+    }
+  }, [localReceipt, screen])
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
   // failed: said so, not offered again on this prompt.
@@ -1403,8 +1394,12 @@ export function InlineReply({
     if (otherReads.current > 0 && (opts.length > 0 || otherReads.current >= 2)) {
       otherReads.current = 0
       setSent(null)
+      if (localReceipt && isDifferentPromptScreen(receiptScreenRef.current, screen)) {
+        setLocalReceipt(null)
+        receiptScreenRef.current = null
+      }
     }
-  }, [sent, screen, opts.length])
+  }, [sent, screen, opts.length, localReceipt])
   const pre = useRef<HTMLPreElement>(null)
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
@@ -1417,14 +1412,22 @@ export function InlineReply({
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })
-  // (What is asked not told apart on the screen, the screen itself shows; a
-  // question of Claude Code's is all its choices.)
-  // (Not told apart there — a long command, the box's top gone up off the
-  // screen — what the log says it asks: its command or file, where the
-  // screen does show that very one (its end found there). 11-05: a long
-  // heredoc showed as a stretch of code from its middle, no telling what.)
-  const logged = !!screen && !ocLiveOnly && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
-  const needScreen = !!screen && (ocLiveOnly || (!block && !cx && !dv && !folds(screen) && !logged))
+  // C3 (hardened): Prefer server-verified log command ONLY for bound run
+  // commands (no fuzzy substring match, never replace file-edit diffs with
+  // bare file paths). For Edit/Write/NotebookEdit, keep the full diff intact
+  // (folded at >12 lines) and surface the path as title.
+  const authCmd = screen
+    ? resolveAuthoritativeCommand({
+        screenLogCommand: screen.log_command,
+        screenLogCommandKind: screen.log_command_kind,
+        screenLogToolName: screen.log_tool_name,
+        screenLogDescription: screen.log_description,
+        screenInstanceId: screen.instance_id,
+        contentMismatch: screen.content_mismatch,
+        pending,
+      })
+    : { lines: null, fromLog: false }
+  const needScreen = !!screen && (ocLiveOnly || (!authCmd.lines && !block && !cx && !dv && !folds(screen)))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
   const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
@@ -1571,6 +1574,7 @@ export function InlineReply({
   const activeRefusalCode = sendRefusalCode || driven.refusalCode || ''
   const needsTerminal =
     timedOut ||
+    unconfirmedNotice ||
     notWaitingState === 'in_terminal' ||
     activeRefusalCode === 'no_response_timeout' ||
     activeRefusalCode === 'cannot_verify' ||
@@ -1698,11 +1702,11 @@ export function InlineReply({
   const escAction = screen ? escActionOf(screen.text) : 'reject'
   const shownQ = block?.agent
     ? formatScreenSubagentHeading(block, t)
-    : (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run'
-      ? /^Do you want to proceed\?$/i.test(q) || logged
+    : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
+      ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
         ? t('convo.askRun')
         : questionText(q)
-      : logged?.kind === 'edit'
+      : !block && authCmd.filePathTitle
         ? t('convo.askEdit')
         : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
@@ -1729,24 +1733,17 @@ export function InlineReply({
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
       {(() => {
-        // C3: Prefer complete command/input from the session log over wrapped
-        // or clipped terminal screen text when available (Claude, Codex, Agy).
-        const authCmd = screen
-          ? resolveAuthoritativeCommand({
-              screenLogCommand: screen.log_command,
-              screenLogDesc: screen.log_description,
-              pending,
-              screenText: screen.text,
-            })
-          : null
-        if (authCmd) {
+        if (authCmd.lines && authCmd.lines.length > 0) {
           const descList = authCmd.desc ? [authCmd.desc] : block?.desc
           return <Asked lines={authCmd.lines} desc={descList} notes={block?.notes} rawLines onOpenTerminal={showTerminal} />
         }
+        const fileTitle = authCmd.filePathTitle
+        const blockDesc = fileTitle
+          ? [fileTitle, ...(block?.desc ?? []).filter((d) => d.trim() !== fileTitle)]
+          : block?.desc
         return (
           <>
-            {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
-            {logged && <Asked lines={logged.what.replace(/\r\n/g, '\n').split('\n')} desc={logged.desc ? [logged.desc] : undefined} rawLines onOpenTerminal={showTerminal} />}
+            {block && <Asked lines={block.lines} reason={block.reason} desc={blockDesc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
             {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
           </>
         )

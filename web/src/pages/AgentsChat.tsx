@@ -3538,6 +3538,29 @@ function atHome(sid: string, p: string): Promise<string> {
 
 const tmuxBgOf = (e: Entry) => (e.row || e.pane ? {} : readTmuxBg(tmuxCmds, e.key, Date.now(), TMUX_CMDS_FRESH))
 
+// Tracks true client-observed waiting start time for rows whose blocked state
+// is inferred from the conversation log before herdr reports status="blocked"
+// (so the waiting banner never mixes turn-start convoWorkingSince with true
+// wait-start timestamps).
+const observedWaitingSince = new Map<string, number>()
+
+function resolveRowWaitingSince(key: string, blocked: boolean, herdrWaitSince: number | undefined, now: number): number | undefined {
+  if (!blocked) {
+    observedWaitingSince.delete(key)
+    return undefined
+  }
+  if (herdrWaitSince && herdrWaitSince > 0) {
+    observedWaitingSince.set(key, herdrWaitSince)
+    return herdrWaitSince
+  }
+  let ts = observedWaitingSince.get(key)
+  if (!ts) {
+    ts = now
+    observedWaitingSince.set(key, ts)
+  }
+  return ts
+}
+
 // Shared sidebar/list row builder: derives every row uniformly from herdr's
 // summary and the shared kept conversation cache (never branching on `current`
 // for tasks, status, title, or icons), so switching sessions only moves the
@@ -3555,7 +3578,14 @@ function buildAgentListRows(opts: {
   const { entries, all, pins, currentKey, splitKeys, placedAs, onPick, menuOf } = opts
   const hosts = hostCount(entries)
   const wsByKey = new Map<string, string>()
-  for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
+  const liveKeys = new Set<string>()
+  for (const e of entries) {
+    liveKeys.add(e.key)
+    if (e.row) wsByKey.set(e.key, e.row.wsId)
+  }
+  for (const k of observedWaitingSince.keys()) {
+    if (!liveKeys.has(k)) observedWaitingSince.delete(k)
+  }
   const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
   const now = Date.now()
   const waitFmt: TmuxWaitFormatter = {
@@ -3722,6 +3752,12 @@ function buildAgentListRows(opts: {
         tasks,
         bgOverflow: bgInfo.overflowCount || undefined,
         since,
+        waitingSince: resolveRowWaitingSince(
+          e.key,
+          !rowUnavailable && st === 'blocked',
+          raw === 'blocked' && r.a.since && r.a.since > 0 ? r.a.since : undefined,
+          now,
+        ),
         createdAt: r.a.created_at,
         current: sideCurrent,
         inSplit: sideInSplit,
@@ -3786,6 +3822,7 @@ function buildAgentListRows(opts: {
       tasks: tmuxTasks,
       bgOverflow: tmuxBgInfo.overflowCount || undefined,
       since: keptFresh && tmuxStatus === 'working' ? kept.workingSince : undefined,
+      waitingSince: resolveRowWaitingSince(e.key, e.s.state !== 'reconnecting' && tmuxStatus === 'blocked', undefined, now),
       current: sideCurrent,
       inSplit: sideInSplit,
       placeAs,
@@ -7197,7 +7234,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     let cancelled = false
     const qs = new URLSearchParams()
     if (receiptPane) qs.set('pane', receiptPane)
-    if (receiptAgentSession) qs.set('agent_session', receiptAgentSession)
     void api<{ receipts?: PushApprovalReceipt[] }>('GET', `/api/sessions/${encodeURIComponent(sid)}/approval-receipts?${qs.toString()}`)
       .then((res) => {
         if (!cancelled && Array.isArray(res?.receipts)) setReceipts(res.receipts)
@@ -7319,9 +7355,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               target={replyTo}
               sessionId={sid}
               pane={cur.pane}
-              agentSession={receiptAgentSession}
-              username={me?.username ?? ''}
-              externalReceipt={liveReceipt && (!waitSinceKey || liveReceipt.created_at >= waitSinceKey - 5000) ? liveReceipt : null}
+              externalReceipt={liveReceipt}
               onReceiptConfirmed={handleReceiptConfirmed}
               resizedAt={0}
               active={kActive}

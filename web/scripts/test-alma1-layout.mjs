@@ -131,14 +131,12 @@ window.__renderAlma1 = function(theme, lang, width) {
         { cls: 'is-blocked', label: '审批', title: 'fix-production-oauth-callback-and-cookie-rotation-pipeline', now: '请求运行 npm test -- --runInBand' },
         { cls: 'is-blocked', label: '提问', title: 'design-multi-tenant-billing-schema-migration', now: '请问本次迁移是否需要保留旧字段？' },
         { cls: '', label: '等你输入', title: 'investigate-slow-postgres-query-on-audit-logs', now: '等你输入下一步指示' },
-        { cls: 'is-exited', label: '已退出', title: 'build-arm64-release-artifacts', now: '会话已退出' },
         { cls: 'is-failed', label: '出错', title: 'sync-remote-corrald-binary-upgrade', now: '连接远程主机失败' },
       ]
     : [
         { cls: 'is-blocked', label: 'Approve', title: 'fix-production-oauth-callback-and-cookie-rotation-pipeline', now: 'Wants to run npm test -- --runInBand' },
         { cls: 'is-blocked', label: 'Question', title: 'design-multi-tenant-billing-schema-migration', now: 'Should the migration keep legacy columns?' },
         { cls: '', label: 'Your turn', title: 'investigate-slow-postgres-query-on-audit-logs', now: 'Waiting for your next instruction' },
-        { cls: 'is-exited', label: 'Exited', title: 'build-arm64-release-artifacts', now: 'Session exited' },
         { cls: 'is-failed', label: 'Error', title: 'sync-remote-corrald-binary-upgrade', now: 'Remote host connection failed' },
       ];
 
@@ -158,11 +156,11 @@ window.__renderAlma1 = function(theme, lang, width) {
     '<div class="' + rootCls + ' alma1-stage">' +
       '<div class="alma1-split' + (narrow ? ' is-narrow' : '') + '">' +
         '<aside class="alma1-sidebar">' +
-          '<div class="convo-host-filters" role="group">' +
-            '<button type="button" class="convo-host-chip is-on"><span class="convo-host-chip-name">' + allHostsLabel + '</span></button>' +
-            '<button type="button" class="convo-host-chip"><span class="convo-host-dot is-blocked"></span><span class="convo-host-chip-name">prod-gpu-cluster-east-01</span></button>' +
-            '<button type="button" class="convo-host-chip"><span class="convo-host-dot is-done"></span><span class="convo-host-chip-name">staging-worker-very-long-hostname-02</span></button>' +
-            '<button type="button" class="convo-host-chip"><span class="convo-host-chip-name">dev-workstation-03</span></button>' +
+          '<div class="convo-host-filters" role="tablist">' +
+            '<button type="button" role="tab" aria-selected="true" tabindex="0" class="convo-host-chip is-on"><span class="convo-host-chip-name">' + allHostsLabel + '</span></button>' +
+            '<button type="button" role="tab" aria-selected="false" tabindex="-1" aria-label="prod-gpu-cluster-east-01 (approval waiting)" class="convo-host-chip"><span class="convo-host-dot is-blocked"></span><span class="convo-host-chip-name">prod-gpu-cluster-east-01</span></button>' +
+            '<button type="button" role="tab" aria-selected="false" tabindex="-1" aria-label="staging-worker-very-long-hostname-02 (unread result)" class="convo-host-chip"><span class="convo-host-dot is-done"></span><span class="convo-host-chip-name">staging-worker-very-long-hostname-02</span></button>' +
+            '<button type="button" role="tab" aria-selected="false" tabindex="-1" class="convo-host-chip"><span class="convo-host-chip-name">dev-workstation-03</span></button>' +
           '</div>' +
           '<div class="convo-list">' +
             '<div class="convo-list-sec">' +
@@ -318,7 +316,7 @@ window.__bench200RowsDom = function() {
   host.className = 'term-root light convo-list';
   document.body.innerHTML = '';
   document.body.appendChild(host);
-  const reasons = ['审批', '提问', '等你输入', '已退出', '出错'];
+  const reasons = ['审批', '提问', '等你输入', '出错'];
   const t0 = performance.now();
   let buf = '<div class="convo-list-sec">';
   for (let i = 0; i < 200; i++) {
@@ -451,7 +449,7 @@ window.__bench200RowsDom = function() {
             assert.ok(d.w >= 5 && d.h >= 5 && d.inside, `[${ctx}] host pending dot invalid: ${JSON.stringify(d)}`)
           }
 
-          assert.equal(m.reasonMetrics.length, 5, `[${ctx}] expected 5 reason tags`)
+          assert.equal(m.reasonMetrics.length, 4, `[${ctx}] expected 4 reason tags`)
           for (const r of m.reasonMetrics) {
             assert.equal(r.lines, 1, `[${ctx}] reason tag "${r.text}" must not wrap (lines=${r.lines})`)
             assert.equal(r.insideRow, true, `[${ctx}] reason tag "${r.text}" overflowed row`)

@@ -5,11 +5,9 @@ import type { PushApprovalReceipt } from './pushEventsLogic'
 // folding with a "Show all (N lines)" toggle (C3).
 export const COMMAND_FOLD_LINES = 12
 
-// How long Corral re-reads the terminal screen after sending an approval key
-// before concluding the terminal did not respond and reverting the card to
-// selectable state with an error + "Open terminal" button (C1/C2).
-export const RECEIPT_CONFIRM_TIMEOUT_MS = 5000
-export const RECEIPT_POLL_DELAYS_MS = [200, 350, 500, 700, 900, 1100, 1250] as const
+// Client safety fallback timeout (slightly above the server's 5s verification
+// window) so the card never stays stuck in "Sending..." if the WS drops.
+export const RECEIPT_CONFIRM_TIMEOUT_MS = 6500
 
 export interface FoldedLines {
   visible: string[]
@@ -19,189 +17,191 @@ export interface FoldedLines {
 }
 
 export function foldCommandLines(
-  lines: readonly string[],
+  lines: string[],
   expanded: boolean,
-  limit = COMMAND_FOLD_LINES,
+  maxLines: number = COMMAND_FOLD_LINES,
 ): FoldedLines {
   const total = lines.length
-  if (total <= limit) {
-    return { visible: [...lines], total, folded: false, canCollapse: false }
+  if (total <= maxLines) {
+    return { visible: lines, total, folded: false, canCollapse: false }
   }
   if (expanded) {
-    return { visible: [...lines], total, folded: false, canCollapse: true }
+    return { visible: lines, total, folded: false, canCollapse: true }
   }
-  return { visible: lines.slice(0, limit), total, folded: true, canCollapse: false }
+  return { visible: lines.slice(0, maxLines), total, folded: true, canCollapse: false }
 }
-
-const SPACES_AND_BOX = /[\s│┃|]+/g
 
 export interface AuthoritativeCommandInput {
   screenLogCommand?: string
-  screenLogDesc?: string
-  pending?: { name: string; detail?: string; title?: string }
-  screenText: string
+  screenLogCommandKind?: string
+  screenLogToolName?: string
+  screenLogDescription?: string
+  screenInstanceId?: string
+  contentMismatch?: boolean
+  pending?: { id?: string; name: string; title?: string; detail?: string }
 }
 
-export interface AuthoritativeCommand {
-  lines: string[]
+export interface AuthoritativeCommandResult {
+  // Non-null ONLY when the server has explicitly verified a run-command text
+  // bound to the current prompt (never replaces file-edit diffs with a path
+  // and never guesses via substring matching).
+  lines: string[] | null
+  // For file-edit/write approvals (Edit/MultiEdit/Write/NotebookEdit), carries
+  // the verified file path for the card header while leaving the full screen
+  // diff intact.
+  filePathTitle?: string
   desc?: string
   fromLog: boolean
 }
 
-// Prefers the full command/path from the agent's session log (backend-verified
-// screen.log_command or matching pending log tool call) over wrapped/clipped
-// terminal screen text (C3 / report 5.2).
-export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): AuthoritativeCommand | null {
-  const logCmd = input.screenLogCommand?.replace(/\r\n/g, '\n')
-  if (logCmd && logCmd.trim()) {
-    return {
-      lines: logCmd.split('\n'),
-      desc: input.screenLogDesc?.trim() || undefined,
-      fromLog: true,
-    }
+const FILE_EDIT_TOOLS = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/i
+const RUN_COMMAND_TOOLS = /^(?:Bash|exec|exec_command|run_command|shell)$/i
+
+function isFileEditApproval(kind?: string, toolName?: string): boolean {
+  if (kind && (kind === 'edit' || kind === 'write')) return true
+  if (toolName && FILE_EDIT_TOOLS.test(toolName.trim())) return true
+  return false
+}
+
+// Selects authoritative command text strictly from server-verified log bindings
+// (instance_id / verified screen.log_command). Never performs fuzzy head/tail
+// substring matching, never overrides when content_mismatch is flagged, and
+// never replaces file-edit diffs with a bare file path.
+export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): AuthoritativeCommandResult {
+  if (input.contentMismatch) {
+    return { lines: null, fromLog: false }
   }
-  const p = input.pending
-  if (p?.detail) {
-    const isRun = p.name === 'Bash' || p.name === 'run_command' || p.name === 'shell'
-    const isEdit = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/.test(p.name)
-    if (isRun || isEdit) {
-      const normalizedScreen = input.screenText.replace(SPACES_AND_BOX, '')
-      const normalizedDetail = p.detail.replace(SPACES_AND_BOX, '')
-      const tail = normalizedDetail.slice(-24)
-      const head = normalizedDetail.slice(0, 24)
-      if ((tail.length >= 4 && normalizedScreen.includes(tail)) || (head.length >= 4 && normalizedScreen.includes(head))) {
-        return {
-          lines: p.detail.replace(/\r\n/g, '\n').split('\n'),
-          desc: isRun && p.title ? p.title : undefined,
-          fromLog: true,
-        }
+  const serverCmd = input.screenLogCommand?.replace(/\r\n/g, '\n')
+  if (serverCmd && serverCmd.trim()) {
+    if (isFileEditApproval(input.screenLogCommandKind, input.screenLogToolName)) {
+      return {
+        lines: null,
+        filePathTitle: serverCmd.trim(),
+        desc: input.screenLogDescription || undefined,
+        fromLog: false,
+      }
+    }
+    // Only replace the body when the server bound a command execution payload
+    // (either kind === 'run' or Codex log_command where kind is omitted).
+    if (!input.screenLogCommandKind || input.screenLogCommandKind === 'run') {
+      return {
+        lines: serverCmd.split('\n'),
+        desc: input.screenLogDescription || undefined,
+        fromLog: true,
       }
     }
   }
-  return null
+  // Exact instance-ID match against pending log tool call (never fuzzy substring).
+  const p = input.pending
+  if (p?.detail?.trim() && input.screenInstanceId && p.id && p.id === input.screenInstanceId) {
+    if (FILE_EDIT_TOOLS.test(p.name)) {
+      return { lines: null, filePathTitle: p.detail.trim(), fromLog: false }
+    }
+    if (RUN_COMMAND_TOOLS.test(p.name)) {
+      return {
+        lines: p.detail.replace(/\r\n/g, '\n').split('\n'),
+        desc: p.title || undefined,
+        fromLog: true,
+      }
+    }
+  }
+  return { lines: null, fromLog: false }
 }
 
-export interface ScreenSnapshotLike {
-  text: string
-  digest: string
-  instance_id?: string
-}
-
-export interface ChoiceLike {
-  key: string
-  label: string
-}
-
-// Determines whether a subsequent screen read confirms that the previously
-// displayed approval prompt has disappeared (C1/C2).
-export function isPromptDismissed(
-  sent: ScreenSnapshotLike,
-  fresh: ScreenSnapshotLike,
-  sentChoices: readonly ChoiceLike[],
-  freshChoices: readonly ChoiceLike[],
+// Reports whether freshScreen shows a different prompt than prevScreen (e.g.
+// prompt B appeared after prompt A), so the card immediately clears A's receipt
+// and never lets A's receipt hide B's buttons.
+export function isDifferentPromptScreen(
+  prev: { digest: string; instance_id?: string; text?: string } | null | undefined,
+  fresh: { digest: string; instance_id?: string; text?: string } | null | undefined,
 ): boolean {
-  if (fresh.digest === sent.digest) return false
-  if (sent.instance_id && fresh.instance_id && sent.instance_id === fresh.instance_id) {
-    return false
-  }
-  if (sent.instance_id && !fresh.instance_id) {
-    // Only trust cleared instance_id if choices also changed or vanished.
-    if (freshChoices.length === 0) return true
-  }
-  if (sent.instance_id && fresh.instance_id && sent.instance_id !== fresh.instance_id) {
-    return true
-  }
-  if (sentChoices.length > 0 && freshChoices.length === 0) {
-    return true
-  }
-  if (sentChoices.length > 0 && freshChoices.length > 0) {
-    const sameMenu =
-      sentChoices.length === freshChoices.length &&
-      sentChoices.every((o, i) => o.key === freshChoices[i].key && o.label === freshChoices[i].label)
-    if (!sameMenu) return true
-    // Same choices still on screen -> prompt is still waiting unless the
-    // prompt text above the menu changed completely (e.g. a brand new command).
-    const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
-    return norm(sent.text) !== norm(fresh.text) && !sameScreenBody(sent.text, fresh.text)
-  }
-  // Free-form prompt without numbered choices: any digest change counts as response.
-  return fresh.digest !== sent.digest
+  if (!prev || !fresh) return false
+  if (prev.instance_id && fresh.instance_id) return prev.instance_id !== fresh.instance_id
+  if (!prev.instance_id && fresh.instance_id) return true
+  if (prev.instance_id && !fresh.instance_id && prev.digest !== fresh.digest) return true
+  if (prev.digest === fresh.digest) return false
+  return (prev.text ?? '').trim() !== (fresh.text ?? '').trim()
 }
 
-function sameScreenBody(a: string, b: string): boolean {
-  // Ignore subtle countdown/spinner ticks while the same prompt box stays up.
-  const stripTicks = (s: string) =>
-    s
-      .replace(/automatically (?:deny|block) this request in [^\n.]+/gi, 'countdown')
-      .replace(/[\u2800-\u28ff]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-  return stripTicks(a) === stripTicks(b)
+// Checks whether a server receipt belongs strictly to the active prompt on screen
+// (requires matching non-empty instance_id; never matches by time window).
+export function receiptMatchesActivePrompt(
+  receipt: Pick<PushApprovalReceipt, 'instance_id'> | null | undefined,
+  screenInstanceId?: string,
+): boolean {
+  if (!receipt) return false
+  const recInst = receipt.instance_id?.trim() ?? ''
+  const scrInst = screenInstanceId?.trim() ?? ''
+  if (!recInst || !scrInst) return false
+  return recInst === scrInst
 }
 
 export function formatReceiptWhen(
-  createdAt: number,
-  now: number,
-  tr: (key: I18nKey, params?: Record<string, string | number>) => string,
-  relTimeFn?: (ts: number, now: number) => string,
+  createdAtMs: number,
+  nowMs: number,
+  tr: (k: I18nKey, p?: Record<string, string | number>) => string,
+  rel?: (ms: number) => string,
 ): string {
-  const ageMs = Math.max(0, now - createdAt)
-  if (ageMs < 45_000) return tr('reply.receiptJustNow')
-  if (relTimeFn) return relTimeFn(createdAt, now)
-  const mins = Math.max(1, Math.floor(ageMs / 60_000))
-  if (mins < 60) return tr('convo.short.m', { n: mins })
+  const diff = Math.max(0, nowMs - createdAtMs)
+  if (diff < 45_000) return tr('reply.receiptJustNow')
+  if (rel) return rel(createdAtMs)
+  const mins = Math.floor(diff / 60_000)
+  if (mins < 60) return `${mins}m`
   const hrs = Math.floor(mins / 60)
-  if (hrs < 48) return tr('convo.short.h', { n: hrs })
-  return tr('convo.short.d', { n: Math.floor(hrs / 24) })
+  return `${hrs}h`
 }
 
 export function formatReceiptText(
   receipt: Pick<PushApprovalReceipt, 'choice_label' | 'username' | 'created_at'>,
-  now: number,
-  tr: (key: I18nKey, params?: Record<string, string | number>) => string,
+  nowMs: number,
+  tr: (k: I18nKey, p?: Record<string, string | number>) => string,
   translateChoice?: (label: string) => { text: string },
-  relTimeFn?: (ts: number, now: number) => string,
+  rel?: (ms: number) => string,
 ): string {
-  const rawChoice = receipt.choice_label.trim()
-  const choice = translateChoice ? translateChoice(rawChoice).text : rawChoice
-  const when = formatReceiptWhen(receipt.created_at, now, tr, relTimeFn)
+  const raw = receipt.choice_label.trim()
+  let label = raw
+  if (raw === 'Answered') {
+    label = tr('reply.answeredChoice')
+  } else if (translateChoice) {
+    label = translateChoice(raw).text
+  }
+  const when = formatReceiptWhen(receipt.created_at, nowMs, tr, rel)
   const user = receipt.username.trim()
   if (user) {
-    return tr('reply.receiptLine', { choice, when, user })
+    return tr('reply.receiptLine', { choice: label, when, user })
   }
-  return tr('reply.receiptLineNoUser', { choice, when })
+  return tr('reply.receiptLineNoUser', { choice: label, when })
 }
 
 export function mergeApprovalReceipts(
-  existing: readonly PushApprovalReceipt[],
+  prev: PushApprovalReceipt[],
   incoming: PushApprovalReceipt,
-  maxKeep = 30,
+  maxItems: number = 30,
 ): PushApprovalReceipt[] {
-  const next = existing.filter((r) => {
-    if (incoming.id > 0 && r.id === incoming.id) return false
-    if (incoming.instance_id && r.instance_id && r.instance_id === incoming.instance_id && (r.pane ?? '') === (incoming.pane ?? '')) {
-      return false
+  const idx = prev.findIndex((r) => {
+    if (incoming.id > 0 && r.id === incoming.id) return true
+    if (incoming.instance_id && r.instance_id === incoming.instance_id && (r.pane ?? '') === (incoming.pane ?? '') && r.session_id === incoming.session_id) {
+      return true
     }
-    return true
+    return false
   })
-  next.push(incoming)
+  const next = idx >= 0 ? [...prev.slice(0, idx), incoming, ...prev.slice(idx + 1)] : [...prev, incoming]
   next.sort((a, b) => a.created_at - b.created_at || a.id - b.id)
-  if (next.length > maxKeep) return next.slice(-maxKeep)
-  return next
+  return next.length > maxItems ? next.slice(next.length - maxItems) : next
 }
 
+// Strict Corral session boundary: a receipt only matches the exact session_id
+// (and pane when present) that issued it — never cross-session by shared pane.
 export function receiptMatchesConversation(
   receipt: PushApprovalReceipt,
   ctx: { sessionId: string; pane?: string; agentSession?: string },
 ): boolean {
+  if (!ctx.sessionId || receipt.session_id !== ctx.sessionId) return false
   const wantPane = ctx.pane ?? ''
   const gotPane = receipt.pane ?? ''
   if (wantPane && gotPane && wantPane !== gotPane) return false
-  if (receipt.session_id === ctx.sessionId) return true
-  // Cross-user receipt on a different Corral session attached to the same
-  // underlying remote server pane (server already filtered recipients by serverKey).
-  if (ctx.agentSession && receipt.agent_session) {
-    return ctx.agentSession === receipt.agent_session
+  if (ctx.agentSession && receipt.agent_session && ctx.agentSession !== receipt.agent_session) {
+    return false
   }
-  return !!wantPane && wantPane === gotPane
+  return true
 }

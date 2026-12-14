@@ -43,8 +43,8 @@ export interface PushSessionStateMsg {
 export interface PushApprovalReceipt {
   id: number
   session_id: string
+  owner_id?: number
   host_id?: number
-  server_key?: string
   pane?: string
   agent_session?: string
   instance_id?: string
@@ -62,6 +62,19 @@ export interface PushApprovalReceiptMsg {
   receipt: PushApprovalReceipt
 }
 
+export interface PushApprovalReceiptStatus {
+  session_id: string
+  pane?: string
+  instance_id?: string
+  verify_id?: string
+  status: 'timeout' | 'unconfirmed'
+}
+
+export interface PushApprovalReceiptStatusMsg {
+  t: 'approval_receipt_status'
+  status: PushApprovalReceiptStatus
+}
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
@@ -70,6 +83,7 @@ export type PushServerMsg =
   | PushInPageAlertMsg
   | PushSessionStateMsg
   | PushApprovalReceiptMsg
+  | PushApprovalReceiptStatusMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -194,8 +208,8 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
             username: rec.username,
             created_at: rec.created_at,
           }
+          if (typeof rec.owner_id === 'number' && Number.isFinite(rec.owner_id)) receipt.owner_id = rec.owner_id
           if (typeof rec.host_id === 'number' && Number.isFinite(rec.host_id)) receipt.host_id = rec.host_id
-          if (typeof rec.server_key === 'string' && rec.server_key) receipt.server_key = rec.server_key
           if (typeof rec.pane === 'string' && rec.pane) receipt.pane = rec.pane
           if (typeof rec.agent_session === 'string' && rec.agent_session) receipt.agent_session = rec.agent_session
           if (typeof rec.instance_id === 'string' && rec.instance_id) receipt.instance_id = rec.instance_id
@@ -204,6 +218,26 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           if (typeof rec.choice_key === 'string' && rec.choice_key) receipt.choice_key = rec.choice_key
           if (typeof rec.user_id === 'number' && Number.isFinite(rec.user_id)) receipt.user_id = rec.user_id
           return { t: 'approval_receipt', receipt }
+        }
+        return null
+      }
+      case 'approval_receipt_status': {
+        const st = v.status as Record<string, unknown> | undefined
+        if (
+          st &&
+          typeof st === 'object' &&
+          typeof st.session_id === 'string' &&
+          st.session_id &&
+          (st.status === 'timeout' || st.status === 'unconfirmed')
+        ) {
+          const out: PushApprovalReceiptStatus = {
+            session_id: st.session_id,
+            status: st.status,
+          }
+          if (typeof st.pane === 'string' && st.pane) out.pane = st.pane
+          if (typeof st.instance_id === 'string' && st.instance_id) out.instance_id = st.instance_id
+          if (typeof st.verify_id === 'string' && st.verify_id) out.verify_id = st.verify_id
+          return { t: 'approval_receipt_status', status: out }
         }
         return null
       }
@@ -387,6 +421,7 @@ export class PushEventClient {
   private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
   private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
+  private approvalReceiptStatusListeners = new Set<(st: PushApprovalReceiptStatus) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -478,6 +513,11 @@ export class PushEventClient {
   onApprovalReceipt(fn: (receipt: PushApprovalReceipt) => void): () => void {
     this.approvalReceiptListeners.add(fn)
     return () => void this.approvalReceiptListeners.delete(fn)
+  }
+
+  onApprovalReceiptStatus(fn: (st: PushApprovalReceiptStatus) => void): () => void {
+    this.approvalReceiptStatusListeners.add(fn)
+    return () => void this.approvalReceiptStatusListeners.delete(fn)
   }
 
   onAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
@@ -662,6 +702,10 @@ export class PushEventClient {
         }
         case 'approval_receipt': {
           this.approvalReceiptListeners.forEach((fn) => fn(msg.receipt))
+          break
+        }
+        case 'approval_receipt_status': {
+          this.approvalReceiptStatusListeners.forEach((fn) => fn(msg.status))
           break
         }
         case 'pong':

@@ -41,6 +41,7 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -9354,6 +9355,45 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		resp := map[string]any{"ok": true, "in_box": inBox}
 		if codexQueued {
 			resp["queued"] = true
+		}
+		if what == "send" && b.Pane != "" {
+			s.waitAlerts.resetApprovalCount(s.paneAlertTag(sess, b.Pane))
+		}
+		if what == "reply" {
+			if choiceKey, ok := isApprovalChoiceReply(b.Keys, text); ok {
+				choiceLabel := verifiedChoiceLabelFromScreen(front.agent, initialReplyScreen, choiceKey, b.Choice)
+				if choiceLabel != "" {
+					u := currentUser(r)
+					var actorID int64
+					actorUser := ""
+					if u != nil {
+						actorID = u.ID
+						actorUser = u.Username
+					}
+					verifyID := s.startScreenApprovalConfirm(screenReceiptConfirmReq{
+						sess:          sess,
+						socket:        socket,
+						pane:          b.Pane,
+						agentKind:     front.agent,
+						agentSession:  front.sid,
+						logPath:       front.log,
+						origScreen:    initialReplyScreen,
+						origInstID:    semInstanceID,
+						choiceKey:     choiceKey,
+						choiceLabel:   choiceLabel,
+						actorID:       actorID,
+						actorUsername: actorUser,
+						isHerdr:       sess.CurrentPersistence() == store.PersistHerdr,
+					})
+					if verifyID != "" {
+						resp["receipt_pending"] = true
+						resp["receipt_verify_id"] = verifyID
+						if semInstanceID != "" {
+							resp["receipt_instance_id"] = semInstanceID
+						}
+					}
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case reason == "corrald_unknown_result":

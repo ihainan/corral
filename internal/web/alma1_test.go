@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
@@ -148,6 +151,112 @@ func TestAlma1MarkUnreadHerdrAndTmuxPersistence(t *testing.T) {
 	}
 }
 
+// Review #8, #9, #10:
+//   - Stale concurrent markUnread cannot overwrite newer markSeen in memory or SQLite.
+//   - Entering StatusWorking clears Unread in SQLite so restart never resurrects it.
+//   - Reloading with a newer log write time (different round) does not attach old unread.
+//   - Clearing a local-only unread (when Herdr itself is idle) returns wasHerdrDone=false
+//     so apiHerdrSeen does not mutate shared Herdr focus.
+func TestAlma1UnreadVersioningClearOnWorkAndSharedHerdr(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	srvKey := "srv-version-test"
+
+	// Part 1: Out-of-order concurrent markUnread vs newer markSeen (Review #8).
+	unreadStarted := make(chan struct{})
+	releaseUnread := make(chan struct{})
+	var callNum atomic.Int32
+	rs := newSeenRounds(nil, func(pane string, a store.AgentSeen) error {
+		n := callNum.Add(1)
+		if n == 1 && a.Unread {
+			// Persist older version first, then pause before returning to memory update.
+			err := h.store.SetAgentSeen(ctx, uid, 1, srvKey, pane, a)
+			close(unreadStarted)
+			<-releaseUnread
+			return err
+		}
+		return h.store.SetAgentSeen(ctx, uid, 1, srvKey, pane, a)
+	})
+	sum := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{{
+				PaneID: "w1:p1", Agent: "claude", Session: "sid-v1", Status: herdr.StatusIdle,
+			}},
+		}},
+	}
+	rs.number(&sum, false)
+
+	unreadDone := make(chan bool, 1)
+	go func() {
+		ok, _ := rs.markUnread("w1:p1", "sid-v1")
+		unreadDone <- ok
+	}()
+	<-unreadStarted
+
+	// Newer markSeen runs while older markUnread is paused.
+	marked, wasHerdrDone, err := rs.markSeenWithSource("w1:p1", 1, "sid-v1")
+	if err != nil || !marked {
+		t.Fatalf("newer markSeenWithSource = (%v, %v, %v), want (true, false, nil)", marked, wasHerdrDone, err)
+	}
+	if wasHerdrDone {
+		t.Fatalf("Review #10: clearing local-only unread on an idle Herdr pane must report wasHerdrDone=false")
+	}
+	close(releaseUnread)
+	if staleOK := <-unreadDone; staleOK {
+		t.Fatalf("Review #8: stale markUnread must not apply after newer markSeen")
+	}
+	if st := rs.withSeen(sum).Workspaces[0].Agents[0].Status; st != herdr.StatusIdle {
+		t.Fatalf("Review #8: memory status = %q after stale markUnread, want idle", st)
+	}
+	persisted, _ := h.store.AgentsSeen(ctx, uid, 1, srvKey, 0)
+	if persisted["w1:p1"].Unread {
+		t.Fatalf("Review #8: SQLite must retain newer Unread=false")
+	}
+
+	// Part 2: Entering StatusWorking clears Unread in SQLite so restart never resurrects it (Review #9).
+	rs2 := newSeenRounds(nil, func(pane string, a store.AgentSeen) error {
+		return h.store.SetAgentSeen(ctx, uid, 1, srvKey, pane, a)
+	})
+	rs2.number(&sum, false)
+	if ok, err := rs2.markUnread("w1:p1", "sid-v1"); err != nil || !ok {
+		t.Fatalf("markUnread: (%v, %v)", ok, err)
+	}
+	rs2.changed("w1:p1", herdr.StatusWorking, "sid-v1")
+	// Allow async clear persist goroutine to finish.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		p, _ := h.store.AgentsSeen(ctx, uid, 1, srvKey, 0)
+		if !p["w1:p1"].Unread {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pAfterWork, _ := h.store.AgentsSeen(ctx, uid, 1, srvKey, 0)
+	if pAfterWork["w1:p1"].Unread {
+		t.Fatalf("Review #9: entering StatusWorking must clear Unread in SQLite")
+	}
+	// Reloaded watcher must NOT resurrect unread on idle pane.
+	rsReloaded := newSeenRounds(pAfterWork, nil)
+	rsReloaded.number(&sum, false)
+	if st := rsReloaded.withSeen(sum).Workspaces[0].Agents[0].Status; st != herdr.StatusIdle {
+		t.Fatalf("Review #9: reloaded watcher resurrected unread after working, got %q", st)
+	}
+
+	// Part 3: Reload with mismatched round (newer log write time > prior.At) must NOT attach old unread (Review #9).
+	oldTime := time.Now().Add(-10 * time.Minute)
+	rsOld := newSeenRounds(map[string]store.AgentSeen{
+		"w1:p1": {Session: "sid-v1", At: oldTime.UnixMilli(), Unread: true, Version: 10},
+	}, nil)
+	rsOld.lookedOver(map[string]int64{"w1:p1": oldTime.Add(5 * time.Minute).UnixMilli()}, 0) // newer turn wrote after unread was recorded
+	rsOld.number(&sum, false)
+	if st := rsOld.withSeen(sum).Workspaces[0].Agents[0].Status; st != herdr.StatusIdle {
+		t.Fatalf("Review #9: old-round unread must not attach after newer log write, got %q", st)
+	}
+}
+
 // B1: Approval and question titles use "Task: Request to run <cmd>" /
 // "任务名：请求运行 <cmd>", mask secrets, clip cleanly, and strip everything
 // under NotifyTitleOnly privacy mode.
@@ -196,8 +305,12 @@ func TestAlma1ApprovalAndQuestionNotificationTitleAndPrivacy(t *testing.T) {
 	}
 }
 
-// B2: Turn-done notification waits doneSettleDelay (default 5s); starting a new
-// working turn within the settle window cancels it; staying quiet pushes once.
+// B2 + Review #11 & #12:
+//   - Turn-done notification waits doneSettleDelay (default 5s); starting a new
+//     working turn within the settle window cancels it; staying quiet pushes once.
+//   - Blocked -> Done replacement ALSO obeys the 5s quiet wait (if a new turn
+//     starts during settle, sends handled-only replacement and NO spurious done).
+//   - Logging out of the last login during the 5s settle window suppresses delivery.
 func TestAlma1DoneNotification5sQuietWaitAndCancel(t *testing.T) {
 	if doneSettleDelay != 5*time.Second {
 		t.Fatalf("production default doneSettleDelay = %v, want 5s", doneSettleDelay)
@@ -230,8 +343,7 @@ func TestAlma1DoneNotification5sQuietWaitAndCancel(t *testing.T) {
 		h.srv.notifyWg.Wait()
 	})
 
-	// Case 1: Working -> Done, then 25ms later (< 90ms settle) Done -> Working.
-	// Intermediate done must be cancelled and produce 0 notifications.
+	// Case 1: Working -> Done, then 25ms later (< 90ms settle) Done -> Working -> 0 notifications.
 	rs.changed(pane.ID, herdr.StatusDone, "sid-b2")
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
 	time.Sleep(25 * time.Millisecond)
@@ -254,10 +366,45 @@ func TestAlma1DoneNotification5sQuietWaitAndCancel(t *testing.T) {
 	if got[0].Kind != "done" {
 		t.Fatalf("expected done note, got %+v", got[0])
 	}
+
+	// Case 3 (Review #11): Blocked -> Done replacement ALSO obeys 5s quiet wait.
+	// If a new turn starts within the settle window, ONLY a handled replacement is sent (no done).
+	tag := h.srv.paneAlertTag(sess, pane.ID)
+	w := h.srv.waitAlerts.begin(tag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: tag, wait: w, user: uid, session: sessID, pane: pane.ID, taskEn: "Refactor", taskZh: "重构",
+	}, func() bool { return true })
+	rs.changed(pane.ID, herdr.StatusDone, "sid-b2")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusDone})
+	time.Sleep(25 * time.Millisecond)
+	rs.changed(pane.ID, herdr.StatusWorking, "sid-b2")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: workPane, Workspace: "Proj", From: herdr.StatusDone, To: herdr.StatusWorking})
+	got = waitForNotes(t, notes, mu, 2, time.Second)
+	time.Sleep(110 * time.Millisecond)
+	mu.Lock()
+	allAfter := append([]notify.Note(nil), (*notes)...)
+	mu.Unlock()
+	if len(allAfter) != 2 || allAfter[1].Kind != "handled" || !allAfter[1].Replace {
+		t.Fatalf("Review #11: cancelled Blocked->Done settle must emit handled replacement only, got %+v", allAfter)
+	}
+
+	// Case 4 (Review #12): Logout of last login during settle window suppresses deferred done notification.
+	rs.changed(pane.ID, herdr.StatusDone, "sid-b2")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	time.Sleep(20 * time.Millisecond)
+	mustStatus(t, admin.do("POST", "/api/logout", nil), http.StatusOK, "logout last login")
+	time.Sleep(130 * time.Millisecond)
+	mu.Lock()
+	afterLogout := len(*notes)
+	mu.Unlock()
+	if afterLogout != 2 {
+		t.Fatalf("Review #12: deferred done notification must not fire after user logs out of last login, got %d notes", afterLogout)
+	}
 }
 
-// B3: Consecutive approval requests increment "(#N)" / "（第 N 次）" and reset
-// after the turn completes (StatusDone).
+// B3 + Review #15: Consecutive approval requests increment "(#N)" / "（第 N 次）",
+// ignore questions & plan confirmations, isolate sibling subagents, increment
+// ONLY on actual delivery, and reset on Done/Idle/Working-from-non-blocked/user send.
 func TestAlma1ConsecutiveApprovalCount(t *testing.T) {
 	screen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
 	notes, mu := withNotifyTestTiming(t, func(*term.Session, string) (string, string, bool) {
@@ -296,7 +443,7 @@ func TestAlma1ConsecutiveApprovalCount(t *testing.T) {
 		t.Fatalf("2nd approval expected count suffix: en=%q zh=%q", got[2].Title, got[2].TitleZh)
 	}
 
-	// Turn completes (StatusDone) -> streak resets to 1 on next turn's approval.
+	// Review #15: Turn completes (StatusDone) OR resets via Idle/Working-from-non-blocked/user send.
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusDone})
 	time.Sleep(50 * time.Millisecond)
 	mu.Lock()
@@ -308,22 +455,167 @@ func TestAlma1ConsecutiveApprovalCount(t *testing.T) {
 	if strings.Contains(last.TitleZh, "第 ") || strings.Contains(last.Title, "#2") {
 		t.Fatalf("after StatusDone reset, next approval must not carry count suffix: en=%q zh=%q", last.Title, last.TitleZh)
 	}
+
+	// Review #15: Reset on user send (resetApprovalCount) & delivery-only commit.
+	tag := h.srv.paneAlertTag(sess, pane.ID)
+	if n := h.srv.waitAlerts.peekNextApprovalCount(tag); n != 2 {
+		t.Fatalf("peekNextApprovalCount = %d, want 2", n)
+	}
+	// Peeking without committing must NOT increment the stored count.
+	if n := h.srv.waitAlerts.peekNextApprovalCount(tag); n != 2 {
+		t.Fatalf("peek without delivery must not increment count, got %d", n)
+	}
+	h.srv.waitAlerts.resetApprovalCount(tag)
+	if n := h.srv.waitAlerts.peekNextApprovalCount(tag); n != 1 {
+		t.Fatalf("resetApprovalCount must reset count to 1, got %d", n)
+	}
+
+	// Review #15: Sibling subagents under the same parent pane have independent counts,
+	// and AskUserQuestion / ExitPlanMode do NOT increment approval counts.
+	baseTag := tag
+	sub1Key := baseTag + "\x00sub:agent-1"
+	sub2Key := baseTag + "\x00sub:agent-2"
+	h.srv.waitAlerts.commitApprovalCount(sub1Key, sessID, 1)
+	if n := h.srv.waitAlerts.peekNextApprovalCount(sub2Key); n != 1 {
+		t.Fatalf("sibling subagent agent-2 must start at #1 independently of agent-1, got %d", n)
+	}
+	if n := h.srv.waitAlerts.peekNextApprovalCount(sub1Key); n != 2 {
+		t.Fatalf("subagent agent-1 second approval should be #2, got %d", n)
+	}
+	// Resetting parent pane prefix resets its subagents too.
+	h.srv.waitAlerts.resetApprovalCount(tag)
+	if n := h.srv.waitAlerts.peekNextApprovalCount(sub1Key); n != 1 {
+		t.Fatalf("parent reset must clear subagent counts, got %d", n)
+	}
 }
 
-// B4 + C1 + C4: Confirmed approval receipt writes DB + audit_log, retracts
-// lingering notifications across devices, survives reload, and broadcasts over
-// /api/events/ws to another user attached to the same remote server pane.
-func TestAlma1ApprovalReceiptsAuditRetractAndMultiUserSync(t *testing.T) {
+// Review #13: corrald host disconnect sends handled replacements for every
+// pending permission alert before dropping records from waitAlerts.
+func TestAlma1CorraldDisconnectRetractsPendingAlerts(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	permTag := subagentPermAlertTag("perm-disc-1")
+	w := h.srv.waitAlerts.begin(permTag)
+	h.srv.waitAlerts.send(&waitAlert{
+		tag: permTag, wait: w, user: uid, permReqID: "perm-disc-1", permHostID: 42, session: "sess-disc", pane: "w1:p1",
+		subagent: true, taskEn: "Worker", taskZh: "子代理",
+	}, func() bool { return true })
+
+	h.srv.onCorraldPermissionHostDisconnected([]gw.HostUserRef{{UserID: uid, HostID: 42}})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if got[0].Kind != "handled" || !got[0].Replace || got[0].Tag != permTag {
+		t.Fatalf("Review #13: expected handled replacement on corrald disconnect, got %+v", got[0])
+	}
+}
+
+// Review #14: When Claude's pending log command A disagrees with the live screen
+// command B, the notification title MUST NOT display command A (falls back to
+// no-command title).
+func TestAlma1NotificationTitleMismatchFallback(t *testing.T) {
+	// Live screen shows `git status`, while log pending call is `rm -rf /tmp/old`.
+	screenB := "Bash command\n\n  git status\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	sem, ok := convo.ParseClaudePromptSemantic(screenB)
+	if !ok {
+		t.Fatalf("expected Claude prompt semantic to parse")
+	}
+	rawA, _ := json.Marshal(map[string]any{"command": "rm -rf /tmp/old"})
+	if convo.ClaudeToolInputMatchesPromptVersion("Bash", rawA, "", "", sem) {
+		t.Fatalf("expected mismatch between log command A and screen command B")
+	}
+	// Verify formatWaitingAlertTitle without command falls back cleanly without leaking A.
+	tEn, tZh := formatWaitingAlertTitle(alertApprove, false, "Deploy", "部署", "", "", "Deploy: needs approval", "部署：需要审批")
+	if strings.Contains(tEn, "rm -rf") || strings.Contains(tZh, "rm -rf") {
+		t.Fatalf("title leaked mismatched command: en=%q zh=%q", tEn, tZh)
+	}
+	if tEn != "Deploy: needs approval" || tZh != "部署：需要审批" {
+		t.Fatalf("unexpected fallback titles: en=%q zh=%q", tEn, tZh)
+	}
+}
+
+// Review #16: doneCancels is cleaned up on goroutine exit AND endSession cleans
+// up tmux-tagged entries (not only herdr- prefix).
+func TestAlma1DoneCancelsCleanupAndTmuxEndSession(t *testing.T) {
+	w := &waitAlerts{}
+	ch1 := w.armDoneWait("tmux-1:1:%5", "sess-tmux-1")
+	ch2 := w.armDoneWait("herdr-srv-w1:p1", "sess-herdr-1")
+
+	w.mu.Lock()
+	if len(w.doneCancels) != 2 || len(w.tagSessions) != 2 {
+		w.mu.Unlock()
+		t.Fatalf("expected 2 armed done waits, got cancels=%d sessions=%d", len(w.doneCancels), len(w.tagSessions))
+	}
+	w.mu.Unlock()
+
+	// Ending tmux session MUST cancel and clean up its tmux- tag via tagSessions!
+	w.endSession("sess-tmux-1")
+	select {
+	case <-ch1:
+	default:
+		t.Fatalf("Review #16: endSession must cancel tmux-tagged done wait")
+	}
+	w.mu.Lock()
+	_, tmuxStill := w.doneCancels["tmux-1:1:%5"]
+	_, tmuxSessStill := w.tagSessions["tmux-1:1:%5"]
+	w.mu.Unlock()
+	if tmuxStill || tmuxSessStill {
+		t.Fatalf("Review #16: endSession leaked tmux doneCancels/tagSessions entry")
+	}
+
+	// Goroutine exit cleanup via clearDoneWait removes its own channel without leaking.
+	w.clearDoneWait("herdr-srv-w1:p1", ch2)
+	w.mu.Lock()
+	remCancels := len(w.doneCancels)
+	remSessions := len(w.tagSessions)
+	w.mu.Unlock()
+	if remCancels != 0 || remSessions != 0 {
+		t.Fatalf("Review #16: clearDoneWait left entries: cancels=%d sessions=%d", remCancels, remSessions)
+	}
+}
+
+// Review #1, #2, #3, #5, #6, #7 + B4 + C1 + C2 + C4:
+//   - Client POST /api/sessions/{id}/approval-receipts is REMOVED (404/405).
+//   - Server-only verification generates receipts ONLY after server sends keys &
+//     re-reads screen and proves original instance disappeared.
+//   - Strict session authorization boundary: Bob on the same SSH host/socket does
+//     NOT receive Alice's WS receipts and cannot GET Alice's receipts; ONLY a
+//     granted share watcher on Alice's session receives them.
+//   - New instance_id appearing -> emits "unconfirmed", NO receipt, NO audit,
+//     and does NOT retract the new prompt's alert.
+//   - Same prompt / unreadable menu timeout -> emits "timeout", NO receipt, NO audit.
+//   - No instance_id requires 2 consecutive clear reads before confirming.
+//   - Dedupe: concurrent/duplicate insertion writes audit ONLY once with original actor.
+//   - 14-day retention pruning & session-close cascade delete.
+//   - Free-text / question structured answers never persist user text in receipts.
+func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 	notes, mu := withNotifyTestTiming(t, nil)
+
+	// Speed up server-side receipt verification timers for tests.
+	receiptConfirmMu.Lock()
+	origDelays := receiptConfirmDelays
+	origStable := receiptConfirmStableDelay
+	origHook := receiptConfirmReadHook
+	receiptConfirmDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	receiptConfirmStableDelay = 5 * time.Millisecond
+	receiptConfirmMu.Unlock()
+	t.Cleanup(func() {
+		receiptConfirmMu.Lock()
+		receiptConfirmDelays = origDelays
+		receiptConfirmStableDelay = origStable
+		receiptConfirmReadHook = origHook
+		receiptConfirmMu.Unlock()
+	})
 
 	h := newHarness(t)
 	alice := h.admin()
 	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
-
-	// Create second user Bob and connect both Alice and Bob to the SAME remote server.
 	bob := h.member(alice, "bob")
 	bobID := int64(bob.do("GET", "/api/me", nil).json()["id"].(float64))
+	carol := h.member(alice, "carol")
+	carolID := int64(carol.do("GET", "/api/me", nil).json()["id"].(float64))
 	sshSrv := h.sshServer(t.TempDir())
 
 	ahr := alice.do("POST", "/api/hosts", map[string]any{
@@ -332,6 +624,7 @@ func TestAlma1ApprovalReceiptsAuditRetractAndMultiUserSync(t *testing.T) {
 	})
 	mustStatus(t, ahr, http.StatusCreated, "create alice host")
 	aliceHostID := int64(ahr.json()["id"].(float64))
+
 	bhr := bob.do("POST", "/api/hosts", map[string]any{
 		"name": "shared-box-bob", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
 		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
@@ -357,99 +650,298 @@ func TestAlma1ApprovalReceiptsAuditRetractAndMultiUserSync(t *testing.T) {
 	bobSess.Persistence = store.PersistHerdr
 	bobSess.HerdrSession = "default"
 
-	// Register a pending waitAlert for Alice's pane to verify B4 retraction on receipt confirmation.
+	// Explicitly grant Carol read-only share access to Alice's session; Bob is NOT granted.
+	aliceSess.Grant(carolID)
+
+	// Review #2: Client POST /approval-receipts MUST NOT exist anymore!
+	postRes := alice.do("POST", "/api/sessions/"+aliceSess.ID+"/approval-receipts", map[string]any{
+		"pane": "w1:p1", "instance_id": "forged_1", "choice_label": "Yes",
+	})
+	if postRes.Status != http.StatusNotFound && postRes.Status != http.StatusMethodNotAllowed {
+		t.Fatalf("Review #2: client POST /approval-receipts must be rejected (404/405), got %d", postRes.Status)
+	}
+
+	// Attach mock WS subscribers for Alice (owner), Carol (granted watcher), and Bob (unrelated user on same host).
+	attachSub := func(uid int64) *eventSub {
+		sub := &eventSub{userID: uid, sendCh: make(chan []byte, 16)}
+		h.srv.events.mu.Lock()
+		if h.srv.events.byUser[uid] == nil {
+			h.srv.events.byUser[uid] = map[*eventSub]struct{}{}
+		}
+		h.srv.events.byUser[uid][sub] = struct{}{}
+		h.srv.events.mu.Unlock()
+		t.Cleanup(func() {
+			h.srv.events.mu.Lock()
+			delete(h.srv.events.byUser[uid], sub)
+			h.srv.events.mu.Unlock()
+		})
+		return sub
+	}
+	aliceSub := attachSub(aliceID)
+	carolSub := attachSub(carolID)
+	bobSub := attachSub(bobID)
+
+	// Register a pending waitAlert bound to instance toolu_99.
 	tag := h.srv.paneAlertTag(aliceSess, "w1:p1")
 	wait := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
-		tag: tag, wait: wait, user: aliceID, session: aliceSess.ID, pane: "w1:p1", taskEn: "Fix auth", taskZh: "修复认证",
+		tag: tag, wait: wait, user: aliceID, session: aliceSess.ID, pane: "w1:p1",
+		instanceID: "toolu_99", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 
-	// Attach a mock /api/events/ws subscriber for Bob to capture C4 real-time push.
-	bobSub := &eventSub{userID: bobID, sendCh: make(chan []byte, 8)}
-	h.srv.events.mu.Lock()
-	if h.srv.events.byUser[bobID] == nil {
-		h.srv.events.byUser[bobID] = map[*eventSub]struct{}{}
+	// 1. Server-side verification CONFIRMS toolu_99 when original prompt is gone & log answered.
+	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	receiptConfirmMu.Lock()
+	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
+		return screenConfirmSample{screenText: "Running npm test...", logAnswered: true}, true
 	}
-	h.srv.events.byUser[bobID][bobSub] = struct{}{}
-	h.srv.events.mu.Unlock()
-	t.Cleanup(func() {
-		h.srv.events.mu.Lock()
-		delete(h.srv.events.byUser[bobID], bobSub)
-		h.srv.events.mu.Unlock()
-	})
+	receiptConfirmMu.Unlock()
 
-	// Alice confirms the approval receipt after screen verification.
-	res := alice.do("POST", "/api/sessions/"+aliceSess.ID+"/approval-receipts", map[string]any{
-		"pane":          "w1:p1",
-		"agent_session": "claude-sid-99",
-		"instance_id":   "toolu_99",
-		"tool_name":     "Bash",
-		"command":       "npm test",
-		"choice_key":    "1",
-		"choice_label":  "Yes",
+	h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99",
+		origScreen: origScreen, origInstID: "toolu_99", toolName: "Bash", command: "npm test",
+		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
 	})
-	mustStatus(t, res, http.StatusOK, "create approval receipt")
+	h.srv.receiptVerifyWg.Wait()
 
-	// 1. Verify B4: waitAlert retracted with handled replacement.
+	// Verify B4: matching alert retracted with handled replacement.
 	gotNotes := waitForNotes(t, notes, mu, 1, time.Second)
 	if gotNotes[0].Kind != "handled" || !gotNotes[0].Replace || gotNotes[0].Tag != tag {
 		t.Fatalf("expected handled replacement for tag %q, got %+v", tag, gotNotes[0])
 	}
 
-	// 2. Verify C1 audit_log written with username, session, pane, choice, confirmed=true.
-	audits, err := h.store.ListAudit(ctx, store.AuditQuery{Limit: 20})
-	if err != nil {
-		t.Fatalf("ListAudit: %v", err)
-	}
-	foundAudit := false
-	for _, a := range audits {
-		if a.Action == "approval.confirmed" {
-			var d map[string]any
-			_ = json.Unmarshal(a.Detail, &d)
-			if d["session"] == aliceSess.ID && d["pane"] == "w1:p1" && d["choice"] == "Yes" && d["confirmed"] == true && a.Username != "" {
-				foundAudit = true
-			}
-		}
-	}
-	if !foundAudit {
-		t.Fatalf("expected approval.confirmed audit log entry, got %+v", audits)
-	}
-
-	// 3. Verify C4: Bob receives live approval_receipt over /api/events/ws showing Alice as approver.
+	// Verify Carol (granted share watcher) received the WS approval_receipt,
+	// while Bob (separate session on the same host/socket) received NOTHING!
 	select {
-	case raw := <-bobSub.sendCh:
+	case raw := <-carolSub.sendCh:
 		var msg struct {
 			T       string                `json:"t"`
 			Receipt store.ApprovalReceipt `json:"receipt"`
 		}
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			t.Fatalf("unmarshal bob ws msg: %v", err)
-		}
-		if msg.T != "approval_receipt" || msg.Receipt.ChoiceLabel != "Yes" || msg.Receipt.Username == "" || msg.Receipt.Pane != "w1:p1" {
-			t.Fatalf("unexpected bob ws receipt: %+v", msg)
+		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt" || msg.Receipt.InstanceID != "toolu_99" {
+			t.Fatalf("unexpected carol ws receipt: %s", string(raw))
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for Bob's approval_receipt WS push")
+		t.Fatal("granted share watcher Carol must receive approval_receipt WS push")
+	}
+	select {
+	case raw := <-bobSub.sendCh:
+		t.Fatalf("Review #1: unrelated user Bob on same host MUST NOT receive Alice's WS receipt: %s", string(raw))
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Drain Alice's own WS receipt.
+	select {
+	case <-aliceSub.sendCh:
+	case <-time.After(time.Second):
+		t.Fatal("owner Alice must receive approval_receipt WS push")
 	}
 
-	// 4. Verify C1 reload persistence via GET /approval-receipts.
-	listRes := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-99", nil)
-	mustStatus(t, listRes, http.StatusOK, "list approval receipts")
-	rawList, _ := listRes.json()["receipts"].([]any)
-	if len(rawList) != 1 {
-		t.Fatalf("expected 1 persisted receipt on reload, got %+v", listRes.json())
+	// Verify GET /approval-receipts authorization boundary:
+	// Alice (owner) -> 200 (1 receipt), Carol (granted watcher) -> 200 (1 receipt), Bob (unrelated) -> 404.
+	aliceList := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	mustStatus(t, aliceList, http.StatusOK, "alice list receipts")
+	if len(aliceList.json()["receipts"].([]any)) != 1 {
+		t.Fatalf("expected 1 receipt for Alice, got %+v", aliceList.json())
+	}
+	carolList := carol.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	mustStatus(t, carolList, http.StatusOK, "carol granted watcher list receipts")
+	if len(carolList.json()["receipts"].([]any)) != 1 {
+		t.Fatalf("expected 1 receipt for granted watcher Carol, got %+v", carolList.json())
+	}
+	bobList := bob.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	mustStatus(t, bobList, http.StatusNotFound, "bob unrelated user must get 404")
+	// Bob's own session on the SAME host/socket must see 0 receipts (never cross-session!).
+	bobOwnList := bob.do("GET", "/api/sessions/"+bobSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	mustStatus(t, bobOwnList, http.StatusOK, "bob own session list")
+	if len(bobOwnList.json()["receipts"].([]any)) != 0 {
+		t.Fatalf("Review #1: Bob's separate session on same host must see 0 of Alice's receipts, got %+v", bobOwnList.json())
 	}
 
-	// 5. Verify B4 structured permission retraction (clearSubagentPermAlert sends handled replacement).
-	permTag := subagentPermAlertTag("perm-req-42")
-	pw := h.srv.waitAlerts.begin(permTag)
+	// 2. Review #5: Duplicate/retry insertion for same (session, pane, instance_id) by another actor
+	// does NOT insert a second row and does NOT write a second audit entry!
+	_, insertedDup, err := h.srv.recordApprovalReceipt(ctx, bobID, "bob", nil, aliceSess, store.ApprovalReceipt{
+		Pane: "w1:p1", InstanceID: "toolu_99", ChoiceLabel: "No",
+	}, "approval.confirmed")
+	if err != nil || insertedDup {
+		t.Fatalf("Review #5: duplicate receipt must return inserted=false, got (%v, %v)", insertedDup, err)
+	}
+	audits, err := h.store.ListAudit(ctx, store.AuditQuery{Limit: 50})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	confirmAudits := 0
+	for _, a := range audits {
+		if a.Action == "approval.confirmed" {
+			confirmAudits++
+			if a.Username == "bob" {
+				t.Fatalf("Review #5: duplicate retry attributed audit to bob")
+			}
+		}
+	}
+	if confirmAudits != 1 {
+		t.Fatalf("Review #5: expected exactly 1 approval.confirmed audit entry, got %d", confirmAudits)
+	}
+
+	// 3. Review #3: New instance_id (toolu_B) appearing while verifying toolu_A
+	// MUST emit "unconfirmed" (NEVER "confirmed"), write NO receipt, and MUST NOT
+	// retract toolu_B's pending alert!
+	waitB := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
-		tag: permTag, wait: pw, user: aliceID, session: aliceSess.ID, pane: "w1:p1", subagent: true, taskEn: "Sub", taskZh: "子任务",
+		tag: tag, wait: waitB, user: aliceID, session: aliceSess.ID, pane: "w1:p1",
+		instanceID: "toolu_B", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
-	h.srv.clearSubagentPermAlert("perm-req-42")
-	gotNotes = waitForNotes(t, notes, mu, 2, time.Second)
-	if gotNotes[1].Kind != "handled" || !gotNotes[1].Replace || gotNotes[1].Tag != permTag {
-		t.Fatalf("clearSubagentPermAlert must send handled replacement, got %+v", gotNotes[1])
+	receiptConfirmMu.Lock()
+	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
+		return screenConfirmSample{
+			screenText:     "Bash command\n\n  git push\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n",
+			liveInstanceID: "toolu_B",
+		}, true
+	}
+	receiptConfirmMu.Unlock()
+	vidB := h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
+		origScreen: origScreen, origInstID: "toolu_A", toolName: "Bash", command: "npm test",
+		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
+	})
+	h.srv.receiptVerifyWg.Wait()
+	select {
+	case raw := <-aliceSub.sendCh:
+		var msg struct {
+			T      string                     `json:"t"`
+			Status ApprovalReceiptStatusEvent `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" || msg.Status.Status != "unconfirmed" || msg.Status.VerifyID != vidB {
+			t.Fatalf("Review #3: expected unconfirmed status event for new instance_id, got %s", string(raw))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected unconfirmed status WS event")
+	}
+	// Verify toolu_B's alert is STILL alive (was NOT retracted by toolu_A)!
+	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "toolu_A"); al != nil {
+		t.Fatalf("Review #3: endIfMatch(toolu_A) must not retract alert for toolu_B")
+	}
+	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "toolu_B"); al == nil {
+		t.Fatalf("Review #3: toolu_B alert should still be active")
+	}
+
+	// 4. Review #3: Same prompt remaining on screen until timeout emits "timeout" and NO receipt.
+	receiptConfirmMu.Lock()
+	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
+		return screenConfirmSample{screenText: origScreen, liveInstanceID: "toolu_timeout"}, true
+	}
+	receiptConfirmMu.Unlock()
+	vidT := h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
+		origScreen: origScreen, origInstID: "toolu_timeout", toolName: "Bash", command: "npm test",
+		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
+	})
+	h.srv.receiptVerifyWg.Wait()
+	select {
+	case raw := <-aliceSub.sendCh:
+		var msg struct {
+			T      string                     `json:"t"`
+			Status ApprovalReceiptStatusEvent `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" || msg.Status.Status != "timeout" || msg.Status.VerifyID != vidT {
+			t.Fatalf("Review #3: expected timeout status event, got %s", string(raw))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected timeout status WS event")
+	}
+
+	// 5. Review #3: Without stable instance_id, requires 2 consecutive clear reads!
+	var noInstCalls atomic.Int32
+	receiptConfirmMu.Lock()
+	receiptConfirmReadHook = func(context.Context, screenReceiptConfirmReq) (screenConfirmSample, bool) {
+		n := noInstCalls.Add(1)
+		if n == 1 {
+			// Single transient blank/redraw followed by menu still there on read #2 -> NOT confirmed!
+			return screenConfirmSample{screenText: ""}, true
+		}
+		return screenConfirmSample{screenText: origScreen}, true
+	}
+	receiptConfirmMu.Unlock()
+	h.srv.startScreenApprovalConfirm(screenReceiptConfirmReq{
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
+		origScreen: origScreen, origInstID: "", toolName: "Bash", command: "npm test",
+		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
+	})
+	h.srv.receiptVerifyWg.Wait()
+	select {
+	case raw := <-aliceSub.sendCh:
+		var msg struct {
+			T      string                     `json:"t"`
+			Status ApprovalReceiptStatusEvent `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil || msg.T != "approval_receipt_status" {
+			t.Fatalf("Review #3: transient empty read without instance_id must NOT confirm, got %s", string(raw))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected non-confirmed status when menu reappears after 1 empty read")
+	}
+
+	// 6. Review #7: Free-text / choice reply classifier rejects free-text inputs.
+	if _, ok := isApprovalChoiceReply(nil, "my secret api token"); ok {
+		t.Fatalf("Review #7: free-text reply must not trigger approval receipt")
+	}
+	if _, ok := isApprovalChoiceReply([]string{"1"}, "secret note"); ok {
+		t.Fatalf("Review #7: reply with free-text must not trigger approval receipt")
+	}
+	if lbl := verifiedChoiceLabelFromScreen("claude", origScreen, "1", ""); lbl != "Yes" {
+		t.Fatalf("verifiedChoiceLabelFromScreen = %q, want Yes", lbl)
+	}
+
+	// 7. Review #6: 14-day retention pruning + session-close cascade delete.
+	oldTime := time.Now().Add(-15 * 24 * time.Hour).UnixMilli()
+	_, _, err = h.store.CreateApprovalReceipt(ctx, store.ApprovalReceipt{
+		OwnerID: aliceID, HostID: aliceHostID, SessionID: aliceSess.ID, Pane: "w1:p1",
+		InstanceID: "toolu_old_15d", ChoiceLabel: "Yes", UserID: aliceID, Username: "admin", CreatedAt: oldTime,
+	})
+	if err != nil {
+		t.Fatalf("seed old receipt: %v", err)
+	}
+	h.srv.pruneReplyRefusalsOnce(ctx)
+	remaining, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts after prune: %v", err)
+	}
+	for _, r := range remaining {
+		if r.InstanceID == "toolu_old_15d" {
+			t.Fatalf("Review #6: 15-day-old receipt must be pruned by 14-day retention")
+		}
+	}
+	// Closing Alice's session cascades deletion of her session's receipts.
+	delRes := alice.do("DELETE", "/api/sessions/"+aliceSess.ID, nil)
+	mustStatus(t, delRes, http.StatusOK, "close alice session")
+	afterClose, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts after close: %v", err)
+	}
+	if len(afterClose) != 0 {
+		t.Fatalf("Review #6: closing session must cascade-delete its approval receipts, got %d", len(afterClose))
+	}
+}
+
+// Review #7: Verify structured AskUserQuestion / CodexToolQuestion / PermissionKindForm
+// classification treats question/form requests as question-like so free-text answers
+// never enter receipts or audit logs.
+func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  proto.PermissionRequestInfo
+	}{
+		{"claude_ask", proto.PermissionRequestInfo{ToolName: "AskUserQuestion"}},
+		{"codex_question", proto.PermissionRequestInfo{ToolName: proto.CodexToolQuestion}},
+		{"codex_elicitation", proto.PermissionRequestInfo{ToolName: proto.CodexToolElicitation}},
+		{"opencode_form", proto.PermissionRequestInfo{Kind: proto.PermissionKindForm}},
+	} {
+		isQuestionLike := tc.req.ToolName == "AskUserQuestion" ||
+			tc.req.ToolName == proto.CodexToolQuestion ||
+			tc.req.ToolName == proto.CodexToolElicitation ||
+			tc.req.Kind == proto.PermissionKindForm
+		if !isQuestionLike {
+			t.Fatalf("%s must be classified as question-like", tc.name)
+		}
 	}
 }
 

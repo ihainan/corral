@@ -16,15 +16,16 @@ const agentOrder = await loadTs('../src/terminal/agentOrder.ts')
 const receiptLogic = await loadTs('../src/terminal/approvalReceiptLogic.ts')
 const pushLogic = await loadTs('../src/terminal/pushEventsLogic.ts')
 
-const { buildAgentGroups, buildHostFilterChips, otherWaitingAgents, todoReasonOf } = agentOrder
+const { buildAgentGroups, buildHostFilterChips, hostFilterAriaKey, otherWaitingAgents, todoReasonOf, waitingBannerTarget } = agentOrder
 const {
   COMMAND_FOLD_LINES,
   RECEIPT_CONFIRM_TIMEOUT_MS,
   foldCommandLines,
   formatReceiptText,
   formatReceiptWhen,
-  isPromptDismissed,
+  isDifferentPromptScreen,
   mergeApprovalReceipts,
+  receiptMatchesActivePrompt,
   receiptMatchesConversation,
   resolveAuthoritativeCommand,
 } = receiptLogic
@@ -52,7 +53,7 @@ assert.deepEqual(todoReasonOf(row({ status: 'blocked', waitKind: 'question' })),
 assert.deepEqual(todoReasonOf(row({ status: 'blocked', waitKind: 'waiting' })), { key: 'convo.reason.input', tone: 'blocked' })
 assert.deepEqual(todoReasonOf(row({ status: 'blocked' })), { key: 'convo.reason.input', tone: 'blocked' })
 assert.deepEqual(todoReasonOf(row({ status: 'done', failed: 'rate_limit' })), { key: 'convo.reason.error', tone: 'failed' })
-assert.deepEqual(todoReasonOf(row({ status: 'done', exited: true })), { key: 'convo.reason.exited', tone: 'exited' })
+assert.equal(todoReasonOf(row({ status: 'done', exited: true })), null, 'exited rows belong to idle, not an unreachable todo reason pill')
 assert.equal(todoReasonOf(row({ status: 'done' })), null, 'plain completed-unread row uses unread dot, not reason pill')
 assert.deepEqual(
   todoReasonOf(row({ status: 'unknown', lost: true, lastStatus: 'blocked' })),
@@ -72,35 +73,62 @@ assert.deepEqual(
   const multiHost = [
     row({ key: 'a', hostId: 2, hostName: 'gpu-01', status: 'working' }),
     row({ key: 'b', hostId: 1, hostName: 'dev-box', status: 'blocked' }),
+    row({ key: 'b2', hostId: 1, hostName: 'dev-box', status: 'done' }),
     row({ key: 'c', hostId: 3, hostName: 'laptop', status: 'done' }),
     row({ key: 'd', hostId: 2, hostName: 'gpu-01', status: 'idle' }),
     row({ key: 'e', hostId: 4, hostName: 'offline-box', status: 'blocked', lost: true }),
+    row({ key: 'f', hostId: 5, hostName: 'build-box', status: 'blocked' }),
   ]
   const chips = buildHostFilterChips(multiHost)
-  assert.deepEqual(chips.map((c) => c.name), ['dev-box', 'gpu-01', 'laptop', 'offline-box'])
-  assert.equal(chips[0].hasPending, true)
+  assert.deepEqual(chips.map((c) => c.name), ['build-box', 'dev-box', 'gpu-01', 'laptop', 'offline-box'])
+  // build-box: approval only
   assert.equal(chips[0].blockedCount, 1)
-  assert.equal(chips[1].hasPending, false)
-  assert.equal(chips[2].hasPending, true)
-  assert.equal(chips[2].blockedCount, 0)
-  assert.equal(chips[2].todoCount, 1)
-  assert.equal(chips[3].hasPending, false, 'lost/stale rows must not light up pending host dot')
+  assert.equal(chips[0].unreadCount, 0)
+  assert.equal(hostFilterAriaKey(chips[0]), 'convo.hostFilter.hasApproval')
+  // dev-box: both approval and unread
+  assert.equal(chips[1].blockedCount, 1)
+  assert.equal(chips[1].unreadCount, 1)
+  assert.equal(hostFilterAriaKey(chips[1]), 'convo.hostFilter.hasApprovalAndUnread')
+  // gpu-01: neither
+  assert.equal(chips[2].hasPending, false)
+  assert.equal(hostFilterAriaKey(chips[2]), null)
+  // laptop: unread only
+  assert.equal(chips[3].hasPending, true)
+  assert.equal(chips[3].blockedCount, 0)
+  assert.equal(chips[3].unreadCount, 1)
+  assert.equal(hostFilterAriaKey(chips[3]), 'convo.hostFilter.hasUnread')
+  // offline-box: lost row ignored
+  assert.equal(chips[4].hasPending, false, 'lost/stale rows must not light up pending host dot')
+  assert.equal(hostFilterAriaKey(chips[4]), null)
 }
 
 // ============================================================================
-// A4: otherWaitingAgents (top clickable waiting banner)
+// A4 + Review #20: otherWaitingAgents sorting by true waitingSince & duplicate-title disambiguation
 // ============================================================================
 {
   const rows = [
-    row({ key: 'cur', title: 'Current chat', status: 'blocked', since: 500, current: true }),
-    row({ key: 'split', title: 'Split chat', status: 'blocked', since: 600, inSplit: true }),
-    row({ key: 'other1', title: 'Auth fix', status: 'blocked', since: 200 }),
-    row({ key: 'other2', title: 'DB migrate', status: 'blocked', since: 400 }),
+    row({ key: 'cur', title: 'Current chat', status: 'blocked', since: 500, waitingSince: 500, current: true }),
+    row({ key: 'split', title: 'Split chat', status: 'blocked', since: 600, waitingSince: 600, inSplit: true }),
+    // Row A started working early (since=100) but began waiting MORE recently (waitingSince=450)
+    // than Row B (waitingSince=300); banner MUST jump to Row A first!
+    row({ key: 'otherA', title: 'Auth fix', where: 'prod-01 · ~/app', status: 'blocked', since: 100, waitingSince: 450 }),
+    row({ key: 'otherB', title: 'Auth fix', where: 'staging · ~/app', status: 'blocked', since: 300, waitingSince: 300 }),
+    row({ key: 'otherC', title: 'DB migrate', where: 'gpu-01', status: 'blocked', since: 200, waitingSince: 200 }),
     row({ key: 'work', title: 'Working', status: 'working', since: 900 }),
   ]
   const waiting = otherWaitingAgents(rows, 'cur', new Set(['split']))
-  assert.deepEqual(waiting.map((r) => r.key), ['other2', 'other1'], 'excludes current and split sessions, newest first')
+  assert.deepEqual(waiting.map((r) => r.key), ['otherA', 'otherB', 'otherC'], 'sorts by true waitingSince, never turn-start since')
   assert.deepEqual(otherWaitingAgents([rows[0]], 'cur'), [], 'never prompts when only the viewed session is waiting')
+
+  const dupTarget = waitingBannerTarget(rows[2], rows)
+  assert.equal(dupTarget.duplicate, true)
+  assert.equal(dupTarget.displayTitle, 'Auth fix · prod-01 · ~/app')
+  assert.equal(dupTarget.where, 'prod-01 · ~/app')
+
+  const uniqTarget = waitingBannerTarget(rows[4], rows)
+  assert.equal(uniqTarget.duplicate, false)
+  assert.equal(uniqTarget.displayTitle, 'DB migrate')
+  assert.equal(uniqTarget.where, 'gpu-01')
 }
 
 // ============================================================================
@@ -108,7 +136,7 @@ assert.deepEqual(
 // log-authoritative command, and multi-user WS parsing
 // ============================================================================
 assert.equal(COMMAND_FOLD_LINES, 12)
-assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 5000)
+assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 6500)
 
 {
   const lines12 = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`)
@@ -130,54 +158,90 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 5000)
 }
 
 {
-  // C3: Prefers backend-verified log_command over clipped/wrapped screen text.
+  // C3 + Review #18: Prefers server-verified log_command ONLY when bound and not mismatched.
   const fromBackend = resolveAuthoritativeCommand({
     screenLogCommand: 'npm test -- --run src/auth/login.test.ts\n&& echo done',
-    screenLogDesc: 'Run auth suite',
-    screenText: '│ npm test -- --run src/au… │',
+    screenLogCommandKind: 'run',
+    screenLogToolName: 'Bash',
+    screenLogDescription: 'Run auth suite',
   })
-  assert.ok(fromBackend)
   assert.equal(fromBackend.fromLog, true)
   assert.deepEqual(fromBackend.lines, ['npm test -- --run src/auth/login.test.ts', '&& echo done'])
   assert.equal(fromBackend.desc, 'Run auth suite')
 
-  // Falls back to verified pending log tool call (e.g. Claude / Agy).
-  const fromPending = resolveAuthoritativeCommand({
-    pending: { name: 'Bash', detail: 'pytest -q tests/test_login.py', title: 'Run login tests' },
-    screenText: 'Bash command\n  pytest -q tests/test_login.py\n1. Yes\n2. No',
+  // Review #18: content_mismatch blocks log_command override so screen text stays authoritative.
+  const mismatched = resolveAuthoritativeCommand({
+    screenLogCommand: 'rm -rf /tmp/old',
+    screenLogCommandKind: 'run',
+    screenLogToolName: 'Bash',
+    contentMismatch: true,
   })
-  assert.ok(fromPending)
-  assert.equal(fromPending.fromLog, true)
-  assert.deepEqual(fromPending.lines, ['pytest -q tests/test_login.py'])
+  assert.equal(mismatched.lines, null)
+  assert.equal(mismatched.fromLog, false)
 
-  // Returns null when log does not have command (e.g. Devin screen-only approval).
-  const noLog = resolveAuthoritativeCommand({
-    screenText: 'Allow command?\n1. Allow\n2. Deny',
+  // Review #18: Fuzzy 24-char head/tail matching WITHOUT matching instance_id is FORBIDDEN.
+  const fuzzyRejected = resolveAuthoritativeCommand({
+    pending: { id: 'toolu_old', name: 'Bash', detail: 'pytest -q tests/test_login.py --strict-markers', title: 'Old call' },
+    screenInstanceId: 'toolu_new',
   })
-  assert.equal(noLog, null)
+  assert.equal(fuzzyRejected.lines, null)
+  assert.equal(fuzzyRejected.fromLog, false)
+
+  // Pending WITHOUT screenInstanceId is also rejected (must be server-bound).
+  const unboundRejected = resolveAuthoritativeCommand({
+    pending: { id: 'toolu_1', name: 'Bash', detail: 'pytest -q tests/test_login.py' },
+  })
+  assert.equal(unboundRejected.lines, null)
+  assert.equal(unboundRejected.fromLog, false)
+
+  // Exact instance_id match IS accepted for run commands.
+  const exactBound = resolveAuthoritativeCommand({
+    pending: { id: 'toolu_42', name: 'Bash', detail: 'pytest -q tests/test_login.py', title: 'Run login tests' },
+    screenInstanceId: 'toolu_42',
+  })
+  assert.equal(exactBound.fromLog, true)
+  assert.deepEqual(exactBound.lines, ['pytest -q tests/test_login.py'])
+  assert.equal(exactBound.desc, 'Run login tests')
+
+  // Review #19: File edit/write approvals NEVER replace the diff with bare path;
+  // lines stays null (preserving screen diff) and filePathTitle carries the path header.
+  const editFromBackend = resolveAuthoritativeCommand({
+    screenLogCommand: '/repo/src/auth.ts',
+    screenLogCommandKind: 'edit',
+    screenLogToolName: 'Edit',
+  })
+  assert.equal(editFromBackend.lines, null, 'Edit approval must never replace screen diff with file path')
+  assert.equal(editFromBackend.fromLog, false)
+  assert.equal(editFromBackend.filePathTitle, '/repo/src/auth.ts')
+
+  const writeFromPending = resolveAuthoritativeCommand({
+    pending: { id: 'toolu_w1', name: 'Write', detail: '/repo/src/new.ts' },
+    screenInstanceId: 'toolu_w1',
+  })
+  assert.equal(writeFromPending.lines, null)
+  assert.equal(writeFromPending.filePathTitle, '/repo/src/new.ts')
 }
 
 {
-  // C1/C2: Screen re-read confirmation logic.
-  const sent = { text: 'Bash command\nnpm test\n1. Yes\n2. No', digest: 'd1', instance_id: 'toolu_1' }
-  const sentOpts = [{ key: '1', label: 'Yes' }, { key: '2', label: 'No' }]
+  // Review #4: Consecutive prompt A -> B detection and strict instance_id matching.
+  const promptA = { digest: 'd1', instance_id: 'toolu_A', text: 'Run npm test\n1. Yes\n2. No' }
+  const promptB = { digest: 'd2', instance_id: 'toolu_B', text: 'Run git push\n1. Yes\n2. No' }
+  assert.equal(isDifferentPromptScreen(promptA, { digest: 'd1', instance_id: 'toolu_A', text: promptA.text }), false)
+  assert.equal(isDifferentPromptScreen(promptA, { digest: 'd2', instance_id: 'toolu_A', text: promptA.text + '\n ' }), false)
+  assert.equal(isDifferentPromptScreen(promptA, promptB), true)
+  assert.equal(isDifferentPromptScreen({ digest: 'd1', text: 'A' }, { digest: 'd2', text: 'B' }), true)
 
-  // Same digest -> NOT dismissed (still waiting -> triggers timeout revert).
-  assert.equal(isPromptDismissed(sent, { ...sent }, sentOpts, sentOpts), false)
-  // Same instance_id even with minor screen redraw -> NOT dismissed.
-  assert.equal(isPromptDismissed(sent, { text: sent.text + '\n ', digest: 'd2', instance_id: 'toolu_1' }, sentOpts, sentOpts), false)
-  // Choices gone & digest changed -> DISMISSED (confirmed!).
-  assert.equal(isPromptDismissed(sent, { text: 'Running npm test...', digest: 'd3' }, sentOpts, []), true)
-  // Countdown tick only on screen without instance_id -> NOT dismissed.
-  const cdSent = { text: 'Bash\n1. Yes\n2. No\nautomatically deny this request in 1:05', digest: 'c1' }
-  const cdNext = { text: 'Bash\n1. Yes\n2. No\nautomatically deny this request in 1:04', digest: 'c2' }
-  assert.equal(isPromptDismissed(cdSent, cdNext, sentOpts, sentOpts), false)
+  assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, 'toolu_A'), true)
+  assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, 'toolu_B'), false)
+  assert.equal(receiptMatchesActivePrompt({ instance_id: 'toolu_A' }, ''), false)
+  assert.equal(receiptMatchesActivePrompt({ instance_id: '' }, 'toolu_A'), false)
 }
 
 {
-  // C1/C4: Receipt formatting & multi-user deduplication + WS message parsing.
+  // C1/C4 + Review #1/#7: Receipt formatting, strict session_id scoping, & approval_receipt_status parsing.
   const tr = (k, p) => {
     if (k === 'reply.receiptJustNow') return '刚刚'
+    if (k === 'reply.answeredChoice') return '已回答'
     if (k === 'reply.receiptLine') return `✓ ${p.choice} · ${p.when} · ${p.user}`
     if (k === 'reply.receiptLineNoUser') return `✓ ${p.choice} · ${p.when}`
     return k
@@ -187,6 +251,10 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 5000)
   assert.equal(
     formatReceiptText({ choice_label: 'Yes', username: 'alice', created_at: now - 2000 }, now, tr, (l) => ({ text: l === 'Yes' ? '已允许' : l })),
     '✓ 已允许 · 刚刚 · alice',
+  )
+  assert.equal(
+    formatReceiptText({ choice_label: 'Answered', username: 'alice', created_at: now - 1000 }, now, tr),
+    '✓ 已回答 · 刚刚 · alice',
   )
 
   const wsMsg = parsePushMessage(JSON.stringify({
@@ -204,8 +272,24 @@ assert.equal(RECEIPT_CONFIRM_TIMEOUT_MS, 5000)
   }))
   assert.equal(wsMsg?.t, 'approval_receipt')
   assert.equal(wsMsg.receipt.username, 'alice')
-  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1', agentSession: 'claude-1' }), true)
-  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p2', agentSession: 'claude-1' }), false)
+  // Review #1: strictly scoped to the same Corral session_id (never cross-session by pane/agent_session).
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p1' }), true)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-bob', pane: 'w1:p1' }), false)
+  assert.equal(receiptMatchesConversation(wsMsg.receipt, { sessionId: 'sess-alice', pane: 'w1:p2' }), false)
+
+  const statusMsg = parsePushMessage(JSON.stringify({
+    t: 'approval_receipt_status',
+    status: {
+      verify_id: 'v-123',
+      session_id: 'sess-alice',
+      pane: 'w1:p1',
+      instance_id: 'toolu_7',
+      status: 'unconfirmed',
+    },
+  }))
+  assert.equal(statusMsg?.t, 'approval_receipt_status')
+  assert.equal(statusMsg.status.status, 'unconfirmed')
+  assert.equal(statusMsg.status.verify_id, 'v-123')
 
   const merged1 = mergeApprovalReceipts([], { ...wsMsg.receipt, id: 0 })
   const merged2 = mergeApprovalReceipts(merged1, wsMsg.receipt)

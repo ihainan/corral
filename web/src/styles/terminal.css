@@ -6034,11 +6034,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   background: color-mix(in srgb, var(--term-danger-text) 14%, var(--term-chrome));
   color: var(--term-danger-text);
 }
-.convo-list-reason.is-exited {
-  border-color: var(--term-line-strong);
-  background: color-mix(in srgb, var(--term-fg) 8%, var(--term-chrome));
-  color: var(--term-fg-2);
-}
 
 .convo-host-filters {
   flex: none;

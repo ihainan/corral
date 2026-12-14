@@ -1745,7 +1745,31 @@ type tmuxHostWatcher struct {
 	// to the same tmux session assign identical round numbers to a transition.
 	physRoundSeq   int64
 	priorSeen      map[string]map[string]store.AgentSeen
+	seenVer        map[string]map[string]int64
+	inFlightUnread map[string]map[string]int64
 	loadedSeenKeys map[string]bool
+}
+
+func (w *tmuxHostWatcher) nextSeenVersionLocked(serverKey, paneID string) int64 {
+	if w.seenVer == nil {
+		w.seenVer = map[string]map[string]int64{}
+	}
+	if w.seenVer[serverKey] == nil {
+		w.seenVer[serverKey] = map[string]int64{}
+	}
+	prev := w.seenVer[serverKey][paneID]
+	if w.priorSeen != nil {
+		if ps, ok := w.priorSeen[serverKey][paneID]; ok && ps.Version > prev {
+			prev = ps.Version
+		}
+	}
+	now := time.Now()
+	if w.mgr != nil {
+		now = w.mgr.now()
+	}
+	v := store.NextSeenVersion(prev, now)
+	w.seenVer[serverKey][paneID] = v
+	return v
 }
 
 type tmuxNotifyDedupKey struct {
@@ -2673,16 +2697,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		return false, nil
 	}
 	st := ws.tracker.panes[paneID]
-	if st == nil || st.status != herdr.StatusDone || st.seenRound >= st.round {
+	if st == nil {
 		w.mu.Unlock()
 		return false, nil
 	}
-	if requireRound && (st.round != round || st.sid != session) {
-		w.mu.Unlock()
-		return false, nil
-	}
-	targetRound := st.round
-	targetSID := st.sid
 	serverPID := st.serverPID
 	if serverPID == "" {
 		serverPID = ws.tracker.serverPID
@@ -2692,10 +2710,24 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		_, socketPath = sess.CurrentTmuxServerIdentity()
 	}
 	serverKey := tmuxSeenServerKey(w.key.hostConfig, socketPath, serverPID)
+	hasInFlightUnread := w.inFlightUnread != nil && w.inFlightUnread[serverKey][paneID] > 0
+	if !hasInFlightUnread && (st.status != herdr.StatusDone || st.seenRound >= st.round) {
+		w.mu.Unlock()
+		return false, nil
+	}
+	if requireRound && (st.round != round || st.sid != session) {
+		w.mu.Unlock()
+		return false, nil
+	}
+	targetRound := st.round
+	targetSID := st.sid
+	ver := w.nextSeenVersionLocked(serverKey, paneID)
 	seenRec := store.AgentSeen{
 		Session: st.sid,
 		At:      now.UnixMilli(),
 		Mark:    tmuxSeenMark(st.occupantID, st.lastWrote, st.codexTurnMark),
+		Unread:  false,
+		Version: ver,
 	}
 	ownerID, hostID := sess.OwnerID, sess.HostID
 	w.mu.Unlock()
@@ -2719,6 +2751,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 	}
 	var jobs []pubJob
 	w.mu.Lock()
+	if w.seenVer != nil && w.seenVer[serverKey][paneID] != ver {
+		w.mu.Unlock()
+		return false, nil
+	}
 	if serverPID != "" {
 		if w.priorSeen == nil {
 			w.priorSeen = map[string]map[string]store.AgentSeen{}
@@ -2726,7 +2762,7 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		if w.priorSeen[serverKey] == nil {
 			w.priorSeen[serverKey] = map[string]store.AgentSeen{}
 		}
-		if cur, exists := w.priorSeen[serverKey][paneID]; !exists || seenRec.At >= cur.At {
+		if cur, exists := w.priorSeen[serverKey][paneID]; !exists || seenRec.Version >= cur.Version {
 			w.priorSeen[serverKey][paneID] = seenRec
 		}
 	}
@@ -2808,11 +2844,20 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 	if cur, exists := w.priorSeen[serverKey][paneID]; exists && cur.At >= atMs {
 		atMs = cur.At + 1
 	}
+	ver := w.nextSeenVersionLocked(serverKey, paneID)
+	if w.inFlightUnread == nil {
+		w.inFlightUnread = map[string]map[string]int64{}
+	}
+	if w.inFlightUnread[serverKey] == nil {
+		w.inFlightUnread[serverKey] = map[string]int64{}
+	}
+	w.inFlightUnread[serverKey][paneID] = ver
 	unreadRec := store.AgentSeen{
 		Session: st.sid,
 		At:      atMs,
 		Mark:    tmuxSeenMark(st.occupantID, st.lastWrote, st.codexTurnMark),
 		Unread:  true,
+		Version: ver,
 	}
 	ownerID, hostID := sess.OwnerID, sess.HostID
 	w.mu.Unlock()
@@ -2822,6 +2867,11 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		err := m.s.store.SetAgentUnread(kctx, ownerID, hostID, serverKey, paneID, unreadRec)
 		kcancel()
 		if err != nil {
+			w.mu.Lock()
+			if w.inFlightUnread != nil && w.inFlightUnread[serverKey][paneID] == ver {
+				delete(w.inFlightUnread[serverKey], paneID)
+			}
+			w.mu.Unlock()
 			if m.s.log != nil {
 				m.s.log.Warn("tmux agent unread not kept", "err", err)
 			}
@@ -2836,6 +2886,13 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 	}
 	var jobs []pubJob
 	w.mu.Lock()
+	if w.inFlightUnread != nil && w.inFlightUnread[serverKey][paneID] == ver {
+		delete(w.inFlightUnread[serverKey], paneID)
+	}
+	if w.seenVer != nil && w.seenVer[serverKey][paneID] != ver {
+		w.mu.Unlock()
+		return false, nil
+	}
 	if serverPID != "" {
 		if w.priorSeen == nil {
 			w.priorSeen = map[string]map[string]store.AgentSeen{}
@@ -2843,7 +2900,9 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		if w.priorSeen[serverKey] == nil {
 			w.priorSeen[serverKey] = map[string]store.AgentSeen{}
 		}
-		w.priorSeen[serverKey][paneID] = unreadRec
+		if cur, exists := w.priorSeen[serverKey][paneID]; !exists || unreadRec.Version >= cur.Version {
+			w.priorSeen[serverKey][paneID] = unreadRec
+		}
 	}
 	ws = w.sessions[sess.ID]
 	if ws == nil || ws.tracker == nil {
@@ -3286,6 +3345,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 	sort.Strings(sessIDs)
 
+	type unreadClearJob struct {
+		ownerID, hostID int64
+		serverKey, pane string
+		rec             store.AgentSeen
+	}
+	var unreadClears []unreadClearJob
 	items := make([]publishItem, 0, len(sessIDs))
 	for _, id := range sessIDs {
 		ws := w.sessions[id]
@@ -3314,8 +3379,10 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			}
 		}
 		var priorForServer map[string]store.AgentSeen
+		seenServerKey := ""
 		if seenSrv != "" && w.priorSeen != nil {
-			priorForServer = w.priorSeen[tmuxSeenServerKey(w.key.hostConfig, seenSock, seenSrv)]
+			seenServerKey = tmuxSeenServerKey(w.key.hostConfig, seenSock, seenSrv)
+			priorForServer = w.priorSeen[seenServerKey]
 		}
 		res := ws.tracker.applyScanWithSeenAndWorktree(
 			ws.sess.CurrentTmuxSession(),
@@ -3331,6 +3398,30 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			priorForServer,
 			lookupWorktree,
 		)
+		if seenServerKey != "" && priorForServer != nil {
+			for _, tr := range res.transitions {
+				if tr.tr.To == herdr.StatusWorking || tr.tr.To == herdr.StatusBlocked {
+					if ps, ok := priorForServer[tr.tr.Pane.ID]; ok && ps.Unread {
+						ver := w.nextSeenVersionLocked(seenServerKey, tr.tr.Pane.ID)
+						clearRec := store.AgentSeen{
+							Session: ps.Session,
+							At:      now.UnixMilli(),
+							Mark:    ps.Mark,
+							Unread:  false,
+							Version: ver,
+						}
+						priorForServer[tr.tr.Pane.ID] = clearRec
+						unreadClears = append(unreadClears, unreadClearJob{
+							ownerID:   ws.sess.OwnerID,
+							hostID:    ws.sess.HostID,
+							serverKey: seenServerKey,
+							pane:      tr.tr.Pane.ID,
+							rec:       clearRec,
+						})
+					}
+				}
+			}
+		}
 		var cwds []string
 		for _, grp := range res.summary.Workspaces {
 			for _, a := range grp.Agents {
@@ -3373,6 +3464,15 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		})
 	}
 	w.mu.Unlock()
+	if len(unreadClears) > 0 && w.mgr != nil && w.mgr.s != nil && w.mgr.s.store != nil {
+		for _, job := range unreadClears {
+			if job.ownerID > 0 && job.hostID > 0 {
+				cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = w.mgr.s.store.SetAgentSeen(cctx, job.ownerID, job.hostID, job.serverKey, job.pane, job.rec)
+				ccancel()
+			}
+		}
+	}
 
 	var events *eventHub
 	if w.mgr != nil && w.mgr.s != nil {
