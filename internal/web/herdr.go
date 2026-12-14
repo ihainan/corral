@@ -1964,7 +1964,12 @@ func stepTab(ctx context.Context, c *herdr.Client, next bool) (string, error) {
 			tabs = append(tabs, t)
 		}
 	}
-	sort.Slice(tabs, func(i, j int) bool { return tabs[i].Number < tabs[j].Number })
+	sort.Slice(tabs, func(i, j int) bool {
+		if tabs[i].Number != tabs[j].Number {
+			return tabs[i].Number < tabs[j].Number
+		}
+		return tabs[i].ID < tabs[j].ID
+	})
 	for i, t := range tabs {
 		if t.Focused {
 			cur = i

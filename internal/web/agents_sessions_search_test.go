@@ -345,3 +345,67 @@ con.close()
 		t.Fatalf("clean db -> sessions=%+v code=%q warns=%+v err=%v", sessionsClean, codeClean, warnsClean, perrClean)
 	}
 }
+
+func TestAgentSessionsSearchDeterministicTieBreak(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ocDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Insert rows with identical timestamps in reverse ID order across both SQLite DBs.
+	setup := exec.Command(py, "-c", `
+import sqlite3, sys
+c1 = sqlite3.connect(sys.argv[1])
+c1.execute("CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, first_user_message TEXT, updated_at INTEGER, archived INTEGER)")
+for sid in ("33333333-3333-4333-8333-333333333333", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"):
+    c1.execute("INSERT INTO threads VALUES (?, '/home/u/proj', 'Codex tie', 'hi', 1794000000, 0)", (sid,))
+c1.commit()
+c1.close()
+
+c2 = sqlite3.connect(sys.argv[2])
+c2.execute("CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_updated INTEGER, parent_id TEXT, time_archived INTEGER)")
+for sid in ("ses_c0000000000000000000000003", "ses_a0000000000000000000000001", "ses_b0000000000000000000000002"):
+    c2.execute("INSERT INTO session VALUES (?, '/home/u/proj', 'OC tie', 1794000000000, NULL, NULL)", (sid,))
+c2.commit()
+c2.close()
+`, filepath.Join(codexDir, "state_5.sqlite"), filepath.Join(ocDir, "opencode.db"))
+	if out, err := setup.CombinedOutput(); err != nil {
+		t.Skipf("sqlite3 unavailable in python3: %v (%s)", err, out)
+	}
+
+	c := exec.Command("/bin/sh", "-c", agentSessionsSearchCommand("", "", ""))
+	c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("command failed: %v", err)
+	}
+	sessions, code, warns, perr := parseAgentSessionsResult(out)
+	if perr != nil || code != "" || len(warns) != 0 {
+		t.Fatalf("parse failed: code=%q warns=%+v err=%v out=%q", code, warns, perr, out)
+	}
+	want := []string{
+		"codex:11111111-1111-4111-8111-111111111111",
+		"codex:22222222-2222-4222-8222-222222222222",
+		"codex:33333333-3333-4333-8333-333333333333",
+		"opencode:ses_a0000000000000000000000001",
+		"opencode:ses_b0000000000000000000000002",
+		"opencode:ses_c0000000000000000000000003",
+	}
+	if len(sessions) != len(want) {
+		t.Fatalf("len=%d, want %d (%+v)", len(sessions), len(want), sessions)
+	}
+	for i, w := range want {
+		got := sessions[i].Kind + ":" + sessions[i].ID
+		if got != w {
+			t.Fatalf("sessions[%d] = %q, want %q (all=%+v)", i, got, w, sessions)
+		}
+	}
+}

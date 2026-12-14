@@ -17,6 +17,7 @@ import {
   isRuleLine,
   isScrollHint,
   isStatusFooterLine,
+  isUnindentedSolidPureRule,
   stripBar,
 } from './screenDecor'
 import { displayWidth, wrapWidth } from './wrapWidth'
@@ -467,12 +468,25 @@ function detectActiveAskTab(ansiTabLines: string[], tabs: { label: string }[], h
 // column goes on, wrapped, under it. That line is not taken in — it could
 // as well be some other line — but the choice is marked cut where its words
 // ran to the column's edge, and is then known by its start: see askCard.)
+const optionDigitCol = (l: string, numStr: string): number => {
+  const pos = l.indexOf(numStr + '.')
+  return pos >= 0 ? displayWidth(l.slice(0, pos)) : -1
+}
+
+const isIndentedContOption = (l: string, m: RegExpExecArray, baseDigitCol: number): boolean => {
+  if (baseDigitCol < 0 || m[1] || scrolledOptLine.test(l)) return false
+  const col = optionDigitCol(l, m[2])
+  return col >= baseDigitCol + 2
+}
+
 function options(lines: string[], beside = false): ScreenOption[] {
   const out: ScreenOption[] = []
   let optIndent = -1
+  let baseDigitCol = -1
   for (const l of lines) {
     const left = besideAt(l)
-    const m = optionLine.exec(left)
+    const rawM = optionLine.exec(left)
+    const m = rawM && !isIndentedContOption(left, rawM, baseDigitCol) ? rawM : null
     if (!m) {
       const last = out[out.length - 1]
       const words = left.trim()
@@ -499,6 +513,7 @@ function options(lines: string[], beside = false): ScreenOption[] {
       continue
     }
     if (optIndent < 0) optIndent = l.indexOf(m[2] + '.')
+    if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
     const head = optionHeadRe.exec(left)?.[0] ?? ''
     const lblIndent = displayWidth(head)
     out.push({
@@ -520,8 +535,10 @@ function options(lines: string[], beside = false): ScreenOption[] {
 function described(lines: string[]): ScreenOption[] {
   const out: ScreenOption[] = []
   let indent = 0
+  let baseDigitCol = -1
   for (const l of lines) {
-    const m = optionLine.exec(l)
+    const rawM = optionLine.exec(l)
+    const m = rawM && !isIndentedContOption(l, rawM, baseDigitCol) ? rawM : null
     if (m) {
       const head = optionHeadRe.exec(l)?.[0] ?? ''
       const lblIndent = displayWidth(head)
@@ -534,6 +551,7 @@ function described(lines: string[]): ScreenOption[] {
         rowIndents: [lblIndent],
       })
       indent = l.indexOf(m[2] + '.')
+      if (baseDigitCol < 0 && !scrolledOptLine.test(l)) baseDigitCol = optionDigitCol(l, m[2])
       continue
     }
     const last = out[out.length - 1]
@@ -920,20 +938,24 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             let first = -1
             let wantNum = 0
             let nonContig = -1
+            let baseDigitCol = -1
             for (let i = body.length - 1; i >= 0; i--) {
               if (isRuleLine(body[i]) || isBoxTopLine(body[i])) {
                 if (wantNum > 0) break
                 continue
               }
-              const m = optionLine.exec(besideAt(body[i]))
-              if (!m) continue
+              const left = besideAt(body[i])
+              const m = optionLine.exec(left)
+              if (!m || isIndentedContOption(left, m, baseDigitCol)) continue
               const num = Number(m[2])
               if (wantNum === 0) {
                 wantNum = num
                 first = i
+                if (!scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
               } else if (num === wantNum - 1) {
                 wantNum = num
                 first = i
+                if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
               } else {
                 nonContig = tabEnd + 1 + i
                 break
@@ -946,11 +968,14 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
               bestFail = { rule: 'ask_no_options', lineIndex: top, lineText: lines[top] }
             } else {
               const firstAbs = tabEnd + 1 + first
+              const ruleBetweenTabAndOpts = body.slice(0, first).some((l) => isUnindentedSolidPureRule(l) || isBoxTopLine(l))
               const earlierCursorInBody = body.slice(0, first).some((l) => {
                 const m = optionLine.exec(besideAt(l))
                 return !!m && !!m[1]
               })
-              if (earlierCursorInBody || hasEarlierCursorMenu(lines, firstAbs)) {
+              if (ruleBetweenTabAndOpts) {
+                bestFail = { rule: 'ask_no_options', lineIndex: firstAbs, lineText: lines[firstAbs] }
+              } else if (earlierCursorInBody || hasEarlierCursorMenu(lines, firstAbs, tabEnd + 1)) {
                 bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
               } else {
                 headLines = body.slice(0, first)
@@ -974,7 +999,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           let start = optEnd
           while (
             start >= 0 &&
-            !isRuleLine(lines[start]) &&
+            !isUnindentedSolidPureRule(lines[start]) &&
             !isBoxTopLine(lines[start]) &&
             !/^\s*Review your answers\s*$/.test(lines[start]) &&
             !isAskKeyHintLine(lines[start])
@@ -986,16 +1011,20 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           let first = -1
           let wantNum = 0
           let nonContig = -1
+          let baseDigitCol = -1
           for (let i = region.length - 1; i >= 0; i--) {
-            const m = optionLine.exec(besideAt(region[i]))
-            if (!m) continue
+            const left = besideAt(region[i])
+            const m = optionLine.exec(left)
+            if (!m || isIndentedContOption(left, m, baseDigitCol)) continue
             const num = Number(m[2])
             if (wantNum === 0) {
               wantNum = num
               first = i
+              if (!scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
             } else if (num === wantNum - 1) {
               wantNum = num
               first = i
+              if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
             } else {
               nonContig = start + 1 + i
               break
@@ -1006,7 +1035,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             bestFail = { rule: 'ask_non_contiguous_options', lineIndex: nonContig, lineText: lines[nonContig] }
           } else if (first < 0) {
             bestFail = { rule: 'ask_no_options', lineIndex: optEnd, lineText: lines[optEnd] }
-          } else if (hasEarlierCursorMenu(lines, start + 1 + first)) {
+          } else if (hasEarlierCursorMenu(lines, start + 1 + first, start + 1)) {
             const firstAbs = start + 1 + first
             bestFail = { rule: 'ask_multiple_menus', lineIndex: firstAbs, lineText: lines[firstAbs] }
           } else {
@@ -1033,7 +1062,18 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
 
             let badAfterLastOpt = -1
             if (top < 0 && !besideNow) {
-              const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))
+              let firstBaseCol = -1
+              for (const l of optBlock) {
+                const fm = optionLine.exec(l)
+                if (fm && !scrolledOptLine.test(l)) {
+                  firstBaseCol = optionDigitCol(l, fm[2])
+                  break
+                }
+              }
+              const lastOptIdx = optBlock.findLastIndex((l) => {
+                const m = optionLine.exec(l)
+                return !!m && !isIndentedContOption(l, m, firstBaseCol)
+              })
               if (lastOptIdx < 0) {
                 badAfterLastOpt = optEnd
               } else {
@@ -1191,9 +1231,37 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       reason: { rule: 'codex_plan_bad_tail', lineIndex: cx + 1 + last + 1, lineText: keys[0] ?? lines[cx] },
     }
   }
-  // (A plan's question, the last one on the screen, its menu last.)
+  // (A plan's question, the last one on the screen, its menu last. Scope the
+  // "Ready to code? / Exit plan mode?" check to the current dialog so earlier
+  // chat history cannot hijack a later permission or menu dialog.)
   const asks = lines.findLastIndex((l) => /Would you like to proceed\?|Claude wants to exit plan mode/.test(l))
-  if (asks >= 0 && !lines.slice(asks + 1).some((l) => /\?\s*$/.test(l)) && lines.slice(0, asks + 1).some((l) => /Ready to code\?|Exit plan mode\?/.test(l))) {
+  let hasPlanHeaderInDialog = false
+  if (asks >= 0) {
+    for (let i = asks; i >= 0; i--) {
+      if (/Ready to code\?|Exit plan mode\?/.test(lines[i])) {
+        hasPlanHeaderInDialog = true
+        break
+      }
+      if (i < asks) {
+        const l = lines[i]
+        if (/^(?:● |⏺ |❯ )/.test(l) || optionLine.test(besideAt(l))) break
+        if (isUnindentedSolidPureRule(l) || isBoxTopLine(l)) {
+          let fb = i + 1
+          while (fb < asks && isBlankLine(lines[fb])) fb++
+          if (
+            fb < asks &&
+            !/^(?:  |\t)/.test(lines[fb]) &&
+            /^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call)\b/i.test(
+              lines[fb].trim(),
+            )
+          ) {
+            break
+          }
+        }
+      }
+    }
+  }
+  if (asks >= 0 && !lines.slice(asks + 1).some((l) => /\?\s*$/.test(l)) && hasPlanHeaderInDialog) {
     const after = lines.slice(asks + 1)
     const opts: ScreenOption[] = []
     let last = -1

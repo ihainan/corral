@@ -7,7 +7,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, SquareTerminal, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
@@ -58,7 +58,8 @@ import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenReque
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
-import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { agentKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { MuxIcon } from '../terminal/muxIcons'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
@@ -2881,7 +2882,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((all) => {
-        const list = all.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at)
+        const list = all.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
         const i = list.findIndex((x) => x.id === id)
         if (list.length < 2 || i < 0) return toast(t('swipe.only'))
         const next = list[(i + dir + list.length) % list.length]
@@ -2941,7 +2942,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((l) => {
         noteSessions(l)
-        setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at))
+        setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
       .catch(() => setSessionsFailed(true))
   }
@@ -2961,12 +2962,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       sessionsFailed ? { label: t('common.retry'), icon: <RotateCw size={16} />, keepOpen: true, onSelect: loadSessions } : null,
       ...list.map((x) => {
         const w = sessionWhich(x, list)
+        const mux = sessionMuxKind(x)
         const hostShort = x.meta?.t === 'tmux' ? x.meta.host_short : undefined
         const extra = usefulSessionTitle(x.title, { which: w, hostName: x.host_name, hostShort })
+        const base = mux ? sessionOptionLabel(x) : `${x.host_name} · ${w}`
         return {
-          label: `${x.host_name} · ${w}${extra ? ' · ' + extra : ''}`,
+          label: `${base}${extra ? ' · ' + extra : ''}`,
           labelClassName: 'mux-name',
-          icon: x.id === id ? <Check size={16} /> : <span className="menu-icon-space" />,
+          icon: mux ? <MuxIcon kind={mux} size={16} /> : <SquareTerminal size={16} />,
+          trail: x.id === id ? <Check size={16} /> : undefined,
           hint: agentsLine(x),
           onSelect: () => x.id !== id && navigate('/t/' + x.id),
         }
@@ -3504,7 +3508,37 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               }}
             >
               <span className="term-host">
-                <span className="term-host-name mux-name">{info ? `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}` : ''}</span>
+                {info && (() => {
+                  const parts = sessionOptionParts(info)
+                  const fallback = `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}`
+                  return (
+                    <>
+                      {parts.mux && <MuxIcon kind={parts.mux} size={14} className="term-host-mux-ic" />}
+                      <span className="term-host-name mux-name">
+                        {parts.mux
+                          ? (
+                            <>
+                              {parts.host}
+                              {parts.name ? (
+                                <>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="sr-only">, </span>
+                                  {parts.name}
+                                </>
+                              ) : null}
+                            </>
+                          )
+                          : fallback}
+                      </span>
+                      {parts.mux && (
+                        <>
+                          <span className="sr-only">, </span>
+                          <span className="term-host-mux-kind">{parts.mux}</span>
+                        </>
+                      )}
+                    </>
+                  )
+                })()}
                 <ChevronDown size={12} strokeWidth={2.25} aria-hidden="true" />
               </span>
               <span className={'term-status ' + statusClass} aria-live="polite">
@@ -4074,8 +4108,42 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {wbOn && <Rail active="terminals" shown={active} />}
       {wbOn && (
         <StatusBar>
-          <StatusItem mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'} title={statusText}>
-            <span className="mux-name">{info ? `${info.host_name} · ${sessionWhich(info, [info])}` : ''}</span>
+          <StatusItem
+            className="wb-status-session"
+            mark={statusClass === 's-open' ? 'on' : statusClass === 's-ended' ? 'off' : 'trouble'}
+            title={info ? [sessionMuxKind(info) ? sessionOptionLabel(info) : `${info.host_name} · ${sessionWhich(info, [info])}`, statusText].filter(Boolean).join(' · ') : statusText}
+          >
+            {info && (() => {
+              const parts = sessionOptionParts(info)
+              const fallback = `${info.host_name} · ${sessionWhich(info, [info])}`
+              return (
+                <>
+                  {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
+                  <span className="wb-status-session-main mux-name">
+                    {parts.mux
+                      ? (
+                        <>
+                          {parts.host}
+                          {parts.name ? (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="sr-only">, </span>
+                              {parts.name}
+                            </>
+                          ) : null}
+                        </>
+                      )
+                      : fallback}
+                  </span>
+                  {parts.mux && (
+                    <>
+                      <span className="sr-only">, </span>
+                      <span className="wb-status-session-kind">{parts.mux}</span>
+                    </>
+                  )}
+                </>
+              )
+            })()}
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && !paused && <span>{statusText}</span>}

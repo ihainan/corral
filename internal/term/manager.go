@@ -1359,7 +1359,12 @@ func (m *Manager) SharedWith(user int64) []*Session {
 			out = append(out, s)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].Created.Equal(out[j].Created) {
+			return out[i].Created.After(out[j].Created)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -1376,20 +1381,34 @@ func (m *Manager) List(owner int64) []Info {
 	for _, s := range mine {
 		out = append(out, s.Info())
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
-// Running returns a user's live sessions to a host (used for side channels).
+// Running returns a user's live sessions to a host (used for side channels and
+// host open pickers) in the same deterministic order as List (CreatedAt desc,
+// then ID asc).
 func (m *Manager) Running(owner, hostID int64) []*Session {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	var out []*Session
 	for _, s := range m.sessions {
 		if s.OwnerID == owner && s.HostID == hostID && s.State() == StateRunning {
 			out = append(out, s)
 		}
 	}
+	m.mu.Unlock()
+	sort.SliceStable(out, func(i, j int) bool {
+		ci, cj := out[i].Created.Unix(), out[j].Created.Unix()
+		if ci != cj {
+			return ci > cj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -1517,7 +1536,13 @@ func (m *Manager) trimEnded(owner int64) {
 	if len(ended) <= keptEndedMax {
 		return
 	}
-	sort.Slice(ended, func(i, j int) bool { return ended[i].endedAtTime().After(ended[j].endedAtTime()) })
+	sort.SliceStable(ended, func(i, j int) bool {
+		ti, tj := ended[i].endedAtTime(), ended[j].endedAtTime()
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return ended[i].ID < ended[j].ID
+	})
 	for _, s := range ended[keptEndedMax:] {
 		delete(m.sessions, s.ID)
 	}

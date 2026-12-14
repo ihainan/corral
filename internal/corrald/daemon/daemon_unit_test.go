@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2064,5 +2065,25 @@ func TestReview1Item4_CmdManifestBindDirRejectsMixedArchManifest(t *testing.T) {
 	wantMH, _ := proto.ManifestSHA256(baseM)
 	if bound.ArchManifestSHA256["amd64"] != wantMH || bound.ArchManifestSHA256["arm64"] != wantMH {
 		t.Fatalf("expected arch_manifest_sha256 bound for both arches, got %+v", bound.ArchManifestSHA256)
+	}
+}
+
+func TestOpTablePruneDeterministicTieBreak(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for round := 0; round < 30; round++ {
+		tbl := NewOpTable(2, time.Hour)
+		tbl.nowFn = func() time.Time { return now }
+		for _, id := range []string{"op-d", "op-a", "op-c", "op-b"} {
+			tbl.entries[id] = &opEntry{createdAt: now, completedAt: now}
+		}
+		tbl.pruneLocked(now)
+		var kept []string
+		for id := range tbl.entries {
+			kept = append(kept, id)
+		}
+		slices.Sort(kept)
+		if !slices.Equal(kept, []string{"op-c", "op-d"}) {
+			t.Fatalf("round %d: OpTable kept %v, want [op-c op-d]", round, kept)
+		}
 	}
 }

@@ -392,7 +392,13 @@ func (c *gitCalls) sweep(max int) {
 	if len(c.m) <= max && c.bytes <= gitCacheBytes {
 		return
 	}
-	sort.Slice(done, func(i, j int) bool { return c.m[done[i]].at.Before(c.m[done[j]].at) })
+	sort.Slice(done, func(i, j int) bool {
+		ti, tj := c.m[done[i]].at, c.m[done[j]].at
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return done[i] < done[j]
+	})
 	for _, k := range done {
 		if len(c.m) <= max && c.bytes <= gitCacheBytes {
 			break

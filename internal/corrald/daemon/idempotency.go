@@ -301,7 +301,10 @@ func (t *OpTable) pruneLocked(now time.Time) {
 		if !retained[i].createdAt.Equal(retained[j].createdAt) {
 			return retained[i].createdAt.Before(retained[j].createdAt)
 		}
-		return retained[i].at.Before(retained[j].at)
+		if !retained[i].at.Equal(retained[j].at) {
+			return retained[i].at.Before(retained[j].at)
+		}
+		return retained[i].id < retained[j].id
 	})
 	excess := len(retained) - t.capacity
 	for i := 0; i < excess; i++ {

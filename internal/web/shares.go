@@ -47,7 +47,12 @@ func (s *Server) apiListShares(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, v)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Username != out[j].Username {
+			return out[i].Username < out[j].Username
+		}
+		return out[i].UserID < out[j].UserID
+	})
 	writeJSON(w, http.StatusOK, out)
 }
 

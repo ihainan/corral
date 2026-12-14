@@ -19,6 +19,8 @@ import { isDesktopSettings, openSettingsModal } from './Settings'
 import { AdminUserDetailPage, DeleteUserDialog, UserDetailAside } from './AdminPhase2'
 import { AdminSystemSettingsPage, SYSCONF_SAVED_EVENT } from './AdminSystemSettings'
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
+import { MuxIcon } from '../terminal/muxIcons'
+import { sessionMuxKind } from '../terminal/sessionName'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
 
@@ -1032,6 +1034,16 @@ function OnlineSessionsPanel({
   onEnd: (s: AdminSession) => void
 }) {
   const modeLabel = (s: AdminSession) => adminSessionModeText(s)
+  const renderMode = (s: AdminSession, extra?: string) => {
+    const mux = sessionMuxKind(s)
+    const text = extra ? `${modeLabel(s)} · ${extra}` : modeLabel(s)
+    return (
+      <span className="admin-sess-mode">
+        {mux && <MuxIcon kind={mux} size={13} />}
+        <span className="desk-ellipsis" title={text}>{text}</span>
+      </span>
+    )
+  }
   return (
     <section className={desk ? 'admin-desk-section is-tab-panel' : 'section admin-section is-tab-panel'} aria-labelledby="admin-sessions-title">
       <div className="admin-section-head">
@@ -1081,7 +1093,7 @@ function OnlineSessionsPanel({
                   </td>
                   <td><span className="desk-ellipsis" title={s.host_name}>{s.host_name}</span></td>
                   <td className="desk-dim">
-                    <span className="desk-ellipsis" title={modeLabel(s)}>{modeLabel(s)}</span>
+                    {renderMode(s)}
                     {s.state === 'reconnecting' && (
                       <>
                         {' '}
@@ -1120,7 +1132,7 @@ function OnlineSessionsPanel({
                   <td title={s.username}>{s.user_display_name || s.username}</td>
                   <td title={s.host_name}>{s.host_name}</td>
                   <td className="desk-dim" title={modeLabel(s)}>
-                    {modeLabel(s)}
+                    {renderMode(s)}
                     {s.state === 'reconnecting' && (
                       <>
                         {' '}
@@ -1145,7 +1157,7 @@ function OnlineSessionsPanel({
                 <div className="admin-card-top">
                   <span className="admin-card-title">{s.host_name}</span>
                   <span className="admin-badge">
-                    {s.state === 'reconnecting' ? `${modeLabel(s)} · ${t('admin.sessions.state.reconnecting')}` : modeLabel(s)}
+                    {renderMode(s, s.state === 'reconnecting' ? t('admin.sessions.state.reconnecting') : undefined)}
                   </span>
                 </div>
                 <dl className="admin-card-meta">
@@ -2279,7 +2291,7 @@ export function AdminAuditPage() {
   const refusalReasonChips = refusals && Object.keys(refusals.by_reason).length > 0 && (
     <div className="page-tools refusal-chips">
       {Object.entries(refusals.by_reason)
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, n]) => {
           const active = refusalFilter.reason === k
           return (

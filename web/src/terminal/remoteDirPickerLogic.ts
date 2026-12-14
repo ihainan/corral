@@ -82,7 +82,7 @@ export function extractVisibleDirs(
     }
     visible.push(d)
   }
-  visible.sort((a, b) => dirCollator.compare(a.name, b.name))
+  visible.sort((a, b) => dirCollator.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   return { dirs: visible, hiddenDirCount, isGitRepo }
 }
 

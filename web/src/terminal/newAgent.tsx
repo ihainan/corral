@@ -4,11 +4,14 @@ import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { formatShortDate, t } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { ListboxSelect } from '../components/ListboxSelect'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
 import { paneName } from './agents'
+import { SessionOptionRow } from './muxIcons'
+import { sessionOptionLabel } from './sessionName'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import { WorktreePickerDialog } from './WorktreePickerDialog'
 import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
@@ -149,13 +152,6 @@ function matchSessionTokens(s: OldSession, q: string): boolean {
   return toks.every((tok) => hay.includes(tok))
 }
 
-function sessionOptionLabel(s: SessionInfo): string {
-  if (s.display_name) return `${s.host_name} · ${s.display_name}`
-  const raw = s.mux_session ?? ''
-  const name = !raw || raw === 'default' ? t('newAgent.sessionDefault') : /^\d+$/.test(raw) ? t('newAgent.sessionNumbered', { n: raw }) : raw
-  return `${s.host_name} · ${s.persistence === 'tmux' ? 'tmux' : 'herdr'} ${name}`
-}
-
 export function NewAgentDialog({
   sessions,
   parent,
@@ -215,6 +211,30 @@ export function NewAgentDialog({
       }).sid,
   )
   const sess = herdrs.find((s) => s.id === sid)
+  const formRef = useRef<HTMLFormElement>(null)
+  const staticSessionRef = useRef<HTMLDivElement>(null)
+  const recoverSessionFocusRef = useRef(false)
+  const sessionFieldHadFocusRef = useRef(false)
+  const prevShowStaticSessionRef = useRef(!parent && herdrs.length === 1 && !!sess)
+  const showStaticSession = !parent && herdrs.length === 1 && !!sess
+  useEffect(() => {
+    const prev = prevShowStaticSessionRef.current
+    prevShowStaticSessionRef.current = showStaticSession
+    if (!showStaticSession) return
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    const focusDropped =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    const hadPickerFocus = sessionFieldHadFocusRef.current
+    sessionFieldHadFocusRef.current = false
+    const explicitRecover = recoverSessionFocusRef.current
+    recoverSessionFocusRef.current = false
+    if (explicitRecover || (!prev && hadPickerFocus && focusDropped)) {
+      staticSessionRef.current?.focus?.()
+    }
+  }, [showStaticSession])
   const currentHost = useMemo(() => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : null), [availHosts, sess])
   const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
     () => resolveHostAgentKinds(currentHost?.capabilities?.agents),
@@ -1514,7 +1534,7 @@ export function NewAgentDialog({
   return (
     <>
       <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" guard={hasUnsavedInput} onGuardedClose={close} icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
-      <form className="new-agent" onSubmit={submit}>
+      <form ref={formRef} className="new-agent" onSubmit={submit}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
@@ -1535,20 +1555,45 @@ export function NewAgentDialog({
           herdrs.length === 1 && sess && !sessionGone ? (
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <div className="new-agent-session-static">
-                {sess.persistence === 'tmux' ? sess.host_name : sessionOptionLabel(sess)}
+              <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
+                <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
               </div>
             </div>
           ) : (
-            <label className="field">
-              <span>{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <select
-                className="input"
+            <div
+              className="field"
+              onFocus={() => {
+                sessionFieldHadFocusRef.current = true
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  sessionFieldHadFocusRef.current = false
+                }
+              }}
+            >
+              <span id="new-agent-session-label">{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+              <ListboxSelect
+                id="new-agent-session-select"
+                label={t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}
+                labelledBy="new-agent-session-label"
                 value={sess ? sid : ''}
-                aria-invalid={sessionGone || undefined}
-                onChange={(e) => {
+                placeholder={t('newAgent.selectSession')}
+                invalid={sessionGone}
+                fallbackFocus={() =>
+                  staticSessionRef.current ??
+                  formRef.current?.querySelector<HTMLElement>(
+                    'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+                  ) ??
+                  null
+                }
+                options={herdrs.map((s) => ({
+                  value: s.id,
+                  text: sessionOptionLabel(s),
+                  render: <SessionOptionRow session={s} />,
+                }))}
+                onChange={(nextId) => {
+                  if (herdrs.length === 1) recoverSessionFocusRef.current = true
                   asked.current++
-                  const nextId = e.target.value
                   const nextSess = herdrs.find((s) => s.id === nextId)
                   setSid(nextId)
                   setPool(null)
@@ -1562,24 +1607,13 @@ export function NewAgentDialog({
                     setWorktreeBranch('')
                   }
                 }}
-              >
-                {sessionGone && (
-                  <option value="" disabled>
-                    {t('newAgent.selectSession')}
-                  </option>
-                )}
-                {herdrs.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {sessionOptionLabel(s)}
-                  </option>
-                ))}
-              </select>
+              />
               {sessionGone && (
                 <p className="err new-agent-field-err" role="alert">
                   {t('newAgent.sessionGone')}
                 </p>
               )}
-            </label>
+            </div>
           )
         )}
         {parent && (

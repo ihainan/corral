@@ -285,7 +285,10 @@ func (a *waitAlerts) pruneExpiredLocked(now time.Time) {
 		}
 		if len(cands) > 0 {
 			sort.Slice(cands, func(i, j int) bool {
-				return cands[i].at.Before(cands[j].at)
+				if !cands[i].at.Equal(cands[j].at) {
+					return cands[i].at.Before(cands[j].at)
+				}
+				return cands[i].tag < cands[j].tag
 			})
 			excess := len(a.sent) - capLimit
 			if excess > len(cands) {

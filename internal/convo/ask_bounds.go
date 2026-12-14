@@ -30,6 +30,7 @@ var (
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
 	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsLeadingCursor       = regexp.MustCompile(`^[ \t]*(?:│[ \t]*)?❯[ \t]`)
 )
 
 func boundsIsIndented(s string) bool {
@@ -280,7 +281,7 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		}
 		scanStart = end - 1
 	}
-	optCount, lastNum, cursorCount, firstOpt, maxOptLine := 0, 0, 0, -1, -1
+	optCount, lastNum, cursorCount, firstOpt, maxOptLine, baseDigitCol := 0, 0, 0, -1, -1, -1
 	opt1Text, opt2Text := "", ""
 	badOpt := false
 	limit := scanStart - 80
@@ -292,14 +293,21 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsNewMultiTab.MatchString(l) || boundsNewLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
 			break
 		}
-		if m := boundsOptLine.FindStringSubmatch(l); m != nil {
+		if idx := boundsOptLine.FindStringSubmatchIndex(l); idx != nil {
+			hasCursor := idx[2] >= 0
+			digitCol := wrapWidth(wrapExpandTabs(l[:idx[4]]))
+			if !hasCursor && baseDigitCol >= 0 && digitCol >= baseDigitCol+2 {
+				continue
+			}
+			numStr := l[idx[4]:idx[5]]
 			num := 0
-			for _, ch := range m[2] {
+			for _, ch := range numStr {
 				num = num*10 + int(ch-'0')
 			}
 			if optCount == 0 {
 				lastNum = num
 				maxOptLine = i
+				baseDigitCol = digitCol
 			} else if num != lastNum-1 {
 				badOpt = true
 				break
@@ -307,13 +315,14 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 				lastNum = num
 			}
 			optCount++
-			if m[1] != "" {
+			if hasCursor {
 				cursorCount++
 			}
+			optText := l[idx[6]:idx[7]]
 			if num == 1 {
-				opt1Text = strings.Trim(m[3], " \t")
+				opt1Text = strings.Trim(optText, " \t")
 			} else if num == 2 {
-				opt2Text = strings.Trim(m[3], " \t")
+				opt2Text = strings.Trim(optText, " \t")
 			}
 			firstOpt = i
 			if num == 1 {
@@ -419,7 +428,7 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			hitRule = true
 			break
 		}
-		if strings.Contains(l, "❯") {
+		if boundsLeadingCursor.MatchString(l) {
 			return 0, 0, false
 		}
 		if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) {

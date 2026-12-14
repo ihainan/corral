@@ -47,7 +47,8 @@ import { useCode } from '../terminal/CodeDialog'
 import { noteSessions, noteVisibleHosts, sessionAgents, waitingAgents } from '../terminal/agents'
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
-import { sessionWhich } from '../terminal/sessionName'
+import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
+import { MuxBadge, MuxIcon } from '../terminal/muxIcons'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { local } from '../storage'
 import { setPrefs, usePrefs, usePrefsConfirmed } from '../prefs'
@@ -70,6 +71,7 @@ import {
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
+  sortRunningSessions,
 } from './hostsLogic'
 
 const HOST_ORDER = 'corral.hostOrder'
@@ -309,9 +311,10 @@ export function HostsPage() {
     const a = sessionAgents(s)
     return a && !a.lost && !sessFailed ? a.waiting : 0
   }
-  const running = sessions
-    .filter((s) => isActiveSessionState(s.state))
-    .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
+  const running = sortRunningSessions(
+    sessions.filter((s) => isActiveSessionState(s.state)),
+    waitingIn,
+  )
 
   const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) => {
     const pol = sessionClosePolicy(s)
@@ -825,6 +828,7 @@ function SessionRow(props: {
 }) {
   const { s, all, stale, coarse, showMoreBtn, swipeOpen, swipeDragging, onSwipeDrag, onSwipeOpen, onClose } = props
   const which = sessionWhich(s, all)
+  const mux = sessionMuxKind(s)
   const ag = sessionAgents(s)
   const model = buildSessionRowModel({
     session: s,
@@ -1109,12 +1113,20 @@ function SessionRow(props: {
         <span className="hosts-row-icon" aria-hidden="true">
           {model.iconKind === 'agent' ? (
             <Bot size={19} strokeWidth={1.75} />
+          ) : mux ? (
+            <MuxIcon kind={mux} size={18} />
           ) : (
             <SquareTerminal size={19} strokeWidth={1.75} />
           )}
         </span>
         <span className="hosts-row-body">
-          <span className="hosts-row-title mux-name">{model.title}</span>
+          <span className="hosts-row-title-wrap">
+            {mux === 'herdr' && !s.display_name && model.iconKind === 'agent' && (
+              <MuxIcon kind="herdr" size={14} className="hosts-row-mux-ic" />
+            )}
+            <span className="hosts-row-title mux-name">{model.title}</span>
+            {mux && (s.display_name || mux === 'tmux') && <MuxBadge kind={mux} size={12} />}
+          </span>
           <span className="hosts-row-sub mux-name" id={'sd-' + s.id}>
             {model.subtitle}
           </span>
