@@ -1180,3 +1180,46 @@ func TestAlma1ScreenConfirmRequiresPositiveEvidenceAndStrictInstanceID(t *testin
 		t.Fatalf("Item 4: endIfMatch with matching non-empty instanceID must succeed")
 	}
 }
+
+// Round 4 Item 1: Narrow pane retaining the original prompt and first option
+// while only a timer / spinner / token counter ticks across frames MUST NOT
+// confirm an approval receipt (neither with nor without origInstID).
+func TestAlma1NarrowPaneTimerDoesNotConfirmReceipt(t *testing.T) {
+	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+
+	// 1. Narrow pane: prompt + first option still visible (2nd option clipped off
+	// so ParseChoiceMenuFor returns false), only waiting timer changes between frames.
+	narrowFrames := []string{
+		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:01\n",
+		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:02\n",
+		"Bash command\n  npm test\nDo you want to proceed?\n❯ 1. Yes\nWaiting 00:03 · 1.2k tokens\n",
+	}
+	for _, origInst := range []string{"", "toolu_narrow_1"} {
+		clear := 0
+		for i, frame := range narrowFrames {
+			v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: frame}, clear)
+			clear = next
+			if v != confirmSameStill || next != 0 {
+				t.Fatalf("Round 4 #1: narrow frame %d (origInst=%q) = (%v, %d), want (confirmSameStill, 0)", i+1, origInst, v, next)
+			}
+		}
+	}
+
+	// 2. Even if prompt anchors scrolled off, frame-by-frame volatile status lines
+	// (spinners, timers, token/context/cost bars) MUST NOT count as positive new content.
+	volatileFrames := []string{
+		"⠋ Thinking (12s · 1.2k tokens)\n00:12\nctx 42% · $0.04\n",
+		"⠙ Thinking (13s · 1.3k tokens)\n00:13\nctx 43% · $0.05\n",
+		"⠹ Working 14s\nAuto-deny in 00:46\n",
+	}
+	for _, origInst := range []string{"", "toolu_volatile_1"} {
+		clear := 0
+		for i, frame := range volatileFrames {
+			v, next := evaluateScreenConfirmSample("claude", origScreen, origInst, screenConfirmSample{screenText: frame}, clear)
+			clear = next
+			if v == confirmConfirmed {
+				t.Fatalf("Round 4 #1: volatile status frame %d (origInst=%q) must NOT confirm receipt", i+1, origInst)
+			}
+		}
+	}
+}

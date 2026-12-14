@@ -1615,9 +1615,18 @@ func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, 
 	pushIdle = n.pushes.add(userID, item)
 	// Quiet dismissal replacements ("handled" / "session_ended") are for push
 	// devices only; waiting -> done/failed upgrades are emitted to webhooks as
-	// new completion/failure events because webhooks do not replace in place.
+	// independent completion/failure events. Clear Replace on the webhook copy
+	// so queued completions for the same pane/tag are never coalesced by
+	// lines.add when a slow webhook receiver backs up (push channels keep
+	// Replace intact).
 	hookEligible := !note.Replace || note.Kind == "done" || note.Kind == "failed"
-	hookIdle = hookEligible && n.hooks.add(userID, item)
+	if hookEligible {
+		hookItem := item
+		if hookItem.note.Replace {
+			hookItem.note.Replace = false
+		}
+		hookIdle = n.hooks.add(userID, hookItem)
+	}
 	return pushIdle, hookIdle
 }
 

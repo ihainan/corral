@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -316,9 +317,22 @@ const (
 	confirmSameStill                               // original prompt still visibly on screen
 )
 
-// normalizeScreenContentLine collapses whitespace and strips decorative
-// box-drawing / spinner chrome so screen comparisons check substantive text.
+var (
+	receiptAnsiRe          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	receiptChoiceLineRe    = regexp.MustCompile(`^[❯›>▶•*\[\(\s]*\d+[\.\)]\s+\S`)
+	receiptDigitsRe        = regexp.MustCompile(`\d+`)
+	receiptClockTimerRe    = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
+	receiptDurationRe      = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|m|min|mins|h|hr|hrs)\b`)
+	receiptTokenCountRe    = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*[kKmM]?\s*(?:tokens?|tok|ctx)\b`)
+	receiptPercentCtxRe    = regexp.MustCompile(`\b\d{1,3}%\s*(?:ctx|context|used|left|remaining)?\b`)
+	receiptCostRe          = regexp.MustCompile(`\$\d+(?:\.\d+)?`)
+	receiptSpinnerPrefixRe = regexp.MustCompile(`^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒✳✶✻✽✢·●○•|/\-\\]+\s*`)
+)
+
+// normalizeScreenContentLine strips ANSI escape sequences and collapses
+// whitespace so screen comparisons check substantive text.
 func normalizeScreenContentLine(line string) string {
+	line = receiptAnsiRe.ReplaceAllString(line, "")
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return ""
@@ -330,8 +344,97 @@ func normalizeScreenContentLine(line string) string {
 	return strings.ToLower(strings.Join(fields, " "))
 }
 
+// stripLeadingPromptDecor strips cursor/border glyphs from a normalized line
+// so "❯ 1. yes" and "1. yes" normalize to the same anchor form.
+func stripLeadingPromptDecor(norm string) string {
+	return strings.TrimSpace(strings.TrimLeft(norm, "❯›>▶•*│┃|+-[]( "))
+}
+
+// lineDigitSkeleton replaces runs of digits with '#' and strips leading spinner
+// glyphs so lines that differ only by a ticking timer, spinner frame, or token
+// counter collapse to the same skeleton.
+func lineDigitSkeleton(norm string) string {
+	s := receiptSpinnerPrefixRe.ReplaceAllString(norm, "")
+	s = receiptDigitsRe.ReplaceAllString(s, "#")
+	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+}
+
+// isVolatileStatusLine reports whether a normalized line looks like a frame-by-
+// frame volatile status bar, timer, spinner, token/context/cost meter, or
+// keyboard shortcut footer that changes even while the original prompt is still
+// waiting on screen.
+func isVolatileStatusLine(norm string) bool {
+	if norm == "" {
+		return true
+	}
+	// Strip known footer/shortcut phrases.
+	for _, frag := range []string{
+		"? for shortcuts",
+		"esc to interrupt",
+		"esc to cancel",
+		"esc to skip",
+		"esc to dismiss",
+		"enter to select",
+		"enter to confirm",
+		"enter to continue",
+		"tab to amend",
+		"shift+tab",
+		"ctrl+c",
+		"↑/↓",
+		"↑↓",
+		"auto-deny",
+		"auto-reject",
+	} {
+		if strings.Contains(norm, frag) {
+			return true
+		}
+	}
+	// Token/context/cost status bars (e.g. "1.2k tokens", "ctx 42%", "$0.04").
+	if receiptTokenCountRe.MatchString(norm) || receiptCostRe.MatchString(norm) {
+		return true
+	}
+	// Clock/timer/duration/spinner-only lines: strip spinner, timers, durations,
+	// percentages, and generic status keywords; if nothing substantive remains,
+	// treat the line as volatile chrome.
+	rem := receiptSpinnerPrefixRe.ReplaceAllString(norm, "")
+	rem = receiptClockTimerRe.ReplaceAllString(rem, " ")
+	rem = receiptDurationRe.ReplaceAllString(rem, " ")
+	rem = receiptPercentCtxRe.ReplaceAllString(rem, " ")
+	rem = receiptDigitsRe.ReplaceAllString(rem, " ")
+	volatileWords := map[string]struct{}{
+		"waiting": {}, "elapsed": {}, "time": {}, "timer": {}, "remaining": {},
+		"left": {}, "used": {}, "in": {}, "for": {}, "auto": {}, "timeout": {},
+		"tokens": {}, "token": {}, "tok": {}, "ctx": {}, "context": {}, "cost": {},
+		"thinking": {}, "working": {}, "loading": {}, "streaming": {}, "pending": {},
+		"connecting": {}, "reconnecting": {}, "pondering": {}, "brewing": {},
+		"clauding": {}, "churning": {}, "mulling": {}, "processing": {}, "running": {},
+		"mode": {}, "plan": {}, "normal": {}, "auto-accept": {}, "accept": {},
+		"edits": {}, "bypass": {}, "permissions": {}, "permission": {}, "status": {},
+		"you": {}, "user": {}, "input": {}, "approval": {}, "confirm": {},
+		"claude": {}, "codex": {}, "devin": {}, "opencode": {}, "agy": {},
+		"sonnet": {}, "opus": {}, "haiku": {}, "gpt": {}, "model": {},
+	}
+	substantiveWords := 0
+	for _, tok := range strings.FieldsFunc(rem, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-'
+	}) {
+		w := strings.Trim(tok, "-")
+		if w == "" {
+			continue
+		}
+		if _, ok := volatileWords[w]; ok {
+			continue
+		}
+		if len([]rune(w)) >= 2 {
+			substantiveWords++
+		}
+	}
+	return substantiveWords == 0
+}
+
 // isSubstantiveScreenLine reports whether a normalized line carries actual
-// text content rather than empty prompt chrome, box borders, or footer hints.
+// non-volatile content rather than empty prompt chrome, box borders, timers,
+// spinners, token meters, or footer hints.
 func isSubstantiveScreenLine(norm string) bool {
 	if len([]rune(norm)) < 3 {
 		return false
@@ -346,31 +449,129 @@ func isSubstantiveScreenLine(norm string) bool {
 	if !hasAlphaNum {
 		return false
 	}
-	switch norm {
-	case "? for shortcuts", "esc to interrupt", "esc to cancel", "esc to skip", "shift+tab", "ctrl+c":
-		return false
+	return !isVolatileStatusLine(norm)
+}
+
+// extractOrigPromptAnchors extracts normalized anchor strings (prompt
+// question/title lines and option lines) from origScreen. Every extracted
+// anchor must be absent from nextScreen before screen evidence can confirm
+// that the prompt was dismissed.
+func extractOrigPromptAnchors(agentKind, origScreen string) []string {
+	seen := make(map[string]struct{})
+	var anchors []string
+	add := func(s string) {
+		norm := stripLeadingPromptDecor(normalizeScreenContentLine(s))
+		if len([]rune(norm)) < 3 {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		anchors = append(anchors, norm)
 	}
-	if strings.HasPrefix(norm, "? for shortcuts") || strings.HasPrefix(norm, "esc to interrupt") || strings.HasPrefix(norm, "esc to cancel") {
-		return false
+
+	rawLines := strings.Split(origScreen, "\n")
+	if menu, ok := convo.ParseChoiceMenuFor(agentKind, origScreen); ok && menu != nil {
+		for _, opt := range menu.Options {
+			lbl := normalizeScreenContentLine(opt.Label)
+			if opt.Number > 0 && lbl != "" {
+				add(fmt.Sprintf("%d. %s", opt.Number, lbl))
+				add(fmt.Sprintf("%d) %s", opt.Number, lbl))
+			}
+			if len([]rune(lbl)) >= 4 {
+				add(lbl)
+			}
+		}
+		// Nearest non-empty line above the menu block is the prompt question/heading.
+		if menu.MenuTop > 0 && menu.MenuTop <= len(rawLines) {
+			for i := menu.MenuTop - 1; i >= 0; i-- {
+				norm := normalizeScreenContentLine(rawLines[i])
+				if len([]rune(norm)) >= 3 {
+					add(norm)
+					break
+				}
+			}
+		}
 	}
-	return true
+	if agentKind == "claude" {
+		if sem, ok := convo.ParseClaudePromptSemantic(origScreen); ok && sem != nil {
+			add(sem.RawQuestion)
+			for _, ql := range sem.QuestionLines {
+				add(ql)
+			}
+		}
+	}
+	for _, raw := range rawLines {
+		norm := normalizeScreenContentLine(raw)
+		if norm == "" {
+			continue
+		}
+		if receiptChoiceLineRe.MatchString(norm) {
+			add(norm)
+			continue
+		}
+		if strings.HasSuffix(norm, "?") || strings.HasSuffix(norm, "？") {
+			add(norm)
+			continue
+		}
+		switch norm {
+		case "bash command", "edit file", "write file", "permission required", "run command", "allow command":
+			add(norm)
+		}
+	}
+	return anchors
+}
+
+// origPromptAnchorsStillVisible reports whether any anchor from origScreen
+// (prompt question/title line or option line) is still visible on nextScreen.
+// For example, a narrow pane where only the question and the first option
+// remain visible (so full menu parsing fails) still matches its anchors and
+// MUST NOT confirm the approval receipt.
+func origPromptAnchorsStillVisible(agentKind, origScreen, nextScreen string) (anchorsFound bool, stillVisible bool) {
+	anchors := extractOrigPromptAnchors(agentKind, origScreen)
+	if len(anchors) == 0 {
+		return false, false
+	}
+	for _, raw := range strings.Split(nextScreen, "\n") {
+		norm := normalizeScreenContentLine(raw)
+		if norm == "" {
+			continue
+		}
+		stripped := stripLeadingPromptDecor(norm)
+		for _, anc := range anchors {
+			if norm == anc || stripped == anc || strings.Contains(stripped, anc) {
+				return true, true
+			}
+		}
+	}
+	return true, false
 }
 
 // screenShowsNewUnrelatedContent reports whether nextScreen provides positive
-// evidence that the original approval prompt disappeared and substantive new
-// content unrelated to origScreen appeared on screen. Blank screens, partial
-// redraws, subsets/truncations of origScreen lines, and footer-only chrome
-// return false so missing menus alone never forge an approval receipt.
-func screenShowsNewUnrelatedContent(origScreen, nextScreen string) bool {
+// evidence that ALL original prompt anchors disappeared AND substantive,
+// non-volatile new content unrelated to origScreen appeared on screen.
+// Blank screens, partial redraws, narrow panes still showing the prompt or
+// first option, subsets/truncations of origScreen lines, timers, spinners,
+// token counters, and status-bar chrome all return false.
+func screenShowsNewUnrelatedContent(agentKind, origScreen, nextScreen string) bool {
 	if strings.TrimSpace(nextScreen) == "" {
+		return false
+	}
+	anchorsFound, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, nextScreen)
+	if !anchorsFound || stillVisible {
 		return false
 	}
 	var origLines []string
 	origSet := make(map[string]struct{})
+	origSkeletons := make(map[string]struct{})
 	for _, raw := range strings.Split(origScreen, "\n") {
 		if norm := normalizeScreenContentLine(raw); norm != "" {
 			origLines = append(origLines, norm)
 			origSet[norm] = struct{}{}
+			if sk := lineDigitSkeleton(norm); sk != "" {
+				origSkeletons[sk] = struct{}{}
+			}
 		}
 	}
 	for _, raw := range strings.Split(nextScreen, "\n") {
@@ -380,6 +581,12 @@ func screenShowsNewUnrelatedContent(origScreen, nextScreen string) bool {
 		}
 		if _, seen := origSet[norm]; seen {
 			continue
+		}
+		// Reject lines that differ from origScreen only in ticking numbers/spinners.
+		if sk := lineDigitSkeleton(norm); sk != "" {
+			if _, seen := origSkeletons[sk]; seen {
+				continue
+			}
 		}
 		// Reject truncated/wrapped slices of lines that were already part of origScreen.
 		partOfOrig := false
@@ -401,13 +608,15 @@ func screenShowsNewUnrelatedContent(origScreen, nextScreen string) bool {
 //   - same instance still pending in log or on screen -> confirmSameStill
 //   - a DIFFERENT non-empty instance ID appeared -> confirmUnconfirmed (never claim our choice took effect)
 //   - a menu is present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - no menu on screen AND !logStillPending:
+//   - original prompt anchors (question/title or any option line) still visible -> confirmSameStill
+//   - no menu & no original prompt anchors on screen AND !logStillPending:
 //   - logAnswered (tool_result recorded for origInstID) -> confirmConfirmed immediately
-//   - substantive new unrelated content on screen stably across 2 reads -> confirmConfirmed
-//   - blank/redraw/unchanged screen without menu -> confirmWait (never confirms; better no receipt than false receipt)
+//   - substantive non-volatile new unrelated content on screen stably across 2 reads -> confirmConfirmed
+//   - blank/redraw/timer-only/unchanged screen -> confirmWait (never confirms; better no receipt than false receipt)
 //   - Without stable origInstID:
 //   - menu present on screen: same prompt -> confirmSameStill; different prompt -> confirmUnconfirmed
-//   - no menu on screen -> confirmConfirmed ONLY when substantive new unrelated content appears stably across 2 reads
+//   - original prompt anchors still visible -> confirmSameStill
+//   - no menu & all original prompt anchors gone -> confirmConfirmed ONLY when substantive non-volatile new unrelated content appears stably across 2 reads
 func evaluateScreenConfirmSample(
 	agentKind, origScreen, origInstID string,
 	sample screenConfirmSample,
@@ -435,10 +644,13 @@ func evaluateScreenConfirmSample(
 			// A different menu appeared without proving our choice applied.
 			return confirmUnconfirmed, 0
 		}
+		if _, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, sample.screenText); stillVisible {
+			return confirmSameStill, 0
+		}
 		if sample.logAnswered {
 			return confirmConfirmed, consecutiveClear + 1
 		}
-		if screenShowsNewUnrelatedContent(origScreen, sample.screenText) {
+		if screenShowsNewUnrelatedContent(agentKind, origScreen, sample.screenText) {
 			nextClear = consecutiveClear + 1
 			if nextClear >= 2 {
 				return confirmConfirmed, nextClear
@@ -448,16 +660,19 @@ func evaluateScreenConfirmSample(
 		return confirmWait, 0
 	}
 
-	// No stable instance ID: require menu gone AND substantive new unrelated
-	// screen content stably across 2 reads (merely failing to parse a menu twice
-	// on blank/redraw frames must NOT confirm).
+	// No stable instance ID: require menu gone, ALL original prompt anchors
+	// gone, AND substantive non-volatile new unrelated screen content stably
+	// across 2 reads.
 	if hasMenu {
 		if convo.MenuPromptSameFor(agentKind, origScreen, sample.screenText) {
 			return confirmSameStill, 0
 		}
 		return confirmUnconfirmed, 0
 	}
-	if screenShowsNewUnrelatedContent(origScreen, sample.screenText) {
+	if _, stillVisible := origPromptAnchorsStillVisible(agentKind, origScreen, sample.screenText); stillVisible {
+		return confirmSameStill, 0
+	}
+	if screenShowsNewUnrelatedContent(agentKind, origScreen, sample.screenText) {
 		nextClear = consecutiveClear + 1
 		if nextClear >= 2 {
 			return confirmConfirmed, nextClear

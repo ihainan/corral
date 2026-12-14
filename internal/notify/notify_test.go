@@ -2074,3 +2074,97 @@ func TestUpgradeReplaceDeliversToWebhook(t *testing.T) {
 		t.Fatalf("upgraded failed webhook title = %q, want Stopped: Build", title)
 	}
 }
+
+// Round 4 Item 2: When a webhook receiver is slow and two upgraded Done
+// notifications (Replace: true, Kind: "done") for the same pane/tag queue up
+// while the receiver is busy, webhooks MUST NOT coalesce them — both Done
+// events must be delivered independently, while push queue Replace coalescing
+// remains unchanged.
+func TestUpgradeReplaceWebhookBacklogDoesNotCoalesceDone(t *testing.T) {
+	firstArrived := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var reqCount atomic.Int32
+	gotCh := make(chan string, 8)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Title string `json:"title"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		if reqCount.Add(1) == 1 {
+			select {
+			case firstArrived <- struct{}{}:
+			default:
+			}
+			<-releaseFirst
+		}
+		gotCh <- p.Title
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}})
+	n.http.Transport = srv.Client().Transport
+	n.minGap = 0
+	n.rateMax = 100
+	n.rateWindow = time.Minute
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "backlog-hook-user", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`); err != nil {
+		t.Fatalf("SaveUserSettings: %v", err)
+	}
+
+	// 1. Send an initial alert so the webhook drain goroutine is blocked in HTTP delivery.
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need approval", URL: "/agents", Tag: "t-backlog", Kind: "needs"}); got != SendSent {
+		t.Fatalf("needs outcome = %v, want SendSent", got)
+	}
+	select {
+	case <-firstArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first webhook request to block")
+	}
+
+	// 2. While the slow receiver is still blocked, enqueue TWO upgraded Done
+	// notifications for the SAME pane/tag. Both must stay in n.hooks.
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: Build", URL: "/agents", Tag: "t-backlog", Kind: "done", Replace: true, Quiet: true}); got != SendSent {
+		t.Fatalf("done #1 outcome = %v, want SendSent", got)
+	}
+	if got := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: Build (#2)", URL: "/agents", Tag: "t-backlog", Kind: "done", Replace: true, Quiet: true}); got != SendSent {
+		t.Fatalf("done #2 outcome = %v, want SendSent", got)
+	}
+
+	// Verify both upgraded Done events are queued in n.hooks (NOT coalesced).
+	n.mu.Lock()
+	queuedHooks := len(n.hooks[u.ID])
+	n.mu.Unlock()
+	if queuedHooks != 2 {
+		close(releaseFirst)
+		t.Fatalf("queued webhook items for same tag = %d, want 2 (must not coalesce upgraded Done)", queuedHooks)
+	}
+
+	// 3. Release the slow receiver and verify webhook receives ALL 3 deliveries in order.
+	close(releaseFirst)
+	want := []string{"Need approval", "Done: Build", "Done: Build (#2)"}
+	for i, wantTitle := range want {
+		select {
+		case gotTitle := <-gotCh:
+			if gotTitle != wantTitle {
+				t.Fatalf("webhook delivery #%d = %q, want %q", i+1, gotTitle, wantTitle)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for webhook delivery #%d (%q)", i+1, wantTitle)
+		}
+	}
+
+	// 4. Verify non-webhook queue (lines with Replace: true) still coalesces same-tag replacements.
+	var pushQ lines
+	pushQ.add(u.ID, queued{note: Note{Tag: "t-push", Kind: "done", Title: "Done 1", Replace: true}})
+	pushQ.add(u.ID, queued{note: Note{Tag: "t-push", Kind: "done", Title: "Done 2", Replace: true}})
+	if len(pushQ[u.ID]) != 1 || pushQ[u.ID][0].note.Title != "Done 2" {
+		t.Fatalf("push queue Replace coalescing changed unexpectedly: %+v", pushQ[u.ID])
+	}
+}
