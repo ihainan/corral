@@ -729,3 +729,154 @@ func TestSemGateRejectsIntraLineSpaceChangeBeforeEnter(t *testing.T) {
 		t.Fatalf("intra-line space change before Enter = %+v, want exit=10 prompt_changed keysSent=0", res)
 	}
 }
+
+func TestPaneSendSemanticDialogScopeChatHistoryAndFakeMenu(t *testing.T) {
+	// Production-structure regression (neutral text): multi-question tab bar,
+	// wrapped Chinese descriptions, and a numbered-list user message echoed with
+	// "❯ 1. ...\n  2. ..." in chat history above the dialog's horizontal rule.
+	makeAskScreen := func(sel int) string {
+		opt1 := "  1. 方案甲 — 初始每项目配额设为 16GB (Recommended)"
+		opt2 := "  2. 方案乙 — 初始每项目配额设为 32GB"
+		if sel == 1 {
+			opt1 = "❯ 1. 方案甲 — 初始每项目配额设为 16GB (Recommended)"
+		} else if sel == 2 {
+			opt2 = "❯ 2. 方案乙 — 初始每项目配额设为 32GB"
+		}
+		return strings.Join([]string{
+			"❯ 1. 我觉得默认配额初始值设得偏大，是否应该调低一点。",
+			"  2. 个人测试空间默认保留 30 天比较合适。",
+			"",
+			"  ⎿  5 skills available",
+			"",
+			"  Ran 6 shell commands (ctrl+o to expand)",
+			"  ⎿  Invalid tool parameters",
+			"",
+			strings.Repeat("─", 66),
+			"  Ask  默认配额   保留周期   Submit",
+			"",
+			"  │ 项目的默认存储上限应该设为多少？当前模板默认是 128GB，如果",
+			"  │ 要把初始值调小并配合按需申请扩容，你更倾向于下面哪一个档位？",
+			"",
+			opt1,
+			"     适合大多数轻量研发与原型验证任务，需要更多空间时再提交配额",
+			"     调整单。",
+			opt2,
+			"     比当前模板缩减四分之三，但比 16GB 留有更多本地构建缓存余量。",
+			"  3. 方案丙 — 初始每项目配额设为 64GB",
+			"     折中减半方案，仍保留较大的临时数据存放空间。",
+			"  4. Type something else",
+			"",
+			"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		}, "\n")
+	}
+
+	screenSel1 := makeAskScreen(1)
+	screenSel2 := makeAskScreen(2)
+	logJSONL := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_ask_scope_1","name":"AskUserQuestion","input":{"questions":[{"header":"默认配额","question":"项目的默认存储上限应该设为多少？当前模板默认是 128GB，如果要把初始值调小并配合按需申请扩容，你更倾向于下面哪一个档位？","multiSelect":false,"options":[{"label":"方案甲 — 初始每项目配额设为 16GB (Recommended)","description":"适合大多数轻量研发与原型验证任务，需要更多空间时再提交配额调整单。"},{"label":"方案乙 — 初始每项目配额设为 32GB","description":"比当前模板缩减四分之三，但比 16GB 留有更多本地构建缓存余量。"},{"label":"方案丙 — 初始每项目配额设为 64GB","description":"折中减半方案，仍保留较大的临时数据存放空间。"}]},{"header":"保留周期","question":"个人测试空间默认保留几天？","multiSelect":false,"options":[{"label":"30 天","description":"一个月"},{"label":"90 天","description":"一个季度"}]}]}}]}}` + "\n"
+
+	sem1, ok := convo.ParseClaudePromptSemanticWithJoined(screenSel1, screenSel1)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemanticWithJoined failed on multi-tab ask screen with numbered-list chat history")
+	}
+	if len(sem1.Options) != 4 || sem1.SelectedIndex != 0 {
+		t.Fatalf("parsed options=%d selected=%d, want 4 and 0", len(sem1.Options), sem1.SelectedIndex)
+	}
+
+	env := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		for _, k := range sent {
+			if k == "Down" || k == "down" {
+				return screenSel2
+			}
+		}
+		return screenSel1
+	})
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now()),
+		Mode:       "herdr",
+		Socket:     env.sock,
+		Pane:       "w1:p1",
+		PID:        env.pid,
+		Start:      env.start,
+		SID:        env.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"down", "enter"},
+		Gate:       makeSemGate(sem1, "toolu_ask_scope_1", "2. 方案乙 — 初始每项目配额设为 32GB"),
+		LogPath:    env.logPath,
+		PromptKind: string(sem1.Kind),
+	})
+	if res.Exit != 0 || res.KeysSent != 2 {
+		t.Fatalf("sem gate with numbered-list chat history refused unexpectedly: %+v", res)
+	}
+
+	// Reverse safety test: chat history contains a fake menu while the active
+	// bottom dialog has no cursor (unreadable). Semantic gate MUST refuse with
+	// menu_unreadable (exit 21) and send 0 keys, never adopting the fake menu.
+	fakeOnly := strings.Join([]string{
+		strings.Repeat("─", 60),
+		"Bash command",
+		"  echo fake",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	semFake, ok := convo.ParseClaudePromptSemantic(fakeOnly)
+	if !ok {
+		t.Fatal("failed to parse standalone fake prompt for reverse test")
+	}
+	unreadableBottom := fakeOnly + "\n\n" + strings.Join([]string{
+		strings.Repeat("─", 60),
+		"Bash command",
+		"  rm -rf /work/important",
+		"Do you want to proceed?",
+		"  1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	permLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_perm_fake_1","name":"Bash","input":{"command":"echo fake"}}]}}` + "\n"
+	envFail := newSemTestEnv(t, permLog, func(readIdx int, sent []string) string {
+		return unreadableBottom
+	})
+	resFail := envFail.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now().Add(time.Second)),
+		Mode:       "herdr",
+		Socket:     envFail.sock,
+		Pane:       "w1:p1",
+		PID:        envFail.pid,
+		Start:      envFail.start,
+		SID:        envFail.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(semFake, "toolu_perm_fake_1", "1. Yes"),
+		LogPath:    envFail.logPath,
+		PromptKind: string(semFake.Kind),
+	})
+	if resFail.Exit != 21 || resFail.Reason != "menu_unreadable" || resFail.KeysSent != 0 {
+		t.Fatalf("unreadable bottom dialog with fake history menu = %+v, want exit=21 menu_unreadable keysSent=0", resFail)
+	}
+
+	// Item 3 safety test: a finished AskUserQuestion followed by "● Done." (with
+	// no input box yet) MUST be refused as menu_unreadable, never returning the
+	// old question to pane_send.
+	finishedAsk := screenSel1 + "\n● Done."
+	envFinished := newSemTestEnv(t, logJSONL, func(readIdx int, sent []string) string {
+		return finishedAsk
+	})
+	resFinished := envFinished.ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:       proto.NewOpID(time.Now().Add(2 * time.Second)),
+		Mode:       "herdr",
+		Socket:     envFinished.sock,
+		Pane:       "w1:p1",
+		PID:        envFinished.pid,
+		Start:      envFinished.start,
+		SID:        envFinished.sid,
+		LenSpec:    "keys",
+		Keys:       []string{"enter"},
+		Gate:       makeSemGate(sem1, "toolu_ask_scope_1", "1. 方案甲 — 初始每项目配额设为 16GB (Recommended)"),
+		LogPath:    envFinished.logPath,
+		PromptKind: string(sem1.Kind),
+	})
+	if resFinished.Exit != 21 || resFinished.Reason != "menu_unreadable" || resFinished.KeysSent != 0 {
+		t.Fatalf("finished ask followed by assistant reply = %+v, want exit=21 menu_unreadable keysSent=0", resFinished)
+	}
+}
