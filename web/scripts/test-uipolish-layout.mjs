@@ -303,7 +303,7 @@ function createMockApiHandler() {
     local_login: 'all',
     default_language: 'en',
   }
-  const hosts = Array.from({ length: 18 }, (_, i) => ({
+  const defaultHosts = Array.from({ length: 18 }, (_, i) => ({
     id: i + 1,
     name: `prod-server-${String(i + 1).padStart(2, '0')}`,
     address: `10.0.0.${i + 10}`,
@@ -324,6 +324,10 @@ function createMockApiHandler() {
         }
       : {}),
   }))
+  let hosts = defaultHosts
+  let createSessionBehavior = { mode: 'ok', delayMs: 0, failCode: 'session_name_taken', failMsg: 'a herdr session with that name already exists' }
+  let recordedSessionCreates = []
+  let recordedAgentLaunches = []
   const defaultSessions = [
     {
       id: 'sess-1',
@@ -646,6 +650,39 @@ function createMockApiHandler() {
       })
       return
     }
+    if (p === '/api/_test/set-hosts') {
+      void readBody(req).then((raw) => {
+        try {
+          const body = JSON.parse(raw)
+          hosts = Array.isArray(body?.hosts) ? body.hosts : defaultHosts
+        } catch {
+          hosts = defaultHosts
+        }
+        sendJson(res, { ok: true, count: hosts.length })
+      })
+      return
+    }
+    if (p === '/api/_test/session-ops') {
+      if (req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          try {
+            const body = JSON.parse(raw)
+            if (body?.reset) {
+              recordedSessionCreates = []
+              recordedAgentLaunches = []
+            }
+            if (body?.behavior) {
+              createSessionBehavior = { ...createSessionBehavior, ...body.behavior }
+            }
+          } catch {
+            // ignore
+          }
+          sendJson(res, { ok: true })
+        })
+        return
+      }
+      return sendJson(res, { creates: recordedSessionCreates, launches: recordedAgentLaunches })
+    }
     if (p === '/api/_test/reject-next-prefs') {
       rejectNextSettingsPut = true
       return sendJson(res, { ok: true })
@@ -672,7 +709,74 @@ function createMockApiHandler() {
     if (p === '/api/hosts') return sendJson(res, hosts)
     if (p === '/api/hosts/1') return sendJson(res, hosts[0])
     if (p === '/api/shared') return sendJson(res, [])
-    if (p === '/api/sessions') return sendJson(res, sessions)
+    if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, sessions)
+    if (p === '/api/sessions' && req.method === 'POST') {
+      void readBody(req).then((raw) => {
+        let body = {}
+        try {
+          body = JSON.parse(raw || '{}')
+        } catch {
+          // ignore
+        }
+        recordedSessionCreates.push(body)
+        const finish = () => {
+          if (createSessionBehavior.mode === 'fail') {
+            return sendJson(res, { error: createSessionBehavior.failCode, message: createSessionBehavior.failMsg }, 409)
+          }
+          const hObj = hosts.find((x) => x.id === body.host_id) || hosts[0]
+          const isTmux = body.open?.kind === 'tmux_new' || body.open?.kind === 'tmux'
+          const created = {
+            id: `s-created-${recordedSessionCreates.length}`,
+            host_id: hObj.id,
+            host_name: hObj.name,
+            state: 'running',
+            persistence: isTmux ? 'tmux' : 'herdr',
+            mux_session: body.open?.name || (isTmux ? 'corral-tmux-1' : 'corral-herdr-1'),
+            created_at: nowSec,
+            viewers: 1,
+            cols: body.cols || 120,
+            rows: body.rows || 40,
+            title: hObj.name,
+            meta: isTmux
+              ? { t: 'tmux', session: body.open?.name || 'corral-tmux-1', session_id: `$${80 + recordedSessionCreates.length}`, socket_path: '/tmp/tmux-1000/default', server_pid: 999, workspaces: [] }
+              : { t: 'herdr', session: body.open?.name || 'corral-herdr-1', version: '0.9.5', waiting: 0, workspaces: [] },
+          }
+          sessions = [...sessions, created]
+          sendJson(res, created, 201)
+        }
+        if (createSessionBehavior.delayMs > 0) {
+          setTimeout(finish, createSessionBehavior.delayMs)
+        } else {
+          finish()
+        }
+      })
+      return
+    }
+    if (/^\/api\/sessions\/[^/]+\/agents$/.test(p) && req.method === 'POST') {
+      const targetId = p.split('/')[3]
+      void readBody(req).then((raw) => {
+        let body = {}
+        try {
+          body = JSON.parse(raw || '{}')
+        } catch {
+          // ignore
+        }
+        recordedAgentLaunches.push({ sessionId: targetId, body })
+        const targetSess = sessions.find((x) => x.id === targetId)
+        if (targetSess?.persistence === 'tmux') {
+          return sendJson(res, {
+            tmux: targetSess.mux_session || 'tmux-agent',
+            tmux_session_id: '$99',
+            tmux_socket: '',
+            pane: '%99',
+            ...(body.in_session ? { in_session: true } : {}),
+          })
+        }
+        return sendJson(res, { workspace: 'ws-new', pane: 'w9:p1' })
+      })
+      return
+    }
+    if (/^\/api\/sessions\/[^/]+\/agent-models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
     if (p === '/api/sessions/sess-1') return sendJson(res, sessions.find((x) => x.id === 'sess-1') ?? defaultSessions[0])
     if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions.find((x) => x.id === 'a1b2c3d4') ?? defaultSessions[1])
     if (/^\/api\/sessions\/[^/]+\/models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
@@ -1198,20 +1302,19 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
   const CARET_SVG = '<svg class="listbox-select-caret" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
   const rows = [
-    { host: 'Home Services', name: isZh ? '默认会话' : 'default session', mux: 'herdr', selected: false },
+    { host: 'Home Services', name: isZh ? '默认会话' : 'Default session', mux: 'herdr', selected: false },
     { host: '101', name: 'ZGCAI Services', mux: 'herdr', selected: true },
     { host: '101', name: 'corral-ihainan-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
     { host: 'gpu-node-alpha', name: 'training-pipeline-multi-gpu-tmux-session-long-identifier-9876543210', mux: 'tmux', selected: false, isLong: true },
   ];
   const optRowHtml = (r) =>
     '<span class="session-opt" data-mux="' + r.mux + '">' +
-      (r.mux === 'herdr' ? HERDR_SVG : TMUX_SVG) +
       '<span class="session-opt-main mux-name">' +
         '<span class="session-opt-host">' + r.host + '</span>' +
         '<span class="session-opt-sep" aria-hidden="true"> · </span>' +
         '<span class="session-opt-name">' + r.name + '</span>' +
       '</span>' +
-      '<span class="session-opt-kind">' + r.mux + '</span>' +
+      '<span class="session-opt-kind" data-mux="' + r.mux + '">' + (r.mux === 'herdr' ? HERDR_SM : TMUX_SM) + '<span class="mux-badge-text">' + r.mux + '</span></span>' +
     '</span>';
   const optionsHtml = rows.map((r, i) =>
     '<div id="mux-opt-' + i + '" role="option" aria-selected="' + (r.selected ? 'true' : 'false') + '" class="listbox-select-opt' + (sheetMode ? ' is-sheet' : '') + (r.selected ? ' is-selected is-active' : '') + '"' + (r.isLong ? ' data-long="1"' : '') + '>' +
@@ -1303,14 +1406,14 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
 
   const listR = rect(list);
   const trR = rect(trigger);
-  const trIc = rect(trigger.querySelector('.session-opt-ic'));
+  const trIc = rect(trigger.querySelector('.session-opt-kind svg'));
   const trMain = rect(trigger.querySelector('.session-opt-main'));
   const trKind = rect(trigger.querySelector('.session-opt-kind'));
 
   const optEls = [...list.querySelectorAll('[role="option"]')];
   const optStats = optEls.map((el) => {
     const r = rect(el);
-    const ic = rect(el.querySelector('.session-opt-ic'));
+    const ic = rect(el.querySelector('.session-opt-kind svg'));
     const mainEl = el.querySelector('.session-opt-main');
     const mainR = rect(mainEl);
     const kindR = rect(el.querySelector('.session-opt-kind'));
@@ -2412,6 +2515,29 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         })()`)
       }
 
+      const setLiveHosts = async (list) => {
+        await evalJson(`(async () => {
+          await fetch('/api/_test/set-hosts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts: ${JSON.stringify(list)} }),
+          });
+        })()`)
+      }
+
+      const setSessionOps = async (payload) => {
+        await evalJson(`(async () => {
+          await fetch('/api/_test/session-ops', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(${JSON.stringify(payload)}),
+          });
+        })()`)
+      }
+
+      const getSessionOps = async () =>
+        evalJson(`(async () => (await fetch('/api/_test/session-ops')).json())()`)
+
       const triggerSessionsRefresh = async () => {
         await evalJson(`document.dispatchEvent(new Event('visibilitychange'))`)
       }
@@ -2420,6 +2546,21 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setViewport(1440, 900, false)
         await navigateLiveApp('/agents', { warmup: true })
         await waitFor(`document.querySelector('.convo-side')`, 'mux live: desktop agents loaded')
+
+        // Use hosts without new-mux options for pure existing-session Finding 1/3/8 checks
+        const liveNowSec = Math.floor(Date.now() / 1000)
+        await setLiveHosts([1, 2, 3, 4].map((hid) => ({
+          id: hid,
+          name: `h-${hid}`,
+          address: `10.0.0.${hid}`,
+          port: 22,
+          username: 'deploy',
+          auth: 'key',
+          credential_id: 1,
+          host_key_trusted: true,
+          last_connected_at: liveNowSec - 600,
+          capabilities: { herdr: 'missing', tmux: 'missing' },
+        })))
 
         const sBeta = mkLiveSess('s-beta', 1, 'beta', 'herdr', 'default')
         const sAlpha = mkLiveSess('s-alpha', 2, 'alpha', 'herdr', 'default')
@@ -2788,8 +2929,255 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           localStorage.removeItem('corral.u.1.convo.sideFold');
           localStorage.removeItem('corral.convo.sideFold');
         })()`)
+
+        // --- E2E: Hosts unified badges, statusbar single badge, and NewAgent inline session creation ---
+        {
+          const hostBoth = {
+            id: 101,
+            name: '101',
+            address: '10.0.0.101',
+            port: 22,
+            username: 'ihainan',
+            auth: 'key',
+            credential_id: 1,
+            host_key_trusted: true,
+            last_connected_at: liveNowSec - 300,
+            capabilities: {
+              herdr: 'installed',
+              tmux: 'installed',
+              agents: { claude: 'installed', codex: 'installed', opencode: 'missing', agy: 'missing', devin: 'missing' },
+            },
+          }
+          const hostTmuxOnly = {
+            id: 102,
+            name: 'gpu-tmux',
+            address: '10.0.0.102',
+            port: 22,
+            username: 'ihainan',
+            auth: 'key',
+            credential_id: 1,
+            host_key_trusted: true,
+            last_connected_at: liveNowSec - 400,
+            capabilities: {
+              herdr: 'missing',
+              tmux: 'installed',
+              agents: { claude: 'installed', codex: 'installed', opencode: 'missing', agy: 'missing', devin: 'missing' },
+            },
+          }
+          const hDef = mkLiveSess('sh-def', 101, '101', 'herdr', 'default')
+          const hNum = mkLiveSess('sh-num', 101, '101', 'herdr', '3')
+          const hRaw = mkLiveSess('sh-raw', 101, '101', 'herdr', 'corral-ihainan-3')
+          const hNamed = mkLiveSess('sh-named', 101, '101', 'herdr', 'zgcai', 'ZGCAI Services')
+          const tWork = mkLiveSess('st-work', 102, 'gpu-tmux', 'tmux', 'work')
+          const tDef = mkLiveSess('st-def', 102, 'gpu-tmux', 'tmux', 'default')
+
+          await setLiveHosts([hostBoth, hostTmuxOnly])
+          await setLiveSessions([hDef, hNum, hRaw, hNamed, tWork, tDef])
+
+          // 1) Hosts page Running list: unified titles + single trailing MuxBadge on all 6 mux rows, zero leading inline herdr icons
+          await navigateLiveApp('/', { warmup: false })
+          await waitFor(`document.querySelectorAll('.hosts-row-title').length >= 6`, 'hostsess E2E: Hosts running list rendered')
+          const hostsCheck = await evalJson(`(() => {
+            const runningSection = document.querySelectorAll('.hosts-section')[0] || document;
+            const wraps = [...runningSection.querySelectorAll('.hosts-row-title-wrap')];
+            return wraps.map((w) => ({
+              title: w.querySelector('.hosts-row-title')?.textContent?.trim() || '',
+              badges: w.querySelectorAll('.mux-badge').length,
+              badgeText: w.querySelector('.mux-badge .mux-badge-text')?.textContent?.trim() || '',
+              badgeSvgs: w.querySelectorAll('.mux-badge svg').length,
+              leadingMuxIcons: w.querySelectorAll(':scope > svg.mux-icon').length,
+            }));
+          })()`)
+          const byTitle = (a, b) => a[0].localeCompare(b[0])
+          assert.deepEqual(
+            hostsCheck.map((r) => [r.title, r.badgeText, r.badges, r.badgeSvgs, r.leadingMuxIcons]).sort(byTitle),
+            [
+              ['Default session', 'herdr', 1, 1, 0],
+              ['Session 3', 'herdr', 1, 1, 0],
+              ['corral-ihainan-3', 'herdr', 1, 1, 0],
+              ['ZGCAI Services', 'herdr', 1, 1, 0],
+              ['work', 'tmux', 1, 1, 0],
+              ['default', 'tmux', 1, 1, 0],
+            ].sort(byTitle),
+            `[hostsess E2E] Hosts running rows must show unified names and single trailing MuxBadge (${JSON.stringify(hostsCheck)})`,
+          )
+
+          // 2) AgentsChat bottom status bar: single trailing MuxBadge (zero duplicate leading MuxIcon)
+          await navigateLiveApp('/agents', { warmup: false })
+          await waitFor(`document.querySelectorAll('.convo-list-row').length >= 1`, 'hostsess E2E: Agents list rendered')
+          await evalJson(`document.querySelector('.convo-list-row')?.click()`)
+          await waitFor(`Boolean(document.querySelector('.wb-status-session'))`, 'hostsess E2E: Agents status bar rendered')
+          const statusBarCheck = await evalJson(`(() => {
+            const el = document.querySelector('.wb-status-session');
+            return {
+              muxIconsTotal: el?.querySelectorAll('svg.mux-icon').length ?? -1,
+              badgeCount: el?.querySelectorAll('.wb-status-session-kind').length ?? -1,
+              badgeSvgs: el?.querySelectorAll('.wb-status-session-kind svg.mux-icon').length ?? -1,
+              hasDot: Boolean(el?.querySelector('.wb-status-mark, .wb-dot, [data-mark]')) || el?.className.includes('wb-status-item'),
+            };
+          })()`)
+          assert.equal(statusBarCheck.muxIconsTotal, 1, `[hostsess R2] status bar must render exactly 1 mux icon (inside trailing MuxBadge), got ${JSON.stringify(statusBarCheck)}`)
+          assert.equal(statusBarCheck.badgeCount, 1, '[hostsess R2] status bar renders 1 trailing MuxBadge')
+          assert.equal(statusBarCheck.badgeSvgs, 1, '[hostsess R2] status bar mux icon lives inside trailing MuxBadge')
+
+          // 3) NewAgentDialog: create new herdr session -> validate invalid name -> submit creates session + launches agent
+          await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'hostsess E2E: NewAgentDialog opened')
+          await evalJson(`document.getElementById('new-agent-session-select').click()`)
+          await waitFor(`document.querySelectorAll('.listbox-select-opt').length >= 8`, 'hostsess E2E: dropdown shows 6 existing + 2 new options')
+          const dropCheck = await evalJson(`(() => {
+            const opts = [...document.querySelectorAll('.listbox-select-opt')];
+            const existing = opts.slice(0, 6);
+            const actions = opts.slice(6);
+            return {
+              existingSingleIcon: existing.every((o) => o.querySelectorAll('svg.mux-icon').length === 1 && o.querySelectorAll('.session-opt-kind svg.mux-icon').length === 1),
+              actionTexts: actions.map((o) => o.textContent?.trim() || ''),
+              firstActionHasSep: actions[0]?.classList.contains('has-sep') ?? false,
+            };
+          })()`)
+          assert.equal(dropCheck.existingSingleIcon, true, `[hostsess R2] each session dropdown option has exactly 1 mux icon inside trailing MuxBadge (${JSON.stringify(dropCheck)})`)
+          assert.equal(dropCheck.firstActionHasSep, true, '[hostsess E2E] separator divides existing sessions from new-session options')
+          assert.ok(dropCheck.actionTexts.some((t) => /New herdr session/i.test(t)), `[hostsess E2E] New herdr session option present (${JSON.stringify(dropCheck.actionTexts)})`)
+          assert.ok(dropCheck.actionTexts.some((t) => /New tmux session/i.test(t)), `[hostsess E2E] New tmux session option present (${JSON.stringify(dropCheck.actionTexts)})`)
+
+          // Pick "New herdr session"
+          await evalJson(`(() => {
+            const opt = [...document.querySelectorAll('.listbox-select-opt')].find((o) => /New herdr session/i.test(o.textContent || ''));
+            opt?.click();
+          })()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: new session name input visible')
+
+          // Invalid herdr name rejected before submit
+          await evalJson(`(() => {
+            const el = document.getElementById('new-agent-new-session-name');
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(el, 'bad.herdr');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-new-session-err')) && document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`, 'hostsess E2E: invalid herdr name blocks submit')
+
+          // Valid herdr name -> submit -> creates herdr session then launches agent
+          await evalJson(`(() => {
+            const setInput = (id, v) => {
+              const el = document.getElementById(id);
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(el, v);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            };
+            setInput('new-agent-new-session-name', 'work_01');
+            setInput('new-agent-dir-input', '/srv/project-a');
+          })()`)
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid herdr name enables submit')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: herdr create+launch closed dialog')
+          const herdrOps = await getSessionOps()
+          assert.equal(herdrOps.creates.length, 1, `expected 1 POST /api/sessions for herdr_new (${JSON.stringify(herdrOps)})`)
+          assert.equal(herdrOps.creates[0].open?.kind, 'herdr_new')
+          assert.equal(herdrOps.creates[0].open?.name, 'work_01')
+          assert.equal(herdrOps.launches.length, 1, 'expected 1 POST /api/sessions/:id/agents after herdr_new')
+          assert.equal(herdrOps.launches[0].sessionId, 's-created-1')
+          assert.equal(herdrOps.launches[0].body.dir, '/srv/project-a')
+
+          // 4) Tmux-only host hides "New herdr session"; selecting "New tmux session" launches with in_session=true (only 1 POST /api/sessions!)
+          await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+          await setLiveHosts([hostTmuxOnly])
+          await setLiveSessions([])
+          await triggerSessionsRefresh()
+          await new Promise((r) => setTimeout(r, 80))
+          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: empty tmux-only host opens directly into form')
+          await evalJson(`document.getElementById('new-agent-session-select').click()`)
+          await waitFor(`document.querySelectorAll('.listbox-select-opt').length === 1`, 'hostsess E2E: tmux-only host shows only New tmux session')
+          const tmuxOnlyTexts = await evalJson(`[...document.querySelectorAll('.listbox-select-opt')].map((o) => o.textContent?.trim() || '')`)
+          assert.ok(!tmuxOnlyTexts.some((t) => /herdr/i.test(t)), `tmux-only host must omit New herdr session (${JSON.stringify(tmuxOnlyTexts)})`)
+          await pressKey('Escape', 'Escape', 27)
+          await waitFor(`!document.querySelector('.listbox-select-pop')`, 'hostsess E2E: closed tmux-only dropdown')
+
+          await evalJson(`(() => {
+            const setInput = (id, v) => {
+              const el = document.getElementById(id);
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(el, v);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            };
+            setInput('new-agent-new-session-name', 'gpu-run');
+            setInput('new-agent-dir-input', '/srv/train');
+          })()`)
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: tmux create+launch closed dialog')
+          const tmuxOps = await getSessionOps()
+          assert.equal(tmuxOps.creates.length, 1, `tmux_new with in_session must only call POST /api/sessions once (${JSON.stringify(tmuxOps)})`)
+          assert.equal(tmuxOps.creates[0].open?.kind, 'tmux_new')
+          assert.equal(tmuxOps.creates[0].open?.name, 'gpu-run')
+          assert.equal(tmuxOps.launches.length, 1)
+          assert.equal(tmuxOps.launches[0].body.in_session, true, 'tmux_new launch must pass in_session=true')
+
+          // 5) Create failure shows error AND preserves all user inputs
+          await setSessionOps({ reset: true, behavior: { mode: 'fail', delayMs: 0 } })
+          await setLiveHosts([hostBoth])
+          await setLiveSessions([])
+          await triggerSessionsRefresh()
+          await new Promise((r) => setTimeout(r, 80))
+          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: failure test dialog ready')
+          await evalJson(`(() => {
+            const setInput = (id, v) => {
+              const el = document.getElementById(id);
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(el, v);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            };
+            setInput('new-agent-new-session-name', 'taken-name');
+            setInput('new-agent-dir-input', '/srv/preserve-me');
+          })()`)
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-dialog .new-agent-err'))`, 'hostsess E2E: create failure error displayed')
+          const preserved = await evalJson(`({
+            dialogOpen: Boolean(document.querySelector('.new-agent-dialog')),
+            nameVal: document.getElementById('new-agent-new-session-name')?.value || '',
+            dirVal: document.getElementById('new-agent-dir-input')?.value || '',
+            errText: document.querySelector('.new-agent-dialog .new-agent-err')?.textContent?.trim() || '',
+          })`)
+          assert.equal(preserved.dialogOpen, true, '[hostsess E2E] dialog stays open on session create failure')
+          assert.equal(preserved.nameVal, 'taken-name', '[hostsess E2E] session name preserved on create failure')
+          assert.equal(preserved.dirVal, '/srv/preserve-me', '[hostsess E2E] folder path preserved on create failure')
+          assert.ok(preserved.errText.length > 0, '[hostsess E2E] clear error message shown on create failure')
+
+          // 6) Rapid repeated clicks during in-flight creation only call POST /api/sessions ONCE
+          await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 200 } })
+          await evalJson(`(() => {
+            const el = document.getElementById('new-agent-new-session-name');
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(el, 'dedup-sess');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`)
+          await evalJson(`(() => {
+            const form = document.querySelector('.new-agent-dialog form');
+            const btn = document.querySelector('.new-agent-dialog button[type="submit"]');
+            btn.click();
+            btn.click();
+            form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          })()`)
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`, 'hostsess E2E: creating state disables submit')
+          const creatingBtnText = await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]')?.textContent?.trim() || ''`)
+          assert.match(creatingBtnText, /Creating session|Starting/i, `[hostsess E2E] in-progress label shown (got "${creatingBtnText}")`)
+          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: dedup create+launch succeeded')
+          const dedupOps = await getSessionOps()
+          assert.equal(dedupOps.creates.length, 1, `[hostsess E2E] rapid repeated submit clicks must only create 1 session (got ${dedupOps.creates.length})`)
+          assert.equal(dedupOps.launches.length, 1, '[hostsess E2E] rapid repeated submit clicks must only launch 1 agent')
+        }
       } finally {
+        await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+        await setLiveHosts(null)
         await setLiveSessions(null)
+        await evalJson(`(() => {
+          for (const k of Object.keys(localStorage)) {
+            if (k.includes('agentTabs') || k.includes('agentsPick') || k.includes('recentAgents') || k.includes('newAgent') || k.includes('lastOpen')) {
+              localStorage.removeItem(k);
+            }
+          }
+        })()`).catch(() => {})
       }
     }
 

@@ -16,6 +16,39 @@ export function estimateSize() {
   return { cols, rows }
 }
 
+// Opens a brand-new herdr or tmux session on a host via POST /api/sessions
+// using the exact same contract as OpenPicker / useConnect.
+export async function createMuxSession(opts: {
+  hostId: number
+  kind: 'herdr_new' | 'tmux_new'
+  name?: string
+  listedSocket?: string
+}): Promise<SessionInfo> {
+  const choice: OpenChoice =
+    opts.kind === 'tmux_new'
+      ? {
+          kind: 'tmux_new',
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(opts.listedSocket !== undefined ? { listed_socket: opts.listedSocket } : {}),
+        }
+      : {
+          kind: 'herdr_new',
+          ...(opts.name ? { name: opts.name } : {}),
+        }
+  const s = await api<(SessionInfo & { reused?: boolean }) | HostChoices>('POST', '/api/sessions', {
+    host_id: opts.hostId,
+    ...estimateSize(),
+    verify_first_use: true,
+    open: choice,
+  })
+  if ('choose' in s) {
+    throw new ApiError(0, 'start_failed', 'unexpected session picker response')
+  }
+  const opened = choiceOf(s) ?? choice
+  if (opened) rememberChoice(opts.hostId, opened)
+  return s
+}
+
 // choice: what is being opened (none yet: the host is asked what it has).
 type Pending =
   | PasswordPromptState

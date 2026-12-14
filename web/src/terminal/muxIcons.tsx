@@ -72,23 +72,20 @@ export function MuxBadge({
   )
 }
 
-// Unified single-line session row content: mux icon + host + session name +
-// explicit mux type text (never truncated even for long session names).
-// Includes visually hidden ", " separators so screen readers announce host,
-// session name, and multiplexer type distinctly instead of concatenating them.
+// Unified single-line session row content: host + session name + trailing
+// MuxBadge (icon + "herdr"/"tmux" text, never truncated even for long session
+// names). Includes visually hidden ", " separators so screen readers announce
+// host, session name, and multiplexer type distinctly instead of concatenating.
 export function SessionOptionRow({
   session,
   hostOnly,
-  iconSize = 16,
 }: {
   session: SessionLabelInput
   hostOnly?: boolean
-  iconSize?: number
 }) {
   const parts = sessionOptionParts(session, { hostOnly })
   return (
     <span className="session-opt" data-mux={parts.mux}>
-      {parts.mux && <MuxIcon kind={parts.mux} size={iconSize} className="session-opt-ic" />}
       <span className="session-opt-main mux-name" title={parts.fullText}>
         <span className="session-opt-host">{parts.host}</span>
         {parts.name && (
@@ -102,7 +99,7 @@ export function SessionOptionRow({
       {parts.mux && (
         <>
           <span className="sr-only">, </span>
-          <span className="session-opt-kind">{parts.mux}</span>
+          <MuxBadge kind={parts.mux} size={12} className="session-opt-kind" />
         </>
       )}
     </span>

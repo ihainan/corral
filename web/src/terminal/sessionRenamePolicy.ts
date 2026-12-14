@@ -125,6 +125,33 @@ export function evaluateNewSessionName(
   }
 }
 
+// Validates an optional new-session name for herdr_new / tmux_new and returns
+// the matching i18n error key (empty string when blank or valid). Shared by
+// OpenPicker and NewAgentDialog so naming rules never diverge.
+export type NewSessionNameErrorKey =
+  | ''
+  | 'sessionRename.tooLong'
+  | 'sessionRename.invalidMux'
+  | 'sessionRename.tooLongTmux'
+  | 'sessionRename.tmuxNoHash'
+  | 'sessionRename.tmuxNoTrailingSemicolon'
+  | 'sessionRename.invalidTmux'
+
+export function newSessionNameErrorKey(kind: 'herdr_new' | 'tmux_new', raw: string): NewSessionNameErrorKey {
+  if (!raw) return ''
+  if (kind === 'tmux_new') {
+    const bad = validateTmuxSessionName(raw)
+    if (!bad) return ''
+    if (bad === 'too_long') return 'sessionRename.tooLongTmux'
+    if (bad === 'has_hash') return 'sessionRename.tmuxNoHash'
+    if (bad === 'trailing_semicolon') return 'sessionRename.tmuxNoTrailingSemicolon'
+    return 'sessionRename.invalidTmux'
+  }
+  const bad = validateMuxSessionName(raw)
+  if (!bad) return ''
+  return bad === 'too_long' ? 'sessionRename.tooLong' : 'sessionRename.invalidMux'
+}
+
 export function isDuplicateMuxName(kind: 'tmux' | 'herdr', name: string, existing: readonly string[]): boolean {
   const target = normalizeMuxName(kind, name)
   if (kind === 'tmux') {

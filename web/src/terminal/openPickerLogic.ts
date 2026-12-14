@@ -1,4 +1,4 @@
-import type { HostChoices, OpenChoice } from '../api'
+import type { Host, HostChoices, OpenChoice, SessionInfo } from '../api'
 
 type RunningSession = HostChoices['running'][number]
 type HerdrChoiceSession = HostChoices['choose']['herdr_sessions'][number]
@@ -111,4 +111,36 @@ export function resolvePickerNewOptions(opts: {
   }
   out.push({ kind: 'shell', recommendedForAgents: false })
   return out
+}
+
+// Derives OpenPicker-equivalent herdr/tmux availability for a saved host from
+// its cached capabilities and any currently running sessions on that host.
+export function hostMuxAvailability(
+  host: Pick<Host, 'id' | 'capabilities'> | null | undefined,
+  sessions?: readonly Pick<SessionInfo, 'host_id' | 'persistence'>[],
+): { herdr: boolean; tmux: boolean; unknown: boolean } {
+  if (!host) return { herdr: false, tmux: false, unknown: false }
+  const caps = host.capabilities
+  const hasRunningHerdr = !!sessions?.some((s) => s.host_id === host.id && s.persistence === 'herdr')
+  const hasRunningTmux = !!sessions?.some((s) => s.host_id === host.id && s.persistence === 'tmux')
+  const herdrCap = caps?.herdr
+  const tmuxCap = caps?.tmux
+  const herdr = herdrCap === 'installed' || (herdrCap !== 'missing' && herdrCap !== 'broken' && hasRunningHerdr)
+  const tmux = tmuxCap === 'installed' || (tmuxCap !== 'missing' && tmuxCap !== 'broken' && hasRunningTmux)
+  const tmuxUnknown = !tmuxCap || tmuxCap === 'unknown'
+  const herdrUnknown = !herdrCap || herdrCap === 'unknown'
+  const unknown = !tmux && tmuxUnknown && (!herdr || herdrUnknown)
+  return { herdr, tmux, unknown }
+}
+
+// Reuses resolvePickerNewOptions for agent-capable session creation
+// (herdr_new / tmux_new, omitting plain shell) so NewAgentDialog follows the
+// exact same availability rules as OpenPicker.
+export function resolveHostNewMuxOptions(
+  host: Pick<Host, 'id' | 'capabilities'> | null | undefined,
+  sessions?: readonly Pick<SessionInfo, 'host_id' | 'persistence'>[],
+): Array<PickerNewOption & { kind: 'herdr_new' | 'tmux_new' }> {
+  return resolvePickerNewOptions(hostMuxAvailability(host, sessions)).filter(
+    (opt): opt is PickerNewOption & { kind: 'herdr_new' | 'tmux_new' } => opt.kind !== 'shell',
+  )
 }

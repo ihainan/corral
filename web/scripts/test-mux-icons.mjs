@@ -19,8 +19,8 @@ function transpileDataUrl(code) {
 let lang = 'en'
 const DICT = {
   en: {
-    'newAgent.sessionDefault': 'default session',
-    'newAgent.sessionNumbered': 'session {n}',
+    'newAgent.sessionDefault': 'Default session',
+    'newAgent.sessionNumbered': 'Session {n}',
     'tabs.shell': 'Shell',
     'tabs.shellN': 'Shell {n}',
     'picker.shell': 'Plain shell',
@@ -122,16 +122,32 @@ function findAll(node, pred, out = []) {
   // Default, numbered, and named raw herdr sessions
   assert.equal(
     sessionName.sessionOptionLabel({ host_name: 'Home Services', persistence: 'herdr', mux_session: '' }),
-    'Home Services · default session · herdr',
+    'Home Services · Default session · herdr',
   )
   assert.equal(
     sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: '3' }),
-    '101 · session 3 · herdr',
+    '101 · Session 3 · herdr',
   )
   assert.equal(
     sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: 'corral-ihainan-3' }),
     '101 · corral-ihainan-3 · herdr',
   )
+  // sessionWhich unifies all four session naming cases across Hosts / Tabs / dialogs
+  const sDefaultHerdr = { id: 'h-def', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'default', created_at: 1 }
+  const sNumHerdr = { id: 'h-num', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: '3', created_at: 2 }
+  const sRawHerdr = { id: 'h-raw', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'corral-ihainan-3', created_at: 3 }
+  const sNamedHerdr = { id: 'h-named', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'default', display_name: 'ZGCAI Services', created_at: 4 }
+  const sTmuxDefault = { id: 't-def', host_id: 1, host_name: '101', persistence: 'tmux', mux_session: 'default', created_at: 5 }
+  const sTmuxZero = { id: 't-0', host_id: 1, host_name: '101', persistence: 'tmux', mux_session: '0', created_at: 6 }
+  const allMix = [sDefaultHerdr, sNumHerdr, sRawHerdr, sNamedHerdr, sTmuxDefault, sTmuxZero]
+  assert.equal(sessionName.sessionWhich(sDefaultHerdr, allMix), 'Default session')
+  assert.equal(sessionName.sessionWhich(sNumHerdr, allMix), 'Session 3')
+  assert.equal(sessionName.sessionWhich(sRawHerdr, allMix), 'corral-ihainan-3')
+  assert.equal(sessionName.sessionWhich(sNamedHerdr, allMix), 'ZGCAI Services')
+  assert.equal(sessionName.sessionWhich(sTmuxDefault, allMix), 'default')
+  assert.equal(sessionName.sessionWhich(sTmuxZero, allMix), '0')
+  assert.equal(sessionName.legacySessionWhich(sDefaultHerdr, allMix), 'herdr')
+  assert.equal(sessionName.legacySessionWhich(sRawHerdr, allMix), 'herdr corral-ihainan-3')
   // tmux ALWAYS preserves its real remote name ("work", "default", "0")
   assert.equal(
     sessionName.sessionOptionLabel({ host_name: 'gpu-node', persistence: 'tmux', mux_session: 'work' }),
@@ -184,11 +200,39 @@ function findAll(node, pred, out = []) {
   )
   assert.equal(
     sessionName.runningChoiceName({ kind: 'herdr', name: 'default' }),
-    '默认',
+    '默认会话',
   )
   assert.equal(
     sessionName.runningChoiceLabel({ kind: 'herdr', name: 'default' }),
-    '默认 · herdr',
+    '默认会话 · herdr',
+  )
+  assert.equal(
+    sessionName.runningChoiceName({ kind: 'herdr', name: '3' }),
+    '会话 3',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sDefaultHerdr, allMix),
+    '默认会话',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sNumHerdr, allMix),
+    '会话 3',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sRawHerdr, allMix),
+    'corral-ihainan-3',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sNamedHerdr, allMix),
+    'ZGCAI Services',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sTmuxDefault, allMix),
+    'default',
+  )
+  assert.equal(
+    sessionName.sessionWhich(sTmuxZero, allMix),
+    '0',
   )
   assert.equal(
     sessionName.runningChoiceName({ kind: 'tmux', name: 'default' }),
@@ -233,11 +277,13 @@ function findAll(node, pred, out = []) {
   assert.equal(textOf(badge), 'tmux')
   assert.equal(findAll(badge, (n) => n.type === 'svg').length, 1, 'MuxBadge includes icon alongside text')
 
-  // SessionOptionRow renders icon + host + session name + mux text AND accessible separators (Finding 9)
+  // SessionOptionRow renders host + session name + single trailing MuxBadge (icon + text) with accessible separators
   const rowTmux = muxIcons.SessionOptionRow({
     session: { host_name: 'workstation', persistence: 'tmux', mux_session: 'alpha' },
   })
-  assert.equal(findAll(rowTmux, (n) => n.type === 'svg').length, 1)
+  assert.equal(findAll(rowTmux, (n) => n.type === 'svg').length, 1, 'SessionOptionRow must render exactly one mux SVG (inside trailing MuxBadge, never duplicated)')
+  assert.equal(findAll(rowTmux, (n) => n.props?.className === 'session-opt-kind').length, 1, 'SessionOptionRow renders trailing MuxBadge')
+  assert.equal(findAll(rowTmux, (n) => n.props?.className?.includes('session-opt-ic')).length, 0, 'SessionOptionRow must not duplicate a leading mux icon')
   const axText = accessibleTextOf(rowTmux)
   assert.equal(axText, 'workstation, alpha, tmux', 'accessible name must separate host, session, and mux type')
   assert.ok(!axText.includes('workstationalpha'), 'host and session name must never concatenate in AX tree')
@@ -350,10 +396,10 @@ function findAll(node, pred, out = []) {
 {
   lang = 'en'
   const sNumeric = { id: 's-1', host_id: 7, host_name: 'dev', persistence: 'herdr', mux_session: '1' }
-  const sAliased = { id: 's-2', host_id: 7, host_name: 'dev', persistence: 'herdr', mux_session: 'default', display_name: 'session 1' }
+  const sAliased = { id: 's-2', host_id: 7, host_name: 'dev', persistence: 'herdr', mux_session: 'default', display_name: 'Session 1' }
   // Both format to the exact same display text:
-  assert.equal(sessionName.sessionOptionLabel(sNumeric), 'dev · session 1 · herdr')
-  assert.equal(sessionName.sessionOptionLabel(sAliased), 'dev · session 1 · herdr')
+  assert.equal(sessionName.sessionOptionLabel(sNumeric), 'dev · Session 1 · herdr')
+  assert.equal(sessionName.sessionOptionLabel(sAliased), 'dev · Session 1 · herdr')
   // Yet their canonical group keys MUST differ:
   const k1 = sessionName.sessionGroupKey(sNumeric)
   const k2 = sessionName.sessionGroupKey(sAliased)
@@ -368,8 +414,8 @@ function findAll(node, pred, out = []) {
   const sessionGroups = groups.filter((g) => g.kind === 'session')
   assert.equal(sessionGroups.length, 3, 'two distinct herdr sessions with identical display label must NOT merge')
   assert.notEqual(sessionGroups[0].id, sessionGroups[1].id, 'group IDs must use canonical sessionGroupKey')
-  assert.equal(sessionGroups[0].label, 'dev · session 1 · herdr')
-  assert.equal(sessionGroups[1].label, 'dev · session 1 · herdr')
+  assert.equal(sessionGroups[0].label, 'dev · Session 1 · herdr')
+  assert.equal(sessionGroups[1].label, 'dev · Session 1 · herdr')
   const tmuxGroup = sessionGroups.find((g) => g.mux === 'tmux')
   assert.equal(tmuxGroup?.label, 'gpu-node · work · tmux')
 }
@@ -451,7 +497,7 @@ function findAll(node, pred, out = []) {
       mux: 'herdr',
       sessionGroup: sessionName.sessionOptionLabel(sHerdr),
       sessionGroupKey: sessionName.sessionGroupKey(sHerdr),
-      sessionGroupLegacy: `${sHerdr.host_name} · ${sessionName.sessionWhich(sHerdr, [sHerdr, sTmux])}`,
+      sessionGroupLegacy: `${sHerdr.host_name} · ${sessionName.legacySessionWhich(sHerdr, [sHerdr, sTmux])}`,
     },
     {
       key: 'b',
@@ -463,14 +509,15 @@ function findAll(node, pred, out = []) {
       mux: 'tmux',
       sessionGroup: sessionName.sessionOptionLabel(sTmux),
       sessionGroupKey: sessionName.sessionGroupKey(sTmux),
-      sessionGroupLegacy: `${sTmux.host_name} · ${sessionName.sessionWhich(sTmux, [sHerdr, sTmux])}`,
+      sessionGroupLegacy: `${sTmux.host_name} · ${sessionName.legacySessionWhich(sTmux, [sHerdr, sTmux])}`,
     },
   ]
   const groups = agentOrder.buildAgentGroups(rows, { group: 'session', sort: 'recent' })
   const herdrGroup = groups.find((g) => g.id === 'sess:7|herdr|')
   const tmuxGroup = groups.find((g) => g.id === 'sess:7|tmux|custom|$2')
   assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · herdr'), 'pre-muxicon herdr legacy ID registered')
-  assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · default session · herdr'), 'round-1 display-text legacy ID registered')
+  assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · Default session · herdr'), 'current display-text legacy ID registered')
+  assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · default session · herdr'), 'lowercase round-1 display-text legacy ID preserved')
   assert.ok(tmuxGroup?.legacyIds?.includes('sess:dev · work'), 'pre-muxicon tmux legacy ID registered')
   assert.ok(tmuxGroup?.legacyIds?.includes('sess:dev · work · tmux'), 'round-1 tmux display-text legacy ID registered')
 
@@ -522,17 +569,75 @@ function findAll(node, pred, out = []) {
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   assert.match(convoSrc, /hasMixedMux/, 'Conversation sidebar checks mixed mux types before showing herdr badges')
   assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text')
-  assert.match(convoSrc, /g\.mux \? \(\s*<MuxIcon/, 'Conversation session group header renders MuxIcon')
+  assert.match(convoSrc, /<MuxBadge kind=\{g\.mux\} size=\{12\} className="convo-list-gmux" \/>/, 'Conversation session group header uses single trailing MuxBadge')
+  assert.ok(!convoSrc.includes('<MuxIcon'), 'Conversation must not duplicate a leading MuxIcon alongside trailing badges')
   assert.match(convoSrc, /migrateLegacyGroupIds/, 'Conversation migrates legacy persisted session-group fold IDs (Round 3 Item 3)')
 
   const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
   assert.match(openPickerSrc, /runningChoiceName/, 'OpenPicker running sessions separate name from non-shrinking mux pill (Finding 10)')
   assert.match(openPickerSrc, /pick-title-row is-nowrap/, 'OpenPicker running sessions keep mux pill unclipped (Finding 10)')
+  assert.match(openPickerSrc, /<MuxBadge kind=\{muxKind\} size=\{12\} className="session-opt-kind" \/>/, 'OpenPicker running sessions use single trailing MuxBadge')
   assert.match(openPickerSrc, /<MuxIcon kind="herdr"/, 'OpenPicker herdr sessions use MuxIcon')
   assert.match(openPickerSrc, /<MuxIcon kind="tmux"/, 'OpenPicker tmux sessions use MuxIcon')
 
+  // Round 2: status bars & terminal chrome use single trailing MuxBadge (never leading MuxIcon + trailing pill)
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(!agentsChatSrc.includes('<MuxIcon'), 'AgentsChat status bar must not render duplicate leading MuxIcon')
+  assert.match(agentsChatSrc, /<MuxBadge kind=\{parts\.mux\} size=\{11\} className="wb-status-session-kind" \/>/, 'AgentsChat status bar uses single trailing MuxBadge')
+
+  const terminalSrc = readSrc('../src/pages/Terminal.tsx')
+  assert.ok(!terminalSrc.includes('<MuxIcon'), 'Terminal top bar, status bar, and switcher must not render duplicate leading MuxIcon')
+  assert.match(terminalSrc, /<MuxBadge kind=\{parts\.mux\} size=\{12\} className="term-host-mux-kind" \/>/, 'Terminal top bar uses single trailing MuxBadge')
+  assert.match(terminalSrc, /<MuxBadge kind=\{parts\.mux\} size=\{11\} className="wb-status-session-kind" \/>/, 'Terminal status bar uses single trailing MuxBadge')
+  assert.match(terminalSrc, /<MuxBadge kind=\{mux\} size=\{12\} \/>/, 'Terminal switcher uses single trailing MuxBadge')
+
   const broadcastSrc = readSrc('../src/terminal/BroadcastDialog.tsx')
   assert.match(broadcastSrc, /MuxBadge/, 'BroadcastDialog shows MuxBadge for tmux/mixed targets')
+
+  // Hosts running rows: single trailing MuxBadge for both herdr & tmux, never inline leading herdr icon
+  const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+  assert.ok(!hostsSrc.includes('hosts-row-mux-ic'), 'Hosts running rows must not render inline leading herdr icon before title')
+  assert.match(hostsSrc, /\{mux && <MuxBadge kind=\{mux\} size=\{12\} \/>\}/, 'Hosts running rows always render trailing MuxBadge for both herdr and tmux')
+
+  // NewAgentDialog inline new-session creation wiring
+  assert.match(newAgentSrc, /NEW_HERDR_SESSION_VALUE/, 'NewAgentDialog defines new herdr session option')
+  assert.match(newAgentSrc, /NEW_TMUX_SESSION_VALUE/, 'NewAgentDialog defines new tmux session option')
+  assert.match(newAgentSrc, /createMuxSession/, 'NewAgentDialog reuses shared createMuxSession helper')
+  assert.match(newAgentSrc, /resolveHostNewMuxOptions/, 'NewAgentDialog reuses OpenPicker host mux availability helper')
+  assert.match(newAgentSrc, /newSessionNameErrorKey/, 'NewAgentDialog reuses OpenPicker name validation helper')
+  assert.match(newAgentSrc, /submittingRef/, 'NewAgentDialog guards against rapid duplicate submit clicks')
+}
+
+// --- F. Shared hostMuxAvailability / resolveHostNewMuxOptions / newSessionNameErrorKey ---
+{
+  const pickerLogic = await import(transpileDataUrl(readSrc('../src/terminal/openPickerLogic.ts')))
+  const renamePolicy = await import(transpileDataUrl(readSrc('../src/terminal/sessionRenamePolicy.ts')))
+
+  assert.deepEqual(
+    pickerLogic.resolveHostNewMuxOptions({ id: 1, capabilities: { herdr: 'installed', tmux: 'installed' } }).map((o) => o.kind),
+    ['herdr_new', 'tmux_new'],
+  )
+  assert.deepEqual(
+    pickerLogic.resolveHostNewMuxOptions({ id: 2, capabilities: { herdr: 'missing', tmux: 'installed' } }).map((o) => o.kind),
+    ['tmux_new'],
+    'missing herdr must omit herdr_new option',
+  )
+  assert.deepEqual(
+    pickerLogic.resolveHostNewMuxOptions({ id: 3, capabilities: { herdr: 'installed', tmux: 'missing' } }).map((o) => o.kind),
+    ['herdr_new'],
+    'missing tmux must omit tmux_new option',
+  )
+  assert.deepEqual(
+    pickerLogic.resolveHostNewMuxOptions({ id: 4, capabilities: { herdr: 'missing', tmux: 'missing' } }).map((o) => o.kind),
+    [],
+    'host with neither herdr nor tmux offers no new-session options',
+  )
+  assert.equal(renamePolicy.newSessionNameErrorKey('herdr_new', ''), '')
+  assert.equal(renamePolicy.newSessionNameErrorKey('herdr_new', 'work_01-a'), '')
+  assert.equal(renamePolicy.newSessionNameErrorKey('herdr_new', 'bad.name'), 'sessionRename.invalidMux')
+  assert.equal(renamePolicy.newSessionNameErrorKey('herdr_new', 'a'.repeat(65)), 'sessionRename.tooLong')
+  assert.equal(renamePolicy.newSessionNameErrorKey('tmux_new', 'bad#name'), 'sessionRename.tmuxNoHash')
+  assert.equal(renamePolicy.newSessionNameErrorKey('tmux_new', 'bad;'), 'sessionRename.tmuxNoTrailingSemicolon')
 }
 
 console.log('mux-icons & ListboxSelect: all tests passed')

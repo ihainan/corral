@@ -49,7 +49,7 @@ import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
-import { MuxBadge, MuxIcon } from './muxIcons'
+import { MuxBadge } from './muxIcons'
 import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
@@ -7852,8 +7852,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               >
                 {g.kind === 'project' ? (
                   isCollapsed ? <Folder size={15} className="convo-list-gic" aria-hidden="true" /> : <FolderOpen size={15} className="convo-list-gic" aria-hidden="true" />
-                ) : g.mux ? (
-                  <MuxIcon kind={g.mux} size={15} className="convo-list-gic" />
                 ) : (
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
@@ -7861,7 +7859,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   <>
                     <span className="convo-list-gname mux-name">{label.slice(0, -(g.mux.length + 3))}</span>
                     <span className="sr-only">, </span>
-                    <span className="convo-list-gmux">{g.mux}</span>
+                    <MuxBadge kind={g.mux} size={12} className="convo-list-gmux" />
                   </>
                 ) : (
                   <span className="convo-list-gname mux-name">{label}</span>
@@ -8074,13 +8072,21 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                     <span className="convo-row-tip-val">{tipParent}</span>
                   </div>
                 )}
-                {(tipRow.sessionGroup || tipSince) && (
-                  <div className="convo-row-tip-row">
-                    {tipRow.mux ? <MuxIcon kind={tipRow.mux} size={13} /> : <Server size={12} aria-hidden="true" />}
-                    <span className="convo-row-tip-val mux-name">{tipRow.sessionGroup || tipRow.program}</span>
-                    {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
-                  </div>
-                )}
+                {(tipRow.sessionGroup || tipSince) && (() => {
+                  const rawGroup = tipRow.sessionGroup || tipRow.program || ''
+                  const tipGroupText =
+                    tipRow.mux && rawGroup.endsWith(` · ${tipRow.mux}`)
+                      ? rawGroup.slice(0, -(tipRow.mux.length + 3))
+                      : rawGroup
+                  return (
+                    <div className="convo-row-tip-row">
+                      <Server size={12} aria-hidden="true" />
+                      <span className="convo-row-tip-val mux-name">{tipGroupText}</span>
+                      {tipRow.mux && <MuxBadge kind={tipRow.mux} size={11} className="convo-list-mux" />}
+                      {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
+                    </div>
+                  )
+                })()}
                 {tipFolder && (
                   <div className="convo-row-tip-row">
                     <Folder size={12} aria-hidden="true" />

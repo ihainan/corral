@@ -1438,6 +1438,13 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         if (r.sessionGroup) {
           const lid = 'sess:' + r.sessionGroup
           if (lid !== groupId) legacySet.add(lid)
+          // Preserve fold-state migration from pre-Title-Case English labels
+          // ("default session" / "session N").
+          const lowerEn = r.sessionGroup.replace(/ · (Default session|Session \d+) · /, (_, m: string) => ` · ${m.toLowerCase()} · `)
+          if (lowerEn !== r.sessionGroup) {
+            const lidLower = 'sess:' + lowerEn
+            if (lidLower !== groupId) legacySet.add(lidLower)
+          }
         }
         if (r.sessionGroupLegacy) {
           const lid = 'sess:' + r.sessionGroupLegacy

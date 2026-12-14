@@ -20,11 +20,10 @@ import {
 import {
   evaluateNewSessionName,
   isDuplicateMuxName,
-  validateMuxSessionName,
-  validateTmuxSessionName,
+  newSessionNameErrorKey,
 } from '../terminal/sessionRenamePolicy'
-import { MuxIcon } from '../terminal/muxIcons'
-import { runningChoiceLabel, runningChoiceName } from '../terminal/sessionName'
+import { MuxBadge, MuxIcon } from '../terminal/muxIcons'
+import { runningChoiceLabel, runningChoiceName, sessionShortName } from '../terminal/sessionName'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -166,17 +165,9 @@ export function OpenPicker(props: {
     if (choice.kind === 'tmux_new' || choice.kind === 'herdr_new') {
       const want = newName
       if (want) {
-        const isTmuxNew = choice.kind === 'tmux_new'
-        const bad = isTmuxNew ? validateTmuxSessionName(want) : validateMuxSessionName(want)
-        if (bad) {
-          if (isTmuxNew) {
-            if (bad === 'too_long') setLocalErr(t('sessionRename.tooLongTmux'))
-            else if (bad === 'has_hash') setLocalErr(t('sessionRename.tmuxNoHash'))
-            else if (bad === 'trailing_semicolon') setLocalErr(t('sessionRename.tmuxNoTrailingSemicolon'))
-            else setLocalErr(t('sessionRename.invalidTmux'))
-          } else {
-            setLocalErr(bad === 'too_long' ? t('sessionRename.tooLong') : t('sessionRename.invalidMux'))
-          }
+        const errKey = newSessionNameErrorKey(choice.kind, want)
+        if (errKey) {
+          setLocalErr(t(errKey))
           return
         }
         const existing =
@@ -317,11 +308,7 @@ export function OpenPicker(props: {
                 <li key={r.id} className={anotherChoice ? 'pick-row-with-menu' : undefined}>
                   <button type="button" className="pick-item" disabled={props.busy} onClick={() => navigate('/t/' + r.id)}>
                     <span className="pick-icon">
-                      {muxKind ? (
-                        <MuxIcon kind={muxKind} size={16} />
-                      ) : (
-                        <CornerDownRight size={16} />
-                      )}
+                      <CornerDownRight size={16} />
                     </span>
                     <span className="pick-main">
                       <span className="pick-title-row is-nowrap">
@@ -329,7 +316,7 @@ export function OpenPicker(props: {
                         {muxKind && (
                           <>
                             <span className="sr-only">, </span>
-                            <span className="session-opt-kind">{muxKind}</span>
+                            <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
                           </>
                         )}
                       </span>
@@ -376,8 +363,12 @@ export function OpenPicker(props: {
           <h3 id="pick-herdr">{t('picker.herdr')}</h3>
           <ul className="pick-list">
             {unopened.herdr.map((s) => {
-              const isNamedDefault = s.default && !s.display_name && s.name.toLowerCase() === 'default'
-              const title = isNamedDefault ? t('picker.herdrDefault') : s.display_name || s.name
+              const isNamedDefault = s.default && !s.display_name && (!s.name || s.name.toLowerCase() === 'default')
+              const title = sessionShortName({
+                persistence: 'herdr',
+                mux_session: isNamedDefault ? 'default' : s.name,
+                display_name: s.display_name,
+              })
               const sub = [s.default && !isNamedDefault ? t('picker.herdrDefault') : '', s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined
               return item(
                 { kind: 'herdr', name: s.name },

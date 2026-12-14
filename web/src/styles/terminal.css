@@ -154,13 +154,14 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 .term-host svg { flex: none; color: var(--term-fg-3); }
 .term-host-name { flex: 0 1 auto; min-width: 0; font-weight: 600; font-size: 15px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .term-host-mux-kind {
-  flex: none; display: inline-flex; align-items: center;
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
   padding: 0 6px; border-radius: 999px;
   background: color-mix(in srgb, var(--term-fg) 8%, transparent);
   color: var(--term-fg-3);
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
   white-space: nowrap;
 }
+.term-switcher-trail { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 @media (forced-colors: active) { .term-host-mux-kind { border: 1px solid CanvasText; } }
 .term-status { font-size: 12px; line-height: 16px; color: var(--term-fg-3); display: flex; align-items: center; gap: 6px; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .term-status .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--term-fg-3); flex: none; display: none; }
@@ -1131,7 +1132,6 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .term-tab-stale { color: var(--term-fg-3); }
 .term-tab-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--term-fg-3); }
 .term-tab-mux-ic { flex: none; color: var(--term-fg-3); }
-.term-host-mux-ic { flex: none; color: var(--term-fg-3); }
 .term-tab-dot.s-connecting, .term-tab-dot.s-reconnecting, .term-tab-dot.s-slow { background: var(--term-warn-text); }
 .term-tab-dot.s-offline, .term-tab-dot.s-full { background: var(--term-danger-text); }
 .term-tab-new { flex: none; width: 28px; height: 28px; border-radius: 50%; color: var(--term-fg-2); }
@@ -3587,7 +3587,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   white-space: nowrap;
 }
 .convo-list-gmux {
-  flex: none; display: inline-flex; align-items: center;
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
   padding: 0 6px; border-radius: 999px;
   background: color-mix(in srgb, var(--term-fg) 6%, transparent);
   color: var(--term-fg-3);
@@ -4418,6 +4418,16 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .new-agent-session-static:focus { outline: none; }
 .new-agent-session-static:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
+.new-agent-new-session {
+  display: flex; flex-direction: column; gap: 10px;
+  margin-top: 8px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--bg-subtle);
+}
+.new-agent-new-session .field { gap: 4px; }
+.new-agent-new-session .hint,
+.new-agent-new-session .err { margin: 0; }
+.new-agent-session-hint { margin: 6px 0 0; }
 .new-agent-field-err { margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); }
 .new-agent-warn-box {
   display: flex; flex-direction: column; gap: 4px; padding: 8px 10px;
@@ -4461,7 +4471,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-err {
   margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);
-  overflow-wrap: anywhere;
+  overflow-wrap: anywhere; scroll-margin-bottom: 84px;
 }
 .new-agent-uncertain-box {
   display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;

@@ -578,8 +578,9 @@ export function adminSessionModeText(s: { persistence: string; mux_session?: str
     return mux ? `${t('admin.sessions.mode.tmux')} · ${mux}` : t('admin.sessions.mode.tmux')
   }
   if (s.persistence === 'herdr') {
-    if (!mux || mux === 'default') return t('admin.sessions.mode.herdrDefault')
-    return `${t('admin.sessions.mode.herdr')} · ${mux}`
+    if (!mux || mux === 'default') return `${t('admin.sessions.mode.herdr')} · ${t('newAgent.sessionDefault')}`
+    const name = /^\d+$/.test(mux) ? t('newAgent.sessionNumbered', { n: mux }) : mux
+    return `${t('admin.sessions.mode.herdr')} · ${name}`
   }
   return t('admin.sessions.mode.none')
 }

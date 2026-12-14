@@ -1121,11 +1121,8 @@ function SessionRow(props: {
         </span>
         <span className="hosts-row-body">
           <span className="hosts-row-title-wrap">
-            {mux === 'herdr' && !s.display_name && model.iconKind === 'agent' && (
-              <MuxIcon kind="herdr" size={14} className="hosts-row-mux-ic" />
-            )}
             <span className="hosts-row-title mux-name">{model.title}</span>
-            {mux && (s.display_name || mux === 'tmux') && <MuxBadge kind={mux} size={12} />}
+            {mux && <MuxBadge kind={mux} size={12} />}
           </span>
           <span className="hosts-row-sub mux-name" id={'sd-' + s.id}>
             {model.subtitle}
