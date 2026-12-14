@@ -33,6 +33,16 @@ export const WORKER_FROM = 40_000 // (characters) offload highlighting to a Web 
 
 export type FlatToken = string | [string, string]
 
+// Compact transferable representation of syntax-highlighted spans indexed by
+// character offsets into the original source string (zero string duplication,
+// zero-copy Uint32Array transfer across the Web Worker boundary, O(log N) slice).
+export type PackedHighlights = {
+  classes: string[] // index 0 = '', 1..K = hljs class strings
+  lineOffsets: Uint32Array // length = lineCount + 1; char offset where each line starts
+  lineTokStart: Uint32Array // length = lineCount + 1; triplet index into `tokens`
+  tokens: Uint32Array // length = styledTokenCount * 3: [startChar, endChar, classId]
+}
+
 export function tokens(code: string, lang: string, maxChars = DEFAULT_MAX): Root | null {
   const l = lang.toLowerCase()
   if (!l || code.length > maxChars || !lowlight.registered(l)) return null
@@ -44,8 +54,6 @@ export function tokens(code: string, lang: string, maxChars = DEFAULT_MAX): Root
 }
 
 // Flatten a lowlight HAST tree into per-line runs of plain text or [className, text].
-// Keeps message payloads compact across the Web Worker boundary and lets wrapped
-// file previews render each logical line independently with aligned line numbers.
 export function splitLines(tree: Root): FlatToken[][] {
   const lines: FlatToken[][] = [[]]
   let cur = lines[0]
@@ -83,4 +91,71 @@ export function splitLines(tree: Root): FlatToken[][] {
 export function tokensByLine(code: string, lang: string, maxChars = DEFAULT_MAX): FlatToken[][] | null {
   const tree = tokens(code, lang, maxChars)
   return tree ? splitLines(tree) : null
+}
+
+// Pack a lowlight HAST tree into Uint32Array buffers of styled [start, end, classId]
+// triplets grouped by line. Plain text gaps are sliced directly from `code`.
+export function packLines(tree: Root): PackedHighlights {
+  const classes: string[] = ['']
+  const classMap = new Map<string, number>()
+  const lineOffsets: number[] = [0]
+  const lineTokStart: number[] = [0]
+  const tokFlat: number[] = []
+  let pos = 0
+
+  const idOf = (cls: string): number => {
+    let id = classMap.get(cls)
+    if (id === undefined) {
+      id = classes.length
+      classes.push(cls)
+      classMap.set(cls, id)
+    }
+    return id
+  }
+
+  const push = (text: string, clsId: number) => {
+    if (!text) return
+    let from = 0
+    for (;;) {
+      const nl = text.indexOf('\n', from)
+      const partLen = (nl < 0 ? text.length : nl) - from
+      if (partLen > 0 && clsId > 0) {
+        tokFlat.push(pos, pos + partLen, clsId)
+      }
+      pos += partLen
+      if (nl < 0) break
+      pos += 1 // consume '\n'
+      lineOffsets.push(pos)
+      lineTokStart.push(tokFlat.length / 3)
+      from = nl + 1
+    }
+  }
+
+  const walk = (nodes: RootContent[], inheritedId: number) => {
+    for (const n of nodes) {
+      if (n.type === 'text') {
+        push(n.value, inheritedId)
+      } else if (n.type === 'element') {
+        const raw = (n as Element).properties?.className
+        const ownId = Array.isArray(raw) && raw.length > 0 ? idOf(raw.join(' ')) : inheritedId
+        walk(n.children, ownId)
+      }
+    }
+  }
+
+  walk(tree.children, 0)
+  lineOffsets.push(pos)
+  lineTokStart.push(tokFlat.length / 3)
+
+  return {
+    classes,
+    lineOffsets: Uint32Array.from(lineOffsets),
+    lineTokStart: Uint32Array.from(lineTokStart),
+    tokens: Uint32Array.from(tokFlat),
+  }
+}
+
+export function packTokens(code: string, lang: string, maxChars = DEFAULT_MAX): PackedHighlights | null {
+  const tree = tokens(code, lang, maxChars)
+  return tree ? packLines(tree) : null
 }

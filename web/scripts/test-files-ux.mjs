@@ -20,9 +20,11 @@ const transpile = (code) =>
 const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
 
 // ============================================================================
-// 1. Unit tests: highlight ceilings & splitLines, canUploadInFilesDialog, i18n
+// 1. Unit tests: highlight ceilings, packLines, indexLines, buildWrapBlocks,
+//    createHighlightScheduler (#6, #9), isCurrentDirReady (#4), i18n
 // ============================================================================
 {
+  console.log('[files-ux] stage 1: unit tests')
   const filesSrc = readSrc('../src/terminal/FilesDialog.tsx')
   const canUpMatch = filesSrc.match(/export function canUploadInFilesDialog[\s\S]*?\n\}/)
   assert.ok(canUpMatch, 'canUploadInFilesDialog must be exported')
@@ -33,14 +35,23 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   assert.equal(canUploadInFilesDialog(null, false, ''), false)
   assert.equal(canUploadInFilesDialog('/srv/app', false, 'Permission denied'), false, 'M4: upload must be disabled while directory error is shown')
 
-  // Check highlight.ts constants & splitLines round-trip
+  const dirReadyMatch = filesSrc.match(/export function isCurrentDirReady[\s\S]*?\n\}/)
+  assert.ok(dirReadyMatch, 'isCurrentDirReady must be exported')
+  const { isCurrentDirReady } = await import(toDataUrl(transpile(dirReadyMatch[0])))
+  assert.equal(isCurrentDirReady('/srv/app', false, ''), true)
+  assert.equal(isCurrentDirReady('/srv/app', true, ''), false, '#4: dir ops must be disabled while loading/retrying')
+  assert.equal(isCurrentDirReady('/srv/app', false, 'Permission denied'), false, '#4: dir ops must be disabled while errored')
+  assert.equal(isCurrentDirReady(null, false, ''), false)
+
+  // Check highlight.ts constants, splitLines, and packLines (#1, #2)
   const hlSrc = readSrc('../src/terminal/highlight.ts')
   assert.match(hlSrc, /export const DEFAULT_MAX\s*=\s*20_000/)
   assert.match(hlSrc, /export const PREVIEW_MAX\s*=\s*300_000/)
   assert.match(hlSrc, /export const WORKER_FROM\s*=\s*40_000/)
   const splitMatch = hlSrc.match(/export function splitLines[\s\S]*?\n\}/)
-  assert.ok(splitMatch, 'splitLines must be exported from highlight.ts')
-  const { splitLines } = await import(toDataUrl(transpile(splitMatch[0])))
+  const packMatch = hlSrc.match(/export function packLines[\s\S]*?\n\}/)
+  assert.ok(splitMatch && packMatch, 'splitLines and packLines must be exported from highlight.ts')
+  const { splitLines, packLines } = await import(toDataUrl(transpile(`${splitMatch[0]}\n${packMatch[0]}`)))
   const fakeTree = {
     type: 'root',
     children: [
@@ -55,6 +66,176 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   const plain = lines.map((l) => l.map((tok) => (typeof tok === 'string' ? tok : tok[1])).join('')).join('\n')
   assert.equal(plain, 'const a = `line1\nline2`\n\n// end')
   assert.deepEqual(lines[1], [['hljs-string', 'line2`']], 'multiline string token must preserve class on subsequent lines')
+
+  const packed = packLines(fakeTree)
+  assert.equal(packed.lineOffsets.length, 5, '4 lines + 1 end sentinel')
+  assert.equal(packed.classes.includes('hljs-keyword'), true)
+  assert.equal(packed.classes.includes('hljs-string'), true)
+  assert.equal(packed.lineTokStart[1] - packed.lineTokStart[0], 2, 'line 0 has 2 styled tokens')
+  assert.equal(packed.lineTokStart[2] - packed.lineTokStart[1], 1, 'line 1 has 1 continuation string token')
+
+  // Check Code.tsx indexLines, buildWrapBlocks (#1, #2) and createHighlightScheduler (#6, #9)
+  const codeSrc = readSrc('../src/terminal/Code.tsx')
+  const codeAst = ts.createSourceFile('Code.tsx', codeSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const extractCodeDecls = (names) =>
+    names
+      .map((name) => {
+        const node = codeAst.statements.find(
+          (s) =>
+            (ts.isFunctionDeclaration(s) && s.name?.text === name) ||
+            (ts.isVariableStatement(s) && s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === name)),
+        )
+        assert.ok(node, `expected declaration ${name} in Code.tsx`)
+        return node.getText(codeAst)
+      })
+      .join('\n')
+  const codeHelpersMod = await import(
+    toDataUrl(
+      transpile(
+        extractCodeDecls([
+          'WORKER_TIMEOUT_MS',
+          'WORKER_BACKOFF_BASE_MS',
+          'WORKER_BACKOFF_MAX_MS',
+          'WRAP_BLOCK_LINES',
+          'WRAP_BLOCK_CHARS',
+          'WRAP_LONG_SEG_CHARS',
+          'KEEP_PACKED',
+          'donePacked',
+          'createHighlightScheduler',
+          'indexLines',
+          'buildWrapBlocks',
+        ]),
+      ),
+    ),
+  )
+
+  // #1/#2 unit: indexLines + buildWrapBlocks
+  const eightyFiveK = Array.from({ length: 85_000 }, (_, i) => `L${String(i + 1).padStart(6, '0')} ok`).join('\n') + '\n'
+  const idx85k = codeHelpersMod.indexLines(eightyFiveK)
+  assert.equal(idx85k.count, 85_000, '#1: indexLines must count 85,000 lines without trailing empty line')
+  const blocks85k = codeHelpersMod.buildWrapBlocks(idx85k.starts, idx85k.ends, idx85k.count)
+  assert.ok(blocks85k.length >= 1000 && blocks85k.every((b) => b.kind === 'lines' && b.lineCount <= 80), '#1: wrap blocks must stay bounded')
+
+  const tenKLine = 'let a=1;'.repeat(1250) // 10,000 chars on 1 line
+  const idxSingle = codeHelpersMod.indexLines(tenKLine)
+  assert.equal(idxSingle.count, 1)
+  const blocksSingle = codeHelpersMod.buildWrapBlocks(idxSingle.starts, idxSingle.ends, idxSingle.count)
+  assert.equal(blocksSingle.length, 5, '#2: 10,000-char single line must split into 5 x 2,000-char wrap segments')
+  assert.equal(blocksSingle[0].isFirst, true)
+  assert.equal(blocksSingle[1].isFirst, false)
+
+  // #6 & #9 unit: createHighlightScheduler (failure backoff + no cache, timeout + terminate, cancel + terminate)
+  {
+    let clock = 10_000
+    let timers = []
+    let nextTimerId = 1
+    const setTimer = (fn, ms) => {
+      const t = { id: nextTimerId++, fn, at: clock + ms, cleared: false }
+      timers.push(t)
+      return t
+    }
+    const clearTimer = (t) => {
+      if (t) t.cleared = true
+    }
+    const advance = (ms) => {
+      clock += ms
+      for (const t of [...timers]) {
+        if (!t.cleared && t.at <= clock) {
+          t.cleared = true
+          t.fn()
+        }
+      }
+      timers = timers.filter((t) => !t.cleared)
+    }
+
+    const fakePacked = { classes: ['hljs-keyword'], lineOffsets: new Uint32Array([0]), lineTokStart: new Uint32Array([0, 1]), tokens: new Uint32Array([0, 3, 0]) }
+    const createdWorkers = []
+    let workerMode = 'error' // 'error' | 'hang' | 'ok'
+    const cache = new Map()
+    const sched = codeHelpersMod.createHighlightScheduler({
+      createWorker: () => {
+        const w = {
+          terminated: false,
+          onmessage: null,
+          onerror: null,
+          postMessage(req) {
+            if (workerMode === 'error') {
+              queueMicrotask(() => w.onerror?.(new Event('error')))
+            } else if (workerMode === 'ok') {
+              queueMicrotask(() => w.onmessage?.({ data: { id: req.id, ok: true, packed: fakePacked } }))
+            }
+            // 'hang' -> never replies
+          },
+          terminate() {
+            this.terminated = true
+          },
+        }
+        createdWorkers.push(w)
+        return w
+      },
+      timeoutMs: 500,
+      backoffBaseMs: 1000,
+      backoffMaxMs: 8000,
+      now: () => clock,
+      setTimer,
+      clearTimer,
+      cache,
+    })
+
+    // (#6) Worker load failure -> fails without caching, enters backoff, recovers after backoff
+    const failRes = await new Promise((res) => sched.enqueue('k1', 'code1', 'js', 300_000, res))
+    assert.equal(failRes.ok, false, '#6: failed worker job must return ok=false')
+    assert.equal(cache.has('k1'), false, '#6: failed highlight must NOT be cached')
+    assert.equal(createdWorkers[0].terminated, true, '#6: failed worker must be terminated')
+    assert.equal(sched.getState().failCount, 1)
+
+    // During backoff -> immediately returns ok=false without spawning another broken Worker
+    const duringBackoff = await new Promise((res) => sched.enqueue('k1', 'code1', 'js', 300_000, res))
+    assert.equal(duringBackoff.ok, false)
+    assert.equal(createdWorkers.length, 1, '#6: must not spawn new worker during backoff window')
+
+    // After backoff expires -> spawns fresh worker and succeeds for the SAME key k1!
+    advance(1001)
+    workerMode = 'ok'
+    const recoveredRes = await new Promise((res) => sched.enqueue('k1', 'code1', 'js', 300_000, res))
+    assert.equal(recoveredRes.ok, true, '#6: worker must recover after backoff expires')
+    assert.equal(cache.has('k1'), true, '#6: successful highlight is cached')
+    assert.equal(sched.getState().failCount, 0, '#6: backoff resets on success')
+
+    // (#9) Hung job -> times out, terminates stuck worker, next job succeeds on a fresh worker
+    workerMode = 'hang'
+    let hungResult = null
+    sched.enqueue('k-hang', 'hung', 'js', 300_000, (r) => {
+      hungResult = r
+    })
+    const hungWorker = createdWorkers.at(-1)
+    let afterHungResult = null
+    const afterHungPromise = new Promise((res) => {
+      sched.enqueue('k-next', 'next', 'js', 300_000, (r) => {
+        afterHungResult = r
+        res(r)
+      })
+    })
+    // Switch mode before firing timeout so queued k-next runs on fresh healthy worker!
+    workerMode = 'ok'
+    advance(501)
+    await afterHungPromise
+    assert.deepEqual(hungResult, { ok: false, packed: null }, '#9: hung job must time out cleanly')
+    assert.equal(cache.has('k-hang'), false, '#9: timed-out job must NOT be cached')
+    assert.equal(hungWorker.terminated, true, '#9: timed-out worker must be terminated')
+    assert.equal(afterHungResult?.ok, true, '#9: queued next file must succeed on recreated worker')
+
+    // (#9) Cancel active job on file switch -> terminates busy worker immediately, no backoff, next file runs immediately
+    workerMode = 'hang'
+    const cancelSlow = sched.enqueue('k-slow', 'slow', 'js', 300_000, () => {})
+    const busyWorker = createdWorkers.at(-1)
+    cancelSlow()
+    assert.equal(busyWorker.terminated, true, '#9: cancelling active job must terminate busy worker')
+    assert.equal(sched.getState().failCount, 0, '#9: cancelling on file switch must NOT trigger error backoff')
+    workerMode = 'ok'
+    const fastRes = await new Promise((res) => sched.enqueue('k-fast', 'fast', 'js', 300_000, res))
+    assert.equal(fastRes.ok, true, '#9: file opened right after cancel must highlight immediately')
+  }
 
   // Check all new i18n keys exist in both zh-CN and en
   const i18nSrc = readSrc('../src/i18n.ts')
@@ -71,6 +252,7 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
     const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
     assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
   }
+  console.log('[files-ux] stage 1: unit tests passed')
 }
 
 // ============================================================================
@@ -172,6 +354,9 @@ export function computeDigest(items: readonly TaskMetric[], threshold = 50): Map
 async function runBrowserTests(bin) {
   const nowSec = Math.floor(Date.now() / 1000)
   const bigTs = build300kbTs()
+  const workerFailTs = '// worker-recovery-file\n' + bigTs.slice(0, 80_000)
+  const minifiedJs = 'let a=1;'.repeat(37_500) // 300 KB single-line JS (#2)
+  const big85kLog = Array.from({ length: 85_000 }, (_, i) => `L${String(i + 1).padStart(6, '0')} ok`).join('\n') + '\n' // ~1 MB, 85,000 lines (#1)
   const longCode =
     'export const superLongLine = "' +
     'abcdefghijklmnopqrstuvwxyz0123456789_'.repeat(12) +
@@ -188,7 +373,9 @@ async function runBrowserTests(bin) {
     hugeEntries.push({ name: `dir-${String(i).padStart(4, '0')}`, type: 'dir', size: 4096, mtime: nowSec - i * 60 })
   }
   hugeEntries.push({ name: '000-big-300kb.ts', type: 'file', size: bigTs.length, mtime: nowSec - 10 })
-  for (let i = 1; i < 4899; i++) {
+  hugeEntries.push({ name: '001-minified-300kb.js', type: 'file', size: minifiedJs.length, mtime: nowSec - 11 })
+  hugeEntries.push({ name: '002-worker-fail.ts', type: 'file', size: workerFailTs.length, mtime: nowSec - 12 })
+  for (let i = 3; i < 4899; i++) {
     hugeEntries.push({
       name: `file-${String(i).padStart(4, '0')}-${i % 20 === 0 ? 'target' : 'entry'}.ts`,
       type: 'file',
@@ -201,8 +388,12 @@ async function runBrowserTests(bin) {
   const sampleEntries = [
     { name: 'alpha-dir', type: 'dir', size: 4096, mtime: nowSec - 100 },
     { name: 'beta-dir', type: 'dir', size: 4096, mtime: nowSec - 200 },
+    { name: 'forbidden-dir', type: 'dir', size: 4096, mtime: nowSec - 210 },
+    { name: 'hidden-only-dir', type: 'dir', size: 4096, mtime: nowSec - 220 },
     { name: 'README.md', type: 'file', size: longMd.length, mtime: nowSec - 50 },
     { name: 'long-code.ts', type: 'file', size: longCode.length, mtime: nowSec - 60 },
+    { name: 'big-85k.log', type: 'file', size: big85kLog.length, mtime: nowSec - 65 },
+    { name: 'minified-300kb.js', type: 'file', size: minifiedJs.length, mtime: nowSec - 66 },
     { name: 'diagram.svg', type: 'file', size: svgDoc.length, mtime: nowSec - 70 },
     { name: 'shot-1.png', type: 'file', size: PNG_1X1.length, mtime: nowSec - 80 },
     { name: 'shot-2.png', type: 'file', size: PNG_1X1.length, mtime: nowSec - 85 },
@@ -213,10 +404,18 @@ async function runBrowserTests(bin) {
   const alphaEntries = [
     { name: 'nested.txt', type: 'file', size: 18, mtime: nowSec - 30 },
   ]
+  const hiddenOnlyEntries = [
+    { name: '.secret', type: 'file', size: 6, mtime: nowSec - 25 },
+  ]
 
   let currentSettings = { theme: 'light', lang: 'en', scheme: 'corral-dark' }
   let currentCwd = '/srv/huge'
   let tailRequested = false
+  let rootDelayMs = 0
+  let tailDelayMs = 0
+  let failWorker = false
+  let forbiddenHits = 0
+  let mkdirPaths = []
 
   const handleMockApi = (req, res, url) => {
     const sendJson = (data, status = 200) => {
@@ -236,15 +435,22 @@ async function runBrowserTests(bin) {
           if (body.scheme) currentSettings.scheme = body.scheme
           if (body.cwd) currentCwd = body.cwd
           if (body.resetTail) tailRequested = false
+          if (typeof body.rootDelayMs === 'number') rootDelayMs = body.rootDelayMs
+          if (typeof body.tailDelayMs === 'number') tailDelayMs = body.tailDelayMs
+          if (typeof body.failWorker === 'boolean') failWorker = body.failWorker
+          if (body.resetCounters) {
+            forbiddenHits = 0
+            mkdirPaths = []
+          }
         } catch {
           // ignore
         }
-        sendJson({ ok: true, tailRequested })
+        sendJson({ ok: true, tailRequested, forbiddenHits, mkdirPaths })
       })
       return
     }
     if (p === '/api/_test/state') {
-      return sendJson({ tailRequested })
+      return sendJson({ tailRequested, forbiddenHits, mkdirPaths })
     }
     if (p === '/api/bootstrap') {
       return sendJson({
@@ -322,10 +528,34 @@ async function runBrowserTests(bin) {
     if (p === '/api/sessions/sess-1/files/cwd') {
       return sendJson({ path: currentCwd })
     }
+    if (p === '/api/sessions/sess-1/files/mkdir') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        try {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          mkdirPaths.push(body.path)
+        } catch {
+          // ignore
+        }
+        sendJson({ ok: true })
+      })
+      return
+    }
     if (p === '/api/sessions/sess-1/files') {
       const dir = (url.searchParams.get('path') || '').replace(/\/\.$/, '')
       if (dir === '/root') {
+        const respond = () => sendJson({ error: 'permission_denied', message: 'permission denied' }, 403)
+        if (rootDelayMs > 0) setTimeout(respond, rootDelayMs)
+        else respond()
+        return
+      }
+      if (dir === '/srv/sample/forbidden-dir') {
+        forbiddenHits++
         return sendJson({ error: 'permission_denied', message: 'permission denied' }, 403)
+      }
+      if (dir === '/srv/sample/hidden-only-dir') {
+        return sendJson({ path: '/srv/sample/hidden-only-dir', entries: hiddenOnlyEntries, truncated: false })
       }
       if (dir === '/srv/huge') {
         return sendJson({ path: '/srv/huge', entries: hugeEntries, truncated: false })
@@ -343,17 +573,24 @@ async function runBrowserTests(bin) {
       const tail = url.searchParams.get('tail') === '1'
       if (tail) tailRequested = true
       if (fp.endsWith('000-big-300kb.ts')) return sendJson({ path: fp, size: bigTs.length, text: bigTs, cut: false, tail: false })
+      if (fp.endsWith('002-worker-fail.ts')) return sendJson({ path: fp, size: workerFailTs.length, text: workerFailTs, cut: false, tail: false })
+      if (fp.endsWith('minified-300kb.js')) return sendJson({ path: fp, size: minifiedJs.length, text: minifiedJs, cut: false, tail: false })
+      if (fp.endsWith('big-85k.log')) return sendJson({ path: fp, size: big85kLog.length, text: big85kLog, cut: false, tail: false })
       if (fp.endsWith('README.md')) return sendJson({ path: fp, size: longMd.length, text: longMd, cut: false, tail: false })
       if (fp.endsWith('long-code.ts')) return sendJson({ path: fp, size: longCode.length, text: longCode, cut: false, tail: false })
       if (fp.endsWith('diagram.svg')) return sendJson({ path: fp, size: svgDoc.length, text: svgDoc, cut: false, tail: false })
       if (fp.endsWith('app.log')) {
-        return sendJson({
-          path: fp,
-          size: 5 << 20,
-          text: tail ? 'tail line 99998\ntail line 99999\n' : 'head line 1\nhead line 2\n',
-          cut: true,
-          tail,
-        })
+        const respond = () =>
+          sendJson({
+            path: fp,
+            size: 5 << 20,
+            text: tail ? 'tail line 99998\ntail line 99999\n' : 'head line 1\nhead line 2\n',
+            cut: true,
+            tail,
+          })
+        if (tail && tailDelayMs > 0) setTimeout(respond, tailDelayMs)
+        else respond()
+        return
       }
       if (fp.endsWith('mystery-binary')) {
         return sendJson({ error: 'not_text', message: 'binary', extra: { size: 49152 } }, 415)
@@ -383,6 +620,7 @@ async function runBrowserTests(bin) {
   const distDir = mkdtempSync(join(cacheBase, 'dist-'))
   const userDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 
+  console.log('[files-ux] stage 2: building web bundle for Chromium')
   await viteBuild({
     root: webDir,
     configFile: false,
@@ -390,10 +628,16 @@ async function runBrowserTests(bin) {
     plugins: [react(), createSpeechWorkletPlugin(webDir)],
     build: { outDir: distDir, emptyOutDir: true, target: 'es2022', minify: false, reportCompressedSize: false },
   })
+  console.log('[files-ux] stage 2: web bundle built')
   const indexHtml = readFileSync(join(distDir, 'index.html'))
   const srv = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     if (url.pathname.startsWith('/api/')) return handleMockApi(req, res, url)
+    if (failWorker && /\/assets\/highlight\.worker-[^/]+\.js$/.test(url.pathname)) {
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('worker unavailable')
+      return
+    }
     const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '')
     const abs = resolve(distDir, rel)
     if (abs.startsWith(distDir + '/') && existsSync(abs) && statSync(abs).isFile()) {
@@ -427,41 +671,72 @@ async function runBrowserTests(bin) {
         }
       })
     })
+    console.log('[files-ux] stage 3: connecting to Chromium CDP')
     const targets = await (await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/list`)).json()
     ws = new WebSocket((targets.find((t) => t.type === 'page') ?? targets[0]).webSocketDebuggerUrl)
     await new Promise((res, rej) => {
-      ws.addEventListener('open', res, { once: true })
-      ws.addEventListener('error', rej, { once: true })
+      const t = setTimeout(() => rej(new Error('WebSocket open timeout')), 15000)
+      ws.addEventListener('open', () => { clearTimeout(t); res() }, { once: true })
+      ws.addEventListener('error', (e) => { clearTimeout(t); rej(e) }, { once: true })
     })
     let nid = 1
+    let currentStage = 'init'
+    const stage = (name) => {
+      currentStage = name
+      console.log(`[files-ux] stage: ${name}`)
+    }
     const pend = new Map()
+    const rejectAllPending = (reason) => {
+      for (const [id, entry] of pend) {
+        clearTimeout(entry.timer)
+        pend.delete(id)
+        entry.rej(new Error(`CDP aborted (${reason}) during stage "${currentStage}"`))
+      }
+    }
+    ws.addEventListener('close', () => rejectAllPending('ws closed'))
+    ws.addEventListener('error', () => rejectAllPending('ws error'))
+    proc.once('exit', (code, sig) => rejectAllPending(`chromium exited code=${code} sig=${sig}`))
     ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data)
+      if (m.method === 'Runtime.exceptionThrown') {
+        console.error(`[files-ux] browser exception (${currentStage}):`, JSON.stringify(m.params?.exceptionDetails))
+      }
+      if (m.method === 'Page.javascriptDialogOpening') {
+        // Trusted CDP input (e.g. Input.dispatchKeyEvent in #5) activates user gesture,
+        // so leaving /t/sess-1 triggers leaveGuard's beforeunload prompt; accept it so
+        // subsequent test navigations never stall waiting on a headless modal dialog.
+        ws.send(JSON.stringify({ id: nid++, method: 'Page.handleJavaScriptDialog', params: { accept: true } }))
+      }
       if (m.id && pend.has(m.id)) {
-        const { res, rej } = pend.get(m.id)
+        const { res, rej, timer } = pend.get(m.id)
+        clearTimeout(timer)
         pend.delete(m.id)
         if (m.error) rej(new Error(m.error.message))
         else res(m.result)
       }
     })
-    const cdp = (method, params = {}) =>
+    const cdp = (method, params = {}, timeoutMs = 20000) =>
       new Promise((res, rej) => {
         const id = nid++
-        pend.set(id, { res, rej })
+        const timer = setTimeout(() => {
+          pend.delete(id)
+          rej(new Error(`CDP timeout after ${timeoutMs}ms: ${method} (stage="${currentStage}")`))
+        }, timeoutMs)
+        pend.set(id, { res, rej, timer })
         ws.send(JSON.stringify({ id, method, params }))
       })
-    const evalJson = async (expression) => {
-      const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    const evalJson = async (expression, timeoutMs = 20000) => {
+      const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, timeoutMs)
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
       return r.result.value
     }
     const waitFor = async (expr, label, timeoutMs = 10000) => {
       const end = Date.now() + timeoutMs
       while (Date.now() < end) {
-        if (await evalJson(`Boolean(${expr})`)) return
+        if (await evalJson(`Boolean(${expr})`, Math.min(timeoutMs, 10000))) return
         await new Promise((r) => setTimeout(r, 30))
       }
-      throw new Error(`Timed out waiting for: ${label}`)
+      throw new Error(`Timed out waiting for: ${label} (stage="${currentStage}")`)
     }
     const setViewport = async (width, height, touch) => {
       await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: touch ? 2 : 1, mobile: touch })
@@ -494,10 +769,42 @@ async function runBrowserTests(bin) {
       `,
     })
 
+    const assertAllButtons44 = async (selector, label) => {
+      const bad = await evalJson(`(() => {
+        const root = document.querySelector(${JSON.stringify(selector)});
+        if (!root) return [{ error: 'missing root' }];
+        const out = [];
+        for (const b of root.querySelectorAll('button')) {
+          const r = b.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          const style = getComputedStyle(b);
+          if (style.visibility === 'hidden' || style.display === 'none') continue;
+          if (Math.round(r.width) < 44 || Math.round(r.height) < 44) {
+            out.push({
+              cls: b.className,
+              label: b.getAttribute('aria-label') || b.textContent?.trim() || '',
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+            });
+          }
+        }
+        return out;
+      })()`)
+      assert.deepEqual(bad, [], `#8 touch 44px sweep failed for ${label} (${selector}): ${JSON.stringify(bad)}`)
+    }
+
+    const sendCdpEnter = async () => {
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    }
+
     // ------------------------------------------------------------------------
     // Test A: H2 (5000 items virtual list, ARIA setsize/posinset, filter debounce)
-    //         + H1 (300 KB TS Web Worker highlighting without blocking main thread)
+    //         + #3 (roving tabindex preserved across virtual scroll)
+    //         + H1 / #2 (300 KB TS + 300 KB single-line JS Web Worker highlighting)
+    //         + #6 (Worker load failure -> no cache, no main-thread fallback, recovers)
     // ------------------------------------------------------------------------
+    stage('Test A: H2 5000-item virtual list')
     await setViewport(1440, 900, false)
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('.files-dialog .files-row')`, 'H2 5000-item list mounted')
@@ -531,6 +838,61 @@ async function runBrowserTests(bin) {
     assert.equal(h2Check.tabbableCount, 1, 'L1: entire file list must occupy exactly 1 Tab stop (roving tabindex)')
     assert.ok(h2Check.totalScrollHeight > 100000, `H2: virtual scroll height must span 5000 rows, got ${h2Check.totalScrollHeight}`)
 
+    stage('Test A: #3 roving tabindex scroll-out/scroll-back')
+    // #3: Scroll 5000-item list past focused row 0 -> focus must NOT drop to BODY (stays on
+    // list container), visible window retains tabIndex=0, and scrolling back into view lets
+    // arrow keys continue seamlessly from row 0.
+    const r3Scroll = await evalJson(`(async () => {
+      const list = document.querySelector('.files-list');
+      list.querySelector('.files-entry').focus();
+      list.scrollTop = 10000;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 120));
+      const activeTag = document.activeElement?.tagName;
+      const activeInList = list.contains(document.activeElement);
+      const tabbableAfterFocusScroll = list.querySelectorAll('[tabindex="0"]').length;
+
+      // Scroll back to top -> parked focus restores onto row 0 and ArrowDown moves to dir-0001!
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 120));
+      const restoredName = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const afterArrowDown = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
+
+      // Move focus to filter input and scroll again: must keep a visible tabIndex=0 WITHOUT stealing focus!
+      const input = document.querySelector('.files-filter-box input');
+      input.focus();
+      list.scrollTop = 25000;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 120));
+      const stillOnInput = document.activeElement === input;
+      const tabbableAfterBgScroll = list.querySelectorAll('[tabindex="0"]').length;
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 80));
+      const stillOnInputAfterReturn = document.activeElement === input;
+      return {
+        activeTag,
+        activeInList,
+        tabbableAfterFocusScroll,
+        restoredName,
+        afterArrowDown,
+        stillOnInput,
+        stillOnInputAfterReturn,
+        tabbableAfterBgScroll,
+      };
+    })()`)
+    assert.equal(r3Scroll.activeInList, true, `#3: scrolling focused row out of virtual window must not drop focus to ${r3Scroll.activeTag}`)
+    assert.equal(r3Scroll.tabbableAfterFocusScroll, 1, '#3: scrolled virtual window must keep 1 visible tabIndex=0')
+    assert.equal(r3Scroll.restoredName, 'dir-0000', `#3: scrolling back to top must restore focus to dir-0000 (got ${r3Scroll.restoredName})`)
+    assert.equal(r3Scroll.afterArrowDown, 'dir-0001', `#3: ArrowDown after scrolling back must move to dir-0001 (got ${r3Scroll.afterArrowDown})`)
+    assert.equal(r3Scroll.stillOnInput, true, '#3: background scroll must NOT steal focus from filter input')
+    assert.equal(r3Scroll.stillOnInputAfterReturn, true, '#3: returning scroll must NOT steal focus from filter input')
+    assert.equal(r3Scroll.tabbableAfterBgScroll, 1, '#3: virtual window must keep 1 visible tabIndex=0 even while focus is elsewhere')
+
+    stage('Test A: H2 filter debounce')
     // Filter debounce in 5000-item folder
     const h2Filter = await evalJson(`(async () => {
       const input = document.querySelector('.files-filter-box input');
@@ -552,7 +914,8 @@ async function runBrowserTests(bin) {
     assert.ok(h2Filter.maxLongTask < 350, `H2 filter max long task too high: ${h2Filter.maxLongTask}ms`)
     assert.equal(h2Filter.setSize, '245', `H2 filter expected 245 matches, got ${h2Filter.setSize}`)
 
-    // H1: Open 300 KB TypeScript file and verify Web Worker highlighting & non-blocking main thread
+    stage('Test A: H1 300KB TS Worker highlight')
+    // H1: Open 300 KB TypeScript file and verify virtualised Web Worker highlighting & non-blocking main thread
     const h1 = await evalJson(`(async () => {
       const input = document.querySelector('.files-filter-box input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -568,23 +931,31 @@ async function runBrowserTests(bin) {
         const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
         if (spans > 0) {
           if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
-          else if (performance.now() - stableSince >= 350) break;
+          else if (performance.now() - stableSince >= 300) break;
         }
         await new Promise(r => setTimeout(r, 25));
       }
       const tasks = window.__longTasks.slice(before);
-      const previewBg = getComputedStyle(document.querySelector('.text-preview')).backgroundColor;
+      const box = document.querySelector('.text-preview');
+      const topSpans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      box.scrollTop = 30000;
+      box.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 120));
+      const deepSpans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      const previewBg = getComputedStyle(box).backgroundColor;
       const headBg = getComputedStyle(document.querySelector('.text-preview-dialog .dlg-head')).backgroundColor;
       const dlgBg = getComputedStyle(document.querySelector('.text-preview-dialog')).backgroundColor;
       return {
-        spans: document.querySelectorAll('.text-preview-text span[class*="hljs"]').length,
+        spans: topSpans,
+        deepSpans,
         maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0),
         previewBg,
         headBg,
         dlgBg,
       };
     })()`)
-    assert.ok(h1.spans > 10000, `H1: 300 KB TS file must be syntax-highlighted (got ${h1.spans} spans)`)
+    assert.ok(h1.spans > 200 && h1.spans < 5000, `H1: 300 KB TS visible chunk must be highlighted and bounded (got ${h1.spans} spans)`)
+    assert.ok(h1.deepSpans > 200, `H1: scrolling down 300 KB TS must highlight deeper chunks (got ${h1.deepSpans} spans)`)
     assert.ok(h1.maxLongTask < 500, `H1: 300 KB highlighting must not block main thread (got ${h1.maxLongTask}ms)`)
     // M3: Light UI + Dark Terminal -> preview body must ALSO be dark (matching dark dialog)!
     assert.equal(h1.previewBg, 'rgb(15, 17, 21)', `M3: preview body under light UI + dark terminal must be dark, got ${h1.previewBg}`)
@@ -594,11 +965,98 @@ async function runBrowserTests(bin) {
     await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
     await waitFor(`!document.querySelector('.text-preview-dialog')`, 'preview closed')
 
+    stage('Test A: #2 300KB single-line JS desktop')
+    // #2: 300 KB single-line minified JS (desktop unwrapped) -> horizontal token windowing, < 100ms long task
+    const r2SingleDesktop = await evalJson(`(async () => {
+      const input = document.querySelector('.files-filter-box input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, '001-minified-300kb.js');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 250));
+      const before = window.__longTasks.length;
+      document.querySelector('.files-dialog .files-entry').click();
+      const deadline = performance.now() + 8000;
+      let lastSpans = 0, stableSince = 0;
+      while (performance.now() < deadline) {
+        const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+        if (spans > 0) {
+          if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
+          else if (performance.now() - stableSince >= 300) break;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      const box = document.querySelector('.text-preview');
+      box.scrollLeft = 40000;
+      box.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 120));
+      const spansAfterScroll = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      const tasks = window.__longTasks.slice(before);
+      document.querySelector('.text-preview-dialog .dlg-close').click();
+      return { spans, spansAfterScroll, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+    })()`)
+    assert.ok(r2SingleDesktop.spans > 50 && r2SingleDesktop.spans < 5000, `#2: 300 KB single-line JS must window highlighted spans (got ${r2SingleDesktop.spans})`)
+    assert.ok(r2SingleDesktop.spansAfterScroll > 50 && r2SingleDesktop.spansAfterScroll < 5000, `#2: scrolling horizontally must keep bounded highlights (got ${r2SingleDesktop.spansAfterScroll})`)
+    assert.ok(r2SingleDesktop.maxLongTask < 100, `#2: 300 KB single-line JS max long task must be < 100ms (got ${r2SingleDesktop.maxLongTask}ms)`)
+
+    stage('Test A: #6 Worker HTTP 503 failure and backoff recovery')
+    // #6: Worker script HTTP 503 failure -> stays plain text (no main-thread fallback, not cached),
+    // recovers cleanly after backoff once Worker asset becomes available again.
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failWorker: true }),
+    })
+    await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
+    await waitFor(`document.querySelector('.files-dialog .files-row')`, '#6 fresh page for worker failure test')
+    const r6Fail = await evalJson(`(async () => {
+      const input = document.querySelector('.files-filter-box input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, '002-worker-fail.ts');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 250));
+      const before = window.__longTasks.length;
+      document.querySelector('.files-dialog .files-entry').click();
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        if (document.querySelector('.text-preview-text')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await new Promise(r => setTimeout(r, 500));
+      const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      const tasks = window.__longTasks.slice(before);
+      document.querySelector('.text-preview-dialog .dlg-close').click();
+      return { spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+    })()`)
+    assert.equal(r6Fail.spans, 0, '#6: large file must stay plain text (no main-thread fallback) when Worker fails to load')
+    assert.ok(r6Fail.maxLongTask < 100, `#6: failed Worker load must not freeze main thread (got ${r6Fail.maxLongTask}ms)`)
+
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failWorker: false }),
+    })
+    await new Promise((r) => setTimeout(r, 1700)) // wait past 1500ms initial backoff
+    const r6Recover = await evalJson(`(async () => {
+      document.querySelector('.files-dialog .files-entry').click();
+      const deadline = performance.now() + 8000;
+      while (performance.now() < deadline) {
+        const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+        if (spans > 200) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      const spans = document.querySelectorAll('.text-preview-text span[class*="hljs"]').length;
+      document.querySelector('.text-preview-dialog .dlg-close')?.click();
+      return { spans };
+    })()`)
+    assert.ok(r6Recover.spans > 200, `#6: Worker must recover after backoff and highlight the previously failed file (got ${r6Recover.spans} spans)`)
+
     // ------------------------------------------------------------------------
     // Test B: Sample directory — M1 (desktop vs touch), M4 (open fail),
     //         M7 (picture gallery + size + dims), L1 (keyboard nav),
     //         L4 (not_text no retry + size), O2 (tail jump), O7 (SVG default)
     // ------------------------------------------------------------------------
+    stage('Test B: L1 keyboard nav + #3 Enter folder focus')
     await fetch(`${baseUrl}/api/_test/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -653,7 +1111,66 @@ async function runBrowserTests(bin) {
     assert.equal(l1.menuOpen, true, 'L1: Shift+F10 must open row action menu')
     assert.ok(l1.menuItems.some((s) => /Insert path in terminal/i.test(s)), `Terminal dialog must say Insert path in terminal: ${JSON.stringify(l1.menuItems)}`)
 
-    // M4: Navigate to /root (403) -> error includes /root, upload & mkdir disabled, Back to previous folder restores /srv/sample
+    // #3: Pressing Enter on a folder moves focus into the new directory's first row (NOT BODY)
+    const r3Enter = await evalJson(`(async () => {
+      const btn = document.querySelector('[data-name="alpha-dir"] .files-entry');
+      btn.focus();
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        if (document.querySelector('[data-name="nested.txt"]')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      await new Promise(r => setTimeout(r, 80));
+      const activeTag = document.activeElement?.tagName;
+      const activeRowName = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
+      document.querySelector('button[aria-label="Up one level"]').click();
+      while (performance.now() < deadline) {
+        if (document.querySelector('[data-name="alpha-dir"]')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      return { activeTag, activeRowName };
+    })()`)
+    assert.equal(r3Enter.activeRowName, 'nested.txt', `#3: Enter into folder must focus first entry nested.txt (got tag=${r3Enter.activeTag} row=${r3Enter.activeRowName})`)
+
+    stage('Test B: #5 inline note button Enter')
+    // #5: Inline note buttons ("Retry" on failed subfolder, "Show hidden") must handle Enter normally
+    // without the list keyboard handler intercepting them.
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resetCounters: true }),
+    })
+    await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
+    await waitFor(`document.querySelector('.files-tree-note .link-btn')`, '#5 forbidden-dir inline Retry button')
+    const hitsBeforeRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
+    await evalJson(`document.querySelector('.files-tree-note .link-btn').focus()`)
+    await sendCdpEnter()
+    await new Promise((r) => setTimeout(r, 150))
+    const hitsAfterRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
+    const stayedInSample = await evalJson(`Boolean(document.querySelector('[data-name="alpha-dir"]'))`)
+    assert.ok(hitsAfterRetry > hitsBeforeRetry, `#5: pressing Enter on inline Retry button must trigger subfolder retry (${hitsBeforeRetry} -> ${hitsAfterRetry})`)
+    assert.equal(stayedInSample, true, '#5: Enter on inline Retry button must not navigate into another folder')
+    await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
+
+    await evalJson(`document.querySelector('[data-name="hidden-only-dir"] .files-twisty-btn').click()`)
+    await waitFor(`document.querySelector('.files-tree-note .link-btn')`, '#5 hidden-only-dir Show hidden button')
+    await evalJson(`document.querySelector('.files-tree-note .link-btn').focus()`)
+    await sendCdpEnter()
+    await waitFor(`document.querySelector('[data-row-key="/srv/sample/hidden-only-dir/.secret"]')`, '#5 Enter on inline Show hidden reveals .secret')
+    // Turn hidden back off and collapse
+    await evalJson(`document.querySelector('button[aria-label="Show hidden files"]').click()`)
+    await evalJson(`document.querySelector('[data-name="hidden-only-dir"] .files-twisty-btn').click()`)
+    await new Promise((r) => setTimeout(r, 60))
+
+    stage('Test B: M4 + #4 directory error & retry disables path ops')
+    // M4 + #4: Navigate to /root (delayed 403) -> error includes /root, upload & mkdir disabled;
+    // clicking Retry keeps mkdir/upload/refresh disabled AND hides stale /srv/sample rows during retry!
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootDelayMs: 350, resetCounters: true }),
+    })
     const m4 = await evalJson(`(async () => {
       document.querySelector('.crumb-edit').click();
       await new Promise(r => setTimeout(r, 40));
@@ -662,23 +1179,51 @@ async function runBrowserTests(bin) {
       setter.call(inp, '/root');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('.files-path-edit button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 150));
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        if (document.querySelector('.files-body .inline-error-text')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
       const errText = document.querySelector('.files-body .inline-error-text')?.textContent || '';
       const uploadDisabled = document.querySelector('.files-upload')?.disabled;
       const mkdirDisabled = document.querySelector('button[aria-label="New folder"]')?.disabled;
+      const retryBtn = [...document.querySelectorAll('.files-body .inline-error button')].find(b => /Retry/i.test(b.textContent || ''));
+      retryBtn?.click();
+      await new Promise(r => setTimeout(r, 80));
+      const retryState = {
+        uploadDisabled: document.querySelector('.files-upload')?.disabled,
+        mkdirDisabled: document.querySelector('button[aria-label="New folder"]')?.disabled,
+        refreshDisabled: document.querySelector('button[aria-label="Refresh"]')?.disabled,
+        staleRowVisible: !!document.querySelector('[data-name="alpha-dir"]'),
+      };
+      // Wait for retry 403 to settle
+      while (performance.now() < deadline) {
+        if (document.querySelector('.files-body .inline-error-text')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
       const backBtn = [...document.querySelectorAll('.files-body .inline-error button')].find(b => /Back to previous/i.test(b.textContent || ''));
       const hasBack = !!backBtn;
       backBtn?.click();
       await new Promise(r => setTimeout(r, 80));
       const recovered = !!document.querySelector('[data-name="alpha-dir"]') && !document.querySelector('.files-upload')?.disabled;
-      return { errText, uploadDisabled, mkdirDisabled, hasBack, recovered };
+      return { errText, uploadDisabled, mkdirDisabled, retryState, hasBack, recovered };
     })()`)
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootDelayMs: 0 }),
+    })
     assert.ok(m4.errText.includes('/root'), `M4: error message must include failed path /root, got ${m4.errText}`)
     assert.equal(m4.uploadDisabled, true, 'M4: Upload must be disabled while directory error is shown')
     assert.equal(m4.mkdirDisabled, true, 'M4: New folder must be disabled while directory error is shown')
+    assert.equal(m4.retryState.uploadDisabled, true, '#4: Upload must remain disabled during error retry')
+    assert.equal(m4.retryState.mkdirDisabled, true, '#4: New folder must remain disabled during error retry')
+    assert.equal(m4.retryState.refreshDisabled, true, '#4: Refresh must remain disabled during error retry')
+    assert.equal(m4.retryState.staleRowVisible, false, '#4: stale previous directory listing must NOT flash during retry')
     assert.equal(m4.hasBack, true, 'M4: must offer Back to previous folder button')
     assert.equal(m4.recovered, true, 'M4: clicking Back to previous folder must restore listing and re-enable upload')
 
+    stage('Test B: M7 picture gallery, O7 SVG, L4 binary, O2+#7 tail switch')
     // M7: Picture gallery (3 PNGs) -> next/prev switching + size & naturalWidth x naturalHeight
     const m7 = await evalJson(`(async () => {
       document.querySelector('[data-name="shot-1.png"] .files-entry').click();
@@ -742,7 +1287,13 @@ async function runBrowserTests(bin) {
     assert.equal(l4.btns.some((b) => /Download|下载/i.test(b)), true, 'L4: not_text must keep Download button')
     assert.ok(l4.text.includes('48 KB') || l4.sub.includes('48 KB'), `L4: not_text must show file size 48 KB, got text=${l4.text} sub=${l4.sub}`)
 
-    // O2: Large > 1 MB cut file -> Jump to end triggers tail=1 and shows tail text + Back to start
+    // O2 + #7: Large > 1 MB cut file -> Jump to end keeps head banner + loading button until tail=1
+    // returns, then switches banner AND body atomically!
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tailDelayMs: 350 }),
+    })
     const o2 = await evalJson(`(async () => {
       document.querySelector('[data-name="app.log"] .files-entry').click();
       const deadline = performance.now() + 5000;
@@ -753,6 +1304,16 @@ async function runBrowserTests(bin) {
       const jumpBtn = document.querySelector('.text-preview-cut-act');
       const beforeText = document.querySelector('.text-preview-text')?.textContent || '';
       jumpBtn.click();
+      await new Promise(r => setTimeout(r, 80));
+      // Mid-flight snapshot (#7): body is still head, banner MUST still be bottom head banner with disabled Loading button!
+      const inflight = {
+        text: document.querySelector('.text-preview-text')?.textContent || '',
+        hasEndBanner: !!document.querySelector('.text-preview-cut.is-end'),
+        hasTopBanner: !!document.querySelector('.text-preview-cut:not(.is-end)'),
+        btnDisabled: !!document.querySelector('.text-preview-cut-act')?.disabled,
+        btnBusy: document.querySelector('.text-preview-cut-act')?.getAttribute('aria-busy'),
+        btnText: document.querySelector('.text-preview-cut-act')?.textContent || '',
+      };
       const d2 = performance.now() + 5000;
       while (performance.now() < d2) {
         const t = document.querySelector('.text-preview-text')?.textContent || '';
@@ -760,13 +1321,28 @@ async function runBrowserTests(bin) {
         await new Promise(r => setTimeout(r, 30));
       }
       const afterText = document.querySelector('.text-preview-text')?.textContent || '';
+      const hasTopAfter = !!document.querySelector('.text-preview-cut:not(.is-end)');
       const backBtnLabel = document.querySelector('.text-preview-cut-act')?.textContent || '';
+      const backBtnDisabled = !!document.querySelector('.text-preview-cut-act')?.disabled;
       document.querySelector('.text-preview-dialog .dlg-close')?.click();
       await new Promise(r => setTimeout(r, 50));
-      return { beforeText, afterText, backBtnLabel };
+      return { beforeText, inflight, afterText, hasTopAfter, backBtnLabel, backBtnDisabled };
     })()`)
+    await fetch(`${baseUrl}/api/_test/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tailDelayMs: 0 }),
+    })
     assert.ok(o2.beforeText.includes('head line 1'), 'O2: initial view shows head')
+    assert.ok(o2.inflight.text.includes('head line 1'), '#7: head text must remain visible while tail=1 is in flight')
+    assert.equal(o2.inflight.hasEndBanner, true, '#7: bottom head banner must stay visible while tail=1 is in flight')
+    assert.equal(o2.inflight.hasTopBanner, false, '#7: top tail banner must NOT appear before tail=1 responds')
+    assert.equal(o2.inflight.btnDisabled, true, '#7: toggle button must be disabled while tail=1 is in flight')
+    assert.equal(o2.inflight.btnBusy, 'true', '#7: toggle button must set aria-busy while tail=1 is in flight')
+    assert.match(o2.inflight.btnText, /Loading|加载/i, '#7: toggle button must show loading state while in flight')
     assert.ok(o2.afterText.includes('tail line 99999'), 'O2: clicking Jump to end must fetch tail=1')
+    assert.equal(o2.hasTopAfter, true, '#7: top tail banner appears once tail=1 resolves')
+    assert.equal(o2.backBtnDisabled, false)
     assert.match(o2.backBtnLabel, /Back to start|回到开头/i)
     const serverState = await (await fetch(`${baseUrl}/api/_test/state`)).json()
     assert.equal(serverState.tailRequested, true, 'O2: server must have received tail=1 request')
@@ -777,6 +1353,7 @@ async function runBrowserTests(bin) {
     //         + M6 (44px touch buttons & breadcrumb '/')
     //         + L3 (Tablet portrait 820x1180 taller FilesDialog)
     // ------------------------------------------------------------------------
+    stage('Test C: Tablet 820 touch + #8 44px sweep')
     await setViewport(820, 1180, true)
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('[data-name="alpha-dir"]')`, 'tablet sample dir mounted')
@@ -795,12 +1372,99 @@ async function runBrowserTests(bin) {
     assert.ok(tabletMetrics.crumbW >= 44 && tabletMetrics.crumbH >= 44, `M6: root '/' crumb must be >= 44x44 on touch (got ${tabletMetrics.crumbW}x${tabletMetrics.crumbH})`)
     assert.ok(tabletMetrics.twistyW >= 44 && tabletMetrics.twistyH >= 44, `M1: twisty button must be >= 44x44 on touch (got ${tabletMetrics.twistyW}x${tabletMetrics.twistyH})`)
     assert.ok(tabletMetrics.moreW >= 44 && tabletMetrics.moreH >= 44, `M6: row ⋯ button must be >= 44x44 on touch (got ${tabletMetrics.moreW}x${tabletMetrics.moreH})`)
+    await assertAllButtons44('.files-dialog', 'tablet-820 files-dialog')
 
+    // #8: Picture dialog prev/next arrows and ALL visible buttons >= 44x44 on touch (tablet + phone)
+    await evalJson(`document.querySelector('[data-name="shot-2.png"] .files-entry').click()`)
+    await waitFor(`document.querySelector('.picture-step.is-prev') && document.querySelector('.picture-step.is-next')`, '#8 tablet picture dialog prev+next')
+    await assertAllButtons44('.picture-dialog', 'tablet-820 picture-dialog')
+    await evalJson(`document.querySelector('.picture-dialog .dlg-close').click()`)
+    await waitFor(`!document.querySelector('.picture-dialog')`, 'tablet picture closed')
+
+    stage('Test C: Phone 390 touch + #8 44px sweep + #1 85k log + #2 single-line wrap + M1/M2')
     // Phone 390x844 touch: M1 twisty expands inline, folder tap enters directly; M2 wrap default ON & MD no overflow
     await setViewport(390, 844, true)
     await evalJson(`localStorage.removeItem('corral.preview.wrap')`)
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('[data-name="alpha-dir"]')`, 'phone sample dir mounted')
+    await assertAllButtons44('.files-dialog', 'phone-390 files-dialog')
+
+    // #8: Check picture prev/next + expanded inline Retry + cut banner + binary error buttons on 390px touch!
+    await evalJson(`document.querySelector('[data-name="shot-2.png"] .files-entry').click()`)
+    await waitFor(`document.querySelector('.picture-step.is-prev') && document.querySelector('.picture-step.is-next')`, '#8 phone picture dialog prev+next')
+    await assertAllButtons44('.picture-dialog', 'phone-390 picture-dialog')
+    await evalJson(`document.querySelector('.picture-dialog .dlg-close').click()`)
+    await waitFor(`!document.querySelector('.picture-dialog')`, 'phone picture closed')
+
+    await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
+    await waitFor(`document.querySelector('.files-tree-note .link-btn')`, '#8 phone inline Retry note')
+    await assertAllButtons44('.files-dialog', 'phone-390 files-dialog with inline error note')
+    await evalJson(`document.querySelector('[data-name="forbidden-dir"] .files-twisty-btn').click()`)
+
+    await evalJson(`document.querySelector('[data-name="app.log"] .files-entry').click()`)
+    await waitFor(`document.querySelector('.text-preview-cut-act')`, '#8 phone cut banner')
+    await assertAllButtons44('.text-preview-dialog', 'phone-390 text-preview-dialog with cut banner')
+    await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, 'phone app.log closed')
+
+    await evalJson(`document.querySelector('[data-name="mystery-binary"] .files-entry').click()`)
+    await waitFor(`document.querySelector('.text-preview .picture-note[role="alert"]')`, '#8 phone binary alert')
+    await assertAllButtons44('.text-preview-dialog', 'phone-390 text-preview-dialog binary alert')
+    await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+    await waitFor(`!document.querySelector('.text-preview-dialog')`, 'phone binary closed')
+
+    // #1: 85,000-line ~1 MB log on 390px phone (wrap ON) -> virtualised DOM, < 100ms longest task!
+    const r1PhoneLog = await evalJson(`(async () => {
+      const before = window.__longTasks.length;
+      document.querySelector('[data-name="big-85k.log"] .files-entry').click();
+      const deadline = performance.now() + 8000;
+      while (performance.now() < deadline) {
+        if (document.querySelector('.text-preview-wline')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await new Promise(r => setTimeout(r, 200));
+      const dlg = document.querySelector('.text-preview-dialog');
+      const box = document.querySelector('.text-preview');
+      const domNodes = dlg.querySelectorAll('*').length;
+      const wlines = dlg.querySelectorAll('.text-preview-wline').length;
+      const tasks = window.__longTasks.slice(before);
+      // Scroll halfway down and confirm deep lines (> 10000) mount smoothly!
+      box.scrollTop = Math.floor(box.scrollHeight / 2);
+      box.dispatchEvent(new Event('scroll'));
+      await new Promise(r => setTimeout(r, 150));
+      const nums = [...dlg.querySelectorAll('.text-preview-wnum')].map(el => Number(el.textContent));
+      const maxNum = nums.reduce((m, n) => Math.max(m, Number.isFinite(n) ? n : 0), 0);
+      dlg.querySelector('.dlg-close')?.click();
+      return { domNodes, wlines, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0), maxNum };
+    })()`)
+    assert.ok(r1PhoneLog.domNodes < 3000, `#1: 85k-line log on phone must virtualise DOM (got ${r1PhoneLog.domNodes} nodes)`)
+    assert.ok(r1PhoneLog.wlines > 20 && r1PhoneLog.wlines < 500, `#1: 85k-line log must mount bounded wrapped lines (got ${r1PhoneLog.wlines})`)
+    assert.ok(r1PhoneLog.maxLongTask < 100, `#1: 85k-line log on phone max long task must be < 100ms (got ${r1PhoneLog.maxLongTask}ms)`)
+    assert.ok(r1PhoneLog.maxNum > 10000, `#1: scrolling 85k-line log must render deep lines (max line num=${r1PhoneLog.maxNum})`)
+
+    // #2 (phone wrap ON): 300 KB single-line minified JS splits into 2000-char virtual segments, < 100ms long task!
+    const r2SinglePhone = await evalJson(`(async () => {
+      const before = window.__longTasks.length;
+      document.querySelector('[data-name="minified-300kb.js"] .files-entry').click();
+      const deadline = performance.now() + 8000;
+      let lastSpans = 0, stableSince = 0;
+      while (performance.now() < deadline) {
+        const spans = document.querySelectorAll('.text-preview-wtext span[class*="hljs"]').length;
+        if (spans > 0) {
+          if (spans !== lastSpans) { lastSpans = spans; stableSince = performance.now(); }
+          else if (performance.now() - stableSince >= 300) break;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      const wlines = document.querySelectorAll('.text-preview-wline').length;
+      const spans = document.querySelectorAll('.text-preview-wtext span[class*="hljs"]').length;
+      const tasks = window.__longTasks.slice(before);
+      document.querySelector('.text-preview-dialog .dlg-close')?.click();
+      return { wlines, spans, maxLongTask: tasks.reduce((m, x) => Math.max(m, x.dur), 0) };
+    })()`)
+    assert.ok(r2SinglePhone.wlines > 0 && r2SinglePhone.wlines < 50, `#2 phone wrap: single-line 300 KB JS must mount bounded segments (got ${r2SinglePhone.wlines})`)
+    assert.ok(r2SinglePhone.spans > 50 && r2SinglePhone.spans < 5000, `#2 phone wrap: single-line 300 KB JS must highlight bounded spans (got ${r2SinglePhone.spans})`)
+    assert.ok(r2SinglePhone.maxLongTask < 100, `#2 phone wrap: max long task must be < 100ms (got ${r2SinglePhone.maxLongTask}ms)`)
 
     const m1Touch = await evalJson(`(async () => {
       // Tap twisty button -> expands inline, stays in /srv/sample
@@ -884,6 +1548,7 @@ async function runBrowserTests(bin) {
     // ------------------------------------------------------------------------
     // Test D: O6 (Phone conversation More menu -> Files) + L2 (Insert path in input)
     // ------------------------------------------------------------------------
+    stage('Test D: O6 phone conversation More->Files + L2 composer label')
     await fetch(`${baseUrl}/api/_test/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -930,6 +1595,7 @@ async function runBrowserTests(bin) {
     // Test E: Virtual scroll reveal of item #5000 (zzz-reveal-target.txt)
     //         from a conversation file path link -> mounts data-name and scrolls!
     // ------------------------------------------------------------------------
+    stage('Test E: End key virtual scroll to item #5000')
     await setViewport(1440, 900, false)
     await fetch(`${baseUrl}/api/_test/config`, {
       method: 'POST',
@@ -971,9 +1637,18 @@ async function runBrowserTests(bin) {
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN) ws.close()
     try { proc.kill('SIGKILL') } catch {}
+    await new Promise((r) => {
+      if (proc.exitCode !== null || proc.killed) {
+        setTimeout(r, 100)
+        return
+      }
+      proc.once('exit', () => setTimeout(r, 50))
+      setTimeout(r, 500)
+    })
+    srv.closeAllConnections?.()
     srv.close()
-    rmSync(distDir, { recursive: true, force: true })
-    rmSync(userDataDir, { recursive: true, force: true })
+    try { rmSync(distDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch {}
+    try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch {}
   }
 }
 

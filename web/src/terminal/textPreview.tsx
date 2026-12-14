@@ -78,7 +78,7 @@ export function langOf(path: string): string | undefined {
   return dot > 0 ? own(LANG, n.slice(dot + 1)) : undefined
 }
 
-type Read = { text: string; size: number; cut: boolean }
+type Read = { text: string; size: number; cut: boolean; tail?: boolean }
 
 export const HTML_ERR_MSG = 'corral-html-preview-error'
 
@@ -119,19 +119,13 @@ function initialPreviewWrap(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 520px)').matches
 }
 
-// Its lines' numbers, one a line; those marked in a block of their own.
-// (No line break after the block: it ends its line already — one there
-// would be a line more, every number after it one off.)
-function nums(n: number, marked: LineSpan | null): ReactNode {
-  const run = (a: number, b: number) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i).join('\n')
-  if (!marked) return run(1, n)
-  return (
-    <>
-      {marked.from > 1 && run(1, marked.from - 1) + '\n'}
-      <span className="is-marked">{run(marked.from, marked.to)}</span>
-      {marked.to < n && run(marked.to + 1, n)}
-    </>
-  )
+function countLines(text: string): number {
+  if (!text) return 0
+  let n = 1
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) n++
+  }
+  return text.charCodeAt(text.length - 1) === 10 ? n - 1 : n
 }
 
 // tail: its end (a command's output, a log: the newest), read again on asking,
@@ -162,9 +156,13 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
   const [tailState, setTailState] = useState<{ key: string; tail: boolean }>(() => ({ key: tailKey, tail }))
   const effectiveTail = tailState.key === tailKey ? tailState.tail : tail
   const setTailMode = (next: boolean) => setTailState({ key: tailKey, tail: next })
-  const at = effectiveTail ? undefined : at0
-  const isHtml = !effectiveTail && HTML_EXT.test(name0)
-  const isSvg = !effectiveTail && SVG_EXT.test(name0)
+  // Keep the displayed banner, line-number mode, and preview mode aligned with
+  // the currently rendered payload until a head<->tail switch finishes loading.
+  const shownTail = read ? Boolean(read.tail) : effectiveTail
+  const switchingTail = !!read && !error && shownTail !== effectiveTail
+  const at = shownTail ? undefined : at0
+  const isHtml = !shownTail && HTML_EXT.test(name0)
+  const isSvg = !shownTail && SVG_EXT.test(name0)
   const atFrom = at?.from
   const atTo = at?.to
   // (Another file, refresh, or lines asked for in the same view: reset immediately on
@@ -187,19 +185,22 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
     setSvgFailed(null)
   }
   const htmlFrame = useRef<HTMLIFrameElement>(null)
-  const readOf = useRef('')
+  const readFileRef = useRef('')
   useEffect(() => {
     const ctl = new AbortController()
-    // (Read again from its end, or shown again from a tab behind: what is shown stays till the newer comes — not
-    // a moment's "loading" in its place, its reading place lost with it: review 6.)
-    const of = [sid, path, again, effectiveTail].join('\0')
-    if (!effectiveTail && of !== readOf.current) setRead(null)
-    readOf.current = of
+    // Switching files clears the old content immediately; refreshing or toggling
+    // head<->tail on the same file keeps the previous content and its matching
+    // banner on screen until the new response arrives.
+    const fileKey = `${sid}\0${path}`
+    const sameFile = fileKey === readFileRef.current
+    if (!sameFile) setRead(null)
+    readFileRef.current = fileKey
     setError('')
     setErrorCode('')
     setErrorSize(undefined)
-    api<Read>('GET', `/api/sessions/${sid}/files/text?path=` + encodeURIComponent(path) + (effectiveTail ? '&tail=1' : ''), undefined, { signal: ctl.signal }).then(
-      (r) => !ctl.signal.aborted && setRead(r),
+    const reqTail = effectiveTail
+    api<Read>('GET', `/api/sessions/${sid}/files/text?path=` + encodeURIComponent(path) + (reqTail ? '&tail=1' : ''), undefined, { signal: ctl.signal }).then(
+      (r) => !ctl.signal.aborted && setRead({ ...r, tail: r.tail ?? reqTail }),
       (e) => {
         if (ctl.signal.aborted) return
         setError(readError(e))
@@ -209,17 +210,16 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
     )
     return () => ctl.abort()
   }, [sid, path, again, effectiveTail])
-  // (From its end: the bottom in sight, as it is read, and again; returning to head scrolls to top.)
+  // Returning from tail to head scrolls back to top once the head payload arrives.
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!read || !box.current) return
-    if (effectiveTail) box.current.scrollTop = box.current.scrollHeight
-    else if (!at) box.current.scrollTop = 0
-  }, [effectiveTail, read, at])
+    if (!shownTail && !at) box.current.scrollTop = 0
+  }, [shownTail, read, at])
   const name = name0
   const Frame = docked ? DockedFrame : Dialog
   // (Markdown drawn up to so long; a longer one shown as its source: drawing it would hold the page.)
-  const md = !effectiveTail && lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
+  const md = !shownTail && lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
   const canToggle = md || isHtml || isSvg
   const htmlPreview = isHtml && !source && !!read && read.text !== '' && read.size <= HTML_PREVIEW_MAX
   const htmlFrameActive = htmlPreview && !htmlErr
@@ -245,7 +245,7 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
     return () => window.removeEventListener('message', onMsg)
   }, [htmlFrameActive, htmlErrKey])
   // (Its lines' numbers, beside them: as many as it has.)
-  const lines = useMemo(() => (read ? read.text.split('\n').length - (read.text.endsWith('\n') ? 1 : 0) : 0), [read])
+  const lines = useMemo(() => (read ? countLines(read.text) : 0), [read])
   // The lines asked for that it has (a file changed since, or cut at a
   // megabyte, may have fewer); marked, and scrolled to with a few above.
   const marked = at && at.from <= lines ? { from: at.from, to: Math.min(at.to, lines) } : null
@@ -295,7 +295,7 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
             onReveal={onReveal}
             extra={
               <>
-                {effectiveTail && (
+                {shownTail && (
                   <HeadTool label={t('preview.reload')} onClick={() => setAgain((n) => n + 1)}>
                     <RotateCw size={16} />
                   </HeadTool>
@@ -319,10 +319,18 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
       />
       <div className={'text-preview term-vars ' + (bodyDark ? 'dark' : 'light') + (htmlFrameActive ? ' is-html-preview' : '')} ref={box}>
         {/* (Its end shown: what is left out is above.) */}
-        {effectiveTail && read?.cut && (
+        {shownTail && !error && read?.cut && (
           <p className="text-preview-cut">
             <span>{t('preview.cutTail', { all: formatSize(read.size) })}</span>
-            <button type="button" className="link-btn text-preview-cut-act" onClick={() => setTailMode(false)}>{t('preview.jumpStart')}</button>
+            <button
+              type="button"
+              className="link-btn text-preview-cut-act"
+              disabled={switchingTail}
+              aria-busy={switchingTail || undefined}
+              onClick={() => setTailMode(false)}
+            >
+              {switchingTail ? t('common.loading') : t('preview.jumpStart')}
+            </button>
           </p>
         )}
         {error ? (
@@ -404,19 +412,33 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
         ) : (
           <div
             className={'text-preview-code' + (wrap ? ' is-wrap' : '')}
-            style={wrap ? ({ '--num-ch': String(Math.max(1, lines)).length } as CSSProperties) : undefined}
+            style={{ '--num-ch': String(Math.max(1, lines)).length } as CSSProperties}
           >
             {/* (Lines counted from a cut-off start would not be the file's: none then.) */}
-            {/* (The lines asked for: a band behind them, their numbers marked too — the numbers' column covers the band.) */}
-            {!wrap && marked && <div className="text-preview-mark" ref={band} aria-hidden="true" style={{ '--mark-at': marked.from - 1, '--mark-n': marked.to - marked.from + 1 } as CSSProperties} />}
-            {!wrap && !(effectiveTail && read.cut) && <pre className="text-preview-nums" aria-hidden="true">{nums(lines, marked)}</pre>}
-            <PreviewCodeBody text={read.text} lang={lang} wrap={wrap} showNums={!(effectiveTail && read.cut)} marked={marked} markRef={band} />
+            <PreviewCodeBody
+              text={read.text}
+              lang={lang}
+              wrap={wrap}
+              showNums={!(shownTail && read.cut)}
+              marked={marked}
+              markRef={band}
+              scrollRef={box}
+              scrollToEnd={shownTail}
+            />
           </div>
         )}
-        {!effectiveTail && read?.cut && !htmlPreview && !htmlTooLarge && !svgTooLarge && (
+        {!shownTail && !error && read?.cut && !htmlPreview && !htmlTooLarge && !svgTooLarge && (
           <p className="text-preview-cut is-end">
             <span>{t('preview.cut', { all: formatSize(read.size) })}</span>
-            <button type="button" className="link-btn text-preview-cut-act" onClick={() => setTailMode(true)}>{t('preview.jumpEnd')}</button>
+            <button
+              type="button"
+              className="link-btn text-preview-cut-act"
+              disabled={switchingTail}
+              aria-busy={switchingTail || undefined}
+              onClick={() => setTailMode(true)}
+            >
+              {switchingTail ? t('common.loading') : t('preview.jumpEnd')}
+            </button>
           </p>
         )}
       </div>

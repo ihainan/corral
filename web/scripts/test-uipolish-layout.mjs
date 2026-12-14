@@ -4269,9 +4269,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           const rootCrumb = document.querySelector('.files-crumbs > .crumb')?.getBoundingClientRect();
           const twisty = document.querySelector('[data-name="src"] .files-twisty-btn')?.getBoundingClientRect();
           const more = document.querySelector('[data-name="src"] .files-more')?.getBoundingClientRect();
-          const toolBtns = [...document.querySelectorAll('.files-tools .icon-btn')]
-            .filter((b) => b.getBoundingClientRect().width > 0)
-            .map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; });
+          const allBtns = [...dlg.querySelectorAll('button')]
+            .filter((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return (r.width > 0 || r.height > 0) && s.display !== 'none' && s.visibility !== 'hidden';
+            })
+            .map((b) => {
+              const r = b.getBoundingClientRect();
+              return { cls: b.className, label: b.getAttribute('aria-label') || b.textContent?.trim() || '', w: Math.round(r.width), h: Math.round(r.height) };
+            });
           return {
             docOverflow,
             dlgH: Math.round(dlgRect.height),
@@ -4282,7 +4289,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             twistyH: twisty ? Math.round(twisty.height) : 0,
             moreW: more ? Math.round(more.width) : 0,
             moreH: more ? Math.round(more.height) : 0,
-            toolBtns,
+            allBtns,
           };
         })()`)
         assert.ok(dlgGeo.docOverflow <= 1, `[Files ${fc.label}] page must not overflow horizontally (${dlgGeo.docOverflow})`)
@@ -4294,8 +4301,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           assert.ok(dlgGeo.crumbW >= 44 && dlgGeo.crumbH >= 44, `[Files ${fc.label}] root '/' crumb < 44px (${dlgGeo.crumbW}x${dlgGeo.crumbH})`)
           assert.ok(dlgGeo.twistyW >= 44 && dlgGeo.twistyH >= 44, `[Files ${fc.label}] folder twisty < 44px (${dlgGeo.twistyW}x${dlgGeo.twistyH})`)
           assert.ok(dlgGeo.moreW >= 44 && dlgGeo.moreH >= 44, `[Files ${fc.label}] row more button < 44px (${dlgGeo.moreW}x${dlgGeo.moreH})`)
-          for (const tb of dlgGeo.toolBtns) {
-            assert.ok(tb.w >= 44 && tb.h >= 44, `[Files ${fc.label}] toolbar icon-btn < 44px (${tb.w}x${tb.h})`)
+          assert.ok(dlgGeo.allBtns.length > 0, `[Files ${fc.label}] expected visible buttons`)
+          for (const tb of dlgGeo.allBtns) {
+            assert.ok(tb.w >= 44 && tb.h >= 44, `[Files ${fc.label}] button "${tb.label}" (${tb.cls}) < 44px (${tb.w}x${tb.h})`)
           }
         }
 
@@ -4304,12 +4312,20 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await waitFor(`document.querySelector('.text-preview-md')`, `[Files ${fc.label}] Markdown preview mounted`)
         await new Promise((r) => setTimeout(r, 60))
         const mdGeo = await evalJson(`(() => {
+          const dlg = document.querySelector('.text-preview-dialog');
           const box = document.querySelector('.text-preview');
           const bg = getComputedStyle(box).backgroundColor;
-          const headBtns = [...document.querySelectorAll('.text-preview-dialog .dlg-head .icon-btn')]
-            .filter((b) => b.getBoundingClientRect().width > 0)
-            .map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; });
-          return { overflow: box.scrollWidth - box.clientWidth, bg, headBtns };
+          const allBtns = [...dlg.querySelectorAll('button')]
+            .filter((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return (r.width > 0 || r.height > 0) && s.display !== 'none' && s.visibility !== 'hidden';
+            })
+            .map((b) => {
+              const r = b.getBoundingClientRect();
+              return { cls: b.className, label: b.getAttribute('aria-label') || b.textContent?.trim() || '', w: Math.round(r.width), h: Math.round(r.height) };
+            });
+          return { overflow: box.scrollWidth - box.clientWidth, bg, allBtns };
         })()`)
         assert.ok(mdGeo.overflow <= 1, `[Files ${fc.label}] Markdown long URL must wrap without horizontal overflow (overflow=${mdGeo.overflow})`)
         if (fc.scheme === 'corral-dark') {
@@ -4318,8 +4334,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           assert.equal(mdGeo.bg, 'rgb(255, 255, 255)', `[Files ${fc.label}] preview body must follow light terminal dialog (got ${mdGeo.bg})`)
         }
         if (fc.touch) {
-          for (const hb of mdGeo.headBtns) {
-            assert.ok(hb.w >= 44 && hb.h >= 44, `[Files ${fc.label}] preview head icon-btn < 44px (${hb.w}x${hb.h})`)
+          assert.ok(mdGeo.allBtns.length > 0, `[Files ${fc.label}] expected visible buttons in preview`)
+          for (const hb of mdGeo.allBtns) {
+            assert.ok(hb.w >= 44 && hb.h >= 44, `[Files ${fc.label}] preview button "${hb.label}" (${hb.cls}) < 44px (${hb.w}x${hb.h})`)
           }
         }
         await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)

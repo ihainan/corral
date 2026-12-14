@@ -117,7 +117,7 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     'MD_DRAWN_MAX',
     'WRAP_KEY',
     'initialPreviewWrap',
-    'nums',
+    'countLines',
     'TextPreview',
     'DockedFrame',
   ]

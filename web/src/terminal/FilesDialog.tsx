@@ -52,9 +52,14 @@ export type FlatRow =
 const HIDDEN_KEY = 'corral.files.hidden'
 const FILTER_DEBOUNCE_MS = 150
 const VIRTUAL_OVERSCAN = 8
-const NOTE_ROW_H = 36
+const NOTE_ROW_H_FINE = 36
+const NOTE_ROW_H_COARSE = 44
 
 const join = (dir: string, name: string) => (dir === '/' ? '/' + name : dir + '/' + name)
+
+export function isCurrentDirReady(path: string | null, loading: boolean, error = ''): boolean {
+  return path !== null && !loading && !error
+}
 
 export function canUploadInFilesDialog(path: string | null, loading: boolean, error = ''): boolean {
   return path !== null && !loading && !error
@@ -162,6 +167,7 @@ function FilesPanel({
   const [listingN, setListingN] = useState(0) // (the navigation it is the answer of: see the mark's effect)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [retryingFromError, setRetryingFromError] = useState(false)
   const [hidden, setHidden] = useState(() => local.get(HIDDEN_KEY) === '1')
   // Narrowing the folder shown to the names with these letters (this folder
   // only, as listed: a cut-short listing says so); cleared on leaving it.
@@ -216,6 +222,10 @@ function FilesPanel({
   const alive = useRef(true)
   const pathRef = useRef(path)
   pathRef.current = path
+  const loadingRef = useRef(loading)
+  loadingRef.current = loading
+  const errorRef = useRef(error)
+  errorRef.current = error
   const uploadsRef = useRef<Upload[]>([])
   uploadsRef.current = uploads
   const uploadingChangeRef = useRef(onUploadingChange)
@@ -244,6 +254,9 @@ function FilesPanel({
   const [listSize, setListSize] = useState<{ w: number; h: number }>({ w: 0, h: 600 })
   const [activeKey, setActiveKey] = useState<string | null>(null)
   const pendingFocusKey = useRef<string | null>(null)
+  const parkedFocusKeyRef = useRef<string | null>(null)
+  const listHadFocusRef = useRef(false)
+  const focusListOnLoadRef = useRef(false)
   const typeAhead = useRef<{ buf: string; at: number }>({ buf: '', at: 0 })
 
   useEffect(() => {
@@ -264,8 +277,12 @@ function FilesPanel({
   }, [])
 
   // load lists a folder ('' is the home folder).
-  const load = async (p: string, fallbackHome = false, n = ++seq.current) => {
+  const load = async (p: string, fallbackHome = false, n = ++seq.current, fromErrorRetry = false) => {
     want.current = p ? cleanPath(p) : null
+    if (listRef.current && listRef.current.contains(document.activeElement)) {
+      focusListOnLoadRef.current = true
+    }
+    setRetryingFromError(fromErrorRetry || !!errorRef.current)
     setLoading(true)
     setError('')
     setRowMenu(null)
@@ -273,6 +290,7 @@ function FilesPanel({
       const l = await api<FileListing>('GET', base + '?path=' + encodeURIComponent(p), undefined, { timeoutMs: 30000 })
       if (n !== seq.current) return
       want.current = l.path
+      setRetryingFromError(false)
       setListing(l)
       setListingN(n)
       if (l.path !== listedPath.current) {
@@ -282,6 +300,7 @@ function FilesPanel({
         openedRef.current = {}
         kidSeq.current = {}
         setActiveKey(null)
+        parkedFocusKeyRef.current = null
         setScrollTop(0)
       } else {
         prune(l.path, l)
@@ -295,6 +314,7 @@ function FilesPanel({
       if (n !== seq.current) return
       if (fallbackHome && e instanceof ApiError && (e.code === 'file_not_found' || e.code === 'not_a_folder' || e.code === 'permission_denied')) return load('', false, n)
       failedAt.current = p
+      setRetryingFromError(false)
       const target = p ? cleanPath(p) : t('files.home')
       setError(t('files.openFailed', { path: target, reason: errorText(e) }))
     } finally {
@@ -309,10 +329,11 @@ function FilesPanel({
       }
     }
   }
-  const reload = () => path !== null && load(path)
+  const reload = () => isCurrentDirReady(path, loading, error) && load(path!)
   const backToPrevious = () => {
     failedAt.current = null
     want.current = path
+    setRetryingFromError(false)
     setError('')
   }
 
@@ -503,14 +524,15 @@ function FilesPanel({
   }, [listing !== null, !!error])
 
   const entryRowH = coarse ? 56 : listSize.w > 0 && listSize.w <= 520 ? 52 : 44
+  const noteRowH = coarse ? NOTE_ROW_H_COARSE : NOTE_ROW_H_FINE
   const { offsets, totalHeight } = useMemo(() => {
     const arr = new Array<number>(flatRows.length + 1)
     arr[0] = 0
     for (let i = 0; i < flatRows.length; i++) {
-      arr[i + 1] = arr[i] + (flatRows[i].kind === 'entry' ? entryRowH : NOTE_ROW_H)
+      arr[i + 1] = arr[i] + (flatRows[i].kind === 'entry' ? entryRowH : noteRowH)
     }
     return { offsets: arr, totalHeight: arr[flatRows.length] }
-  }, [flatRows, entryRowH])
+  }, [flatRows, entryRowH, noteRowH])
 
   // Reset scrollTop when filter narrows list shorter than current scrollTop.
   useEffect(() => {
@@ -531,6 +553,8 @@ function FilesPanel({
   const bottomPad = Math.max(0, totalHeight - (offsets[endIdx] ?? totalHeight))
 
   // Active row index for roving tabindex (entire list = 1 Tab stop).
+  // Always ensure a mounted/visible row holds tabIndex=0 even when the active row
+  // is scrolled outside the virtual window, so Tab never skips the tree.
   const firstEntryIdx = useMemo(() => flatRows.findIndex((r) => r.kind === 'entry'), [flatRows])
   const activeIdx = useMemo(() => {
     if (activeKey) {
@@ -539,6 +563,19 @@ function FilesPanel({
     }
     return firstEntryIdx
   }, [flatRows, activeKey, firstEntryIdx])
+
+  const tabStopIdx = useMemo(() => {
+    if (activeIdx >= startIdx && activeIdx < endIdx && flatRows[activeIdx]?.kind === 'entry') {
+      return activeIdx
+    }
+    for (let i = Math.max(startIdx, rawStart); i < endIdx; i++) {
+      if (flatRows[i]?.kind === 'entry') return i
+    }
+    for (let i = startIdx; i < endIdx; i++) {
+      if (flatRows[i]?.kind === 'entry') return i
+    }
+    return -1
+  }, [activeIdx, startIdx, endIdx, rawStart, flatRows])
 
   const scrollRowIntoView = useCallback(
     (idx: number, block: 'nearest' | 'center' = 'nearest') => {
@@ -580,16 +617,64 @@ function FilesPanel({
     [flatRows, scrollRowIntoView],
   )
 
-  // Complete deferred focus once virtual slice mounts the newly active row.
+  // Complete deferred focus once virtual slice mounts the newly active row,
+  // and rescue focus if the currently focused row unmounts due to scrolling,
+  // collapsing a folder, or entering a new directory (never let focus fall to body,
+  // and never steal focus if the user moved it to another control).
   useLayoutEffect(() => {
     const key = pendingFocusKey.current
-    if (!key) return
-    const btn = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(key)}"] .files-entry`)
-    if (btn) {
-      pendingFocusKey.current = null
-      btn.focus({ preventScroll: true })
+    if (key) {
+      const btn = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(key)}"] .files-entry`)
+      if (btn) {
+        pendingFocusKey.current = null
+        btn.focus({ preventScroll: true })
+        return
+      }
     }
-  }, [startIdx, endIdx, activeKey])
+    const overlayBusy = !!rowMenu || !!dialog || !!question || !!viewing || !!reading || editing !== null
+    if (overlayBusy || error || retryingFromError) return
+    const activeEl = document.activeElement
+    const parked = parkedFocusKeyRef.current
+    if (parked && activeEl === listRef.current) {
+      const btn = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(parked)}"] .files-entry`)
+      if (btn) {
+        parkedFocusKeyRef.current = null
+        btn.focus({ preventScroll: true })
+        return
+      }
+    }
+    const droppedToBody = !activeEl || activeEl === document.body
+    if (focusListOnLoadRef.current && !loading && listing !== null) {
+      focusListOnLoadRef.current = false
+      if (droppedToBody || listRef.current?.contains(activeEl)) {
+        if (firstEntryIdx >= 0) {
+          const targetRow = flatRows[firstEntryIdx]
+          if (targetRow && targetRow.kind === 'entry') {
+            setActiveKey(targetRow.key)
+            const btn = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(targetRow.key)}"] .files-entry`)
+            if (btn) {
+              btn.focus({ preventScroll: true })
+              return
+            }
+          }
+        }
+        listRef.current?.focus({ preventScroll: true })
+      }
+      return
+    }
+    if (listHadFocusRef.current && droppedToBody && listRef.current) {
+      if (tabStopIdx >= 0 && flatRows[tabStopIdx]?.kind === 'entry') {
+        const fallbackKey = flatRows[tabStopIdx].key
+        setActiveKey(fallbackKey)
+        const btn = listRef.current.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(fallbackKey)}"] .files-entry`)
+        if (btn) {
+          btn.focus({ preventScroll: true })
+          return
+        }
+      }
+      listRef.current.focus({ preventScroll: true })
+    }
+  }, [startIdx, endIdx, activeKey, tabStopIdx, listingN, loading, listing, error, retryingFromError, firstEntryIdx, flatRows, rowMenu, dialog, question, viewing, reading, editing])
 
   // (A deep path: its end — where one is, and the pencil to edit it — in sight.)
   useLayoutEffect(() => {
@@ -627,6 +712,7 @@ function FilesPanel({
   const saveHostFile = useDownload()
   const download = (dir: string, e: FileEntry) => saveHostFile(sessionId, join(dir, e.name))
 
+  const dirReady = isCurrentDirReady(path, loading, error)
   const canUpload = canUploadInFilesDialog(path, loading, error)
   // Uploads wait in one queue and go one after another, each into the folder
   // shown when it was chosen; only one question is asked at a time.
@@ -634,8 +720,9 @@ function FilesPanel({
   const queue = useRef<Job[]>([])
   const working = useRef(false)
   const upload = (files: File[]) => {
-    if (!canUpload || path === null || files.length === 0) return
-    const jobs = files.map((file) => ({ key: ++uploadKey.current, file, dir: path, abort: new AbortController() }))
+    const dir = pathRef.current
+    if (!isCurrentDirReady(dir, loadingRef.current, errorRef.current) || dir === null || files.length === 0) return
+    const jobs = files.map((file) => ({ key: ++uploadKey.current, file, dir, abort: new AbortController() }))
     queue.current.push(...jobs)
     setUploads((u) => [...u, ...jobs.map((j) => ({ key: j.key, name: j.file.name, progress: 0, abort: j.abort }))])
     if (!working.current) void work()
@@ -699,8 +786,8 @@ function FilesPanel({
     showDialog((close) => <NameDialog title={title} initial={initial} action={action} onSubmit={submit} onClose={close} />)
 
   const mkdir = () => {
-    if (path === null || error) return
-    const dir = path
+    const dir = pathRef.current
+    if (!isCurrentDirReady(dir, loadingRef.current, errorRef.current) || dir === null) return
     nameDialog(t('files.newFolder'), '', t('files.create'), async (name) => {
       await api('POST', base + '/mkdir', { dir, name })
       refresh(dir)
@@ -708,6 +795,7 @@ function FilesPanel({
   }
   // (dir: the folder it is in — the one listed, or one opened under it.)
   const rename = (dir: string, e: FileEntry) => {
+    if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)) return
     nameDialog(t('files.rename'), e.name, t('files.rename'), async (name) => {
       await api('POST', base + '/rename', { path: join(dir, e.name), name })
       closeKids(join(dir, e.name))
@@ -715,6 +803,7 @@ function FilesPanel({
     })
   }
   const remove = (dir: string, e: FileEntry) => {
+    if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)) return
     showDialog((close) =>
       <Confirm
         title={t('files.deleteTitle')}
@@ -735,27 +824,30 @@ function FilesPanel({
   const insertLabel = t(insertTarget === 'composer' ? 'files.insertPathComposer' : 'files.insertPath')
   const items = (dir: string, e: FileEntry): MenuItem[] => {
     const full = join(dir, e.name)
+    const ready = isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)
     return [
-      e.type === 'file' && previewable(e.name) ? { label: t(IMAGE_EXT.test(e.name) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(e.name) ? <ImageIcon size={16} /> : <Eye size={16} />, onSelect: () => look(dir, e) } : null,
+      e.type === 'file' && previewable(e.name) ? { label: t(IMAGE_EXT.test(e.name) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(e.name) ? <ImageIcon size={16} /> : <Eye size={16} />, disabled: !ready, onSelect: () => look(dir, e) } : null,
       e.type === 'dir'
-        ? { label: t('files.open'), icon: <Folder size={16} />, onSelect: () => void load(full) }
+        ? { label: t('files.open'), icon: <Folder size={16} />, disabled: !ready, onSelect: () => void load(full) }
         : e.type === 'file'
-          ? { label: t('files.download'), icon: <Download size={16} />, onSelect: () => download(dir, e) }
+          ? { label: t('files.download'), icon: <Download size={16} />, disabled: !ready, onSelect: () => download(dir, e) }
           : null,
-      { label: insertLabel, icon: <SquareTerminal size={16} />, onSelect: () => leave(() => onInsert(full)) },
+      { label: insertLabel, icon: <SquareTerminal size={16} />, disabled: !ready, onSelect: () => leave(() => onInsert(full)) },
       {
         label: t('files.copyPath'),
         icon: <Copy size={16} />,
+        disabled: !ready,
         onSelect: async () => {
           if (await copyText(full)) toast(t('common.copied'))
         },
       },
-      { label: t('files.rename'), icon: <Pencil size={16} />, separator: true, onSelect: () => rename(dir, e) },
-      { label: t('common.delete'), icon: <Trash2 size={16} />, danger: true, onSelect: () => remove(dir, e) },
+      { label: t('files.rename'), icon: <Pencil size={16} />, separator: true, disabled: !ready, onSelect: () => rename(dir, e) },
+      { label: t('common.delete'), icon: <Trash2 size={16} />, danger: true, disabled: !ready, onSelect: () => remove(dir, e) },
     ].filter(Boolean) as MenuItem[]
   }
 
   const openRowMenu = (dir: string, entry: FileEntry, anchorEl: HTMLElement, triggerEl: HTMLElement) => {
+    if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)) return
     const full = join(dir, entry.name)
     if (rowMenu && join(rowMenu.dir, rowMenu.entry.name) === full && rowMenu.trigger === triggerEl) {
       setRowMenu(null)
@@ -781,8 +873,18 @@ function FilesPanel({
 
   // Keyboard navigation on the virtualised file tree (L1).
   const onListKeyDown = (ev: ReactKeyboardEvent<HTMLUListElement>) => {
-    if (flatRows.length === 0 || activeIdx < 0) return
-    const cur = flatRows[activeIdx]
+    // Only handle keyboard navigation for the tree container or row entry buttons;
+    // never intercept Enter/Space/letters aimed at inline note buttons (Retry, Show hidden),
+    // twisty buttons, row action buttons, or inputs.
+    const target = ev.target as HTMLElement | null
+    if (target && target !== ev.currentTarget && !target.closest('.files-entry')) return
+    parkedFocusKeyRef.current = null
+    const targetRowKey = target?.closest<HTMLElement>('.files-row')?.getAttribute('data-row-key')
+    const curIdx = targetRowKey
+      ? flatRows.findIndex((r) => r.kind === 'entry' && r.key === targetRowKey)
+      : activeIdx
+    if (flatRows.length === 0 || curIdx < 0) return
+    const cur = flatRows[curIdx]
     if (!cur || cur.kind !== 'entry') return
 
     const nextEntryFrom = (from: number, dir: 1 | -1): number => {
@@ -794,13 +896,13 @@ function FilesPanel({
 
     if (ev.key === 'ArrowDown') {
       ev.preventDefault()
-      const next = nextEntryFrom(activeIdx, 1)
+      const next = nextEntryFrom(curIdx, 1)
       if (next >= 0) focusRow(next)
       return
     }
     if (ev.key === 'ArrowUp') {
       ev.preventDefault()
-      const prev = nextEntryFrom(activeIdx, -1)
+      const prev = nextEntryFrom(curIdx, -1)
       if (prev >= 0) focusRow(prev)
       return
     }
@@ -823,15 +925,15 @@ function FilesPanel({
       ev.preventDefault()
       const step = Math.max(1, Math.floor(viewH / entryRowH))
       const dir = ev.key === 'PageDown' ? 1 : -1
-      let target = activeIdx
+      let targetIdx = curIdx
       let moved = 0
-      for (let i = activeIdx + dir; i >= 0 && i < flatRows.length && moved < step; i += dir) {
+      for (let i = curIdx + dir; i >= 0 && i < flatRows.length && moved < step; i += dir) {
         if (flatRows[i].kind === 'entry') {
-          target = i
+          targetIdx = i
           moved++
         }
       }
-      if (target !== activeIdx) focusRow(target)
+      if (targetIdx !== curIdx) focusRow(targetIdx)
       return
     }
     if (ev.key === 'ArrowRight') {
@@ -840,7 +942,7 @@ function FilesPanel({
         if (!opened[cur.key]) {
           toggleKid(cur.key)
         } else {
-          const child = nextEntryFrom(activeIdx, 1)
+          const child = nextEntryFrom(curIdx, 1)
           if (child >= 0 && flatRows[child].kind === 'entry' && flatRows[child].depth > cur.depth) focusRow(child)
         }
       }
@@ -859,6 +961,7 @@ function FilesPanel({
     if (ev.key === 'Enter') {
       ev.preventDefault()
       if (cur.entry.type === 'dir') {
+        focusListOnLoadRef.current = true
         void load(cur.key)
       } else if (cur.entry.type === 'file' && previewable(cur.entry.name)) {
         look(cur.dir, cur.entry)
@@ -885,7 +988,7 @@ function FilesPanel({
       const prefix = now - prev.at < 600 && !sameRepeat ? prev.buf + ch : ch
       typeAhead.current = { buf: prefix, at: now }
       const n = flatRows.length
-      const startFrom = prefix.length === 1 ? activeIdx + 1 : activeIdx
+      const startFrom = prefix.length === 1 ? curIdx + 1 : curIdx
       const findMatch = (needlePrefix: string, start: number) => {
         for (let offset = 0; offset < n; offset++) {
           const i = (start + offset) % n
@@ -897,7 +1000,7 @@ function FilesPanel({
       let match = findMatch(prefix, startFrom)
       if (match < 0 && prefix.length > 1) {
         typeAhead.current = { buf: ch, at: now }
-        match = findMatch(ch, activeIdx + 1)
+        match = findMatch(ch, curIdx + 1)
       }
       if (match >= 0) {
         ev.preventDefault()
@@ -1007,6 +1110,7 @@ function FilesPanel({
     const e = row.entry
     const kid = e.type === 'dir' ? opened[row.key] : undefined
     const isActive = idx === activeIdx
+    const isTabStop = idx === tabStopIdx
     const menuOpenHere = !!rowMenu && join(rowMenu.dir, rowMenu.entry.name) === row.key
     return (
       <li
@@ -1027,8 +1131,11 @@ function FilesPanel({
           where={row.depth > 0 ? rel(row.dir) : undefined}
           expanded={e.type === 'dir' ? !!kid : undefined}
           coarse={coarse}
-          tabIndex={isActive ? 0 : -1}
-          onFocus={() => setActiveKey(row.key)}
+          tabIndex={isTabStop ? 0 : -1}
+          onFocus={() => {
+            parkedFocusKeyRef.current = null
+            setActiveKey(row.key)
+          }}
           onToggleExpand={() => toggleKid(row.key)}
           onEnter={() => void load(row.key)}
           onLook={e.type === 'file' && previewable(e.name) ? () => look(row.dir, e) : undefined}
@@ -1039,6 +1146,7 @@ function FilesPanel({
           type="button"
           className="icon-btn files-more"
           tabIndex={-1}
+          disabled={!dirReady}
           aria-expanded={menuOpenHere}
           aria-haspopup="menu"
           aria-label={t('files.actionsFor', { name: row.depth > 0 ? rel(row.key) : e.name })}
@@ -1108,7 +1216,7 @@ function FilesPanel({
       )}
 
       <div className="files-tools">
-        <button className="icon-btn" onClick={() => path !== null && void load(parent(path))} disabled={path === null || path === '/'} aria-label={t('files.up')} title={t('files.up')}>
+        <button className="icon-btn" onClick={() => path !== null && void load(parent(path))} disabled={path === null || path === '/' || loading} aria-label={t('files.up')} title={t('files.up')}>
           <ArrowUp size={18} />
         </button>
         <button className="icon-btn" onClick={() => void load('')} aria-label={t('files.home')} title={t('files.home')}>
@@ -1125,7 +1233,7 @@ function FilesPanel({
         >
           <LocateFixed size={18} />
         </button>
-        <button className="icon-btn files-tool-extra" onClick={reload} disabled={path === null} aria-label={t('files.refresh')} title={t('files.refresh')}>
+        <button className="icon-btn files-tool-extra" onClick={reload} disabled={!dirReady} aria-label={t('files.refresh')} title={t('files.refresh')}>
           <RotateCw size={18} />
         </button>
         <div className="spacer" />
@@ -1133,16 +1241,16 @@ function FilesPanel({
         <button className="icon-btn files-tool-extra" aria-pressed={hidden} onClick={toggleHidden} aria-label={t('files.showHidden')} title={t('files.showHidden')}>
           <Eye size={18} />
         </button>
-        <button className="icon-btn files-tool-extra" onClick={mkdir} disabled={path === null || !!error} aria-label={t('files.newFolder')} title={t('files.newFolder')}>
+        <button className="icon-btn files-tool-extra" onClick={mkdir} disabled={!dirReady} aria-label={t('files.newFolder')} title={t('files.newFolder')}>
           <FolderPlus size={18} />
         </button>
         <Menu
           label={t('common.more')}
           items={() => [
             { label: t('files.cwd'), icon: <LocateFixed size={16} />, onSelect: () => void goTerminalFolder(false) },
-            { label: t('files.refresh'), icon: <RotateCw size={16} />, disabled: path === null, onSelect: reload },
+            { label: t('files.refresh'), icon: <RotateCw size={16} />, disabled: !dirReady, onSelect: reload },
             { label: t('files.showHidden'), icon: hidden ? <Check size={16} /> : <span className="menu-icon-space" />, checked: hidden, onSelect: toggleHidden },
-            { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: path === null || !!error, onSelect: mkdir },
+            { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: !dirReady, onSelect: mkdir },
           ]}
           button={(open, toggle) => (
             <button className="icon-btn files-tools-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')} title={t('common.more')}>
@@ -1156,7 +1264,7 @@ function FilesPanel({
         </button>
       </div>
 
-      {filterable && !error && (
+      {filterable && !error && !(retryingFromError && loading) && (
         <div className="files-filter">
           <label className="files-filter-box">
             <Search size={15} aria-hidden="true" />
@@ -1205,7 +1313,7 @@ function FilesPanel({
         {error ? (
           <LoadError
             text={error}
-            onRetry={() => void load(failedAt.current ?? path ?? '')}
+            onRetry={() => void load(failedAt.current ?? path ?? '', false, ++seq.current, true)}
             extra={
               listing !== null && path !== null ? (
                 <button type="button" className="btn btn-sm" onClick={backToPrevious}>
@@ -1214,17 +1322,55 @@ function FilesPanel({
               ) : undefined
             }
           />
-        ) : listing === null ? (
+        ) : listing === null || (retryingFromError && loading) ? (
           <p className="hint files-note">{t('common.loading')}</p>
         ) : (
           <>
             <ul
               role="tree"
               aria-label={t('files.title')}
+              tabIndex={flatRows.length === 0 ? 0 : -1}
               className={'files-list' + (loading ? ' loading' : '')}
               style={{ '--files-row-h': `${entryRowH}px` } as CSSProperties}
               ref={listRef}
-              onScroll={(ev) => setScrollTop(ev.currentTarget.scrollTop)}
+              onFocus={() => {
+                listHadFocusRef.current = true
+              }}
+              onBlur={(ev) => {
+                const next = ev.relatedTarget
+                if (
+                  next instanceof Node &&
+                  next !== document.body &&
+                  next !== document.documentElement &&
+                  !ev.currentTarget.contains(next)
+                ) {
+                  listHadFocusRef.current = false
+                  parkedFocusKeyRef.current = null
+                }
+              }}
+              onScroll={(ev) => {
+                const el = ev.currentTarget
+                const nextTop = el.scrollTop
+                const activeEl = document.activeElement
+                if (activeEl instanceof HTMLElement && el.contains(activeEl)) {
+                  listHadFocusRef.current = true
+                  if (activeEl !== el) {
+                    const nextRawStart = rowAtOffset(offsets, nextTop)
+                    const nextRawEnd = rowAtOffset(offsets, nextTop + (el.clientHeight || viewH)) + 1
+                    const nextStart = Math.max(0, nextRawStart - VIRTUAL_OVERSCAN)
+                    const nextEnd = Math.min(flatRows.length, nextRawEnd + VIRTUAL_OVERSCAN)
+                    const focusedKey = activeEl.closest<HTMLElement>('.files-row')?.getAttribute('data-row-key')
+                    const focusedIdx = focusedKey ? flatRows.findIndex((r) => r.key === focusedKey) : -1
+                    if (focusedIdx < 0 || focusedIdx < nextStart || focusedIdx >= nextEnd) {
+                      if (focusedKey) parkedFocusKeyRef.current = focusedKey
+                      // Park focus on the list container synchronously before React unmounts
+                      // the scrolled-out row so focus never falls back to document.body.
+                      el.focus({ preventScroll: true })
+                    }
+                  }
+                }
+                setScrollTop(nextTop)
+              }}
               onKeyDown={onListKeyDown}
             >
               {topPad > 0 && <li aria-hidden="true" role="presentation" className="files-vspacer" style={{ height: topPad }} />}
