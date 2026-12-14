@@ -6,7 +6,8 @@ import { api, authGen, choiceOf, errorText, isActiveSessionState, probeBootstrap
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
-import { sessionWhich } from '../terminal/sessionName'
+import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/sessionName'
+import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
@@ -782,10 +783,12 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
         const waiting = info?.hasAgents ? info.waiting : ag && !ag.lost ? ag.waiting : 0
         const done = info?.hasAgents ? info.done : ag && !ag.lost ? ag.done : 0
         const working = info?.hasAgents ? info.working : ag && !ag.lost ? ag.working : 0
+        const mux = sessionMuxKind(s)
         const hostShort = s.meta?.t === 'tmux' ? s.meta.host_short : undefined
         const extraTitle = usefulSessionTitle(s.title, { which: which(s), hostName: s.host_name, hostShort })
         const agents = [waiting && (waiting === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waiting })), working && t('herdr.working', { n: working }), !waiting && done && t('herdr.done', { n: done })].filter(Boolean).join(' · ')
-        const tip = [s.host_name, s.host_name && which(s), extraTitle, info?.statusText, agents].filter(Boolean).join(' · ')
+        const tipBase = s.host_name ? (mux ? sessionOptionLabel(s) : `${s.host_name} · ${which(s)}`) : ''
+        const tip = [tipBase, extraTitle, info?.statusText, agents].filter(Boolean).join(' · ')
         const j = movable.indexOf(s.id)
         const dx = j < 0 ? 0 : offset(j)
         return (
@@ -829,6 +832,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
           >
             {/* (A connection's trouble before agents at work: it is the one to see to.) */}
             {!quiet && <span className={'term-tab-dot ' + info.status} aria-hidden="true" />}
+            {mux && <MuxIcon kind={mux} size={13} className="term-tab-mux-ic" />}
             <span className="term-tab-name">{name}</span>
             {/* (The terminal's own title — a path, a prompt — is in the tab's tooltip and the
                 switcher, not on the tab: "host · which" is what tells tabs apart, 11-05.) */}
