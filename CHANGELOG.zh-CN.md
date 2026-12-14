@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:97dc99609dfc -->
+<!-- i18n-source: CHANGELOG.md sha256:5d752eae4cf5 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -64,6 +64,7 @@
 
 ### 修复
 
+- 运行状态条的计时前不再多出一个孤立的「·」。
 - 修复主机页**正在运行**列表及打开主机时的运行中会话选择器在多个会话共享相同 `created_at` 时间戳（例如重启后同时恢复的会话）或多次刷新时随机重排并持续播放 FLIP 滑动动画的问题：`term.Manager.List`、`term.Manager.SharedWith`、`term.Manager.Running` 与 `term.Manager.trimEnded` 现以会话 ID 作为确定性次级排序键（`sort.SliceStable`），同时全仓为前端主机页运行中列表（`Hosts`）、终端会话切换/滑动（`Terminal`）、智能体列表（`listAgents`）、展开的空闲子项、后台命令与子智能体列表、继续会话搜索、录屏筛选项、端口转发列表、模型/文件/目录选择器、管理后台拒绝原因标签、评审批注及内部缓存淘汰排序统一补齐确定性次级键。
 - Claude Code 空闲时自动压缩上下文（以及手动 `/compact`）在 `herdr` 与 `tmux` 会话中不再误发「已完成」通知：压缩识别现兼容新版 Claude Code 的记账记录与压缩后附带的上下文附件（并在 `tmux` 路径中当压缩新增内容超过 64 KiB 时自动扩读至 512 KiB 以定位上一轮基线），同时真实回复、用户消息、排队命令、子任务回报以及压缩失败仍照常发送通知。
 - 当当前对话框上方的聊天记录中出现编号列表（例如带 `❯ 1. …` 或 `› 1. …` 回显的用户消息）、含光标符号的模型回复、对话框提示语（如 `Do you want to proceed?`、`Esc to cancel`、`Type something else`）或残留的已回答对话框时，回答提问或审批卡片不再被误拒为看不清选项；Claude Code、Codex、Devin、OpenCode 与 Antigravity 的 Go 后端及前端终端解析器现均仅解析底部当前活动对话框的选项、光标与主体内容，并在缺少可靠对话框边界时保持安全拒绝。

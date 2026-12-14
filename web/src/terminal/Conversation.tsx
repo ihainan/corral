@@ -3872,7 +3872,6 @@ function RunningStatusBar({
           </span>
         )}
         <span className="convo-runbar-meta">
-          <span className="convo-runbar-dotsep" aria-hidden="true">·</span>
           <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
             {elapsedText}
           </span>

@@ -238,7 +238,6 @@ window.__renderAlma2 = function(theme, lang, width) {
                   '</span>' +
                 '</button>' +
                 '<span class="convo-runbar-meta">' +
-                  '<span class="convo-runbar-dotsep">·</span>' +
                   '<span class="convo-runbar-time">0:42</span>' +
                   '<span class="convo-runbar-dotsep">·</span>' +
                   '<button type="button" class="convo-runbar-stop">' + stopLabel + '</button>' +
