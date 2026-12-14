@@ -317,3 +317,17 @@ export function resolveRunningBarTokensText(
     ? formatTokens(turnTokens)
     : ''
 }
+
+// When RunningStatusBar is visible above the composer, omit the redundant
+// header "Working · duration" status so status and elapsed time are not
+// shown twice. Non-working statuses (blocked, done, failed, bg, idle),
+// read-failing notices, stop feedback notes, and working states when the
+// running bar is hidden (e.g. terminal view or approval card) stay visible.
+export function shouldSuppressHeaderWorkingStatus(opts: {
+  runbarShown: boolean
+  barPrimary?: string
+  failing: boolean
+  hasStopNote: boolean
+}): boolean {
+  return opts.runbarShown && !opts.failing && !opts.hasStopNote && opts.barPrimary === 'working'
+}

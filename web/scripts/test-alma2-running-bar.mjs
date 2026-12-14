@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, isPureLiveWorkItem, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressInlineLiveWork } from '../src/terminal/runningStatusBar.ts'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, isPureLiveWorkItem, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressHeaderWorkingStatus, shouldSuppressInlineLiveWork } from '../src/terminal/runningStatusBar.ts'
 
 const toolName = (n) => n
 const partTime = (p) => p.ts
@@ -307,6 +307,36 @@ assert.equal(resolveRunningBarTokensText(-10, (n) => `${n} tokens`), '')
 assert.equal(resolveRunningBarTokensText(Number.NaN, (n) => `${n} tokens`), '')
 assert.equal(resolveRunningBarTokensText(2800, () => '2.8K tokens'), '2.8K tokens')
 
+// 6b. Round 3: suppress header working status + duration when RunningStatusBar is visible;
+//     keep it when runbar is hidden, when failing/stopping, or for any non-working status.
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: false, hasStopNote: false }),
+  true,
+  'header must suppress working status + duration when RunningStatusBar is visible',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: false, barPrimary: 'working', failing: false, hasStopNote: false }),
+  false,
+  'header must keep working status + duration when RunningStatusBar is hidden',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: true, hasStopNote: false }),
+  false,
+  'header must keep read-failing paused status even when runbar is visible',
+)
+assert.equal(
+  shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: 'working', failing: false, hasStopNote: true }),
+  false,
+  'header must keep stop feedback note even when runbar is visible',
+)
+for (const primary of ['blocked', 'done', 'failed', 'bg', 'stale', 'idle', undefined]) {
+  assert.equal(
+    shouldSuppressHeaderWorkingStatus({ runbarShown: true, barPrimary: primary, failing: false, hasStopNote: false }),
+    false,
+    `header must keep non-working status (${String(primary)})`,
+  )
+}
+
 // 7. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
 const convoSrc = fs.readFileSync(path.join(root, 'src/terminal/Conversation.tsx'), 'utf8')
 assert.match(convoSrc, /addEventListener\('visibilitychange', sync\)/, 'useTick must re-sync on visibilitychange')
@@ -314,6 +344,11 @@ assert.match(convoSrc, /addEventListener\('pageshow', sync\)/, 'useTick must re-
 assert.match(convoSrc, /resolveActiveTurnStart\(\{/, 'Conversation.tsx must use resolveActiveTurnStart so top header and bottom running bar share one turn start')
 assert.match(convoSrc, /const showRunbar = shouldShowRunningBar\(\{/, 'Conversation.tsx must share one showRunbar source of truth')
 assert.match(convoSrc, /shouldSuppressInlineLiveWork\(it, showRunbar\)/, 'Conversation.tsx must suppress duplicate inline live indicator when RunningStatusBar is visible')
+assert.match(
+  convoSrc,
+  /shouldSuppressHeaderWorkingStatus\(\{\s*runbarShown:\s*showRunbar,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
+  'Conversation.tsx header must return null for working status when RunningStatusBar is visible without leaving an empty element',
+)
 assert.match(convoSrc, /runbarShown: showRunbar/, 'TurnLive context must propagate runbarShown so LiveFigures omits duplicated tokens')
 assert.match(convoSrc, /live && turn\.out && !turn\.runbarShown/, 'LiveFigures must omit turn tokens when RunningStatusBar displays them')
 assert.match(convoSrc, /\{showRunbar && \(\s*<RunningStatusBar[\s\S]*?turnTokens=\{convo\.meta\?\.turn_out\}[\s\S]*?<ComposerSlotOf\.Provider/, 'RunningStatusBar must render directly above composer slot with turnTokens')

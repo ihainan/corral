@@ -79,7 +79,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressInlineLiveWork } from './runningStatusBar'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressHeaderWorkingStatus, shouldSuppressInlineLiveWork } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -2833,6 +2833,16 @@ export function ConversationView({
           )}
           {inWb && runsAt(true)}
           {(() => {
+            if (
+              shouldSuppressHeaderWorkingStatus({
+                runbarShown: showRunbar,
+                barPrimary: barDisplay?.primary,
+                failing: convo.failing,
+                hasStopNote: !!stop,
+              })
+            ) {
+              return null
+            }
             const barTone =
               answered && waits
                 ? 'answered'
