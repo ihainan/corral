@@ -52,6 +52,10 @@ const (
 	saidAgyTail   = 256 << 10 // (its log carries tool results whole: a turn's end further back)
 )
 
+// tmuxTailReadWait is the per-attempt SSH timeout when claudeTmuxTurnOutcomeForPane
+// reads the 64 KiB tail and (if needed) widens to 512 KiB (overridable in tests).
+var tmuxTailReadWait = bgWait
+
 // turnOutcome summarizes the end of an agent's turn for notifications:
 // failKind is non-empty only when an explicit structured error ended the turn
 // ("rate_limit", "authentication_failed", "billing_error", "server_error",
@@ -159,14 +163,30 @@ func (s *Server) claudeTmuxTurnOutcomeForPane(sess *term.Session, pane herdr.Pan
 	if !convoUUID.MatchString(sid) || round <= 0 {
 		return turnOutcome{round: round}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
-	defer cancel()
-	out, err := sshx.Output(ctx, sess.Client(), bgTailCommand([]string{sid}, bgTail), bgTail+256)
-	if err != nil {
-		return turnOutcome{round: round}
+	readTail := func(tail int) ([]byte, error) {
+		// Give each read attempt (bgTail, then widened bgFar) its own fresh
+		// timeout budget, matching herdr bgProber's per-probe read timeout.
+		ctx, cancel := context.WithTimeout(context.Background(), tmuxTailReadWait)
+		defer cancel()
+		out, err := sshx.Output(ctx, sess.Client(), bgTailCommand([]string{sid}, tail), tail+256)
+		return out, err
 	}
-	got := parseBgTails(out)
-	r, ok := got[sid]
+	var r bgRecord
+	var ok bool
+	for _, tail := range []int{bgTail, bgFar} {
+		out, err := readTail(tail)
+		if err != nil {
+			return turnOutcome{round: round}
+		}
+		got := parseBgTails(out)
+		r, ok = got[sid]
+		if !ok || r.readErr {
+			return turnOutcome{round: round}
+		}
+		if r.uuid != "" {
+			break
+		}
+	}
 	if !ok || r.readErr || r.uuid == "" {
 		return turnOutcome{round: round}
 	}

@@ -1,0 +1,42 @@
+{"type": "assistant", "uuid": "fa920dcd-88a1-4d2c-9486-e0bbabda6d0e", "parentUuid": "a5a9c5f0-0874-426f-b254-2dc2255448cb", "isSidechain": false, "timestamp": "2026-12-14T01:19:57.536Z", "sessionId": "SID", "message": {"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": "neutral reply"}]}}
+{"type": "attachment", "uuid": "8fb417ae-5312-48c5-8355-6d1204023838", "parentUuid": "fa920dcd-88a1-4d2c-9486-e0bbabda6d0e", "isSidechain": false, "timestamp": "2026-12-14T01:19:57.621Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "system", "subtype": "stop_hook_summary", "uuid": "6c5a3cd1-943b-478c-92f5-f69fe4f4383b", "parentUuid": "8fb417ae-5312-48c5-8355-6d1204023838", "isSidechain": false, "level": "suggestion", "timestamp": "2026-12-14T01:19:57.704Z", "sessionId": "SID", "content": "neutral system text"}
+{"type": "system", "subtype": "turn_duration", "uuid": "19c6f487-4196-4e13-b90a-cf94a5191415", "parentUuid": "6c5a3cd1-943b-478c-92f5-f69fe4f4383b", "isSidechain": false, "isMeta": false, "timestamp": "2026-12-14T01:19:57.713Z", "sessionId": "SID", "durationMs": 162263}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "system", "subtype": "away_summary", "uuid": "37259b29-e478-4f45-b601-5df610d4d351", "parentUuid": "19c6f487-4196-4e13-b90a-cf94a5191415", "isSidechain": false, "isMeta": false, "timestamp": "2026-12-14T01:23:03.375Z", "sessionId": "SID", "content": "neutral system text"}
+{"type": "last-prompt", "sessionId": "SID"}
+{"type": "ai-title", "sessionId": "SID"}
+{"type": "mode", "sessionId": "SID"}
+{"type": "permission-mode", "sessionId": "SID"}
+{"type": "session-owner", "sessionId": "SID"}
+{"type": "atis-latch", "sessionId": "SID"}
+{"type": "derived-from", "sessionId": "SID"}
+{"type": "pr-link", "timestamp": "2026-12-14T02:13:48.054Z", "sessionId": "SID"}
+{"type": "frame-link", "timestamp": "2026-12-14T02:13:48.054Z", "sessionId": "SID"}
+{"type": "api-request-route", "sessionId": "SID"}
+{"type": "api-request-route", "sessionId": "SID"}
+{"type": "system", "subtype": "compact_boundary", "uuid": "5929d313-1861-42ba-87ab-fa822003926f", "parentUuid": null, "logicalParentUuid": "37259b29-e478-4f45-b601-5df610d4d351", "isSidechain": false, "isMeta": false, "level": "info", "timestamp": "2026-12-14T02:13:48.055Z", "sessionId": "SID", "content": "Conversation compacted", "compactMetadata": {"trigger": "auto", "preTokens": 351788, "postTokens": 27226, "durationMs": 46, "precomputed": true}}
+{"type": "data-flow-records", "sessionId": "SID"}
+{"type": "user", "uuid": "85a8490c-c99d-4131-9081-3ba8dac25132", "parentUuid": "5929d313-1861-42ba-87ab-fa822003926f", "isSidechain": false, "isCompactSummary": true, "isVisibleInTranscriptOnly": true, "timestamp": "2026-12-13T13:37:49.009Z", "sessionId": "SID", "message": {"role": "user", "content": "neutral summary text"}}
+{"type": "attachment", "uuid": "646348f4-ec4c-4369-b858-b4eaeac9ceda", "parentUuid": "85a8490c-c99d-4131-9081-3ba8dac25132", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.106Z", "sessionId": "SID", "attachment": {"type": "compact_file_reference"}}
+{"type": "attachment", "uuid": "328a4403-bb39-4e7c-9ac4-2f88fef6ce12", "parentUuid": "646348f4-ec4c-4369-b858-b4eaeac9ceda", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.106Z", "sessionId": "SID", "attachment": {"type": "compact_file_reference"}}
+{"type": "attachment", "uuid": "2d7786d8-561b-4ac0-abbc-1cdc8b6e3369", "parentUuid": "328a4403-bb39-4e7c-9ac4-2f88fef6ce12", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.106Z", "sessionId": "SID", "attachment": {"type": "compact_file_reference"}}
+{"type": "attachment", "uuid": "9c7b03a8-8762-4ad9-9dce-50505af064ce", "parentUuid": "2d7786d8-561b-4ac0-abbc-1cdc8b6e3369", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.117Z", "sessionId": "SID", "attachment": {"type": "invoked_skills"}}
+{"type": "attachment", "uuid": "05bea4c5-522b-4ec0-a49a-3ecad4fca65b", "parentUuid": "9c7b03a8-8762-4ad9-9dce-50505af064ce", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.137Z", "sessionId": "SID", "attachment": {"type": "deferred_tools_delta"}}
+{"type": "attachment", "uuid": "007e5c43-42e0-4c26-8c9f-bf06ebd6927a", "parentUuid": "05bea4c5-522b-4ec0-a49a-3ecad4fca65b", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.137Z", "sessionId": "SID", "attachment": {"type": "agent_listing_delta"}}
+{"type": "attachment", "uuid": "488d3e35-886a-416b-af12-a261b911e60b", "parentUuid": "007e5c43-42e0-4c26-8c9f-bf06ebd6927a", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.137Z", "sessionId": "SID", "attachment": {"type": "skill_listing"}}
+{"type": "attachment", "uuid": "c47c3647-b60a-4236-840d-8aca5f80ed54", "parentUuid": "488d3e35-886a-416b-af12-a261b911e60b", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.138Z", "sessionId": "SID", "attachment": {"type": "mcp_instructions_delta"}}
+{"type": "attachment", "uuid": "9f1eb689-88f8-430b-92f9-67ff2d897b98", "parentUuid": "c47c3647-b60a-4236-840d-8aca5f80ed54", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.138Z", "sessionId": "SID", "attachment": {"type": "environment"}}
+{"type": "attachment", "uuid": "cbc503f5-ae67-4eec-9d08-7b4b730fe6a0", "parentUuid": "9f1eb689-88f8-430b-92f9-67ff2d897b98", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.138Z", "sessionId": "SID", "attachment": {"type": "model"}}
+{"type": "attachment", "uuid": "ee4ebfbf-76f7-4df5-8e4e-a76b4011c1ad", "parentUuid": "cbc503f5-ae67-4eec-9d08-7b4b730fe6a0", "isSidechain": false, "timestamp": "2026-12-14T02:13:48.177Z", "sessionId": "SID", "attachment": {"type": "hook_success"}}
+{"type": "system", "subtype": "informational", "uuid": "d2d69fe8-ca08-4873-abf6-bf6fbb686a55", "parentUuid": "ee4ebfbf-76f7-4df5-8e4e-a76b4011c1ad", "isSidechain": false, "isMeta": false, "level": "notice", "timestamp": "2026-12-14T02:13:48.619Z", "sessionId": "SID", "content": "Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\": false in settings.json"}
+{"type": "last-prompt", "sessionId": "SID"}
+{"type": "ai-title", "sessionId": "SID"}
+{"type": "mode", "sessionId": "SID"}
+{"type": "permission-mode", "sessionId": "SID"}
+{"type": "session-owner", "sessionId": "SID"}
+{"type": "atis-latch", "sessionId": "SID"}
+{"type": "pr-link", "timestamp": "2026-12-14T02:13:48.773Z", "sessionId": "SID"}
+{"type": "frame-link", "timestamp": "2026-12-14T02:13:48.773Z", "sessionId": "SID"}
+{"type": "api-request-route", "sessionId": "SID"}
+{"type": "api-request-route", "sessionId": "SID"}
