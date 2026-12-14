@@ -1633,9 +1633,33 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const heightOfList = (list: ToastItem[]) =>
     list.reduce((sum, it, idx) => sum + estimateItemH(it) + (idx > 0 ? TOAST_STACK_GAP : 0), 0)
 
+  // Snapshot live DOM focus inside `.toasts` BEFORE React commits DOM mutations.
+  // In unfocused browser windows (including full Chromium headless / CI), calling
+  // `element.focus()` updates `document.activeElement` synchronously while Blink
+  // defers `focus`/`focusin` events — so `onFocus` may never have fired before a
+  // resize or dismiss unmounts the focused toast. Reading `document.activeElement`
+  // before commit keeps focus recovery independent of browser focus/blur timing.
+  const controlRoleOf = (el: HTMLElement | null): 'close' | 'action' | 'link' | null => {
+    if (!el || typeof el.closest !== 'function') return null
+    if (el.closest('.toast-close')) return 'close'
+    if (el.closest('.toast-action')) return 'action'
+    if (el.closest('.toast-link')) return 'link'
+    return null
+  }
+  const domFocusBeforeCommit = (() => {
+    const root = toastsRef.current
+    if (!root || typeof document === 'undefined' || typeof root.contains !== 'function') return null
+    const active = document.activeElement as HTMLElement | null
+    if (!active || !root.contains(active)) return null
+    const toastEl = typeof active.closest === 'function' ? active.closest<HTMLElement>('.toast[data-toast-id]') : null
+    const id = toastEl ? Number(toastEl.dataset.toastId) : null
+    return { id: id && id > 0 ? id : null, role: controlRoleOf(active) }
+  })()
+  const effectiveFocusedToastId = domFocusBeforeCommit?.id ?? focusedToastId
+
   const clipped = awaitingAnchor
     ? { fitted: [] as ToastItem[], overflowPillCount: 0, collapsedAllCount: 0, promotedWaiting: false }
-    : selectHeightFittedToasts(items, baseArrival, availableH, estimateItemH, focusedToastId, MAX_VISIBLE_TOASTS)
+    : selectHeightFittedToasts(items, baseArrival, availableH, estimateItemH, effectiveFocusedToastId, MAX_VISIBLE_TOASTS)
   const fittedArrival = clipped.fitted
   const overflowPillCount = clipped.overflowPillCount
   const collapsedAllCount = clipped.collapsedAllCount
@@ -1776,7 +1800,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       return
     }
 
-    const wasFocused = focused || focusedRef.current
+    const wasFocused = focused || focusedRef.current || domFocusBeforeCommit !== null
     if (!wasFocused) {
       focusedRef.current = false
       focusedToastIdRef.current = null
@@ -1811,7 +1835,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       return
     }
 
-    const targetFocusedId = focusedToastId ?? focusedToastIdRef.current
+    const targetFocusedId = domFocusBeforeCommit?.id ?? focusedToastId ?? focusedToastIdRef.current
+    const targetRole = domFocusBeforeCommit?.role ?? focusedControlRoleRef.current
     if (root && nextOrder.length > 0 && typeof root.querySelector === 'function') {
       const oldIdx = targetFocusedId != null ? prevOrder.indexOf(targetFocusedId) : -1
       const nextSet = new Set(nextOrder)
@@ -1833,14 +1858,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         if (!candidateIds.includes(id)) candidateIds.push(id)
       }
       const roleSel =
-        focusedControlRoleRef.current === 'close'
+        targetRole === 'close'
           ? '.toast-close'
-          : focusedControlRoleRef.current === 'action'
+          : targetRole === 'action'
             ? '.toast-action'
-            : focusedControlRoleRef.current === 'link'
+            : targetRole === 'link'
               ? '.toast-link'
               : null
       let movedToId: number | null = null
+      let movedToRole: 'close' | 'action' | 'link' | null = targetRole
       const tryFocusInCard = (sel: string): boolean => {
         for (const id of candidateIds) {
           const card = root.querySelector<HTMLElement>(`:scope > .toast[data-toast-id="${id}"]`)
@@ -1849,6 +1875,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             ctrl.focus({ preventScroll: true })
             if (document.activeElement === ctrl) {
               movedToId = id
+              movedToRole = controlRoleOf(ctrl)
               return true
             }
           }
@@ -1861,6 +1888,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       if (moved && movedToId !== null) {
         focusedRef.current = true
         focusedToastIdRef.current = movedToId
+        focusedControlRoleRef.current = movedToRole
         setFocused(true)
         setFocusedToastId(movedToId)
         return
@@ -2065,27 +2093,31 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           const nextFocusedId = id && id > 0 ? id : null
           focusedToastIdRef.current = nextFocusedId
           setFocusedToastId(nextFocusedId)
-          if (target?.closest?.('.toast-close')) focusedControlRoleRef.current = 'close'
-          else if (target?.closest?.('.toast-action')) focusedControlRoleRef.current = 'action'
-          else if (target?.closest?.('.toast-link')) focusedControlRoleRef.current = 'link'
-          else focusedControlRoleRef.current = null
+          focusedControlRoleRef.current = controlRoleOf(target)
         }}
         onBlur={(e) => {
           const rel = (e?.relatedTarget as Node | null) ?? null
-          if (!e.currentTarget?.contains?.(rel)) {
-            setFocused(false)
-            setFocusedToastId(null)
-            // When rel is non-null, focus genuinely moved to another element
-            // outside .toasts, so clear saved recovery refs immediately. When
-            // rel is null (DOM unmount of the focused button or click on empty
-            // background), keep prevFocusBeforeToastRef / focusedControlRoleRef
-            // / focusedToastIdRef intact until the layout effect runs.
-            if (rel !== null) {
-              focusedRef.current = false
-              focusedToastIdRef.current = null
-              focusedControlRoleRef.current = null
-              prevFocusBeforeToastRef.current = null
-            }
+          if (e.currentTarget?.contains?.(rel)) return
+          if (
+            rel === null &&
+            typeof document !== 'undefined' &&
+            document.activeElement &&
+            e.currentTarget?.contains?.(document.activeElement)
+          ) {
+            return
+          }
+          setFocused(false)
+          setFocusedToastId(null)
+          // When rel is non-null, focus genuinely moved to another element
+          // outside .toasts, so clear saved recovery refs immediately. When
+          // rel is null (DOM unmount of the focused button or click on empty
+          // background), keep prevFocusBeforeToastRef / focusedControlRoleRef
+          // / focusedToastIdRef intact until the layout effect runs.
+          if (rel !== null) {
+            focusedRef.current = false
+            focusedToastIdRef.current = null
+            focusedControlRoleRef.current = null
+            prevFocusBeforeToastRef.current = null
           }
         }}
       >
