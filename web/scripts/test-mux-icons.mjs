@@ -221,7 +221,9 @@ function findAll(node, pred, out = []) {
   assert.equal(tmuxSvg.type, 'svg')
   assert.equal(herdrSvg.props.width, 16)
   assert.equal(herdrSvg.props.height, 16)
-  assert.equal(herdrSvg.props.stroke, 'currentColor')
+  // herdr is the upstream ram mark, filled; tmux is a stroked line drawing. Both follow currentColor.
+  assert.equal(herdrSvg.props.fill, 'currentColor')
+  assert.equal(herdrSvg.props.viewBox, '100 124 388 388')
   assert.equal(tmuxSvg.props.stroke, 'currentColor')
   assert.equal(herdrSvg.props['aria-hidden'], 'true')
   assert.equal(tmuxSvg.props['aria-hidden'], 'true')
