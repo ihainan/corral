@@ -306,14 +306,20 @@ export function useColoured(code: string, lang: string | undefined, maxChars = D
   return lang && readyMod ? colour(code, lang, readyMod, maxChars) : null
 }
 
+export type HighlightState = 'plain' | 'pending' | 'ready' | 'failed'
+
 // Highlight a file into compact PackedHighlights. Large files (> WORKER_HIGHLIGHT_FROM)
 // run exclusively in the Web Worker (staying plain text if the Worker fails or times out,
 // never blocking the main thread and never caching failures).
-export function useColouredPacked(code: string, lang: string | undefined, maxChars = PREVIEW_HIGHLIGHT_MAX): PackedHighlights | null {
+function useColouredPackedState(
+  code: string,
+  lang: string | undefined,
+  maxChars = PREVIEW_HIGHLIGHT_MAX,
+): { packed: PackedHighlights | null; state: HighlightState } {
   const eligible = !!lang && code.length > 0 && code.length <= maxChars
   const key = eligible ? lang + '\u0000' + maxChars + '\u0000' + code : ''
   const cached = eligible ? donePacked.get(key) : undefined
-  const [asyncRes, setAsyncRes] = useState<{ key: string; packed: PackedHighlights | null } | null>(null)
+  const [asyncRes, setAsyncRes] = useState<{ key: string; packed: PackedHighlights | null; state: HighlightState } | null>(null)
   const [, setModReady] = useState(!!readyMod)
 
   useEffect(() => {
@@ -321,7 +327,9 @@ export function useColouredPacked(code: string, lang: string | undefined, maxCha
     let cancelled = false
     if (code.length > WORKER_HIGHLIGHT_FROM) {
       const cancelJob = scheduler.enqueue(key, code, lang!, maxChars, (res) => {
-        if (!cancelled && res.ok && res.packed) setAsyncRes({ key, packed: res.packed })
+        if (cancelled) return
+        if (res.ok && res.packed) setAsyncRes({ key, packed: res.packed, state: 'ready' })
+        else setAsyncRes({ key, packed: null, state: res.ok ? 'plain' : 'failed' })
       })
       return () => {
         cancelled = true
@@ -334,7 +342,9 @@ export function useColouredPacked(code: string, lang: string | undefined, maxCha
       const packed = readyMod.packTokens(code, lang!, maxChars)
       if (packed) {
         cachePacked(key, packed)
-        setAsyncRes({ key, packed })
+        setAsyncRes({ key, packed, state: 'ready' })
+      } else {
+        setAsyncRes({ key, packed: null, state: 'plain' })
       }
     }
     if (readyMod) {
@@ -353,9 +363,14 @@ export function useColouredPacked(code: string, lang: string | undefined, maxCha
     }
   }, [eligible, cached, key, code, lang, maxChars])
 
-  if (!eligible) return null
-  if (cached !== undefined) return cached
-  return asyncRes && asyncRes.key === key ? asyncRes.packed : null
+  if (!eligible) return { packed: null, state: 'plain' }
+  if (cached !== undefined) return { packed: cached, state: 'ready' }
+  if (asyncRes && asyncRes.key === key) return { packed: asyncRes.packed, state: asyncRes.state }
+  return { packed: null, state: 'pending' }
+}
+
+export function useColouredPacked(code: string, lang: string | undefined, maxChars = PREVIEW_HIGHLIGHT_MAX): PackedHighlights | null {
+  return useColouredPackedState(code, lang, maxChars).packed
 }
 
 // Fast O(N) newline index scan without allocating an array of 85,000 strings.
@@ -564,6 +579,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
   starts,
   ends,
   packed,
+  highlightState,
   showNums,
   marked,
   markRef,
@@ -575,6 +591,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
   starts: Uint32Array
   ends: Uint32Array
   packed: PackedHighlights | null
+  highlightState: HighlightState
   showNums: boolean
   marked: LineSpan | null
   markRef: RefObject<HTMLDivElement | null>
@@ -591,7 +608,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
     const isMarked = !!marked && lineNo >= marked.from && lineNo <= marked.to
     const isFirstMarked = !!marked && block.isFirst && lineNo === marked.from
     return (
-      <div className="text-preview-wchunk" ref={refCb}>
+      <div className="text-preview-wchunk" data-highlight-state={highlightState} ref={refCb}>
         <div
           ref={isFirstMarked ? markRef : undefined}
           className={'text-preview-wline' + (isMarked ? ' is-marked' : '') + (showNums ? '' : ' is-no-nums')}
@@ -623,7 +640,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
       </div>,
     )
   }
-  return <div className="text-preview-wchunk" ref={refCb}>{rows}</div>
+  return <div className="text-preview-wchunk" data-highlight-state={highlightState} ref={refCb}>{rows}</div>
 })
 
 // PreviewCodeBody renders a text/code file preview with virtualized chunking
@@ -648,7 +665,7 @@ export function PreviewCodeBody({
   scrollRef: RefObject<HTMLDivElement | null>
   scrollToEnd?: boolean
 }) {
-  const packed = useColouredPacked(text, lang, PREVIEW_HIGHLIGHT_MAX)
+  const { packed, state: highlightState } = useColouredPackedState(text, lang, PREVIEW_HIGHLIGHT_MAX)
   const { starts, ends, count: lineCount } = useMemo(() => indexLines(text), [text])
   const wrapBlocks = useMemo(() => (wrap ? buildWrapBlocks(starts, ends, lineCount) : []), [wrap, starts, ends, lineCount])
   const plainChunkCount = Math.max(1, Math.ceil(lineCount / PLAIN_CHUNK_LINES))
@@ -804,6 +821,7 @@ export function PreviewCodeBody({
             starts={starts}
             ends={ends}
             packed={packed}
+            highlightState={highlightState}
             showNums={showNums}
             marked={marked}
             markRef={markRef}
@@ -859,7 +877,7 @@ export function PreviewCodeBody({
           {bottomPad > 0 && <div className="text-preview-vspacer" style={{ height: bottomPad }} />}
         </pre>
       )}
-      <pre className="text-preview-text">
+      <pre className="text-preview-text" data-highlight-state={highlightState}>
         <code>
           {topPad > 0 && <div className="text-preview-vspacer" aria-hidden="true" style={{ height: topPad }} />}
           {mountedChunks.map((c) => (
