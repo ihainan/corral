@@ -73,6 +73,12 @@ func (s *Server) approvalReceiptViewers(sess *term.Session) []int64 {
 	return out
 }
 
+// approvalReceiptsOn reports whether server-side approval receipt generation,
+// broadcast, and listing are enabled. Defaults to false (off in Batch 1).
+func (s *Server) approvalReceiptsOn() bool {
+	return s != nil && s.approvalReceiptsEnabled
+}
+
 // recordApprovalReceipt persists a server-verified approval receipt atomically.
 // Audit logging, alert retraction, and WS broadcast occur ONLY when this call
 // actually inserted the row (inserted == true), preventing duplicate audit
@@ -88,6 +94,9 @@ func (s *Server) recordApprovalReceipt(
 ) (store.ApprovalReceipt, bool, error) {
 	if s == nil || sess == nil {
 		return store.ApprovalReceipt{}, false, fmt.Errorf("missing session")
+	}
+	if !s.approvalReceiptsOn() {
+		return store.ApprovalReceipt{}, false, nil
 	}
 	if actorID <= 0 && r != nil {
 		if u := currentUser(r); u != nil {
@@ -301,7 +310,7 @@ func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
 // If no hard log evidence is available or no result appears within the window,
 // it exits silently without writing a receipt or emitting any error status.
 func (s *Server) startLogApprovalConfirm(req logReceiptConfirmReq) {
-	if s == nil || req.sess == nil || req.choiceLabel == "" || s.closed.Load() {
+	if !s.approvalReceiptsOn() || req.sess == nil || req.choiceLabel == "" || s.closed.Load() {
 		return
 	}
 	if !canConfirmApprovalFromLog(req) {
@@ -439,6 +448,11 @@ func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request)
 	}
 	if pane != "" && !validSessionPane(sess.CurrentPersistence(), pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
+		return
+	}
+	if !s.approvalReceiptsOn() {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"receipts": []store.ApprovalReceipt{}})
 		return
 	}
 	list, err := s.store.ListApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30)

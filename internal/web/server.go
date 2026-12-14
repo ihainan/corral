@@ -117,6 +117,7 @@ type Server struct {
 	looks                    paneLooks        // (agents shown on an agents page now: see paneWatched)
 	waitAlerts               waitAlerts       // "needs you" alerts shown, to replace when no longer true
 	notifyWg                 sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
+	approvalReceiptsEnabled  bool             // defaults to false (off in Batch 1): gates approval receipt recording, broadcast, and listing
 	receiptVerifyWg          sync.WaitGroup   // tracks server-side post-reply log-result verification goroutines
 	closed                   atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
 	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete

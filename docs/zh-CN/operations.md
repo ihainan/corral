@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/operations.md sha256:6fa2a9cec627 -->
+<!-- i18n-source: docs/operations.md sha256:c7aabcbb6611 -->
 [English](../operations.md) | **简体中文**
 
 # 运维指南
@@ -247,7 +247,6 @@ docker start corral
 - **HTTPS 与 PWA 要求**：Web Push 要求 `CORRAL_PUBLIC_URL` 使用 `https://`。在 iOS 与 iPadOS 上，必须先将 Corral 添加到主屏幕并从已安装的 PWA 打开，浏览器才会开放 Web Push 接口。
 - **推送端点被拒绝（`push endpoint is not a known push service`）**：Corral 默认允许 `.push.apple.com`、`fcm.googleapis.com`、`.push.services.mozilla.com` 与 `.notify.windows.com` 的浏览器推送端点。若浏览器使用其他推送中继（如 UnifiedPush），请将其主机名或 `.domain` 后缀加入 `CORRAL_PUSH_HOSTS`。
 - **网关出站连通性**：网关必须能通过 HTTPS 访问浏览器的推送服务（15 秒超时）。请检查防火墙出站规则与网关日志中的推送投递报错。
-- **审批回执与服务端核实**：用户在审批卡片上点击选项或按数字键提交期间，对应选项行显示**正在发送…**；客户端不可直接提交或声明回执。Corral 仅在服务端获得确凿证据时生成已确认回执：`corrald` 结构化审批的 `PermissionDecide` RPC 成功，或智能体会话日志中出现与本次 `tool_use_id`（Claude `type:"user"` 中的 `tool_result`）或 `call_id`（Codex `function_call_output` / `custom_tool_call_output`；中止、结束或回滚事件均不生成回执）精确匹配的执行结果记录。无确凿证据时不生成回执、不弹「终端没有响应」等错误提示，按钮行为保持不变。确认后，Corral 以唯一约束原子去重落盘回执（`approval_receipts`，保留 14 天并随启动及每小时后台任务自动清理，关闭会话、删除主机或删除账号时级联删除）、按实际操作人仅写入一次 `approval.confirmed` 审计日志（自由文本回答不写入回执与审计正文，结构化提问仅记为「已回答」）、按会话与实例精准撤回对应待处理通知，并通过既有 `/api/events/ws` 仅推送给该 Corral 会话的已授权查看者（所有者与显式授权的共享观看者），在 `agent_session` 与非空 `instance_id` 精确匹配时展示 `✓ <选项> · 刚刚 · <用户名>`。
 - **抑制、静默等待与跨设备撤回**：提醒按用户限制为每分钟 10 条（超出的等你处理/出错停下提醒会合并为窗口结束汇总提醒）；当某个对话正在活跃浏览器标签页中查看时，系统推送会被抑制以优先展示页内提示。审批与提问提醒立即推送，标题采用「任务名：请求运行 <命令>」格式（仅在会话日志命令与实时屏幕一致时带命令，不一致时退回无命令标题；开启「只显示标题」隐私模式时仍不泄露任务名与命令）；同一智能体（各子智能体独立计数，仅计审批类，提问与计划确认不计入，且仅在实际送达时递增）连续第 N 次（N ≥ 2）请求审批时标题附带「（第 N 次）」避免被系统折叠，并在智能体回到完成、空闲、退出、从非阻塞进入工作或收到新的用户输入时归零。回合结束（完成）类提醒（包括等待转完成替换）均先静默等待 5 秒，确认期间未开启新一轮且账户仍有有效登录后再推送（5 秒内开始新一轮或退出最后一个登录即取消）。无论通过卡片按钮、结构化权限钩子、`corrald` 断线、终端里直接按键，还是智能体自行继续或退出，其他设备上对应的待处理通知都会被替换撤回。
 - **Webhook 被拒绝（`webhook URL is not allowed by the administrator`）**：用户仅可配置匹配 `CORRAL_WEBHOOK_PREFIXES` 中所列前缀的 Webhook URL。留空 `CORRAL_WEBHOOK_PREFIXES` 会彻底禁用 Webhook。
 

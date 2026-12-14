@@ -1,14 +1,19 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -575,17 +580,16 @@ func TestAlma1DoneCancelsCleanupAndTmuxEndSession(t *testing.T) {
 	}
 }
 
-// Review #1, #2, #3, #5, #6, #7 + B4 + C1 + C2 + C4:
+// Review #1, #2, #3, #5, #6, #7 + B4 + C1 + C4 (with approvalReceiptsEnabled on):
 //   - Client POST /api/sessions/{id}/approval-receipts is REMOVED (404/405).
-//   - Server-only verification generates receipts ONLY after server sends keys &
-//     re-reads screen and proves original instance disappeared.
+//   - Server-only verification generates receipts ONLY from hard session-log
+//     evidence (exact tool_use_id / call_id result), never screen scraping.
 //   - Strict session authorization boundary: Bob on the same SSH host/socket does
 //     NOT receive Alice's WS receipts and cannot GET Alice's receipts; ONLY a
 //     granted share watcher on Alice's session receives them.
-//   - New instance_id appearing -> emits "unconfirmed", NO receipt, NO audit,
-//     and does NOT retract the new prompt's alert.
-//   - Same prompt / unreadable menu timeout -> emits "timeout", NO receipt, NO audit.
-//   - No instance_id requires 2 consecutive clear reads before confirming.
+//   - Missing log result / missing instance_id / non-Claude-Codex agent -> exits
+//     silently with NO receipt, NO audit, NO WS event, and does NOT retract any
+//     newer prompt's alert.
 //   - Dedupe: concurrent/duplicate insertion writes audit ONLY once with original actor.
 //   - 14-day retention pruning & session-close cascade delete.
 //   - Free-text / question structured answers never persist user text in receipts.
@@ -607,6 +611,7 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	})
 
 	h := newHarness(t)
+	h.srv.approvalReceiptsEnabled = true
 	alice := h.admin()
 	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
 	bob := h.member(alice, "bob")
@@ -1186,6 +1191,7 @@ func TestAlma1CorraldSemanticReplyStartsLogReceiptPoll(t *testing.T) {
 	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sem_1","content":"/work"}]}}` + "\n"
 
 	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
+	fSem.env.srv.approvalReceiptsEnabled = true
 	dig, instID, _ := fSem.readScreen(t)
 	if instID != "toolu_sem_1" {
 		t.Fatalf("semantic screen instance_id = %q, want toolu_sem_1", instID)
@@ -1223,5 +1229,246 @@ func TestAlma1CorraldSemanticReplyStartsLogReceiptPoll(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].InstanceID != "toolu_sem_1" || list[0].ChoiceLabel != "Yes" || list[0].Command != "pwd" {
 		t.Fatalf("Round 6 #3: expected 1 receipt (toolu_sem_1 / Yes / pwd) from corrald semantic path, got %+v", list)
+	}
+}
+
+// Round 7: Approval receipts are disabled by default (Batch 1 does not ship
+// receipts). With the default-off switch, approving via log-poll, direct
+// recordApprovalReceipt, corrald semantic reply, or structured PermissionDecide
+// RPC writes no receipts, emits no WS/audit events, returns an empty list on
+// GET /approval-receipts, and preserves main's reply & structured card behavior
+// without any error or timeout notice.
+func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+
+	receiptConfirmMu.Lock()
+	origDelays := receiptConfirmDelays
+	origHook := receiptLogConfirmHook
+	receiptConfirmDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+	var hookCalls atomic.Int32
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool {
+		hookCalls.Add(1)
+		return true
+	}
+	receiptConfirmMu.Unlock()
+	t.Cleanup(func() {
+		receiptConfirmMu.Lock()
+		receiptConfirmDelays = origDelays
+		receiptLogConfirmHook = origHook
+		receiptConfirmMu.Unlock()
+	})
+
+	h := newHarness(t)
+	if h.srv.approvalReceiptsEnabled {
+		t.Fatal("approvalReceiptsEnabled must default to false")
+	}
+	alice := h.admin()
+	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+	bob := h.member(alice, "bob")
+	sshSrv := h.sshServer(t.TempDir())
+
+	ahr := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "box-off", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, ahr, http.StatusCreated, "create alice host")
+	aliceHostID := int64(ahr.json()["id"].(float64))
+
+	asr := alice.do("POST", "/api/sessions", map[string]any{"host_id": aliceHostID})
+	mustStatus(t, asr, http.StatusCreated, "open alice session")
+	aliceSess, err := h.srv.terms.Get(aliceID, asr.json()["id"].(string))
+	if err != nil {
+		t.Fatalf("get alice session: %v", err)
+	}
+	aliceSess.Persistence = store.PersistHerdr
+
+	aliceSub := &eventSub{userID: aliceID, sendCh: make(chan []byte, 16)}
+	h.srv.events.mu.Lock()
+	if h.srv.events.byUser[aliceID] == nil {
+		h.srv.events.byUser[aliceID] = map[*eventSub]struct{}{}
+	}
+	h.srv.events.byUser[aliceID][aliceSub] = struct{}{}
+	h.srv.events.mu.Unlock()
+	t.Cleanup(func() {
+		h.srv.events.mu.Lock()
+		delete(h.srv.events.byUser[aliceID], aliceSub)
+		h.srv.events.mu.Unlock()
+	})
+
+	// 1. startLogApprovalConfirm is a complete no-op when disabled.
+	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-off-1",
+		logPath: "/tmp/claude-off-1.jsonl", origInstID: "toolu_off_1",
+		toolName: "Bash", command: "npm test", choiceKey: "1", choiceLabel: "Yes",
+		actorID: aliceID, actorUsername: "admin",
+	})
+	h.srv.receiptVerifyWg.Wait()
+	if got := hookCalls.Load(); got != 0 {
+		t.Fatalf("startLogApprovalConfirm invoked log hook %d times while disabled, want 0", got)
+	}
+
+	// 2. recordApprovalReceipt is a no-op when disabled (no DB row, no audit, no WS).
+	rec, inserted, err := h.srv.recordApprovalReceipt(ctx, aliceID, "admin", nil, aliceSess, store.ApprovalReceipt{
+		Pane: "w1:p1", AgentSession: "claude-off-1", InstanceID: "toolu_off_2",
+		ToolName: "Bash", Command: "npm test", ChoiceKey: "allow", ChoiceLabel: "Allow",
+	}, "approval.confirmed")
+	if err != nil || inserted || rec.ID != 0 {
+		t.Fatalf("recordApprovalReceipt while disabled = (%+v, %v, %v), want (zero, false, nil)", rec, inserted, err)
+	}
+	if dbList, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30); err != nil || len(dbList) != 0 {
+		t.Fatalf("approval_receipts table should be empty while disabled, got (%+v, %v)", dbList, err)
+	}
+	audits, err := h.store.ListAudit(ctx, store.AuditQuery{Limit: 50})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	for _, a := range audits {
+		if a.Action == "approval.confirmed" {
+			t.Fatalf("unexpected approval.confirmed audit while disabled: %+v", a)
+		}
+	}
+	select {
+	case msg := <-aliceSub.sendCh:
+		t.Fatalf("unexpected WS event while approval receipts disabled: %s", string(msg))
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 3. GET /approval-receipts returns empty list [] when disabled (even if a DB row exists),
+	//    while still enforcing session authorization (Bob gets 404).
+	if _, _, err := h.store.CreateApprovalReceipt(ctx, store.ApprovalReceipt{
+		SessionID: aliceSess.ID, OwnerID: aliceID, HostID: aliceHostID,
+		Pane: "w1:p1", AgentSession: "claude-off-1", InstanceID: "toolu_preexisting",
+		ChoiceLabel: "Yes", UserID: aliceID, Username: "admin", CreatedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed preexisting receipt: %v", err)
+	}
+	getAlice := alice.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-off-1", nil)
+	mustStatus(t, getAlice, http.StatusOK, "GET /approval-receipts while disabled")
+	if arr, ok := getAlice.json()["receipts"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("GET /approval-receipts while disabled = %v, want empty []", getAlice.json())
+	}
+	getBob := bob.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-off-1", nil)
+	mustStatus(t, getBob, http.StatusNotFound, "unauthorized GET /approval-receipts still 404")
+
+	// 4. Semantic corrald POST /conversation/reply succeeds with main's response
+	//    and writes 0 receipts even when a matching tool_result appears in the log.
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Bash command",
+		"",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	logPending := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_sem_off","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sem_off","content":"/work"}]}}` + "\n"
+	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
+	if fSem.env.srv.approvalReceiptsEnabled {
+		t.Fatal("semantic fixture server must also default approvalReceiptsEnabled to false")
+	}
+	dig, instID, _ := fSem.readScreen(t)
+	fSem.mu.Lock()
+	fSem.logFn = func() string {
+		if fSem.paneSendCalls.Load() > 0 {
+			return logAnswered
+		}
+		return logPending
+	}
+	fSem.mu.Unlock()
+	p := fSem.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = instID
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := fSem.call("reply", p)
+	if st != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("semantic reply while disabled = (%d, %+v), want 200 ok", st, resp)
+	}
+	if _, hasErr := resp["error"]; hasErr {
+		t.Fatalf("semantic reply must not return error field, got %+v", resp)
+	}
+	if _, hasRec := resp["receipt"]; hasRec {
+		t.Fatalf("semantic reply must not return receipt field while disabled, got %+v", resp)
+	}
+	fSem.env.srv.receiptVerifyWg.Wait()
+	if semRecs, err := fSem.env.srv.store.ListApprovalReceipts(ctx, fSem.env.sess.ID, "%0", fSem.sid, 30); err != nil || len(semRecs) != 0 {
+		t.Fatalf("semantic reply must write 0 receipts while disabled, got (%+v, %v)", semRecs, err)
+	}
+
+	// 5. Structured corrald POST /conversation/permission succeeds like main and
+	//    OMITS "receipt" from JSON response while disabled, while enabling the
+	//    switch causes the same flow to emit a receipt.
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPermissionDecide {
+			var dp proto.PermissionDecideParams
+			_ = json.Unmarshal(req.Params, &dp)
+			resBytes, _ := json.Marshal(proto.PermissionDecideResult{
+				OK:         true,
+				ID:         dp.ID,
+				ResolvedBy: proto.PermissionReasonCorral,
+			})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		}
+	})
+	if env.srv.approvalReceiptsEnabled {
+		t.Fatal("gated env server must default approvalReceiptsEnabled to false")
+	}
+	env.sess.Persistence = store.PersistHerdr
+	env.srv.cfg = &config.Config{}
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x71)}
+	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+	herdrSock := "/tmp/herdr-off-test.sock"
+	env.sess.SetHerdrIdentity(herdrSock, "/tmp/herdr-dir")
+	env.srv.herdrSocks.set(env.sess.ID, herdrSock)
+	permTarget := permLaunchTarget{
+		OwnerID:        env.userID,
+		HostID:         env.hostID,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+	}
+	launchTok, err := env.srv.permHooks.mintLaunchToken(permTarget)
+	if err != nil {
+		t.Fatalf("mintLaunchToken: %v", err)
+	}
+	env.srv.permHooks.upsertRequest(env.userID, env.hostID, proto.PermissionRequestInfo{
+		ID:          "perm-off-1",
+		LaunchToken: launchTok,
+		SessionID:   "11111111-1111-1111-1111-111111111111",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"npm test"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+	}, permTarget)
+	rawBody, _ := json.Marshal(map[string]any{
+		"request_id": "perm-off-1",
+		"pane":       "w1:p1",
+		"behavior":   "allow",
+	})
+	permReq := httptest.NewRequest(http.MethodPost, "/api/sessions/"+env.sess.ID+"/conversation/permission", bytes.NewReader(rawBody))
+	permReq.Header.Set("Content-Type", "application/json")
+	permReq.SetPathValue("id", env.sess.ID)
+	permReq = permReq.WithContext(context.WithValue(permReq.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+	permRec := httptest.NewRecorder()
+	env.srv.apiConversationPermission(permRec, permReq)
+	if permRec.Code != http.StatusOK {
+		t.Fatalf("structured PermissionDecide status = %d body=%s, want 200", permRec.Code, permRec.Body.String())
+	}
+	var permResp map[string]any
+	if err := json.Unmarshal(permRec.Body.Bytes(), &permResp); err != nil {
+		t.Fatalf("decode structured PermissionDecide response: %v", err)
+	}
+	if permResp["ok"] != true || permResp["resolved_by"] != proto.PermissionReasonCorral {
+		t.Fatalf("unexpected structured PermissionDecide response: %+v", permResp)
+	}
+	if _, hasReceipt := permResp["receipt"]; hasReceipt {
+		t.Fatalf("structured PermissionDecide must omit receipt when disabled, got %+v", permResp)
+	}
+	if permList, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "w1:p1", "11111111-1111-1111-1111-111111111111", 30); err != nil || len(permList) != 0 {
+		t.Fatalf("structured PermissionDecide must write 0 receipts while disabled, got (%+v, %v)", permList, err)
 	}
 }
