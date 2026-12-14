@@ -5941,7 +5941,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const groups = rawQuota?.groups
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
     // (One past its reset counts as 0: so said, not left out — 11-23.)
-    groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
+    groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0) || a.resets_at - b.resets_at)[0]
   const wins = (
     [
       ['quota.fiveHour', 'five_hour' as ForecastWindowKind, shown?.five_hour ?? most((g) => g.five_hour)],

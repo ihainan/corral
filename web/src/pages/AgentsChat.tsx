@@ -2869,7 +2869,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const waitingTabIds = new Set(tabs.filter((x) => blocked(x.key)).map((x) => x.id))
     const old = [...next]
       .filter(([tabId]) => !visibleIds.has(tabId) && !waitingTabIds.has(tabId))
-      .sort((a, b) => a[1].seen - b[1].seen)
+      .sort((a, b) => a[1].seen - b[1].seen || a[0].localeCompare(b[0]))
     for (const [tabId] of old.slice(0, next.size - DRAWN_MAX)) letGo(tabId)
   }
 

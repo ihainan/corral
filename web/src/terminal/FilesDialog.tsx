@@ -68,7 +68,9 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 // made" — pages-1105 2.4).
 const sortEntries = (list: FileEntry[], byTime = false) =>
   [...list].sort((a, b) =>
-    (a.type === 'dir') !== (b.type === 'dir') ? (a.type === 'dir' ? -1 : 1) : (byTime ? b.mtime - a.mtime : 0) || collator.compare(a.name, b.name))
+    (a.type === 'dir') !== (b.type === 'dir')
+      ? (a.type === 'dir' ? -1 : 1)
+      : (byTime ? b.mtime - a.mtime : 0) || collator.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 const ORDER_KEY = 'corral.files.byTime'
 const FILTER_FROM = 8 // (entries in a folder: more than this, and the filter shows)
 

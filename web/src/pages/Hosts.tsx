@@ -71,6 +71,7 @@ import {
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
+  sortRunningSessions,
 } from './hostsLogic'
 
 const HOST_ORDER = 'corral.hostOrder'
@@ -310,9 +311,10 @@ export function HostsPage() {
     const a = sessionAgents(s)
     return a && !a.lost && !sessFailed ? a.waiting : 0
   }
-  const running = sessions
-    .filter((s) => isActiveSessionState(s.state))
-    .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
+  const running = sortRunningSessions(
+    sessions.filter((s) => isActiveSessionState(s.state)),
+    waitingIn,
+  )
 
   const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) => {
     const pol = sessionClosePolicy(s)

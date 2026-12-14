@@ -219,7 +219,8 @@ export function sortReviewComments(
     const sa = a.kind === 'del' ? 0 : 1
     const sb = b.kind === 'del' ? 0 : 1
     if (sa !== sb) return sa - sb
-    return a.createdAt - b.createdAt
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })
 }
 

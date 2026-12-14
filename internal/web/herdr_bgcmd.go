@@ -913,13 +913,16 @@ func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) [
 		}
 	}
 	slices.SortStableFunc(out, func(a, b bgCmd) int {
-		if a.Since == b.Since {
-			return 0
+		if a.Since != b.Since {
+			if a.Since < b.Since {
+				return -1
+			}
+			return 1
 		}
-		if a.Since < b.Since {
-			return -1
+		if c := strings.Compare(a.Task, b.Task); c != 0 {
+			return c
 		}
-		return 1
+		return strings.Compare(a.sessionKey, b.sessionKey)
 	})
 	return out
 }
@@ -957,13 +960,13 @@ func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, a
 		}
 	}
 	slices.SortStableFunc(out, func(a, b bgAgent) int {
-		if a.Since == b.Since {
-			return 0
+		if a.Since != b.Since {
+			if b.Since < a.Since {
+				return -1
+			}
+			return 1
 		}
-		if b.Since < a.Since {
-			return -1
-		}
-		return 1
+		return strings.Compare(a.ID, b.ID)
 	})
 	return out
 }
@@ -3038,7 +3041,18 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 			clisByPID[rc.cmdPID] = append(clisByPID[rc.cmdPID], cli)
 		}
 	}
-	slices.SortStableFunc(all, func(a, b found) int { return int(min(max(a.start-b.start, -1), 1)) })
+	slices.SortStableFunc(all, func(a, b found) int {
+		if a.start != b.start {
+			return int(min(max(a.start-b.start, -1), 1))
+		}
+		if c := strings.Compare(a.session, b.session); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.cmd.Task, b.cmd.Task); c != 0 {
+			return c
+		}
+		return strings.Compare(a.pid, b.pid)
+	})
 	got := map[string][]bgCmd{}
 	seenSessionCLI := map[string]bool{}
 	for _, c := range all {
@@ -3085,7 +3099,18 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 	// Attach detached / reparented / redirected CLI subagents identified via
 	// inherited parent session environment variables, skipping any (parent, agent, sid)
 	// already covered by a direct background command tree.
-	slices.SortStableFunc(rawEnvCLIs, func(a, b rawEnvCLI) int { return int(min(max(a.start-b.start, -1), 1)) })
+	slices.SortStableFunc(rawEnvCLIs, func(a, b rawEnvCLI) int {
+		if a.start != b.start {
+			return int(min(max(a.start-b.start, -1), 1))
+		}
+		if c := strings.Compare(a.parentSess, b.parentSess); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.sid, b.sid); c != 0 {
+			return c
+		}
+		return strings.Compare(a.procPID, b.procPID)
+	})
 	for _, rc := range rawEnvCLIs {
 		agent := identifyBgCLI(rc.comm, rc.exe, rc.argv)
 		if agent == "" || !bgCLILogValid(agent, rc.log, rc.sid) {

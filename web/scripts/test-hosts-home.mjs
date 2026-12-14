@@ -48,6 +48,7 @@ const {
   shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
   shouldShowHostsSort,
+  sortRunningSessions,
 } = await import(hostsLogicUrl)
 
 const tr = (key, params = {}) => {
@@ -403,6 +404,33 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
     const matches = i18nSrc.match(new RegExp(`'${key.replaceAll('.', '\\.')}':`, 'g')) ?? []
     assert.equal(matches.length, 2, `expected both zh and en entries for ${key}`)
   }
+
+  // Running sessions with identical created_at sort deterministically regardless of input order.
+  const mkSess = (id, created_at) => ({
+    id,
+    host_id: 1,
+    host_name: 'dev-box',
+    state: 'running',
+    created_at,
+    viewers: 1,
+    cols: 80,
+    rows: 24,
+    title: '',
+    persistence: 'herdr',
+    mux_session: '',
+  })
+  const waitingMap = new Map([
+    ['s-w2', 1],
+    ['s-w1', 2],
+  ])
+  const waitingIn = (s) => waitingMap.get(s.id) ?? 0
+  const sameTs = 1700000000
+  const permA = [mkSess('s-d', sameTs), mkSess('s-w2', sameTs), mkSess('s-b', sameTs), mkSess('s-w1', sameTs), mkSess('s-a', sameTs), mkSess('s-c', sameTs)]
+  const permB = [mkSess('s-c', sameTs), mkSess('s-a', sameTs), mkSess('s-w1', sameTs), mkSess('s-d', sameTs), mkSess('s-b', sameTs), mkSess('s-w2', sameTs)]
+  const wantOrder = ['s-w1', 's-w2', 's-a', 's-b', 's-c', 's-d']
+  assert.deepEqual(sortRunningSessions(permA, waitingIn).map((s) => s.id), wantOrder)
+  assert.deepEqual(sortRunningSessions(permB, waitingIn).map((s) => s.id), wantOrder)
+  assert.match(hostsSrc, /sortRunningSessions\(/)
 }
 
 console.log('hosts-home: all tests passed')

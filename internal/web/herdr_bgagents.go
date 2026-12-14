@@ -71,7 +71,12 @@ func parseBgSubScan(out string) map[string][]bgAgent {
 		}
 	}
 	for _, l := range got {
-		slices.SortStableFunc(l, func(a, b bgAgent) int { return int(min(max(b.Since-a.Since, -1), 1)) })
+		slices.SortStableFunc(l, func(a, b bgAgent) int {
+			if a.Since != b.Since {
+				return int(min(max(b.Since-a.Since, -1), 1))
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
 	}
 	return got
 }
