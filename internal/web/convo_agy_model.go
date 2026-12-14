@@ -161,8 +161,14 @@ func parseAgyModels(out string) []agyModelGroup {
 		})
 	}
 	for i := range groups {
-		slices.SortFunc(groups[i].variants, func(a, b agyModelVariant) int {
-			return agyEffortOrder[a.effort] - agyEffortOrder[b.effort]
+		slices.SortStableFunc(groups[i].variants, func(a, b agyModelVariant) int {
+			if d := agyEffortOrder[a.effort] - agyEffortOrder[b.effort]; d != 0 {
+				return d
+			}
+			if c := strings.Compare(a.effort, b.effort); c != 0 {
+				return c
+			}
+			return strings.Compare(a.id, b.id)
 		})
 	}
 	return groups

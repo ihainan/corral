@@ -862,6 +862,43 @@ func (p *cmdProber) envPaneLinks(socket string) []envPaneLink {
 	return out
 }
 
+func comparePIDStr(a, b string) int {
+	na, erra := strconv.ParseInt(a, 10, 64)
+	nb, errb := strconv.ParseInt(b, 10, 64)
+	switch {
+	case erra == nil && errb == nil:
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+		return strings.Compare(a, b)
+	case erra == nil:
+		return -1
+	case errb == nil:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func preferBgCmd(candidate, current bgCmd) bool {
+	if candidate.Since != current.Since {
+		return candidate.Since > current.Since
+	}
+	return strings.Compare(candidate.sessionKey, current.sessionKey) < 0
+}
+
 func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) []bgCmd {
 	if len(allCmds) == 0 {
 		return nil
@@ -869,14 +906,23 @@ func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) [
 	var out []bgCmd
 	addCmd := func(c bgCmd) {
 		if idx := slices.IndexFunc(out, func(o bgCmd) bool { return o.Task == c.Task }); idx >= 0 {
-			if out[idx].Desc == "" && c.Desc != "" {
-				out[idx].Desc = c.Desc
-			}
-			for _, cli := range c.clis {
-				if !slices.Contains(out[idx].clis, cli) {
-					out[idx].clis = append(out[idx].clis, cli)
+			prev := out[idx]
+			winner, loser := prev, c
+			if preferBgCmd(c, prev) {
+				winner, loser = c, prev
+				if len(winner.clis) > 0 {
+					winner.clis = append([]bgCLI(nil), winner.clis...)
 				}
 			}
+			if winner.Desc == "" && loser.Desc != "" {
+				winner.Desc = loser.Desc
+			}
+			for _, cli := range loser.clis {
+				if !slices.Contains(winner.clis, cli) {
+					winner.clis = append(winner.clis, cli)
+				}
+			}
+			out[idx] = winner
 			return
 		}
 		if len(c.clis) > 0 {
@@ -885,9 +931,11 @@ func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) [
 		out = append(out, c)
 	}
 	hasProc := e.pid > 0 && e.start > 0
+	var allCmdKeys []string
 	if hasProc {
-		for _, list := range allCmds {
-			for _, c := range list {
+		allCmdKeys = sortedMapKeys(allCmds)
+		for _, sk := range allCmdKeys {
+			for _, c := range allCmds[sk] {
 				if c.ownerPID == e.pid && c.ownerStart == e.start {
 					addCmd(c)
 				}
@@ -904,8 +952,9 @@ func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) [
 		}
 	}
 	if !hasProc && len(allSess) > 0 {
-		for _, list := range allCmds {
-			for _, c := range list {
+		allCmdKeys = sortedMapKeys(allCmds)
+		for _, sk := range allCmdKeys {
+			for _, c := range allCmds[sk] {
 				if c.ownerSID != "" && slices.Contains(allSess, strings.ToLower(c.ownerSID)) {
 					addCmd(c)
 				}
@@ -913,13 +962,16 @@ func (p *cmdProber) cmdsForPaneInLocked(e cmdPane, allCmds map[string][]bgCmd) [
 		}
 	}
 	slices.SortStableFunc(out, func(a, b bgCmd) int {
-		if a.Since == b.Since {
-			return 0
+		if a.Since != b.Since {
+			if a.Since < b.Since {
+				return -1
+			}
+			return 1
 		}
-		if a.Since < b.Since {
-			return -1
+		if c := strings.Compare(a.Task, b.Task); c != 0 {
+			return c
 		}
-		return 1
+		return strings.Compare(a.sessionKey, b.sessionKey)
 	})
 	return out
 }
@@ -933,6 +985,7 @@ func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, a
 	// process so subagents in the startup session dir stay visible even after
 	// a gateway restart before locate observed the startup SID.
 	if e.pid > 0 && e.start > 0 {
+		var extraSIDs []string
 		for sk, list := range allCmds {
 			if !convoUUID.MatchString(sk) || slices.Contains(sids, sk) {
 				continue
@@ -942,11 +995,13 @@ func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, a
 					continue
 				}
 				if c.ownerPID == e.pid && c.ownerStart == e.start {
-					sids = append(sids, sk)
+					extraSIDs = append(extraSIDs, sk)
 					break
 				}
 			}
 		}
+		slices.Sort(extraSIDs)
+		sids = append(sids, extraSIDs...)
 	}
 	var out []bgAgent
 	for _, sid := range sids {
@@ -956,6 +1011,8 @@ func (p *cmdProber) subsForPaneLocked(e cmdPane, allSubs map[string][]bgAgent, a
 			}
 		}
 	}
+	// Preserve each session's remote scan order on same-second ties (do not
+	// reorder by ID, which could evict a newer subagent under subsShown).
 	slices.SortStableFunc(out, func(a, b bgAgent) int {
 		if a.Since == b.Since {
 			return 0
@@ -3038,7 +3095,18 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 			clisByPID[rc.cmdPID] = append(clisByPID[rc.cmdPID], cli)
 		}
 	}
-	slices.SortStableFunc(all, func(a, b found) int { return int(min(max(a.start-b.start, -1), 1)) })
+	slices.SortStableFunc(all, func(a, b found) int {
+		if a.start != b.start {
+			return int(min(max(a.start-b.start, -1), 1))
+		}
+		if c := strings.Compare(a.session, b.session); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.cmd.Task, b.cmd.Task); c != 0 {
+			return c
+		}
+		return comparePIDStr(a.pid, b.pid)
+	})
 	got := map[string][]bgCmd{}
 	seenSessionCLI := map[string]bool{}
 	for _, c := range all {
@@ -3085,7 +3153,18 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 	// Attach detached / reparented / redirected CLI subagents identified via
 	// inherited parent session environment variables, skipping any (parent, agent, sid)
 	// already covered by a direct background command tree.
-	slices.SortStableFunc(rawEnvCLIs, func(a, b rawEnvCLI) int { return int(min(max(a.start-b.start, -1), 1)) })
+	slices.SortStableFunc(rawEnvCLIs, func(a, b rawEnvCLI) int {
+		if a.start != b.start {
+			return int(min(max(a.start-b.start, -1), 1))
+		}
+		if c := strings.Compare(a.parentSess, b.parentSess); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.sid, b.sid); c != 0 {
+			return c
+		}
+		return comparePIDStr(a.procPID, b.procPID)
+	})
 	for _, rc := range rawEnvCLIs {
 		agent := identifyBgCLI(rc.comm, rc.exe, rc.argv)
 		if agent == "" || !bgCLILogValid(agent, rc.log, rc.sid) {

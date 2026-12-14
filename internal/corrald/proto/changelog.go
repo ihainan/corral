@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-14",
+		Zh: []string{
+			"主机辅助进程在保留旧版本目录和清理重试结果时，遇到时间相同的条目改为按名称或编号确定先后，每次清理保留的内容一致。",
+		},
+		En: []string{
+			"When the host helper keeps older version directories and prunes retry results, entries with the same time are now ordered by name or ID, so every cleanup keeps the same items.",
+		},
+	},
+	{
 		Version: "2026-12-13",
 		Zh: []string{
 			"在卡片上用数字键回答审批或选择题时，主机组件会核对这个数字对应的正是你点的那个选项；勾选多选题的选项前会重新读一次屏幕，确认光标仍在菜单上，避免数字被输入到文本框里。",

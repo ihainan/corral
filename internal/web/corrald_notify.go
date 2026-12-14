@@ -258,7 +258,25 @@ func (c *corraldNotifier) pruneEphemeralLocked(now time.Time) {
 		for k, wm := range c.stoppedPanes {
 			items = append(items, item{k: k, at: wm.stoppedAt})
 		}
-		sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+		sort.Slice(items, func(i, j int) bool {
+			if !items[i].at.Equal(items[j].at) {
+				return items[i].at.Before(items[j].at)
+			}
+			ki, kj := items[i].k, items[j].k
+			if ki.userID != kj.userID {
+				return ki.userID < kj.userID
+			}
+			if ki.acct.fingerprint != kj.acct.fingerprint {
+				return ki.acct.fingerprint < kj.acct.fingerprint
+			}
+			if ki.acct.username != kj.acct.username {
+				return ki.acct.username < kj.acct.username
+			}
+			if ki.socket != kj.socket {
+				return ki.socket < kj.socket
+			}
+			return ki.paneID < kj.paneID
+		})
 		drop := len(items) - corraldStoppedPaneMax
 		for i := 0; i < drop; i++ {
 			delete(c.stoppedPanes, items[i].k)

@@ -157,7 +157,7 @@ export function listAgents(sessions: SessionInfo[], now = Date.now()): { rows: A
   }
   const rows = [...byKey.values()]
   // (Of one status, the latest to change first.)
-  rows.sort((x, y) => STATUS_ORDER.indexOf(x.status) - STATUS_ORDER.indexOf(y.status) || (y.a.since ?? 0) - (x.a.since ?? 0) || x.s.host_name.localeCompare(y.s.host_name) || x.ws.localeCompare(y.ws))
+  rows.sort((x, y) => STATUS_ORDER.indexOf(x.status) - STATUS_ORDER.indexOf(y.status) || (y.a.since ?? 0) - (x.a.since ?? 0) || x.s.host_name.localeCompare(y.s.host_name) || x.ws.localeCompare(y.ws) || x.key.localeCompare(y.key))
   return { rows, others }
 }
 

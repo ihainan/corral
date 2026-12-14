@@ -898,7 +898,7 @@ export function splitIdleChildEntries(
   }
   if (opened.length) {
     const recency = new Map(opened.map((e) => [e, childEntryFoldRecency(e)]))
-    opened.sort((a, b) => (recency.get(b) ?? 0) - (recency.get(a) ?? 0))
+    opened.sort((a, b) => (recency.get(b) ?? 0) - (recency.get(a) ?? 0) || childEntrySortKey(a).localeCompare(childEntrySortKey(b), undefined, { numeric: true }))
     visible.push(...opened)
   }
   return {

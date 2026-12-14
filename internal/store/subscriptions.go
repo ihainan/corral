@@ -85,7 +85,10 @@ func mergeSubscriptionHosts(existing []SubscriptionHost, hostID int64, hostName 
 		if out[i].SeenAt != out[j].SeenAt {
 			return out[i].SeenAt > out[j].SeenAt
 		}
-		return out[i].HostName < out[j].HostName
+		if out[i].HostName != out[j].HostName {
+			return out[i].HostName < out[j].HostName
+		}
+		return out[i].HostID < out[j].HostID
 	})
 	if len(out) > maxSubscriptionHosts {
 		out = out[:maxSubscriptionHosts]

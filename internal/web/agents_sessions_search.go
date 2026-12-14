@@ -303,7 +303,7 @@ if want_kind in ('', 'codex'):
                 """SELECT id, cwd, title, first_user_message, updated_at
                    FROM threads
                    WHERE COALESCE(archived, 0) = 0
-                   ORDER BY updated_at DESC LIMIT 400"""
+                   ORDER BY updated_at DESC, id ASC LIMIT 400"""
             )
             for sid, cwd, title, first, upd in rows:
                 d = norm_dir(cwd)
@@ -338,7 +338,7 @@ if want_kind in ('', 'agy'):
                      AND COALESCE(nesting_depth, 0) = 0
                      AND COALESCE(killed, 0) = 0
                      AND (COALESCE(app_data_dir, '') = '' OR app_data_dir = 'antigravity-cli')
-                   ORDER BY last_modified_time DESC LIMIT 400"""
+                   ORDER BY last_modified_time DESC, conversation_id ASC LIMIT 400"""
             )
             for sid, title, preview, mod, uris_raw in rows:
                 try:
@@ -382,7 +382,7 @@ if want_kind in ('', 'devin'):
                           (SELECT content FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id LIMIT 1)
                    FROM sessions s
                    WHERE COALESCE(hidden, 0) = 0
-                   ORDER BY last_activity_at DESC LIMIT 300"""
+                   ORDER BY last_activity_at DESC, id ASC LIMIT 300"""
             )
             for sid, cwd, title, act, first in rows:
                 d = norm_dir(cwd)
@@ -427,7 +427,7 @@ if want_kind in ('', 'opencode'):
                     try:
                         rows = con.execute(
                             'SELECT id, directory, title, time_updated FROM ' + tbl +
-                            ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 300'
+                            ' WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC, id ASC LIMIT 300'
                         )
                         for sid, cwd, title, upd in rows:
                             if not sid or sid in seen_oc:
@@ -611,7 +611,7 @@ if want_kind in ('', 'pi'):
                 continue
             results.append({'id': sid, 'kind': 'pi', 'dir': cwd, 'ms': int(mtime * 1000), 'title': title, 'first': first})
 
-results.sort(key=lambda r: r.get('ms', 0), reverse=True)
+results.sort(key=lambda r: (-r.get('ms', 0), r.get('kind', ''), r.get('id', '')))
 sys.stdout.write(json.dumps({'sessions': results[:80], 'warnings': warnings}, ensure_ascii=False))
 `
 

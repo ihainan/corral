@@ -1131,7 +1131,7 @@ export function groupSettings(items: AdminSettingItem[]): { group: string; items
     const order = GROUP_ITEM_ORDER[group as SettingGroupKey]
     if (!order) return list
     const rank = new Map(order.map((k, idx) => [k, idx]))
-    return [...list].sort((a, b) => (rank.get(a.key) ?? 999) - (rank.get(b.key) ?? 999))
+    return [...list].sort((a, b) => (rank.get(a.key) ?? 999) - (rank.get(b.key) ?? 999) || a.key.localeCompare(b.key))
   }
   const out: { group: string; items: AdminSettingItem[] }[] = []
   for (const g of SETTING_GROUP_ORDER) {

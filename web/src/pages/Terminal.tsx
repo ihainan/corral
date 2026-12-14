@@ -2882,7 +2882,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((all) => {
-        const list = all.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at)
+        const list = all.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
         const i = list.findIndex((x) => x.id === id)
         if (list.length < 2 || i < 0) return toast(t('swipe.only'))
         const next = list[(i + dir + list.length) % list.length]
@@ -2942,7 +2942,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((l) => {
         noteSessions(l)
-        setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at))
+        setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
       .catch(() => setSessionsFailed(true))
   }

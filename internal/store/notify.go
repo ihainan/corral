@@ -984,7 +984,7 @@ func (s *Store) ForwardByID(ctx context.Context, id string) (*Forward, error) {
 
 func (s *Store) ListForwards(ctx context.Context, ownerID int64) ([]*Forward, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, owner_id, host_id, port, kind, sharing, created_at FROM forwards WHERE owner_id = ? AND kind = 'port' ORDER BY created_at DESC`, ownerID)
+		`SELECT id, owner_id, host_id, port, kind, sharing, created_at FROM forwards WHERE owner_id = ? AND kind = 'port' ORDER BY created_at DESC, id ASC`, ownerID)
 	if err != nil {
 		return nil, err
 	}

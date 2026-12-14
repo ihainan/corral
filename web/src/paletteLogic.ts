@@ -316,7 +316,7 @@ export function noteRecentAgent(
     if (!st) return
     const map = readRecentAgents(st)
     map[key] = at
-    const entries = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, RECENT_MAX)
+    const entries = Object.entries(map).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, RECENT_MAX)
     st.setItem(recentAgentsStorageKey(), JSON.stringify(Object.fromEntries(entries)))
   } catch {
     /* ignore storage quota / private mode */

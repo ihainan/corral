@@ -69,7 +69,7 @@ import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, typ
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
-import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
+import { pickMostUsedQuotaWindow, pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
@@ -5971,8 +5971,8 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   // (agy's by model family: of each window, the family that has used the most.)
   const groups = rawQuota?.groups
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
-    // (One past its reset counts as 0: so said, not left out — 11-23.)
-    groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
+    // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
+    pickMostUsedQuotaWindow(groups, pick, now)
   const wins = (
     [
       ['quota.fiveHour', 'five_hour' as ForecastWindowKind, shown?.five_hour ?? most((g) => g.five_hour)],

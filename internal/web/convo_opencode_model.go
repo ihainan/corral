@@ -316,7 +316,13 @@ func ocModelOpts(models []ocModelItem, providers map[string]bool, cur ocSessionR
 		if ra != rb {
 			return ra - rb
 		}
-		return strings.Compare(strings.ToLower(a.Name+" "+a.ID), strings.ToLower(b.Name+" "+b.ID))
+		if c := strings.Compare(strings.ToLower(a.Name+" "+a.ID), strings.ToLower(b.Name+" "+b.ID)); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.ProviderID, b.ProviderID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
 	})
 	if len(filtered) > 80 {
 		filtered = filtered[:80]

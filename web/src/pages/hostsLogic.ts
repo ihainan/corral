@@ -296,6 +296,15 @@ export function filterHostsList(hosts: Host[], query: string, order: 'name' | 'r
     .sort((a, b) => (order === 'recent' ? b.last_connected_at - a.last_connected_at : 0) || a.name.localeCompare(b.name) || a.id - b.id)
 }
 
+export function sortRunningSessions(
+  sessions: readonly SessionInfo[],
+  waitingIn: (s: SessionInfo) => number,
+): SessionInfo[] {
+  return [...sessions].sort(
+    (a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at || a.id.localeCompare(b.id),
+  )
+}
+
 export function filterRunningSessions(sessions: SessionInfo[], whichOf: (s: SessionInfo) => string, query: string): SessionInfo[] {
   const needle = query.trim().toLowerCase()
   if (!needle) return sessions

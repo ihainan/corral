@@ -1826,7 +1826,13 @@ func (s *Server) apiClaudeSessions(w http.ResponseWriter, r *http.Request) {
 				logs = append(logs, e)
 			}
 		}
-		sort.Slice(logs, func(i, j int) bool { return logs[i].ModTime().After(logs[j].ModTime()) })
+		sort.SliceStable(logs, func(i, j int) bool {
+			ti, tj := logs[i].ModTime(), logs[j].ModTime()
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return logs[i].Name() < logs[j].Name()
+		})
 		if len(logs) > maxSessionsListed {
 			logs = logs[:maxSessionsListed]
 		}

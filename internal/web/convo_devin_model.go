@@ -1141,8 +1141,14 @@ func devinGroupsFromDBSlugs(slugs []string) []devinModelGroup {
 		}
 	}
 	for i := range groups {
-		slices.SortFunc(groups[i].Variants, func(a, b devinModelVariant) int {
-			return devinEffortCanonOrder[a.Effort] - devinEffortCanonOrder[b.Effort]
+		slices.SortStableFunc(groups[i].Variants, func(a, b devinModelVariant) int {
+			if d := devinEffortCanonOrder[a.Effort] - devinEffortCanonOrder[b.Effort]; d != 0 {
+				return d
+			}
+			if c := strings.Compare(a.Effort, b.Effort); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Slug, b.Slug)
 		})
 	}
 	return groups
