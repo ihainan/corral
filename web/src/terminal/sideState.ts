@@ -2030,6 +2030,44 @@ export function formatBgRunningNote(
   return tr(fallbackKey)
 }
 
+// Single source of truth for whether the conversation header's clickable
+// background-tasks badge ("后台 N" / "N in background") is shown. Both the
+// header status logic and the badge rendering depend on this helper so text
+// and pill never diverge.
+export function shouldShowHeaderBgBadge(opts: {
+  bgCount: number
+  hasStopNote: boolean
+  hasConvo: boolean
+  convoStatus: string
+}): boolean {
+  return opts.bgCount > 0 && !opts.hasStopNote && opts.hasConvo && (opts.convoStatus === 'ready' || opts.convoStatus === 'none')
+}
+
+// When the header background badge is shown, omit the redundant header
+// "Working in the background" status (and its dot/container) because the
+// clickable badge already conveys background activity with its task count.
+// Read-failing notices, stop feedback notes, stale status ('stale'), and
+// cases where the badge is hidden keep header status text visible.
+export function shouldSuppressHeaderBgStatus(opts: {
+  bgBadgeShown: boolean
+  barPrimary?: string
+  failing: boolean
+  hasStopNote: boolean
+}): boolean {
+  return opts.bgBadgeShown && !opts.failing && !opts.hasStopNote && opts.barPrimary === 'bg'
+}
+
+// Secondary background note appended to done/failed header status ("· N subagents running").
+// Suppressed whenever the clickable header background badge is shown so background
+// work is not repeated in both the status text/tooltip and the badge.
+export function shouldShowHeaderBgNote(opts: {
+  bgBadgeShown: boolean
+  barPrimary?: string
+  hasBg?: boolean
+}): boolean {
+  return !opts.bgBadgeShown && Boolean(opts.hasBg) && (opts.barPrimary === 'done' || opts.barPrimary === 'failed')
+}
+
 export interface LiveTabMark {
   status: string
   mark: AgentStatusMark

@@ -16,7 +16,18 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const side = await loadTs('../src/terminal/sideState.ts')
 
 const { rowTasks, splitRowTasks, mergeAndSortChildren, splitIdleChildEntries, idleFoldLabelKey, buildAgentGroups } = order
-const { resolveAgentBgTasks, summarizeBgTasks, parentChildCounts, shouldKeepBgSheetOpen, liveRowCmds, mergeRowTasks, agentStatusMark } = side
+const {
+  resolveAgentBgTasks,
+  summarizeBgTasks,
+  parentChildCounts,
+  shouldKeepBgSheetOpen,
+  shouldShowHeaderBgBadge,
+  shouldSuppressHeaderBgStatus,
+  shouldShowHeaderBgNote,
+  liveRowCmds,
+  mergeRowTasks,
+  agentStatusMark,
+} = side
 
 function makeSharedFixture() {
   const herdrTasks = rowTasks(
@@ -352,7 +363,29 @@ for (const state of ['working', 'blocked', 'idle']) {
     'header status text must not be replaced by hostCmds background command count',
   )
   assert.ok(convoTsx.includes('className="convo-bar-bg"'), 'header must render persistent .convo-bar-bg badge')
-  assert.ok(convoTsx.includes('bgSummary.count > 0'), 'badge must hide when N === 0')
+  assert.match(
+    convoTsx,
+    /const showBgBadge = shouldShowHeaderBgBadge\(\{\s*bgCount:\s*bgSummary\.count,\s*hasStopNote:\s*!!stop,\s*hasConvo:\s*!!convo\.of,\s*convoStatus:\s*convo\.status,\s*\}\)/,
+    'Conversation.tsx must compute showBgBadge via single-source shouldShowHeaderBgBadge',
+  )
+  assert.ok(convoTsx.includes('{showBgBadge && (() => {'), 'badge JSX must reuse showBgBadge')
+  assert.ok(
+    convoTsx.includes("else if (barDisplay.primary === 'bg') {\n      if (!showBgBadge) status = t('convo.status.bg')"),
+    'header status must omit convo.status.bg when showBgBadge is true',
+  )
+  assert.ok(
+    convoTsx.includes('shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })'),
+    'barBgNote must be gated by shouldShowHeaderBgNote using showBgBadge',
+  )
+  assert.match(
+    convoTsx,
+    /shouldSuppressHeaderBgStatus\(\{\s*bgBadgeShown:\s*showBgBadge,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
+    'Conversation.tsx must return null for .convo-bar-status when shouldSuppressHeaderBgStatus is true so no empty container or dot remains',
+  )
+  assert.ok(
+    convoTsx.includes("(tipRow.bg === 'stale' && tipMark !== 'stale')"),
+    'sidebar hover card must not duplicate convo.status.bgStale when header status is already stale',
+  )
   assert.ok(convoTsx.includes('const bgOverflowCount = bgSummary.overflowCount'), 'overflow count must come from bgSummary, not turnOver-gated hostCmds')
   assert.ok(convoTsx.includes('shouldKeepBgSheetOpen('), 'Conversation.tsx must guard bgSheet via shouldKeepBgSheetOpen')
   assert.ok(convoTsx.includes('if (bgSheet && !bgSheetOpen) setBgSheet(false)'), 'Conversation.tsx must clear bgSheet when list empties')
@@ -364,6 +397,87 @@ for (const state of ['working', 'blocked', 'idle']) {
   for (const key of ['convo.bgBadge', 'convo.bgBadgeShow', 'convo.bgBadgeShow1', 'convo.bgListTitle']) {
     const matches = i18nTs.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length ?? 0
     assert.equal(matches, 2, `i18n key ${key} must exist in both zh and en`)
+  }
+}
+
+// 7. Header background status & badge deduplication (requirements 1-4):
+//    - Single-source visibility condition shouldShowHeaderBgBadge
+//    - Badge shown: omit bg status text/dot and omit done/failed barBgNote
+//    - Badge hidden (not ready, no convo, count 0, stop): preserve both texts
+//    - bgStale ('stale') is never suppressed even when badge is shown
+{
+  // (1) Single-source badge visibility
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'ready' }), true)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 2, hasStopNote: false, hasConvo: true, convoStatus: 'none' }), true)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 0, hasStopNote: false, hasConvo: true, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: true, hasConvo: true, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: false, convoStatus: 'ready' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'loading' }), false)
+  assert.equal(shouldShowHeaderBgBadge({ bgCount: 1, hasStopNote: false, hasConvo: true, convoStatus: 'error' }), false)
+
+  // (2) Badge shown -> suppress bg status and suppress done/failed barBgNote
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: false, hasStopNote: false }),
+    true,
+    'primary=bg must be suppressed when header bg badge is shown',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: true, barPrimary: 'done', hasBg: true }),
+    false,
+    'done barBgNote must be suppressed when header bg badge is shown',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: true, barPrimary: 'failed', hasBg: true }),
+    false,
+    'failed barBgNote must be suppressed when header bg badge is shown',
+  )
+
+  // (3) Badge hidden (loading/error/no convo/count 0) -> both texts stay visible
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: false, barPrimary: 'bg', failing: false, hasStopNote: false }),
+    false,
+    'primary=bg text stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'done', hasBg: true }),
+    true,
+    'done barBgNote stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'failed', hasBg: true }),
+    true,
+    'failed barBgNote stays visible when header bg badge is hidden',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'done', hasBg: false }),
+    false,
+    'done without bg work shows no barBgNote',
+  )
+  assert.equal(
+    shouldShowHeaderBgNote({ bgBadgeShown: false, barPrimary: 'working', hasBg: true }),
+    false,
+    'working primary does not append done/failed barBgNote',
+  )
+
+  // Failing / stop notes are never suppressed by bg badge
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: true, hasStopNote: false }),
+    false,
+    'failing read notice must not be suppressed',
+  )
+  assert.equal(
+    shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: 'bg', failing: false, hasStopNote: true }),
+    false,
+    'stop note must not be suppressed',
+  )
+
+  // (4) bgStale ('stale') and all other non-bg primaries are never suppressed
+  for (const primary of ['stale', 'blocked', 'done', 'failed', 'working', 'idle', 'unknown']) {
+    assert.equal(
+      shouldSuppressHeaderBgStatus({ bgBadgeShown: true, barPrimary: primary, failing: false, hasStopNote: false }),
+      false,
+      `primary=${primary} must never be suppressed by bg badge`,
+    )
   }
 }
 

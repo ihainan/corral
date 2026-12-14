@@ -15,7 +15,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -2393,6 +2393,12 @@ export function ConversationView({
         reconnecting: agent.reconnecting,
       })
     : null
+  const showBgBadge = shouldShowHeaderBgBadge({
+    bgCount: bgSummary.count,
+    hasStopNote: !!stop,
+    hasConvo: !!convo.of,
+    convoStatus: convo.status,
+  })
   let status = ''
   if (agent && barDisplay) {
     if (answered && waits) {
@@ -2414,7 +2420,7 @@ export function ConversationView({
             : 'convo.status.working',
       )
     } else if (barDisplay.primary === 'bg') {
-      status = t('convo.status.bg')
+      if (!showBgBadge) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
       status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
@@ -2428,7 +2434,7 @@ export function ConversationView({
     }
   }
   const barBgNote =
-    agent && barDisplay && (barDisplay.primary === 'done' || barDisplay.primary === 'failed') && barDisplay.hasBg
+    agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
       ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: agent.tasks, bgOverflow: agent.bgTasks?.overflowCount }), t, 'convo.status.bg')
       : ''
   let workedFor = ''
@@ -2801,7 +2807,7 @@ export function ConversationView({
         onPointerDownCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
         onFocusCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
       >
-      {(name.length > 0 || status || convo.failing || side || lead) && (
+      {(name.length > 0 || status || showBgBadge || convo.failing || side || lead) && (
         <div className="convo-bar">
           {lead}
           {side && wide && (
@@ -2843,6 +2849,21 @@ export function ConversationView({
             ) {
               return null
             }
+            if (
+              shouldSuppressHeaderBgStatus({
+                bgBadgeShown: showBgBadge,
+                barPrimary: barDisplay?.primary,
+                failing: convo.failing,
+                hasStopNote: !!stop,
+              })
+            ) {
+              return null
+            }
+            const showSpin = working && !convo.failing && !stop
+            const showDur = Boolean(workedFor && !agent?.bg)
+            if (!convo.failing && !stop && !showSpin && !status && !barBgNote && !showDur) {
+              return null
+            }
             const barTone =
               answered && waits
                 ? 'answered'
@@ -2856,7 +2877,7 @@ export function ConversationView({
             const cls = 'convo-bar-status' + (agent && !convo.failing && !stop && barTone ? ' is-' + barTone : '')
             const says = (
               <>
-                {working && !convo.failing && !stop && <span className="convo-spin" aria-hidden="true" />}
+                {showSpin && <span className="convo-spin" aria-hidden="true" />}
                 {convo.failing ? (
                   // (A phone with the banner under the header says it there: here only the dot.)
                   <span className={convo.status === 'ready' ? 'convo-paused-words' : undefined}>{t('convo.paused', { time: clockMs(convo.okAt) })}</span>
@@ -2866,7 +2887,7 @@ export function ConversationView({
                       {status && <span className="convo-bar-status-main">{status}</span>}
                       {barBgNote && <span className="convo-bar-bg-sub"> · {barBgNote}</span>}
                       {/* (How long: dropped where the bar is narrow, the name needing the room.) */}
-                      {workedFor && !agent?.bg && <span className="convo-bar-dur"> · {workedFor}</span>}
+                      {showDur && <span className="convo-bar-dur"> · {workedFor}</span>}
                     </>
                   )
                 )}
@@ -2874,7 +2895,7 @@ export function ConversationView({
             )
             return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
           })()}
-          {bgSummary.count > 0 && !stop && convo.of && (convo.status === 'ready' || convo.status === 'none') && (() => {
+          {showBgBadge && (() => {
             const singleOnly = bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
             const singleItem = singleOnly ? bgSummary.live[0] : null
             const expanded = singleItem
@@ -8090,10 +8111,10 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 )}
               </div>
             )}
-            {(tipRow.bg === 'running' || tipRow.bg === 'stale' || cmds.length > 0) && (
+            {(tipRow.bg === 'running' || (tipRow.bg === 'stale' && tipMark !== 'stale') || cmds.length > 0) && (
               <div className="convo-row-tip-cmds">
                 {tipRow.bg === 'running' && <div className="convo-row-tip-bgnote">{t('convo.list.bgAgents')}</div>}
-                {tipRow.bg === 'stale' && <div className="convo-row-tip-bgnote is-stale">{t('convo.status.bgStale')}</div>}
+                {tipRow.bg === 'stale' && tipMark !== 'stale' && <div className="convo-row-tip-bgnote is-stale">{t('convo.status.bgStale')}</div>}
                 {cmds.slice(0, 3).map((c, idx) => (
                   <div key={idx} className={'convo-row-tip-cmd' + (c.desc ? ' is-said' : '')}>
                     <SquareTerminal size={11} aria-hidden="true" />
