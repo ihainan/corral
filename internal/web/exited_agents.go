@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -40,6 +42,13 @@ const (
 	// exitedPendingEventTTL bounds how long an unmatched early exit event is kept.
 	exitedPendingEventTTL = 60 * time.Second
 
+	// exitedAgentPruneInterval controls periodic background SQLite cleanup of
+	// expired exited-agent records.
+	exitedAgentPruneInterval = time.Hour
+
+	// exitedInstMACPurpose is the vault MAC domain for opaque exited-agent instance IDs.
+	exitedInstMACPurpose = "exited-agent-inst-v1"
+
 	// Exit metadata confidence tiers (higher always wins when merging for the same instance).
 	exitConfInferred = 1 // pane disappeared / returned to shell / event without code or signal
 	exitConfReason   = 2 // explicit fatal text reason without numeric code or signal
@@ -69,6 +78,27 @@ func newExitToken() string {
 
 func validExitInstanceID(id string) bool {
 	return id != "" && len(id) <= 160 && exitedInstanceIDRE.MatchString(id)
+}
+
+// exitedAgentInstanceID derives an opaque, URL-safe, server-scoped instance ID
+// ("inst_<24-hex>") from (ownerID, hostID, backend, serverKey, stablePaneID, launchSeq).
+// Raw herdr terminal_id, host IDs, and '#' characters are never exposed to the browser,
+// and identical pane names on different users or hosts never collide.
+func exitedAgentInstanceID(s *Server, ownerID, hostID int64, backend, serverKey, stablePaneID string, launchSeq int) string {
+	canonical := fmt.Sprintf("v1\x00%d\x00%d\x00%s\x00%s\x00%s\x00%d",
+		ownerID, hostID, backend, serverKey, stablePaneID, launchSeq)
+	var tag []byte
+	if s != nil && s.vault != nil {
+		if signed, err := s.vault.SignMAC(exitedInstMACPurpose, []byte(canonical)); err == nil && len(signed) >= 12 {
+			tag = signed
+		}
+	}
+	if len(tag) < 12 {
+		mac := hmac.New(sha256.New, []byte(exitedInstMACPurpose))
+		_, _ = mac.Write([]byte(canonical))
+		tag = mac.Sum(nil)
+	}
+	return "inst_" + hex.EncodeToString(tag[:12])
 }
 
 func posixSignalName(sig int) string {
@@ -104,18 +134,6 @@ func posixSignalName(sig int) string {
 	}
 }
 
-// tmuxWrapperExitToCodeAndSignal converts a POSIX shell wait status ($?) from
-// our tmux launch wrapper into an exit code and (for 128+N fatal signals) signal name.
-func tmuxWrapperExitToCodeAndSignal(rawCode int) (*int, string) {
-	c := rawCode
-	if rawCode > 128 && rawCode <= 192 {
-		if sig := posixSignalName(rawCode - 128); sig != "" {
-			return &c, sig
-		}
-	}
-	return &c, ""
-}
-
 // classifyAgentExitDetailed classifies an agent exit with confidence tier:
 //   - explicit signal (non-empty, != "0") -> abnormal ("exit_signal:<SIG>"), exitConfExplicit
 //   - explicit non-zero exit code -> abnormal ("exit_code:<N>"), exitConfExplicit
@@ -126,6 +144,11 @@ func tmuxWrapperExitToCodeAndSignal(rawCode int) (*int, string) {
 func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool) (abnormal bool, failKind string, conf int) {
 	sig := strings.TrimSpace(signal)
 	if sig != "" && sig != "0" {
+		if n, err := strconv.Atoi(sig); err == nil && n > 0 {
+			if name := posixSignalName(n); name != "" {
+				sig = name
+			}
+		}
 		if len(sig) > 32 {
 			sig = sig[:32]
 		}
@@ -149,44 +172,123 @@ func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool)
 	return false, "", exitConfInferred
 }
 
-// tmuxExitFileRecord represents one exit-status record written by the tmux
-// launch wrapper into ${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/<token>.
+// tmuxExitFileRecord represents one exit-status record written by a pane-level
+// tmux pane-died hook into ${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/<token>.
+// ExitCode and Signal are populated strictly from tmux's #{pane_dead_status}
+// and #{pane_dead_signal}; 128+N exit codes are never guessed as signals.
 type tmuxExitFileRecord struct {
 	Token     string
 	ServerPID string
 	PaneID    string
-	ExitCode  int
+	ExitCode  *int
 	Signal    string
 	UnixSec   int64
 }
 
-// tmuxReadExitFilesSnippet is a POSIX sh snippet (no user input) that prints
-// valid Corral exit-status files from ~/.cache/corral/exits and removes them
-// once collected (also cleaning stale >24h files).
-const tmuxReadExitFilesSnippet = `_corral_edir="${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits"
-if [ -d "$_corral_edir" ]; then
-  _corral_ex=""
-  _corral_cnt=0
-  for _corral_ef in "$_corral_edir"/*; do
-    [ -f "$_corral_ef" ] && [ ! -L "$_corral_ef" ] || continue
-    case "$_corral_ef" in *.tmp) continue ;; esac
-    _corral_cnt=$((_corral_cnt + 1))
-    [ "$_corral_cnt" -le 64 ] || break
-    if _corral_ln=$(head -n 1 "$_corral_ef" 2>/dev/null); then
-      _corral_ex="${_corral_ex}${_corral_ln}
-"
-    fi
-    rm -f "$_corral_ef" 2>/dev/null
-  done
-  [ -n "$_corral_ex" ] && printf 'tmuxexits=%s\0' "$_corral_ex"
-fi`
-
-func tmuxReadExitFilesCommand() string {
-	return "/bin/sh -c " + quoteShellFixed(tmuxReadExitFilesSnippet)
-}
-
 func quoteShellFixed(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func sanitizeExitTokens(tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if !exitedTokenRE.MatchString(tok) {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// tmuxReadExitTokensSnippet returns a POSIX sh snippet that:
+//  1. Deletes ONLY deleteTokens (already durably persisted in SQLite).
+//  2. Reads ONLY readTokens (owned by the querying host/session) WITHOUT deleting them.
+//  3. Opportunistically removes stale orphaned exit files older than 24 hours.
+func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
+	reads := sanitizeExitTokens(readTokens)
+	dels := sanitizeExitTokens(deleteTokens)
+	if len(reads) == 0 && len(dels) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("_corral_edir=\"${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits\"\n")
+	b.WriteString("if [ -d \"$_corral_edir\" ]; then\n")
+	if len(dels) > 0 {
+		b.WriteString("  for _corral_dt in")
+		for _, tok := range dels {
+			b.WriteByte(' ')
+			b.WriteString(tok)
+		}
+		b.WriteString("; do\n")
+		b.WriteString("    rm -f \"$_corral_edir/$_corral_dt\" \"$_corral_edir/.$_corral_dt.tmp\" 2>/dev/null\n")
+		b.WriteString("  done\n")
+	}
+	if len(reads) > 0 {
+		b.WriteString("  _corral_ex=\"\"\n")
+		b.WriteString("  for _corral_rt in")
+		for _, tok := range reads {
+			b.WriteByte(' ')
+			b.WriteString(tok)
+		}
+		b.WriteString("; do\n")
+		b.WriteString("    _corral_ef=\"$_corral_edir/$_corral_rt\"\n")
+		b.WriteString("    [ -f \"$_corral_ef\" ] && [ ! -L \"$_corral_ef\" ] || continue\n")
+		b.WriteString("    if _corral_ln=$(head -n 1 \"$_corral_ef\" 2>/dev/null); then\n")
+		b.WriteString("      _corral_ex=\"${_corral_ex}${_corral_ln}\n\"\n")
+		b.WriteString("    fi\n")
+		b.WriteString("  done\n")
+		b.WriteString("  [ -n \"$_corral_ex\" ] && printf 'tmuxexits=%s\\0' \"$_corral_ex\"\n")
+	}
+	b.WriteString("  find \"$_corral_edir\" -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null || true\n")
+	b.WriteString("fi")
+	return b.String()
+}
+
+// tmuxCheckLiveAndReadExitTokensCommand builds a single read-only SSH command
+// run in onSessionBeforeClose (before the SSH transport closes on StateExited):
+//   - Lists live non-dead panes of tmux session sid (so a client detach never
+//     creates a fake exit for a still-running agent).
+//   - Reads ONLY readTokens (never deleting before SQLite persistence succeeds).
+//   - Deletes ONLY deleteTokens (already persisted).
+func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteTokens []string) string {
+	sock = sanitizeTmuxSocketArg(sock)
+	var b strings.Builder
+	b.WriteString(agentExtraPathSh)
+	b.WriteString("\nexport PATH\nunset TMUX TMUX_PANE\ntsock=")
+	b.WriteString(quoteShellFixed(sock))
+	b.WriteByte('\n')
+	b.WriteString(tmuxCmdHelperSh)
+	b.WriteByte('\n')
+	if sid != "" && tmuxSessionIDRE.MatchString(sid) {
+		b.WriteString("_corral_lp=$(tcmd list-panes -s -t ")
+		b.WriteString(quoteShellFixed(sid))
+		b.WriteString(" -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal}' 2>/dev/null || true)\n")
+		b.WriteString("[ -n \"$_corral_lp\" ] && printf 'tmuxlive=%s\\0' \"$_corral_lp\"\n")
+	}
+	if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+		b.WriteString(sn)
+		b.WriteByte('\n')
+	}
+	return "/bin/sh -c " + quoteShellFixed(b.String())
+}
+
+// tmuxDeleteExitTokensCommand deletes ONLY the specified persisted exit token files.
+func tmuxDeleteExitTokensCommand(deleteTokens []string) string {
+	dels := sanitizeExitTokens(deleteTokens)
+	if len(dels) == 0 {
+		return ""
+	}
+	sn := tmuxReadExitTokensSnippet(nil, dels)
+	return "/bin/sh -c " + quoteShellFixed(sn)
 }
 
 func parseTmuxExitFiles(raw string) []tmuxExitFileRecord {
@@ -196,32 +298,104 @@ func parseTmuxExitFiles(raw string) []tmuxExitFileRecord {
 	var out []tmuxExitFileRecord
 	for _, line := range strings.Split(raw, "\n") {
 		f := strings.Fields(strings.TrimSpace(line))
-		if len(f) < 6 || f[0] != "v1" {
+		if len(f) < 4 {
 			continue
 		}
-		tok, srvPID, paneID, codeStr, tsStr := f[1], f[2], f[3], f[4], f[5]
-		if !exitedTokenRE.MatchString(tok) || !tmuxPane.MatchString(paneID) {
-			continue
-		}
-		if srvPID != "" {
-			if _, err := strconv.ParseInt(srvPID, 10, 64); err != nil {
+		if f[0] == "v2" {
+			// v2 <tok> <srv_pid> <pane_id> status=<N> signal=<M> ts=<T>
+			tok, srvPID, paneID := f[1], f[2], f[3]
+			if !exitedTokenRE.MatchString(tok) || !tmuxPane.MatchString(paneID) {
 				continue
 			}
+			if srvPID != "" && srvPID != "-" {
+				if _, err := strconv.ParseInt(srvPID, 10, 64); err != nil {
+					continue
+				}
+			} else {
+				srvPID = ""
+			}
+			var exitCode *int
+			var sig string
+			var ts int64
+			for _, kv := range f[4:] {
+				k, v, ok := strings.Cut(kv, "=")
+				if !ok {
+					continue
+				}
+				switch k {
+				case "status":
+					if v != "" {
+						if ec, err := strconv.Atoi(v); err == nil && ec >= 0 && ec <= 255 {
+							c := ec
+							exitCode = &c
+						}
+					}
+				case "signal":
+					if v != "" && v != "0" {
+						if n, err := strconv.Atoi(v); err == nil && n > 0 {
+							if name := posixSignalName(n); name != "" {
+								sig = name
+							} else {
+								sig = strconv.Itoa(n)
+							}
+						} else if len(v) <= 32 {
+							sig = v
+						}
+					}
+				case "ts":
+					ts, _ = strconv.ParseInt(v, 10, 64)
+				}
+			}
+			out = append(out, tmuxExitFileRecord{
+				Token:     tok,
+				ServerPID: srvPID,
+				PaneID:    paneID,
+				ExitCode:  exitCode,
+				Signal:    sig,
+				UnixSec:   ts,
+			})
 		}
-		ec, err := strconv.Atoi(codeStr)
-		if err != nil || ec < 0 || ec > 255 {
+	}
+	return out
+}
+
+// tmuxLivePaneCheck parses the tmuxlive= output from tmuxCheckLiveAndReadExitTokensCommand.
+type tmuxLivePaneCheck struct {
+	PaneID     string
+	Dead       bool
+	DeadStatus *int
+	DeadSignal string
+}
+
+func parseTmuxLiveCheck(raw string) map[string]tmuxLivePaneCheck {
+	out := map[string]tmuxLivePaneCheck{}
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || !tmuxPane.MatchString(f[0]) {
 			continue
 		}
-		ts, _ := strconv.ParseInt(tsStr, 10, 64)
-		_, sig := tmuxWrapperExitToCodeAndSignal(ec)
-		out = append(out, tmuxExitFileRecord{
-			Token:     tok,
-			ServerPID: srvPID,
-			PaneID:    paneID,
-			ExitCode:  ec,
-			Signal:    sig,
-			UnixSec:   ts,
-		})
+		rec := tmuxLivePaneCheck{
+			PaneID: f[0],
+			Dead:   f[1] == "1",
+		}
+		if rec.Dead {
+			if len(f) >= 3 && f[2] != "" && f[2] != "-" {
+				if ec, err := strconv.Atoi(f[2]); err == nil && ec >= 0 && ec <= 255 {
+					c := ec
+					rec.DeadStatus = &c
+				}
+			}
+			if len(f) >= 4 && f[3] != "" && f[3] != "0" && f[3] != "-" {
+				if n, err := strconv.Atoi(f[3]); err == nil && n > 0 {
+					if name := posixSignalName(n); name != "" {
+						rec.DeadSignal = name
+					} else {
+						rec.DeadSignal = strconv.Itoa(n)
+					}
+				}
+			}
+		}
+		out[rec.PaneID] = rec
 	}
 	return out
 }
@@ -270,6 +444,7 @@ func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 		Exited:       true,
 		ExitCode:     cloneIntPtr(r.ExitCode),
 		ExitSignal:   r.ExitSignal,
+		ExitReason:   r.ExitReason,
 		ExitAbnormal: r.ExitAbnormal,
 	}
 	if r.ExitAbnormal {
@@ -282,16 +457,73 @@ func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 	return ag
 }
 
+func isForeignKeyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "foreign key")
+}
+
 // exitedAgentManager manages bounded, monotonically merged, SQLite-persisted
 // exited-agent records keyed by (ownerID, hostID, instanceID).
 type exitedAgentManager struct {
-	mu      sync.Mutex
-	s       *Server
-	loaded  map[int64]bool                                 // ownerID -> loaded from SQLite
-	records map[int64]map[int64]map[string]*store.ExitedAgent // ownerID -> hostID -> instanceID -> record
+	mu       sync.Mutex
+	writeMu  sync.Mutex // serializes SQLite mutations so concurrent recordExit calls never write out of order
+	s        *Server
+	loaded   map[int64]bool                                    // ownerID -> loaded from SQLite
+	records  map[int64]map[int64]map[string]*store.ExitedAgent // ownerID -> hostID -> instanceID -> record
+	onEvict  func(ownerID, hostID int64, evicted []string)
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
-func (m *exitedAgentManager) ensureLoadedLocked(ctx context.Context, ownerID int64, nowMs int64) {
+func (m *exitedAgentManager) startPruner() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.stopCh != nil {
+		m.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	m.stopCh = stopCh
+	m.mu.Unlock()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.pruneAllExpired(context.Background())
+		t := time.NewTicker(exitedAgentPruneInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-t.C:
+				m.pruneAllExpired(context.Background())
+			}
+		}
+	}()
+}
+
+func (m *exitedAgentManager) shutdown() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	stopCh := m.stopCh
+	m.mu.Unlock()
+	if stopCh == nil {
+		return
+	}
+	m.stopOnce.Do(func() { close(stopCh) })
+	m.wg.Wait()
+}
+
+func (m *exitedAgentManager) ensureLoadedLocked(ctx context.Context, ownerID int64, nowMs int64) bool {
 	if m.records == nil {
 		m.records = map[int64]map[int64]map[string]*store.ExitedAgent{}
 	}
@@ -299,20 +531,27 @@ func (m *exitedAgentManager) ensureLoadedLocked(ctx context.Context, ownerID int
 		m.loaded = map[int64]bool{}
 	}
 	if m.loaded[ownerID] {
-		return
+		return true
 	}
-	m.loaded[ownerID] = true
 	if m.s == nil || m.s.store == nil || ownerID <= 0 {
-		return
+		m.loaded[ownerID] = true
+		return true
 	}
-	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// Detach from request cancellation so a single aborted browser navigation
+	// does not fail the initial SQLite load; on genuine DB error leave loaded=false
+	// so the next call retries.
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	qctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 	rows, err := m.s.store.ListExitedAgents(qctx, ownerID, nowMs)
 	cancel()
 	if err != nil {
 		if m.s.log != nil {
 			m.s.log.Warn("exited agents load failed", "owner", ownerID, "err", err)
 		}
-		return
+		return false
 	}
 	byHost := m.records[ownerID]
 	if byHost == nil {
@@ -324,8 +563,12 @@ func (m *exitedAgentManager) ensureLoadedLocked(ctx context.Context, ownerID int
 		if byHost[rc.HostID] == nil {
 			byHost[rc.HostID] = map[string]*store.ExitedAgent{}
 		}
-		byHost[rc.HostID][rc.InstanceID] = &rc
+		if _, exists := byHost[rc.HostID][rc.InstanceID]; !exists {
+			byHost[rc.HostID][rc.InstanceID] = &rc
+		}
 	}
+	m.loaded[ownerID] = true
+	return true
 }
 
 func (m *exitedAgentManager) pruneAndCapLocked(ownerID, hostID, nowMs int64) []string {
@@ -374,6 +617,30 @@ func (m *exitedAgentManager) pruneAndCapLocked(ownerID, hostID, nowMs int64) []s
 	return evicted
 }
 
+func (m *exitedAgentManager) deleteFromStore(ctx context.Context, ownerID, hostID int64, ids []string) {
+	if m == nil || len(ids) == 0 || m.s == nil || m.s.store == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	m.writeMu.Lock()
+	ectx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+	_ = m.s.store.DeleteExitedAgents(ectx, ownerID, hostID, ids)
+	cancel()
+	m.writeMu.Unlock()
+}
+
+func (m *exitedAgentManager) notifyEvicted(ownerID, hostID int64, evicted []string) {
+	if m == nil || len(evicted) == 0 {
+		return
+	}
+	if m.onEvict != nil {
+		m.onEvict(ownerID, hostID, evicted)
+	}
+}
+
 // recordExit merges an exited-agent observation into the store for (ownerID, hostID, instanceID).
 // Higher confidence always beats lower confidence; at equal confidence, stale lower-seq updates
 // are ignored. Returns the resulting record and whether it changed.
@@ -391,6 +658,11 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if in.Round <= 0 {
 		in.Round = 1
 	}
+
+	// Serialize memory-merge + SQLite write so two concurrent recordExit calls for
+	// the same instance cannot commit to SQLite out of order.
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
 	m.mu.Lock()
 	m.ensureLoadedLocked(ctx, in.OwnerID, nowMs)
@@ -434,6 +706,10 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 		changed = true
 	} else {
 		r := cloneExitedAgent(*existing)
+		if in.LaunchSeq > r.LaunchSeq {
+			r.LaunchSeq = in.LaunchSeq
+			changed = true
+		}
 		// Enrich missing descriptive fields regardless of exit-classification precedence.
 		if r.Agent == "" && in.Agent != "" {
 			r.Agent = in.Agent
@@ -476,18 +752,22 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 			shouldReplaceExit = true
 		} else if in.Confidence == r.Confidence {
 			if in.Seq > 0 && r.Seq > 0 && in.Seq < r.Seq {
-				// Stale older observation at equal confidence: ignore.
 				shouldReplaceExit = false
 			} else if r.Confidence == exitConfExplicit {
-				// Already have explicit exit metadata: only enrich missing complementary code/signal.
 				if r.ExitSignal == "" && in.ExitSignal != "" {
 					r.ExitSignal = in.ExitSignal
 					r.ExitAbnormal = true
 					r.FailKind = "exit_signal:" + in.ExitSignal
+					if in.Seq > r.Seq {
+						r.Seq = in.Seq
+					}
 					changed = true
 				}
 				if r.ExitCode == nil && in.ExitCode != nil {
 					r.ExitCode = cloneIntPtr(in.ExitCode)
+					if in.Seq > r.Seq {
+						r.Seq = in.Seq
+					}
 					changed = true
 				}
 			} else if in.ExitAbnormal && !r.ExitAbnormal {
@@ -506,14 +786,14 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 			r.Source = in.Source
 			if in.Seq > r.Seq {
 				r.Seq = in.Seq
+			} else if r.Seq > 0 {
+				r.Seq++
 			}
 			if r.ExitAbnormal {
 				if r.FailKind == "" {
 					r.FailKind = "exit_unknown"
 				}
 				if !wasAbnormal {
-					// Upgraded from normal -> abnormal: allocate a fresh unread round so
-					// any prior seen request cannot silence the newly confirmed failure.
 					nextRound := r.Round + 1
 					if in.Round > nextRound {
 						nextRound = in.Round
@@ -524,7 +804,6 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 					r.ExpiresAt = nowMs + exitedAgentUnseenAbnormalTTL.Milliseconds()
 				}
 			} else {
-				// Downgraded from inferred abnormal -> explicit normal (exit_code=0).
 				r.FailKind = ""
 				r.Seen = true
 				r.SeenAt = nowMs
@@ -547,44 +826,88 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	m.mu.Unlock()
 
 	if st != nil && in.OwnerID > 0 && in.HostID > 0 {
+		baseCtx := context.Background()
+		if ctx != nil {
+			baseCtx = context.WithoutCancel(ctx)
+		}
 		if changed {
-			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = st.UpsertExitedAgent(pctx, result)
+			pctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+			err := st.UpsertExitedAgent(pctx, result)
 			cancel()
+			if isForeignKeyErr(err) {
+				// Host or user was deleted concurrently: purge the orphaned in-memory copy.
+				m.mu.Lock()
+				if hm := m.records[in.OwnerID][in.HostID]; hm != nil {
+					delete(hm, in.InstanceID)
+				}
+				m.mu.Unlock()
+				return result, false
+			}
 		}
 		if len(evicted) > 0 {
-			ectx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			ectx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 			_ = st.DeleteExitedAgents(ectx, in.OwnerID, in.HostID, evicted)
 			cancel()
 		}
 	}
+	if len(evicted) > 0 {
+		m.notifyEvicted(in.OwnerID, in.HostID, evicted)
+	}
 	return result, changed
 }
 
-// markSeen marks an exited instance as seen only if instanceID and round match
-// (and session matches when both are non-empty).
-func (m *exitedAgentManager) markSeen(ctx context.Context, ownerID int64, instanceID string, round int64, session string) (bool, *store.ExitedAgent, error) {
+// markSeen marks an exited instance as seen only if (ownerID, hostID when > 0,
+// instanceID, round) match (and session matches when both are non-empty).
+func (m *exitedAgentManager) markSeen(ctx context.Context, ownerID, hostID int64, instanceID string, round int64, session string) (bool, *store.ExitedAgent, error) {
 	if m == nil || instanceID == "" || round <= 0 {
 		return false, nil, nil
 	}
 	nowMs := exitedNow().UnixMilli()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	m.mu.Lock()
 	m.ensureLoadedLocked(ctx, ownerID, nowMs)
 	var target *store.ExitedAgent
-	var hostID int64
-	for hid, hm := range m.records[ownerID] {
-		if r, ok := hm[instanceID]; ok {
-			if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
-				delete(hm, instanceID)
-				continue
+	resolvedHostID := hostID
+	var expiredIDs []string
+	if hostID > 0 {
+		if hm := m.records[ownerID][hostID]; hm != nil {
+			if r, ok := hm[instanceID]; ok {
+				if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
+					delete(hm, instanceID)
+					expiredIDs = append(expiredIDs, instanceID)
+				} else {
+					target = r
+				}
 			}
-			target = r
-			hostID = hid
-			break
+		}
+	} else {
+		for hid, hm := range m.records[ownerID] {
+			if r, ok := hm[instanceID]; ok {
+				if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
+					delete(hm, instanceID)
+					expiredIDs = append(expiredIDs, instanceID)
+					resolvedHostID = hid
+					continue
+				}
+				target = r
+				resolvedHostID = hid
+				break
+			}
 		}
 	}
 	if target == nil || target.Seen || target.Round != round {
+		st := (*store.Store)(nil)
+		if m.s != nil {
+			st = m.s.store
+		}
 		m.mu.Unlock()
+		if st != nil && len(expiredIDs) > 0 && ownerID > 0 && resolvedHostID > 0 {
+			ectx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = st.DeleteExitedAgents(ectx, ownerID, resolvedHostID, expiredIDs)
+			cancel()
+		}
 		return false, nil, nil
 	}
 	if session != "" && target.AgentSession != "" && target.AgentSession != session {
@@ -598,9 +921,9 @@ func (m *exitedAgentManager) markSeen(ctx context.Context, ownerID int64, instan
 	}
 	m.mu.Unlock()
 
-	if st != nil && ownerID > 0 && hostID > 0 {
+	if st != nil && ownerID > 0 && resolvedHostID > 0 {
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := st.MarkExitedAgentSeen(pctx, ownerID, hostID, instanceID, round, nowMs, expiresAt, nowMs)
+		_, err := st.MarkExitedAgentSeen(pctx, ownerID, resolvedHostID, instanceID, round, nowMs, expiresAt, nowMs)
 		cancel()
 		if err != nil {
 			return false, nil, err
@@ -609,7 +932,7 @@ func (m *exitedAgentManager) markSeen(ctx context.Context, ownerID int64, instan
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if hm := m.records[ownerID][hostID]; hm != nil {
+	if hm := m.records[ownerID][resolvedHostID]; hm != nil {
 		if r, ok := hm[instanceID]; ok && !r.Seen && r.Round == round {
 			r.Seen = true
 			r.SeenAt = nowMs
@@ -622,29 +945,49 @@ func (m *exitedAgentManager) markSeen(ctx context.Context, ownerID int64, instan
 	return false, nil, nil
 }
 
-// markUnread marks an exited instance (normal or abnormal) as unread so it
-// re-enters "Needs you" until viewed again.
-func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID int64, instanceID string, session string) (bool, *store.ExitedAgent, error) {
+// markUnread marks an exited instance (normal or abnormal) as unread and advances
+// its round monotonically so delayed /seen requests for the prior round cannot
+// silently undo the user's unread action.
+func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID, hostID int64, instanceID string, expectedRound int64, session string) (bool, *store.ExitedAgent, error) {
 	if m == nil || instanceID == "" {
 		return false, nil, nil
 	}
 	nowMs := exitedNow().UnixMilli()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	m.mu.Lock()
 	m.ensureLoadedLocked(ctx, ownerID, nowMs)
 	var target *store.ExitedAgent
-	var hostID int64
-	for hid, hm := range m.records[ownerID] {
-		if r, ok := hm[instanceID]; ok {
-			if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
-				delete(hm, instanceID)
-				continue
+	resolvedHostID := hostID
+	if hostID > 0 {
+		if hm := m.records[ownerID][hostID]; hm != nil {
+			if r, ok := hm[instanceID]; ok {
+				if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
+					delete(hm, instanceID)
+				} else {
+					target = r
+				}
 			}
-			target = r
-			hostID = hid
-			break
+		}
+	} else {
+		for hid, hm := range m.records[ownerID] {
+			if r, ok := hm[instanceID]; ok {
+				if r.ExpiresAt > 0 && nowMs >= r.ExpiresAt {
+					delete(hm, instanceID)
+					continue
+				}
+				target = r
+				resolvedHostID = hid
+				break
+			}
 		}
 	}
 	if target == nil {
+		m.mu.Unlock()
+		return false, nil, nil
+	}
+	if expectedRound > 0 && target.Round != expectedRound {
 		m.mu.Unlock()
 		return false, nil, nil
 	}
@@ -652,7 +995,8 @@ func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID int64, inst
 		m.mu.Unlock()
 		return false, nil, nil
 	}
-	nextRound := target.Round
+	prevRound := target.Round
+	nextRound := prevRound + 1
 	if nextRound <= 0 {
 		nextRound = 1
 	}
@@ -663,9 +1007,9 @@ func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID int64, inst
 	}
 	m.mu.Unlock()
 
-	if st != nil && ownerID > 0 && hostID > 0 {
+	if st != nil && ownerID > 0 && resolvedHostID > 0 {
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := st.MarkExitedAgentUnread(pctx, ownerID, hostID, instanceID, nextRound, expiresAt, nowMs)
+		_, err := st.MarkExitedAgentUnread(pctx, ownerID, resolvedHostID, instanceID, prevRound, nextRound, expiresAt, nowMs)
 		cancel()
 		if err != nil {
 			return false, nil, err
@@ -674,9 +1018,10 @@ func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID int64, inst
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if hm := m.records[ownerID][hostID]; hm != nil {
-		if r, ok := hm[instanceID]; ok {
+	if hm := m.records[ownerID][resolvedHostID]; hm != nil {
+		if r, ok := hm[instanceID]; ok && r.Round == prevRound {
 			r.Seen = false
+			r.SeenAt = 0
 			r.Round = nextRound
 			r.ExpiresAt = expiresAt
 			r.UpdatedAt = nowMs
@@ -692,15 +1037,27 @@ func (m *exitedAgentManager) listForOwner(ctx context.Context, ownerID int64) []
 		return nil
 	}
 	nowMs := exitedNow().UnixMilli()
+	type evPair struct {
+		hostID int64
+		ids    []string
+	}
+	var evictedAll []evPair
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked(ctx, ownerID, nowMs)
 	var out []store.ExitedAgent
 	for hid := range m.records[ownerID] {
-		_ = m.pruneAndCapLocked(ownerID, hid, nowMs)
+		if ev := m.pruneAndCapLocked(ownerID, hid, nowMs); len(ev) > 0 {
+			evictedAll = append(evictedAll, evPair{hostID: hid, ids: ev})
+		}
 		for _, r := range m.records[ownerID][hid] {
 			out = append(out, cloneExitedAgent(*r))
 		}
+	}
+	m.mu.Unlock()
+
+	for _, ep := range evictedAll {
+		m.deleteFromStore(ctx, ownerID, ep.hostID, ep.ids)
+		m.notifyEvicted(ownerID, ep.hostID, ep.ids)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ExitedAt != out[j].ExitedAt {
@@ -711,19 +1068,15 @@ func (m *exitedAgentManager) listForOwner(ctx context.Context, ownerID int64) []
 	return out
 }
 
-func (m *exitedAgentManager) listForScope(ctx context.Context, ownerID, hostID int64, backend, serverKey, sessionID string) []store.ExitedAgent {
+func (m *exitedAgentManager) listForScope(ctx context.Context, ownerID, hostID int64, backend, serverKey, sessionID string) ([]store.ExitedAgent, bool) {
 	if m == nil {
-		return nil
+		return nil, true
 	}
 	nowMs := exitedNow().UnixMilli()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked(ctx, ownerID, nowMs)
-	_ = m.pruneAndCapLocked(ownerID, hostID, nowMs)
+	loaded := m.ensureLoadedLocked(ctx, ownerID, nowMs)
+	ev := m.pruneAndCapLocked(ownerID, hostID, nowMs)
 	hm := m.records[ownerID][hostID]
-	if len(hm) == 0 {
-		return nil
-	}
 	var out []store.ExitedAgent
 	for _, r := range hm {
 		if backend != "" && r.Backend != backend {
@@ -737,13 +1090,94 @@ func (m *exitedAgentManager) listForScope(ctx context.Context, ownerID, hostID i
 		}
 		out = append(out, cloneExitedAgent(*r))
 	}
+	m.mu.Unlock()
+
+	if len(ev) > 0 {
+		m.deleteFromStore(ctx, ownerID, hostID, ev)
+		m.notifyEvicted(ownerID, hostID, ev)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ExitedAt != out[j].ExitedAt {
 			return out[i].ExitedAt > out[j].ExitedAt
 		}
 		return out[i].InstanceID < out[j].InstanceID
 	})
-	return out
+	return out, loaded
+}
+
+// maxLaunchSeqsForHost returns the highest persisted launch_seq per stablePaneID
+// for (ownerID, hostID, backend, serverKey) so restart recovery never resets
+// launchSeq back to 0 and collides with a historical instance.
+func (m *exitedAgentManager) maxLaunchSeqsForHost(ctx context.Context, ownerID, hostID int64, backend, serverKey string) (map[string]int, bool) {
+	if m == nil || ownerID <= 0 || hostID <= 0 {
+		return nil, true
+	}
+	nowMs := exitedNow().UnixMilli()
+	m.mu.Lock()
+	loaded := m.ensureLoadedLocked(ctx, ownerID, nowMs)
+	hm := m.records[ownerID][hostID]
+	var seqs map[string]int
+	for _, r := range hm {
+		if backend != "" && r.Backend != backend {
+			continue
+		}
+		if serverKey != "" && r.ServerKey != "" && r.ServerKey != serverKey {
+			continue
+		}
+		if r.StablePaneID == "" {
+			continue
+		}
+		ls := r.LaunchSeq
+		if ls <= 0 {
+			ls = 1
+		}
+		if seqs == nil {
+			seqs = map[string]int{}
+		}
+		if ls > seqs[r.StablePaneID] {
+			seqs[r.StablePaneID] = ls
+		}
+	}
+	m.mu.Unlock()
+	return seqs, loaded
+}
+
+// pruneAllExpired deletes expired exited-agent records from both memory and SQLite.
+func (m *exitedAgentManager) pruneAllExpired(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	nowMs := exitedNow().UnixMilli()
+	type evKey struct {
+		ownerID int64
+		hostID  int64
+		ids     []string
+	}
+	var evicted []evKey
+	m.mu.Lock()
+	for uid, byHost := range m.records {
+		for hid := range byHost {
+			if ev := m.pruneAndCapLocked(uid, hid, nowMs); len(ev) > 0 {
+				evicted = append(evicted, evKey{ownerID: uid, hostID: hid, ids: ev})
+			}
+		}
+	}
+	st := (*store.Store)(nil)
+	if m.s != nil {
+		st = m.s.store
+	}
+	m.mu.Unlock()
+
+	if st != nil {
+		m.writeMu.Lock()
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = st.PruneExitedAgents(pctx, nowMs)
+		cancel()
+		m.writeMu.Unlock()
+	}
+	for _, e := range evicted {
+		m.notifyEvicted(e.ownerID, e.hostID, e.ids)
+	}
 }
 
 func (m *exitedAgentManager) forgetHost(ownerID, hostID int64) {
@@ -801,6 +1235,10 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 	for _, rec := range recs {
 		hname := hostNames[rec.HostID]
 		if hname == "" {
+			// Skip any record whose host no longer exists.
+			if s.store != nil {
+				continue
+			}
 			hname = fmt.Sprintf("host-%d", rec.HostID)
 		}
 		items = append(items, apiExitedAgentItem{
@@ -819,7 +1257,7 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"agents": items})
 }
 
-// POST /api/exited-agents/seen {"instance_id": "...", "round": N, "session": "..."}
+// POST /api/exited-agents/seen {"instance_id": "...", "host_id": H, "round": N, "session": "..."}
 func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 	if !s.exitedAgentsEnabled() {
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": false})
@@ -827,6 +1265,7 @@ func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 	}
 	var b struct {
 		InstanceID string `json:"instance_id"`
+		HostID     int64  `json:"host_id"`
 		Round      int64  `json:"round"`
 		Session    string `json:"session"`
 	}
@@ -835,7 +1274,7 @@ func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	marked, rec, err := s.exitedAgents.markSeen(r.Context(), u.ID, b.InstanceID, b.Round, b.Session)
+	marked, rec, err := s.exitedAgents.markSeen(r.Context(), u.ID, b.HostID, b.InstanceID, b.Round, b.Session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
@@ -847,7 +1286,7 @@ func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 }
 
-// POST /api/exited-agents/unread {"instance_id": "...", "session": "..."}
+// POST /api/exited-agents/unread {"instance_id": "...", "host_id": H, "round": N, "session": "..."}
 func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 	if !s.exitedAgentsEnabled() {
 		writeJSON(w, http.StatusOK, map[string]bool{"unread": false})
@@ -855,6 +1294,8 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 	}
 	var b struct {
 		InstanceID string `json:"instance_id"`
+		HostID     int64  `json:"host_id"`
+		Round      int64  `json:"round"`
 		Session    string `json:"session"`
 	}
 	if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
@@ -866,7 +1307,7 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	marked, rec, err := s.exitedAgents.markUnread(r.Context(), u.ID, b.InstanceID, b.Session)
+	marked, rec, err := s.exitedAgents.markUnread(r.Context(), u.ID, b.HostID, b.InstanceID, b.Round, b.Session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
@@ -879,14 +1320,25 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 }
 
 // syncExitedRecordStateToWatchers updates any running herdr or tmux watcher's
-// in-memory copy of an exited record and republishes its summary.
+// in-memory copy of an exited record (strictly scoped to ownerID and hostID)
+// and republishes its summary.
 func (s *Server) syncExitedRecordStateToWatchers(ownerID int64, rec store.ExitedAgent) {
 	if s == nil {
 		return
 	}
 	if rec.Backend == store.PersistHerdr {
-		s.herdrSocks.syncExitedSeenState(rec.InstanceID, rec.Seen, rec.Round, rec.ExpiresAt)
+		s.herdrSocks.syncExitedSeenState(ownerID, rec.HostID, rec.InstanceID, rec.Seen, rec.Round, rec.ExpiresAt)
 	} else if rec.Backend == store.PersistTmux {
-		s.tmuxWatch.syncExitedRecord(ownerID, rec)
+		s.tmuxWatch.syncExitedRecord(ownerID, rec.HostID, rec)
 	}
+}
+
+// evictExitedRecordsFromWatchers removes records evicted by the central
+// per-(owner, host) 50-record cap from all running herdr and tmux watchers.
+func (s *Server) evictExitedRecordsFromWatchers(ownerID, hostID int64, evicted []string) {
+	if s == nil || len(evicted) == 0 {
+		return
+	}
+	s.herdrSocks.evictExitedInstances(ownerID, hostID, evicted)
+	s.tmuxWatch.evictExitedInstances(ownerID, hostID, evicted)
 }

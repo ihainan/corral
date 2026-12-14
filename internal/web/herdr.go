@@ -95,8 +95,9 @@ type herdrAgent struct {
 	ThreadTitle string `json:"thread_title,omitempty"`
 	BareTitle   bool   `json:"bare_title,omitempty"`
 	// TerminalID is herdr's terminal instance id for this pane (when reported),
-	// used for occupant-checked lineage actions.
-	TerminalID string `json:"terminal_id,omitempty"`
+	// used internally on the server for occupant-checked lineage and instance
+	// tracking — never serialized to the browser (see TestStatusMark).
+	TerminalID string `json:"-"`
 	// ParentPane, ParentTermID, ParentSession, LineageSource describe a
 	// confirmed parent-child relation within the same herdr server.
 	ParentPane    string `json:"parent_pane,omitempty"`
@@ -124,6 +125,7 @@ type herdrAgent struct {
 	Exited       bool   `json:"exited,omitempty"`
 	ExitCode     *int   `json:"exit_code,omitempty"`
 	ExitSignal   string `json:"exit_signal,omitempty"`
+	ExitReason   string `json:"-"` // server-internal exit reason preserved across summarize -> decorateExits
 	ExitAbnormal bool   `json:"exit_abnormal,omitempty"`
 	// Tmux-only metadata (omitted for herdr panes): pane index inside its
 	// window and the pane's foreground command (`pane_current_command`).
@@ -191,8 +193,9 @@ type herdrSummary struct {
 	KeysUnknown bool              `json:"keys_unknown,omitempty"`
 	// Internal snapshot metadata populated by summarize() for monotonic exit
 	// reconciliation (never serialized).
-	snapEventSeq uint64
-	shellPanes   map[string]string // paneID -> terminalID for live panes with no running agent
+	snapEventSeq    uint64
+	hasSnapEventSeq bool
+	shellPanes      map[string]string // paneID -> terminalID for live panes with no running agent
 }
 
 // agentTimes holds when each pane's agent last changed status, as seen by
@@ -383,7 +386,14 @@ func classifyAgentExit(code *int, signal, reason string) (abnormal bool, failKin
 
 func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, exitedEnabled ...bool) herdrSummary {
 	trackExits := len(exitedEnabled) > 0 && exitedEnabled[0]
-	out := herdrSummary{T: "herdr", Session: session, Version: s.Version, Workspaces: []herdrWorkspace{}, snapEventSeq: s.EventSeq}
+	out := herdrSummary{
+		T:               "herdr",
+		Session:         session,
+		Version:         s.Version,
+		Workspaces:      []herdrWorkspace{},
+		snapEventSeq:    s.EventSeq,
+		hasSnapEventSeq: s.HasEventSeq || s.EventSeq > 0,
+	}
 	idx := map[string]int{}
 	for _, w := range s.Workspaces {
 		idx[w.ID] = len(out.Workspaces)
@@ -452,6 +462,7 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 			ag.Exited = true
 			ag.ExitCode = cloneIntPtr(p.ExitCode)
 			ag.ExitSignal = strings.TrimSpace(p.ExitSignal)
+			ag.ExitReason = strings.TrimSpace(p.ExitReason)
 			ag.ExitAbnormal = abnormal
 			if abnormal {
 				ag.Status = herdr.StatusDone
@@ -508,6 +519,9 @@ func herdrSessionOK(paneAgent, source, agent, value string) bool {
 // herdrSockets remembers which herdr socket each terminal session is
 // watching, and the agent sessions its panes run, as herdr last said.
 type herdrSockets struct {
+	// Lock order: seenRounds.mu may call back into herdrSockets.mu (via
+	// sameSessionLocked -> paneSameClaudeProcess -> paneOf). NEVER acquire
+	// seenRounds.mu while holding herdrSockets.mu.
 	mu     sync.Mutex
 	path   map[string]string
 	sids   map[string]map[string]string // terminal session → pane → the agent's session id
@@ -554,6 +568,7 @@ type herdrExitScope struct {
 type herdrActiveInst struct {
 	instanceID   string
 	stablePaneID string
+	launchSeq    int
 	paneID       string
 	terminalID   string
 	agent        string
@@ -568,6 +583,7 @@ type herdrActiveInst struct {
 type herdrExitedInst struct {
 	instanceID      string
 	stablePaneID    string
+	launchSeq       int
 	paneID          string
 	terminalID      string
 	wsID            string
@@ -624,13 +640,6 @@ func newHerdrExitTracker() *herdrExitTracker {
 		exited:          map[string]*herdrExitedInst{},
 		pending:         map[string]*herdrPendingExit{},
 	}
-}
-
-func herdrStablePaneID(termID, paneID string) string {
-	if tid := sanitizeTermID(termID); tid != "" {
-		return "term:" + tid
-	}
-	return "pane:" + paneID
 }
 
 func (h *herdrSockets) trackerLocked(sessionID string) *herdrExitTracker {
@@ -731,6 +740,17 @@ func (t *herdrExitTracker) pruneAndCapLocked(nowMs int64) {
 	}
 }
 
+func (t *herdrExitTracker) allocInstanceLocked(s *Server, sessionID, stable string) (string, int) {
+	t.launchSeq[stable]++
+	seq := int(t.launchSeq[stable])
+	srvKey := t.scope.serverKey
+	if srvKey == "" {
+		srvKey = sessionID
+	}
+	id := exitedAgentInstanceID(s, t.scope.ownerID, t.scope.hostID, store.PersistHerdr, srvKey, stable, seq)
+	return id, seq
+}
+
 func (t *herdrExitTracker) toStoreRecordLocked(ex *herdrExitedInst) store.ExitedAgent {
 	return store.ExitedAgent{
 		OwnerID:        t.scope.ownerID,
@@ -742,6 +762,7 @@ func (t *herdrExitTracker) toStoreRecordLocked(ex *herdrExitedInst) store.Exited
 		SessionID:      t.scope.muxSession,
 		PaneID:         ex.paneID,
 		StablePaneID:   ex.stablePaneID,
+		LaunchSeq:      ex.launchSeq,
 		WorkspaceID:    ex.wsID,
 		WorkspaceLabel: ex.wsLabel,
 		WorkspaceNum:   ex.wsNum,
@@ -769,7 +790,7 @@ func (t *herdrExitTracker) toStoreRecordLocked(ex *herdrExitedInst) store.Exited
 }
 
 func (t *herdrExitTracker) mergeExitLocked(
-	instanceID, stablePaneID, paneID, termID string,
+	instanceID, stablePaneID string, launchSeq int, paneID, termID string,
 	wsID, wsLabel string, wsNum int,
 	ag *herdrAgent,
 	code *int, signal, reason string,
@@ -799,6 +820,7 @@ func (t *herdrExitTracker) mergeExitLocked(
 		ex = &herdrExitedInst{
 			instanceID:      instanceID,
 			stablePaneID:    stablePaneID,
+			launchSeq:       launchSeq,
 			paneID:          paneID,
 			terminalID:      termID,
 			wsID:            wsID,
@@ -943,6 +965,15 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 		return
 	}
 	nowMs := exitedNow().UnixMilli()
+	// Read seenRounds BEFORE acquiring h.mu to preserve lock order
+	// (seenRounds.mu -> herdrSockets.mu, never the reverse).
+	var minRound int64
+	if rs := h.roundsOf(sessionID); rs != nil {
+		if cur, ok := rs.current(paneID); ok && cur.n > minRound {
+			minRound = cur.n
+		}
+	}
+
 	h.mu.Lock()
 	t := h.trackerLocked(sessionID)
 	t.eventSeq++
@@ -955,13 +986,6 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 		stable = mapped
 	}
 
-	var minRound int64
-	if rs := h.rounds[sessionID]; rs != nil {
-		if cur, ok := rs.current(paneID); ok && cur.n > minRound {
-			minRound = cur.n
-		}
-	}
-
 	var toPersist *store.ExitedAgent
 	if stable != "" {
 		if act := t.active[stable]; act != nil {
@@ -972,7 +996,7 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 			}
 			agCopy := act.lastAgent
 			ex, changed := t.mergeExitLocked(
-				act.instanceID, stable, paneID, act.terminalID,
+				act.instanceID, stable, act.launchSeq, paneID, act.terminalID,
 				act.wsID, act.wsLabel, act.wsNum, &agCopy,
 				code, signal, reason, abnormal, failKind, conf, "herdr:event",
 				seq, minRound, nowMs, false,
@@ -993,7 +1017,7 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 				wasActive := existing.abnormal && existing.confidence == exitConfInferred
 				abnormal, failKind, conf := classifyAgentExitDetailed(code, signal, reason, wasActive)
 				ex, changed := t.mergeExitLocked(
-					closedID, stable, paneID, existing.terminalID,
+					closedID, stable, existing.launchSeq, paneID, existing.terminalID,
 					existing.wsID, existing.wsLabel, existing.wsNum, nil,
 					code, signal, reason, abnormal, failKind, conf, "herdr:event",
 					seq, minRound, nowMs, false,
@@ -1131,7 +1155,7 @@ func (h *herdrSockets) markExitSeen(s *Server, ctx context.Context, sessionID, p
 	h.mu.Unlock()
 
 	if s != nil && ownerID > 0 && hostID > 0 {
-		if _, _, serr := s.exitedAgents.markSeen(ctx, ownerID, targetInstID, targetRound, targetSession); serr != nil {
+		if _, _, serr := s.exitedAgents.markSeen(ctx, ownerID, hostID, targetInstID, targetRound, targetSession); serr != nil {
 			return true, false, serr
 		}
 	}
@@ -1141,9 +1165,9 @@ func (h *herdrSockets) markExitSeen(s *Server, ctx context.Context, sessionID, p
 	return true, true, nil
 }
 
-// markExitUnread marks a retained exited record as unread so it re-enters
-// "Needs you" until viewed again.
-func (h *herdrSockets) markExitUnread(s *Server, ctx context.Context, sessionID, paneID, instanceID, session string) (matchedExit bool, marked bool, err error) {
+// markExitUnread marks a retained exited record as unread and advances its round
+// monotonically so delayed /seen requests for the prior round cannot undo it.
+func (h *herdrSockets) markExitUnread(s *Server, ctx context.Context, sessionID, paneID, instanceID string, expectedRound int64, session string) (matchedExit bool, marked bool, err error) {
 	if h == nil || sessionID == "" {
 		return false, false, nil
 	}
@@ -1152,6 +1176,7 @@ func (h *herdrSockets) markExitUnread(s *Server, ctx context.Context, sessionID,
 	var ownerID, hostID int64
 	var targetInstID string
 	var targetSession string
+	var prevRound int64
 
 	h.mu.Lock()
 	t := h.exitTrack[sessionID]
@@ -1183,47 +1208,123 @@ func (h *herdrSockets) markExitUnread(s *Server, ctx context.Context, sessionID,
 		h.mu.Unlock()
 		return false, false, nil
 	}
+	if expectedRound > 0 && ex.round != expectedRound {
+		h.mu.Unlock()
+		return true, false, nil
+	}
 	if session != "" && ex.agent.Session != "" && ex.agent.Session != session {
 		h.mu.Unlock()
 		return true, false, nil
 	}
-	if ex.round <= 0 {
-		ex.round = t.allocRoundLocked(0)
-	}
-	ex.seen = false
-	ex.expiresAt = nowMs + exitedAgentUnseenAbnormalTTL.Milliseconds()
+	prevRound = ex.round
 	ownerID, hostID = t.scope.ownerID, t.scope.hostID
 	targetInstID = ex.instanceID
 	targetSession = ex.agent.Session
 	again = h.server[sessionID].again
 	h.mu.Unlock()
 
+	var updatedRound int64
+	var updatedExpires int64
 	if s != nil && ownerID > 0 && hostID > 0 {
-		if _, _, uerr := s.exitedAgents.markUnread(ctx, ownerID, targetInstID, targetSession); uerr != nil {
+		ok, rec, uerr := s.exitedAgents.markUnread(ctx, ownerID, hostID, targetInstID, prevRound, targetSession)
+		if uerr != nil {
 			return true, false, uerr
 		}
+		if !ok || rec == nil {
+			return true, false, nil
+		}
+		updatedRound = rec.Round
+		updatedExpires = rec.ExpiresAt
 	}
+
+	h.mu.Lock()
+	t = h.exitTrack[sessionID]
+	if t != nil {
+		if ex := t.exited[targetInstID]; ex != nil && ex.round == prevRound {
+			if updatedRound > 0 {
+				ex.round = updatedRound
+				if updatedRound > t.roundSeq {
+					t.roundSeq = updatedRound
+				}
+			} else {
+				ex.round = t.allocRoundLocked(ex.round)
+			}
+			ex.seen = false
+			ex.seenAt = 0
+			if updatedExpires > 0 {
+				ex.expiresAt = updatedExpires
+			} else {
+				ex.expiresAt = nowMs + exitedAgentUnseenAbnormalTTL.Milliseconds()
+			}
+		} else {
+			h.mu.Unlock()
+			return true, false, nil
+		}
+	}
+	h.mu.Unlock()
+
 	if again != nil {
 		again()
 	}
 	return true, true, nil
 }
 
-func (h *herdrSockets) syncExitedSeenState(instanceID string, seen bool, round, expiresAt int64) {
+func (h *herdrSockets) syncExitedSeenState(ownerID, hostID int64, instanceID string, seen bool, round, expiresAt int64) {
 	if h == nil || instanceID == "" {
 		return
 	}
 	var agains []func()
 	h.mu.Lock()
 	for sid, t := range h.exitTrack {
+		if ownerID > 0 && t.scope.ownerID != ownerID {
+			continue
+		}
+		if hostID > 0 && t.scope.hostID != hostID {
+			continue
+		}
 		if ex := t.exited[instanceID]; ex != nil {
 			ex.seen = seen
 			if round > 0 {
 				ex.round = round
+				if round > t.roundSeq {
+					t.roundSeq = round
+				}
 			}
 			if expiresAt > 0 {
 				ex.expiresAt = expiresAt
 			}
+			if fn := h.server[sid].again; fn != nil {
+				agains = append(agains, fn)
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, fn := range agains {
+		fn()
+	}
+}
+
+func (h *herdrSockets) evictExitedInstances(ownerID, hostID int64, evicted []string) {
+	if h == nil || len(evicted) == 0 {
+		return
+	}
+	var agains []func()
+	h.mu.Lock()
+	for sid, t := range h.exitTrack {
+		if ownerID > 0 && t.scope.ownerID != ownerID {
+			continue
+		}
+		if hostID > 0 && t.scope.hostID != hostID {
+			continue
+		}
+		removed := false
+		for _, id := range evicted {
+			if _, ok := t.exited[id]; ok {
+				delete(t.exited, id)
+				removed = true
+			}
+		}
+		if removed {
 			if fn := h.server[sid].again; fn != nil {
 				agains = append(agains, fn)
 			}
@@ -1314,12 +1415,27 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 	h.mu.Unlock()
 
 	if loadScope != nil && s != nil {
-		persisted := s.exitedAgents.listForScope(context.Background(), loadScope.ownerID, loadScope.hostID, store.PersistHerdr, loadScope.serverKey, loadScope.muxSession)
+		persisted, loaded := s.exitedAgents.listForScope(context.Background(), loadScope.ownerID, loadScope.hostID, store.PersistHerdr, loadScope.serverKey, loadScope.muxSession)
+		maxSeqs, seqLoaded := s.exitedAgents.maxLaunchSeqsForHost(context.Background(), loadScope.ownerID, loadScope.hostID, store.PersistHerdr, loadScope.serverKey)
 		h.mu.Lock()
 		t = h.trackerLocked(sessionID)
-		if !t.scope.persistedLoaded {
+		if !t.scope.persistedLoaded && loaded && seqLoaded {
 			t.scope.persistedLoaded = true
+			for stable, ls := range maxSeqs {
+				if int64(ls) > t.launchSeq[stable] {
+					t.launchSeq[stable] = int64(ls)
+				}
+			}
 			for _, rec := range persisted {
+				if rec.StablePaneID != "" {
+					ls := int64(rec.LaunchSeq)
+					if ls <= 0 {
+						ls = 1
+					}
+					if ls > t.launchSeq[rec.StablePaneID] {
+						t.launchSeq[rec.StablePaneID] = ls
+					}
+				}
 				if _, exists := t.exited[rec.InstanceID]; exists {
 					continue
 				}
@@ -1330,6 +1446,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				t.exited[rec.InstanceID] = &herdrExitedInst{
 					instanceID:   rec.InstanceID,
 					stablePaneID: rec.StablePaneID,
+					launchSeq:    rec.LaunchSeq,
 					paneID:       rec.PaneID,
 					terminalID:   rec.TerminalID,
 					wsID:         rec.WorkspaceID,
@@ -1355,11 +1472,15 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		h.mu.Unlock()
 	}
 
+	// Snapshot seenRounds BEFORE acquiring h.mu to preserve lock order
+	// (seenRounds.mu -> herdrSockets.mu, never the reverse).
+	roundSnap := h.roundsOf(sessionID).snapshotAll()
+
 	var toPersist []store.ExitedAgent
 	h.mu.Lock()
 	t = h.trackerLocked(sessionID)
-	rs := h.rounds[sessionID]
 	snapEvSeq := sum.snapEventSeq
+	hasSnapEvSeq := sum.hasSnapEventSeq
 
 	// Identify panes that are still alive in this snapshot as plain shells (no agent).
 	shellStable := map[string]bool{}
@@ -1377,10 +1498,8 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 	renderedInst := map[string]bool{}
 	paneMinRound := func(paneID string, fallback int64) int64 {
 		r := fallback
-		if rs != nil {
-			if cur, ok := rs.current(paneID); ok && cur.n > r {
-				r = cur.n
-			}
+		if n, ok := roundSnap[paneID]; ok && n > r {
+			r = n
 		}
 		return r
 	}
@@ -1390,7 +1509,15 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		ws.Status = herdr.StatusUnknown
 		for j := range ws.Agents {
 			a := &ws.Agents[j]
-			stable := herdrStablePaneID(a.TerminalID, a.PaneID)
+			// Preserve moved pane identity even when herdr does not report terminal_id.
+			var stable string
+			if tid := sanitizeTermID(a.TerminalID); tid != "" {
+				stable = "term:" + tid
+			} else if mapped, ok := t.paneToStable[a.PaneID]; ok && mapped != "" {
+				stable = mapped
+			} else {
+				stable = "pane:" + a.PaneID
+			}
 
 			// Check for an early pending exit event matching this pane/terminal.
 			var pend *herdrPendingExit
@@ -1405,11 +1532,12 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 
 			// Stale snapshot guard: if this snapshot started BEFORE an exit event for
-			// the exact same stable pane, do NOT treat this stale live agent as new!
+			// the exact same stable pane (including initial seq 0), do NOT treat this
+			// stale live agent as a newly started instance.
 			if !a.Exited {
 				var newerExit *herdrExitedInst
 				if closedID := t.lastClosedInst[stable]; closedID != "" {
-					if ex := t.exited[closedID]; ex != nil && snapEvSeq > 0 && snapEvSeq < ex.seq {
+					if ex := t.exited[closedID]; ex != nil && hasSnapEvSeq && snapEvSeq < ex.seq {
 						newerExit = ex
 					}
 				}
@@ -1439,14 +1567,13 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				}
 			}
 
-			if pend != nil && !a.Exited && (snapEvSeq == 0 || snapEvSeq < pend.seq) {
+			if pend != nil && !a.Exited && (!hasSnapEvSeq || snapEvSeq < pend.seq) {
 				// Early exit event arrived for this pane before we had a snapshot of it.
 				wasActive := a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked
 				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, wasActive)
-				t.launchSeq[stable]++
-				instID := fmt.Sprintf("herdr:%s#%d", stable, t.launchSeq[stable])
+				instID, lseq := t.allocInstanceLocked(s, sessionID, stable)
 				ex, changed := t.mergeExitLocked(
-					instID, stable, a.PaneID, sanitizeTermID(a.TerminalID),
+					instID, stable, lseq, a.PaneID, sanitizeTermID(a.TerminalID),
 					ws.ID, ws.Label, ws.Number, a,
 					pend.code, pend.signal, pend.reason, abnormal, failKind, conf, "herdr:event",
 					pend.seq, paneMinRound(a.PaneID, 0), nowMs, false,
@@ -1480,31 +1607,58 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			if a.Exited {
 				// Snapshot explicitly marks this pane/agent as exited.
 				var instID string
+				var lseq int
 				var wasActive bool
 				var minRound int64
 				if act := t.active[stable]; act != nil {
 					instID = act.instanceID
+					lseq = act.launchSeq
 					wasActive = act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
 					minRound = paneMinRound(a.PaneID, act.round)
 					delete(t.active, stable)
 				} else if closedID := t.lastClosedInst[stable]; closedID != "" {
 					if prevEx := t.exited[closedID]; prevEx != nil && !prevEx.returnedToShell {
 						instID = closedID
+						lseq = prevEx.launchSeq
 						minRound = paneMinRound(a.PaneID, prevEx.round)
 					}
 				}
 				if instID == "" {
-					t.launchSeq[stable]++
-					instID = fmt.Sprintf("herdr:%s#%d", stable, t.launchSeq[stable])
+					instID, lseq = t.allocInstanceLocked(s, sessionID, stable)
 					minRound = paneMinRound(a.PaneID, 0)
 				}
-				abnormal, failKind, conf := classifyAgentExitDetailed(a.ExitCode, a.ExitSignal, "", wasActive)
+				// Merge any early pending exit event with the snapshot's own exit metadata
+				// so an explicit exit_code/signal/reason from an early event is never lost
+				// when the first snapshot arrives with bare Exited=true.
+				effCode := cloneIntPtr(a.ExitCode)
+				effSignal := strings.TrimSpace(a.ExitSignal)
+				effReason := strings.TrimSpace(a.ExitReason)
+				effSource := "herdr:snapshot"
 				t.eventSeq++
+				effSeq := t.eventSeq
+				if pend != nil {
+					if effCode == nil && pend.code != nil {
+						effCode = cloneIntPtr(pend.code)
+						effSource = "herdr:event"
+					}
+					if effSignal == "" && pend.signal != "" {
+						effSignal = pend.signal
+						effSource = "herdr:event"
+					}
+					if effReason == "" && pend.reason != "" {
+						effReason = pend.reason
+						effSource = "herdr:event"
+					}
+					if pend.seq > effSeq {
+						effSeq = pend.seq
+					}
+				}
+				abnormal, failKind, conf := classifyAgentExitDetailed(effCode, effSignal, effReason, wasActive)
 				ex, changed := t.mergeExitLocked(
-					instID, stable, a.PaneID, sanitizeTermID(a.TerminalID),
+					instID, stable, lseq, a.PaneID, sanitizeTermID(a.TerminalID),
 					ws.ID, ws.Label, ws.Number, a,
-					a.ExitCode, a.ExitSignal, "", abnormal, failKind, conf, "herdr:snapshot",
-					t.eventSeq, minRound, nowMs, false,
+					effCode, effSignal, effReason, abnormal, failKind, conf, effSource,
+					effSeq, minRound, nowMs, false,
 				)
 				t.lastClosedInst[stable] = instID
 				delete(t.returnedToShell, stable)
@@ -1547,7 +1701,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
 					agCopy := act.lastAgent
 					ex, changed := t.mergeExitLocked(
-						act.instanceID, stable, act.paneID, act.terminalID,
+						act.instanceID, stable, act.launchSeq, act.paneID, act.terminalID,
 						act.wsID, act.wsLabel, act.wsNum, &agCopy,
 						nil, "", "", abnormal, failKind, conf, "herdr:inferred",
 						t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, true,
@@ -1556,11 +1710,11 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 						toPersist = append(toPersist, t.toStoreRecordLocked(ex))
 					}
 				}
-				t.launchSeq[stable]++
-				instID := fmt.Sprintf("herdr:%s#%d", stable, t.launchSeq[stable])
+				instID, lseq := t.allocInstanceLocked(s, sessionID, stable)
 				act = &herdrActiveInst{
 					instanceID:   instID,
 					stablePaneID: stable,
+					launchSeq:    lseq,
 					paneID:       a.PaneID,
 					terminalID:   sanitizeTermID(a.TerminalID),
 					agent:        a.Agent,
@@ -1603,7 +1757,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
 		agCopy := act.lastAgent
 		ex, changed := t.mergeExitLocked(
-			act.instanceID, stable, act.paneID, act.terminalID,
+			act.instanceID, stable, act.launchSeq, act.paneID, act.terminalID,
 			act.wsID, act.wsLabel, act.wsNum, &agCopy,
 			nil, "", "", abnormal, failKind, conf, "herdr:inferred",
 			t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, retShell,
@@ -3671,12 +3825,13 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		Session    string `json:"session"`
 		InstanceID string `json:"instance_id"`
+		Round      int64  `json:"round"`
 	}
 	if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
 		return
 	}
-	if len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) {
+	if len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) || b.Round < 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid session or instance_id")
 		return
 	}
@@ -3689,7 +3844,7 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
-		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, b.Session, b.InstanceID)
+		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, b.Session, b.InstanceID, b.Round)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
@@ -3707,7 +3862,7 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.exitedAgentsEnabled() {
-		matchedExit, exitMarked, err := s.herdrSocks.markExitUnread(s, r.Context(), sess.ID, pane, b.InstanceID, b.Session)
+		matchedExit, exitMarked, err := s.herdrSocks.markExitUnread(s, r.Context(), sess.ID, pane, b.InstanceID, b.Round, b.Session)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return

@@ -505,8 +505,10 @@ func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapsh
 		inSeq = w.BeforeSnapshot()
 	}
 	var evSeq uint64
+	var hasEvSeq bool
 	if w.BeforeSnapshotEventSeq != nil {
 		evSeq = w.BeforeSnapshotEventSeq()
+		hasEvSeq = true
 	}
 	snap, err := c.Snapshot(ctx)
 	if err != nil {
@@ -514,6 +516,7 @@ func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapsh
 	}
 	snap.InputSeq = inSeq
 	snap.EventSeq = evSeq
+	snap.HasEventSeq = hasEvSeq
 	w.mu.Lock()
 	prev := w.last
 	w.last, w.lastAt = snap, time.Now()

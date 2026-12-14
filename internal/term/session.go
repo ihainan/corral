@@ -1850,17 +1850,18 @@ func (s *Session) endWithOptions(gen uint64, onlyReconnecting bool, state string
 	ev := Event{State: state, ExitCode: code, Reason: reason, ReasonCode: reasonCode, Offset: s.buf.end(), ConnGen: s.connGen}
 	s.broadcastEventLocked(ev, true)
 	s.subs = map[*Sub]struct{}{}
-	close(s.finished)
 	if s.rec != nil {
 		s.rec.Close() // output after this point reaches nobody
 	}
 	s.mu.Unlock()
-	// Before closing the SSH client on a clean remote exit (StateExited), give
-	// the gateway a brief chance to read any captured tmux exit-status files
-	// over the still-open transport (never called on Close/Lost/shutdown).
+	// Before closing s.finished (which triggers watcher teardown) and closing the
+	// SSH client on a clean remote exit (StateExited), give the gateway a brief
+	// chance to inspect live tmux panes and read any session-owned exit-status
+	// token files over the still-open transport.
 	if state == StateExited && oldClient != nil && s.onBeforeClose != nil {
 		s.onBeforeClose(s, state, oldClient)
 	}
+	close(s.finished)
 	// The connection first: closing it cannot block, and it makes the channel
 	// close below fail fast instead of waiting on a stalled transport.
 	if oldClient != nil {

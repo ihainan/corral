@@ -1216,6 +1216,7 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		var mv struct {
 			PreviousPaneID string `json:"previous_pane_id"`
 			OldPaneID      string `json:"old_pane_id"`
+			NewPaneID      string `json:"new_pane_id"`
 			PaneID         string `json:"pane_id"`
 			TerminalID     string `json:"terminal_id"`
 			Pane           *struct {
@@ -1231,7 +1232,10 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		if prevID == "" {
 			prevID = mv.OldPaneID
 		}
-		newID := mv.PaneID
+		newID := mv.NewPaneID
+		if newID == "" {
+			newID = mv.PaneID
+		}
 		termID := mv.TerminalID
 		if mv.Pane != nil {
 			if newID == "" {

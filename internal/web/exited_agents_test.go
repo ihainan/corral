@@ -220,7 +220,9 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 			}
 
 			// Mark abnormal pane as seen -> moves from done (Needs you) to idle (normal list, still marked Exited).
-			tr.panes["%1"].seenRound = abn.Round
+			if _, ok := tr.markSeenInst("%1", abn.InstanceID); !ok {
+				t.Fatalf("%s markSeenInst(%q) failed", ag, abn.InstanceID)
+			}
 			res2 := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", panes, nil, nil, now.Add(time.Second).Unix(), now.Add(time.Second), nil)
 			abnAfter := res2.summary.Workspaces[0].Agents[0]
 			if !abnAfter.Exited || !abnAfter.ExitAbnormal || abnAfter.Status != herdr.StatusIdle {

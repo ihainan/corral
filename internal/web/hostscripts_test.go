@@ -64,7 +64,8 @@ func TestHostScriptsParse(t *testing.T) {
 		"fresh proc model agy":      freshProcModelCommand("agy", 123, 456),
 		"herdr reply probe":         herdrReplyClaudeProbeCommand("/tmp/herdr.sock", "w1:p1", "11111111-2222-4333-8444-555555555501", 4096),
 		"agent worktree batch":      agentWorktreeBatchCommand([]string{"/home/u/repo", "~/wt/a"}),
-		"tmux read exit files":      tmuxReadExitFilesCommand(),
+		"tmux check live and exits": tmuxCheckLiveAndReadExitTokensCommand("", "$0", []string{"c0123456789abcdef"}, []string{"cfedcba9876543210"}),
+		"tmux delete exit tokens":   tmuxDeleteExitTokensCommand([]string{"c0123456789abcdef"}),
 	}
 	shells := []string{sh}
 	if dash, err := exec.LookPath("dash"); err == nil && dash != sh {

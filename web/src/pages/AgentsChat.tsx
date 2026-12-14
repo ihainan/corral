@@ -740,7 +740,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // once, by one of them: picked by another, it is that entry.)
   const pickedSession = pick ? sessions?.find((x) => x.id === pick.s) : undefined
   const picked = pick
-    ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '')) ??
+    ? (pick.key ? entries.find((e) => e.key === pick.key) : undefined) ??
+      entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '') && !e.row?.a.exited) ??
+      entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '')) ??
       (pickedSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
       (pickedSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(pickedSession)) : undefined) ??
       (pickedSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
@@ -849,8 +851,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (res.existing) {
         const sameFront =
           !res.changed &&
-          pick?.s === e.s.id &&
-          (pick.pane ?? '') === (e.pane ?? '')
+          (pick?.key ? pick.key === e.key : pick?.s === e.s.id && (pick.pane ?? '') === (e.pane ?? ''))
         if (!sameFront && targetTab) return syncPickToTab(targetTab)
         return
       }
@@ -2167,11 +2168,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               const req = isStandaloneExited
                 ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
                     instance_id: r.a.instance_id || '',
+                    host_id: e.s.host_id,
+                    round: r.a.round ?? 0,
                     session: r.a.session || '',
                   })
                 : api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
                     session: r.a.session || '',
                     instance_id: r.a.instance_id || '',
+                    round: r.a.round ?? 0,
                   })
               void req.then(
                 (res) => {
@@ -3988,7 +3992,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const sid = cur.s.id
   const latestSession = all.find((x) => x.id === sid) ?? cur.s
   const herdr = latestSession.persistence === 'herdr'
-  const convo = useConversation(sid, active, cur.pane, cur.s.host_id)
+  const isStandaloneExited = !!cur.s.standalone_exited
+  const rawConvo = useConversation(isStandaloneExited ? '' : sid, active && !isStandaloneExited, cur.pane, cur.s.host_id)
+  const convo = useMemo(
+    () => (isStandaloneExited ? { ...rawConvo, status: 'none' as const, failing: false } : rawConvo),
+    [isStandaloneExited, rawConvo],
+  )
   const prevSessionState = useRef(latestSession.state)
   useEffect(() => {
     const was = prevSessionState.current
@@ -4376,8 +4385,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [cur.key])
   const exitedAbnormalDone = exitedAgentsOn && !!(row?.a.exited && row.a.exit_abnormal && row.a.status === 'done')
   const exitedRowDone = exitedAgentsOn && !!(row?.a.exited && row.a.status === 'done')
-  const seenConvoReady = exitedAbnormalDone || exitedRowDone || canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
-  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '', standalone: !!cur.s.standalone_exited, fresh: freshSince } : undefined
+  const seenConvoReady =
+    isStandaloneExited ||
+    ((exitedAbnormalDone || exitedRowDone) && !convo.failing && (convo.status === 'none' || convo.status === 'ready')) ||
+    canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '', hostId: cur.s.host_id, standalone: isStandaloneExited, fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
@@ -4390,10 +4402,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [awaitingRead])
   useEffect(() => {
     if (!doneKey) return
-    const { pane, round, session, instanceId, standalone } = JSON.parse(doneKey) as { pane: string; round: number; session: string; instanceId: string; standalone: boolean }
+    const { pane, round, session, instanceId, hostId, standalone } = JSON.parse(doneKey) as { pane: string; round: number; session: string; instanceId: string; hostId: number; standalone: boolean }
     seenSent.current = JSON.stringify({ sid, pane, round, session, instanceId })
     if (standalone && instanceId) {
-      api('POST', '/api/exited-agents/seen', { instance_id: instanceId, round, session })
+      api('POST', '/api/exited-agents/seen', { instance_id: instanceId, host_id: hostId, round, session })
         .then(() => readSessionsNow())
         .catch(() => {})
       return
@@ -4520,6 +4532,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     (sessionId: string, pane: string | undefined, how?: PeerPickHow) => {
       const sess = all.find((x) => x.id === sessionId)
       const target =
+        entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '') && !e.row?.a.exited) ??
         entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '')) ??
         ((sess?.persistence === 'herdr' || sess?.persistence === 'tmux') && pane ? entries.find((e) => e.key === agentKey(sess, pane)) : undefined) ??
         (sess?.persistence === 'tmux' && !pane ? entries.find((e) => !e.pane && e.key === tmuxKey(sess)) : undefined)
@@ -7067,11 +7080,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         const req = isStandaloneExited
           ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
               instance_id: r.a.instance_id || '',
+              host_id: e.s.host_id,
+              round: r.a.round ?? 0,
               session: r.a.session || '',
             })
           : api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
               session: r.a.session || '',
               instance_id: r.a.instance_id || '',
+              round: r.a.round ?? 0,
             })
         void req.then(
           (res) => {

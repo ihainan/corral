@@ -148,7 +148,7 @@ export function listAgents(
         return
       }
     }
-    if (a.instance_id) seenInstances.add(a.instance_id)
+    if (a.instance_id) seenInstances.add(`${s.host_id}|${a.instance_id}`)
     if (hostReconnecting) {
       byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', reconnecting: true, last: known === 'unknown' ? undefined : known })
     } else {
@@ -191,12 +191,13 @@ export function listAgents(
     const a = item.agent
     if (!a || !a.exited) continue
     const instId = a.instance_id || `${item.backend}:${item.host_id}:${a.pane_id}:${a.since ?? 0}`
-    if (seenInstances.has(instId)) continue
-    seenInstances.add(instId)
+    const dedupKey = `${item.host_id}|${instId}`
+    if (seenInstances.has(dedupKey)) continue
+    seenInstances.add(dedupKey)
     const key = `exited|${item.host_id}|${instId}`
     const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'idle'
     const syntheticSession: SessionInfo = {
-      id: `exited:${instId}`,
+      id: `exited:${item.host_id}:${instId}`,
       host_id: item.host_id,
       host_name: item.host_name,
       state: 'running',

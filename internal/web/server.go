@@ -253,6 +253,8 @@ func New(d Deps) *Server {
 	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s
 	s.exitedAgents.s = s
+	s.exitedAgents.onEvict = s.evictExitedRecordsFromWatchers
+	s.exitedAgents.startPruner()
 	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot

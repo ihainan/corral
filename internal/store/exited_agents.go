@@ -17,6 +17,7 @@ type ExitedAgent struct {
 	SessionID      string // tmux $N or herdr session name
 	PaneID         string
 	StablePaneID   string
+	LaunchSeq      int
 	WorkspaceID    string
 	WorkspaceLabel string
 	WorkspaceNum   int
@@ -57,11 +58,11 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO exited_agents (
 		   owner_id, host_id, instance_id, backend, server_key, mux_session, session_id,
-		   pane_id, stable_pane_id, workspace_id, workspace_label, workspace_num, pane_index,
+		   pane_id, stable_pane_id, launch_seq, workspace_id, workspace_label, workspace_num, pane_index,
 		   agent, name, title, thread_title, cwd, agent_session, terminal_id,
 		   exit_code, exit_signal, exit_reason, exit_abnormal, fail_kind,
 		   confidence, source, seq, round, seen, seen_at, exited_at, expires_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(owner_id, host_id, instance_id) DO UPDATE SET
 		   backend = excluded.backend,
 		   server_key = excluded.server_key,
@@ -69,6 +70,7 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 		   session_id = excluded.session_id,
 		   pane_id = excluded.pane_id,
 		   stable_pane_id = excluded.stable_pane_id,
+		   launch_seq = CASE WHEN excluded.launch_seq > exited_agents.launch_seq THEN excluded.launch_seq ELSE exited_agents.launch_seq END,
 		   workspace_id = excluded.workspace_id,
 		   workspace_label = excluded.workspace_label,
 		   workspace_num = excluded.workspace_num,
@@ -93,9 +95,12 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 		   seen_at = excluded.seen_at,
 		   exited_at = excluded.exited_at,
 		   expires_at = excluded.expires_at,
-		   updated_at = excluded.updated_at`,
+		   updated_at = excluded.updated_at
+		 WHERE excluded.seq > exited_agents.seq
+		    OR (excluded.seq = exited_agents.seq AND excluded.confidence > exited_agents.confidence)
+		    OR (excluded.seq = exited_agents.seq AND excluded.confidence = exited_agents.confidence AND excluded.round >= exited_agents.round)`,
 		r.OwnerID, r.HostID, r.InstanceID, r.Backend, r.ServerKey, r.MuxSession, r.SessionID,
-		r.PaneID, r.StablePaneID, r.WorkspaceID, r.WorkspaceLabel, r.WorkspaceNum, paneIdx,
+		r.PaneID, r.StablePaneID, r.LaunchSeq, r.WorkspaceID, r.WorkspaceLabel, r.WorkspaceNum, paneIdx,
 		r.Agent, r.Name, r.Title, r.ThreadTitle, r.Cwd, r.AgentSession, r.TerminalID,
 		exitCode, r.ExitSignal, r.ExitReason, boolToInt(r.ExitAbnormal), r.FailKind,
 		r.Confidence, r.Source, r.Seq, r.Round, boolToInt(r.Seen), r.SeenAt, r.ExitedAt, r.ExpiresAt, r.UpdatedAt,
@@ -114,7 +119,7 @@ func (s *Store) ListExitedAgents(ctx context.Context, ownerID int64, nowMs int64
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT owner_id, host_id, instance_id, backend, server_key, mux_session, session_id,
-		        pane_id, stable_pane_id, workspace_id, workspace_label, workspace_num, pane_index,
+		        pane_id, stable_pane_id, launch_seq, workspace_id, workspace_label, workspace_num, pane_index,
 		        agent, name, title, thread_title, cwd, agent_session, terminal_id,
 		        exit_code, exit_signal, exit_reason, exit_abnormal, fail_kind,
 		        confidence, source, seq, round, seen, seen_at, exited_at, expires_at, updated_at
@@ -135,7 +140,7 @@ func (s *Store) ListExitedAgents(ctx context.Context, ownerID int64, nowMs int64
 		var abnormalInt, seenInt int
 		if err := rows.Scan(
 			&r.OwnerID, &r.HostID, &r.InstanceID, &r.Backend, &r.ServerKey, &r.MuxSession, &r.SessionID,
-			&r.PaneID, &r.StablePaneID, &r.WorkspaceID, &r.WorkspaceLabel, &r.WorkspaceNum, &paneIdx,
+			&r.PaneID, &r.StablePaneID, &r.LaunchSeq, &r.WorkspaceID, &r.WorkspaceLabel, &r.WorkspaceNum, &paneIdx,
 			&r.Agent, &r.Name, &r.Title, &r.ThreadTitle, &r.Cwd, &r.AgentSession, &r.TerminalID,
 			&exitCode, &r.ExitSignal, &r.ExitReason, &abnormalInt, &r.FailKind,
 			&r.Confidence, &r.Source, &r.Seq, &r.Round, &seenInt, &r.SeenAt, &r.ExitedAt, &r.ExpiresAt, &r.UpdatedAt,
@@ -172,13 +177,19 @@ func (s *Store) MarkExitedAgentSeen(ctx context.Context, ownerID, hostID int64, 
 	return n > 0, nil
 }
 
-// MarkExitedAgentUnread marks a persisted exited-agent record as unread.
-func (s *Store) MarkExitedAgentUnread(ctx context.Context, ownerID, hostID int64, instanceID string, round, expiresAtMs, updatedAtMs int64) (bool, error) {
+// MarkExitedAgentUnread marks a persisted exited-agent record as unread and
+// advances its round monotonically so delayed /seen requests for the prior round
+// cannot undo the user's unread action. When expectedRound > 0, the update only
+// applies if the persisted round still matches expectedRound.
+func (s *Store) MarkExitedAgentUnread(ctx context.Context, ownerID, hostID int64, instanceID string, expectedRound, nextRound, expiresAtMs, updatedAtMs int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE exited_agents
-		 SET seen = 0, round = CASE WHEN round <= 0 THEN ? ELSE round END, expires_at = ?, updated_at = ?
-		 WHERE owner_id = ? AND host_id = ? AND instance_id = ?`,
-		round, expiresAtMs, updatedAtMs, ownerID, hostID, instanceID,
+		 SET seen = 0, seen_at = 0,
+		     round = CASE WHEN round < ? THEN ? ELSE round + 1 END,
+		     expires_at = ?, updated_at = ?
+		 WHERE owner_id = ? AND host_id = ? AND instance_id = ?
+		   AND (? <= 0 OR round = ?)`,
+		nextRound, nextRound, expiresAtMs, updatedAtMs, ownerID, hostID, instanceID, expectedRound, expectedRound,
 	)
 	if err != nil {
 		return false, err

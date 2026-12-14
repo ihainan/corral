@@ -167,6 +167,46 @@ async function main() {
     'AgentsChat must support /api/exited-agents/unread for standalone exited rows',
   )
 
+  // Review #3: agents.ts must deduplicate by composite (host_id, instance_id), not bare instance_id.
+  const agentsSrc = readFileSync(new URL('../src/terminal/agents.ts', import.meta.url), 'utf8')
+  assert.match(
+    agentsSrc,
+    /seenInstances\.add\(`\$\{s\.host_id\}\|\$\{a\.instance_id\}`\)/,
+    'agents.ts must key seenInstances by host_id|instance_id (#3)',
+  )
+  assert.match(
+    agentsSrc,
+    /const dedupKey = `\$\{item\.host_id\}\|\$\{instId\}`/,
+    'agents.ts must deduplicate standaloneExited by host_id|instance_id (#3)',
+  )
+
+  // Review #6: /unread requests must carry round so server can validate and advance round.
+  assert.match(
+    agentsChatSrc,
+    /round:\s*r\.a\.round\s*\?\?\s*0/,
+    'AgentsChat must send round with /unread requests (#6)',
+  )
+
+  // Review #23: picked resolution must match exact pick.key first (distinguishing exited #1 vs live #2 on same pane).
+  assert.match(
+    agentsChatSrc,
+    /const picked = pick\s*\?\s*\(pick\.key \? entries\.find\(\(e\) => e\.key === pick\.key\) : undefined\)/,
+    'AgentsChat must resolve picked by exact pick.key before session+pane (#23)',
+  )
+
+  // Review #24: standalone exited rows must NOT invoke live useConversation fetches,
+  // and live exited rows must NOT auto-mark-seen while convo.failing is true.
+  assert.match(
+    agentsChatSrc,
+    /useConversation\(isStandaloneExited \? '' : sid, active && !isStandaloneExited/,
+    'AgentsChat must disable useConversation for standalone exited rows (#24)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\(exitedAbnormalDone \|\| exitedRowDone\) && !convo\.failing && \(convo\.status === 'none' \|\| convo\.status === 'ready'\)/,
+    'AgentsChat must not auto-mark live exited rows seen when conversation fetch failed (#24)',
+  )
+
   console.log('alma2 exited agents tests: all passed')
 }
 

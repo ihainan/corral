@@ -317,10 +317,14 @@ func convoLocateTmuxAllWithSocket(tmuxSocketPath string) string {
 }
 
 func convoLocateTmuxAllWithSocketAndExits(tmuxSocketPath string, withExits bool) string {
+	return convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath, withExits, nil, nil)
+}
+
+func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
 	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
-	return convoLocateWithSessionExits("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits)
+	return convoLocateWithSessionExitsTokens("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readTokens, deleteTokens)
 }
 
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
@@ -499,15 +503,17 @@ func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
 }
 
 func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string) string {
-	return convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, false)
+	return convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, false, nil, nil)
 }
 
-func convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool) string {
+func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
 	deadFmt := `#{pane_dead}`
 	exitsCollect := ""
 	if withExits {
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
-		exitsCollect = "\n" + tmuxReadExitFilesSnippet
+		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+			exitsCollect = "\n" + sn
+		}
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
@@ -3379,6 +3385,10 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	perfStart := time.Now()
 	perfOutcome := "ok"
 	q := r.URL.Query()
+	var lookSnap tmuxPaneLookSnap
+	if sess.CurrentPersistence() == store.PersistTmux && pane != "" && lookID.MatchString(look) {
+		lookSnap = s.tmuxWatch.snapshotPaneForLook(sess, pane)
+	}
 	perfTrigger := convoReadTrigger(q.Get("src"))
 	defer func() {
 		s.perfObserve("convo.read", perfStart, perfOutcome, sess.HostID, perfTrigger)
@@ -3858,8 +3868,9 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			})
 		}
 		if lookID.MatchString(look) && st.reason == "" {
+			snap := lookSnap
 			postUnlock = append(postUnlock, func() {
-				s.tmuxWatch.markSeen(sess, pane)
+				s.tmuxWatch.markSeenForConvoLook(sess, pane, snap)
 			})
 		}
 	}
