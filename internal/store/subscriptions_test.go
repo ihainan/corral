@@ -408,3 +408,25 @@ func TestSubscriptionHostCooldownClaim(t *testing.T) {
 		t.Fatalf("after cooldown should be allowed: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestMergeSubscriptionHostsDeterministicTieBreak(t *testing.T) {
+	seenAt := time.Now().Unix()
+	existing := []SubscriptionHost{
+		{HostID: 40, HostName: "same-box", SeenAt: seenAt},
+		{HostID: 10, HostName: "same-box", SeenAt: seenAt},
+		{HostID: 30, HostName: "same-box", SeenAt: seenAt},
+		{HostID: 20, HostName: "same-box", SeenAt: seenAt},
+	}
+	wantIDs := []int64{10, 20, 30, 40, 50}
+	for round := 0; round < 30; round++ {
+		got := mergeSubscriptionHosts(existing, 50, "same-box", seenAt)
+		if len(got) != len(wantIDs) {
+			t.Fatalf("round %d: len=%d, want %d", round, len(got), len(wantIDs))
+		}
+		for i, want := range wantIDs {
+			if got[i].HostID != want {
+				t.Fatalf("round %d: host[%d].HostID=%d, want %d (full=%+v)", round, i, got[i].HostID, want, got)
+			}
+		}
+	}
+}

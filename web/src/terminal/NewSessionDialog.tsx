@@ -13,7 +13,7 @@ export function NewTabDialog(p: { busyHost: number | null; onPick: (h: Host) => 
   const [q, setQ] = useState('')
   useEffect(() => {
     api<Host[]>('GET', '/api/hosts')
-      .then((l) => setHosts([...l].sort((a, b) => b.last_connected_at - a.last_connected_at || a.name.localeCompare(b.name))))
+      .then((l) => setHosts([...l].sort((a, b) => b.last_connected_at - a.last_connected_at || a.name.localeCompare(b.name) || a.id - b.id)))
       .catch(() => setFailed(true))
   }, [])
   const needle = q.trim().toLowerCase()

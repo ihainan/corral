@@ -134,9 +134,9 @@ export function suggest(tok: Token, data: Completions | null, agent: Agent | nul
     const q = tok.query.toLowerCase()
     const whole = q ? items.filter((x) => key(x).toLowerCase().includes(q)) : items
     return (whole.length > 0 ? whole : items)
-      .map((x) => ({ x, s: score(key(x), tok.query) }))
+      .map((x) => ({ x, k: key(x), s: score(key(x), tok.query) }))
       .filter((e) => e.s >= 0)
-      .sort((a, b) => b.s - a.s)
+      .sort((a, b) => b.s - a.s || a.k.localeCompare(b.k))
       .slice(0, MAX_SHOWN)
       .map((e) => e.x)
   }

@@ -1013,7 +1013,10 @@ func PruneOldVersions(layout *Layout, currentVersion string, currentRelease int6
 		if healthyPrev[i].release != healthyPrev[j].release {
 			return healthyPrev[i].release > healthyPrev[j].release
 		}
-		return healthyPrev[i].modTime.After(healthyPrev[j].modTime)
+		if !healthyPrev[i].modTime.Equal(healthyPrev[j].modTime) {
+			return healthyPrev[i].modTime.After(healthyPrev[j].modTime)
+		}
+		return healthyPrev[i].name < healthyPrev[j].name
 	})
 
 	var toRemove []verEntry

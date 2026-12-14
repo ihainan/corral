@@ -96,14 +96,14 @@ for home in homes[:8]:
         continue
     try:
         con = sqlite3.connect('file:' + urllib.parse.quote(best) + '?mode=ro', uri=True, timeout=2)
-        for r in con.execute("SELECT id, name, title, first_user_message, updated_at FROM threads WHERE cwd = ? AND source IN ('cli', 'vscode') AND COALESCE(thread_source, '') NOT IN ('guardian_review', 'subagent') AND COALESCE(archived, 0) = 0 ORDER BY updated_at DESC LIMIT 50", (d,)):
+        for r in con.execute("SELECT id, name, title, first_user_message, updated_at FROM threads WHERE cwd = ? AND source IN ('cli', 'vscode') AND COALESCE(thread_source, '') NOT IN ('guardian_review', 'subagent') AND COALESCE(archived, 0) = 0 ORDER BY updated_at DESC, id ASC LIMIT 50", (d,)):
             if r[0] in seen:
                 continue
             seen.add(r[0])
             out.append({'id': r[0], 'name': (r[1] or '')[:200], 'title': (r[2] or '')[:200], 'first': (r[3] or '')[:200], 'at': r[4] or 0})
     except sqlite3.Error:
         continue
-out.sort(key=lambda x: -x['at'])
+out.sort(key=lambda x: (-x['at'], x['id']))
 sys.stdout.write(json.dumps(out[:50]))
 `
 

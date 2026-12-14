@@ -2291,7 +2291,7 @@ export function AdminAuditPage() {
   const refusalReasonChips = refusals && Object.keys(refusals.by_reason).length > 0 && (
     <div className="page-tools refusal-chips">
       {Object.entries(refusals.by_reason)
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, n]) => {
           const active = refusalFilter.reason === k
           return (

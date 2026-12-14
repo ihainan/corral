@@ -1849,7 +1849,10 @@ func (s *Server) screenSays(ctx context.Context, sess *term.Session, pane string
 		if ra, rb := rank(a), rank(b); ra != rb {
 			return ra - rb
 		}
-		return int(min(max(b.wrote-a.wrote, -1), 1))
+		if a.wrote != b.wrote {
+			return int(min(max(b.wrote-a.wrote, -1), 1))
+		}
+		return strings.Compare(a.log, b.log)
 	})
 	if len(cands) > maxScreenLogs {
 		return "", "", 0, false // cannot establish uniqueness against an incomplete set

@@ -113,7 +113,7 @@ func (s *Store) RecordingChoices(ctx context.Context, owner int64) (hosts, owner
 		}
 		// (All of them: as many as there are hosts and people recorded, a list
 		// cut short would leave some out of reach — review cd07bb9.)
-		rows, err := s.db.QueryContext(ctx, q+` GROUP BY `+id+` ORDER BY MAX(started_at) DESC`, args...)
+		rows, err := s.db.QueryContext(ctx, q+` GROUP BY `+id+` ORDER BY MAX(started_at) DESC, `+id+` ASC`, args...)
 		if err != nil {
 			return nil, err
 		}
