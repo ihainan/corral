@@ -115,7 +115,9 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     'readError',
     'htmlPreviewError',
     'MD_DRAWN_MAX',
-    'nums',
+    'WRAP_KEY',
+    'initialPreviewWrap',
+    'countLines',
     'TextPreview',
     'DockedFrame',
   ]
@@ -167,6 +169,7 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     errorText: (e) => (e instanceof FakeApiError ? e.human : 'error.internal'),
     isDark: () => false,
     usePrefs: () => {},
+    local: { get: () => null, set: () => {} },
     useDownload: () => () => {},
     useObjectURL: (blob) => {
       if (!blob) return null
@@ -182,12 +185,14 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     fileWhere: (p) => p,
     formatSize: (n) => `${n} B`,
     Code: (p) => React.createElement('CodeStub', p),
+    PreviewCodeBody: (p) => React.createElement('PreviewCodeBodyStub', p),
     Markdown: (p) => React.createElement('MarkdownStub', p),
     Download: () => React.createElement('DownloadIcon'),
     Eye: () => React.createElement('EyeIcon'),
     FileCode2: () => React.createElement('FileCode2Icon'),
     BookOpen: () => React.createElement('BookOpenIcon'),
     RotateCw: () => React.createElement('RotateCwIcon'),
+    WrapText: () => React.createElement('WrapTextIcon'),
   }
   const mod = new Function(
     'env',
@@ -339,9 +344,10 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
 }
 
 // ============================================================================
-// 4. SVG file: toggle button present, defaults to source, toggles to
+// 4. SVG file (O7): toggle button present, defaults to graphic preview via
 //    <img src="/api/sessions/.../files/svg?path=..."> (never blob: or data:,
-//    no iframe, never calls createObjectURL).
+//    no iframe, never calls createObjectURL), toggles to source and back,
+//    and opens as source when lines are requested.
 // ============================================================================
 {
   const previewSrc = readSrc('../src/terminal/textPreview.tsx')
@@ -349,35 +355,38 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
 
   const read = { text: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>', size: 60, cut: false }
   const { TextPreview, hooks, blobURLs } = loadTextPreview(makeHooks(), { initialRead: read })
-  const render = () => {
+  const render = (extra = {}) => {
     hooks.reset()
-    return TextPreview({ sid: 's1', path: '/tmp/diagram.svg', onClose: () => {} })
+    return TextPreview({ sid: 's1', path: '/tmp/diagram.svg', onClose: () => {}, ...extra })
   }
   const tree1 = render()
   const [toggle1] = findAll(tree1, (el) => el.type === 'button' && el.props.className?.includes('text-preview-mode'))
   assert.ok(toggle1, '.svg file must render preview toggle button')
-  assert.equal(findAll(tree1, (el) => el.type === 'img').length, 0, '.svg must default to source')
-  assert.equal(findAll(tree1, (el) => el.type === 'iframe').length, 0)
-
-  toggle1.props.onClick()
-  const tree2 = render()
-  const imgs = findAll(tree2, (el) => el.type === 'img')
-  assert.equal(imgs.length, 1, 'switching .svg to preview must render <img>')
+  const imgs = findAll(tree1, (el) => el.type === 'img')
+  assert.equal(imgs.length, 1, '.svg must default to graphic preview <img>')
   assert.equal(imgs[0].props.src, '/api/sessions/s1/files/svg?path=%2Ftmp%2Fdiagram.svg', 'SVG preview <img> must use sandboxed /files/svg endpoint')
   assert.doesNotMatch(imgs[0].props.src, /^(?:blob|data):/i, 'SVG preview <img> must never use blob: or data: URL')
   assert.equal(imgs[0].props.referrerPolicy, 'no-referrer')
-  assert.equal(findAll(tree2, (el) => el.type === 'iframe').length, 0, 'SVG preview must not use iframe')
+  assert.equal(findAll(tree1, (el) => el.type === 'iframe').length, 0, 'SVG preview must not use iframe')
   assert.equal(blobURLs.length, 0, 'SVG preview must not call useObjectURL')
+
+  // Opening SVG with specific lines defaults to source:
+  const treeLines = render({ lines: { from: 1, to: 1 }, asked: 1 })
+  assert.equal(findAll(treeLines, (el) => el.type === 'img').length, 0, '.svg opened with lines must show source')
+  // Back to default preview:
+  const treeDefault = render()
+  const imgsDefault = findAll(treeDefault, (el) => el.type === 'img')
+  assert.equal(imgsDefault.length, 1)
 
   // SVG error clears when the file is re-read with new content (e.g., returning from a hidden tab),
   // when clicking Retry, AND when toggling Source -> Preview.
-  imgs[0].props.onError()
+  imgsDefault[0].props.onError()
   const treeErr = render()
   assert.equal(findAll(treeErr, (el) => el.type === 'img').length, 0, 'failed SVG must hide <img>')
   assert.equal(findAll(treeErr, (el) => el.type === 'p' && el.props.children === 'preview.svgInvalid').length, 1)
 
   // Clicking Retry clears the error and remounts <img> with a new key:
-  const prevSvgKey = imgs[0].key
+  const prevSvgKey = imgsDefault[0].key
   const [retryBtn] = findAll(treeErr, (el) => el.type === 'button' && el.props.children === 'common.retry')
   assert.ok(retryBtn, 'SVG error must provide Retry button')
   retryBtn.props.onClick()
@@ -402,6 +411,7 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
   const [toSourceBtn] = findAll(treeErr2, (el) => el.type === 'button' && el.props.className?.includes('text-preview-mode'))
   toSourceBtn.props.onClick()
   const treeBackSource = render()
+  assert.equal(findAll(treeBackSource, (el) => el.type === 'img').length, 0, 'switching .svg to source must hide <img>')
   const [toPreviewBtn] = findAll(treeBackSource, (el) => el.type === 'button' && el.props.className?.includes('text-preview-mode'))
   toPreviewBtn.props.onClick()
   const treeRetryPreview = render()

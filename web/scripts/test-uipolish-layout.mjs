@@ -9,8 +9,20 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
+import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
+
+// Chromium's helper processes can still be writing to the profile for a moment after
+// the browser process is killed (ENOTEMPTY on a busy build server). A leftover temp
+// profile must not fail a run whose checks passed.
+function removeChromeProfile(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (err) {
+    console.warn(`warning: could not remove Chromium profile ${dir}: ${err.code || err.message}`)
+  }
+}
 const webDir = resolve(here, '..')
 const cliArgs = process.argv.slice(2)
 const onlyArg = cliArgs.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? ''
@@ -434,6 +446,7 @@ function createMockApiHandler() {
   let currentRole = 'admin'
   let currentLang = 'en'
   let currentTheme = 'light'
+  let currentScheme = ''
   const currentMe = () =>
     currentRole === 'admin'
       ? me
@@ -613,10 +626,11 @@ function createMockApiHandler() {
           if (body?.role === 'admin' || body?.role === 'member') currentRole = body.role
           if (body?.lang === 'zh-CN' || body?.lang === 'en') currentLang = body.lang
           if (body?.theme === 'light' || body?.theme === 'dark') currentTheme = body.theme
+          if (typeof body?.scheme === 'string') currentScheme = body.scheme
         } catch {
           // ignore
         }
-        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme })
+        sendJson(res, { ok: true, role: currentRole, lang: currentLang, theme: currentTheme, scheme: currentScheme })
       })
       return
     }
@@ -641,14 +655,18 @@ function createMockApiHandler() {
       return sendJson(res, { ok: true })
     }
     const activeMe = currentMe()
-    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, user: null } : { ...bootstrap, user: activeMe })
+    if (p === '/api/bootstrap') return sendJson(res, signedOut ? { ...bootstrap, default_language: currentLang, user: null } : { ...bootstrap, default_language: currentLang, user: activeMe })
     if (p === '/api/me') return signedOut ? sendJson(res, { error: 'unauthorized' }, 401) : sendJson(res, activeMe)
     if (p === '/api/me/settings') {
       if (req.method === 'PUT' && rejectNextSettingsPut) {
         rejectNextSettingsPut = false
         return sendJson(res, { code: 'conflict', error: 'conflict' }, 409)
       }
-      return sendJson(res, { seq: 1, prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true } })
+      return sendJson(res, {
+        seq: 1,
+        prefs: { lang: currentLang, theme: currentTheme, onboardingDismissed: true },
+        ...(currentScheme ? { lang: currentLang, theme: currentTheme, termTheme: currentScheme, onboardingDismissed: true } : {}),
+      })
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
     if (p === '/api/hosts') return sendJson(res, hosts)
@@ -659,6 +677,21 @@ function createMockApiHandler() {
     if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions.find((x) => x.id === 'a1b2c3d4') ?? defaultSessions[1])
     if (/^\/api\/sessions\/[^/]+\/models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
     if (/^\/api\/sessions\/[^/]+\/worktrees$/.test(p)) return sendJson(res, { repo: false, worktrees: [] })
+    if (p === '/api/sessions/sess-1/files/cwd') {
+      return sendJson(res, { path: '/srv/corral' })
+    }
+    if (p === '/api/sessions/sess-1/files') {
+      return sendJson(res, {
+        path: url.searchParams.get('path') || '/srv/corral',
+        truncated: false,
+        entries: [
+          { name: 'src', type: 'dir', size: 4096, mtime: nowSec - 120 },
+          { name: 'README.md', type: 'file', size: 280, mtime: nowSec - 60 },
+          { name: 'long-line.ts', type: 'file', size: 512, mtime: nowSec - 90 },
+          { name: 'diagram.svg', type: 'file', size: 120, mtime: nowSec - 100 },
+        ],
+      })
+    }
     if (/^\/api\/sessions\/[^/]+\/files$/.test(p)) {
       return sendJson(res, {
         path: url.searchParams.get('path') || '/home/dev',
@@ -759,6 +792,29 @@ function createMockApiHandler() {
         cut: false,
         from: 0,
       })
+    }
+    if (p === '/api/sessions/sess-1/files/text') {
+      const fp = url.searchParams.get('path') || ''
+      if (fp.endsWith('README.md')) {
+        const mdText = '# Corral Layout Test\n\nSee https://example.com/very/long/unbroken/url/segment/for/mobile/wrap/verification/index.html?token=abcdefghijklmnopqrstuvwxyz0123456789\n'
+        return sendJson(res, { path: fp, size: mdText.length, text: mdText, cut: false, tail: false })
+      }
+      if (fp.endsWith('long-line.ts')) {
+        const tsText = 'export const veryLongIdentifier = "' + 'abcdefghijklmnopqrstuvwxyz0123456789_'.repeat(12) + '"\nexport const nextLine = 1\n'
+        return sendJson(res, { path: fp, size: tsText.length, text: tsText, cut: false, tail: false })
+      }
+      if (fp.endsWith('diagram.svg')) {
+        const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#3b68dc"/></svg>'
+        return sendJson(res, { path: fp, size: svgText.length, text: svgText, cut: false, tail: false })
+      }
+      return sendJson(res, { path: fp, size: 6, text: 'hello\n', cut: false, tail: false })
+    }
+    if (p === '/api/sessions/sess-1/files/svg') {
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'image/svg+xml')
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+      res.end('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#3b68dc"/></svg>')
+      return
     }
     if (p === '/api/credentials') return sendJson(res, [{ id: 1, name: 'ops-key', public_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey', fingerprint: 'SHA256:abcdef123456', created_at: nowSec - 7200 }])
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
@@ -1774,7 +1830,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     ])
   } catch (err) {
     rmSync(buildOutDir, { recursive: true, force: true })
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    removeChromeProfile(chromeUserDataDir)
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     throw err
   } finally {
@@ -1824,8 +1880,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
   let ws = null
   try {
     const cdpPort = new URL(wsUrl).port
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()
-    const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
+    const pageTarget = await waitPageTarget(cdpPort)
     ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
     await new Promise((res, rej) => {
       ws.addEventListener('open', res, { once: true })
@@ -1948,6 +2003,11 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               colHtml: (document.querySelector('.convo-col')?.innerHTML || '').slice(0, 300),
               lsKeys: Object.keys(localStorage),
             },
+            openDialogs: [...document.querySelectorAll('[role="dialog"], .dialog')].map((d) => ({
+              cls: d.className,
+              title: (d.querySelector('h1, h2, .dlg-title, .dialog-title')?.textContent || d.getAttribute('aria-label') || '').trim().slice(0, 120),
+            })),
+            filesDialogHtml: (document.querySelector('.files-dialog')?.outerHTML || '').slice(0, 3000),
             html: document.body.innerHTML.slice(0, 500),
           };
         })()`,
@@ -5409,6 +5469,150 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await waitFor(`!document.querySelector('.dialog.settings-modal')`, 'R9-5 closed settings modal cleanly without unsaved warning')
 
       if (onlyR9) return
+
+      // (6b) Files browser & file preview layout matrix:
+      //      390 / 820 / 1440 x light / dark / light-UI+dark-terminal x zh-CN / en
+      //      Checks zero horizontal overflow, >= 44px touch targets, Markdown long URL wrap,
+      //      code auto-wrap toggle (default ON on phone, OFF on tablet/desktop), and theme parity.
+      const filesCases = [
+        { width: 390, height: 844, touch: true, theme: 'light', scheme: 'corral-dark', lang: 'zh-CN', label: '390-lightUI-darkTerm-zh' },
+        { width: 390, height: 844, touch: true, theme: 'dark', scheme: 'corral-dark', lang: 'en', label: '390-dark-en' },
+        { width: 820, height: 1180, touch: true, theme: 'light', scheme: 'corral-light', lang: 'en', label: '820-light-en' },
+        { width: 820, height: 1180, touch: true, theme: 'light', scheme: 'corral-dark', lang: 'zh-CN', label: '820-lightUI-darkTerm-zh' },
+        { width: 1440, height: 900, touch: false, theme: 'light', scheme: 'corral-dark', lang: 'en', label: '1440-lightUI-darkTerm-en' },
+        { width: 1440, height: 900, touch: false, theme: 'dark', scheme: 'corral-dark', lang: 'zh-CN', label: '1440-dark-zh' },
+      ]
+      for (const fc of filesCases) {
+        await setViewport(fc.width, fc.height, fc.touch)
+        await fetch(`${appBaseUrl}/api/_test/set-role`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'admin', lang: fc.lang, theme: fc.theme, scheme: fc.scheme }),
+        })
+        await evalJson(`localStorage.clear(); localStorage.setItem('corral.lang', ${JSON.stringify(fc.lang)})`)
+        await navigateLiveApp('/t/sess-1?files=1')
+        await waitFor(`document.querySelector('.files-dialog [data-name="README.md"]')`, `[Files ${fc.label}] listing mounted`)
+        await new Promise((r) => setTimeout(r, 80))
+
+        const dlgGeo = await evalJson(`(() => {
+          const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+          const dlg = document.querySelector('.dialog.files-dialog');
+          const dlgTitle = dlg.querySelector('.files-head h2')?.textContent?.trim() || '';
+          const dlgRect = dlg.getBoundingClientRect();
+          const rootCrumb = document.querySelector('.files-crumbs > .crumb')?.getBoundingClientRect();
+          const twisty = document.querySelector('[data-name="src"] .files-twisty-btn')?.getBoundingClientRect();
+          const more = document.querySelector('[data-name="src"] .files-more')?.getBoundingClientRect();
+          const allBtns = [...dlg.querySelectorAll('button')]
+            .filter((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return (r.width > 0 || r.height > 0) && s.display !== 'none' && s.visibility !== 'hidden';
+            })
+            .map((b) => {
+              const r = b.getBoundingClientRect();
+              return { cls: b.className, label: b.getAttribute('aria-label') || b.textContent?.trim() || '', w: Math.round(r.width), h: Math.round(r.height) };
+            });
+          return {
+            docOverflow,
+            dlgTitle,
+            dlgH: Math.round(dlgRect.height),
+            dlgOverflow: dlg.scrollWidth - dlg.clientWidth,
+            crumbW: rootCrumb ? Math.round(rootCrumb.width) : 0,
+            crumbH: rootCrumb ? Math.round(rootCrumb.height) : 0,
+            twistyW: twisty ? Math.round(twisty.width) : 0,
+            twistyH: twisty ? Math.round(twisty.height) : 0,
+            moreW: more ? Math.round(more.width) : 0,
+            moreH: more ? Math.round(more.height) : 0,
+            allBtns,
+          };
+        })()`)
+        assert.equal(dlgGeo.dlgTitle, fc.lang === 'zh-CN' ? '文件' : 'Files', `[Files ${fc.label}] dialog title must match locale ${fc.lang} (got ${dlgGeo.dlgTitle})`)
+        assert.ok(dlgGeo.docOverflow <= 1, `[Files ${fc.label}] page must not overflow horizontally (${dlgGeo.docOverflow})`)
+        assert.ok(dlgGeo.dlgOverflow <= 1, `[Files ${fc.label}] dialog must not overflow horizontally (${dlgGeo.dlgOverflow})`)
+        if (fc.width === 820 && fc.height === 1180) {
+          assert.ok(dlgGeo.dlgH > 750, `[Files ${fc.label}] tablet portrait FilesDialog must exceed 680px cap (got ${dlgGeo.dlgH}px)`)
+        }
+        if (fc.touch) {
+          assert.ok(dlgGeo.crumbW >= 44 && dlgGeo.crumbH >= 44, `[Files ${fc.label}] root '/' crumb < 44px (${dlgGeo.crumbW}x${dlgGeo.crumbH})`)
+          assert.ok(dlgGeo.twistyW >= 44 && dlgGeo.twistyH >= 44, `[Files ${fc.label}] folder twisty < 44px (${dlgGeo.twistyW}x${dlgGeo.twistyH})`)
+          assert.ok(dlgGeo.moreW >= 44 && dlgGeo.moreH >= 44, `[Files ${fc.label}] row more button < 44px (${dlgGeo.moreW}x${dlgGeo.moreH})`)
+          assert.ok(dlgGeo.allBtns.length > 0, `[Files ${fc.label}] expected visible buttons`)
+          for (const tb of dlgGeo.allBtns) {
+            assert.ok(tb.w >= 44 && tb.h >= 44, `[Files ${fc.label}] button "${tb.label}" (${tb.cls}) < 44px (${tb.w}x${tb.h})`)
+          }
+        }
+
+        // Open Markdown preview -> long URL wraps with zero horizontal overflow + theme matches terminal scheme
+        await evalJson(`document.querySelector('.files-dialog [data-name="README.md"] .files-entry').click()`)
+        await waitFor(`document.querySelector('.text-preview-md')`, `[Files ${fc.label}] Markdown preview mounted`)
+        await new Promise((r) => setTimeout(r, 60))
+        const mdGeo = await evalJson(`(() => {
+          const dlg = document.querySelector('.text-preview-dialog');
+          const box = document.querySelector('.text-preview');
+          const bg = getComputedStyle(box).backgroundColor;
+          const allBtns = [...dlg.querySelectorAll('button')]
+            .filter((b) => {
+              const r = b.getBoundingClientRect();
+              const s = getComputedStyle(b);
+              return (r.width > 0 || r.height > 0) && s.display !== 'none' && s.visibility !== 'hidden';
+            })
+            .map((b) => {
+              const r = b.getBoundingClientRect();
+              return { cls: b.className, label: b.getAttribute('aria-label') || b.textContent?.trim() || '', w: Math.round(r.width), h: Math.round(r.height) };
+            });
+          return { overflow: box.scrollWidth - box.clientWidth, bg, allBtns };
+        })()`)
+        assert.ok(mdGeo.overflow <= 1, `[Files ${fc.label}] Markdown long URL must wrap without horizontal overflow (overflow=${mdGeo.overflow})`)
+        if (fc.scheme === 'corral-dark') {
+          assert.equal(mdGeo.bg, 'rgb(15, 17, 21)', `[Files ${fc.label}] preview body must follow dark terminal dialog (got ${mdGeo.bg})`)
+        } else {
+          assert.equal(mdGeo.bg, 'rgb(255, 255, 255)', `[Files ${fc.label}] preview body must follow light terminal dialog (got ${mdGeo.bg})`)
+        }
+        if (fc.touch) {
+          assert.ok(mdGeo.allBtns.length > 0, `[Files ${fc.label}] expected visible buttons in preview`)
+          for (const hb of mdGeo.allBtns) {
+            assert.ok(hb.w >= 44 && hb.h >= 44, `[Files ${fc.label}] preview button "${hb.label}" (${hb.cls}) < 44px (${hb.w}x${hb.h})`)
+          }
+        }
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, `[Files ${fc.label}] Markdown preview closed`)
+
+        // Open code preview -> check default wrap state (ON on 390, OFF on 820/1440) and toggle behavior
+        await evalJson(`document.querySelector('.files-dialog [data-name="long-line.ts"] .files-entry').click()`)
+        await waitFor(`document.querySelector('.text-preview-code')`, `[Files ${fc.label}] code preview mounted`)
+        await new Promise((r) => setTimeout(r, 60))
+        const codeGeo = await evalJson(`(async () => {
+          const box = document.querySelector('.text-preview');
+          const wrapBtn = [...document.querySelectorAll('.text-preview-dialog .dlg-tools .icon-btn')].find((b) => b.hasAttribute('aria-pressed'));
+          const initPressed = wrapBtn?.getAttribute('aria-pressed');
+          const initOverflow = box.scrollWidth - box.clientWidth;
+          wrapBtn.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const toggledPressed = wrapBtn.getAttribute('aria-pressed');
+          const toggledOverflow = box.scrollWidth - box.clientWidth;
+          return { initPressed, initOverflow, toggledPressed, toggledOverflow };
+        })()`)
+        const expectDefaultWrap = fc.width <= 520 ? 'true' : 'false'
+        assert.equal(codeGeo.initPressed, expectDefaultWrap, `[Files ${fc.label}] code wrap initial state mismatch`)
+        if (expectDefaultWrap === 'true') {
+          assert.ok(codeGeo.initOverflow <= 1, `[Files ${fc.label}] wrapped code must not overflow horizontally (${codeGeo.initOverflow})`)
+          assert.equal(codeGeo.toggledPressed, 'false')
+          assert.ok(codeGeo.toggledOverflow > 100, `[Files ${fc.label}] unwrapped code must overflow horizontally`)
+        } else {
+          assert.ok(codeGeo.initOverflow > 100, `[Files ${fc.label}] unwrapped code must overflow horizontally`)
+          assert.equal(codeGeo.toggledPressed, 'true')
+          assert.ok(codeGeo.toggledOverflow <= 1, `[Files ${fc.label}] toggled-on wrapped code must not overflow horizontally (${codeGeo.toggledOverflow})`)
+        }
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, `[Files ${fc.label}] code preview closed`)
+      }
+      await fetch(`${appBaseUrl}/api/_test/set-role`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'admin', lang: 'en', theme: 'light', scheme: '' }),
+      })
+      await evalJson(`localStorage.clear()`)
+
       await navigateLiveApp('/')
       await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
 
@@ -5486,7 +5690,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await exitDone
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     await new Promise((resolveClose) => appServer.close(() => resolveClose()))
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    removeChromeProfile(chromeUserDataDir)
     rmSync(buildOutDir, { recursive: true, force: true })
   }
 }

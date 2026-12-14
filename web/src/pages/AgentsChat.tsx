@@ -3554,6 +3554,7 @@ async function underCwd(sid: string, cwd: string | undefined, pane: string | und
   if (!cwd && pane) cwd = await api<{ path?: string }>('GET', `/api/sessions/${sid}/files/cwd?pane=` + encodeURIComponent(pane)).then((r) => r.path, () => undefined)
   if (!cwd?.startsWith('/')) throw new Error(t('convo.path.noCwd'))
   const base = cwd.replace(/\/+$/, '') // ("/": "", the root's files "/x")
+  if (rel === '.') return base || '/'
   const full = base + '/' + rel
   const dir = full.slice(0, full.lastIndexOf('/')) || '/'
   const name = full.slice(full.lastIndexOf('/') + 1)
@@ -7679,6 +7680,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         sessionId={sid}
         start={filesIn ? filesAt : null}
         reveal={filesIn ? undefined : filesAt}
+        insertTarget="composer"
         onPath={() => {}}
         onInsert={(p) => {
           setFilesAt(null)

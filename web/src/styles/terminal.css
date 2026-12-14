@@ -72,7 +72,7 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 /* A tab in the back: laid out at the same size (so it keeps its grid and
    needs no refit), not seen, not reachable. */
 .term-root.inactive { visibility: hidden; pointer-events: none; }
-.term-root.dark, .term-vars.dark {
+.term-root.dark, .term-vars.dark, html.term-dark .overlay .term-vars {
   --term-bg: #0f1115; --term-chrome: #15181d; --term-line: rgba(255, 255, 255, 0.07);
   --term-key: #23272e; --term-key-active: #323741; --term-fg: #e6e8ec; --term-fg-2: #b0b6c1; --term-fg-3: #929aa7; --term-fg-way: #8a919e;
   --term-hover: rgba(255, 255, 255, 0.07);
