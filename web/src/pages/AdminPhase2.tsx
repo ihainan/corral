@@ -19,6 +19,8 @@ import { Avatar } from '../components/Avatar'
 import { BackButton, Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
 import { Switch } from '../components/SettingsControls'
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
+import { MuxIcon } from '../terminal/muxIcons'
+import { sessionMuxKind } from '../terminal/sessionName'
 import {
   adminEndSessionCopy,
   adminSessionModeText,
@@ -780,9 +782,14 @@ export function UserDetailAside({
                     <div className="admin-card-top">
                       <span className="admin-card-title">{s.host_name}</span>
                       <span className="admin-badge">
-                        {s.state === 'reconnecting'
-                          ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
-                          : adminSessionModeText(s)}
+                        <span className="admin-sess-mode">
+                          {sessionMuxKind(s) && <MuxIcon kind={sessionMuxKind(s)!} size={13} />}
+                          <span>
+                            {s.state === 'reconnecting'
+                              ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
+                              : adminSessionModeText(s)}
+                          </span>
+                        </span>
                       </span>
                     </div>
                     <dl className="admin-card-meta">
@@ -1024,7 +1031,10 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       <tr key={s.id}>
                         <td title={s.host_name}>{s.host_name}</td>
                         <td className="desk-dim" title={adminSessionModeText(s)}>
-                          {adminSessionModeText(s)}
+                          <span className="admin-sess-mode">
+                            {sessionMuxKind(s) && <MuxIcon kind={sessionMuxKind(s)!} size={13} />}
+                            <span>{adminSessionModeText(s)}</span>
+                          </span>
                           {s.state === 'reconnecting' && (
                             <>
                               {' '}
@@ -1049,9 +1059,14 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       <div className="admin-card-top">
                         <span className="admin-card-title">{s.host_name}</span>
                         <span className="admin-badge">
-                          {s.state === 'reconnecting'
-                            ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
-                            : adminSessionModeText(s)}
+                          <span className="admin-sess-mode">
+                            {sessionMuxKind(s) && <MuxIcon kind={sessionMuxKind(s)!} size={13} />}
+                            <span>
+                              {s.state === 'reconnecting'
+                                ? `${adminSessionModeText(s)} · ${t('admin.sessions.state.reconnecting')}`
+                                : adminSessionModeText(s)}
+                            </span>
+                          </span>
                         </span>
                       </div>
                       <dl className="admin-card-meta">

@@ -336,8 +336,8 @@ export function StatusBar({ children }: { children?: ReactNode }) {
 }
 
 // One item of the status bar's left: a mark, words, a title saying more.
-export function StatusItem({ children, title, mark, onClick, tone }: { children: ReactNode; title?: string; mark?: 'on' | 'off' | 'trouble'; onClick?: () => void; tone?: 'danger' | 'warn' }) {
-  const cls = 'wb-status-item' + (tone ? ' is-' + tone : '')
+export function StatusItem({ children, title, mark, onClick, tone, className }: { children: ReactNode; title?: string; mark?: 'on' | 'off' | 'trouble'; onClick?: () => void; tone?: 'danger' | 'warn'; className?: string }) {
+  const cls = 'wb-status-item' + (tone ? ' is-' + tone : '') + (className ? ' ' + className : '')
   const body = (
     <>
       {mark && <span className={'wb-status-mark is-' + mark} aria-hidden="true" />}
