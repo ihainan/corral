@@ -31,6 +31,7 @@ const repeatCount = Number.isFinite(repeatArg) && repeatArg >= 1 ? Math.floor(re
 const onlyB3 = onlyArg === 'b3'
 const onlyR9 = onlyArg === 'r9'
 const onlyMux = onlyArg === 'mux'
+const onlyListboxScroll = onlyArg === 'listboxscroll'
 const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 const transpile = (code) =>
@@ -2185,7 +2186,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     // Part 2A: CSS + DOM geometry across light & dark themes (390, 820, 1024, 1440)
     //          including 1, 2, and 3 mixed toast/notice items in both zh-CN and en
     // ------------------------------------------------------------------------
-    if (!onlyB3 && !onlyR9) for (const theme of ['light', 'dark']) {
+    if (!onlyB3 && !onlyR9 && !onlyListboxScroll) for (const theme of ['light', 'dark']) {
       await evalJson(`window.__setTheme(${JSON.stringify(theme)})`)
 
       const assertMuxPicker = async (width, height, touch, sheetMode) => {
@@ -3020,12 +3021,123 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           assert.equal(statusBarCheck.badgeCount, 1, '[hostsess R2] status bar renders 1 trailing MuxBadge')
           assert.equal(statusBarCheck.badgeSvgs, 1, '[hostsess R2] status bar mux icon lives inside trailing MuxBadge')
 
-          // 3) NewAgentDialog: create new herdr session -> validate invalid name -> submit creates session + launches agent
+          // 3) NewAgentDialog: real mouse click after focused long-path directory input must keep dropdown open >= 500ms,
+          //    unrelated sidebar scroll must not close it, then create new herdr session -> validate -> submit
           await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+          await cdp('Page.bringToFront')
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-          await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'hostsess E2E: NewAgentDialog opened')
-          await evalJson(`document.getElementById('new-agent-session-select').click()`)
-          await waitFor(`document.querySelectorAll('.listbox-select-opt').length >= 8`, 'hostsess E2E: dropdown shows 6 existing + 2 new options')
+          await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: NewAgentDialog opened')
+          const longDirPath = '/home/ihainan/shared/projects/corral-very-long-workspace-directory-name/packages/web/src/components/terminal'
+          const dirScrollPrep = await evalJson(`(async () => {
+            const inp = document.getElementById('new-agent-dir-input');
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(inp, ${JSON.stringify(longDirPath)});
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.focus();
+            inp.setSelectionRange(inp.value.length, inp.value.length);
+            inp.scrollLeft = inp.scrollWidth;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__naDirScrollCount = 0;
+            const onS = (e) => { if (e.target === inp) window.__naDirScrollCount++; };
+            window.__naDirScrollHandler && window.removeEventListener('scroll', window.__naDirScrollHandler, true);
+            window.__naDirScrollHandler = onS;
+            window.addEventListener('scroll', onS, true);
+            return {
+              focused: document.activeElement === inp,
+              hasFocus: document.hasFocus(),
+              scrollLeft: inp.scrollLeft,
+              scrollWidth: inp.scrollWidth,
+              clientWidth: inp.clientWidth,
+            };
+          })()`)
+          assert.equal(dirScrollPrep.hasFocus, true, '[listboxscroll E2E] page must have focus after Page.bringToFront')
+          assert.equal(dirScrollPrep.focused, true, '[listboxscroll E2E] directory input must be focused')
+          assert.ok(dirScrollPrep.scrollLeft > 20, `[listboxscroll E2E] long dir input must be horizontally scrolled (${JSON.stringify(dirScrollPrep)})`)
+          const trigPt = await evalJson(`(() => {
+            const r = document.getElementById('new-agent-session-select').getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`)
+          await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: trigPt.x, y: trigPt.y })
+          await Promise.all([
+            cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 }),
+            cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 }),
+          ])
+          await new Promise((r) => setTimeout(r, 550))
+          const afterRealClick = await evalJson(`({
+            popOpen: Boolean(document.querySelector('.listbox-select-pop')),
+            expanded: document.getElementById('new-agent-session-select')?.getAttribute('aria-expanded'),
+            dirScrollCount: window.__naDirScrollCount,
+            dirScrollLeft: document.getElementById('new-agent-dir-input')?.scrollLeft,
+            optCount: document.querySelectorAll('.listbox-select-opt').length,
+          })`)
+          assert.ok(afterRealClick.dirScrollCount >= 1, `[listboxscroll E2E] directory input blur must fire scroll event (${JSON.stringify(afterRealClick)})`)
+          assert.equal(afterRealClick.popOpen, true, `[listboxscroll E2E] session dropdown must stay open >= 500ms after real mouse click (${JSON.stringify(afterRealClick)})`)
+          assert.equal(afterRealClick.expanded, 'true', '[listboxscroll E2E] trigger aria-expanded stays true')
+          assert.ok(afterRealClick.optCount >= 8, `[listboxscroll E2E] dropdown shows 6 existing + 2 new options (got ${afterRealClick.optCount})`)
+
+          // Background unrelated container scroll (sidebar list) must NOT close the open dropdown
+          await evalJson(`(() => {
+            const side = document.querySelector('.convo-side > .convo-list-groups');
+            if (side) side.dispatchEvent(new Event('scroll'));
+          })()`)
+          await new Promise((r) => setTimeout(r, 80))
+          assert.equal(await evalJson(`Boolean(document.querySelector('.listbox-select-pop'))`), true, '[listboxscroll E2E] unrelated sidebar scroll must not close dropdown')
+
+          if (onlyListboxScroll && shotsDirArg) {
+            await pressKey('Escape', 'Escape', 27)
+            await waitFor(`!document.querySelector('.listbox-select-pop')`, 'listboxscroll shots: closed initial dropdown')
+            mkdirSync(shotsDirArg, { recursive: true })
+            for (const theme of ['light', 'dark']) {
+              for (const lang of ['zh-CN', 'en']) {
+                await evalJson(`(async () => {
+                  await fetch('/api/_test/set-role', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ theme: ${JSON.stringify(theme)}, lang: ${JSON.stringify(lang)} }),
+                  });
+                })()`)
+                for (const [w, h, touch] of [[1440, 900, false], [820, 1180, false], [390, 844, true]]) {
+                  await setViewport(w, h, touch)
+                  await evalJson(`(() => { localStorage.removeItem('corral.prefs.1'); localStorage.removeItem('corral.prefs.last'); localStorage.setItem('corral.theme', ${JSON.stringify(theme)}); })()`)
+                  await navigateLiveApp(`/agents?shot=${w}-${theme}-${lang}`, { warmup: false })
+                  await waitFor(`Boolean(document.querySelector('.agents-chat'))`, `listboxscroll shot ${w} ${theme} ${lang}: agents ready`)
+                  const appliedTheme = await evalJson(`document.documentElement.getAttribute('data-theme')`)
+                  assert.equal(appliedTheme, theme, `[listboxscroll shot ${w} ${theme} ${lang}] document data-theme must match ${theme} (got ${appliedTheme})`)
+                  await cdp('Page.bringToFront')
+                  await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+                  await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, `listboxscroll shot ${w} ${theme} ${lang}: dialog open`)
+                  await new Promise((r) => setTimeout(r, 220))
+                  await evalJson(`(async () => {
+                    const inp = document.getElementById('new-agent-dir-input');
+                    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                    setter.call(inp, ${JSON.stringify(longDirPath)});
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.focus();
+                    inp.setSelectionRange(inp.value.length, inp.value.length);
+                    inp.scrollLeft = inp.scrollWidth;
+                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                  })()`)
+                  const pt = await evalJson(`(() => {
+                    const el = document.getElementById('new-agent-session-select');
+                    el.scrollIntoView({ block: 'center' });
+                    const r = el.getBoundingClientRect();
+                    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+                  })()`)
+                  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y })
+                  await Promise.all([
+                    cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }),
+                    cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }),
+                  ])
+                  await new Promise((r) => setTimeout(r, 550))
+                  const openOk = await evalJson(`Boolean(document.querySelector('.listbox-select-pop, .listbox-select-sheet'))`)
+                  assert.equal(openOk, true, `[listboxscroll shot ${w} ${theme} ${lang}] dropdown/sheet stayed open >= 500ms after real click`)
+                  const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+                  writeFileSync(join(shotsDirArg, `new-agent-dropdown-${w}-${theme}-${lang}.png`), Buffer.from(data, 'base64'))
+                }
+              }
+            }
+            return
+          }
           const dropCheck = await evalJson(`(() => {
             const opts = [...document.querySelectorAll('.listbox-select-opt')];
             const existing = opts.slice(0, 6);
@@ -3173,7 +3285,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setLiveSessions(null)
         await evalJson(`(() => {
           for (const k of Object.keys(localStorage)) {
-            if (k.includes('agentTabs') || k.includes('agentsPick') || k.includes('recentAgents') || k.includes('newAgent') || k.includes('lastOpen')) {
+            if (k.includes('agentTabs') || k.includes('agentsPick') || k.includes('recentAgents') || k.includes('newAgent') || k.includes('lastOpen') || k === 'corral.theme') {
               localStorage.removeItem(k);
             }
           }
@@ -3181,7 +3293,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       }
     }
 
-    if (onlyMux) return
+    if (onlyMux || onlyListboxScroll) return
 
     // ------------------------------------------------------------------------
     // Part 2B: Live React app checks in headless Chromium (one warmed SPA page)

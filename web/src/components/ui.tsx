@@ -6,6 +6,7 @@ import { subscribeLang, t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
+import { shouldCloseOnScroll } from './popoverScroll'
 
 export const isCoarse = () =>
   typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
@@ -923,7 +924,9 @@ function Popover({ anchor, at, trigger, onClose, label, children }: { anchor: DO
       }
     }
     const onResize = () => onCloseRef.current()
-    const onScroll = (e: Event) => outside(e.target) && onCloseRef.current()
+    const onScroll = (e: Event) => {
+      if (shouldCloseOnScroll(e.target, triggerRef.current(), ref.current)) onCloseRef.current()
+    }
     document.addEventListener('pointerdown', onDown, true)
     document.addEventListener('keydown', onKey, true)
     window.addEventListener('resize', onResize)
