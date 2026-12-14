@@ -156,32 +156,32 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
    selector(::-webkit-scrollbar) so Chromium 121+ keeps the slim webkit rules
    instead of falling back to the wider standard scrollbar. */
 @media (forced-colors: none) {
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar {
     width: 8px; height: 8px;
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-track,
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-corner {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-track,
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-corner {
     background: transparent;
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb {
     min-height: 28px; border-radius: 999px; border: 2px solid transparent; background-clip: content-box;
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 14%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list):hover::-webkit-scrollbar-thumb {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list):hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 26%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb:hover {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 42%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb:active {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list)::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 56%, transparent);
   }
   @supports not selector(::-webkit-scrollbar) {
-    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list) {
+    :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list) {
       scrollbar-width: thin;
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 16%, transparent) transparent;
     }
-    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list):is(:hover, :focus-within) {
+    :where(.palette-list, .dialog, .dlg-body, .menu, .listbox-select-pop, .listbox-select-list, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-more-list):is(:hover, :focus-within) {
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 34%, transparent) transparent;
     }
   }
@@ -368,12 +368,24 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
    into): what is past its room is cut at the left part's end, the quota last of it; a long branch takes no more
    than its share; narrower, the quota's times to reset go, then the quota (it is in the context's details too) — 11-23. */
 .wb-status-left .wb-status-item, .wb-status-left .convo-runs.in-status, .wb-status-counts { flex: none; }
+.wb-status-left > .wb-status-item.wb-status-session { flex: 0 1 auto; min-width: 0; max-width: min(320px, 38vw); }
+.wb-status-session-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.wb-status-session-kind {
+  flex: none; display: inline-flex; align-items: center;
+  padding: 0 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--wb-fg-3, var(--fg-3)) 14%, transparent);
+  color: var(--wb-fg-2, var(--fg-2));
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  white-space: nowrap;
+}
+@media (forced-colors: active) { .wb-status-session-kind { border: 1px solid CanvasText; } }
 .wb-status-branch { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1099px) { .wb-quota-until { display: none; } }
 @media (max-width: 959px) {
   .wb-status { gap: 10px; }
   .wb-status-left { gap: 10px; }
   .wb-status-left > .wb-status-item:first-child { flex: 0 1 auto; max-width: 120px; }
+  .wb-status-left > .wb-status-item.wb-status-session { max-width: min(200px, 34vw); }
   .wb-status-branch { max-width: 104px; }
   .wb-quota { gap: 8px; }
   .wb-quota-label-text { display: none; }
@@ -1023,6 +1035,93 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 @media (max-height: 700px) and (pointer: coarse) {
   .sheet-list .menu-item { min-height: 44px; }
   .sheet-list + .btn-block { margin-top: 8px; }
+}
+
+/* Custom accessible listbox select & mux session row ------------------------- */
+.mux-icon { flex: none; display: inline-block; vertical-align: middle; color: currentColor; }
+.mux-badge {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+  padding: 0 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-3);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  white-space: nowrap;
+}
+.mux-badge-ic { flex: none; color: currentColor; }
+.mux-badge-text { white-space: nowrap; }
+@media (forced-colors: active) { .mux-badge { border: 1px solid CanvasText; } }
+
+.session-opt {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
+}
+.session-opt-ic { flex: none; color: var(--fg-2); }
+.session-opt-main {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre;
+}
+.session-opt-host { font-weight: 500; }
+.session-opt-sep { color: var(--fg-3); }
+.session-opt-name { color: var(--fg); }
+.session-opt-kind {
+  flex: none; display: inline-flex; align-items: center;
+  padding: 0 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-3);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  white-space: nowrap;
+}
+@media (forced-colors: active) { .session-opt-kind { border: 1px solid CanvasText; } }
+
+.listbox-select-trigger {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; text-align: left; cursor: pointer;
+}
+.listbox-select-trigger:disabled { opacity: 0.6; cursor: default; }
+.listbox-select-val { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.listbox-select-placeholder { color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.listbox-select-caret { flex: none; color: var(--fg-3); transition: transform 0.14s var(--ease); }
+.listbox-select-trigger[aria-expanded='true'] .listbox-select-caret { transform: rotate(180deg); }
+
+.listbox-select-portal {
+  position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 130; pointer-events: none;
+}
+.listbox-select-pop {
+  position: fixed; z-index: 130; box-sizing: border-box; pointer-events: auto;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
+  box-shadow: var(--shadow-pop); padding: 4px;
+  display: flex; flex-direction: column; gap: 2px;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  animation: pop 0.14s var(--ease);
+}
+.listbox-select-list.is-sheet {
+  display: flex; flex-direction: column; gap: 2px;
+  margin: -4px -8px 0; max-height: min(56vh, 420px);
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  outline: none;
+}
+.listbox-select-opt {
+  flex: none; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px;
+  padding: 6px 10px; border-radius: var(--r-sm); box-sizing: border-box;
+  background: transparent; color: var(--fg); font-size: var(--fs-ui); line-height: var(--lh-ui);
+  cursor: pointer; user-select: none;
+}
+.listbox-select-opt.is-sheet { min-height: 44px; padding: 8px 12px; font-size: var(--fs-body); line-height: var(--lh-body); }
+.listbox-select-opt:hover:not(.is-disabled),
+.listbox-select-opt.is-active:not(.is-disabled) { background: var(--bg-hover); }
+.listbox-select-opt.is-selected { background: var(--accent-soft); }
+.listbox-select-opt.is-selected.is-active { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
+.listbox-select-opt.is-disabled { opacity: 0.5; cursor: not-allowed; }
+.listbox-select-opt-body { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.listbox-select-opt-check {
+  flex: none; width: 16px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--accent-text);
+}
+@media (pointer: coarse), (max-width: 520px) {
+  .listbox-select-trigger { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .listbox-select-pop { border: 1px solid CanvasText; }
+  .listbox-select-opt.is-active { outline: 2px solid Highlight; outline-offset: -2px; }
+  .listbox-select-opt.is-selected { outline: 2px solid CanvasText; outline-offset: -2px; }
 }
 
 .toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--wb-status, 26px) + 12px); z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(560px, calc(100vw - 32px)); pointer-events: none; }
@@ -3992,6 +4091,9 @@ details.adv > .form { margin-top: 16px; }
   flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
   background: var(--bg); color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
 }
+.admin-sess-mode {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; vertical-align: middle;
+}
 .admin-invite-status { font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; flex: none; }
 .admin-invite-status.is-unused { color: var(--ok); }
 .admin-invite-status.is-used { color: var(--fg-2); }
@@ -4900,6 +5002,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   gap: 6px;
   min-width: 0;
 }
+.hosts-row-mux-ic { flex: none; color: var(--fg-3); }
 .hosts-row-title {
   min-width: 0;
   flex: 0 1 auto;
@@ -6815,6 +6918,13 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.pick-title-row.is-nowrap {
+  flex-wrap: nowrap;
+}
+.pick-title-row.is-nowrap > .pick-title {
+  flex: 0 1 auto;
   min-width: 0;
 }
 .pick-rec-badge {

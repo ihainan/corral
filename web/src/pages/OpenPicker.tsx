@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
+import { ChevronDown, CornerDownRight, Download, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
@@ -23,6 +23,8 @@ import {
   validateMuxSessionName,
   validateTmuxSessionName,
 } from '../terminal/sessionRenamePolicy'
+import { MuxIcon } from '../terminal/muxIcons'
+import { runningChoiceLabel, runningChoiceName } from '../terminal/sessionName'
 
 // The last thing opened on a host, on this device: it is shown selected the
 // next time.
@@ -305,18 +307,35 @@ export function OpenPicker(props: {
           <h3 id="pick-running">{t('picker.running')}</h3>
           <ul className="pick-list">
             {found.running.map((r) => {
-              const what = r.display_name || (r.kind === 'shell' ? t('picker.shell') : r.kind + ' · ' + (r.name || t('picker.herdrDefault')))
+              const runName = runningChoiceName(r)
+              const what = runningChoiceLabel(r)
+              const muxKind = r.kind === 'herdr' || r.kind === 'tmux' ? r.kind : null
               const when = relTime(r.created_at)
               const anotherChoice = openAnotherTabChoice(r)
+              const mainTitle = r.title || runName || what
               return (
                 <li key={r.id} className={anotherChoice ? 'pick-row-with-menu' : undefined}>
                   <button type="button" className="pick-item" disabled={props.busy} onClick={() => navigate('/t/' + r.id)}>
                     <span className="pick-icon">
-                      <CornerDownRight size={16} />
+                      {muxKind ? (
+                        <MuxIcon kind={muxKind} size={16} />
+                      ) : (
+                        <CornerDownRight size={16} />
+                      )}
                     </span>
                     <span className="pick-main">
-                      <span className="pick-title mux-name">{r.title || what}</span>
-                      {r.title && <span className="pick-sub">{what}</span>}
+                      <span className="pick-title-row is-nowrap">
+                        <span className="pick-title mux-name">{mainTitle}</span>
+                        {muxKind && (
+                          <>
+                            <span className="sr-only">, </span>
+                            <span className="session-opt-kind">{muxKind}</span>
+                          </>
+                        )}
+                      </span>
+                      {r.title && runName && runName !== r.title && (
+                        <span className="pick-sub mux-name">{runName}</span>
+                      )}
                     </span>
                     <span className="pick-meta">{when}</span>
                   </button>
@@ -362,7 +381,7 @@ export function OpenPicker(props: {
               const sub = [s.default && !isNamedDefault ? t('picker.herdrDefault') : '', s.running ? '' : t('picker.herdrStopped')].filter(Boolean).join(' · ') || undefined
               return item(
                 { kind: 'herdr', name: s.name },
-                <LayoutGrid size={16} />,
+                <MuxIcon kind="herdr" size={16} />,
                 title,
                 sub,
                 s.display_name && s.display_name !== s.name ? s.name : undefined,
@@ -405,7 +424,7 @@ export function OpenPicker(props: {
               {tmuxPage.visible.map((s, idx) =>
                 item(
                   { kind: 'tmux', name: s.name, session_id: s.id, listed_socket: c.tmux_socket ?? '' },
-                  <Layers size={16} />,
+                  <MuxIcon kind="tmux" size={16} />,
                   s.name,
                   t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
                   undefined,

@@ -343,11 +343,14 @@ const patchedNewAgent = newAgentTsx
     'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
+  .replace(/^import \{ ListboxSelect \} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p });\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal;\n')
   .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
+  .replace(/^import \{ SessionOptionRow \} from '\.\/muxIcons'\r?\n/m, 'const SessionOptionRow = ({ session, hostOnly }) => React.createElement("span", { "data-mux": session.persistence }, [session.host_name, !hostOnly && (session.display_name || session.mux_session), session.persistence].filter(Boolean).join(" · "));\n')
+  .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => [s.host_name, s.display_name || s.mux_session, s.persistence].filter(Boolean).join(" · ");\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
   .replace(
@@ -538,7 +541,7 @@ function mount(initialProps, apiHandler) {
   assert.ok(txt.includes('newAgent.whereTmux'), 'tmux session must use whereTmux label')
   const staticBox = findEl(dlg.getTree(), (n) => n.props?.className === 'new-agent-session-static')
   assert.ok(staticBox, 'single session must render read-only host display')
-  assert.equal(textOf(staticBox), 'gpu-node')
+  assert.equal(textOf(staticBox), 'gpu-node · tmux')
   dlg.unmount()
 }
 
@@ -558,9 +561,9 @@ function mount(initialProps, apiHandler) {
   assert.equal(dirInput().props.value, '/srv/alpha-repo')
 
   // Switch session to host 12 -> dir recalculates to /srv/beta-repo!
-  const sel = findEl(dlg.getTree(), (n) => n.type === 'select')
+  const sel = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true)
   assert.ok(sel)
-  sel.props.onChange({ target: { value: 's-12' } })
+  sel.props.onChange('s-12')
   dlg.render()
   await flush()
   dlg.render()
@@ -572,7 +575,7 @@ function mount(initialProps, apiHandler) {
   assert.ok(txt.includes('newAgent.sessionGone'), 'missing selected session must show sessionGone alert')
   const submitBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
   assert.equal(submitBtn.props.disabled, true, 'Start button must be disabled when selected session disappeared')
-  const selAfter = findEl(dlg.getTree(), (n) => n.type === 'select')
+  const selAfter = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true)
   assert.ok(selAfter, 'session select must stay visible so user can re-pick')
   dlg.unmount()
 }
@@ -947,7 +950,7 @@ function mount(initialProps, apiHandler) {
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'checking fork must enable close guard')
 
     // Switch host select to host B (s-62)!
-    findEl(dlg.getTree(), (n) => n.type === 'select').props.onChange({ target: { value: 's-62' } })
+    findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true).props.onChange('s-62')
     dlg.render()
     await flush()
     dlg.render()
