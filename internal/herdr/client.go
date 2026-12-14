@@ -71,6 +71,7 @@ type Snapshot struct {
 	Panes            []Pane      `json:"panes"`
 	Agents           []Pane      `json:"agents"` // the panes that run a detected agent
 	InputSeq         uint64      `json:"-"`      // gateway foreground input seq captured before Snapshot RPC began
+	EventSeq         uint64      `json:"-"`      // gateway monotonic herdr event seq captured before Snapshot RPC began
 }
 
 type Workspace struct {

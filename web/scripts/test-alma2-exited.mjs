@@ -43,10 +43,11 @@ async function main() {
   )
   assert.equal(isExitedTurn([{ seq: 5, role: 'assistant', parts: [{ kind: 'text', text: 'All done' }] }]), false)
 
-  // 2. reconcileAgentStatus: normal exit leaves Needs you immediately; abnormal exit stays in Needs you until seen.
+  // 2. reconcileAgentStatus: normal exit leaves Needs you immediately; explicitly marked-unread
+  //    normal exit re-enters Needs you; abnormal exit stays in Needs you until seen.
   const normalRec = reconcileAgentStatus({
-    herdrStatus: 'done',
-    herdrRawStatus: 'done',
+    herdrStatus: 'idle',
+    herdrRawStatus: 'idle',
     herdrSince: 1000,
     herdrExited: true,
     herdrExitAbnormal: false,
@@ -54,6 +55,17 @@ async function main() {
   assert.equal(normalRec.sideStatus, 'idle')
   assert.equal(normalRec.exited, true)
   assert.equal(normalRec.exitAbnormal, false)
+
+  const normalUnreadRec = reconcileAgentStatus({
+    herdrStatus: 'done',
+    herdrRawStatus: 'done',
+    herdrSince: 1000,
+    herdrExited: true,
+    herdrExitAbnormal: false,
+  })
+  assert.equal(normalUnreadRec.sideStatus, 'done')
+  assert.equal(normalUnreadRec.exited, true)
+  assert.equal(normalUnreadRec.exitAbnormal, false)
 
   const abnUnseen = reconcileAgentStatus({
     herdrStatus: 'done',
@@ -131,13 +143,28 @@ async function main() {
   )
   assert.match(
     agentsChatSrc,
-    /abnormalExitSeen:\s*exitedAgentsOn\s*\?\s*\(!\(row\.a\.exited && row\.a\.exit_abnormal\)\s*\?\s*true\s*:\s*row\.a\.status === 'idle'\)\s*:\s*undefined/,
+    /abnormalExitSeen:\s*exitedAgentsOn\s*\?\s*\(!row\.a\.exited\s*\?\s*true\s*:\s*row\.a\.status === 'idle'\)\s*:\s*undefined/,
     'AgentsChat must gate abnormalExitSeen behind exitedAgentsOn and not flip viewStatus before /seen fires',
   )
   assert.match(
     agentsChatSrc,
     /const exitedAbnormalDone = exitedAgentsOn && !!\(row\?\.a\.exited && row\.a\.exit_abnormal && row\.a\.status === 'done'\)/,
     'AgentsChat must gate exitedAbnormalDone behind exitedAgentsOn',
+  )
+  assert.match(
+    agentsChatSrc,
+    /instance_id:\s*instanceId/,
+    'AgentsChat must send instance_id with /seen requests',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\/api\/exited-agents\/seen/,
+    'AgentsChat must support /api/exited-agents/seen for standalone exited rows',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\/api\/exited-agents\/unread/,
+    'AgentsChat must support /api/exited-agents/unread for standalone exited rows',
   )
 
   console.log('alma2 exited agents tests: all passed')

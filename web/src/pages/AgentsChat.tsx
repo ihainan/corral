@@ -230,7 +230,7 @@ let noneChecks: Promise<void> = Promise.resolve()
 const NONE_CHECK_TRIES = 3
 const NONE_CHECK_AGAIN_MS = 3000
 const noneChecking = new Set<string>()
-function seenIfNone(v: { sid: string; pane: string; round: number; session: string }) {
+function seenIfNone(v: { sid: string; pane: string; round: number; session: string; instanceId?: string }) {
   const key = JSON.stringify(v)
   if (noneChecking.has(key)) return
   noneChecking.add(key)
@@ -239,7 +239,11 @@ function seenIfNone(v: { sid: string; pane: string; round: number; session: stri
       for (let tries = 1; ; tries++) {
         try {
           if (!(await conversationReadable(v.sid, v.pane)))
-            await api('POST', `/api/sessions/${v.sid}/herdr/panes/${encodeURIComponent(v.pane)}/seen`, { round: v.round, session: v.session })
+            await api('POST', `/api/sessions/${v.sid}/herdr/panes/${encodeURIComponent(v.pane)}/seen`, {
+              round: v.round,
+              session: v.session,
+              instance_id: v.instanceId || '',
+            })
           return
         } catch (e) {
           // (The host busy with what was asked before: a little later, a few times.)
@@ -2139,8 +2143,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const visiblePins = pins.filter((k) => here.has(k))
     const pinPos = visiblePins.indexOf(e.key)
     const r = e.row
-    const isHerdrLive = e.s.persistence === 'herdr' && !!r && !r.lost
-    const canClose = isHerdrLive
+    const isStandaloneExited = !!e.s.standalone_exited
+    const isHerdrLive = e.s.persistence === 'herdr' && !!r && !r.lost && !isStandaloneExited
+    const canClose = isHerdrLive && !r?.a.exited
     const sess = r?.a.session || ''
     const movePin = (dir: 'top' | 'up' | 'down') => () => {
       const next = reorderPinned(pins, e.key, here, dir)
@@ -2153,15 +2158,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !stack && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
         : null,
-      (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && !!e.pane
+      (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
         ? {
             label: t('agents.markUnread'),
             icon: <CircleDot size={16} />,
             onSelect: () => {
               if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
-              void api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
-                session: r.a.session || '',
-              }).then(
+              const req = isStandaloneExited
+                ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
+                    instance_id: r.a.instance_id || '',
+                    session: r.a.session || '',
+                  })
+                : api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+                    session: r.a.session || '',
+                    instance_id: r.a.instance_id || '',
+                  })
+              void req.then(
                 (res) => {
                   if (!res?.unread) {
                     manuallyUnreadKeys.delete(e.key)
@@ -2180,7 +2192,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             },
           }
         : null,
-      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e) })) },
+      !isStandaloneExited
+        ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e) })) }
+        : null,
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
         icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
@@ -3744,7 +3758,7 @@ function buildAgentListRows(opts: {
         convoExitAbnormal: exitedAgentsOn ? overlay.exitAbnormal : undefined,
         herdrExited: exitedAgentsOn ? r.a.exited : undefined,
         herdrExitAbnormal: exitedAgentsOn ? r.a.exit_abnormal : undefined,
-        abnormalExitSeen: exitedAgentsOn ? (sideCurrent || sideInSplit || (!!abnormalSig && isAbnormalLogExitSeen(e.key, abnormalSig))) : undefined,
+        abnormalExitSeen: exitedAgentsOn ? (r.a.exited ? r.a.status === 'idle' : (sideCurrent || sideInSplit || (!!abnormalSig && isAbnormalLogExitSeen(e.key, abnormalSig)))) : undefined,
         tmux: e.s.persistence === 'tmux',
       })
       const rawSt = rec.sideStatus
@@ -3808,7 +3822,7 @@ function buildAgentListRows(opts: {
         lostAt: r.lost ? r.lostAt : undefined,
         bg: bg,
         bgN: r.lost ? undefined : r.a.bg_n,
-        failed: failedOf(r, st) || (exitedAgentsOn && st === 'done' && rec.exitAbnormal ? (overlay.exitReason || 'crash') : undefined),
+        failed: failedOf(r, st) || (exitedAgentsOn && rec.exitAbnormal ? (r.a.failed || overlay.exitReason || 'exit_unknown') : undefined),
         exited: exitedAgentsOn ? (rec.exited || undefined) : undefined,
         exitAbnormal: exitedAgentsOn ? (rec.exitAbnormal || undefined) : undefined,
         exitCode: exitedAgentsOn ? r.a.exit_code : undefined,
@@ -4112,12 +4126,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoExitAbnormal: exitedAgentsOn ? convoEndedExitAbnormal : undefined,
       herdrExited: exitedAgentsOn ? row.a.exited : undefined,
       herdrExitAbnormal: exitedAgentsOn ? row.a.exit_abnormal : undefined,
-      // When the backend owns the abnormal exit state (row.a.exited &&
-      // row.a.exit_abnormal), keep viewStatus = 'done' until POST .../seen
-      // actually transitions row.a.status to 'idle'; otherwise doneHere's
-      // agent?.status === 'done' guard never fires /seen and Error reappears
-      // on switching away.
-      abnormalExitSeen: exitedAgentsOn ? (!(row.a.exited && row.a.exit_abnormal) ? true : row.a.status === 'idle') : undefined,
+      // When the backend owns the exited state (row.a.exited), keep viewStatus =
+      // 'done' until POST .../seen actually transitions row.a.status to 'idle';
+      // otherwise doneHere's agent?.status === 'done' guard never fires /seen and
+      // Error / Unread reappears on switching away.
+      abnormalExitSeen: exitedAgentsOn ? (!row.a.exited ? true : row.a.status === 'idle') : undefined,
       tmux: cur.s.persistence === 'tmux',
     })
   }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal, exitedAgentsOn])
@@ -4217,8 +4230,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row) ?? tmuxFallbackCmds, endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: rowUnavailable })
-    const failed = failedOf(row, viewStatus)
-    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+    const failed = failedOf(row, viewStatus) || (exitedAgentsOn && reconciled.exitAbnormal ? (row.a.failed || 'exit_unknown') : undefined)
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
@@ -4341,7 +4354,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [])
   useEffect(() => void (active && setVisibleAt(Date.now())), [active])
   const shownSince = useRef({ key: '', at: 0 })
-  const visit = [cur.key, cur.s.id, row?.a.round ?? 0, row?.a.session ?? ''].join(' ')
+  const visit = [cur.key, cur.s.id, row?.a.round ?? 0, row?.a.session ?? '', row?.a.instance_id ?? ''].join(' ')
   if (shownSince.current.key !== visit) shownSince.current = { key: visit, at: Date.now() }
   const shownAt = useShownAt() // (shown again from a tab behind: a read before then is not of this showing)
   const freshSince = Math.max(shownSince.current.at, visibleAt, shownAt)
@@ -4362,8 +4375,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     }
   }, [cur.key])
   const exitedAbnormalDone = exitedAgentsOn && !!(row?.a.exited && row.a.exit_abnormal && row.a.status === 'done')
-  const seenConvoReady = exitedAbnormalDone || canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
-  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const exitedRowDone = exitedAgentsOn && !!(row?.a.exited && row.a.status === 'done')
+  const seenConvoReady = exitedAbnormalDone || exitedRowDone || canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '', standalone: !!cur.s.standalone_exited, fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
@@ -4376,9 +4390,15 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [awaitingRead])
   useEffect(() => {
     if (!doneKey) return
-    const { pane, round, session } = JSON.parse(doneKey) as { pane: string; round: number; session: string }
-    seenSent.current = JSON.stringify({ sid, pane, round, session })
-    api('POST', `/api/sessions/${sid}/herdr/panes/${encodeURIComponent(pane)}/seen`, { round, session }).catch(() => {})
+    const { pane, round, session, instanceId, standalone } = JSON.parse(doneKey) as { pane: string; round: number; session: string; instanceId: string; standalone: boolean }
+    seenSent.current = JSON.stringify({ sid, pane, round, session, instanceId })
+    if (standalone && instanceId) {
+      api('POST', '/api/exited-agents/seen', { instance_id: instanceId, round, session })
+        .then(() => readSessionsNow())
+        .catch(() => {})
+      return
+    }
+    api('POST', `/api/sessions/${sid}/herdr/panes/${encodeURIComponent(pane)}/seen`, { round, session, instance_id: instanceId }).catch(() => {})
   }, [sid, doneKey])
   // Gone on from a "done" one before its conversation came (a read there
   // can take seconds: a Codex that keeps no log open, say), after it was in
@@ -4386,7 +4406,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // conversation to read — all its view would have shown — the round it was
   // in front for is marked seen. One with a conversation is not: that is to
   // be seen. (The gateway marks nothing of a round over meanwhile.)
-  const doneVisit = canSeen && active && !heldUnreadHere && !document.hidden && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '' }) : ''
+  const doneVisit = canSeen && active && !heldUnreadHere && !document.hidden && !row.lost && !cur.s.standalone_exited && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' ? JSON.stringify({ sid, pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '' }) : ''
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status
@@ -6420,7 +6440,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 {t('convo.showTerminal')}
               </button>
             )}
-            {composerBlock.showTerminalAction && (
+            {composerBlock.showTerminalAction && !cur.s.standalone_exited && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={openTerminal}>
                 {t('convo.openTerminal')}
               </button>
@@ -6731,7 +6751,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const [closing, setClosing] = useState<Entry | null>(null)
   const [linking, setLinking] = useState<Entry | null>(null)
   const [stoppingFleet, setStoppingFleet] = useState<Entry[] | null>(null)
-  const closable = (e: Entry) => e.s.persistence === 'herdr' && !!e.row && !e.row.lost
+  const closable = (e: Entry) => e.s.persistence === 'herdr' && !!e.row && !e.row.lost && !e.row.a.exited && !e.s.standalone_exited
   const canClose = closable(cur)
   // Claude Code's own commands on its session: only while it is idle.
   // (Of the process it was opened on: another one there meanwhile, it goes.)
@@ -7012,7 +7032,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }
   const subagentParentOf = (e: Entry): NewSubagentParent | null => {
     const r = e.row
-    if (e.s.persistence !== 'herdr' || !r || r.lost) return null
+    if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited) return null
     const match = rows.find((x) => x.key === e.key)
     return {
       sessionId: e.s.id,
@@ -7037,15 +7057,23 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }
   const markUnreadItem = (e: Entry): MenuItem | null => {
     const r = e.row
-    if ((e.s.persistence !== 'herdr' && e.s.persistence !== 'tmux') || !r || r.lost || r.status !== 'idle' || !e.pane) return null
+    const isStandaloneExited = !!e.s.standalone_exited
+    if ((e.s.persistence !== 'herdr' && e.s.persistence !== 'tmux') || !r || r.lost || r.status !== 'idle' || (!e.pane && !(isStandaloneExited && r.a.instance_id))) return null
     return {
       label: t('agents.markUnread'),
       icon: <CircleDot size={16} />,
       onSelect: () => {
         if (e.key === cur.key) manuallyUnreadKeys.add(e.key)
-        void api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
-          session: r.a.session || '',
-        }).then(
+        const req = isStandaloneExited
+          ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
+              instance_id: r.a.instance_id || '',
+              session: r.a.session || '',
+            })
+          : api<{ unread?: boolean }>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`, {
+              session: r.a.session || '',
+              instance_id: r.a.instance_id || '',
+            })
+        void req.then(
           (res) => {
             if (!res?.unread) {
               manuallyUnreadKeys.delete(e.key)
@@ -7071,7 +7099,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
       : null,
     markUnreadItem(e),
-    { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) },
+    !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
     splitRowItem(e),
     pinItem(e.key),
     ...pinReorderItems(e.key),

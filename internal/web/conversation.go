@@ -504,8 +504,10 @@ func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID
 
 func convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool) string {
 	deadFmt := `#{pane_dead}`
+	exitsCollect := ""
 	if withExits {
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
+		exitsCollect = "\n" + tmuxReadExitFilesSnippet
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
@@ -521,7 +523,7 @@ if [ "$mode" = tmux_all ]; then
     fi
   else
     printf 'tmuxpanes_err=failed\0'
-  fi
+  fi` + exitsCollect + `
 elif [ "$mode" = tmux ]; then
   unset TMUX TMUX_PANE
   want=$sidwant
@@ -1378,19 +1380,20 @@ type convoLocated struct {
 	procs                          []convoProc
 	cands                          []convoCand
 	tmuxActive, tmuxPID, tmuxTitle string
-	tmuxTTY                        string           // (the active pane's terminal)
-	paneTTY                        string           // (the terminal of the pane asked of)
-	paneTitle                      string           // (the title of the tmux pane asked of)
-	paneOther                      bool             // (the asked tmux pane belongs to another tmux session)
-	paneMissing                    bool             // (the asked tmux pane does not exist)
-	tmuxPanesRaw                   string           // (tmux_all list-panes output)
-	tmuxPanesErr                   string           // (tmux_all list-panes error: "failed" / "truncated")
-	hasTmuxPanes                   bool             // (true when tmuxpanes= record was present)
-	noProc                         bool             // the host has no /proc
-	fastIncomplete                 bool             // pane-tree fast locate could not confirm a single candidate
-	hostNow                        int64            // the host's clock when it was looked at, unix milliseconds (0: not known)
-	bootID                         string           // Linux /proc/sys/kernel/random/boot_id when available
-	resumeOf                       map[int64]string // ("codex resume <id>": by pid, the conversation each was started at)
+	tmuxTTY                        string               // (the active pane's terminal)
+	paneTTY                        string               // (the terminal of the pane asked of)
+	paneTitle                      string               // (the title of the tmux pane asked of)
+	paneOther                      bool                 // (the asked tmux pane belongs to another tmux session)
+	paneMissing                    bool                 // (the asked tmux pane does not exist)
+	tmuxPanesRaw                   string               // (tmux_all list-panes output)
+	tmuxPanesErr                   string               // (tmux_all list-panes error: "failed" / "truncated")
+	hasTmuxPanes                   bool                 // (true when tmuxpanes= record was present)
+	tmuxExits                      []tmuxExitFileRecord // (captured tmux launch-wrapper exit files)
+	noProc                         bool                 // the host has no /proc
+	fastIncomplete                 bool                 // pane-tree fast locate could not confirm a single candidate
+	hostNow                        int64                // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string               // Linux /proc/sys/kernel/random/boot_id when available
+	resumeOf                       map[int64]string     // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1506,6 +1509,10 @@ func parseConvoLocate(out string) (l convoLocated) {
 		if v, ok := strings.CutPrefix(rec, "tmuxpanes="); ok {
 			l.hasTmuxPanes = true
 			l.tmuxPanesRaw = v
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "tmuxexits="); ok {
+			l.tmuxExits = append(l.tmuxExits, parseTmuxExitFiles(v)...)
 			continue
 		}
 		if v, ok := strings.CutPrefix(rec, "tmux="); ok {

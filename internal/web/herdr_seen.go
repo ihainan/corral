@@ -552,6 +552,12 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 	for i := range sum.Workspaces {
 		for j := range sum.Workspaces[i].Agents {
 			a := &sum.Workspaces[i].Agents[j]
+			if a.Exited {
+				// Exited instances manage their own monotonic round and seen/unread
+				// state by instance_id (see exited_agents.go / herdr.go) so they
+				// never collide with live panes sharing the same pane_id.
+				continue
+			}
 			here[a.PaneID] = true
 			if !old && a.Status != herdr.StatusDone {
 				if k, ok := r.prior[a.PaneID]; !ok || !k.Unread {
@@ -894,6 +900,9 @@ func (r *seenRounds) withSeen(sum herdrSummary) herdrSummary {
 	for i, w := range sum.Workspaces {
 		w.Agents = append(make([]herdrAgent, 0, len(w.Agents)), w.Agents...) // (none: [], not null)
 		for j, a := range w.Agents {
+			if a.Exited {
+				continue
+			}
 			if u, ok := r.unread[a.PaneID]; ok && u == a.Round && a.Round != 0 && (a.Status == herdr.StatusIdle || a.Status == herdr.StatusDone) {
 				w.Agents[j].Status = herdr.StatusDone
 				continue

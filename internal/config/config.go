@@ -117,9 +117,9 @@ type Config struct {
 	SpeechAllowUser    bool
 	SpeechDailyMinutes int
 
-	// Experimental: retain exited agent rows (normal -> "Exited" in the regular
-	// list; abnormal -> stays in "Needs you" with an "Error" tag until read).
-	// Off by default until redesigned (see docs/configuration.md).
+	// Retain exited agent rows (normal -> "Exited" in the regular list; abnormal ->
+	// stays in "Needs you" with an "Error" tag until viewed/marked read). Enabled by
+	// default; set CORRAL_EXITED_AGENTS=off as an emergency rollback switch.
 	ExitedAgents bool
 
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
@@ -1057,7 +1057,7 @@ func (c *Config) loadExitedAgents() error {
 			return fmt.Errorf("CORRAL_EXITED_AGENTS must be on or off, got %q", v)
 		}
 	} else {
-		c.ExitedAgents = false
+		c.ExitedAgents = true
 	}
 	return nil
 }

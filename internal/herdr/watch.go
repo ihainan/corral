@@ -73,6 +73,10 @@ type Watcher struct {
 	// and its return value is stored on Snapshot.InputSeq so callers can tell
 	// whether a snapshot was taken after a given browser input.
 	BeforeSnapshot func() uint64
+	// BeforeSnapshotEventSeq, if set, is called right before each session.snapshot
+	// RPC and its return value is stored on Snapshot.EventSeq so callers can tell
+	// whether a snapshot was captured before or after a herdr pane event.
+	BeforeSnapshotEventSeq func() uint64
 	// SessionID and ServerName identify the Corral session and herdr server
 	// in disconnect/recovery logs.
 	SessionID  string
@@ -500,11 +504,16 @@ func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapsh
 	if w.BeforeSnapshot != nil {
 		inSeq = w.BeforeSnapshot()
 	}
+	var evSeq uint64
+	if w.BeforeSnapshotEventSeq != nil {
+		evSeq = w.BeforeSnapshotEventSeq()
+	}
 	snap, err := c.Snapshot(ctx)
 	if err != nil {
 		return nil, &watchError{step: stepSnapshot, err: err}
 	}
 	snap.InputSeq = inSeq
+	snap.EventSeq = evSeq
 	w.mu.Lock()
 	prev := w.last
 	w.last, w.lastAt = snap, time.Now()

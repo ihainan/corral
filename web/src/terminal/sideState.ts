@@ -156,9 +156,12 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
         exitAbnormal: true,
       }
     }
+    // Normal exits leave "Needs you" ('idle'); if explicitly marked unread on the
+    // backend, herdrRawStatus is 'done' until viewed again.
+    const st: AgentStatus = input.herdrRawStatus === 'done' && !input.abnormalExitSeen ? 'done' : 'idle'
     return {
-      sideStatus: 'idle',
-      viewStatus: 'idle',
+      sideStatus: st,
+      viewStatus: st,
       bg: undefined,
       since: input.herdrSince ?? input.convoExitedAt,
       dialog: false,

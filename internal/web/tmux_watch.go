@@ -778,6 +778,7 @@ func inferTmuxRawStatus(pane tmuxPaneRecord, p *convoProc, cands []convoCand, ho
 // tmuxPaneState tracks one agent pane's occupant, status, round, and live
 // conversation overrides inside a watched tmux session.
 type tmuxPaneState struct {
+	instanceID string
 	occupantID string
 	serverPID  string
 	agent      string
@@ -797,6 +798,8 @@ type tmuxPaneState struct {
 	exitCode         *int
 	exitSignal       string
 	exitAbnormal     bool
+	exitConfidence   int
+	exitSource       string
 	failed           string
 	suppressArmFrom  int64
 	suppressArmUntil time.Time
@@ -818,32 +821,39 @@ type tmuxPaneState struct {
 }
 
 type tmuxExitedAgent struct {
-	paneID       string
-	agent        string
-	windowID     string
-	windowIdx    int
-	windowName   string
-	paneIdx      int
-	title        string
-	cwd          string
-	sid          string
-	serverPID    string
-	pid          int64
-	start        int64
-	round        int64
-	seenRound    int64
-	exitCode     *int
-	exitSignal   string
-	exitAbnormal bool
-	failed       string
-	status       string
-	since        int64
-	expiresAt    int64 // unix ms; 0 while abnormal & unseen
+	instanceID      string
+	paneID          string
+	agent           string
+	windowID        string
+	windowIdx       int
+	windowName      string
+	paneIdx         int
+	title           string
+	cwd             string
+	sid             string
+	serverPID       string
+	pid             int64
+	start           int64
+	round           int64
+	seenRound       int64
+	seen            bool
+	seenAt          int64
+	exitCode        *int
+	exitSignal      string
+	exitAbnormal    bool
+	confidence      int
+	source          string
+	failed          string
+	status          string
+	since           int64
+	expiresAt       int64
+	returnedToShell bool
 }
 
 type tmuxSessionTracker struct {
 	primed              bool
 	exitedAgentsEnabled bool
+	persistedLoaded     bool
 	roundSeq            int64
 	serverPID           string
 	socketPath          string
@@ -854,8 +864,9 @@ type tmuxSessionTracker struct {
 	focusedPane         string
 	focusedCmd          string
 	inView              map[string]bool
+	launchSeq           map[string]int64
 	panes               map[string]*tmuxPaneState
-	exited              map[string]*tmuxExitedAgent
+	exited              map[string]*tmuxExitedAgent // keyed by instanceID
 	lastSummary         *tmuxSummary
 	lastJSON            []byte
 	scanSeq             uint64
@@ -864,9 +875,116 @@ type tmuxSessionTracker struct {
 
 func newTmuxSessionTracker() *tmuxSessionTracker {
 	return &tmuxSessionTracker{
-		panes:  map[string]*tmuxPaneState{},
-		exited: map[string]*tmuxExitedAgent{},
+		launchSeq: map[string]int64{},
+		panes:     map[string]*tmuxPaneState{},
+		exited:    map[string]*tmuxExitedAgent{},
 	}
+}
+
+func (tr *tmuxSessionTracker) allocInstanceID(serverPID, paneID string) string {
+	if tr.launchSeq == nil {
+		tr.launchSeq = map[string]int64{}
+	}
+	stable := serverPID + ":" + paneID
+	tr.launchSeq[stable]++
+	return fmt.Sprintf("tmux:%s#%d", stable, tr.launchSeq[stable])
+}
+
+func (tr *tmuxSessionTracker) pruneAndCapExitedLocked(nowMs int64) {
+	if len(tr.exited) == 0 {
+		return
+	}
+	for id, ex := range tr.exited {
+		if ex.expiresAt > 0 && nowMs >= ex.expiresAt {
+			delete(tr.exited, id)
+		}
+	}
+	if len(tr.exited) <= exitedAgentMaxPerHost {
+		return
+	}
+	type cand struct {
+		id    string
+		seen  bool
+		since int64
+	}
+	cands := make([]cand, 0, len(tr.exited))
+	for id, ex := range tr.exited {
+		cands = append(cands, cand{id: id, seen: ex.seen, since: ex.since})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].seen != cands[j].seen {
+			return cands[i].seen
+		}
+		if cands[i].since != cands[j].since {
+			return cands[i].since < cands[j].since
+		}
+		return cands[i].id < cands[j].id
+	})
+	for i := 0; i < len(cands)-exitedAgentMaxPerHost; i++ {
+		delete(tr.exited, cands[i].id)
+	}
+}
+
+func (tr *tmuxSessionTracker) findExitedByPaneOrInstLocked(paneID, instanceID string) *tmuxExitedAgent {
+	if instanceID != "" {
+		return tr.exited[instanceID]
+	}
+	var best *tmuxExitedAgent
+	for _, ex := range tr.exited {
+		if ex.paneID != paneID {
+			continue
+		}
+		if best == nil || ex.since > best.since || (ex.since == best.since && ex.instanceID > best.instanceID) {
+			best = ex
+		}
+	}
+	return best
+}
+
+func (tr *tmuxSessionTracker) mergeExitedLocked(ex *tmuxExitedAgent, nowMs int64) *tmuxExitedAgent {
+	if tr.exited == nil {
+		tr.exited = map[string]*tmuxExitedAgent{}
+	}
+	existing := tr.exited[ex.instanceID]
+	if existing == nil {
+		tr.exited[ex.instanceID] = ex
+		tr.pruneAndCapExitedLocked(nowMs)
+		return ex
+	}
+	// Higher confidence wins; never let inferred overwrite explicit exit code/signal.
+	if ex.confidence > existing.confidence {
+		wasAbnormal := existing.exitAbnormal
+		existing.exitCode = cloneIntPtr(ex.exitCode)
+		existing.exitSignal = ex.exitSignal
+		existing.exitAbnormal = ex.exitAbnormal
+		existing.failed = ex.failed
+		existing.confidence = ex.confidence
+		existing.source = ex.source
+		if existing.exitAbnormal {
+			if existing.failed == "" {
+				existing.failed = "exit_unknown"
+			}
+			if !wasAbnormal {
+				if ex.round > existing.round {
+					existing.round = ex.round
+				} else {
+					existing.round++
+				}
+				existing.seen = false
+				existing.seenRound = 0
+				existing.status = herdr.StatusDone
+				existing.expiresAt = nowMs + exitedAgentUnseenAbnormalTTL.Milliseconds()
+			}
+		} else {
+			existing.failed = ""
+			existing.seen = true
+			existing.seenRound = existing.round
+			existing.status = herdr.StatusIdle
+			existing.expiresAt = nowMs + exitedAgentSeenTTL.Milliseconds()
+		}
+	}
+	tr.pruneAndCapExitedLocked(nowMs)
+	return existing
 }
 
 type tmuxTransitionEvent struct {
@@ -882,6 +1000,7 @@ type tmuxTransitionResult struct {
 	transitions     []tmuxTransitionEvent
 	relocPanes      []string
 	gonePanes       []string
+	exitedPersists  []*tmuxExitedAgent
 	boundID         string
 	boundServerPID  string
 	boundSocketPath string
@@ -999,6 +1118,21 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 	allocRound func(serverPID, paneID string) int64,
 	priorSeen map[string]store.AgentSeen,
 	lookupWorktree func(cwd string) *agentWorktree,
+) tmuxTransitionResult {
+	return tr.applyScanFull(sessionName, boundID, boundServerPID, boundSocketPath, panes, matched, cands, hostNow, now, allocRound, priorSeen, lookupWorktree, nil)
+}
+
+func (tr *tmuxSessionTracker) applyScanFull(
+	sessionName, boundID, boundServerPID, boundSocketPath string,
+	panes []tmuxPaneRecord,
+	matched map[string]*convoProc,
+	cands []convoCand,
+	hostNow int64,
+	now time.Time,
+	allocRound func(serverPID, paneID string) int64,
+	priorSeen map[string]store.AgentSeen,
+	lookupWorktree func(cwd string) *agentWorktree,
+	exitFiles map[string]tmuxExitFileRecord,
 ) tmuxTransitionResult {
 	var res tmuxTransitionResult
 
@@ -1219,6 +1353,20 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 	})
 
 	presentAgents := map[string]bool{}
+	aliveInSess := map[string]bool{}
+	for _, p := range sessPanes {
+		if !p.PaneDead {
+			aliveInSess[p.PaneID] = true
+		}
+	}
+	// Track panes still alive on the same tmux server (in ANY session) so moving
+	// a pane between sessions ($0 -> $1) never generates a fake exit record.
+	allAliveOnServer := map[string]bool{}
+	for _, p := range panes {
+		if !p.PaneDead && sameServer(p) {
+			allAliveOnServer[p.PaneID] = true
+		}
+	}
 	wsOrder := []string{}
 	wsMap := map[string]*herdrWorkspace{}
 	waiting := 0
@@ -1229,12 +1377,12 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 		if proc == nil {
 			// Dead pane (remain-on-exit): if we previously tracked an agent in
 			// this pane, retain it as an exited agent classified as normal vs
-			// abnormal from tmux's pane_dead_status / pane_dead_signal.
+			// abnormal from tmux's pane_dead_status / pane_dead_signal or wrapper exit file.
 			if tr.exitedAgentsEnabled && pane.PaneDead {
 				if prev := tr.panes[pane.PaneID]; prev != nil && prev.agent != "" {
 					presentAgents[pane.PaneID] = true
-					if tr.exited != nil {
-						delete(tr.exited, pane.PaneID)
+					if prev.instanceID == "" {
+						prev.instanceID = tr.allocInstanceID(prev.serverPID, pane.PaneID)
 					}
 					winLabel := pane.WindowName
 					if winLabel == "" {
@@ -1243,16 +1391,33 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 					if winLabel == "" {
 						winLabel = fmt.Sprintf("window %d", pane.WindowIndex)
 					}
-					if !prev.exited {
-						abnormal, failKind := classifyAgentExit(pane.DeadStatus, pane.DeadSignal, "")
+					exitCode := pane.DeadStatus
+					exitSig := pane.DeadSignal
+					exitSource := "tmux:dead_pane"
+					if ef, ok := exitFiles[tmuxPaneMatchKey(pane.ServerPID, pane.PaneID)]; ok {
+						c := ef.ExitCode
+						exitCode = &c
+						if ef.Signal != "" {
+							exitSig = ef.Signal
+						}
+						exitSource = "tmux:wrapper"
+					}
+					wasActive := prev.status == herdr.StatusWorking || prev.status == herdr.StatusBlocked
+					abnormal, failKind, conf := classifyAgentExitDetailed(exitCode, exitSig, "", wasActive)
+					if !prev.exited || conf > prev.exitConfidence {
 						prevStatus := prev.status
+						wasAlreadyAbnormal := prev.exited && prev.exitAbnormal
 						prev.exited = true
-						prev.exitCode = pane.DeadStatus
-						prev.exitSignal = pane.DeadSignal
+						prev.exitCode = cloneIntPtr(exitCode)
+						prev.exitSignal = strings.TrimSpace(exitSig)
 						prev.exitAbnormal = abnormal
+						prev.exitConfidence = conf
+						prev.exitSource = exitSource
 						prev.waitKind = ""
 						prev.interrupted = false
-						prev.since = now.UnixMilli()
+						if prev.since <= 0 || prevStatus != herdr.StatusIdle {
+							prev.since = now.UnixMilli()
+						}
 						if tr.primed && prevStatus == herdr.StatusBlocked {
 							res.transitions = append(res.transitions, tmuxTransitionEvent{
 								tr: herdr.Transition{
@@ -1266,10 +1431,15 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 							})
 						}
 						if abnormal {
+							if failKind == "" {
+								failKind = "exit_unknown"
+							}
 							prev.failed = failKind
-							prev.round = tr.nextRound(allocRound, pane.ServerPID, pane.PaneID)
-							prev.seenRound = 0
-							prev.status = herdr.StatusDone
+							if !wasAlreadyAbnormal {
+								prev.round = tr.nextRound(allocRound, pane.ServerPID, pane.PaneID)
+								prev.seenRound = 0
+								prev.status = herdr.StatusDone
+							}
 						} else {
 							prev.failed = ""
 							prev.status = herdr.StatusIdle
@@ -1316,6 +1486,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 					ws.Agents = append(ws.Agents, herdrAgent{
 						PaneID:       pane.PaneID,
 						PaneIndex:    &pIdx,
+						InstanceID:   prev.instanceID,
 						Agent:        prev.agent,
 						Status:       prev.status,
 						Title:        title,
@@ -1328,7 +1499,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 						TerminalID:   tmuxTerminalID(prev.serverPID, pane.PaneID, &convoProc{agent: prev.agent, pid: prev.pid, start: prev.start}),
 						Failed:       prev.failed,
 						Exited:       true,
-						ExitCode:     prev.exitCode,
+						ExitCode:     cloneIntPtr(prev.exitCode),
 						ExitSignal:   prev.exitSignal,
 						ExitAbnormal: prev.exitAbnormal,
 						Worktree:     wt,
@@ -1338,9 +1509,6 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 			continue
 		}
 		presentAgents[pane.PaneID] = true
-		if tr.exited != nil {
-			delete(tr.exited, pane.PaneID)
-		}
 		occID := tmuxOccupantID(proc)
 		prev := tr.panes[pane.PaneID]
 		cwd := proc.cwd
@@ -1378,6 +1546,8 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 
 		if prev == nil || prev.occupantID != occID {
 			// New agent pane or restarted/switched agent in the same pane.
+			// Allocate a brand-new instanceID so the new agent NEVER inherits
+			// the previous instance's exit or seen state.
 			if prev != nil {
 				res.relocPanes = append(res.relocPanes, pane.PaneID)
 				if tr.primed && prev.status == herdr.StatusBlocked {
@@ -1392,6 +1562,14 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 						round:     prev.round,
 					})
 				}
+				if tr.primed && tr.exitedAgentsEnabled && prev.agent != "" {
+					if prev.instanceID == "" {
+						prev.instanceID = tr.allocInstanceID(prev.serverPID, pane.PaneID)
+					}
+					exRec := tr.buildExitedRecordLocked(pane.PaneID, prev, now.UnixMilli(), allocRound, exitFiles, true)
+					merged := tr.mergeExitedLocked(exRec, now.UnixMilli())
+					res.exitedPersists = append(res.exitedPersists, merged)
+				}
 			}
 			nextStatus = rawStatus
 			if priorUnread && nextStatus == herdr.StatusIdle {
@@ -1405,6 +1583,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 				since = wrote
 			}
 			st = &tmuxPaneState{
+				instanceID:    tr.allocInstanceID(pane.ServerPID, pane.PaneID),
 				occupantID:    occID,
 				serverPID:     pane.ServerPID,
 				agent:         proc.agent,
@@ -1614,6 +1793,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
+			InstanceID:  st.instanceID,
 			CurrentCmd:  pane.CurrentCmd,
 			Agent:       proc.agent,
 			Status:      st.status,
@@ -1632,8 +1812,8 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 	}
 
 	// Detect panes that disappeared or returned to a plain shell.
-	// Retain a server-side exited record in memory without keeping dead tmux
-	// panes around (default tmux sessions have remain-on-exit=off).
+	// Retain a server-side exited record keyed by instanceID (capped and persisted),
+	// while ignoring panes that merely moved to another tmux session on the same server.
 	if tr.exited == nil {
 		tr.exited = map[string]*tmuxExitedAgent{}
 	}
@@ -1660,77 +1840,38 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 				serverPID: prev.serverPID,
 				round:     prev.round,
 			})
+			// Pane moved to another tmux session on the same server (still alive there):
+			// NOT an exit — drop from this session's tracker cleanly.
+			if allAliveOnServer[paneID] && !aliveInSess[paneID] {
+				continue
+			}
 			if tr.exitedAgentsEnabled && prev.agent != "" {
-				winID := prev.lastWindowID
-				if winID == "" {
-					winID = fmt.Sprintf("@exited-%s", paneID)
+				if prev.instanceID == "" {
+					prev.instanceID = tr.allocInstanceID(prev.serverPID, paneID)
 				}
-				winName := prev.lastWindow
-				if winName == "" {
-					winName = fmt.Sprintf("window %d", prev.lastWinIdx)
-				}
-				ex := &tmuxExitedAgent{
-					paneID:       paneID,
-					agent:        prev.agent,
-					windowID:     winID,
-					windowIdx:    prev.lastWinIdx,
-					windowName:   winName,
-					paneIdx:      prev.lastPaneIdx,
-					title:        prev.lastTitle,
-					cwd:          prev.lastCwd,
-					sid:          prev.sid,
-					serverPID:    prev.serverPID,
-					pid:          prev.pid,
-					start:        prev.start,
-					round:        prev.round,
-					seenRound:    prev.seenRound,
-					exitCode:     prev.exitCode,
-					exitSignal:   prev.exitSignal,
-					exitAbnormal: prev.exitAbnormal,
-					failed:       prev.failed,
-					since:        nowMs,
-				}
-				if prev.exited && prev.since > 0 {
-					ex.since = prev.since
-				}
-				if ex.exitAbnormal {
-					if ex.round <= 0 {
-						ex.round = tr.nextRound(allocRound, prev.serverPID, paneID)
-					}
-					if ex.seenRound >= ex.round {
-						ex.status = herdr.StatusIdle
-						ex.expiresAt = nowMs + exitedAgentRetention.Milliseconds()
-					} else {
-						ex.status = herdr.StatusDone
-						ex.expiresAt = 0
-					}
-				} else {
-					ex.status = herdr.StatusIdle
-					ex.failed = ""
-					ex.expiresAt = nowMs + exitedAgentRetention.Milliseconds()
-				}
-				tr.exited[paneID] = ex
+				ex := tr.buildExitedRecordLocked(paneID, prev, nowMs, allocRound, exitFiles, aliveInSess[paneID])
+				merged := tr.mergeExitedLocked(ex, nowMs)
+				res.exitedPersists = append(res.exitedPersists, merged)
 			}
 		}
 	}
 
-	// Prune expired exited records and emit retained ones into workspaces.
+	// Prune expired / over-cap exited records and emit retained ones into workspaces.
 	if tr.exitedAgentsEnabled {
-		var exitedIDs []string
-		for paneID, ex := range tr.exited {
-			if ex.expiresAt > 0 && nowMs >= ex.expiresAt {
-				delete(tr.exited, paneID)
-				continue
-			}
-			if presentAgents[paneID] {
-				delete(tr.exited, paneID)
-				continue
-			}
-			exitedIDs = append(exitedIDs, paneID)
+		tr.pruneAndCapExitedLocked(nowMs)
+		exitedIDs := make([]string, 0, len(tr.exited))
+		for instID := range tr.exited {
+			exitedIDs = append(exitedIDs, instID)
 		}
-		sort.Strings(exitedIDs)
-		for _, paneID := range exitedIDs {
-			ex := tr.exited[paneID]
+		sort.Slice(exitedIDs, func(i, j int) bool {
+			a, b := tr.exited[exitedIDs[i]], tr.exited[exitedIDs[j]]
+			if a.since != b.since {
+				return a.since > b.since
+			}
+			return a.instanceID < b.instanceID
+		})
+		for _, instID := range exitedIDs {
+			ex := tr.exited[instID]
 			ws := wsMap[ex.windowID]
 			if ws == nil {
 				ws = &herdrWorkspace{
@@ -1752,6 +1893,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 			ws.Agents = append(ws.Agents, herdrAgent{
 				PaneID:       ex.paneID,
 				PaneIndex:    &pIdx,
+				InstanceID:   ex.instanceID,
 				Agent:        ex.agent,
 				Status:       ex.status,
 				Title:        ex.title,
@@ -1764,7 +1906,7 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 				TerminalID:   tmuxTerminalID(ex.serverPID, ex.paneID, &convoProc{agent: ex.agent, pid: ex.pid, start: ex.start}),
 				Failed:       ex.failed,
 				Exited:       true,
-				ExitCode:     ex.exitCode,
+				ExitCode:     cloneIntPtr(ex.exitCode),
 				ExitSignal:   ex.exitSignal,
 				ExitAbnormal: ex.exitAbnormal,
 				Worktree:     wt,
@@ -1802,8 +1944,128 @@ func (tr *tmuxSessionTracker) applyScanWithSeenAndWorktree(
 	return res
 }
 
+func (tr *tmuxSessionTracker) buildExitedRecordLocked(
+	paneID string,
+	prev *tmuxPaneState,
+	nowMs int64,
+	allocRound func(serverPID, paneID string) int64,
+	exitFiles map[string]tmuxExitFileRecord,
+	returnedToShell bool,
+) *tmuxExitedAgent {
+	winID := prev.lastWindowID
+	if winID == "" {
+		winID = fmt.Sprintf("@exited-%s", paneID)
+	}
+	winName := prev.lastWindow
+	if winName == "" {
+		winName = fmt.Sprintf("window %d", prev.lastWinIdx)
+	}
+	exitCode := cloneIntPtr(prev.exitCode)
+	exitSig := prev.exitSignal
+	exitAbnormal := prev.exitAbnormal
+	failKind := prev.failed
+	conf := prev.exitConfidence
+	source := prev.exitSource
+
+	// Prefer explicit exit file from launch wrapper if available.
+	if ef, ok := exitFiles[tmuxPaneMatchKey(prev.serverPID, paneID)]; ok {
+		c := ef.ExitCode
+		abn, fk, econf := classifyAgentExitDetailed(&c, ef.Signal, "", false)
+		if econf >= conf {
+			exitCode = &c
+			exitSig = ef.Signal
+			exitAbnormal = abn
+			failKind = fk
+			conf = econf
+			source = "tmux:wrapper"
+		}
+	} else if !prev.exited {
+		wasActive := prev.status == herdr.StatusWorking || prev.status == herdr.StatusBlocked
+		exitAbnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "", wasActive)
+		source = "tmux:inferred"
+	}
+
+	since := nowMs
+	if prev.exited && prev.since > 0 {
+		since = prev.since
+	}
+	ex := &tmuxExitedAgent{
+		instanceID:      prev.instanceID,
+		paneID:          paneID,
+		agent:           prev.agent,
+		windowID:        winID,
+		windowIdx:       prev.lastWinIdx,
+		windowName:      winName,
+		paneIdx:         prev.lastPaneIdx,
+		title:           prev.lastTitle,
+		cwd:             prev.lastCwd,
+		sid:             prev.sid,
+		serverPID:       prev.serverPID,
+		pid:             prev.pid,
+		start:           prev.start,
+		round:           prev.round,
+		seenRound:       prev.seenRound,
+		exitCode:        exitCode,
+		exitSignal:      exitSig,
+		exitAbnormal:    exitAbnormal,
+		confidence:      conf,
+		source:          source,
+		failed:          failKind,
+		since:           since,
+		returnedToShell: returnedToShell,
+	}
+	if ex.exitAbnormal {
+		if ex.failed == "" {
+			ex.failed = "exit_unknown"
+		}
+		if !prev.exited || ex.round <= 0 {
+			ex.round = tr.nextRound(allocRound, prev.serverPID, paneID)
+			ex.seenRound = 0
+		}
+		if ex.seenRound >= ex.round && ex.round > 0 {
+			ex.seen = true
+			ex.seenAt = nowMs
+			ex.status = herdr.StatusIdle
+			ex.expiresAt = nowMs + exitedAgentSeenTTL.Milliseconds()
+		} else {
+			ex.seen = false
+			ex.status = herdr.StatusDone
+			ex.expiresAt = nowMs + exitedAgentUnseenAbnormalTTL.Milliseconds()
+		}
+	} else {
+		if ex.round <= 0 {
+			ex.round = tr.nextRound(allocRound, prev.serverPID, paneID)
+		}
+		ex.seen = true
+		ex.seenRound = ex.round
+		ex.seenAt = nowMs
+		ex.status = herdr.StatusIdle
+		ex.failed = ""
+		ex.expiresAt = nowMs + exitedAgentSeenTTL.Milliseconds()
+	}
+	return ex
+}
+
 func (tr *tmuxSessionTracker) markSeen(paneID string) ([]byte, bool) {
-	if st := tr.panes[paneID]; st != nil {
+	return tr.markSeenInst(paneID, "")
+}
+
+func (tr *tmuxSessionTracker) markSeenInst(paneID, instanceID string) ([]byte, bool) {
+	if instanceID != "" && tr.exitedAgentsEnabled {
+		if ex := tr.exited[instanceID]; ex != nil {
+			if ex.seen || ex.status != herdr.StatusDone {
+				return nil, false
+			}
+			nowMs := exitedNow().UnixMilli()
+			ex.seen = true
+			ex.seenRound = ex.round
+			ex.seenAt = nowMs
+			ex.status = herdr.StatusIdle
+			ex.expiresAt = nowMs + exitedAgentSeenTTL.Milliseconds()
+			return tr.rebuildSummaryLocked()
+		}
+	}
+	if st := tr.panes[paneID]; st != nil && (instanceID == "" || st.instanceID == instanceID) {
 		if st.status != herdr.StatusDone || st.seenRound >= st.round {
 			return nil, false
 		}
@@ -1812,31 +2074,60 @@ func (tr *tmuxSessionTracker) markSeen(paneID string) ([]byte, bool) {
 		return tr.rebuildSummaryLocked()
 	}
 	if tr.exitedAgentsEnabled {
-		if ex := tr.exited[paneID]; ex != nil {
-			if ex.status != herdr.StatusDone || ex.seenRound >= ex.round {
+		if ex := tr.findExitedByPaneOrInstLocked(paneID, instanceID); ex != nil {
+			if ex.seen || ex.status != herdr.StatusDone {
 				return nil, false
 			}
+			nowMs := exitedNow().UnixMilli()
+			ex.seen = true
 			ex.seenRound = ex.round
+			ex.seenAt = nowMs
 			ex.status = herdr.StatusIdle
-			ex.expiresAt = exitedNow().UnixMilli() + exitedAgentRetention.Milliseconds()
+			ex.expiresAt = nowMs + exitedAgentSeenTTL.Milliseconds()
 			return tr.rebuildSummaryLocked()
 		}
 	}
 	return nil, false
 }
 
-func (tr *tmuxSessionTracker) markUnread(paneID string) ([]byte, bool) {
-	st := tr.panes[paneID]
-	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) {
-		return nil, false
+func (tr *tmuxSessionTracker) markUnreadInst(paneID, instanceID string) ([]byte, bool) {
+	if instanceID != "" && tr.exitedAgentsEnabled {
+		if ex := tr.exited[instanceID]; ex != nil {
+			if ex.round <= 0 {
+				ex.round = 1
+			}
+			ex.seen = false
+			ex.seenRound = 0
+			ex.status = herdr.StatusDone
+			ex.expiresAt = exitedNow().UnixMilli() + exitedAgentUnseenAbnormalTTL.Milliseconds()
+			return tr.rebuildSummaryLocked()
+		}
 	}
-	if st.round <= 0 {
-		st.round = 1
+	if st := tr.panes[paneID]; st != nil && (instanceID == "" || st.instanceID == instanceID) {
+		if st.status != herdr.StatusIdle && st.status != herdr.StatusDone {
+			return nil, false
+		}
+		if st.round <= 0 {
+			st.round = 1
+		}
+		st.seenRound = 0
+		st.suppressedRound = 0
+		st.status = herdr.StatusDone
+		return tr.rebuildSummaryLocked()
 	}
-	st.seenRound = 0
-	st.suppressedRound = 0
-	st.status = herdr.StatusDone
-	return tr.rebuildSummaryLocked()
+	if tr.exitedAgentsEnabled {
+		if ex := tr.findExitedByPaneOrInstLocked(paneID, instanceID); ex != nil {
+			if ex.round <= 0 {
+				ex.round = 1
+			}
+			ex.seen = false
+			ex.seenRound = 0
+			ex.status = herdr.StatusDone
+			ex.expiresAt = exitedNow().UnixMilli() + exitedAgentUnseenAbnormalTTL.Milliseconds()
+			return tr.rebuildSummaryLocked()
+		}
+	}
+	return nil, false
 }
 
 // noteConvoStatus records the live conversation's status for paneID's agent;
@@ -1933,18 +2224,24 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 		nw.Agents = make([]herdrAgent, len(w.Agents))
 		for j, a := range w.Agents {
 			na := a
-			if ps := tr.panes[a.PaneID]; ps != nil {
+			if a.Exited && tr.exitedAgentsEnabled {
+				if ex := tr.findExitedByPaneOrInstLocked(a.PaneID, a.InstanceID); ex != nil {
+					na.Status = ex.status
+					na.Round = ex.round
+					na.Since = ex.since
+					na.Failed = ex.failed
+				} else if ps := tr.panes[a.PaneID]; ps != nil && ps.exited {
+					na.Status = ps.status
+					na.Round = ps.round
+					na.Since = ps.since
+					na.Failed = ps.failed
+				}
+			} else if ps := tr.panes[a.PaneID]; ps != nil {
 				na.Status = ps.status
 				na.Round = ps.round
 				na.Since = ps.since
 				na.WaitKind = ps.waitKind
 				na.Interrupted = ps.interrupted
-			} else if tr.exitedAgentsEnabled {
-				if ex := tr.exited[a.PaneID]; ex != nil {
-					na.Status = ex.status
-					na.Round = ex.round
-					na.Since = ex.since
-				}
 			}
 			if lookup != nil {
 				na.Worktree = lookup(na.Cwd)
@@ -2165,6 +2462,7 @@ type tmuxWatchManager struct {
 	// Test hooks (nil/zero in production).
 	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
 	nowFn              func() time.Time
+	beforeSeenPersist  func()
 	inputNudgeThrottle time.Duration
 	nudgeDebounce      time.Duration
 }
@@ -3027,7 +3325,7 @@ func (m *tmuxWatchManager) clearSuppress(sessID, paneID string) {
 // across peer sessions, and publishes monotonically so an older scan cannot
 // overwrite idle with done.
 func (m *tmuxWatchManager) markSeen(sess *term.Session, paneID string) {
-	_, _ = m.markSeenInternal(context.Background(), sess, paneID, 0, "", false)
+	_, _ = m.markSeenInternal(context.Background(), sess, paneID, 0, "", "", false)
 }
 
 // markSeenRound marks a specific "done" round of a tmux pane as seen (called by
@@ -3035,18 +3333,23 @@ func (m *tmuxWatchManager) markSeen(sess *term.Session, paneID string) {
 // matching done round was recorded and cleared, (false, nil) when the round is
 // no longer current/done, or (false, err) when persistence failed.
 func (m *tmuxWatchManager) markSeenRound(ctx context.Context, sess *term.Session, paneID string, round int64, session string) (bool, error) {
+	return m.markSeenRoundInst(ctx, sess, paneID, round, session, "")
+}
+
+func (m *tmuxWatchManager) markSeenRoundInst(ctx context.Context, sess *term.Session, paneID string, round int64, session, instanceID string) (bool, error) {
 	if round <= 0 {
 		return false, nil
 	}
-	return m.markSeenInternal(ctx, sess, paneID, round, session, true)
+	return m.markSeenInternal(ctx, sess, paneID, round, session, instanceID, true)
 }
 
-func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Session, paneID string, round int64, session string, requireRound bool) (bool, error) {
+func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Session, paneID string, round int64, session, instanceID string, requireRound bool) (bool, error) {
 	if m == nil || sess == nil || paneID == "" {
 		return false, nil
 	}
 	m.mu.Lock()
 	w := m.sessToHost[sess.ID]
+	beforePersist := m.beforeSeenPersist
 	m.mu.Unlock()
 	if w == nil {
 		return false, nil
@@ -3059,31 +3362,45 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		w.mu.Unlock()
 		return false, nil
 	}
-	st := ws.tracker.panes[paneID]
+	var st *tmuxPaneState
 	var ex *tmuxExitedAgent
-	if ws.tracker.exitedAgentsEnabled {
-		ex = ws.tracker.exited[paneID]
+	if instanceID != "" && ws.tracker.exitedAgentsEnabled {
+		if cand := ws.tracker.exited[instanceID]; cand != nil {
+			ex = cand
+		}
+	}
+	if ex == nil {
+		if cand := ws.tracker.panes[paneID]; cand != nil && (instanceID == "" || cand.instanceID == instanceID) {
+			st = cand
+		}
+	}
+	if st == nil && ex == nil && ws.tracker.exitedAgentsEnabled {
+		ex = ws.tracker.findExitedByPaneOrInstLocked(paneID, instanceID)
 	}
 	if st == nil && ex == nil {
 		w.mu.Unlock()
 		return false, nil
 	}
 	if st == nil && ex != nil {
-		if ex.status != herdr.StatusDone || ex.seenRound >= ex.round {
+		if ex.seen || ex.status != herdr.StatusDone {
 			w.mu.Unlock()
 			return false, nil
 		}
-		if requireRound && (ex.round != round || ex.sid != session) {
+		if requireRound && (ex.round != round || (session != "" && ex.sid != "" && ex.sid != session)) {
 			w.mu.Unlock()
 			return false, nil
 		}
+		targetInstID := ex.instanceID
+		targetRound := ex.round
+		targetSID := ex.sid
+		ownerID := sess.OwnerID
 		type pubJob struct {
 			ws  *tmuxWatchedSession
 			seq uint64
 			b   []byte
 		}
 		var jobs []pubJob
-		if b, changed := ws.tracker.markSeen(paneID); changed && len(b) > 0 {
+		if b, changed := ws.tracker.markSeenInst(paneID, targetInstID); changed && len(b) > 0 {
 			ws.metaSeq++
 			jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
 		}
@@ -3091,12 +3408,15 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 			if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
 				continue
 			}
-			if pb, pchanged := peer.tracker.markSeen(paneID); pchanged && len(pb) > 0 {
+			if pb, pchanged := peer.tracker.markSeenInst(paneID, targetInstID); pchanged && len(pb) > 0 {
 				peer.metaSeq++
 				jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
 			}
 		}
 		w.mu.Unlock()
+		if m.s != nil && ownerID > 0 && targetInstID != "" {
+			_, _, _ = m.s.exitedAgents.markSeen(ctx, ownerID, targetInstID, targetRound, targetSID)
+		}
 		var events *eventHub
 		if m.s != nil {
 			events = m.s.events
@@ -3120,12 +3440,13 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		w.mu.Unlock()
 		return false, nil
 	}
-	if requireRound && (st.round != round || st.sid != session) {
+	if requireRound && (st.round != round || (session != "" && st.sid != "" && st.sid != session)) {
 		w.mu.Unlock()
 		return false, nil
 	}
 	targetRound := st.round
 	targetSID := st.sid
+	targetInstID := st.instanceID
 	ver := w.nextSeenVersionLocked(serverKey, paneID)
 	seenRec := store.AgentSeen{
 		Session: st.sid,
@@ -3136,6 +3457,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 	}
 	ownerID, hostID := sess.OwnerID, sess.HostID
 	w.mu.Unlock()
+
+	if beforePersist != nil {
+		beforePersist()
+	}
 
 	if m.s != nil && m.s.store != nil && ownerID > 0 && hostID > 0 && serverPID != "" {
 		kctx, kcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -3155,6 +3480,7 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		b   []byte
 	}
 	var jobs []pubJob
+	markedExitedInst := ""
 	w.mu.Lock()
 	if w.seenVer != nil && w.seenVer[serverKey][paneID] != ver {
 		w.mu.Unlock()
@@ -3177,24 +3503,53 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		return false, nil
 	}
 	st = ws.tracker.panes[paneID]
-	if st == nil || st.status != herdr.StatusDone || st.round != targetRound || st.sid != targetSID {
+	matchedLive := st != nil && (targetInstID == "" || st.instanceID == targetInstID) && st.status == herdr.StatusDone && st.round == targetRound && st.sid == targetSID
+	if matchedLive {
+		if b, changed := ws.tracker.markSeenInst(paneID, targetInstID); changed && len(b) > 0 {
+			ws.metaSeq++
+			jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+		}
+		for id, peer := range w.sessions {
+			if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+				continue
+			}
+			if pb, pchanged := peer.tracker.markSeenInst(paneID, targetInstID); pchanged && len(pb) > 0 {
+				peer.metaSeq++
+				jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
+			}
+		}
+		w.mu.Unlock()
+	} else if ws.tracker.exitedAgentsEnabled {
+		// Known Issue #8: while SQLite was writing, the pane may have been removed
+		// and migrated from ws.tracker.panes -> ws.tracker.exited under targetInstID.
+		// Check ws.tracker.exited for that exact instance + round and mark it seen!
+		exMoved := ws.tracker.findExitedByPaneOrInstLocked(paneID, targetInstID)
+		if exMoved == nil || exMoved.seen || exMoved.status != herdr.StatusDone || exMoved.round != targetRound || exMoved.sid != targetSID {
+			w.mu.Unlock()
+			return false, nil
+		}
+		markedExitedInst = exMoved.instanceID
+		if b, changed := ws.tracker.markSeenInst(paneID, markedExitedInst); changed && len(b) > 0 {
+			ws.metaSeq++
+			jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+		}
+		for id, peer := range w.sessions {
+			if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+				continue
+			}
+			if pb, pchanged := peer.tracker.markSeenInst(paneID, markedExitedInst); pchanged && len(pb) > 0 {
+				peer.metaSeq++
+				jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
+			}
+		}
+		w.mu.Unlock()
+	} else {
 		w.mu.Unlock()
 		return false, nil
 	}
-	if b, changed := ws.tracker.markSeen(paneID); changed && len(b) > 0 {
-		ws.metaSeq++
-		jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+	if markedExitedInst != "" && m.s != nil && ownerID > 0 {
+		_, _, _ = m.s.exitedAgents.markSeen(ctx, ownerID, markedExitedInst, targetRound, targetSID)
 	}
-	for id, peer := range w.sessions {
-		if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
-			continue
-		}
-		if pb, pchanged := peer.tracker.markSeen(paneID); pchanged && len(pb) > 0 {
-			peer.metaSeq++
-			jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
-		}
-	}
-	w.mu.Unlock()
 	var events *eventHub
 	if m.s != nil {
 		events = m.s.events
@@ -3205,10 +3560,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 	return true, nil
 }
 
-// markUnread explicitly marks a completed/idle tmux pane as unread for this
-// user, persists the unread flag in SQLite, and broadcasts the updated summary
-// to all connected devices.
-func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, paneID, session string) (bool, error) {
+// markUnreadInst explicitly marks a completed/idle tmux pane (or retained exited
+// instance) as unread for this user, persists the unread flag in SQLite, and
+// broadcasts the updated summary to all connected devices.
+func (m *tmuxWatchManager) markUnreadInst(ctx context.Context, sess *term.Session, paneID, session, instanceID string) (bool, error) {
 	if m == nil || sess == nil || paneID == "" {
 		return false, nil
 	}
@@ -3226,7 +3581,61 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		w.mu.Unlock()
 		return false, nil
 	}
-	st := ws.tracker.panes[paneID]
+	var st *tmuxPaneState
+	var ex *tmuxExitedAgent
+	if instanceID != "" && ws.tracker.exitedAgentsEnabled {
+		if cand := ws.tracker.exited[instanceID]; cand != nil {
+			ex = cand
+		}
+	}
+	if ex == nil {
+		if cand := ws.tracker.panes[paneID]; cand != nil && (instanceID == "" || cand.instanceID == instanceID) {
+			st = cand
+		}
+	}
+	if st == nil && ex == nil && ws.tracker.exitedAgentsEnabled {
+		ex = ws.tracker.findExitedByPaneOrInstLocked(paneID, instanceID)
+	}
+	if st == nil && ex != nil {
+		if session != "" && ex.sid != "" && ex.sid != session {
+			w.mu.Unlock()
+			return false, nil
+		}
+		targetInstID := ex.instanceID
+		targetSID := ex.sid
+		ownerID := sess.OwnerID
+		type pubJob struct {
+			ws  *tmuxWatchedSession
+			seq uint64
+			b   []byte
+		}
+		var jobs []pubJob
+		if b, changed := ws.tracker.markUnreadInst(paneID, targetInstID); changed && len(b) > 0 {
+			ws.metaSeq++
+			jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+		}
+		for id, peer := range w.sessions {
+			if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+				continue
+			}
+			if pb, pchanged := peer.tracker.markUnreadInst(paneID, targetInstID); pchanged && len(pb) > 0 {
+				peer.metaSeq++
+				jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
+			}
+		}
+		w.mu.Unlock()
+		if m.s != nil && ownerID > 0 && targetInstID != "" {
+			_, _, _ = m.s.exitedAgents.markUnread(ctx, ownerID, targetInstID, targetSID)
+		}
+		var events *eventHub
+		if m.s != nil {
+			events = m.s.events
+		}
+		for _, j := range jobs {
+			j.ws.publishMeta(j.seq, j.b, events)
+		}
+		return true, nil
+	}
 	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) {
 		w.mu.Unlock()
 		return false, nil
@@ -3236,6 +3645,7 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		return false, nil
 	}
 	targetSID := st.sid
+	targetInstID := st.instanceID
 	serverPID := st.serverPID
 	if serverPID == "" {
 		serverPID = ws.tracker.serverPID
@@ -3315,11 +3725,41 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		return false, nil
 	}
 	st = ws.tracker.panes[paneID]
-	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) || st.sid != targetSID {
+	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) || st.sid != targetSID || (targetInstID != "" && st.instanceID != targetInstID) {
+		// If the pane moved to exited during SQLite write, apply unread to that instance.
+		if ws.tracker.exitedAgentsEnabled && targetInstID != "" {
+			if exMoved := ws.tracker.exited[targetInstID]; exMoved != nil && exMoved.sid == targetSID {
+				if b, changed := ws.tracker.markUnreadInst(paneID, targetInstID); changed && len(b) > 0 {
+					ws.metaSeq++
+					jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+				}
+				for id, peer := range w.sessions {
+					if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
+						continue
+					}
+					if pb, pchanged := peer.tracker.markUnreadInst(paneID, targetInstID); pchanged && len(pb) > 0 {
+						peer.metaSeq++
+						jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
+					}
+				}
+				w.mu.Unlock()
+				if m.s != nil && ownerID > 0 {
+					_, _, _ = m.s.exitedAgents.markUnread(ctx, ownerID, targetInstID, targetSID)
+				}
+				var events *eventHub
+				if m.s != nil {
+					events = m.s.events
+				}
+				for _, j := range jobs {
+					j.ws.publishMeta(j.seq, j.b, events)
+				}
+				return true, nil
+			}
+		}
 		w.mu.Unlock()
 		return false, nil
 	}
-	if b, changed := ws.tracker.markUnread(paneID); changed && len(b) > 0 {
+	if b, changed := ws.tracker.markUnreadInst(paneID, targetInstID); changed && len(b) > 0 {
 		ws.metaSeq++
 		jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
 	}
@@ -3327,7 +3767,7 @@ func (m *tmuxWatchManager) markUnread(ctx context.Context, sess *term.Session, p
 		if id == sess.ID || peer.tracker == nil || !sameTmuxTarget(ws, peer) {
 			continue
 		}
-		if pb, pchanged := peer.tracker.markUnread(paneID); pchanged && len(pb) > 0 {
+		if pb, pchanged := peer.tracker.markUnreadInst(paneID, targetInstID); pchanged && len(pb) > 0 {
 			peer.metaSeq++
 			jobs = append(jobs, pubJob{ws: peer, seq: peer.metaSeq, b: pb})
 		}
@@ -3655,6 +4095,13 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 
 	matched := matchTmuxPaneProcs(panes, located.procs)
 	hostNow := located.now()
+	var exitFiles map[string]tmuxExitFileRecord
+	if exitsOn && len(located.tmuxExits) > 0 {
+		exitFiles = make(map[string]tmuxExitFileRecord, len(located.tmuxExits))
+		for _, ef := range located.tmuxExits {
+			exitFiles[tmuxPaneMatchKey(ef.ServerPID, ef.PaneID)] = ef
+		}
+	}
 
 	// Lazily load persisted agent_seen rows for any tmux server seen in this scan
 	// before applying transitions, so turns already viewed before a gateway restart
@@ -3762,6 +4209,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		rec             store.AgentSeen
 	}
 	var unreadClears []unreadClearJob
+	var exitedPersistJobs []store.ExitedAgent
 	items := make([]publishItem, 0, len(sessIDs))
 	for _, id := range sessIDs {
 		ws := w.sessions[id]
@@ -3795,7 +4243,50 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			seenServerKey = tmuxSeenServerKey(w.key.hostConfig, seenSock, seenSrv)
 			priorForServer = w.priorSeen[seenServerKey]
 		}
-		res := ws.tracker.applyScanWithSeenAndWorktree(
+		var persistedExits []store.ExitedAgent
+		if exitsOn && ws.tracker != nil && !ws.tracker.persistedLoaded && w.mgr != nil && w.mgr.s != nil && ws.sess.OwnerID > 0 && ws.sess.HostID > 0 {
+			ws.tracker.persistedLoaded = true
+			sessIDWant := ws.sess.CurrentTmuxSessionID()
+			if sessIDWant == "" {
+				sessIDWant = ws.tracker.sessionID
+			}
+			persistedExits = w.mgr.s.exitedAgents.listForScope(ctx, ws.sess.OwnerID, ws.sess.HostID, store.PersistTmux, seenServerKey, sessIDWant)
+			for _, rec := range persistedExits {
+				if _, exists := ws.tracker.exited[rec.InstanceID]; exists {
+					continue
+				}
+				pIdx := 0
+				if rec.PaneIndex != nil {
+					pIdx = *rec.PaneIndex
+				}
+				ws.tracker.exited[rec.InstanceID] = &tmuxExitedAgent{
+					instanceID:   rec.InstanceID,
+					paneID:       rec.PaneID,
+					agent:        rec.Agent,
+					windowID:     rec.WorkspaceID,
+					windowIdx:    rec.WorkspaceNum,
+					windowName:   rec.WorkspaceLabel,
+					paneIdx:      pIdx,
+					title:        rec.Title,
+					cwd:          rec.Cwd,
+					sid:          rec.AgentSession,
+					serverPID:    seenSrv,
+					round:        rec.Round,
+					seen:         rec.Seen,
+					seenAt:       rec.SeenAt,
+					exitCode:     cloneIntPtr(rec.ExitCode),
+					exitSignal:   rec.ExitSignal,
+					exitAbnormal: rec.ExitAbnormal,
+					confidence:   rec.Confidence,
+					source:       rec.Source,
+					failed:       rec.FailKind,
+					status:       exitedRecordStatus(rec),
+					since:        rec.ExitedAt,
+					expiresAt:    rec.ExpiresAt,
+				}
+			}
+		}
+		res := ws.tracker.applyScanFull(
 			ws.sess.CurrentTmuxSession(),
 			ws.sess.CurrentTmuxSessionID(),
 			boundSrv,
@@ -3808,7 +4299,45 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			allocRound,
 			priorForServer,
 			lookupWorktree,
+			exitFiles,
 		)
+		if exitsOn && len(res.exitedPersists) > 0 && w.mgr != nil && w.mgr.s != nil && ws.sess.OwnerID > 0 && ws.sess.HostID > 0 {
+			for _, ex := range res.exitedPersists {
+				pIdx := ex.paneIdx
+				rec := store.ExitedAgent{
+					OwnerID:        ws.sess.OwnerID,
+					HostID:         ws.sess.HostID,
+					InstanceID:     ex.instanceID,
+					Backend:        store.PersistTmux,
+					ServerKey:      seenServerKey,
+					MuxSession:     res.summary.Session,
+					SessionID:      res.summary.SessionID,
+					PaneID:         ex.paneID,
+					StablePaneID:   fmt.Sprintf("tmux:%s:%s", ex.serverPID, ex.paneID),
+					WorkspaceID:    ex.windowID,
+					WorkspaceLabel: ex.windowName,
+					WorkspaceNum:   ex.windowIdx,
+					PaneIndex:      &pIdx,
+					Agent:          ex.agent,
+					Title:          ex.title,
+					Cwd:            ex.cwd,
+					AgentSession:   ex.sid,
+					TerminalID:     tmuxTerminalID(ex.serverPID, ex.paneID, &convoProc{agent: ex.agent, pid: ex.pid, start: ex.start}),
+					ExitCode:       cloneIntPtr(ex.exitCode),
+					ExitSignal:     ex.exitSignal,
+					ExitAbnormal:   ex.exitAbnormal,
+					FailKind:       ex.failed,
+					Confidence:     ex.confidence,
+					Source:         ex.source,
+					Round:          ex.round,
+					Seen:           ex.seen,
+					SeenAt:         ex.seenAt,
+					ExitedAt:       ex.since,
+					ExpiresAt:      ex.expiresAt,
+				}
+				exitedPersistJobs = append(exitedPersistJobs, rec)
+			}
+		}
 		if seenServerKey != "" && priorForServer != nil {
 			for _, tr := range res.transitions {
 				if tr.tr.To == herdr.StatusWorking || tr.tr.To == herdr.StatusBlocked {
@@ -3875,6 +4404,11 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		})
 	}
 	w.mu.Unlock()
+	if len(exitedPersistJobs) > 0 && w.mgr != nil && w.mgr.s != nil {
+		for _, rec := range exitedPersistJobs {
+			w.mgr.s.exitedAgents.recordExit(context.Background(), rec)
+		}
+	}
 	if len(unreadClears) > 0 && w.mgr != nil && w.mgr.s != nil && w.mgr.s.store != nil {
 		for _, job := range unreadClears {
 			if job.ownerID > 0 && job.hostID > 0 {
@@ -4030,4 +4564,228 @@ func (s *Server) nudgeTmuxWatchForInput(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.nudgeForInput(sess.ID)
+}
+
+// syncExitedRecord updates any running tmux watcher's copy of an exited record
+// after /api/exited-agents/{seen,unread} mutates it and republishes summaries.
+func (m *tmuxWatchManager) syncExitedRecord(ownerID int64, rec store.ExitedAgent) {
+	if m == nil || rec.InstanceID == "" {
+		return
+	}
+	m.mu.Lock()
+	var watchers []*tmuxHostWatcher
+	for k, w := range m.hosts {
+		if k.ownerID == ownerID && k.hostID == rec.HostID {
+			watchers = append(watchers, w)
+		}
+	}
+	m.mu.Unlock()
+	type pubJob struct {
+		ws  *tmuxWatchedSession
+		seq uint64
+		b   []byte
+	}
+	var jobs []pubJob
+	for _, w := range watchers {
+		w.mu.Lock()
+		for _, ws := range w.sessions {
+			if ws.tracker == nil || !ws.tracker.exitedAgentsEnabled {
+				continue
+			}
+			if ex := ws.tracker.exited[rec.InstanceID]; ex != nil {
+				ex.seen = rec.Seen
+				ex.seenAt = rec.SeenAt
+				ex.round = rec.Round
+				if rec.Seen {
+					ex.seenRound = rec.Round
+				} else {
+					ex.seenRound = 0
+				}
+				ex.status = exitedRecordStatus(rec)
+				ex.expiresAt = rec.ExpiresAt
+				if b, changed := ws.tracker.rebuildSummaryLocked(); changed && len(b) > 0 {
+					ws.metaSeq++
+					jobs = append(jobs, pubJob{ws: ws, seq: ws.metaSeq, b: b})
+				}
+			}
+		}
+		w.mu.Unlock()
+	}
+	var events *eventHub
+	if m.s != nil {
+		events = m.s.events
+	}
+	for _, j := range jobs {
+		j.ws.publishMeta(j.seq, j.b, events)
+	}
+}
+
+// onSessionBeforeClose runs right before closing the SSH transport when a
+// session ends in StateExited. For single-pane tmux sessions launched on the
+// default path (remain-on-exit=off), tmux deletes the entire session as soon as
+// the agent exits; we collect any wrapper exit-status files over the still-open
+// SSH transport and persist exited records for the session's tracked agents.
+func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *ssh.Client) {
+	if s == nil || sess == nil || state != term.StateExited || client == nil || !s.exitedAgentsEnabled() {
+		return
+	}
+	if sess.CurrentPersistence() != store.PersistTmux {
+		return
+	}
+	s.tmuxWatch.mu.Lock()
+	w := s.tmuxWatch.sessToHost[sess.ID]
+	s.tmuxWatch.mu.Unlock()
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	ws := w.sessions[sess.ID]
+	if ws == nil || ws.tracker == nil || len(ws.tracker.panes) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	type paneSnap struct {
+		paneID string
+		st     tmuxPaneState
+	}
+	snaps := make([]paneSnap, 0, len(ws.tracker.panes))
+	for pid, st := range ws.tracker.panes {
+		if st != nil && st.agent != "" {
+			cp := *st
+			if cp.instanceID == "" {
+				cp.instanceID = ws.tracker.allocInstanceID(cp.serverPID, pid)
+			}
+			snaps = append(snaps, paneSnap{paneID: pid, st: cp})
+		}
+	}
+	serverPID := ws.tracker.serverPID
+	socketPath := ws.tracker.socketPath
+	sessionName := ws.tracker.sessionName
+	sessionID := ws.tracker.sessionID
+	hostCfg := w.key.hostConfig
+	w.mu.Unlock()
+	if len(snaps) == 0 {
+		return
+	}
+	if sessionName == "" {
+		sessionName = sess.CurrentTmuxSession()
+	}
+	if sessionID == "" {
+		sessionID = sess.CurrentTmuxSessionID()
+	}
+	if serverPID == "" || socketPath == "" {
+		srv, sock := sess.CurrentTmuxServerIdentity()
+		if serverPID == "" {
+			serverPID = srv
+		}
+		if socketPath == "" {
+			socketPath = sock
+		}
+	}
+
+	// Best-effort read and consume exit-status files over the still-open SSH connection.
+	exitFiles := map[string]tmuxExitFileRecord{}
+	cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	res, err := sshx.Exec(cctx, client, tmuxReadExitFilesCommand(), 64<<10, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
+	cancel()
+	if err == nil && len(res.Out) > 0 {
+		loc := parseConvoLocate(string(res.Out))
+		for _, ef := range loc.tmuxExits {
+			exitFiles[tmuxPaneMatchKey(ef.ServerPID, ef.PaneID)] = ef
+			if ef.ServerPID == "" {
+				exitFiles[tmuxPaneMatchKey("", ef.PaneID)] = ef
+			}
+		}
+	}
+
+	nowMs := exitedNow().UnixMilli()
+	serverKey := tmuxSeenServerKey(hostCfg, socketPath, serverPID)
+	recordedAny := false
+	for _, ps := range snaps {
+		st := ps.st
+		srv := st.serverPID
+		if srv == "" {
+			srv = serverPID
+		}
+		var ef tmuxExitFileRecord
+		hasEF := false
+		if v, ok := exitFiles[tmuxPaneMatchKey(srv, ps.paneID)]; ok {
+			ef, hasEF = v, true
+		} else if v, ok := exitFiles[tmuxPaneMatchKey("", ps.paneID)]; ok {
+			ef, hasEF = v, true
+		}
+		var exitCode *int
+		var exitSig string
+		var abnormal bool
+		var failKind string
+		var conf int
+		source := "tmux:session_exit"
+		if hasEF {
+			c := ef.ExitCode
+			exitCode = &c
+			exitSig = ef.Signal
+			abnormal, failKind, conf = classifyAgentExitDetailed(exitCode, exitSig, "", false)
+			source = "tmux:wrapper"
+		} else if st.exited {
+			exitCode = cloneIntPtr(st.exitCode)
+			exitSig = st.exitSignal
+			abnormal = st.exitAbnormal
+			failKind = st.failed
+			conf = st.exitConfidence
+			if conf <= 0 {
+				conf = exitConfInferred
+			}
+			source = st.exitSource
+		} else {
+			wasActive := st.status == herdr.StatusWorking || st.status == herdr.StatusBlocked
+			abnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "", wasActive)
+		}
+		round := st.round + 1
+		if round <= 0 {
+			round = 1
+		}
+		winID := st.lastWindowID
+		if winID == "" {
+			winID = fmt.Sprintf("@exited-%s", ps.paneID)
+		}
+		winName := st.lastWindow
+		if winName == "" {
+			winName = fmt.Sprintf("window %d", st.lastWinIdx)
+		}
+		pIdx := st.lastPaneIdx
+		rec := store.ExitedAgent{
+			OwnerID:        sess.OwnerID,
+			HostID:         sess.HostID,
+			InstanceID:     st.instanceID,
+			Backend:        store.PersistTmux,
+			ServerKey:      serverKey,
+			MuxSession:     sessionName,
+			SessionID:      sessionID,
+			PaneID:         ps.paneID,
+			StablePaneID:   fmt.Sprintf("tmux:%s:%s", srv, ps.paneID),
+			WorkspaceID:    winID,
+			WorkspaceLabel: winName,
+			WorkspaceNum:   st.lastWinIdx,
+			PaneIndex:      &pIdx,
+			Agent:          st.agent,
+			Title:          st.lastTitle,
+			Cwd:            st.lastCwd,
+			AgentSession:   st.sid,
+			TerminalID:     tmuxTerminalID(srv, ps.paneID, &convoProc{agent: st.agent, pid: st.pid, start: st.start}),
+			ExitCode:       exitCode,
+			ExitSignal:     exitSig,
+			ExitAbnormal:   abnormal,
+			FailKind:       failKind,
+			Confidence:     conf,
+			Source:         source,
+			Round:          round,
+			Seen:           !abnormal,
+			ExitedAt:       nowMs,
+		}
+		s.exitedAgents.recordExit(context.Background(), rec)
+		recordedAny = true
+	}
+	if recordedAny && s.events != nil {
+		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+	}
 }

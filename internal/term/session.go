@@ -290,6 +290,7 @@ type Session struct {
 	finished           chan struct{}    // closed when the session reached a final state
 	grants             map[int64]*grant // users the owner let watch, read-only
 
+	onBeforeClose          func(*Session, string, *ssh.Client) // called before closing client when ending in StateExited
 	onEnd                  func(*Session)
 	ends                   *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
 	rec                    Recorder        // nil when the session is not recorded; guarded by mu, fixed before output starts
@@ -1854,6 +1855,12 @@ func (s *Session) endWithOptions(gen uint64, onlyReconnecting bool, state string
 		s.rec.Close() // output after this point reaches nobody
 	}
 	s.mu.Unlock()
+	// Before closing the SSH client on a clean remote exit (StateExited), give
+	// the gateway a brief chance to read any captured tmux exit-status files
+	// over the still-open transport (never called on Close/Lost/shutdown).
+	if state == StateExited && oldClient != nil && s.onBeforeClose != nil {
+		s.onBeforeClose(s, state, oldClient)
+	}
 	// The connection first: closing it cannot block, and it makes the channel
 	// close below fail fast instead of waiting on a stalled transport.
 	if oldClient != nil {

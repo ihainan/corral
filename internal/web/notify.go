@@ -1185,15 +1185,22 @@ func (s *Server) forgetPaneWait(sessionID, paneID string) {
 }
 
 // noteHerdrPaneEvent inspects a herdr event envelope: only real input events
-// (pane_input / pane.input) update lastInput, and pane close events clean up
-// per-pane records. Ordinary pane_updated metadata events are ignored.
+// (pane_input / pane.input) update lastInput, pane move events migrate stable
+// instance mappings, and pane close/exit events clean up per-pane records.
+// Ordinary pane_updated metadata events are ignored.
 func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessage) {
 	isInput := false
 	isClosed := false
 	isExited := false
+	isMoved := false
 	switch event {
 	case "pane_input", "pane.input":
 		isInput = true
+	case "pane_moved", "pane.moved":
+		if !s.exitedAgentsEnabled() {
+			return
+		}
+		isMoved = true
 	case "pane_exited", "pane.exited":
 		if !s.exitedAgentsEnabled() {
 			return
@@ -1205,25 +1212,71 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	default:
 		return
 	}
+	if isMoved {
+		var mv struct {
+			PreviousPaneID string `json:"previous_pane_id"`
+			OldPaneID      string `json:"old_pane_id"`
+			PaneID         string `json:"pane_id"`
+			TerminalID     string `json:"terminal_id"`
+			Pane           *struct {
+				PaneID     string `json:"pane_id"`
+				ID         string `json:"id"`
+				TerminalID string `json:"terminal_id"`
+			} `json:"pane"`
+		}
+		if json.Unmarshal(data, &mv) != nil {
+			return
+		}
+		prevID := mv.PreviousPaneID
+		if prevID == "" {
+			prevID = mv.OldPaneID
+		}
+		newID := mv.PaneID
+		termID := mv.TerminalID
+		if mv.Pane != nil {
+			if newID == "" {
+				if mv.Pane.PaneID != "" {
+					newID = mv.Pane.PaneID
+				} else {
+					newID = mv.Pane.ID
+				}
+			}
+			if termID == "" {
+				termID = mv.Pane.TerminalID
+			}
+		}
+		if prevID != "" && newID != "" {
+			s.herdrSocks.recordPaneMove(sessionID, prevID, newID, sanitizeTermID(termID))
+		}
+		return
+	}
 	// Decode only pane identity first (identical to 9344b4eb) so unexpected
 	// extra fields (e.g. string "exit_code":"1") on pane_closed / pane_removed
 	// or pane_exited NEVER fail unmarshaling or skip cleanup.
 	var base struct {
-		PaneID string `json:"pane_id"`
-		Pane   *struct {
-			PaneID string `json:"pane_id"`
-			ID     string `json:"id"`
+		PaneID     string `json:"pane_id"`
+		TerminalID string `json:"terminal_id"`
+		Pane       *struct {
+			PaneID     string `json:"pane_id"`
+			ID         string `json:"id"`
+			TerminalID string `json:"terminal_id"`
 		} `json:"pane"`
 	}
 	if json.Unmarshal(data, &base) != nil {
 		return
 	}
 	pid := base.PaneID
-	if pid == "" && base.Pane != nil {
-		if base.Pane.PaneID != "" {
-			pid = base.Pane.PaneID
-		} else {
-			pid = base.Pane.ID
+	termID := base.TerminalID
+	if base.Pane != nil {
+		if pid == "" {
+			if base.Pane.PaneID != "" {
+				pid = base.Pane.PaneID
+			} else {
+				pid = base.Pane.ID
+			}
+		}
+		if termID == "" {
+			termID = base.Pane.TerminalID
 		}
 	}
 	if pid == "" {
@@ -1234,11 +1287,12 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	} else if isClosed {
 		if isExited {
 			exitCode, sigStr, reason := parseHerdrExitMetadata(data)
-			s.herdrSocks.recordExit(sessionID, pid, exitCode, sigStr, reason)
+			s.herdrSocks.recordExitEvent(s, sessionID, pid, sanitizeTermID(termID), exitCode, sigStr, reason)
+		} else if s.exitedAgentsEnabled() {
+			s.herdrSocks.notePaneClosedEvent(sessionID, pid, sanitizeTermID(termID))
 		}
-		// Do not clearExit on pane_closed / pane_removed: herdr emits pane_removed
-		// right after pane_exited when removing the exited pane, and decorateExits
-		// retains the exited record until seen/TTL or replaced by a new agent.
+		// Do not clear exited records on pane_closed / pane_removed: herdr emits
+		// pane_removed right after pane_exited when removing the exited pane.
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}

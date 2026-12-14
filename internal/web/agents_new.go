@@ -366,6 +366,7 @@ type agentStart struct {
 	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 	model                string // (optional validated startup model, passed via modelFlag[kind])
 	key                  string // (idempotency key, reused as spawn evidence_key)
+	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
 	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
@@ -512,6 +513,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}); terr == nil {
 				how.permHookLaunch = tok
 			}
+		}
+		if !s.exitedAgentsEnabled() {
+			how.noExitRecord = true
 		}
 		s.newAgents.markPaneAttempted(run)
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -1055,16 +1059,49 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 
 func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock string) string {
 	q := sshx.QuoteShell
-	run := "exec " + q(kind)
-	if home != "" {
-		if kind == "claude" {
-			run = "CLAUDE_CONFIG_DIR=" + q(home) + " " + run
-		} else {
-			run = "CODEX_HOME=" + q(home) + " " + run
+	var run string
+	var exitTok string
+	if how.noExitRecord {
+		run = "exec " + q(kind)
+		if home != "" {
+			if kind == "claude" {
+				run = "CLAUDE_CONFIG_DIR=" + q(home) + " " + run
+			} else {
+				run = "CODEX_HOME=" + q(home) + " " + run
+			}
 		}
-	}
-	for _, a := range agentArgs(kind, how) {
-		run += " " + q(a)
+		for _, a := range agentArgs(kind, how) {
+			run += " " + q(a)
+		}
+	} else {
+		exitTok = newExitToken()
+		cmd := q(kind)
+		if home != "" {
+			if kind == "claude" {
+				cmd = "CLAUDE_CONFIG_DIR=" + q(home) + " " + cmd
+			} else {
+				cmd = "CODEX_HOME=" + q(home) + " " + cmd
+			}
+		}
+		for _, a := range agentArgs(kind, how) {
+			cmd += " " + q(a)
+		}
+		// Run the agent as a foreground child of POSIX /bin/sh with a no-op INT
+		// trap (POSIX resets caught signals to SIG_DFL on exec so the agent still
+		// receives Ctrl+C normally). When the agent exits or is killed by a signal,
+		// record its exit status in a private per-instance file before tmux closes
+		// the pane/session, then exit with the same code.
+		run = "trap ':' INT\n" +
+			cmd + "\n" +
+			"_corral_ec=$?\n" +
+			"_corral_edir=\"${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits\"\n" +
+			"mkdir -p \"$_corral_edir\" 2>/dev/null && chmod 700 \"$_corral_edir\" 2>/dev/null\n" +
+			"_corral_srv=\"\"\n" +
+			"case \"${TMUX:-}\" in *,*,*) _corral_t=${TMUX#*,}; _corral_srv=${_corral_t%%,*} ;; esac\n" +
+			"_corral_ts=$(date +%s 2>/dev/null || echo 0)\n" +
+			"_corral_ef=\"$_corral_edir/" + exitTok + "\"\n" +
+			"printf 'v1 %s %s %s %s %s\\n' " + q(exitTok) + " \"$_corral_srv\" \"${TMUX_PANE:-}\" \"$_corral_ec\" \"$_corral_ts\" > \"$_corral_ef.tmp\" 2>/dev/null && mv -f \"$_corral_ef.tmp\" \"$_corral_ef\" 2>/dev/null\n" +
+			"exit \"$_corral_ec\""
 	}
 	// Run the user's login shell first (so /etc/profile and user rc files load
 	// CODEX_HOME, API keys, and login PATH), then hand off to POSIX /bin/sh to
@@ -1076,13 +1113,17 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 	sock = sanitizeTmuxSocketArg(sock)
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
+	cleanStartupExit := ""
+	if exitTok != "" {
+		cleanStartupExit = "\n  rm -f \"${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/" + exitTok + "\" \"${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/" + exitTok + ".tmp\" 2>/dev/null"
+	}
 	createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
 pane_info=${made#* }
 t="${sid}:"
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
-  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1` + cleanStartupExit + `
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
@@ -1097,7 +1138,7 @@ pane_info=${rest#* }
 t="$wid"
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
-  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1` + cleanStartupExit + `
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4

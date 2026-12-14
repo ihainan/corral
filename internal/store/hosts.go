@@ -383,6 +383,7 @@ func (s *Store) DeleteHost(ctx context.Context, ownerID, id int64) error {
 	}
 	if err == nil {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM approval_receipts WHERE owner_id = ? AND host_id = ?`, ownerID, id)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM exited_agents WHERE owner_id = ? AND host_id = ?`, ownerID, id)
 	}
 	return err
 }
