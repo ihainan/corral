@@ -41,33 +41,33 @@ func TestCodexResizeTolerantReplyGate(t *testing.T) {
 	sessID := "sess-1"
 	pane := "%1"
 	const call1 = "call_exec_1"
-	srv.codexScreens.remember(semScreenKey(sessID, pane, wideDigest), codexPaneKey(sessID, pane), string(wideBytes), call1)
+	srv.codexScreens.remember(semScreenKey(sessID, pane, wideDigest), codexPaneKey(sessID, pane), string(wideBytes), 142, call1)
 
 	// 1. Same Codex prompt resized from 142x40 -> 40x40 with SAME still-pending call_id succeeds.
 	wantOpt2 := "Yes, and don't ask again for commands that start with `touch /home/alice/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/notifications/channels/made-by-codex-narrow-test.txt` (p)"
-	target, liveDig, code, msg, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, wideDigest, []string{"down", "enter"}, wantOpt2, call1, call1)
+	target, liveDig, code, msg, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, 40, wideDigest, []string{"down", "enter"}, wantOpt2, call1, call1)
 	if !ok || liveDig != narrowDigest || target != "2. "+wantOpt2 {
 		t.Fatalf("resized Codex reply = (target=%q, liveDig=%q, code=%q, msg=%q, ok=%v)", target, liveDig, code, msg, ok)
 	}
 
 	// 2. Finding 1: different live call_id (e.g. another workdir, same command) MUST refuse.
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, "call_exec_2"); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, "call_exec_2"); ok || code != "screen_changed" {
 		t.Fatalf("different call_id = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
 
 	// 3. Finding 1: missing/unreadable call_id falls back strictly to exact digest.
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", "", ""); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", "", ""); ok || code != "screen_changed" {
 		t.Fatalf("missing call_id on resize = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, ""); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, ""); ok || code != "screen_changed" {
 		t.Fatalf("unreadable live call_id on resize = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
-	if target, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", wideBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", "", ""); !ok || code != "" || target != "1. Yes, proceed (y)" {
+	if target, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", wideBytes, 142, wideDigest, []string{"enter"}, "Yes, proceed (y)", "", ""); !ok || code != "" || target != "1. Yes, proceed (y)" {
 		t.Fatalf("exact digest with no call_id = (target=%q, code=%q, ok=%v), want ok", target, code, ok)
 	}
 
 	// 4. Different Codex command at 40x40 must still refuse even with same call_id.
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", otherBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", otherBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
 		t.Fatalf("different Codex command = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
 
@@ -76,40 +76,40 @@ func TestCodexResizeTolerantReplyGate(t *testing.T) {
 		strings.Replace(string(narrowBytes), "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
 		"  2. Yes, and don't ask again for", "› 2. Yes, and don't ask again for", 1,
 	)
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", []byte(narrowAt2), wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", []byte(narrowAt2), 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
 		t.Fatalf("resized Codex with moved cursor = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
 
 	// 6. Different pane cannot reuse another pane's remembered digest.
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, "%2", "codex", narrowBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, "%2", "codex", narrowBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
 		t.Fatalf("wrong pane = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
 
 	// 7. Invalidation drops remembered screen immediately when call ends.
 	srv.codexScreens.invalidateCall(codexPaneKey(sessID, pane), call1)
-	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
+	if _, _, code, _, ok := srv.replyMenuTargetForPane(sessID, pane, "codex", narrowBytes, 40, wideDigest, []string{"enter"}, "Yes, proceed (y)", call1, call1); ok || code != "screen_changed" {
 		t.Fatalf("invalidated call_id = (code=%q, ok=%v), want (screen_changed, false)", code, ok)
 	}
 
 	// 8. Remembering a new call_id on the same pane automatically evicts the previous call_id.
-	srv.codexScreens.remember(semScreenKey(sessID, pane, wideDigest), codexPaneKey(sessID, pane), string(wideBytes), "call_old")
-	srv.codexScreens.remember(semScreenKey(sessID, pane, narrowDigest), codexPaneKey(sessID, pane), string(narrowBytes), "call_new")
-	if srv.codexScreens.matchesResize(semScreenKey(sessID, pane, wideDigest), string(narrowBytes), "call_old", "call_old") {
+	srv.codexScreens.remember(semScreenKey(sessID, pane, wideDigest), codexPaneKey(sessID, pane), string(wideBytes), 142, "call_old")
+	srv.codexScreens.remember(semScreenKey(sessID, pane, narrowDigest), codexPaneKey(sessID, pane), string(narrowBytes), 40, "call_new")
+	if srv.codexScreens.matchesResize(semScreenKey(sessID, pane, wideDigest), string(narrowBytes), 40, "call_old", "call_old") {
 		t.Fatal("remembering a new call_id on the same pane must drop prior call_id entries")
 	}
 
 	// 9. Remembering with empty call_id is a no-op (never enables tolerant matching).
 	var emptyCallStore codexScreenStore
-	emptyCallStore.remember("k-empty", "p-empty", string(wideBytes), "")
-	if emptyCallStore.matchesResize("k-empty", string(narrowBytes), "", "") {
+	emptyCallStore.remember("k-empty", "p-empty", string(wideBytes), 142, "")
+	if emptyCallStore.matchesResize("k-empty", string(narrowBytes), 40, "", "") {
 		t.Fatal("empty call_id must never be remembered or matched")
 	}
 
 	// 10. Expired entry must refuse.
 	var exp codexScreenStore
 	t0 := time.Now()
-	exp.rememberAt("k", "p", string(wideBytes), call1, t0)
-	if exp.matchesResizeAt("k", string(narrowBytes), call1, call1, t0.Add(codexScreenTTL+time.Second)) {
+	exp.rememberAt("k", "p", string(wideBytes), 142, call1, t0)
+	if exp.matchesResizeAt("k", string(narrowBytes), 40, call1, call1, t0.Add(codexScreenTTL+time.Second)) {
 		t.Fatal("expired codexScreenStore entry must not match")
 	}
 
@@ -122,8 +122,8 @@ func TestCodexResizeTolerantReplyGate(t *testing.T) {
 				pk := fmt.Sprintf("pane%d", i)
 				cid := fmt.Sprintf("call-%d", j%3)
 				key := fmt.Sprintf("%s:%d", pk, j)
-				store.remember(key, pk, string(wideBytes), cid)
-				store.matchesResize(key, string(narrowBytes), cid, cid)
+				store.remember(key, pk, string(wideBytes), 142, cid)
+				store.matchesResize(key, string(narrowBytes), 40, cid, cid)
 				if j%5 == 0 {
 					store.invalidateCall(pk, cid)
 				}
@@ -320,7 +320,17 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		hd := newFakeHerdr(t)
 		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
 		hd.setScreen(string(wideBytes))
-		base, _ := herdrReplyEnv(t, h, admin, hd)
+		base, sid := herdrReplyEnv(t, h, admin, hd)
+		resizeSess := func(cols, rows int) {
+			sess, err := h.terms.GetAny(sid)
+			if err != nil {
+				t.Fatalf("GetAny(%q): %v", sid, err)
+			}
+			if err := sess.Resize(cols, rows); err != nil {
+				t.Fatalf("Resize(%d,%d): %v", cols, rows, err)
+			}
+		}
+		resizeSess(142, 40)
 
 		setLog(call1+"\n", true)
 		// Tab A loads screen at 142 cols.
@@ -330,6 +340,7 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		instA, _ := rA.json()["instance_id"].(string)
 
 		// Pane resizes to 40 cols; Tab B loads screen at 40 cols.
+		resizeSess(40, 40)
 		hd.setScreen(string(narrowBytes))
 		rB := admin.do("GET", base+"screen", nil)
 		mustStatus(t, rB, 200, "tab B screen")
@@ -856,8 +867,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		"  touch 命令？\n" +
 		"\n" +
 		"  $ touch\n" +
-		"  /srv/outside/outside\n" +
-		"  -cxw-narrow.txt\n" +
+		"  /srv/outside/outside-cxw-narrow.txt\n" +
 		"\n" +
 		"\n" +
 		"› 1. Yes, proceed (y)\n" +
@@ -908,7 +918,10 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		hd := newFakeHerdr(t)
 		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
 		hd.setScreen(wideScreen)
-		base, _ := herdrReplyEnv(t, h, admin, hd)
+		base, sid := herdrReplyEnv(t, h, admin, hd)
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(142, 40)
+		}
 
 		setLog(task1 + "\n" + call1 + "\n")
 		r := admin.do("GET", base+"screen", nil)
@@ -924,6 +937,9 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		}
 
 		// Resize terminal to 42 cols before user clicks option 1.
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(42, 40)
+		}
 		hd.setScreen(narrow42Screen)
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest":      digWide,
@@ -1022,7 +1038,10 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		hd := newFakeHerdr(t)
 		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
 		hd.setScreen(wideScreen)
-		base, _ := herdrReplyEnv(t, h, admin, hd)
+		base, sid := herdrReplyEnv(t, h, admin, hd)
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(142, 40)
+		}
 
 		runningOut := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a62aa6e166604ae2b64f392160999b93","output":[{"type":"input_text","text":"Script running with cell ID 7\nWall time 30.0 seconds\nOutput:\n"}]}}`
 
@@ -1037,6 +1056,9 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 
 		// Yield timer fires while user is still approving and pane resizes to 42 cols.
 		setLog(task1 + "\n" + call1 + "\n" + runningOut + "\n")
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(42, 40)
+		}
 		hd.setScreen(narrow42Screen)
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest":      digWide,
@@ -1059,11 +1081,13 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		wideSecond := strings.ReplaceAll(wideScreen, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
 		wideSecond = strings.ReplaceAll(wideSecond, "目标文件在工作区外，是否允许执行这条 touch 命令？", "新目标文件在工作区外，是否允许执行 touch /srv/outside/outside-cxw-narrow2.txt？")
 		narrowSecond := strings.ReplaceAll(narrow42Screen, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
-		narrowSecond = strings.ReplaceAll(narrowSecond, "outside\n  -cxw-narrow.txt", "outside\n  -cxw-narrow2.txt")
 		narrowSecond = strings.ReplaceAll(narrowSecond, "outside-cxw-\n     narrow.txt", "outside-cxw-\n     narrow2.txt")
-		narrowSecond = strings.ReplaceAll(narrowSecond, "目标文件在工作区外，是否允许执行这条\n  touch 命令？", "新目标文件在工作区外，是否允许执行\n  touch /srv/outside/outside-cxw-narrow2.txt？")
+		narrowSecond = strings.ReplaceAll(narrowSecond, "目标文件在工作区外，是否允许执行这条\n  touch 命令？", "新目标文件在工作区外，是否允许执行\n  touch\n  /srv/outside/outside-cxw-narrow2.txt？")
 		hd.setScreen(wideSecond)
-		base, _ := herdrReplyEnv(t, h, admin, hd)
+		base, sid := herdrReplyEnv(t, h, admin, hd)
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(142, 40)
+		}
 
 		runningG4 := `{"timestamp":"2026-12-13T09:43:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + call1ID + `","output":[{"type":"input_text","text":"Script running with cell ID g4:1\nWall time 30.0 seconds\nOutput:\n"}]}}`
 		waitG4 := `{"timestamp":"2026-12-13T09:43:31.000Z","type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait_g4","arguments":"{\"cell_id\":\"g4:1\"}"}}`
@@ -1080,6 +1104,9 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			t.Fatalf("instance_id = %q, want %q (not empty/ambiguous)", inst, call2ID)
 		}
 
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(42, 40)
+		}
 		hd.setScreen(narrowSecond)
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest":      digWide,
@@ -1111,8 +1138,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		crNarrow := "  Would you like to run the following\n" +
 			"  command?\n" +
 			"\n" +
-			"  $ printf '%s'\n" +
-			"  'ab'\n" +
+			"  $ printf '%s' 'ab'\n" +
 			"\n" +
 			"› 1. Yes, proceed (y)\n" +
 			"  2. Yes, and don't ask again for\n" +
@@ -1124,7 +1150,10 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			"  Press enter to confirm or esc to cancel"
 
 		hd.setScreen(crWide)
-		base, _ := herdrReplyEnv(t, h, admin, hd)
+		base, sid := herdrReplyEnv(t, h, admin, hd)
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(142, 40)
+		}
 
 		fnCR := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fn_cr_http","arguments":"{\"cmd\":\"printf '%s' 'a\\rb'\"}"}}`
 		setLog(task1 + "\n" + fnCR + "\n")
@@ -1141,6 +1170,9 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			t.Fatalf("log_command = %q, want exact command preserving \\r", logCmd)
 		}
 
+		if sess, err := h.terms.GetAny(sid); err == nil {
+			_ = sess.Resize(41, 40)
+		}
 		hd.setScreen(crNarrow)
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest":      digWide,
@@ -1266,6 +1298,10 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 			})
 			base := "/api/sessions/" + sessID + "/herdr/panes/w1:p1/"
 
+			if sess, err := h.terms.GetAny(sessID); err == nil {
+				_ = sess.Resize(142, 40)
+			}
+
 			// 1. Wide screen with "[ ! ] Action Required | <name> | <project>" returns instance_id.
 			rScr := admin.do("GET", base+"screen", nil)
 			mustStatus(t, rScr, 200, "wide screen")
@@ -1276,6 +1312,9 @@ func TestCodexHerdrActionRequiredTitleResizeReply(t *testing.T) {
 			}
 
 			// 2. Narrow the pane AND blink BOTH the herdr snapshot title and the SSH probe title to "[ . ] Action Required | <name> | <project>".
+			if sess, err := h.terms.GetAny(sessID); err == nil {
+				_ = sess.Resize(40, 40)
+			}
 			hd.setScreen(string(narrowBytes))
 			curTitle.Store(titleDot)
 			hd.setSnapshot(nil, makeAgent(titleDot))

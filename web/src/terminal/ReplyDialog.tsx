@@ -46,6 +46,7 @@ interface Screen {
   text: string
   digest: string
   cut?: boolean // (its start was cut: longer than the gateway keeps)
+  cols?: number
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
@@ -480,7 +481,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     if (pre.current) pre.current.scrollTop = whole ? 0 : pre.current.scrollHeight
   }, [screen, screenOpen])
 
-  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
+  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text, screen.cols) : null
   const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(asked?.scrolled || askedMenu?.scrolled)
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
@@ -1265,7 +1266,7 @@ export function InlineReply({
   const pre = useRef<HTMLPreElement>(null)
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
-  const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
+  const cx = screen && target.agent === 'codex' ? codexAsk(screen.text, screen.cols) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(cx?.scrolled || cxMenu?.scrolled)
   // Display the exact screen-derived options that Go verifies and submits

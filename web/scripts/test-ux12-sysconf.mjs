@@ -401,16 +401,16 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
     return true
   })
 
-  // Simulate browser Back to /hosts -> guard intercepts, history.pushState restores original URL, page unchanged
+  // Simulate browser Back to /hosts on bare mock history (no history.go / navigation):
+  // guard intercepts WITHOUT calling history.pushState (never truncates history before confirmation),
+  // and does not notify route listeners until confirmed.
   const pushBefore = pushCalls.length
   curPath = '/hosts'
   curSearch = ''
   curHash = ''
   for (const fn of popListeners) fn()
   assert.equal(poppedTo, '/hosts', 'popstate guard received popped target URL')
-  assert.equal(curPath, '/settings/sysconf/storage', 'cancelled popstate restores original URL via pushState')
-  assert.equal(pushCalls.length, pushBefore + 1, 'history.pushState was called to restore URL')
-  assert.equal(pushCalls.at(-1).url, '/settings/sysconf/storage')
+  assert.equal(pushCalls.length, pushBefore, 'blocked popstate must NEVER call history.pushState before confirmation')
   assert.equal(navEvents, 0, 'cancelled popstate must not notify route listeners')
 
   // Simulate browser Forward to /admin/users and confirm via proceed()
@@ -419,7 +419,6 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
   curPath = '/admin/users'
   for (const fn of popListeners) fn()
   assert.equal(poppedTo, '/admin/users')
-  assert.equal(curPath, '/settings/sysconf/storage', 'URL stays restored until user confirms')
   assert.equal(navEvents, 0)
   poppedProceed()
   assert.equal(curPath, '/admin/users', 'confirming popstate moves to target URL')
@@ -975,7 +974,9 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
         return hist
       }
 
-      // C1 (Finding #2): Back to unstamped pre-Corral entry (state without __corralIdx)
+      // C1 (Finding #2 + Round 3 #2): Back to unstamped pre-Corral entry (no __corralIdx, no Navigation API):
+      // must NOT guess direction, must NOT mutate /pre-corral's state, must NOT call pushState (never
+      // truncate intermediate /hosts or forward entries before confirmation), and must NOT leave pendingRevert stuck.
       {
         const preState = { external: 'pre-corral' }
         const hist = createPresetHistory(
@@ -1002,34 +1003,42 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
         })
 
         // Jump straight back to pre-Corral unstamped entry at index 0 (go(-2)):
-        // Must NOT guess direction (+1), must NOT mutate /pre-corral's state, must NOT leave pendingRevert active!
+        let navEvents = 0
+        const offNav0 = router.onNavigate(() => {
+          navEvents += 1
+        })
         globalThis.history.go(-2)
+        offNav0()
         assert.equal(lastFrom, '/admin/settings#storage')
         assert.equal(lastTo, '/pre-corral')
-        assert.equal(curPath + curHash, '/admin/settings#storage', 'C1: stays on Settings after blocking Back to unstamped entry')
+        assert.equal(navEvents, 0, 'C1: blocked Back must not unmount Settings UI')
+        assert.deepEqual(
+          hist.urls(),
+          ['/pre-corral', '/hosts', '/admin/settings#storage'],
+          'C1: intermediate /hosts and forward /admin/settings#storage MUST NOT be truncated before confirmation',
+        )
         assert.deepEqual(hist.states()[0], preState, 'C1: unstamped pre-Corral entry state must not be overwritten')
         assert.equal(router.isPendingHistoryNavigation(), false, 'C1: must not be stuck waiting for popstate')
 
-        // hashchange must NOT be swallowed after blocking an unstamped entry
-        let hashNavs = 0
-        const offNav = router.onNavigate(() => {
-          hashNavs += 1
-        })
-        hist.fireHashChange('#security')
-        assert.equal(curPath + curHash, '/admin/settings#security', 'C1: hashchange must still work')
-        assert.equal(hashNavs, 1, 'C1: hashchange notifies listeners')
-        offNav()
-
-        // Try Back to /pre-corral again and Confirm Discard -> lands on /pre-corral with original state intact
-        globalThis.history.back()
-        assert.equal(lastTo, '/pre-corral')
+        // Confirm Discard -> lands cleanly on /pre-corral with original state AND forward entries intact
         off()
+        let discardNavs = 0
+        const offNav1 = router.onNavigate(() => {
+          discardNavs += 1
+        })
         pendingProceed()
+        offNav1()
+        assert.equal(discardNavs, 1, 'C1: Discard notifies listeners once')
         assert.equal(curPath + curHash, '/pre-corral', 'C1: Discard lands cleanly on unstamped /pre-corral')
         assert.deepEqual(hist.states()[0], preState, 'C1: pre-Corral entry state remains untouched after Discard')
+        assert.deepEqual(
+          hist.urls(),
+          ['/pre-corral', '/hosts', '/admin/settings#storage'],
+          'C1: forward entries remain intact after Discard',
+        )
       }
 
-      // C2 (Finding #2): Forward to unstamped external entry ahead of Settings
+      // C2 (Finding #2 + Round 3 #2): Forward to unstamped external entry ahead of Settings
       {
         const extState = { extForward: true }
         const hist = createPresetHistory(
@@ -1054,10 +1063,10 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
           return true
         })
 
-        // Forward to unstamped index 1 -> Cancel keeps us on Settings, target state untouched, no stuck pendingRevert
+        // Forward to unstamped index 1 -> Cancel does NOT mutate target state or truncate history, no stuck pendingRevert
         globalThis.history.forward()
         assert.equal(lastTo, '/ext-forward')
-        assert.equal(curPath + curHash, '/admin/settings#storage')
+        assert.deepEqual(hist.urls(), ['/admin/settings#storage', '/ext-forward'], 'C2: history stack untouched before confirm')
         assert.deepEqual(hist.states()[1], extState, 'C2: unstamped forward entry state must not be mutated')
         assert.equal(router.isPendingHistoryNavigation(), false, 'C2: no stuck pendingRevert on unstamped forward')
 
@@ -1191,6 +1200,166 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
         latestProceed()
         hist.flush()
         assert.equal(curPath + curHash, targetBeforeConfirm, 'C5: confirming after rapid Back lands on target')
+      }
+
+      // C6 (Round 3 New Issue #2): Native URL fragment navigation replacing the SOLE forward entry
+      // (so history.length does NOT change) must still get stamped (preserving other state fields),
+      // so Back -> edit draft -> Forward -> Confirm Discard -> Forward stays on target.
+      {
+        const hist = createMockBrowserHistory('/admin/settings#features', false)
+        globalThis.history = hist
+        router.navigate('/admin/settings#security')
+        router.navigate('/admin/settings#old-forward')
+        assert.deepEqual(hist.urls(), ['/admin/settings#features', '/admin/settings#security', '/admin/settings#old-forward'])
+        globalThis.history.back()
+        assert.equal(hist.index(), 1)
+        const lenBefore = hist.length // 3
+
+        // Native hash push replaces the sole forward entry -> length stays 3!
+        hist.nativeHashPush('#storage')
+        assert.equal(hist.length, lenBefore, 'C6: history.length unchanged when replacing sole forward entry')
+        assert.equal(curPath + curHash, '/admin/settings#storage')
+        assert.equal(typeof hist.state?.__corralIdx, 'number', 'C6: replaced-forward fragment entry must be stamped with __corralIdx')
+
+        // Go Back to #security, edit draft, press Forward -> Confirm Discard -> Forward again stays on #storage
+        globalThis.history.back()
+        assert.equal(curPath + curHash, '/admin/settings#security')
+        let pendingProceed = null
+        const off = router.registerNavGuard((_to, proceed) => {
+          pendingProceed = proceed
+          return true
+        })
+        globalThis.history.forward()
+        assert.equal(curPath + curHash, '/admin/settings#security', 'C6: blocked Forward reverts to #security')
+        off()
+        pendingProceed()
+        assert.equal(curPath + curHash, '/admin/settings#storage', 'C6: confirmed Forward lands on #storage')
+        globalThis.history.forward()
+        assert.equal(curPath + curHash, '/admin/settings#storage', 'C6: pressing Forward again stays on #storage (no stray entry)')
+      }
+
+      // C7 (Round 3 New Issue #3): Legacy __corralIdx-only entries (no __corralGen) from pre-upgrade tabs
+      // must be recognized so multi-step Back uses history.go(-delta) and NEVER truncates intermediate or forward entries.
+      {
+        const hist = createPresetHistory(
+          [
+            { url: '/hosts', state: { __corralIdx: 0 } },
+            { url: '/admin/settings#features', state: { __corralIdx: 1 } },
+            { url: '/admin/settings#security', state: { __corralIdx: 2 } },
+            { url: '/admin/settings#storage', state: { __corralIdx: 3 } },
+            { url: '/recordings', state: { __corralIdx: 4 } },
+          ],
+          3,
+          false,
+        )
+        globalThis.history = hist
+        // Simulate page refresh / sync on legacy entry 3 without __corralGen
+        router.replaceHistoryState(hist.state, '/admin/settings#storage')
+        assert.deepEqual(
+          hist.urls(),
+          ['/hosts', '/admin/settings#features', '/admin/settings#security', '/admin/settings#storage', '/recordings'],
+        )
+        assert.equal(hist.index(), 3)
+
+        let pendingProceed = null
+        const off = router.registerNavGuard((_to, proceed) => {
+          pendingProceed = proceed
+          return true
+        })
+
+        // Multi-step Back skipping #security (index 3 -> index 1): must revert via history.go(+2) and keep ALL 5 entries!
+        globalThis.history.go(-2)
+        assert.equal(hist.index(), 3, 'C7: multi-step Back across legacy entries reverts cleanly to index 3')
+        assert.equal(curPath + curHash, '/admin/settings#storage')
+        assert.deepEqual(
+          hist.urls(),
+          ['/hosts', '/admin/settings#features', '/admin/settings#security', '/admin/settings#storage', '/recordings'],
+          'C7: intermediate #security and forward /recordings MUST NOT be truncated',
+        )
+
+        // Confirm Discard -> replays go(-2) to index 1 while keeping ALL 5 entries intact
+        off()
+        pendingProceed()
+        assert.equal(hist.index(), 1, 'C7: confirmed multi-step Back lands on index 1')
+        assert.equal(curPath + curHash, '/admin/settings#features')
+        assert.deepEqual(
+          hist.urls(),
+          ['/hosts', '/admin/settings#features', '/admin/settings#security', '/admin/settings#storage', '/recordings'],
+          'C7: all 5 history entries preserved after confirmed multi-step Back',
+        )
+      }
+
+      // C8 (Round 3 Review #3 remainder): External history.pushState(history.state, '', location.href) clone
+      // during confirm dialog MUST abandon stale replay (even when history.length does not change if Navigation API is present).
+      {
+        const origNav = globalThis.navigation
+        try {
+          let navSeq = 1
+          const navIds = []
+          const hist = createPresetHistory(
+            [
+              { url: '/hosts', state: null },
+              { url: '/admin/settings#storage', state: null },
+              { url: '/recordings', state: null },
+            ],
+            0,
+            false,
+          )
+          // Wrap hist to maintain per-entry unique Navigation API ids (matching Chromium navigation.currentEntry)
+          const origPush = hist.pushState.bind(hist)
+          const origReplace = hist.replaceState.bind(hist)
+          navIds.push(`nav-${navSeq++}`, `nav-${navSeq++}`, `nav-${navSeq++}`)
+          hist.pushState = (s, t, u) => {
+            const at = hist.index()
+            origPush(s, t, u)
+            navIds.splice(at + 1)
+            navIds.push(`nav-${navSeq++}`)
+          }
+          hist.replaceState = (s, t, u) => {
+            origReplace(s, t, u)
+          }
+          globalThis.navigation = {
+            get currentEntry() {
+              const i = hist.index()
+              return { id: navIds[i], index: i }
+            },
+          }
+          globalThis.history = hist
+          router.navigate('/admin/settings#storage')
+          router.navigate('/recordings')
+          globalThis.history.back() // now at index 1 (/admin/settings#storage) with 1 forward entry (/recordings), length=3
+          assert.equal(hist.index(), 1)
+          assert.equal(hist.length, 3)
+
+          let pendingProceed = null
+          const off = router.registerNavGuard((_to, proceed) => {
+            pendingProceed = proceed
+            return true
+          })
+          // Back to /hosts -> blocked & reverted to index 1
+          globalThis.history.back()
+          assert.equal(hist.index(), 1)
+
+          // External script clones history.state verbatim onto same URL, replacing the 1 forward entry (length STAYS 3!)
+          const clonedState = structuredClone(hist.state)
+          hist.pushState(clonedState, '', location.pathname + location.search + location.hash)
+          assert.equal(hist.index(), 2)
+          assert.equal(hist.length, 3, 'C8: history.length stayed 3 after cloning state over sole forward entry')
+
+          // User clicks Discard -> stale replay MUST be abandoned because Navigation API entry id changed!
+          let navCalls = 0
+          const offNav = router.onNavigate(() => {
+            navCalls += 1
+          })
+          off()
+          pendingProceed()
+          offNav()
+          assert.equal(hist.index(), 2, 'C8: stale replay MUST be abandoned after external history.pushState(history.state, ...)')
+          assert.equal(navCalls, 0)
+        } finally {
+          if (origNav === undefined) delete globalThis.navigation
+          else globalThis.navigation = origNav
+        }
       }
     }
   } finally {

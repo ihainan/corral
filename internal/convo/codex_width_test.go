@@ -278,10 +278,10 @@ func TestCodexWidthFixtures(t *testing.T) {
 		for i := 0; i < len(fulls); i++ {
 			for j := i + 1; j < len(fulls); j++ {
 				a, b := fulls[i], fulls[j]
-				if !MenuPromptSameFor("codex", a.screen, b.screen) {
+				if !MenuPromptSameFor("codex", a.screen, a.cols, b.screen, b.cols) {
 					t.Errorf("MenuPromptSameFor(%s, %s) = false, want true", a.tag, b.tag)
 				}
-				if !MenuPromptSameFor("codex", b.screen, a.screen) {
+				if !MenuPromptSameFor("codex", b.screen, b.cols, a.screen, a.cols) {
 					t.Errorf("MenuPromptSameFor(%s, %s) = false, want true", b.tag, a.tag)
 				}
 				samePairs++
@@ -302,7 +302,7 @@ func TestCodexWidthFixtures(t *testing.T) {
 					b = c
 				}
 			}
-			if a != nil && b != nil && MenuPromptSameFor("codex", a.screen, b.screen) {
+			if a != nil && b != nil && MenuPromptSameFor("codex", a.screen, a.cols, b.screen, b.cols) {
 				t.Errorf("MenuPromptSameFor(%s, %s) = true, want false for distinct cases", a.tag, b.tag)
 			}
 		}
@@ -452,8 +452,9 @@ func TestCJKWrapJoinAllAgentsAndCodexScrollUp(t *testing.T) {
 		t.Fatalf("ResolveMenuEnterTarget wide opt2 = (%q, %v)", want2, err)
 	}
 	sent := 0
+	resizeCtx := WithPromptCols(context.Background(), 142, func() int { return 40 })
 	if err := PressMenuEnterFor(
-		context.Background(), "codex", string(scrWide), want2, true,
+		resizeCtx, "codex", string(scrWide), want2, true,
 		func(context.Context) (string, error) { return scrNarrowAt2, nil },
 		func(context.Context) error { sent++; return nil },
 	); err != nil || sent != 1 {
@@ -476,7 +477,7 @@ func TestCodexReview2Regressions(t *testing.T) {
 	t.Run("finding2_header_in_heredoc", func(t *testing.T) {
 		a := menu(cmdHead+"cat <<'EOF'\n  content A\n  write file report\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
 		b := menu(cmdHead+"cat <<'EOF'\n  content B\n  write file report\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
-		if MenuPromptSameFor("codex", a, b) {
+		if MenuPromptSameFor("codex", a, 80, b, 80) {
 			t.Fatalf("MenuPromptSameFor must reject different heredoc bodies containing 'write file report'")
 		}
 		target, err := ResolveMenuEnterTarget("codex", a, []string{"enter"}, "Yes, proceed (y)")
@@ -494,7 +495,7 @@ func TestCodexReview2Regressions(t *testing.T) {
 		// heredoc must keep the topmost real header and full body.
 		c := menu(cmdHead+"cat <<'EOF'\n  content A\n  Would you like to run the following command?\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
 		d := menu(cmdHead+"cat <<'EOF'\n  content B\n  Would you like to run the following command?\n  EOF", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
-		if MenuPromptSameFor("codex", c, d) {
+		if MenuPromptSameFor("codex", c, 80, d, 80) {
 			t.Fatalf("MenuPromptSameFor must keep topmost Codex header when command body repeats header text")
 		}
 	})
@@ -505,18 +506,18 @@ func TestCodexReview2Regressions(t *testing.T) {
 	t.Run("finding3_whitespace_only_at_wrap_points", func(t *testing.T) {
 		heredocA := menu(cmdHead+"python3 - <<'PY'\n  print('''alpha\n  beta''')\n  PY", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
 		heredocB := menu(cmdHead+"python3 - <<'PY'\n  print('''alpha  beta''')\n  PY", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
-		if MenuPromptSameFor("codex", heredocA, heredocB) {
+		if MenuPromptSameFor("codex", heredocA, 80, heredocB, 80) {
 			t.Fatalf("MenuPromptSameFor equated alpha\\nbeta with alpha  beta")
 		}
 		printfA := menu(cmdHead+"printf '%s' 'hello\n  world'", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
 		printfB := menu(cmdHead+"printf '%s' 'hello  world'", "Yes, proceed (y)", "No, and tell Codex what to do differently (esc)")
-		if MenuPromptSameFor("codex", printfA, printfB) {
+		if MenuPromptSameFor("codex", printfA, 80, printfB, 80) {
 			t.Fatalf("MenuPromptSameFor equated hello\\nworld with hello  world")
 		}
 		qHead := "Questions 1/1\nWhich directory?"
 		qA := menu(qHead, "release candidate", "releasecandidate")
 		qB := menu(qHead, "releasecandidate", "release candidate")
-		if MenuPromptSameFor("codex", qA, qB) {
+		if MenuPromptSameFor("codex", qA, 80, qB, 80) {
 			t.Fatalf("MenuPromptSameFor equated swapped 'release candidate' and 'releasecandidate' options")
 		}
 		if MenuSelectedSameFor("codex", qA, qB) {
@@ -655,21 +656,21 @@ func TestCodexReview3Regressions(t *testing.T) {
 		}
 		fixtureScreen := string(fixtureBytes)
 
-		if MenuPromptSameFor("codex", withBlank, noBlank) {
+		if MenuPromptSameFor("codex", withBlank, 80, noBlank, 80) {
 			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with blank line against heredoc without blank line")
 		}
-		if MenuPromptSameFor("codex", withIndent2, noBlank) {
+		if MenuPromptSameFor("codex", withIndent2, 80, noBlank, 80) {
 			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with 2-space indented beta against unindented beta")
 		}
-		if MenuPromptSameFor("codex", withIndent1, noBlank) {
+		if MenuPromptSameFor("codex", withIndent1, 80, noBlank, 80) {
 			t.Fatalf("MenuPromptSameFor must NOT equate heredoc with 1-space indented beta against unindented beta")
 		}
-		if MenuPromptSameFor("codex", fixtureScreen, noBlank) {
+		if MenuPromptSameFor("codex", fixtureScreen, 80, noBlank, 80) {
 			t.Fatalf("MenuPromptSameFor must NOT equate shared fixture (blank line + indent) against unindented heredoc")
 		}
 		// Positive: same heredoc with blank line + indent wrapped at narrower width must still match.
 		wrappedSame := "  Would you like to run the following\n  command?\n\n  Environment: local\n\n  $ cat <<'EOF'\n  alpha\n\n    beta\n  EOF\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to\n  cancel"
-		if !MenuPromptSameFor("codex", fixtureScreen, wrappedSame) {
+		if !MenuPromptSameFor("codex", fixtureScreen, 80, wrappedSame, 40) {
 			t.Fatalf("MenuPromptSameFor must match same heredoc (keeping blank line + indent) across width wrap")
 		}
 	})

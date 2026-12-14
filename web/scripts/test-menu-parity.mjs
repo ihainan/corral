@@ -21,7 +21,7 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices, codexAsk, codexMenu, codexQuestionKey, menuLineLeadIndent, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
+const { choices, codexAsk, codexMenu, codexQuestionKey, isNonToolStartupMenu, menuLineLeadIndent, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
   `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
 )
 
@@ -51,7 +51,7 @@ for (const tc of cases) {
   if (tc.prompt_differs_from) {
     const other = readFileSync(join(parityDir, tc.prompt_differs_from), 'utf8')
     assert.equal(
-      menuPromptSame(screen, other, tc.agent),
+      menuPromptSame(screen, other, tc.agent, 80, 80),
       false,
       `${tc.name}: TS menuPromptSame(${tc.file}, ${tc.prompt_differs_from}) must be false`,
     )
@@ -64,20 +64,26 @@ for (const tc of cases) {
   const narrowCJK = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-cjk-visible.txt'), 'utf8')
   const narrowPath = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-long-path-visible.txt'), 'utf8')
   const veryLong40 = readFileSync(join(parityDir, '../codex-width/0.177.4-40x40-exec-very-long-visible.txt'), 'utf8')
-  assert.equal(menuPromptSame(wideCJK, narrowCJK, 'codex'), true, 'TS menuPromptSame must match same Codex prompt across widths')
-  assert.equal(menuPromptSame(wideCJK, narrowPath, 'codex'), false, 'TS menuPromptSame must reject different Codex commands')
-  const cx40 = codexAsk(narrowCJK)
+  assert.equal(menuPromptSame(wideCJK, narrowCJK, 'codex', 142, 40), true, 'TS menuPromptSame must match same Codex prompt across widths (142 vs 40)')
+  assert.equal(menuPromptSame(wideCJK, narrowCJK, 'codex', 0, 0), false, 'TS menuPromptSame must fail closed when widths are unknown (0)')
+  assert.equal(menuPromptSame(wideCJK, narrowPath, 'codex', 142, 40), false, 'TS menuPromptSame must reject different Codex commands')
+  const cx40 = codexAsk(narrowCJK, 40)
   assert.ok(cx40 && cx40.kind === 'run', 'codexAsk must parse 40-col wrapped Would you like to run header')
   assert.equal(cx40.question, 'Would you like to run the following command?')
 
   // 22-col real Codex 0.177 fixture: 3-line wrapped header, CJK Reason, and mid-path hard wraps.
   const narrow53 = readFileSync(join(parityDir, '../codex-narrow-53.txt'), 'utf8')
   const narrow22 = readFileSync(join(parityDir, '../codex-narrow-22.txt'), 'utf8')
-  assert.equal(menuPromptSame(narrow53, narrow22, 'codex'), true, 'TS menuPromptSame must match 53-col and 22-col Codex approval screens')
-  assert.equal(menuPromptSame(narrow22, narrow53, 'codex'), true, 'TS menuPromptSame must be symmetric for 22-col and 53-col Codex screens')
-  const cx22 = codexAsk(narrow22)
+  assert.equal(menuPromptSame(narrow53, narrow22, 'codex', 53, 22), true, 'TS menuPromptSame must match 53-col and 22-col Codex approval screens')
+  assert.equal(menuPromptSame(narrow22, narrow53, 'codex', 22, 53), true, 'TS menuPromptSame must be symmetric for 22-col and 53-col Codex screens')
+  assert.equal(menuPromptSame(narrow53, narrow22, 'codex', 0, 22), false, 'TS menuPromptSame must fail closed when initCols is 0')
+  assert.equal(menuPromptSame(narrow53, narrow22, 'codex', 53, 0), false, 'TS menuPromptSame must fail closed when liveCols is 0')
+  const cx22 = codexAsk(narrow22, 22)
   assert.ok(cx22 && cx22.kind === 'run', 'codexAsk must parse 3-line wrapped header at 22 cols')
   assert.equal(cx22.question, 'Would you like to run the following command?')
+  // Also works when cols is omitted (display-only classification).
+  const cx22NoCols = codexAsk(narrow22)
+  assert.ok(cx22NoCols && cx22NoCols.kind === 'run', 'codexAsk without explicit cols must still parse 22-col wrapped header')
   const cxLong = codexAsk(veryLong40)
   assert.ok(cxLong && cxLong.kind === 'run' && cxLong.scrolled && cxLong.commandClipped, 'codexAsk must mark elided 40x40 very-long as scrolled + commandClipped')
   assert.equal(
@@ -238,11 +244,11 @@ for (const tc of cases) {
   const hdFixture = readFileSync(join(parityDir, 'codex-heredoc-blank-indent.txt'), 'utf8')
   const hdWrappedSame =
     "  Would you like to run the following\n  command?\n\n  Environment: local\n\n  $ cat <<'EOF'\n  alpha\n\n    beta\n  EOF\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to\n  cancel"
-  assert.equal(menuPromptSame(hdBlank, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish heredoc blank line')
-  assert.equal(menuPromptSame(hdIndent2, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 2-space heredoc indentation')
-  assert.equal(menuPromptSame(hdIndent1, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish 1-space heredoc indentation')
-  assert.equal(menuPromptSame(hdFixture, hdNoBlank, 'codex'), false, 'TS menuPromptSame must distinguish shared blank+indent fixture')
-  assert.equal(menuPromptSame(hdFixture, hdWrappedSame, 'codex'), true, 'TS menuPromptSame must match same blank+indent heredoc across wrap')
+  assert.equal(menuPromptSame(hdBlank, hdNoBlank, 'codex', 80, 80), false, 'TS menuPromptSame must distinguish heredoc blank line')
+  assert.equal(menuPromptSame(hdIndent2, hdNoBlank, 'codex', 80, 80), false, 'TS menuPromptSame must distinguish 2-space heredoc indentation')
+  assert.equal(menuPromptSame(hdIndent1, hdNoBlank, 'codex', 80, 80), false, 'TS menuPromptSame must distinguish 1-space heredoc indentation')
+  assert.equal(menuPromptSame(hdFixture, hdNoBlank, 'codex', 80, 80), false, 'TS menuPromptSame must distinguish shared blank+indent fixture')
+  assert.equal(menuPromptSame(hdFixture, hdWrappedSame, 'codex', 80, 40), true, 'TS menuPromptSame must match same blank+indent heredoc across wrap')
 
   // Finding 6: literal double spaces inside backtick prefix must be preserved in display and rawLabel.
   const dblSpaceScreen = readFileSync(join(parityDir, 'codex-backtick-double-space.txt'), 'utf8')
@@ -409,6 +415,144 @@ for (const tc of cases) {
     cxHeredoc && cxHeredoc.kind === 'run',
     `codexAsk must keep outer kind=run when heredoc body contains fake edits header, got ${JSON.stringify(cxHeredoc)}`,
   )
+
+  // Round-3 New Issue #4: standalone "Update available" inside a command approval
+  // body (Reason: Check requested. / Update available / $ printf OK) must NOT
+  // misclassify as kind='update' or isNonToolStartupMenu() === true.
+  const cmdWithUpdateLine = [
+    '  Would you like to run the following command?',
+    '',
+    '  Reason: Check requested.',
+    '  Update available',
+    '  $ printf OK',
+    '',
+    '› 1. Yes, proceed (y)',
+    '  2. No, and tell Codex what to do differently (esc)',
+    '',
+    '  Press enter to confirm or esc to go back',
+  ].join('\n')
+  const cxCmdWithUpdate = codexAsk(cmdWithUpdateLine)
+  assert.ok(
+    cxCmdWithUpdate && cxCmdWithUpdate.kind === 'run',
+    `codexAsk must classify command approval containing "Update available" as kind=run, got ${JSON.stringify(cxCmdWithUpdate)}`,
+  )
+  assert.equal(
+    isNonToolStartupMenu(cmdWithUpdateLine, 'codex'),
+    false,
+    'isNonToolStartupMenu must return false for command approval containing "Update available"',
+  )
+
+  // Real Devin wide (80) vs narrow (44) positive + negative check in TS parity.
+  const devinWide = readFileSync(join(parityDir, '../devin-screens/04-approve-exec.txt'), 'utf8')
+  const devinNarrow = readFileSync(join(parityDir, '../devin-screens/04b-approve-exec-narrow.txt'), 'utf8')
+  assert.equal(menuPromptSame(devinWide, devinNarrow, 'devin', 80, 44), true, 'TS menuPromptSame must match Devin wide (80) vs narrow (44)')
+  assert.equal(menuPromptSame(devinWide, devinNarrow, 'devin', 0, 0), false, 'TS menuPromptSame must fail closed for Devin when cols=0')
+
+  // Round-3: ALL 8 exact negative snapshot pairs from .brief/leftover-review2.txt
+  // MUST return false across 80-col, 22-col, and unknown (0-col) comparisons.
+  const revAgy = (body) =>
+    [...body, '', '› 1. Allow once', '  2. Deny', '', '1-2 to select · Esc to cancel'].join('\n')
+  const revCodex = (body) =>
+    [
+      ...body,
+      '',
+      '› 1. Yes, proceed (y)',
+      '  2. No, and tell Codex what to do differently (esc)',
+      '',
+      '  Press enter to confirm or esc to go back',
+    ].join('\n')
+  const revHeading = ['  Would you like to run the following command?', '']
+  const revDevin = (body) =>
+    [
+      ' ● Running command',
+      ...body,
+      '',
+      '❭ Allow  Write(~/projects/demo)',
+      '  Accept edits mode',
+      '  Bypass mode',
+      '  Deny',
+      '',
+      '↑↓ select · e edit · ↵ confirm · esc cancel',
+    ].join('\n')
+  const revOpenCode = (body) =>
+    [
+      '  ┃',
+      '  ┃  \x1b[33m△ Permission required\x1b[0m',
+      '  ┃',
+      ...body,
+      '  ┃',
+      '  ┃   \x1b[7mAllow once\x1b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm',
+      '  ┃                                                  ~/proj',
+    ].join('\n')
+  const revClaude = (body) =>
+    [
+      '──────────────────────────────────────────────',
+      ' Bash command',
+      '',
+      ...body,
+      '   Sample command',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. No',
+      '',
+      ' Esc to cancel · Tab to amend · ctrl+e to explain',
+    ].join('\n')
+
+  const review2ExactNegatives = [
+    [
+      'Agy 1',
+      'agy',
+      revAgy(['Allow execution?', "$ cat <<'EOF'", 'Would you li', 'ke to run the following command?', 'EOF']),
+      revAgy(['Allow execution?', "$ cat <<'EOF'", 'Would you like to run the following command?', 'EOF']),
+    ],
+    [
+      'Agy 2',
+      'agy',
+      revAgy(['run ALPHA', 'Would you like to', 'run the following', 'command?']),
+      revAgy(['run BRAVO', 'Would you like to', 'run the following', 'command?']),
+    ],
+    [
+      'Codex 1',
+      'codex',
+      revCodex(['  ALPHA', '  Update available', '  $ printf OK']),
+      revCodex(['  BRAVO', '  Update available', '  $ printf OK']),
+    ],
+    [
+      'Codex 2',
+      'codex',
+      revCodex([...revHeading, "  $ cat <<'EOF'", '  ────────', '  EOF']),
+      revCodex([...revHeading, "  $ cat <<'EOF'", '  ━━━━━━━━', '  EOF']),
+    ],
+    [
+      'Codex 3',
+      'codex',
+      revCodex([...revHeading, "  $ printf '%s' 'red", "  blue'"]),
+      revCodex([...revHeading, "  $ printf '%s' 'redblue'"]),
+    ],
+    ['Devin', 'devin', revDevin([" │ $ printf '%s' 'red", " └   blue'"]), revDevin([" └ $ printf '%s' 'redblue'"])],
+    [
+      'OpenCode',
+      'opencode',
+      revOpenCode(["  ┃  $ printf '%s' 'red", "  ┃  blue'"]),
+      revOpenCode(["  ┃  $ printf '%s' 'redblue'"]),
+    ],
+    ['Claude', 'claude', revClaude(["   printf '%s' 'red", "   blue'"]), revClaude(["   printf '%s' 'redblue'"])],
+  ]
+  for (const [label, agent, snapA, snapB] of review2ExactNegatives) {
+    for (const cols of [80, 22, 0]) {
+      assert.equal(
+        menuPromptSame(snapA, snapB, agent, cols, cols),
+        false,
+        `TS review2 exact negative [${label}] cols=${cols} (A vs B) must be false`,
+      )
+      assert.equal(
+        menuPromptSame(snapB, snapA, agent, cols, cols),
+        false,
+        `TS review2 exact negative [${label}] cols=${cols} (B vs A) must be false`,
+      )
+    }
+  }
 }
 
 // Verify multi-select opt1 navigates to Submit in exactly 4 down presses + enter.

@@ -290,7 +290,7 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if MenuPromptSameFor(tc.Agent, string(screenBytes), string(otherBytes)) {
+				if MenuPromptSameFor(tc.Agent, string(screenBytes), 80, string(otherBytes), 80) {
 					t.Fatalf("MenuPromptSameFor(%q, %s, %s) = true, want false", tc.Agent, tc.File, tc.PromptDiffersFrom)
 				}
 			}
@@ -1510,8 +1510,8 @@ func TestCodexWrappedPlanOptionDescriptions(t *testing.T) {
 func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
 	narrow := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-direct",
-		"ory/bin/tool --check",
+		"  /work/very-long-directory/sub-dir",
+		"ectory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-direct",
@@ -1522,7 +1522,7 @@ func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
 	}, "\n")
 	wide := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-directory/bin/tool --check",
+		"  /work/very-long-directory/sub-directory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-directory/bin/tool",
@@ -1535,9 +1535,10 @@ func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial ResolveMenuDigitTarget err = %v", err)
 	}
+	widenCtx := WithPromptCols(context.Background(), 35, func() int { return 80 })
 	sent := 0
 	if err := PressMenuDigitFor(
-		context.Background(),
+		widenCtx,
 		"agy",
 		narrow,
 		[]string{"2"},
@@ -1549,10 +1550,10 @@ func TestPressMenuDigitForAgyReflowOnPaneWiden(t *testing.T) {
 	}
 
 	// Reflow must still reject if the command subject changed to a different path.
-	wideDifferentCmd := strings.Replace(wide, "/work/long-directory/bin/tool --check", "/work/other-directory/bin/tool --check", 1)
+	wideDifferentCmd := strings.Replace(wide, "/work/very-long-directory/sub-directory/bin/tool --check", "/work/other-directory/sub-directory/bin/tool --check", 1)
 	sent = 0
 	if err := PressMenuDigitFor(
-		context.Background(),
+		widenCtx,
 		"agy",
 		narrow,
 		[]string{"2"},
@@ -1623,8 +1624,8 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 
 	narrow := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-direct",
-		"ory/bin/tool --check",
+		"  /work/very-long-directory/sub-dir",
+		"ectory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-direct",
@@ -1636,7 +1637,7 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 	wideWithOldOutput := strings.Join([]string{
 		"Built 14 targets in 2.3s.",
 		"Allow running this command?",
-		"  /work/long-directory/bin/tool --check",
+		"  /work/very-long-directory/sub-directory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-directory/bin/tool",
@@ -1649,9 +1650,10 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveMenuDigitTarget narrow err = %v", err)
 	}
+	widenCtx := WithPromptCols(context.Background(), 35, func() int { return 80 })
 	sent := 0
 	if err := PressMenuDigitFor(
-		context.Background(),
+		widenCtx,
 		"agy",
 		narrow,
 		[]string{"2"},
@@ -1664,7 +1666,7 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 
 	sent = 0
 	if err := PressMenuEnterFor(
-		context.Background(),
+		widenCtx,
 		"agy",
 		narrow,
 		"1. Allow once",
@@ -1692,7 +1694,7 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 
 	// Ruled agy prompt with extra old output above the rule also succeeds.
 	ruledNarrow := strings.Join([]string{
-		"────────────────────────────────────────",
+		"──────────────────────────",
 		" Run this command?",
 		"   /work/demo/scripts/run-",
 		"   checks.sh",
@@ -1715,9 +1717,10 @@ func TestAgyPaneWidenedWithExtraOldOutputAbovePrompt(t *testing.T) {
 		"",
 		"esc to cancel",
 	}, "\n")
+	ruledCtx := WithPromptCols(context.Background(), 26, func() int { return 60 })
 	sent = 0
 	if err := PressMenuEnterFor(
-		context.Background(),
+		ruledCtx,
 		"agy",
 		ruledNarrow,
 		"1. Yes, run command",
@@ -2113,8 +2116,9 @@ func TestAgyNarrowPathSoftWrapEnterAndDigitParity(t *testing.T) {
 	}
 	// After Down + pane widening, PressMenuEnterFor MUST succeed.
 	wideSelected2 := strings.Replace(strings.Replace(joined, "› 1. Allow once", "  1. Allow once", 1), "  2. Always allow", "› 2. Always allow", 1)
+	widenCtx := WithPromptCols(context.Background(), 35, func() int { return 80 })
 	sent := 0
-	if err := PressMenuEnterFor(context.Background(), "agy", narrow, target, true, func(context.Context) (string, error) { return wideSelected2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+	if err := PressMenuEnterFor(widenCtx, "agy", narrow, target, true, func(context.Context) (string, error) { return wideSelected2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
 		t.Fatalf("PressMenuEnterFor narrow->wide agy = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
 
@@ -2143,7 +2147,7 @@ func TestAgyNarrowPathSoftWrapEnterAndDigitParity(t *testing.T) {
 	}
 	wideLast2 := strings.Replace(strings.Replace(lastJoined, "› 1. Allow once", "  1. Allow once", 1), "  2. Always allow", "› 2. Always allow", 1)
 	sent = 0
-	if err := PressMenuEnterFor(context.Background(), "agy", lastWrapped, lastTarget, true, func(context.Context) (string, error) { return wideLast2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
+	if err := PressMenuEnterFor(widenCtx, "agy", lastWrapped, lastTarget, true, func(context.Context) (string, error) { return wideLast2, nil }, func(context.Context) error { sent++; return nil }); err != nil || sent != 1 {
 		t.Fatalf("PressMenuEnterFor(agy last-option wrap) = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
 
@@ -2491,7 +2495,7 @@ func TestStartupTrustMenusClaude21346AndCodex0177(t *testing.T) {
 	); err != nil || sent != 1 {
 		t.Fatalf("Claude 2.1.346 identical double-space path = (err=%v, sent=%d), want (nil, 1)", err, sent)
 	}
-	if MenuPromptSameFor("claude", claudeTwoSpace, claudeOneSpaceMoved) {
+	if MenuPromptSameFor("claude", claudeTwoSpace, 80, claudeOneSpaceMoved, 80) {
 		t.Fatal("MenuPromptSameFor must not collapse consecutive spaces in workspace path")
 	}
 

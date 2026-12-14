@@ -1143,8 +1143,8 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	hd := newFakeHerdr(t)
 	narrow := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-direct",
-		"ory/bin/tool --check",
+		"  /work/very-long-directory/sub-dir",
+		"ectory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-direct",
@@ -1155,7 +1155,7 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	}, "\n")
 	wide := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-directory/bin/tool --check",
+		"  /work/very-long-directory/sub-directory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-directory/bin/tool",
@@ -1167,6 +1167,9 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
 	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
 	base, id := herdrReplyEnv(t, h, admin, hd)
+	if sess, err := h.terms.GetAny(id); err == nil {
+		_ = sess.Resize(35, 40)
+	}
 	// Mark pane as agy so herdr runs agy screen parsing.
 	h.srv.herdrSocks.setServer(id, "k-agy-reflow", 1, func() (*herdr.Snapshot, time.Time) {
 		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
@@ -1178,6 +1181,9 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	hd.onRead = func(string) string {
 		if reads.Add(1) == 1 {
 			return narrow
+		}
+		if sess, err := h.terms.GetAny(id); err == nil {
+			_ = sess.Resize(80, 40)
 		}
 		return wide
 	}
@@ -1200,8 +1206,8 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 	// and Enter replies MUST still succeed.
 	narrow := strings.Join([]string{
 		"Allow running this command?",
-		"  /work/long-direct",
-		"ory/bin/tool --check",
+		"  /work/very-long-directory/sub-dir",
+		"ectory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-direct",
@@ -1213,7 +1219,7 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 	wideWithOld := strings.Join([]string{
 		"Built 14 targets in 2.3s.",
 		"Allow running this command?",
-		"  /work/long-directory/bin/tool --check",
+		"  /work/very-long-directory/sub-directory/bin/tool --check",
 		"",
 		"› 1. Allow once",
 		"  2. Always allow /work/long-directory/bin/tool",
@@ -1238,6 +1244,9 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 			hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
 			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "blocked"}}
 			base, id := herdrReplyEnv(t, h, admin, hd)
+			if sess, err := h.terms.GetAny(id); err == nil {
+				_ = sess.Resize(35, 40)
+			}
 			h.srv.herdrSocks.setServer(id, "k-agy-oldout-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
 				return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
 			}, nil)
@@ -1248,6 +1257,9 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 			hd.onRead = func(string) string {
 				if reads.Add(1) == 1 {
 					return narrow
+				}
+				if sess, err := h.terms.GetAny(id); err == nil {
+					_ = sess.Resize(80, 40)
 				}
 				return wideWithOld
 			}

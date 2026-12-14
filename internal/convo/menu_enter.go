@@ -116,14 +116,47 @@ type MenuOption struct {
 	Truncated    bool // true when the option text was cut off by a short terminal pane
 }
 
+type menuSubjectLine struct {
+	Text          string
+	RawWidth      int
+	HasInnerSpace bool
+}
+
 // ParsedMenu holds the parsed options and cursor index of an on-screen menu.
 type ParsedMenu struct {
-	Kind     string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
-	Options  []MenuOption
-	Selected int
-	MenuTop  int    // starting line index of the menu block (-1 for non-line menus)
-	Subject  string // normalized multi-line prompt subject above the menu (or Devin approval body)
-	Scrolled bool   // true when options are a scrolled/partial slice or have a numbering gap
+	Kind         string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
+	Options      []MenuOption
+	Selected     int
+	MenuTop      int    // starting line index of the menu block (-1 for non-line menus)
+	Subject      string // normalized multi-line prompt subject above the menu (or Devin approval body)
+	Scrolled     bool   // true when options are a scrolled/partial slice or have a numbering gap
+	effCols      int
+	subjectLines []menuSubjectLine
+}
+
+type promptColsKey struct{}
+
+type promptColsCfg struct {
+	initCols int
+	liveCols func() int
+}
+
+// WithPromptCols attaches the initial screen's pane width and a callback to
+// read the live screen's pane width to ctx for PressMenuEnterFor /
+// PressMenuDigitFor. When absent or <= 0, prompt comparison treats every
+// newline as a real newline (strict exact match).
+func WithPromptCols(ctx context.Context, initCols int, liveCols func() int) context.Context {
+	return context.WithValue(ctx, promptColsKey{}, promptColsCfg{initCols: initCols, liveCols: liveCols})
+}
+
+func promptColsFromContext(ctx context.Context) (int, func() int) {
+	if ctx == nil {
+		return 0, nil
+	}
+	if cfg, ok := ctx.Value(promptColsKey{}).(promptColsCfg); ok {
+		return cfg.initCols, cfg.liveCols
+	}
+	return 0, nil
 }
 
 // cleanMenuScreen strips NUL, CR, and ANSI SGR escape sequences.
@@ -635,30 +668,51 @@ func codexMenuLines(lines []string) (out []string, hasFooter bool, hasScrollBelo
 	return lines[:end], tail != "", hasScrollBelow, true
 }
 
-func devinApprovalSubject(ap *DevinApproval) string {
+func devinApprovalSubjectLines(ap *DevinApproval, plainLines []string) (string, []menuSubjectLine) {
 	if ap == nil {
-		return ""
+		return "", nil
+	}
+	rawWidthOf := func(trimmed string) int {
+		for _, rl := range plainLines {
+			rt := strings.TrimRight(rl, " \t")
+			if strings.Contains(rt, trimmed) {
+				return MenuDisplayWidth(rt)
+			}
+		}
+		return MenuDisplayWidth(trimmed)
 	}
 	var parts []string
+	var sLines []menuSubjectLine
+	add := func(t string) {
+		if t == "" {
+			return
+		}
+		parts = append(parts, t)
+		sLines = append(sLines, menuSubjectLine{
+			Text:          t,
+			RawWidth:      rawWidthOf(t),
+			HasInnerSpace: strings.ContainsRune(strings.TrimSpace(t), ' '),
+		})
+	}
 	if k := strings.TrimSpace(ap.Kind); k != "" {
-		parts = append(parts, k)
+		add(k)
 	}
 	if title := strings.TrimSpace(ap.Title); title != "" {
-		parts = append(parts, title)
+		add(title)
 	}
 	if body := strings.TrimSpace(ap.Body); body != "" {
 		for _, l := range strings.Split(body, "\n") {
 			if t := strings.TrimSpace(l); t != "" {
-				parts = append(parts, t)
+				add(t)
 			}
 		}
 	}
 	for _, l := range ap.Lines {
 		if t := strings.TrimSpace(l); t != "" {
-			parts = append(parts, t)
+			add(t)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), sLines
 }
 
 var (
@@ -697,8 +751,162 @@ var (
 		`|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)` +
 		`|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b` +
 		`)`)
-	codexBodyFieldRe = regexp.MustCompile(`^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)`)
+	codexBodyFieldRe    = regexp.MustCompile(`^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)`)
+	codexCmdOnlyFieldRe = regexp.MustCompile(`^(?:\$ |(?:Environment|Permission rule):)`)
+	codexToolOptRe      = regexp.MustCompile(`(?i)^(?:yes,\s*proceed\b|no,\s*and\s+tell\s+codex\b)`)
+	codexUpdateOptRe    = regexp.MustCompile(`(?i)^(?:update\s+now\b|skip(?:\s+until\b|$))`)
+	codexTrustOptRe     = regexp.MustCompile(`(?i)\btrust\b`)
+	codexWouldHeaderRe  = regexp.MustCompile(`(?i)^would\s+you\s+like\s+to\b`)
+	codexQuestHeaderRe  = regexp.MustCompile(`(?i)^questions?\s+\d+/\d+\b`)
+	codexFolderHeaderRe = regexp.MustCompile(`(?i)^folder\s+access:?$`)
+	codexUpdateHeaderRe = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update\s+available\b`)
 )
+
+// screenEffectiveCols returns the effective wrap column width for soft-wrap
+// checks on a screen captured at pane width cols.
+//
+// HARD SAFETY RULE (kept in strict parity with web/src/terminal/menu.ts):
+//   - If cols <= 0 (pane width unknown), returns 0 so NO newline is treated as
+//     a soft wrap (strict exact newline comparison).
+//   - Takes max(cols, widest line on screen) because a terminal of width W can
+//     never emit a line wider than W; this only tightens the wrap threshold.
+//   - For Codex approval boxes (which indent with a 2-column right inset),
+//     effective wrap width is max(cols, maxLineW) - 2 when > 4.
+func screenEffectiveCols(lines []string, cols int, codex bool) int {
+	if cols <= 0 {
+		return 0
+	}
+	w := cols
+	for _, l := range lines {
+		if lw := MenuDisplayWidth(strings.TrimRight(l, " \t")); lw > w {
+			w = lw
+		}
+	}
+	if codex && w > 4 {
+		return w - 2
+	}
+	return w
+}
+
+func firstTokenDisplayWidth(s string) int {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return 0
+	}
+	end := strings.IndexAny(s, " \t")
+	if end < 0 {
+		return MenuDisplayWidth(s)
+	}
+	return MenuDisplayWidth(s[:end])
+}
+
+func firstRuneDisplayWidth(s string) int {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return 0
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return MenuDisplayWidth(string(r))
+}
+
+func firstSubTokenDisplayWidth(s string) int {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return 0
+	}
+	i := 0
+	for idx, r := range s {
+		if r == ' ' || r == '\t' {
+			break
+		}
+		if idx > 0 && (r == '/' || r == '-') {
+			break
+		}
+		i = idx + utf8.RuneLen(r)
+	}
+	if i == 0 {
+		return firstRuneDisplayWidth(s)
+	}
+	return MenuDisplayWidth(s[:i])
+}
+
+func endsWithCJKOrWide(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return isCJKOrFullWidth(r) || isFullWidthPunct(r)
+}
+
+func startsWithCJKOrWide(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return isCJKOrFullWidth(r) || isFullWidthPunct(r)
+}
+
+func endsWithWrapPunct(s string) bool {
+	if s == "" {
+		return false
+	}
+	last := s[len(s)-1]
+	return last == '-' || last == '/'
+}
+
+func startsWithPathPunct(s string) bool {
+	if s == "" {
+		return false
+	}
+	return s[0] == '.' || s[0] == '/'
+}
+
+// codexHeaderValidForCard checks whether a Codex header candidate is
+// structurally compatible with the body lines below it and the menu's options.
+// This prevents body lines like "Update available" inside a command approval
+// (which has "$ ..." below and "Yes, proceed (y)" options) from ever anchoring
+// or misclassifying the prompt.
+func codexHeaderValidForCard(headerText string, bodyAfter []string, optLabels []string) bool {
+	if codexWouldHeaderRe.MatchString(headerText) {
+		return true
+	}
+	hasToolBody := false
+	hasCmdBody := false
+	for _, l := range bodyAfter {
+		clean := strings.TrimSpace(stripBoxBorders(l))
+		if codexBodyFieldRe.MatchString(clean) {
+			hasToolBody = true
+		}
+		if codexCmdOnlyFieldRe.MatchString(clean) {
+			hasCmdBody = true
+		}
+	}
+	hasToolOpts := false
+	hasUpdateOpts := false
+	hasTrustOpts := false
+	for _, o := range optLabels {
+		t := strings.TrimSpace(o)
+		if codexToolOptRe.MatchString(t) {
+			hasToolOpts = true
+		}
+		if codexUpdateOptRe.MatchString(t) {
+			hasUpdateOpts = true
+		}
+		if codexTrustOptRe.MatchString(t) {
+			hasTrustOpts = true
+		}
+	}
+	if codexQuestHeaderRe.MatchString(headerText) {
+		return !hasCmdBody && !hasToolOpts
+	}
+	if codexFolderHeaderRe.MatchString(headerText) {
+		return !hasToolBody && !hasToolOpts && (len(optLabels) == 0 || hasTrustOpts)
+	}
+	if codexUpdateHeaderRe.MatchString(headerText) {
+		return !hasToolBody && !hasToolOpts && (len(optLabels) == 0 || hasUpdateOpts)
+	}
+	return !hasToolBody && !hasToolOpts
+}
 
 func isMenuTurnBoundary(l string) bool {
 	if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "⎿ ") {
@@ -717,21 +925,12 @@ func isCodexTurnBoundary(l string) bool {
 	return isMenuTurnBoundary(l)
 }
 
-// menuPromptSubjectSlice isolates the prompt box / header / command block
-// directly above the menu options (lines[:top]), excluding older terminal
-// scrollback above the prompt's border, rule, turn boundary, or top header so
-// pane widening that reveals earlier output in a fixed-line capture does not
-// look like a changed prompt.
-func menuPromptSubjectSlice(lines []string, top int) []string {
-	return menuPromptSubjectSliceFor(lines, top, false)
-}
-
-// matchWrappedHeader checks whether 1..maxLines consecutive non-blank,
-// non-boundary lines starting at lines[start] (below end) join into a prompt
-// header matching re. In Codex mode, accumulation also stops at Codex body
-// field cues ("$ ", "Environment:", "Reason:", ...) so a header cannot swallow
-// body lines.
-func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex bool) bool {
+// matchWrappedCodexHeader checks whether 1..maxLines consecutive non-blank,
+// non-boundary lines starting at lines[start] (below end) join into a Codex
+// header matching re. Every multi-line join (k > start) MUST pass the
+// column-width soft-wrap check: rawWidth(lines[k-1]) + 1 + firstWord(lines[k]) > effCols.
+// When effCols <= 0 (pane width unknown), ONLY single-line headers match.
+func matchWrappedCodexHeader(lines []string, start, end int, re *regexp.Regexp, effCols int) (string, int, bool) {
 	const maxLines = 6
 	var acc string
 	used := 0
@@ -742,14 +941,14 @@ func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex
 			break
 		}
 		if k > start {
+			if effCols <= 0 {
+				break
+			}
 			indented := MenuLineLeadIndent(l) >= 2
 			if !indented && IsSolidRuleLine(l) {
 				break
 			}
-			if codex && isCodexTurnBoundary(l) {
-				break
-			}
-			if !codex && isMenuTurnBoundary(l) {
+			if isCodexTurnBoundary(l) {
 				break
 			}
 		}
@@ -757,8 +956,15 @@ func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex
 		if clean == "" {
 			break
 		}
-		if k > start && codex && codexBodyFieldRe.MatchString(clean) {
+		if k > start && codexBodyFieldRe.MatchString(clean) {
 			break
+		}
+		if k > start {
+			prevRawW := MenuDisplayWidth(strings.TrimRight(lines[k-1], " \t"))
+			nextFirstW := firstTokenDisplayWidth(clean)
+			if prevRawW+1+nextFirstW <= effCols {
+				break
+			}
 		}
 		if used == 0 {
 			acc = clean
@@ -767,10 +973,10 @@ func matchWrappedHeader(lines []string, start, end int, re *regexp.Regexp, codex
 		}
 		used++
 		if re.MatchString(acc) {
-			return true
+			return acc, k + 1, true
 		}
 	}
-	return false
+	return "", start, false
 }
 
 // MenuLineLeadIndent computes the leading whitespace width of a line after
@@ -805,9 +1011,9 @@ func MenuLineLeadIndent(l string) int {
 // (top-most) candidate so pseudo-headers inside a command/approval body can
 // never discard differing content above them. If body cues appear above the
 // top-most candidate, we keep the full turn block lines[turnBound:top].
-func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
+func menuPromptSubjectSliceRange(lines []string, top int, codex bool, effCols int, optLabels []string) (int, int) {
 	if top <= 0 || len(lines) == 0 {
-		return nil
+		return 0, 0
 	}
 	if top > len(lines) {
 		top = len(lines)
@@ -822,9 +1028,9 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 		}
 		// Anchor Codex subjects strictly on Codex's known top-level headers,
 		// scanning up to the turn boundary and ALWAYS picking the EARLIEST
-		// (top-most) candidate so text inside a command body can never drop
-		// earlier content (scrollback pseudo-headers can only fail safe by
-		// widening the subject and causing a mismatch).
+		// (top-most) structurally valid candidate so text inside a command body
+		// can never drop earlier content. Multi-line header joining requires
+		// effCols > 0 and every line break to exceed effCols (Rule 3).
 		turnBound := 0
 		topHeader := -1
 		seenContent := false
@@ -850,14 +1056,16 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 				continue
 			}
 			seenContent = true
-			if matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, true) {
+			if _, _, ok := matchWrappedCodexHeader(lines, i, top, menuCodexPlanHeaderRe, effCols); ok {
 				// Codex plan cards render the proposed plan body ABOVE
 				// "Implement this plan?" — keep the full prefix so any change to
 				// the plan body is detected before confirming.
-				return lines[:top]
+				return 0, top
 			}
-			if matchWrappedHeader(lines, i, top, codexKnownHeaderRe, true) {
-				topHeader = i
+			if matched, afterIdx, ok := matchWrappedCodexHeader(lines, i, top, codexKnownHeaderRe, effCols); ok {
+				if codexHeaderValidForCard(matched, lines[afterIdx:top], optLabels) {
+					topHeader = i
+				}
 			}
 		}
 		if topHeader >= 0 {
@@ -867,13 +1075,17 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			// visible turn block.
 			for j := turnBound; j < topHeader; j++ {
 				if codexBodyFieldRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[j]))) {
-					return lines[turnBound:top]
+					return turnBound, top
 				}
 			}
-			return lines[topHeader:top]
+			return topHeader, top
 		}
-		return lines[turnBound:top]
+		return turnBound, top
 	}
+	// Non-Codex agents (Antigravity, OpenCode, Claude, Devin): strictly single-line
+	// header matching (restoring main's safety guarantee against wrapped body lines
+	// posing as headers) while keeping MenuLineLeadIndent <= 1 and picking the
+	// EARLIEST candidate after turnBound.
 	turnBound := 0
 	topHeader := -1
 	boxDepth := 0
@@ -922,27 +1134,23 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			break
 		}
 		leadIndent := MenuLineLeadIndent(l)
-		if leadIndent <= 1 && matchWrappedHeader(lines, i, top, menuCodexPlanHeaderRe, false) {
-			// Codex plan cards render the proposed plan body ABOVE
-			// "Implement this plan?" — keep the full prefix so any change to
-			// the plan body is detected before confirming.
-			return lines[:top]
+		if leadIndent <= 1 && menuCodexPlanHeaderRe.MatchString(clean) {
+			return 0, top
 		}
-		if leadIndent <= 1 && matchWrappedHeader(lines, i, top, menuPromptHeaderRe, false) {
-			// Never break on the first (bottom-most) header candidate: keep
-			// scanning up to turnBound so the EARLIEST candidate always wins.
+		if leadIndent <= 1 && menuPromptHeaderRe.MatchString(clean) {
+			// Keep scanning up to turnBound so the EARLIEST candidate always wins.
 			topHeader = i
 		}
 	}
 	if topHeader >= 0 {
 		for j := turnBound; j < topHeader; j++ {
 			if codexBodyFieldRe.MatchString(strings.TrimSpace(stripBoxBorders(lines[j]))) {
-				return lines[turnBound:top]
+				return turnBound, top
 			}
 		}
-		return lines[topHeader:top]
+		return topHeader, top
 	}
-	return lines[turnBound:top]
+	return turnBound, top
 }
 
 func leadingSpaceCount(s string) int {
@@ -961,46 +1169,104 @@ func stripUpToSpaces(s string, n int) string {
 	return s[i:]
 }
 
-func menuSubjectFromLines(lines []string) string {
+func isSubjectEdgeChrome(l string) bool {
+	trimmed := strings.TrimSpace(l)
+	return trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed)
+}
+
+func isSubjectInteriorFrameChrome(l, origLine string, fullWidth int) bool {
+	trimmed := strings.TrimSpace(l)
+	if menuSpinnerLineRe.MatchString(trimmed) {
+		return true
+	}
+	if IsBoxTopLine(l) || IsBoxBotLine(l) {
+		return true
+	}
+	if strings.Trim(l, " \t│┃|") == "" {
+		return true
+	}
+	if fullWidth > 0 && MenuLineLeadIndent(l) == 0 && IsRuleLine(l) &&
+		MenuDisplayWidth(strings.TrimRight(origLine, " \t")) >= fullWidth {
+		return true
+	}
+	return false
+}
+
+// menuSubjectFromLinesWithOrig builds the canonical prompt subject text and
+// per-line raw display widths for width-gated soft-wrap comparison.
+//
+// HARD SAFETY RULE (Rule 4): Decorative/border lines are stripped ONLY at the
+// outer edges (above the header or directly above options), or when they are
+// explicit box top/bottom frames, empty vertical box spacers, or unindented
+// full-width rules OUTSIDE a "$ ..." command body. Decorative characters
+// appearing inside command bodies (e.g. heredoc "────────" vs "━━━━━━━━") or
+// interior body lines are preserved verbatim and participate in comparison.
+func menuSubjectFromLinesWithOrig(lines, origLines []string, fullWidth int) (string, []menuSubjectLine) {
 	if len(lines) == 0 {
-		return ""
+		return "", nil
 	}
 	joined := strings.Join(lines, "\n")
 	if masked, _, _, ok := MaskSteadyCountdown([]byte(joined)); ok {
 		joined = string(masked)
 	}
 	rawLines := strings.Split(joined, "\n")
-	out := make([]string, 0, len(rawLines))
+	if len(origLines) != len(rawLines) {
+		origLines = rawLines
+	}
+	lo := 0
+	for lo < len(rawLines) && isSubjectEdgeChrome(rawLines[lo]) {
+		lo++
+	}
+	hi := len(rawLines)
+	for hi > lo && isSubjectEdgeChrome(rawLines[hi-1]) {
+		hi--
+	}
+	if lo >= hi {
+		return "", nil
+	}
+	out := make([]string, 0, hi-lo)
+	sLines := make([]menuSubjectLine, 0, hi-lo)
 	inCmdBody := false
 	cmdMargin := 0
 	pendingBlanks := 0
-	for _, l := range rawLines {
+	emit := func(text string, origLine string) {
+		out = append(out, text)
+		rw := 0
+		if origLine != "" {
+			rw = MenuDisplayWidth(strings.TrimRight(origLine, " \t"))
+		}
+		sLines = append(sLines, menuSubjectLine{
+			Text:          text,
+			RawWidth:      rw,
+			HasInnerSpace: strings.ContainsAny(strings.TrimSpace(text), " \t"),
+		})
+	}
+	for i := lo; i < hi; i++ {
+		l := rawLines[i]
+		orig := origLines[i]
 		trimmed := strings.TrimSpace(l)
 		if inCmdBody {
 			if codexElideLineRe.MatchString(trimmed) {
 				inCmdBody = false
 				pendingBlanks = 0
-				out = append(out, trimmed)
+				emit(trimmed, orig)
 				continue
 			}
 			if trimmed == "" {
 				pendingBlanks++
 				continue
 			}
-			if IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
-				continue
-			}
 			for pendingBlanks > 0 {
-				out = append(out, "")
+				emit("", "")
 				pendingBlanks--
 			}
 			clean := stripBoxBorders(l)
 			clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
 			clean = strings.TrimRight(stripUpToSpaces(clean, cmdMargin), " \t")
-			out = append(out, clean)
+			emit(clean, orig)
 			continue
 		}
-		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+		if trimmed == "" || isSubjectInteriorFrameChrome(l, orig, fullWidth) {
 			continue
 		}
 		clean := stripBoxBorders(l)
@@ -1010,27 +1276,36 @@ func menuSubjectFromLines(lines []string) string {
 				inCmdBody = true
 				cmdMargin = leadingSpaceCount(clean)
 				pendingBlanks = 0
-				out = append(out, strings.TrimRight(stripUpToSpaces(clean, cmdMargin), " \t"))
+				emit(strings.TrimRight(stripUpToSpaces(clean, cmdMargin), " \t"), orig)
 			} else {
-				out = append(out, t)
+				emit(t, orig)
 			}
 		}
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(out, "\n"), sLines
 }
 
 // ParseChoiceMenu parses an approval or choice menu at the bottom of screen
 // across Devin, Claude Code, Codex, and Antigravity CLI.
 func ParseChoiceMenu(screen string) (*ParsedMenu, bool) {
-	return ParseChoiceMenuFor("", screen)
+	return ParseChoiceMenuForWithCols("", screen, 0)
 }
 
 // ParseChoiceMenuFor parses an approval or choice menu using agent-specific
-// wrapping and footer rules matching web/src/terminal/menu.ts.
+// wrapping and footer rules matching web/src/terminal/menu.ts (with unknown
+// pane width cols = 0 so prompt comparison treats every newline strictly).
 func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
+	return ParseChoiceMenuForWithCols(agent, screen, 0)
+}
+
+// ParseChoiceMenuForWithCols parses an approval or choice menu using
+// agent-specific rules and the pane column width cols at capture time.
+// When cols <= 0, no newline is treated as a possible soft wrap.
+func ParseChoiceMenuForWithCols(agent, screen string, cols int) (*ParsedMenu, bool) {
 	rawNorm := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
 	plain := cleanMenuScreen(screen)
 	ag := strings.ToLower(strings.TrimSpace(agent))
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	parseDevin := func() (*ParsedMenu, bool) {
 		dv := ParseDevinScreen(plain)
 		if dv.State != DevinStateApproval || dv.Approval == nil ||
@@ -1045,57 +1320,65 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 				Selected: i == dv.Approval.Selected,
 			}
 		}
+		effCols := screenEffectiveCols(plainLines, cols, false)
+		subj, subjLines := devinApprovalSubjectLines(dv.Approval, plainLines)
 		return &ParsedMenu{
-			Kind:     "devin",
-			Options:  opts,
-			Selected: dv.Approval.Selected,
-			MenuTop:  -1,
-			Subject:  devinApprovalSubject(dv.Approval),
+			Kind:         "devin",
+			Options:      opts,
+			Selected:     dv.Approval.Selected,
+			MenuTop:      -1,
+			Subject:      subj,
+			effCols:      effCols,
+			subjectLines: subjLines,
 		}, true
 	}
 	if ag == "devin" {
 		return parseDevin()
 	}
 
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	lines := plainLines
 	if ag == "codex" {
 		cxLines, hasCodexFooter, hasScrollBelow, ok := codexMenuLines(lines)
 		if !ok {
 			return nil, false
 		}
-		return parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, hasScrollBelow, true)
+		return parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, hasScrollBelow, true, cols)
 	}
-	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true); ok {
+	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, cols); ok {
 		return m, true
 	}
-	if m, ok := parseCursorChoiceMenu(lines); ok {
+	if m, ok := parseCursorChoiceMenu(lines, cols); ok {
 		return m, true
 	}
 	if ag == "opencode" {
-		return parseOpenCodeHorizontalMenu(rawNorm, plain)
+		return parseOpenCodeHorizontalMenu(rawNorm, plain, cols)
 	}
 	if ag == "" {
 		if cxLines, hasCodexFooter, hasScrollBelow, ok := codexMenuLines(lines); ok {
-			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, hasScrollBelow, true); ok {
+			if m, ok := parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, hasScrollBelow, true, cols); ok {
 				return m, true
 			}
 		}
 		if m, ok := parseDevin(); ok {
 			return m, true
 		}
-		return parseOpenCodeHorizontalMenu(rawNorm, plain)
+		return parseOpenCodeHorizontalMenu(rawNorm, plain, cols)
 	}
 	return nil, false
 }
 
 // parseChoiceMenuForDigit parses a menu for single-digit replies. It delegates
-// to ParseChoiceMenuFor (which already supports scrolled/gapped menus guarded
-// by genuine menu features) while refusing unnumbered Devin menus.
+// to ParseChoiceMenuForWithCols (which already supports scrolled/gapped menus
+// guarded by genuine menu features) while refusing unnumbered Devin menus.
 func parseChoiceMenuForDigit(agent, screen string) (*ParsedMenu, bool) {
+	return parseChoiceMenuForDigitWithCols(agent, screen, 0)
+}
+
+func parseChoiceMenuForDigitWithCols(agent, screen string, cols int) (*ParsedMenu, bool) {
 	if strings.EqualFold(strings.TrimSpace(agent), "devin") {
 		return nil, false
 	}
-	return ParseChoiceMenuFor(agent, screen)
+	return ParseChoiceMenuForWithCols(agent, screen, cols)
 }
 
 func menuLead(l string) int {
@@ -1452,14 +1735,14 @@ func isCompleteMenuFooter(s string) bool {
 	return hasEscOrEnter
 }
 
-func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice bool) (*ParsedMenu, bool) {
+func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice bool, cols int) (*ParsedMenu, bool) {
 	if !codex {
 		start := len(lines) - 10
 		if start < 0 {
 			start = 0
 		}
 		if menuHasCueInTail(lines, start, len(lines), menuDescribesRe) {
-			if q, ok := parseNumberedChoiceMenu(lines, true, false, false, false, allowScrolledSlice); ok {
+			if q, ok := parseNumberedChoiceMenu(lines, true, false, false, false, allowScrolledSlice, cols); ok {
 				for _, o := range q.Options {
 					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
 						return q, true
@@ -1468,10 +1751,10 @@ func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexSc
 			}
 		}
 	}
-	return parseNumberedChoiceMenu(lines, false, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice)
+	return parseNumberedChoiceMenu(lines, false, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice, cols)
 }
 
-func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice bool) (*ParsedMenu, bool) {
+func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice bool, cols int) (*ParsedMenu, bool) {
 	var previewOnly []bool
 	beside := false
 	if !codex {
@@ -1900,14 +2183,22 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	if hasChatGap && !hasScrollCue && !hasFooterCue {
 		return nil, false
 	}
+	effCols := screenEffectiveCols(lines, cols, codex)
+	fullWidth := screenEffectiveCols(lines, cols, false)
 	subj := ""
+	var subjLines []menuSubjectLine
 	if top > 0 {
-		subj = menuSubjectFromLines(menuPromptSubjectSliceFor(lines, top, codex))
+		optLabels := make([]string, len(opts))
+		for i, o := range opts {
+			optLabels[i] = o.Label
+		}
+		sStart, sEnd := menuPromptSubjectSliceRange(lines, top, codex, effCols, optLabels)
+		subj, subjLines = menuSubjectFromLinesWithOrig(lines[sStart:sEnd], lines[sStart:sEnd], fullWidth)
 	}
-	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue}, true
+	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue, effCols: effCols, subjectLines: subjLines}, true
 }
 
-func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
+func parseCursorChoiceMenu(lines []string, cols int) (*ParsedMenu, bool) {
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
@@ -1977,11 +2268,18 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 	if selIdx < 0 {
 		return nil, false
 	}
+	effCols := screenEffectiveCols(lines, cols, false)
 	subj := ""
+	var subjLines []menuSubjectLine
 	if top > 0 {
-		subj = menuSubjectFromLines(menuPromptSubjectSlice(lines, top))
+		optLabels := make([]string, len(opts))
+		for i, o := range opts {
+			optLabels[i] = o.Label
+		}
+		sStart, sEnd := menuPromptSubjectSliceRange(lines, top, false, effCols, optLabels)
+		subj, subjLines = menuSubjectFromLinesWithOrig(lines[sStart:sEnd], lines[sStart:sEnd], effCols)
 	}
-	return &ParsedMenu{Kind: "cursor", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj}, true
+	return &ParsedMenu{Kind: "cursor", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, effCols: effCols, subjectLines: subjLines}, true
 }
 
 var (
@@ -2203,7 +2501,7 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 
 // parseOpenCodeHorizontalMenu parses OpenCode 2.2.6+'s horizontal permission
 // action bar (e.g. "Allow once   Always allow   Reject   ctrl+f fullscreen  ⇆ select  enter confirm").
-func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bool) {
+func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string, cols int) (*ParsedMenu, bool) {
 	rawLines := strings.Split(strings.TrimRight(rawScreen, "\n"), "\n")
 	plainLines := strings.Split(strings.TrimRight(plainScreen, "\n"), "\n")
 	if len(plainLines) == 0 {
@@ -2355,20 +2653,29 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 				Selected: i == selIdx,
 			}
 		}
+		effCols := screenEffectiveCols(plainLines, cols, false)
 		subj := ""
+		var subjLines []menuSubjectLine
 		if rowIdx > 0 {
 			strippedAbove := make([]string, rowIdx)
 			for i := 0; i < rowIdx; i++ {
 				strippedAbove[i] = ocLeftBarStripRe.ReplaceAllString(plainLines[i], "")
 			}
-			subj = menuSubjectFromLines(menuPromptSubjectSlice(strippedAbove, rowIdx))
+			optLabels := make([]string, len(opts))
+			for i, o := range opts {
+				optLabels[i] = o.Label
+			}
+			sStart, sEnd := menuPromptSubjectSliceRange(strippedAbove, rowIdx, false, effCols, optLabels)
+			subj, subjLines = menuSubjectFromLinesWithOrig(strippedAbove[sStart:sEnd], plainLines[sStart:sEnd], effCols)
 		}
 		return &ParsedMenu{
-			Kind:     "opencode_horizontal",
-			Options:  opts,
-			Selected: selIdx,
-			MenuTop:  rowIdx,
-			Subject:  subj,
+			Kind:         "opencode_horizontal",
+			Options:      opts,
+			Selected:     selIdx,
+			MenuTop:      rowIdx,
+			Subject:      subj,
+			effCols:      effCols,
+			subjectLines: subjLines,
 		}, true
 	}
 	return nil, false
@@ -2790,11 +3097,127 @@ func sameWrappedPrefix(prefix, full string) bool {
 	return false
 }
 
-// MenuPromptSameFor reports whether initialScreen and liveScreen still show
-// the same prompt subject (and Claude semantic ContentHash when applicable).
-func MenuPromptSameFor(agent, initialScreen, liveScreen string) bool {
-	initMenu, ok1 := ParseChoiceMenuFor(agent, initialScreen)
-	liveMenu, ok2 := ParseChoiceMenuFor(agent, liveScreen)
+// buildSubjectWrapFlags flattens lines into a '\n'-joined string and records,
+// for each newline byte offset, whether that newline could be:
+//   - wordWrap ('\n' <-> ' '): rawWidth(prev) + 1 + firstTokenWidth(next) > effCols
+//   - hardWrap ('\n' <-> ""):  forced mid-token / CJK / path-punct break exceeding effCols
+//
+// HARD SAFETY RULE (kept in strict parity with web/src/terminal/menu.ts):
+// When effCols <= 0 (pane width unknown), NO newline is marked soft-wrappable;
+// every newline is treated as a literal newline.
+func buildSubjectWrapFlags(lines []menuSubjectLine, effCols int) (string, map[int]bool, map[int]bool) {
+	if len(lines) == 0 {
+		return "", nil, nil
+	}
+	var sb strings.Builder
+	var wordWrap, hardWrap map[int]bool
+	if effCols > 0 && len(lines) > 1 {
+		wordWrap = make(map[int]bool, len(lines)-1)
+		hardWrap = make(map[int]bool, len(lines)-1)
+	}
+	for i, l := range lines {
+		if i > 0 {
+			nlIdx := sb.Len()
+			sb.WriteByte('\n')
+			if effCols > 0 {
+				prev := lines[i-1]
+				if prev.Text != "" && l.Text != "" && l.Text[0] != ' ' && l.Text[0] != '\t' {
+					if prev.RawWidth+1+firstTokenDisplayWidth(l.Text) > effCols {
+						wordWrap[nlIdx] = true
+					}
+					firstRuneW := firstRuneDisplayWidth(l.Text)
+					if (!prev.HasInnerSpace && prev.RawWidth+firstRuneW > effCols) ||
+						((endsWithCJKOrWide(prev.Text) || startsWithCJKOrWide(l.Text)) && prev.RawWidth+firstRuneW > effCols) ||
+						((endsWithWrapPunct(prev.Text) || startsWithPathPunct(l.Text)) && prev.RawWidth+firstSubTokenDisplayWidth(l.Text) > effCols) {
+						hardWrap[nlIdx] = true
+					}
+				}
+			}
+		}
+		sb.WriteString(l.Text)
+	}
+	return sb.String(), wordWrap, hardWrap
+}
+
+// sameWrappedSubject compares two prompt subjects using each screen's own
+// effective pane width (effColsA, effColsB). A newline on either side may be
+// matched against ' ' or "" ONLY if that specific newline satisfies the
+// width-gated soft-wrap check for its screen's width. When EITHER screen's
+// width is unknown (<= 0), ALL newlines are compared literally (fail closed).
+func sameWrappedSubject(linesA []menuSubjectLine, effColsA int, linesB []menuSubjectLine, effColsB int) bool {
+	if effColsA <= 0 || effColsB <= 0 {
+		sa, _, _ := buildSubjectWrapFlags(linesA, 0)
+		sb, _, _ := buildSubjectWrapFlags(linesB, 0)
+		return sa == sb
+	}
+	a, wordA, hardA := buildSubjectWrapFlags(linesA, effColsA)
+	b, wordB, hardB := buildSubjectWrapFlags(linesB, effColsB)
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	type pair struct{ i, j int }
+	const maxStates = 20000
+	visited := make(map[pair]struct{}, 64)
+	stack := []pair{{0, 0}}
+	for len(stack) > 0 {
+		if len(visited) >= maxStates {
+			return false
+		}
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		i, j := cur.i, cur.j
+		for i < len(a) && j < len(b) && a[i] != '\n' && b[j] != '\n' {
+			if a[i] != b[j] {
+				break
+			}
+			i++
+			j++
+		}
+		if i == len(a) && j == len(b) {
+			return true
+		}
+		p := pair{i, j}
+		if _, seen := visited[p]; seen {
+			continue
+		}
+		visited[p] = struct{}{}
+		if i < len(a) && j < len(b) && a[i] == '\n' && b[j] == '\n' {
+			stack = append(stack, pair{i + 1, j + 1})
+			continue
+		}
+		if i < len(a) && j < len(b) && a[i] == b[j] {
+			stack = append(stack, pair{i + 1, j + 1})
+		}
+		if i < len(a) && a[i] == '\n' {
+			if hardA[i] {
+				stack = append(stack, pair{i + 1, j})
+			}
+			if wordA[i] && j < len(b) && b[j] == ' ' {
+				stack = append(stack, pair{i + 1, j + 1})
+			}
+		}
+		if j < len(b) && b[j] == '\n' {
+			if hardB[j] {
+				stack = append(stack, pair{i, j + 1})
+			}
+			if wordB[j] && i < len(a) && a[i] == ' ' {
+				stack = append(stack, pair{i + 1, j + 1})
+			}
+		}
+	}
+	return false
+}
+
+// MenuPromptSameFor reports whether initialScreen (captured at initCols) and
+// liveScreen (captured at liveCols) still show the same prompt subject (and
+// Claude semantic ContentHash when applicable). When either initCols or
+// liveCols is <= 0, every newline is compared strictly (no soft-wrap tolerance).
+func MenuPromptSameFor(agent, initialScreen string, initCols int, liveScreen string, liveCols int) bool {
+	initMenu, ok1 := ParseChoiceMenuForWithCols(agent, initialScreen, initCols)
+	liveMenu, ok2 := ParseChoiceMenuForWithCols(agent, liveScreen, liveCols)
 	if !ok1 || !ok2 {
 		return false
 	}
@@ -3001,7 +3424,7 @@ func scrolledCursorMatchesStep(curSem, nextSem *PromptSemantic, dir string) bool
 	return false
 }
 
-func menuOptionLabelsSame(a, b []MenuOption) bool {
+func menuOptionLabelsSame(a, b []MenuOption, allowWrap bool) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -3014,7 +3437,7 @@ func menuOptionLabelsSame(a, b []MenuOption) bool {
 		if wa == wb {
 			continue
 		}
-		if !sameWrappedText(wa, wb) {
+		if !allowWrap || !sameWrappedText(wa, wb) {
 			return false
 		}
 	}
@@ -3084,12 +3507,16 @@ func menuPromptSame(agent, initialScreen string, initMenu *ParsedMenu, liveScree
 	if !menuCheckedStateSame(initMenu, liveMenu) {
 		return false
 	}
-	if !menuOptionLabelsSame(initMenu.Options, liveMenu.Options) {
+	allowWrap := initMenu.effCols > 0 && liveMenu.effCols > 0
+	if !menuOptionLabelsSame(initMenu.Options, liveMenu.Options, allowWrap) {
 		if !(moved && ag == "codex" && (initMenu.Scrolled || liveMenu.Scrolled) && codexScrolledOptionsOverlapSame(initMenu.Options, liveMenu.Options)) {
 			return false
 		}
 	}
-	return sameWrappedText(initMenu.Subject, liveMenu.Subject)
+	if len(initMenu.subjectLines) > 0 || len(liveMenu.subjectLines) > 0 {
+		return sameWrappedSubject(initMenu.subjectLines, initMenu.effCols, liveMenu.subjectLines, liveMenu.effCols)
+	}
+	return initMenu.Subject == liveMenu.Subject
 }
 
 type digitMatchOpt struct {
@@ -3380,7 +3807,8 @@ func PressMenuDigitFor(
 	if strings.TrimSpace(wantTarget) == "" || !ok || strings.TrimSpace(initialScreen) == "" {
 		return ErrMenuUnreadable
 	}
-	initMenu, initOK := parseChoiceMenuForDigit(agent, initialScreen)
+	initCols, liveColsFn := promptColsFromContext(ctx)
+	initMenu, initOK := parseChoiceMenuForDigitWithCols(agent, initialScreen, initCols)
 	if !initOK || initMenu == nil || initMenu.Selected < 0 || initMenu.Selected >= len(initMenu.Options) {
 		return ErrMenuUnreadable
 	}
@@ -3394,7 +3822,11 @@ func PressMenuDigitFor(
 	if strings.TrimSpace(live) == "" {
 		return ErrMenuUnreadable
 	}
-	liveMenu, liveOK := parseChoiceMenuForDigit(agent, live)
+	liveCols := 0
+	if liveColsFn != nil {
+		liveCols = liveColsFn()
+	}
+	liveMenu, liveOK := parseChoiceMenuForDigitWithCols(agent, live, liveCols)
 	if !liveOK || liveMenu == nil || liveMenu.Selected < 0 || liveMenu.Selected >= len(liveMenu.Options) {
 		return ErrMenuUnreadable
 	}
@@ -3634,11 +4066,12 @@ func PressMenuEnterFor(
 	readScreen func(context.Context) (string, error),
 	sendEnter func(context.Context) error,
 ) error {
+	initCols, liveColsFn := promptColsFromContext(ctx)
 	var initMenu *ParsedMenu
 	checkPrompt := strings.TrimSpace(initialScreen) != ""
 	if checkPrompt {
 		var ok bool
-		initMenu, ok = ParseChoiceMenuFor(agent, initialScreen)
+		initMenu, ok = ParseChoiceMenuForWithCols(agent, initialScreen, initCols)
 		if !ok {
 			return ErrMenuUnreadable
 		}
@@ -3655,7 +4088,11 @@ func PressMenuEnterFor(
 			if strings.TrimSpace(live) == "" {
 				return "", ErrMenuUnreadable
 			}
-			liveMenu, ok := ParseChoiceMenuFor(agent, live)
+			liveCols := 0
+			if liveColsFn != nil {
+				liveCols = liveColsFn()
+			}
+			liveMenu, ok := ParseChoiceMenuForWithCols(agent, live, liveCols)
 			if !ok || liveMenu.Selected < 0 || liveMenu.Selected >= len(liveMenu.Options) {
 				return "", ErrMenuUnreadable
 			}

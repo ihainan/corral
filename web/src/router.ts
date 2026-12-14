@@ -35,13 +35,24 @@ export function registerNavGuard(guard: NavGuard): () => void {
 
 const HISTORY_IDX_KEY = '__corralIdx'
 const HISTORY_GEN_KEY = '__corralGen'
+const HISTORY_EID_KEY = '__corralEid'
+const LEGACY_GEN = 0
 const PENDING_NAV_TIMEOUT_MS = 1000
 
-type EntryMeta = { gen: number; idx: number }
+type EntryMeta = { gen: number; idx: number; eid: string | null }
+
+type EntrySnapshot = {
+  meta: EntryMeta | null
+  url: string
+  navId: string | null
+  historyLen: number
+}
 
 type PendingRevert = {
-  expectedMeta: EntryMeta
+  expectedMeta: EntryMeta | null
   expectedUrl: string
+  expectedNavId: string | null
+  onSettled: ((snap: EntrySnapshot) => void) | null
   afterRevert: (() => void) | null
   timer: ReturnType<typeof setTimeout> | null
 }
@@ -49,7 +60,17 @@ type PendingRevert = {
 type PendingReplay = {
   expectedMeta: EntryMeta | null
   expectedUrl: string
+  expectedNavId: string | null
   timer: ReturnType<typeof setTimeout> | null
+}
+
+type BrowserNavEntry = { id?: unknown; index?: unknown }
+type BrowserNavigationLike = { currentEntry?: BrowserNavEntry | null }
+
+let eidCounter = 0
+function newEntryId(): string {
+  eidCounter += 1
+  return `${Date.now().toString(36)}-${eidCounter.toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 function readCurrentUrl(): string {
@@ -65,43 +86,103 @@ function readHistoryLength(): number {
   return typeof history !== 'undefined' && typeof history.length === 'number' ? history.length : 0
 }
 
+function readBrowserNavigation(): BrowserNavigationLike | null {
+  const nav = (globalThis as { navigation?: BrowserNavigationLike }).navigation
+  return nav && typeof nav === 'object' ? nav : null
+}
+
+function readBrowserEntryId(): string | null {
+  const id = readBrowserNavigation()?.currentEntry?.id
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
+function readBrowserEntryIndex(): number | null {
+  const idx = readBrowserNavigation()?.currentEntry?.index
+  return typeof idx === 'number' && Number.isFinite(idx) ? idx : null
+}
+
 function samePathAndSearch(a: string, b: string): boolean {
   return a.split('#')[0] === b.split('#')[0]
 }
 
+// Legacy compatibility: tabs opened before __corralGen was introduced carry
+// numeric __corralIdx without __corralGen. Recognize them as LEGACY_GEN (0)
+// so multi-step Back/Forward computes exact delta without ever falling back to
+// a truncating pushState.
 function readMeta(state: unknown): EntryMeta | null {
   if (!state || typeof state !== 'object') return null
   const rec = state as Record<string, unknown>
   const idx = rec[HISTORY_IDX_KEY]
-  const gen = rec[HISTORY_GEN_KEY]
   if (typeof idx !== 'number' || !Number.isFinite(idx)) return null
-  if (typeof gen !== 'number' || !Number.isFinite(gen)) return null
-  return { gen, idx }
+  const rawGen = rec[HISTORY_GEN_KEY]
+  let gen = LEGACY_GEN
+  if (rawGen !== undefined) {
+    if (typeof rawGen !== 'number' || !Number.isFinite(rawGen)) return null
+    gen = rawGen
+  }
+  const rawEid = rec[HISTORY_EID_KEY]
+  const eid = typeof rawEid === 'string' && rawEid.length > 0 ? rawEid : null
+  return { gen, idx, eid }
 }
 
 function sameMeta(a: EntryMeta | null, b: EntryMeta | null): boolean {
   if (a === null || b === null) return a === b
-  return a.gen === b.gen && a.idx === b.idx
+  return a.gen === b.gen && a.idx === b.idx && a.eid === b.eid
 }
 
 function wrapState(state: unknown, meta: EntryMeta): Record<string, unknown> {
-  if (state && typeof state === 'object' && !Array.isArray(state)) {
-    return { ...(state as Record<string, unknown>), [HISTORY_GEN_KEY]: meta.gen, [HISTORY_IDX_KEY]: meta.idx }
-  }
-  return { [HISTORY_GEN_KEY]: meta.gen, [HISTORY_IDX_KEY]: meta.idx }
+  const base = state && typeof state === 'object' && !Array.isArray(state) ? { ...(state as Record<string, unknown>) } : {}
+  base[HISTORY_GEN_KEY] = meta.gen
+  base[HISTORY_IDX_KEY] = meta.idx
+  if (meta.eid !== null) base[HISTORY_EID_KEY] = meta.eid
+  else delete base[HISTORY_EID_KEY]
+  return base
 }
 
-function isAtBrowserEntry(expectedMeta: EntryMeta | null, expectedUrl: string): boolean {
-  return sameMeta(readMeta(readHistoryState()), expectedMeta) && readCurrentUrl() === expectedUrl
+function captureSnapshot(metaOverride?: EntryMeta | null, urlOverride?: string): EntrySnapshot {
+  return {
+    meta: metaOverride !== undefined ? metaOverride : readMeta(readHistoryState()),
+    url: urlOverride !== undefined ? urlOverride : readCurrentUrl(),
+    navId: readBrowserEntryId(),
+    historyLen: readHistoryLength(),
+  }
+}
+
+function isAtSnapshot(snap: EntrySnapshot): boolean {
+  if (!sameMeta(readMeta(readHistoryState()), snap.meta)) return false
+  if (readCurrentUrl() !== snap.url) return false
+  if (snap.navId !== null && readBrowserEntryId() !== snap.navId) return false
+  if (readHistoryLength() !== snap.historyLen) return false
+  return true
+}
+
+function freshGen(): number {
+  return Math.max(1, Date.now() * 1000 + Math.floor(Math.random() * 1000))
 }
 
 let currentUrl = readCurrentUrl()
 let currentState: unknown = readHistoryState()
 let currentMeta: EntryMeta | null = readMeta(currentState)
+let currentNavId: string | null = readBrowserEntryId()
+let currentNavIdx: number | null = readBrowserEntryIndex()
 let lastHistoryLen = readHistoryLength()
-let activeGen = currentMeta ? currentMeta.gen : Date.now() * 1000 + Math.floor(Math.random() * 1000)
+let activeGen = currentMeta ? currentMeta.gen : freshGen()
+const maxIdxByGen = new Map<number, number>()
+if (currentMeta) maxIdxByGen.set(currentMeta.gen, currentMeta.idx)
 let pendingRevert: PendingRevert | null = null
 let pendingReplay: PendingReplay | null = null
+
+function noteObservedMeta(meta: EntryMeta | null) {
+  if (!meta) return
+  if (meta.gen > activeGen) activeGen = meta.gen
+  const prevMax = maxIdxByGen.get(meta.gen)
+  if (prevMax === undefined || meta.idx > prevMax) maxIdxByGen.set(meta.gen, meta.idx)
+}
+
+function notePushedMeta(meta: EntryMeta) {
+  if (meta.gen > activeGen) activeGen = meta.gen
+  maxIdxByGen.set(meta.gen, meta.idx)
+}
 
 function clearPendingRevert() {
   if (pendingRevert?.timer != null) clearTimeout(pendingRevert.timer)
@@ -117,8 +198,10 @@ function syncFromBrowser() {
   currentUrl = readCurrentUrl()
   currentState = readHistoryState()
   currentMeta = readMeta(currentState)
+  currentNavId = readBrowserEntryId()
+  currentNavIdx = readBrowserEntryIndex()
   lastHistoryLen = readHistoryLength()
-  if (currentMeta && currentMeta.gen > activeGen) activeGen = currentMeta.gen
+  noteObservedMeta(currentMeta)
 }
 
 function schedulePendingTimeout(kind: 'revert' | 'replay'): ReturnType<typeof setTimeout> | null {
@@ -137,18 +220,22 @@ function schedulePendingTimeout(kind: 'revert' | 'replay'): ReturnType<typeof se
 
 function ensureCurrentStamped(): EntryMeta | null {
   if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return currentMeta
-  const rawMeta = readMeta(readHistoryState())
+  const rawState = readHistoryState()
+  const rawMeta = readMeta(rawState)
   if (rawMeta !== null) {
     currentMeta = rawMeta
-    if (rawMeta.gen > activeGen) activeGen = rawMeta.gen
+    noteObservedMeta(rawMeta)
     return rawMeta
   }
-  activeGen += 1
-  const fresh: EntryMeta = { gen: activeGen, idx: 0 }
+  activeGen = Math.max(activeGen + 1, 1)
+  const fresh: EntryMeta = { gen: activeGen, idx: 0, eid: newEntryId() }
   try {
-    history.replaceState(wrapState(readHistoryState(), fresh), '', readCurrentUrl())
+    history.replaceState(wrapState(rawState, fresh), '', readCurrentUrl())
     currentState = readHistoryState()
     currentMeta = readMeta(currentState) ?? fresh
+    currentNavId = readBrowserEntryId()
+    currentNavIdx = readBrowserEntryIndex()
+    noteObservedMeta(currentMeta)
     return currentMeta
   } catch {
     return null
@@ -169,9 +256,12 @@ export function pushHistoryState(state: unknown, url = '') {
   clearPendingRevert()
   clearPendingReplay()
   const base = ensureCurrentStamped()
-  const nextMeta: EntryMeta = base ? { gen: base.gen, idx: base.idx + 1 } : { gen: ++activeGen, idx: 0 }
+  const nextMeta: EntryMeta = base
+    ? { gen: base.gen, idx: base.idx + 1, eid: newEntryId() }
+    : { gen: (activeGen = Math.max(activeGen + 1, 1)), idx: 0, eid: newEntryId() }
   const wrapped = wrapState(state, nextMeta)
   history.pushState(wrapped, '', url)
+  notePushedMeta(nextMeta)
   syncFromBrowser()
 }
 
@@ -179,7 +269,9 @@ export function replaceHistoryState(state: unknown, url?: string) {
   clearPendingRevert()
   clearPendingReplay()
   const existing = readMeta(readHistoryState())
-  const meta: EntryMeta = existing ?? { gen: ++activeGen, idx: 0 }
+  const meta: EntryMeta = existing
+    ? { gen: existing.gen, idx: existing.idx, eid: existing.eid ?? newEntryId() }
+    : { gen: (activeGen = Math.max(activeGen + 1, 1)), idx: 0, eid: newEntryId() }
   const wrapped = wrapState(state, meta)
   const target = url !== undefined ? url : readCurrentUrl()
   history.replaceState(wrapped, '', target)
@@ -189,8 +281,8 @@ export function replaceHistoryState(state: unknown, url?: string) {
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
 export function navigate(to: string, replace = false, state: unknown = null, bypassGuard = false) {
-  const fromUrl = readCurrentUrl()
-  if (to === fromUrl) return
+  const fromUrl = currentUrl || readCurrentUrl()
+  if (to === fromUrl && readCurrentUrl() === to) return
   if (!replace && !bypassGuard && navGuards.size > 0) {
     const proceed = () => navigate(to, replace, state, true)
     for (const guard of navGuards) {
@@ -201,33 +293,117 @@ export function navigate(to: string, replace = false, state: unknown = null, byp
   clearPendingReplay()
   if (replace) {
     const existing = readMeta(readHistoryState())
-    const meta: EntryMeta = existing ?? { gen: ++activeGen, idx: 0 }
+    const meta: EntryMeta = existing
+      ? { gen: existing.gen, idx: existing.idx, eid: existing.eid ?? newEntryId() }
+      : { gen: (activeGen = Math.max(activeGen + 1, 1)), idx: 0, eid: newEntryId() }
     history.replaceState(wrapState(state, meta), '', to)
   } else {
     const base = ensureCurrentStamped()
-    const nextMeta: EntryMeta = base ? { gen: base.gen, idx: base.idx + 1 } : { gen: ++activeGen, idx: 0 }
+    const nextMeta: EntryMeta = base
+      ? { gen: base.gen, idx: base.idx + 1, eid: newEntryId() }
+      : { gen: (activeGen = Math.max(activeGen + 1, 1)), idx: 0, eid: newEntryId() }
     history.pushState(wrapState(state, nextMeta), '', to)
+    notePushedMeta(nextMeta)
   }
   syncFromBrowser()
   listeners.forEach((l) => l())
+}
+
+// isNativeFragmentPush reports whether landing on an unstamped same-path hash
+// entry is a new native URL fragment navigation (e.g. location.hash = '#...'
+// or clicking <a href="#...">), including when it replaces the sole forward
+// entry or when history.length is capped at 50 so history.length does not change.
+function isNativeFragmentPush(
+  prevUrl: string,
+  prevMeta: EntryMeta | null,
+  prevNavIdx: number | null,
+  targetUrl: string,
+  curNavIdx: number | null,
+  historyLenChanged: boolean,
+): boolean {
+  if (targetUrl === prevUrl || !samePathAndSearch(prevUrl, targetUrl)) return false
+  if (prevNavIdx !== null && curNavIdx !== null) {
+    return curNavIdx > prevNavIdx
+  }
+  if (historyLenChanged) return true
+  if (!prevMeta) return false
+  const maxIdx = maxIdxByGen.get(prevMeta.gen) ?? prevMeta.idx
+  return prevMeta.idx > 0 || prevMeta.idx < maxIdx
+}
+
+function stampFragmentEntry(
+  prevMeta: EntryMeta | null,
+  targetState: unknown,
+  targetUrl: string,
+): { state: unknown; meta: EntryMeta } | null {
+  if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return null
+  const stampedMeta: EntryMeta = prevMeta
+    ? { gen: prevMeta.gen, idx: prevMeta.idx + 1, eid: newEntryId() }
+    : { gen: (activeGen = Math.max(activeGen + 1, 1)), idx: 0, eid: newEntryId() }
+  try {
+    history.replaceState(wrapState(targetState, stampedMeta), '', targetUrl)
+    const nextState = readHistoryState()
+    const nextMeta = readMeta(nextState) ?? stampedMeta
+    notePushedMeta(nextMeta)
+    return { state: nextState, meta: nextMeta }
+  } catch {
+    return null
+  }
+}
+
+function matchesPendingEntry(
+  expectedMeta: EntryMeta | null,
+  expectedUrl: string,
+  expectedNavId: string | null,
+  actualMeta: EntryMeta | null,
+  actualUrl: string,
+  actualNavId: string | null,
+): boolean {
+  if (!sameMeta(actualMeta, expectedMeta)) return false
+  if (actualUrl !== expectedUrl) return false
+  if (expectedNavId !== null && actualNavId !== expectedNavId) return false
+  return true
+}
+
+function dispatchHistoryDelta(delta: number): boolean {
+  if (delta === 0) return false
+  if (typeof history.go === 'function') {
+    history.go(delta)
+    return true
+  }
+  if (delta === -1 && typeof history.back === 'function') {
+    history.back()
+    return true
+  }
+  if (delta === 1 && typeof history.forward === 'function') {
+    history.forward()
+    return true
+  }
+  return false
 }
 
 window.addEventListener('popstate', () => {
   const targetUrl = readCurrentUrl()
   let targetState: unknown = readHistoryState()
   let rawTargetMeta = readMeta(targetState)
+  let curNavId = readBrowserEntryId()
+  let curNavIdx = readBrowserEntryIndex()
   const curHistoryLen = readHistoryLength()
   const historyLenChanged = curHistoryLen !== lastHistoryLen
-  if (rawTargetMeta && rawTargetMeta.gen > activeGen) activeGen = rawTargetMeta.gen
+  noteObservedMeta(rawTargetMeta)
 
   if (pendingRevert !== null) {
     const rev = pendingRevert
-    if (sameMeta(rawTargetMeta, rev.expectedMeta) && targetUrl === rev.expectedUrl) {
+    if (matchesPendingEntry(rev.expectedMeta, rev.expectedUrl, rev.expectedNavId, rawTargetMeta, targetUrl, curNavId)) {
       clearPendingRevert()
       currentUrl = targetUrl
       currentState = targetState
       currentMeta = rawTargetMeta
+      currentNavId = curNavId
+      currentNavIdx = curNavIdx
       lastHistoryLen = curHistoryLen
+      const settledSnap = captureSnapshot(rawTargetMeta, targetUrl)
+      if (rev.onSettled) rev.onSettled(settledSnap)
       if (rev.afterRevert) rev.afterRevert()
       return
     }
@@ -239,11 +415,13 @@ window.addEventListener('popstate', () => {
 
   if (pendingReplay !== null) {
     const rep = pendingReplay
-    if (sameMeta(rawTargetMeta, rep.expectedMeta) && targetUrl === rep.expectedUrl) {
+    if (matchesPendingEntry(rep.expectedMeta, rep.expectedUrl, rep.expectedNavId, rawTargetMeta, targetUrl, curNavId)) {
       clearPendingReplay()
       currentUrl = targetUrl
       currentState = targetState
       currentMeta = rawTargetMeta
+      currentNavId = curNavId
+      currentNavIdx = curNavIdx
       lastHistoryLen = curHistoryLen
       listeners.forEach((l) => l())
       return
@@ -252,84 +430,84 @@ window.addEventListener('popstate', () => {
   }
 
   const prevUrl = currentUrl
-  const prevState = currentState
   const prevMeta = currentMeta
+  const prevNavId = currentNavId
+  const prevNavIdx = currentNavIdx
 
-  // Direction & distance are ONLY known when both source and target carry
-  // stamps from the same router generation. Never guess direction or mutate
-  // history.state on unstamped entries (pre-Corral history, external pushState).
-  const delta =
+  // Stamp brand-new native URL fragment entries (location.hash = '#...' / <a href="#...">)
+  // immediately, preserving all existing history.state fields, even when replacing
+  // the sole forward entry or when history.length is capped at 50.
+  if (
+    rawTargetMeta === null &&
+    isNativeFragmentPush(prevUrl, prevMeta, prevNavIdx, targetUrl, curNavIdx, historyLenChanged)
+  ) {
+    const stamped = stampFragmentEntry(prevMeta, targetState, targetUrl)
+    if (stamped) {
+      targetState = stamped.state
+      rawTargetMeta = stamped.meta
+      // replaceState() assigns a new navigation.currentEntry.id in Chromium;
+      // refresh curNavId/curNavIdx so subsequent revert/replay matching sees it.
+      curNavId = readBrowserEntryId()
+      curNavIdx = readBrowserEntryIndex()
+    }
+  }
+
+  // Direction & distance are known when both source and target belong to the
+  // same router generation (including LEGACY_GEN=0 for __corralIdx-only tabs)
+  // OR when the browser Navigation API exposes exact session history indices.
+  let delta: number | null =
     prevMeta !== null && rawTargetMeta !== null && prevMeta.gen === rawTargetMeta.gen
       ? rawTargetMeta.idx - prevMeta.idx
       : null
+  if (delta === null && prevNavIdx !== null && curNavIdx !== null && curNavIdx !== prevNavIdx) {
+    delta = curNavIdx - prevNavIdx
+  }
 
   if (navGuards.size > 0 && targetUrl !== prevUrl) {
+    const interceptedSnap = captureSnapshot(rawTargetMeta, targetUrl)
+    let revertedSnap: EntrySnapshot | null = null
+    let didRevert = false
     let blocked = false
-    let fallbackTempMeta: EntryMeta | null = null
 
     const runProceed = () => {
-      if (delta !== null && delta !== 0 && prevMeta !== null && rawTargetMeta !== null) {
-        // Verify the browser is still on the exact reverted entry before replaying.
-        if (!isAtBrowserEntry(prevMeta, prevUrl)) {
+      if (didRevert && delta !== null && delta !== 0) {
+        // Verify the browser is still on the exact reverted entry (gen, idx, eid,
+        // url, Navigation API entry id, and history.length) before replaying.
+        // External history.pushState(history.state, '', location.href) clones state
+        // but changes navId / historyLen, so stale replay is safely abandoned.
+        if (!revertedSnap || !isAtSnapshot(revertedSnap)) {
           syncFromBrowser()
           return
         }
-        if (typeof history.go === 'function') {
-          clearPendingReplay()
-          pendingReplay = {
-            expectedMeta: rawTargetMeta,
-            expectedUrl: targetUrl,
-            timer: schedulePendingTimeout('replay'),
-          }
-          history.go(delta)
-          return
+        clearPendingReplay()
+        pendingReplay = {
+          expectedMeta: rawTargetMeta,
+          expectedUrl: targetUrl,
+          expectedNavId: curNavId,
+          timer: schedulePendingTimeout('replay'),
         }
-        if (delta === -1 && typeof history.back === 'function') {
-          clearPendingReplay()
-          pendingReplay = {
-            expectedMeta: rawTargetMeta,
-            expectedUrl: targetUrl,
-            timer: schedulePendingTimeout('replay'),
-          }
-          history.back()
-          return
-        }
-        if (delta === 1 && typeof history.forward === 'function') {
-          clearPendingReplay()
-          pendingReplay = {
-            expectedMeta: rawTargetMeta,
-            expectedUrl: targetUrl,
-            timer: schedulePendingTimeout('replay'),
-          }
-          history.forward()
-          return
-        }
+        if (dispatchHistoryDelta(delta)) return
+        clearPendingReplay()
       }
-      if (fallbackTempMeta !== null) {
-        // Verify we are still on the temporary restoration entry before stepping back.
-        if (!isAtBrowserEntry(fallbackTempMeta, prevUrl)) {
+      // Un-revertable unstamped entry (no delta available): browser remained at
+      // the intercepted target entry without mutating/truncating history. Confirm
+      // only if the browser is still on that exact intercepted entry.
+      if (!didRevert) {
+        if (!isAtSnapshot(interceptedSnap)) {
           syncFromBrowser()
           return
         }
-        if (typeof history.back === 'function') {
-          clearPendingReplay()
-          pendingReplay = {
-            expectedMeta: rawTargetMeta,
-            expectedUrl: targetUrl,
-            timer: schedulePendingTimeout('replay'),
-          }
-          history.back()
-          return
-        }
+        syncFromBrowser()
+        listeners.forEach((l) => l())
+        return
       }
-      history.replaceState(targetState, '', targetUrl)
       syncFromBrowser()
       listeners.forEach((l) => l())
     }
 
     const proceed = () => {
       if (pendingRevert !== null) {
-        if (prevMeta !== null && sameMeta(pendingRevert.expectedMeta, prevMeta) && pendingRevert.expectedUrl === prevUrl) {
+        if (matchesPendingEntry(pendingRevert.expectedMeta, pendingRevert.expectedUrl, pendingRevert.expectedNavId, prevMeta, prevUrl, prevNavId)) {
           pendingRevert.afterRevert = runProceed
         }
         return
@@ -346,82 +524,41 @@ window.addEventListener('popstate', () => {
 
     if (blocked) {
       // Verify the browser is still on the intercepted entry before reverting.
-      if (!isAtBrowserEntry(rawTargetMeta, targetUrl)) {
+      if (!isAtSnapshot(interceptedSnap)) {
         syncFromBrowser()
         return
       }
-      if (delta !== null && delta !== 0 && prevMeta !== null) {
-        if (typeof history.go === 'function') {
-          clearPendingRevert()
-          pendingRevert = {
-            expectedMeta: prevMeta,
-            expectedUrl: prevUrl,
-            afterRevert: null,
-            timer: schedulePendingTimeout('revert'),
-          }
-          history.go(-delta)
-          return
+      if (delta !== null && delta !== 0) {
+        clearPendingRevert()
+        didRevert = true
+        pendingRevert = {
+          expectedMeta: prevMeta,
+          expectedUrl: prevUrl,
+          expectedNavId: prevNavId,
+          onSettled: (snap) => {
+            revertedSnap = snap
+          },
+          afterRevert: null,
+          timer: schedulePendingTimeout('revert'),
         }
-        if (delta === -1 && typeof history.forward === 'function') {
-          clearPendingRevert()
-          pendingRevert = {
-            expectedMeta: prevMeta,
-            expectedUrl: prevUrl,
-            afterRevert: null,
-            timer: schedulePendingTimeout('revert'),
-          }
-          history.forward()
-          return
-        }
-        if (delta === 1 && typeof history.back === 'function') {
-          clearPendingRevert()
-          pendingRevert = {
-            expectedMeta: prevMeta,
-            expectedUrl: prevUrl,
-            afterRevert: null,
-            timer: schedulePendingTimeout('revert'),
-          }
-          history.back()
-          return
-        }
+        if (dispatchHistoryDelta(-delta)) return
+        clearPendingRevert()
+        didRevert = false
       }
-      // Unstamped or cross-epoch target (or no history.go): never guess direction
-      // and never mutate the target entry's state. Restore prevUrl with a tracked
-      // temporary entry so there is no pendingRevert and hashchange stays active.
-      activeGen += 1
-      fallbackTempMeta = { gen: activeGen, idx: 0 }
-      history.pushState(wrapState(prevState, fallbackTempMeta), '', prevUrl)
-      syncFromBrowser()
+      // Direction unknown (or no history.go/back/forward): NEVER call pushState
+      // before user confirmation (which would delete intermediate/forward entries)
+      // and NEVER mutate the unstamped entry's state. Keep mounted UI on prevUrl
+      // without leaving pendingRevert stuck so hashchange stays active.
+      lastHistoryLen = readHistoryLength()
       return
-    }
-  }
-
-  // For an unblocked brand-new native hash push (location.hash = '#...'),
-  // history.length strictly changes (back/forward/go NEVER change history.length)
-  // while pathname+search stays identical. Stamp it in the current generation so
-  // subsequent guarded Back/Forward across hash sections knows the exact delta.
-  if (
-    rawTargetMeta === null &&
-    prevMeta !== null &&
-    historyLenChanged &&
-    targetUrl !== prevUrl &&
-    samePathAndSearch(prevUrl, targetUrl) &&
-    typeof history !== 'undefined' &&
-    typeof history.replaceState === 'function'
-  ) {
-    const stampedMeta: EntryMeta = { gen: prevMeta.gen, idx: prevMeta.idx + 1 }
-    try {
-      history.replaceState(wrapState(targetState, stampedMeta), '', targetUrl)
-      targetState = readHistoryState()
-      rawTargetMeta = readMeta(targetState) ?? stampedMeta
-    } catch {
-      // ignore in restricted environments
     }
   }
 
   currentUrl = targetUrl
   currentState = targetState
   currentMeta = rawTargetMeta
+  currentNavId = curNavId
+  currentNavIdx = curNavIdx
   lastHistoryLen = readHistoryLength()
   listeners.forEach((l) => l())
 })
@@ -431,21 +568,14 @@ window.addEventListener('hashchange', () => {
   const targetUrl = readCurrentUrl()
   if (targetUrl === currentUrl) return
   const curHistoryLen = readHistoryLength()
-  const rawMeta = readMeta(readHistoryState())
+  const curNavIdx = readBrowserEntryIndex()
+  const rawState = readHistoryState()
+  const rawMeta = readMeta(rawState)
   if (
     rawMeta === null &&
-    currentMeta !== null &&
-    curHistoryLen !== lastHistoryLen &&
-    samePathAndSearch(currentUrl, targetUrl) &&
-    typeof history !== 'undefined' &&
-    typeof history.replaceState === 'function'
+    isNativeFragmentPush(currentUrl, currentMeta, currentNavIdx, targetUrl, curNavIdx, curHistoryLen !== lastHistoryLen)
   ) {
-    const stampedMeta: EntryMeta = { gen: currentMeta.gen, idx: currentMeta.idx + 1 }
-    try {
-      history.replaceState(wrapState(readHistoryState(), stampedMeta), '', targetUrl)
-    } catch {
-      // ignore
-    }
+    stampFragmentEntry(currentMeta, rawState, targetUrl)
   }
   syncFromBrowser()
   listeners.forEach((l) => l())
