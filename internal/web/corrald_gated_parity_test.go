@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,7 +38,9 @@ const fakeTUIAgentSrc = `package main
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -45,6 +48,31 @@ import (
 	"time"
 	"unsafe"
 )
+
+func isParentGone(pid int, wantStart string) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true
+		}
+		return syscall.Kill(pid, 0) != nil
+	}
+	j := strings.LastIndex(string(b), ") ")
+	if j < 0 {
+		return true
+	}
+	f := strings.Fields(string(b)[j+2:])
+	if len(f) <= 19 {
+		return true
+	}
+	if f[0] == "Z" || f[0] == "X" || f[0] == "x" {
+		return true
+	}
+	if wantStart != "" && f[19] != wantStart {
+		return true
+	}
+	return false
+}
 
 func setRaw(fd uintptr) {
 	var t syscall.Termios
@@ -76,6 +104,30 @@ func drawScreen(content []byte, title []byte) {
 }
 
 func main() {
+	if parentPID, err := strconv.Atoi(strings.TrimSpace(os.Getenv("FAKE_PARENT_PID"))); err == nil && parentPID > 1 {
+		parentStart := strings.TrimSpace(os.Getenv("FAKE_PARENT_START"))
+		tmuxBinEnv := os.Getenv("FAKE_TMUX_BIN")
+		tmuxSockEnv := os.Getenv("FAKE_TMUX_SOCKET")
+		tmuxTmpEnv := os.Getenv("FAKE_TMUX_TMPDIR")
+		go func() {
+			for {
+				if isParentGone(parentPID, parentStart) {
+					if tmuxBinEnv != "" && tmuxSockEnv != "" {
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						cmd := exec.CommandContext(ctx, tmuxBinEnv, "-L", tmuxSockEnv, "kill-server")
+						if tmuxTmpEnv != "" {
+							cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmuxTmpEnv)
+						}
+						_ = cmd.Run()
+						cancel()
+					}
+					os.Exit(0)
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}()
+	}
+
 	setRaw(os.Stdin.Fd())
 	// Enable bracketed paste mode so tmux paste-buffer -p wraps pasted text.
 	_, _ = os.Stdout.WriteString("\x1b[?2004h")
@@ -339,10 +391,17 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 	}
 
 	// Build tmux new-session command launching our fake agent directly as pane PID.
+	parentPID := os.Getpid()
+	parentStart := waitForProcStart(t, parentPID)
 	envArgs := []string{
 		"HOME=" + home,
 		"FAKE_STATE_DIR=" + stateDir,
 		"FAKE_OPEN_FILES=" + strings.Join(openFiles, ","),
+		"FAKE_PARENT_PID=" + strconv.Itoa(parentPID),
+		"FAKE_PARENT_START=" + parentStart,
+		"FAKE_TMUX_BIN=" + tmuxBin,
+		"FAKE_TMUX_SOCKET=" + socketName,
+		"FAKE_TMUX_TMPDIR=" + tmuxTmpDir,
 	}
 	if claudeCfgSubdir != "" {
 		envArgs = append(envArgs, "CLAUDE_CONFIG_DIR="+clcfg)
@@ -358,7 +417,12 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 	shellCmd.WriteString(" ")
 	shellCmd.WriteString(strconv.Quote(agentExec))
 
-	mkCmd := exec.Command(tmuxBin, "-L", socketName, "new-session", "-d", "-x", "100", "-y", "30", "-s", sessionName, shellCmd.String())
+	mkCmd := exec.Command(
+		tmuxBin, "-f", "/dev/null", "-L", socketName,
+		"new-session", "-d", "-x", "100", "-y", "30", "-s", sessionName, shellCmd.String(),
+		";", "set-option", "-g", "exit-empty", "on",
+		";", "set-option", "-g", "remain-on-exit", "off",
+	)
 	mkCmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmuxTmpDir)
 	if out, err := mkCmd.CombinedOutput(); err != nil {
 		t.Fatalf("tmux new-session failed: %v\n%s", err, out)
@@ -1785,4 +1849,126 @@ func TestCorraldGatedLatencyComparison(t *testing.T) {
 	if snapS.Ops["gated.send"].ByBucket["ssh"].Count != iters || snapS.Ops["gated.card"].ByBucket["ssh"].Count != iters {
 		t.Fatalf("unexpected ssh perf counts: %+v", snapS.Ops)
 	}
+}
+
+func TestIsolatedTmuxAgentNoOrphanOnSIGKILL(t *testing.T) {
+	type orphanMeta struct {
+		SocketName string `json:"socket_name"`
+		TmuxTmpDir string `json:"tmux_tmp_dir"`
+		ServerPID  int    `json:"server_pid"`
+		AgentPID   int    `json:"agent_pid"`
+	}
+
+	if os.Getenv("CORRAL_TEST_SIGKILL_TMUX_HELPER") == "1" {
+		metaPath := os.Getenv("CORRAL_TEST_SIGKILL_TMUX_META")
+		h := startIsolatedTmuxAgent(t, "claude", "", nil, nil)
+		srvPID, err := strconv.Atoi(h.serverPID)
+		if err != nil {
+			t.Fatalf("parse server pid %q: %v", h.serverPID, err)
+		}
+		raw, err := json.Marshal(orphanMeta{
+			SocketName: h.socketName,
+			TmuxTmpDir: h.tmuxTmpDir,
+			ServerPID:  srvPID,
+			AgentPID:   int(h.agentPID),
+		})
+		if err != nil {
+			t.Fatalf("marshal orphan meta: %v", err)
+		}
+		tmp := metaPath + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatalf("write meta tmp: %v", err)
+		}
+		if err := os.Rename(tmp, metaPath); err != nil {
+			t.Fatalf("rename meta: %v", err)
+		}
+		// Block until killed with SIGKILL so t.Cleanup never runs.
+		select {}
+	}
+
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	metaPath := filepath.Join(t.TempDir(), "orphan-meta.json")
+	cmd := exec.Command(exe, "-test.run=^TestIsolatedTmuxAgentNoOrphanOnSIGKILL$")
+	cmd.Env = append(os.Environ(),
+		"CORRAL_TEST_SIGKILL_TMUX_HELPER=1",
+		"CORRAL_TEST_SIGKILL_TMUX_META="+metaPath,
+	)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper test: %v", err)
+	}
+	helperPID := cmd.Process.Pid
+	var meta orphanMeta
+	t.Cleanup(func() {
+		if helperPID > 1 && pidAlive(helperPID) {
+			_ = syscall.Kill(helperPID, syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
+		var pids []int
+		if meta.AgentPID > 1 {
+			pids = append(pids, meta.AgentPID)
+		}
+		if meta.ServerPID > 1 {
+			pids = append(pids, meta.ServerPID)
+		}
+		if len(pids) > 0 {
+			killAndWaitPIDs(pids, 2*time.Second)
+		}
+		if meta.TmuxTmpDir != "" {
+			_ = os.RemoveAll(meta.TmuxTmpDir)
+		}
+	})
+
+	// Wait for helper to launch tmux + fake agent and write metadata.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if raw, rerr := os.ReadFile(metaPath); rerr == nil && len(raw) > 0 {
+			if uerr := json.Unmarshal(raw, &meta); uerr != nil {
+				t.Fatalf("unmarshal meta: %v", uerr)
+			}
+			break
+		}
+		if !pidAlive(helperPID) {
+			_ = cmd.Wait()
+			t.Fatalf("helper exited prematurely:\n%s", out.String())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for helper meta:\n%s", out.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if !pidAlive(meta.AgentPID) || !pidAlive(meta.ServerPID) {
+		t.Fatalf("expected agent (%d) and tmux server (%d) alive before SIGKILL", meta.AgentPID, meta.ServerPID)
+	}
+
+	// Simulate go test timeout hard-kill: SIGKILL the helper so t.Cleanup cannot run.
+	if err := syscall.Kill(helperPID, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL helper %d: %v", helperPID, err)
+	}
+	_ = cmd.Wait()
+	helperPID = 0
+
+	// Both fake agent and isolated tmux server must exit on their own within 10s.
+	exitDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(exitDeadline) {
+		if !pidAlive(meta.AgentPID) && !pidAlive(meta.ServerPID) && len(findProcessesMatching(t, meta.SocketName)) == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf(
+		"orphan processes survived >10s after SIGKILL: agentPID=%d alive=%v serverPID=%d alive=%v matching=%v",
+		meta.AgentPID, pidAlive(meta.AgentPID),
+		meta.ServerPID, pidAlive(meta.ServerPID),
+		findProcessesMatching(t, meta.SocketName),
+	)
 }
