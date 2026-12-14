@@ -286,3 +286,34 @@ export function resolveRunningBarInfo(input: {
     isThinking: false,
   }
 }
+
+export function shouldShowRunningBar(opts: {
+  working: boolean
+  hasAsk: boolean
+  compactIdle: boolean
+  termShown?: boolean
+}): boolean {
+  return opts.working && !opts.hasAsk && !opts.compactIdle && !opts.termShown
+}
+
+// Pure live progress items (synthetic "Working" placeholder or a single active
+// tool/thinking step with no completed steps or notes to expand) duplicate the
+// bottom RunningStatusBar. Multi-step collapsible work groups and waiting-for-
+// approval rows (moving === false) stay visible in the conversation thread.
+export function isPureLiveWorkItem(it: Item): boolean {
+  if (it.kind !== 'work' || !it.live || !it.moving) return false
+  return !it.steps.some((x) => 'role' in x || (x !== it.busy && (!!x.tool || x.kind === 'thinking')))
+}
+
+export function shouldSuppressInlineLiveWork(it: Item, runbarShown: boolean): boolean {
+  return runbarShown && isPureLiveWorkItem(it)
+}
+
+export function resolveRunningBarTokensText(
+  turnTokens: number | undefined,
+  formatTokens: (n: number) => string,
+): string {
+  return typeof turnTokens === 'number' && Number.isFinite(turnTokens) && turnTokens > 0
+    ? formatTokens(turnTokens)
+    : ''
+}

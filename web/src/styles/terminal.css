@@ -6529,13 +6529,24 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
+}
+.convo-runbar-tokens {
+  color: var(--term-fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+}
+.convo-runbar-meta-sep {
+  color: var(--term-fg-3);
+  user-select: none;
 }
 .convo-runbar-time {
   color: var(--term-fg-2);
   font-family: var(--font-mono);
   font-size: var(--fs-note);
+  line-height: var(--lh-note);
   font-variant-numeric: tabular-nums;
 }
 .convo-runbar-detail {

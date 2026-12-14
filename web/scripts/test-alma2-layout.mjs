@@ -152,6 +152,7 @@ window.__renderAlma2 = function(theme, lang, width) {
   const editsCount = isZh ? '2 个文件' : '2 files';
   const workedText = isZh ? '工作了 1 分 12 秒' : 'Worked for 1m 12s';
   const runSep = isZh ? '：' : ': ';
+  const runTokens = isZh ? '2.8K token' : '2.8K tokens';
   const longCmd = 'go test -v -count=1 ./internal/convo ./internal/web -run "TestTurnSummaryAndRejectedTools|TestExitedAgentsAcrossAllFiveProviders" --extra-flag=very-long-argument-that-must-truncate-cleanly';
   const errTag = isZh ? '出错' : 'Error';
   const exitedTag = isZh ? '已退出' : 'Exited';
@@ -237,6 +238,8 @@ window.__renderAlma2 = function(theme, lang, width) {
                   '</span>' +
                 '</button>' +
                 '<span class="convo-runbar-meta">' +
+                  '<span class="convo-runbar-tokens">' + runTokens + '</span>' +
+                  '<span class="convo-runbar-meta-sep" aria-hidden="true">·</span>' +
                   '<span class="convo-runbar-time">0:42</span>' +
                 '</span>' +
               '</div>' +
@@ -253,6 +256,8 @@ window.__renderAlma2 = function(theme, lang, width) {
   const runRow = document.querySelector('.convo-runbar-row');
   const runInfo = document.querySelector('.convo-runbar-info');
   const runText = document.querySelector('.convo-runbar-text');
+  const runMeta = document.querySelector('.convo-runbar-meta');
+  const runTokensEl = document.querySelector('.convo-runbar-tokens');
   const runTime = document.querySelector('.convo-runbar-time');
   const runStop = document.querySelector('.convo-runbar-stop');
   const runDotsep = document.querySelector('.convo-runbar-dotsep');
@@ -267,7 +272,7 @@ window.__renderAlma2 = function(theme, lang, width) {
 
   const rRow = rect(runRow);
   const rInfo = rect(runInfo);
-  const rTime = rect(runTime);
+  const rMeta = rect(runMeta);
   const rComposer = rect(composer);
   const rDetail = rect(runDetail);
   const hInfo = hitBox(runInfo);
@@ -282,8 +287,9 @@ window.__renderAlma2 = function(theme, lang, width) {
     runTextTruncated: runText.scrollWidth > runText.clientWidth,
     runHasStop: !!runStop,
     runHasDotsep: !!runDotsep,
+    runTokensLines: linesOf(runTokensEl),
     runTimeLines: linesOf(runTime),
-    infoTimeOverlap: rInfo.right > rTime.left - 1,
+    infoMetaOverlap: rInfo.right > rMeta.left - 1,
     runAboveComposer: rRow.bottom <= rComposer.top + 1,
     detailAboveRow: rDetail.bottom <= rRow.top + 1,
     composerHeight: rComposer.height,
@@ -298,6 +304,7 @@ window.__renderAlma2 = function(theme, lang, width) {
     errLines: linesOf(errBadge),
     contrasts: {
       runTool: Number(elementContrast(document.querySelector('.convo-runbar-tool')).toFixed(2)),
+      runTokens: Number(elementContrast(runTokensEl).toFixed(2)),
       runTime: Number(elementContrast(runTime).toFixed(2)),
       exited: Number(elementContrast(exitedBadge).toFixed(2)),
       err: Number(elementContrast(errBadge).toFixed(2)),
@@ -417,8 +424,9 @@ window.__renderAlma2 = function(theme, lang, width) {
           assert.equal(m.runTextLines, 1, `[${ctx}] running bar text must stay single-line`)
           assert.equal(m.runHasStop, false, `[${ctx}] running bar must not render a duplicate stop button`)
           assert.equal(m.runHasDotsep, false, `[${ctx}] running bar must not render a stray dot separator`)
+          assert.equal(m.runTokensLines, 1, `[${ctx}] token count in running bar must not wrap`)
           assert.equal(m.runTimeLines, 1, `[${ctx}] elapsed timer must not wrap`)
-          assert.equal(m.infoTimeOverlap, false, `[${ctx}] running bar info overlapped elapsed timer`)
+          assert.equal(m.infoMetaOverlap, false, `[${ctx}] running bar info overlapped meta (tokens + elapsed timer)`)
           assert.equal(m.runAboveComposer, true, `[${ctx}] running status bar must sit above composer without occluding it`)
           assert.equal(m.detailAboveRow, true, `[${ctx}] running bar detail panel must sit above the row`)
           assert.ok(m.composerHeight >= 44, `[${ctx}] composer squeezed below 44px (${m.composerHeight})`)

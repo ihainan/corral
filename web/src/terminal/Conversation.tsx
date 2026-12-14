@@ -79,7 +79,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo } from './runningStatusBar'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressInlineLiveWork } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -997,7 +997,6 @@ export function ConversationView({
     setChanges({ key, path })
   }, [])
   const unshow = useCallback(() => setChanges(null), [])
-  const turnLive = useMemo(() => ({ out: convo.meta?.turn_out, effort: convo.meta?.effort }), [convo.meta?.turn_out, convo.meta?.effort])
   const openSub = useCallback((s: Sub) => {
     setChanges(null)
     setBgCmd(null)
@@ -1165,6 +1164,11 @@ export function ConversationView({
   // (Compacting long after its log's last word: Claude Code's while it sat
   // idle — its turn was over, nothing comes after it.)
   const compactIdle = !!compacting && convo.quietAt !== undefined && since - convo.quietAt > IDLE_COMPACT_GAP
+  const showRunbar = shouldShowRunningBar({ working, hasAsk: !!ask, compactIdle, termShown })
+  const turnLive = useMemo(
+    () => ({ out: convo.meta?.turn_out, effort: convo.meta?.effort, runbarShown: showRunbar }),
+    [convo.meta?.turn_out, convo.meta?.effort, showRunbar],
+  )
   // (Subagents it sent off still out, as its log says: what it waits on —
   // unless a call of its own is out, a command it runs meanwhile.)
   const outCall = useMemo(() => callOut(convo.entries), [convo.entries])
@@ -2341,7 +2345,7 @@ export function ConversationView({
               />
             )}
             {/* (Not shown, held in its place: the column's children stay one to an item, as jumps and the scroll kept count them.) */}
-            {compactSum.taken.has(it) || foldShut(folds.of.get(it)) ? (
+            {compactSum.taken.has(it) || foldShut(folds.of.get(it)) || shouldSuppressInlineLiveWork(it, showRunbar) ? (
               <div className="convo-held" aria-hidden="true" />
             ) : (
               <ListItem it={it} sum={compactSum.sum.get(it)} copy={copy} open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false} onToggle={toggle} onShow={show} />
@@ -3450,12 +3454,13 @@ export function ConversationView({
             <AskDock>{ask}</AskDock>
           </ShowTerminal.Provider>
         )}
-        {working && !ask && !compactIdle && (
+        {showRunbar && (
           <RunningStatusBar
             list={list}
             fallbackStartedAt={lastUser || agent?.since || 0}
             agentSince={agent?.since}
             now={now}
+            turnTokens={convo.meta?.turn_out}
           />
         )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
@@ -3736,18 +3741,21 @@ function AskDock({ children }: { children: ReactNode }) {
 }
 
 // Compact single-row status bar above the composer while the agent is working:
-// current tool + description (truncatable, tap to view full text) and elapsed
-// wall-clock time. Interrupt stays anchored in the composer toolbar.
+// current tool + description (truncatable, tap to view full text), optional
+// turn token count, and elapsed wall-clock time. Interrupt stays anchored in
+// the composer toolbar.
 function RunningStatusBar({
   list,
   fallbackStartedAt,
   agentSince,
   now,
+  turnTokens,
 }: {
   list: readonly Item[]
   fallbackStartedAt: number
   agentSince?: number
   now: number
+  turnTokens?: number
 }) {
   const mountedAtRef = useRef(Date.now())
   const [expanded, setExpanded] = useState(false)
@@ -3773,6 +3781,7 @@ function RunningStatusBar({
   const hasDetail = Boolean(info.fullText || info.desc)
   const startedAt = info.startedAt || mountedAtRef.current
   const elapsedText = formatElapsedClock(computeElapsedMs(startedAt, now))
+  const tokensText = resolveRunningBarTokensText(turnTokens, (n) => t('convo.live.tokens', { n: tokens(n) }))
 
   useEffect(() => {
     if (!hasDetail && expanded) setExpanded(false)
@@ -3859,6 +3868,12 @@ function RunningStatusBar({
           </span>
         )}
         <span className="convo-runbar-meta">
+          {tokensText && (
+            <>
+              <span className="convo-runbar-tokens">{tokensText}</span>
+              <span className="convo-runbar-meta-sep" aria-hidden="true">·</span>
+            </>
+          )}
           <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
             {elapsedText}
           </span>
@@ -9209,7 +9224,7 @@ const SubReadOnlyHint = createContext<string | undefined>(undefined)
 const SubSummaryCtx = createContext<{ running: ConvoRunning[]; scanOf?: string; scope?: string }>({ running: [] })
 // The turn under way, as Claude Code's spinner line says it beside its seconds — "(9s · ↓ 1.2k tokens · thinking
 // with high effort)": the tokens written so far and how hard it thinks, for the line of the step under way (doc UI 30).
-const TurnLive = createContext<{ out?: number; effort?: string }>({})
+const TurnLive = createContext<{ out?: number; effort?: string; runbarShown?: boolean }>({})
 // (In a subagent's conversation "the person" is the agent that sent it: what it
 // wrote is written in Markdown, for a model, and shown so.)
 const WordsAsWritten = createContext(false)
@@ -10385,7 +10400,7 @@ function LiveFigures({ secs, live, thinking }: { secs: string; live: boolean; th
   const turn = useContext(TurnLive)
   const said = [
     secs,
-    live && turn.out ? t('convo.live.tokens', { n: tokens(turn.out) }) : '',
+    live && turn.out && !turn.runbarShown ? t('convo.live.tokens', { n: tokens(turn.out) }) : '',
     live && thinking && turn.effort ? t('convo.live.effort', { e: effortName(turn.effort).toLowerCase() }) : '',
   ]
     .filter(Boolean)
