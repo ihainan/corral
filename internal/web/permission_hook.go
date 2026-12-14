@@ -2844,24 +2844,6 @@ func isFileWritePermTool(toolName string) bool {
 	}
 }
 
-// isFileWriteScreenTool reports whether a screen-parsed permission tool header
-// represents a file-writing or file-editing tool.
-func isFileWriteScreenTool(screenTool string) bool {
-	st := strings.ToLower(strings.TrimSpace(screenTool))
-	if st == "" {
-		return false
-	}
-	if isFileWritePermTool(st) {
-		return true
-	}
-	for _, pfx := range []string{"edit", "write", "update file", "file edit", "create file", "overwrite file", "notebookedit", "edit notebook", "multiedit"} {
-		if strings.HasPrefix(st, pfx) {
-			return true
-		}
-	}
-	return false
-}
-
 // permNotifyRendered carries the dedicated content/diff actually rendered in a
 // notification body (distinct from tool name / file path summary) along with
 // explicit truncation and secret-masking flags.
@@ -3040,7 +3022,7 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		}
 	}
 
-	prefs, ok := s.canSendNeedsAlert(tgt.OwnerID, true, watched)
+	_, ok := s.canSendNeedsAlert(tgt.OwnerID, true, watched)
 	if !ok {
 		reason := "disabled_by_pref"
 		if watched {
@@ -3156,12 +3138,6 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	}
 	who.applyTo(&note)
 
-	firstLine := func(s string) string {
-		if i := strings.IndexByte(s, '\n'); i >= 0 {
-			return s[:i]
-		}
-		return s
-	}
 	sendFn := func(n notify.Note) bool {
 		if parentSess != nil && !tgt.isTmux() {
 			out := s.sendHerdrAgentNote(context.Background(), parentSess.ID, tgt.OwnerID, n, true)
@@ -3205,141 +3181,13 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		permAgentType:   req.AgentType,
 	}
 
-	// Wire push quick-reply actions (Allow / Deny) for ordinary tool approvals
-	// when the full summary is displayed verbatim without secret masking or
-	// clipping AND (for file-modifying tools like Write/Edit/MultiEdit/NotebookEdit)
-	// the notification body includes the complete written content/diff (never
-	// allowing blind approval from a filename-only summary or diff-omitted payload).
-	if req.ToolName != "AskUserQuestion" && !prefs.NotifyTitleOnly &&
-		rawEn != "" && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) &&
-		permNotifyAllowsQuickApprove(req.ToolName, req.ToolInput, permNotifyRendered{}) {
-		tok := randomToken()
-		al.token = tok
-		al.keys = map[string]bool{"1": true, "2": true}
-		al.choices = map[string]string{"1": "Allow", "2": "Deny"}
-		note.Actions = []notify.Action{
-			{Action: "1", Title: "Allow", TitleZh: "允许"},
-			{Action: "2", Title: "Deny", TitleZh: "拒绝"},
-		}
-		note.Answer = tok
-	}
-
+	// Push notifications no longer attach Allow / Deny quick-reply buttons or
+	// sign answer tokens: users tap the notification to review the full card.
 	if s.waitAlerts.send(al, func() bool {
 		return sendFn(note)
 	}) && approvalCountKey != "" {
 		s.waitAlerts.commitApprovalCount(approvalCountKey, parentSessID, approvalCountN)
 	}
-}
-
-func (s *Server) answerSubagentPermFromPush(w http.ResponseWriter, r *http.Request, al *waitAlert, key string) {
-	uid := currentUser(r).ID
-	var behavior string
-	switch key {
-	case "1":
-		behavior = proto.PermissionBehaviorAllow
-	case "2":
-		behavior = proto.PermissionBehaviorDeny
-	default:
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid choice")
-		return
-	}
-	lookup, found := s.permHooks.lookup(uid, al.permHostID, al.permReqID)
-	if !found || !lookup.pending {
-		writeError(w, http.StatusGone, "alert_gone", "this alert no longer answers; open it to look")
-		return
-	}
-	target, tokOK := s.permHooks.lookupLaunch(lookup.req.LaunchToken)
-	if !tokOK || target.OwnerID != uid || target.HostID != al.permHostID {
-		writeError(w, http.StatusGone, "alert_gone", "this alert no longer answers; open it to look")
-		return
-	}
-	if s.corrald == nil {
-		writeError(w, http.StatusGone, "alert_gone", "helper daemon is unavailable")
-		return
-	}
-	decideParams, err := formatPermissionDecision(lookup.req, behavior, "", nil)
-	if err != nil {
-		writeError(w, http.StatusGone, "alert_gone", "open the conversation to answer this request")
-		return
-	}
-	auditDetail := func(outcome, resolvedBy string) map[string]any {
-		d := map[string]any{
-			"tool":     lookup.req.ToolName,
-			"decision": behavior,
-			"outcome":  outcome,
-			"source":   "push",
-		}
-		if al.session != "" {
-			d["session"] = al.session
-		}
-		if resolvedBy != "" {
-			d["resolved_by"] = resolvedBy
-		}
-		if lookup.req.AgentID != "" {
-			d["subagent"] = true
-			if lookup.req.AgentType != "" {
-				d["agent_type"] = lookup.req.AgentType
-			}
-		}
-		if target.TmuxSessionID != "" {
-			d["tmux_session_id"] = target.TmuxSessionID
-		}
-		return d
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	res, err := s.corrald.PermissionDecide(ctx, uid, al.permHostID, decideParams)
-	if err != nil {
-		var rpcErr *proto.RPCError
-		if errors.As(err, &rpcErr) && (rpcErr.Code == proto.ErrAlreadyResolved || rpcErr.Code == proto.ErrNotFound) {
-			reason := proto.PermissionReasonClosed
-			if rpcErr.Code == proto.ErrAlreadyResolved {
-				reason = parsePermResolvedReason(rpcErr.Message)
-			}
-			s.permHooks.markResolved(uid, al.permHostID, proto.PermissionResolvedEventData{
-				ID:             lookup.req.ID,
-				LaunchToken:    lookup.req.LaunchToken,
-				SessionID:      lookup.req.SessionID,
-				TranscriptPath: lookup.req.TranscriptPath,
-				ToolName:       lookup.req.ToolName,
-				AgentID:        lookup.req.AgentID,
-				AgentType:      lookup.req.AgentType,
-				Reason:         reason,
-			}, target)
-			s.clearSubagentPermAlert(lookup.req.ID)
-			s.wakeMatchingPermissionSessions(target)
-			s.audit(r, "session.permission_answer", al.permHostName, auditDetail("already_resolved", reason))
-			writeError(w, http.StatusGone, "alert_gone", "this permission request was already resolved")
-			return
-		}
-		s.audit(r, "session.permission_answer", al.permHostName, auditDetail("failed", ""))
-		writeError(w, http.StatusBadGateway, "host_error", "could not deliver decision to host")
-		return
-	}
-	s.permHooks.markResolved(uid, al.permHostID, proto.PermissionResolvedEventData{
-		ID:             lookup.req.ID,
-		LaunchToken:    lookup.req.LaunchToken,
-		SessionID:      lookup.req.SessionID,
-		TranscriptPath: lookup.req.TranscriptPath,
-		ToolName:       lookup.req.ToolName,
-		AgentID:        lookup.req.AgentID,
-		AgentType:      lookup.req.AgentType,
-		Reason:         proto.PermissionReasonCorral,
-		Behavior:       decideParams.Behavior,
-	}, target)
-	s.clearSubagentPermAlert(lookup.req.ID)
-	s.wakeMatchingPermissionSessions(target)
-	s.audit(r, "session.permission_answer", al.permHostName, auditDetail("answered", ""))
-	resolvedBy := proto.PermissionReasonCorral
-	if res != nil && res.ResolvedBy != "" {
-		resolvedBy = res.ResolvedBy
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"id":          lookup.req.ID,
-		"resolved_by": resolvedBy,
-		"behavior":    decideParams.Behavior,
-	})
 }
 
 // permissionQuestionAnswer carries the user's answer for one question in an

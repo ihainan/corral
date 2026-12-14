@@ -48,7 +48,10 @@ export interface ConvoListRow {
   bgN?: number // number of pending background subagents reported by herdr/bgProber
   model?: string // (the model its last turn was answered by, where known: said on a child's row)
   failed?: string // (done, not seen yet: the API error its turn ended on — workbench 11-23)
-  exited?: boolean // (latest agent process exited inside its pane, where known from conversation log)
+  exited?: boolean // (latest agent process exited inside its pane, where known from backend or conversation log)
+  exitAbnormal?: boolean // (abnormal exit: non-zero exit code / signal / crash -> stays in Needs you with Error tag until read)
+  exitCode?: number
+  exitSignal?: string
   interrupted?: boolean // (latest ended turn was interrupted by the user: show "已中断" instead of "已完成")
   glance?: () => string // (what it is at — the step under way, or how its answer begins —, read only when its card is shown: doc UI item 9, 11-24)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
@@ -306,9 +309,10 @@ export type TodoReasonTag = {
 
 // Classifies the concise right-aligned reason pill shown on rows in the
 // "Needs you" group using existing live status data (no screen guessing).
-// Exited agents are intentionally classified as idle by sideState.ts and
-// do not enter the "Needs you" group, so no unreachable "exited" tag is emitted.
-export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'lastStatus' | 'lost' | 'reconnecting' | 'waitKind' | 'failed'>): TodoReasonTag | null {
+// Normal exits are classified as idle (leaving "Needs you"); abnormal exits
+// (non-zero exit code / signal / crash) stay in "Needs you" with the Error tag
+// until viewed or marked read.
+export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'lastStatus' | 'lost' | 'reconnecting' | 'waitKind' | 'failed' | 'exitAbnormal'>): TodoReasonTag | null {
   if (r.lost || r.reconnecting) {
     if (isWaitingForUserRow(r as ConvoListRow)) {
       return { key: 'convo.reason.input', tone: 'blocked' }
@@ -328,7 +332,7 @@ export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'la
         return { key: 'convo.reason.input', tone: 'blocked' }
     }
   }
-  if (st === 'done' && r.failed) {
+  if (st === 'done' && (r.failed || r.exitAbnormal)) {
     return { key: 'convo.reason.error', tone: 'failed' }
   }
   return null

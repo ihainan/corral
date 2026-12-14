@@ -574,8 +574,14 @@ func (c *OpenCode) show(m *ocMsg) {
 		}
 		if m.e == nil {
 			c.seq++
-			m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(m.created)}
+			ts := m.created
+			if role == RoleAssistant && m.data.Time.Completed > ts {
+				ts = m.data.Time.Completed
+			}
+			m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(ts)}
 			c.entries = append(c.entries, m.e)
+		} else if role == RoleAssistant && m.data.Time.Completed > m.created {
+			m.e.Time = ocTime(m.data.Time.Completed)
 		}
 		m.e.Rev, m.e.Parts = c.rev, parts
 	}
@@ -662,7 +668,7 @@ func (c *OpenCode) partsOf(m *ocMsg) []Part {
 				out = append(out, Part{Kind: KindImage})
 			}
 		case "tool":
-			if t := c.tool(p, m.parts[id].updated); t != nil {
+			for _, t := range c.tools(p, m.parts[id].updated) {
 				out = append(out, Part{Kind: KindTool, Tool: t})
 			}
 		}
@@ -701,14 +707,14 @@ var ocTools = map[string]string{
 
 var ocKeys = map[string]string{"filePath": "file_path", "oldString": "old_string", "newString": "new_string", "replaceAll": "replace_all"}
 
-func (c *OpenCode) tool(p ocPartData, at int64) *Tool {
+func (c *OpenCode) tools(p ocPartData, at int64) []*Tool {
 	st := p.State
 	if st == nil {
 		return nil
 	}
 	if p.Tool == "apply_patch" || p.Tool == "patch" {
 		// (What GPT models edit with: Codex's patch, whose files are told of
-		// each as an edit.)
+		// each as an edit — keep every file in multi-file patches.)
 		var in struct {
 			Patch     string `json:"patchText"`
 			PatchText string `json:"patch"`
@@ -716,11 +722,27 @@ func (c *OpenCode) tool(p ocPartData, at int64) *Tool {
 		_ = json.Unmarshal(st.Input, &in)
 		ts := patchTools(firstNonEmpty(in.Patch, in.PatchText))
 		if len(ts) > 0 {
-			t := ts[0]
-			c.done(t, st)
-			return t
+			baseID := clip(p.CallID, maxID)
+			for i, t := range ts {
+				if baseID != "" {
+					if i == 0 {
+						t.ID = baseID
+					} else {
+						t.ID = clip(baseID+"#"+strconv.Itoa(i), maxID)
+					}
+				}
+				c.done(t, st)
+			}
+			return ts
 		}
 	}
+	if t := c.toolSingle(p, st, at); t != nil {
+		return []*Tool{t}
+	}
+	return nil
+}
+
+func (c *OpenCode) toolSingle(p ocPartData, st *ocToolState, at int64) *Tool {
 	name := ocTools[p.Tool]
 	if name == "" {
 		name = clip(p.Tool, 128)
@@ -786,9 +808,25 @@ func (c *OpenCode) done(t *Tool, st *ocToolState) {
 		}
 	case "error":
 		t.Done, t.Error = true, true
+		t.Rejected = isOpenCodeRejectedResult(st.Error)
 		t.setResult(clean(st.Error))
 		t.ResultLines = lineCount(st.Error)
 	}
+}
+
+func isOpenCodeRejectedResult(errText string) bool {
+	low := strings.ToLower(strings.TrimSpace(errText))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "rejected permission") ||
+		strings.Contains(low, "user rejected") ||
+		strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		strings.Contains(low, "user declined")
 }
 
 // todos: the task list a todowrite set, if it is the latest.

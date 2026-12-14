@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, Square, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -65,7 +65,7 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { category, createItemsCache, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
@@ -78,6 +78,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
+import { computeElapsedMs, formatElapsedClock, resolveRunningBarInfo } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -273,14 +274,31 @@ const UNREAD_STALE_MS = 30 * 60 * 1000
 const railText = new WeakMap<ConvoEntry, string>()
 const mac = onMac()
 
-// Now, every second while on: for what counts up.
+// Now, every second while on: for what counts up. Re-syncs immediately on
+// visibility/focus/pageshow so wall-clock timers stay accurate after tab or
+// phone backgrounding.
 function useTick(on: boolean): number {
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     if (!on) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
+    const sync = () => {
+      if (typeof document === 'undefined' || !document.hidden) setNow(Date.now())
+    }
+    sync()
+    const timer = setInterval(sync, 1000)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sync)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', sync)
+      window.addEventListener('pageshow', sync)
+    }
+    return () => {
+      clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sync)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', sync)
+        window.removeEventListener('pageshow', sync)
+      }
+    }
   }, [on])
   return now
 }
@@ -395,6 +413,8 @@ export function ConversationView({
   awaitingApprovalSince,
   renderSubAsk,
   onStop,
+  onInterrupt,
+  interruptDisabled,
   stop,
   side,
   externalSide,
@@ -462,6 +482,8 @@ export function ConversationView({
   awaitingApprovalSince?: number // (when the waiting approval request was created, ms)
   renderSubAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode
   onStop?: () => void // (it works: press Esc in its pane)
+  onInterrupt?: () => void // (running status bar Stop: reuses the exact same interrupt handler & permissions)
+  interruptDisabled?: boolean
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
@@ -853,7 +875,12 @@ export function ConversationView({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [active])
   const isClaude = isClaudeAgent(convo.bind?.agent, agent?.program)
-  const list = useMemo(() => items(convo.entries, working || waits, working, { claudeBang: isClaude }), [convo.entries, working, waits, isClaude])
+  const itemsCacheRef = useRef<ReturnType<typeof createItemsCache> | null>(null)
+  if (!itemsCacheRef.current) itemsCacheRef.current = createItemsCache()
+  const list = useMemo(
+    () => itemsCacheRef.current!.compute(convo.entries, working || waits, working, { claudeBang: isClaude }),
+    [convo.entries, working, waits, isClaude],
+  )
   // A compaction and the summary it wrote, next to each other: one line, the
   // summary opened from it (not a line for each).
   const compactSum = useMemo(() => {
@@ -875,7 +902,8 @@ export function ConversationView({
   // line (nothing to gain). 11-13, the person's choice: before, every turn
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
-  const folds = useMemo(() => computeFolds(list), [list])
+  const langKey = getLang()
+  const folds = useMemo(() => computeFolds(list, t, { foldLatest: !(working || waits), lang: langKey }), [list, working, waits, langKey])
   // (As a run's line: opened or shut by hand, else as all are — Ctrl+O.)
   const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
   const heldNow = useRef({ compactSum, folds })
@@ -1110,7 +1138,11 @@ export function ConversationView({
     }
     return { i, n: work.length, mixed: workMixed, prev: () => go(i - 1), next: () => go(i + 1) }
   }
-  const shownEdits = changes ? (list.find((it) => it.kind === 'answer' && it.key === changes.key) as Extract<Item, { kind: 'answer' }> | undefined)?.edits : null
+  const shownEdits = changes
+    ? (list.find((it) => (it.kind === 'answer' || it.kind === 'turnFooter') && it.key === changes.key) as
+        | Extract<Item, { kind: 'answer' | 'turnFooter' }>
+        | undefined)?.edits
+    : null
   useEffect(() => {
     if (changes && !shownEdits) setChanges(null) // (the turn is no longer kept, or another conversation shows)
   }, [changes, shownEdits])
@@ -3410,6 +3442,16 @@ export function ConversationView({
             <AskDock>{ask}</AskDock>
           </ShowTerminal.Provider>
         )}
+        {working && !ask && !compactIdle && (
+          <RunningStatusBar
+            list={list}
+            fallbackStartedAt={lastUser || agent?.since || 0}
+            now={now}
+            onInterrupt={onInterrupt}
+            interruptDisabled={interruptDisabled}
+            stopNote={stop}
+          />
+        )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         {!inWb && runsAt(false)}
       </div>
@@ -3683,6 +3725,159 @@ function AskDock({ children }: { children: ReactNode }) {
   return (
     <div className={'convo-dock-ask' + (more ? ' has-more' : '')} ref={ref}>
       {children}
+    </div>
+  )
+}
+
+// Compact single-row status bar above the composer while the agent is working:
+// current tool + description (truncatable, tap to view full text) · elapsed
+// wall-clock time · Stop (reuses the conversation's existing interrupt path).
+function RunningStatusBar({
+  list,
+  fallbackStartedAt,
+  now,
+  onInterrupt,
+  interruptDisabled,
+  stopNote,
+}: {
+  list: readonly Item[]
+  fallbackStartedAt: number
+  now: number
+  onInterrupt?: () => void
+  interruptDisabled?: boolean
+  stopNote?: string
+}) {
+  const mountedAtRef = useRef(Date.now())
+  const [expanded, setExpanded] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const toggleRef = useRef<HTMLButtonElement>(null)
+  const detailId = useId()
+
+  const info = useMemo(
+    () =>
+      resolveRunningBarInfo({
+        list,
+        fallbackStartedAt,
+        thinkingLabel: t('convo.live.thinking'),
+        workingLabel: t('convo.workingNow'),
+        toolDisplayName: toolName,
+        thoughtTitleOf: thoughtTitle,
+        partTimeOf: (p) => partTime.get(p),
+      }),
+    [list, fallbackStartedAt],
+  )
+
+  const hasDetail = Boolean(info.fullText || info.desc)
+  const startedAt = info.startedAt || mountedAtRef.current
+  const elapsedText = formatElapsedClock(computeElapsedMs(startedAt, now))
+
+  useEffect(() => {
+    if (!hasDetail && expanded) setExpanded(false)
+  }, [hasDetail, expanded])
+
+  useEffect(() => {
+    if (!expanded) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setExpanded(false)
+        toggleRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [expanded])
+
+  // If the bar unmounts (turn finished) while focus is inside it, move focus to
+  // the composer input instead of letting focus drop to document.body.
+  useEffect(() => {
+    const el = rootRef.current
+    return () => {
+      if (!el || typeof document === 'undefined') return
+      if (document.activeElement && el.contains(document.activeElement)) {
+        const dock = el.closest('.convo-dock')
+        const input = dock?.querySelector<HTMLElement>('.composer-input')
+        if (input && !input.hasAttribute('disabled')) input.focus()
+      }
+    }
+  }, [])
+
+  const fullBody = info.fullText || info.desc
+
+  return (
+    <div className={'convo-runbar' + (expanded ? ' is-open' : '')} ref={rootRef} role="region" aria-label={t('convo.runbar.region')}>
+      {expanded && fullBody && (
+        <div className="convo-runbar-detail" id={detailId}>
+          <div className="convo-runbar-detail-head">
+            <span className="convo-runbar-detail-title">{info.toolLabel}</span>
+            <button
+              type="button"
+              className="convo-runbar-detail-close"
+              aria-label={t('convo.runbar.collapse')}
+              onClick={() => {
+                setExpanded(false)
+                toggleRef.current?.focus()
+              }}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <pre className="convo-runbar-detail-body">{fullBody}</pre>
+        </div>
+      )}
+      <div className="convo-runbar-row">
+        <span className="convo-runbar-dot" aria-hidden="true" />
+        {hasDetail ? (
+          <button
+            ref={toggleRef}
+            type="button"
+            className="convo-runbar-info"
+            aria-expanded={expanded}
+            aria-controls={expanded ? detailId : undefined}
+            aria-label={expanded ? t('convo.runbar.collapse') : t('convo.runbar.expand')}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span className="convo-runbar-text">
+              <span className="convo-runbar-tool">{info.toolLabel}</span>
+              {info.desc && (
+                <>
+                  <span className="convo-runbar-sep" aria-hidden="true">{t('convo.runbar.sep')}</span>
+                  <span className="convo-runbar-desc">{info.desc}</span>
+                </>
+              )}
+            </span>
+          </button>
+        ) : (
+          <span className="convo-runbar-info is-plain">
+            <span className="convo-runbar-text">
+              <span className="convo-runbar-tool">{info.toolLabel}</span>
+            </span>
+          </span>
+        )}
+        <span className="convo-runbar-meta">
+          <span className="convo-runbar-dotsep" aria-hidden="true">·</span>
+          <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
+            {elapsedText}
+          </span>
+          {onInterrupt && (
+            <>
+              <span className="convo-runbar-dotsep" aria-hidden="true">·</span>
+              <button
+                type="button"
+                className="convo-runbar-stop"
+                onClick={onInterrupt}
+                disabled={interruptDisabled}
+                aria-label={stopNote || t('convo.runbar.stop')}
+                title={stopNote || t('convo.stop')}
+              >
+                <Square size={10} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                <span>{t('convo.runbar.stop')}</span>
+              </button>
+            </>
+          )}
+        </span>
+      </div>
     </div>
   )
 }
@@ -6038,7 +6233,12 @@ const FAILED_KINDS: Record<string, I18nKey> = {
   invalid_request: 'convo.failed.invalid_request',
   compact_failed: 'convo.failed.compact_failed',
 }
-export const failedWhy = (kind: string) => t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
+export const failedWhy = (kind: string) => {
+  if (kind.startsWith('exit_code:')) return t('convo.failed.exit_code', { code: kind.slice('exit_code:'.length) })
+  if (kind.startsWith('exit_signal:')) return t('convo.failed.exit_signal', { signal: kind.slice('exit_signal:'.length) })
+  if (kind === 'crash') return t('convo.failed.crash')
+  return t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
+}
 
 // The branch's commits its upstream has not, and it has not of its upstream
 // (GET …/git, read on the host: kept 5 s by the gateway), for the status
@@ -7108,8 +7308,9 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
           const failed = display.primary === 'failed' ? r.failed : undefined
           const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
-          // (At rest, nothing to say of it but when; interrupted turns explicitly say "已中断".)
-          const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted
+          const exited = !r.lost && !r.reconnecting && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.exited
+          // (At rest, nothing to say of it but when; interrupted/exited turns explicitly say so.)
+          const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted || exited
           const since = stamp(r, now)
           // (Its turn over, work of its left going — subagents, commands —: said in
           // words by its time, as its dot alone did not say it; what goes on, in its
@@ -7152,14 +7353,20 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               )
             : undefined
           const reasonTag = g.kind === 'todo' ? todoReasonOf(r) : null
+          const exitedTag = g.kind !== 'todo' && exited
           const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
-            since || bgWords || drafted || reasonTag || (!flat && mark) ? (
+            since || bgWords || drafted || reasonTag || exitedTag || (!flat && mark) ? (
               <span className="convo-list-when">
                 {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
                 {reasonTag && (
                   <span className={'convo-list-reason is-' + reasonTag.tone} data-reason={reasonTag.key}>
                     {t(reasonTag.key)}
+                  </span>
+                )}
+                {exitedTag && (
+                  <span className="convo-list-exited" data-exited="">
+                    {t('convo.status.exited')}
                   </span>
                 )}
                 {/* (The words in their own span: a single-line row's menu button
@@ -7332,13 +7539,15 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                       const base = t(
                         display.primary === 'failed'
                           ? 'convo.status.failed'
-                          : interrupted
-                            ? 'convo.status.interrupted'
-                            : display.primary === 'bg'
-                              ? 'convo.status.bg'
-                              : display.primary === 'stale'
-                                ? 'convo.status.bgStale'
-                                : (`convo.status.${display.primary}` as I18nKey),
+                          : exited
+                            ? 'convo.status.exited'
+                            : interrupted
+                              ? 'convo.status.interrupted'
+                              : display.primary === 'bg'
+                                ? 'convo.status.bg'
+                                : display.primary === 'stale'
+                                  ? 'convo.status.bgStale'
+                                  : (`convo.status.${display.primary}` as I18nKey),
                       )
                       return rowBgNote ? `${base} · ${rowBgNote}` : base
                     })()}
@@ -7731,9 +7940,11 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                     ? 'convo.status.failed'
                     : tipMark === 'done'
                       ? 'convo.status.done'
-                      : !tipRow.lost && tipRow.interrupted
-                        ? 'convo.status.interrupted'
-                        : null
+                      : !tipRow.lost && tipRow.exited
+                        ? 'convo.status.exited'
+                        : !tipRow.lost && tipRow.interrupted
+                          ? 'convo.status.interrupted'
+                          : null
         const tipSecondaryBg =
           (tipDisplay.primary === 'done' || tipDisplay.primary === 'failed') && tipDisplay.hasBg
             ? formatBgRunningNote(countBgWork({ bgN: tipRow.bgN, cmds: tipRow.cmds, tasks: tipRow.tasks, bgOverflow: tipRow.bgOverflow }), t, 'convo.status.bg')
@@ -8597,6 +8808,8 @@ const ListItem = memo(
         )
       case 'answer':
         return <Answer it={it} onCopy={copy} onShow={onShow} />
+      case 'turnFooter':
+        return <TurnFooter it={it} onShow={onShow} />
       case 'text':
         return (
           <div className={'convo-md convo-mid' + (brief(it.text) ? ' is-brief' : '')}>
@@ -8619,6 +8832,10 @@ function sameItem(a: Item, b: Item): boolean {
     case 'answer': {
       const o = b as typeof a
       return a.text === o.text && a.truncated === o.truncated && a.ts === o.ts && a.span === o.span && sameEdits(a.edits, o.edits)
+    }
+    case 'turnFooter': {
+      const o = b as typeof a
+      return a.ts === o.ts && a.span === o.span && sameEdits(a.edits, o.edits)
     }
     case 'text': {
       const o = b as typeof a
@@ -8709,8 +8926,9 @@ function TroubleNote({ t: tr }: { t: ConvoTrouble }) {
 // A finished turn's way there, folded: what it did, in a line, to open it by.
 function FoldLine({ label, summary, open, onToggle }: { label: string; summary?: FoldStepSummary; open: boolean; onToggle: (open: boolean) => void }) {
   const hasFailed = !!summary && summary.failedTotal > 0
+  const hasRejected = !!summary && summary.rejectedTotal > 0
   return (
-    <button type="button" className={'convo-work-head convo-fold' + (hasFailed ? ' is-failed' : '')} data-aside="" aria-expanded={open} onClick={() => onToggle(!open)}>
+    <button type="button" className={'convo-work-head convo-fold' + (hasFailed ? ' is-failed' : '') + (hasRejected ? ' is-rejected' : '')} data-aside="" aria-expanded={open} onClick={() => onToggle(!open)}>
       <ChevronRight size={16} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
       <span className="convo-work-text">
         {summary && summary.parts.length > 0
@@ -8719,10 +8937,20 @@ function FoldLine({ label, summary, open, onToggle }: { label: string; summary?:
                 {idx > 0 && t('convo.listSep')}
                 {p.text}
                 {p.failedText && <span className="convo-failed is-inline">{p.failedText}</span>}
+                {p.rejectedText && (
+                  <span className="convo-rejected is-inline" data-rejected-summary="">
+                    {p.rejectedText}
+                  </span>
+                )}
               </Fragment>
             ))
           : label}
       </span>
+      {hasRejected && (
+        <span className="convo-fold-rej-mark" aria-hidden="true">
+          <Ban size={13} />
+        </span>
+      )}
     </button>
   )
 }
@@ -9908,7 +10136,6 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
 }
 
 // The agent's answer: its text, what the turn changed, copy and when.
-const CARD_FILES = 6 // files listed on a turn's card; the rest in the panel
 
 function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string) => void }) {
   const [showRaw, setShowRaw] = useState(false)
@@ -9941,6 +10168,106 @@ function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string
   )
 }
 
+function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow: (key: string, path?: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
+  const totalFiles = edits.files.length + (edits.more ?? 0)
+  const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+  return (
+    <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
+      <button
+        type="button"
+        className="convo-edits-pill"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <LineCounts add={edits.add} del={edits.del} />
+        {(edits.add > 0 || edits.del > 0) && <span className="convo-edits-dot" aria-hidden="true">·</span>}
+        <span className="convo-edits-count">
+          {t(totalFiles === 1 ? 'convo.changesBadge1' : 'convo.changesBadge', { n: totalFiles })}
+        </span>
+        <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+      </button>
+      {open && (
+        <div className="convo-changes convo-edits-drawer">
+          <div className="convo-changes-head">
+            <span>
+              {t(totalFiles === 1 ? 'convo.changes1' : 'convo.changes', { n: totalFiles })}{' '}
+              <LineCounts add={edits.add} del={edits.del} />
+            </span>
+            <button type="button" className="btn btn-ghost convo-changes-see" onClick={() => onShow(turnKey)}>
+              {t('convo.changesOpenPanel')}
+            </button>
+          </div>
+          {edits.files.map((f) => {
+            const fileOpen = !!openFiles[f.path]
+            return (
+              <div key={f.path} className={'convo-changes-file-wrap' + (fileOpen ? ' is-open' : '')}>
+                <button
+                  type="button"
+                  className="convo-changes-file"
+                  aria-expanded={fileOpen}
+                  onClick={() => toggleFile(f.path)}
+                  title={f.path}
+                >
+                  <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+                  <span className="convo-changes-path">{shortPath(f.path)}</span>
+                  <LineCounts add={f.add} del={f.del} />
+                </button>
+                {fileOpen && (
+                  <div className="convo-inline-diff" data-inline-diff={f.path}>
+                    {f.tools.map((tl, idx) => {
+                      const h = tl.patch ?? created(tl)
+                      return (
+                        <div key={tl.id ? `${tl.id}-${idx}` : idx} className={'convo-panel-edit' + (madeFile(tl) ? ' is-new' : '')}>
+                          {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
+                          {tl.same ? (
+                            <div className="convo-hunk-gap">{t('convo.noChange')}</div>
+                          ) : h?.length ? (
+                            <Hunks hunks={h} cut={tl.patch_cut} />
+                          ) : tl.patch_cut ? (
+                            <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
+                          ) : (
+                            <Diff old={tl.old ?? ''} new={tl.new ?? ''} />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {(edits.more ?? 0) > 0 && (
+            <button type="button" className="convo-changes-file convo-changes-more" onClick={() => onShow(turnKey)}>
+              {t('convo.moreFiles', { n: edits.more ?? 0 })}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function WorkedDivider({ span }: { span: number }) {
+  return (
+    <div className="convo-worked-divider" data-worked-divider="">
+      <span className="convo-worked-line" aria-hidden="true" />
+      <span className="convo-worked-label">{t('convo.worked', { d: duration(span) })}</span>
+      <span className="convo-worked-line" aria-hidden="true" />
+    </div>
+  )
+}
+
+function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>; onShow: (key: string, path?: string) => void }) {
+  return (
+    <div className="convo-answer convo-turn-footer">
+      {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
+      {it.span !== undefined && <WorkedDivider span={it.span} />}
+    </div>
+  )
+}
+
 function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow: (key: string, path?: string) => void }) {
   const apiErr = useMemo(() => parseApiError(it.text), [it.text])
   return (
@@ -9953,36 +10280,12 @@ function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>;
           {it.truncated && <p className="convo-cut">{t('convo.cut')}</p>}
         </div>
       )}
-      {it.edits && (
-        <div className="convo-changes">
-          <div className="convo-changes-head">
-            <span>
-              {t(it.edits.files.length === 1 ? 'convo.changes1' : 'convo.changes', { n: it.edits.files.length })}{' '}
-              <LineCounts add={it.edits.add} del={it.edits.del} />
-            </span>
-            <button type="button" className="btn btn-ghost convo-changes-see" onClick={() => onShow(it.key)}>
-              {t('convo.seeChanges')}
-            </button>
-          </div>
-          {it.edits.files.slice(0, CARD_FILES).map((f) => (
-            <button key={f.path} type="button" className="convo-changes-file" onClick={() => onShow(it.key, f.path)} title={f.path}>
-              <span className="convo-changes-path">{shortPath(f.path)}</span>
-              <LineCounts add={f.add} del={f.del} />
-              <ChevronRight size={14} aria-hidden="true" />
-            </button>
-          ))}
-          {Math.max(it.edits.files.length - CARD_FILES, 0) + (it.edits.more ?? 0) > 0 && (
-            <button type="button" className="convo-changes-file convo-changes-more" onClick={() => onShow(it.key)}>
-              {t('convo.moreFiles', { n: Math.max(it.edits.files.length - CARD_FILES, 0) + (it.edits.more ?? 0) })}
-            </button>
-          )}
-        </div>
-      )}
+      {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
       <div className="convo-meta">
-        {it.span !== undefined && <span>{t('convo.worked', { d: duration(it.span) })}</span>}
         <span>{clock(it.ts)}</span>
         <MetaActs copy={() => onCopy(it.text)} />
       </div>
+      {it.span !== undefined && <WorkedDivider span={it.span} />}
     </div>
   )
 }
@@ -10168,8 +10471,10 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
     .filter((c) => counts.has(c))
     .map((c) => said(c, tools.filter((tl) => category(tl.name) === c)))
     .join(t('convo.sep'))
-  const failedOnes = tools.filter((tl) => tl.error)
+  const failedOnes = tools.filter((tl) => tl.error && !tl.rejected)
   const failed = failedOnes.length
+  const rejectedOnes = tools.filter((tl) => tl.rejected)
+  const rejected = rejectedOnes.length
   const busy = it.busy
   const now = useTick(!!busy)
   // (Of thinking only: that it thought, and the start of it.)
@@ -10285,6 +10590,16 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
               <>
                 {t('convo.sep')}
                 <span className="convo-failed is-inline">{failed === 1 ? t('convo.failedOne', { s: clip(object(failedOnes[0]).text, 32) }) : t('convo.failed', { n: failed })}</span>
+              </>
+            )}
+            {rejected > 0 && (
+              <>
+                {t('convo.sep')}
+                <span className="convo-rejected is-inline">
+                  <Ban size={12} aria-hidden="true" />
+                  {t('convo.toolRejected')}
+                  {rejected > 1 ? ` ×${rejected}` : ''}
+                </span>
               </>
             )}
           </span>
@@ -10716,7 +11031,7 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
   const gap = tail ? (tool.omitted ? t('convo.omittedLines', { n: tool.omitted }) : t('convo.omitted')) : ''
   const result = tail ? (head ?? '') + (head && !head.endsWith('\n') ? '\n' : '') + gap + '\n' + tail : head
   return (
-    <div className={'convo-step' + (tool.error ? ' is-error' : '')} data-tool={tool.id}>
+    <div className={'convo-step' + (tool.rejected ? ' is-rejected' : tool.error ? ' is-error' : '')} data-tool={tool.id}>
       <button
         type="button"
         className="convo-step-head"
@@ -10734,7 +11049,18 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
         <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tool.name)}</span>
         <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
         {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
-        {tool.error && <span className="convo-failed">{code ? t('convo.exitCode', { n: code }) : t('convo.toolFailed')}</span>}
+        {tool.rejected ? (
+          <span className="convo-rejected" data-tool-status="rejected">
+            <Ban size={13} aria-hidden="true" />
+            {t('convo.toolRejected')}
+          </span>
+        ) : tool.error ? (
+          <span className="convo-failed" data-tool-status="failed">{code ? t('convo.exitCode', { n: code }) : t('convo.toolFailed')}</span>
+        ) : tool.done ? (
+          <span className="convo-step-ok" data-tool-status="ok" aria-label={t('convo.toolOk')} title={t('convo.toolOk')}>
+            <Check size={13} strokeWidth={2} aria-hidden="true" />
+          </span>
+        ) : null}
       </button>
       {open && (
         <div className="convo-step-body">

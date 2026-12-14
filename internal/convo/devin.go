@@ -547,8 +547,11 @@ func dvTool(tc dvToolCall) *Tool {
 // dvApply fills in a call with what it gave back.
 func dvApply(t *Tool, r dvRow) {
 	t.Done = true
-	failed := (r.OK != nil && !*r.OK) || (r.Exit != nil && *r.Exit != 0)
+	canceled := isDevinCanceledResult(r)
+	rejected := !canceled && isDevinRejectedResult(r)
+	failed := (r.OK != nil && !*r.OK) || (r.Exit != nil && *r.Exit != 0) || rejected
 	t.Error = failed
+	t.Rejected = rejected
 	text := r.C
 	if f := strings.TrimSpace(r.Fail); f != "" && failed && !strings.Contains(text, f) {
 		text = strings.TrimSpace(f + "\n" + text)

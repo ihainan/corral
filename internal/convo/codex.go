@@ -1227,7 +1227,8 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 	if len(it.Parsed) > 0 && it.Parsed[0].Cmd != "" {
 		cmd = it.Parsed[0].Cmd // (what it means to run, without the shell it runs it in)
 	}
-	failed := it.Status == "failed" || (it.ExitCode != nil && *it.ExitCode != 0)
+	rejected := it.Status == "declined" || it.Status == "rejected" || isCodexRejectedResult(it.Output)
+	failed := it.Status == "failed" || rejected || (it.ExitCode != nil && *it.ExitCode != 0)
 	out := it.Output
 	if it.ExitCode != nil && *it.ExitCode != 0 {
 		out = fmt.Sprintf("Exit code %d\n%s", *it.ExitCode, out)
@@ -1245,6 +1246,7 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 				continue
 			}
 			t.Done, t.Error = it.Status != "in_progress", failed
+			t.Rejected = t.Rejected || rejected
 			t.setResult(clean(out))
 			t.ResultLines = lineCount(out)
 		}
@@ -1269,6 +1271,7 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 		t.Detail, t.detailCut = detail, dcut
 	}
 	t.Done, t.Error = it.Status != "in_progress", failed
+	t.Rejected = t.Rejected || rejected
 	t.setResult(clean(out))
 	t.ResultLines = lineCount(out)
 	if _, ok := c.seen[id]; ok {
@@ -1612,7 +1615,8 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			break
 		}
 	}
-	failed := out.failed || codexExit.MatchString(out.text)
+	rejected := isCodexRejectedResult(out.text)
+	failed := out.failed || rejected || codexExit.MatchString(out.text)
 	for i, t := range ts {
 		if t.waits && !failed {
 			continue // (taken, not answered: their next message answers it)
@@ -1624,6 +1628,7 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			t.Images = out.images
 		}
 		t.Error = t.Error || failed // (as told when done: what came back does not undo it)
+		t.Rejected = t.Rejected || rejected
 		// (A subagent sent off: its id, by which its own log is opened, and
 		// the name it goes by.)
 		if t.Name == "Agent" && !failed && t.AgentID == "" {
@@ -1655,6 +1660,22 @@ var (
 	codexExit   = regexp.MustCompile(`(?m)^Process exited with code [1-9]`)
 	codexHead   = regexp.MustCompile(`^Script (completed|failed)\nWall time [^\n]*\n(Output:\n)?`)
 )
+
+func isCodexRejectedResult(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		strings.Contains(low, "user denied") ||
+		strings.Contains(low, "user declined") ||
+		strings.Contains(low, "approval rejected") ||
+		strings.Contains(low, "exec command rejected") ||
+		strings.Contains(low, "patch rejected")
+}
 
 var (
 	patchStr   = regexp.MustCompile(`"\*\*\* Begin Patch(?:[^"\\]|\\.)*"`)

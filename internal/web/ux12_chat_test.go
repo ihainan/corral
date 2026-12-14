@@ -528,7 +528,6 @@ func TestUX12ReconnectingSessionErrorCodes(t *testing.T) {
 	})
 	mustStatus(t, r, 201, "open tmux")
 	sid := r.json()["id"].(string)
-	uid := h.userID(admin)
 
 	srv.SetRejectDials(true)
 	srv.DropConnections()
@@ -553,41 +552,16 @@ func TestUX12ReconnectingSessionErrorCodes(t *testing.T) {
 		t.Fatalf("tmux/focus-pane error = %v, want session_reconnecting (body=%s)", got, focusRes.Body)
 	}
 
-	// C47: POST /api/alerts/answer while reconnecting returns 409 session_reconnecting.
-	wReconn := h.srv.waitAlerts.begin("ux12-reconn")
-	if !h.srv.waitAlerts.send(&waitAlert{
-		tag:     "ux12-reconn",
-		wait:    wReconn,
-		user:    uid,
-		session: sid,
-		pane:    "%0",
-		keys:    map[string]bool{"1": true},
-		token:   "tok-ux12-reconn",
-	}, func() bool { return true }) {
-		t.Fatal("failed to register reconnecting waitAlert")
-	}
+	// Push quick-reply is disabled: POST /api/alerts/answer always returns 410 alert_gone.
 	ansReconn := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-ux12-reconn", "key": "1"})
-	mustStatus(t, ansReconn, http.StatusConflict, "alerts/answer while reconnecting")
-	if got := ansReconn.json()["error"]; got != "session_reconnecting" {
-		t.Fatalf("alerts/answer reconnecting error = %v, want session_reconnecting (body=%s)", got, ansReconn.Body)
+	mustStatus(t, ansReconn, http.StatusGone, "alerts/answer disabled while reconnecting")
+	if got := ansReconn.json()["error"]; got != "alert_gone" {
+		t.Fatalf("alerts/answer reconnecting error = %v, want alert_gone (body=%s)", got, ansReconn.Body)
 	}
 
-	// C47: POST /api/alerts/answer after session removed returns 410 session_ended.
-	wEnded := h.srv.waitAlerts.begin("ux12-ended")
-	if !h.srv.waitAlerts.send(&waitAlert{
-		tag:     "ux12-ended",
-		wait:    wEnded,
-		user:    uid,
-		session: "nonexistent-session-id",
-		pane:    "%0",
-		keys:    map[string]bool{"1": true},
-		token:   "tok-ux12-ended",
-	}, func() bool { return true }) {
-		t.Fatal("failed to register ended waitAlert")
-	}
 	ansEnded := admin.do("POST", "/api/alerts/answer", map[string]any{"token": "tok-ux12-ended", "key": "1"})
-	mustStatus(t, ansEnded, http.StatusGone, "alerts/answer for ended session")
-	if got := ansEnded.json()["error"]; got != "session_ended" {
-		t.Fatalf("alerts/answer ended error = %v, want session_ended (body=%s)", got, ansEnded.Body)
+	mustStatus(t, ansEnded, http.StatusGone, "alerts/answer disabled for ended session")
+	if got := ansEnded.json()["error"]; got != "alert_gone" {
+		t.Fatalf("alerts/answer ended error = %v, want alert_gone (body=%s)", got, ansEnded.Body)
 	}
 }

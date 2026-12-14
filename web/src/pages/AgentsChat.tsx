@@ -82,7 +82,25 @@ import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
-import { convoExitedAt, isExitedTurn, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+
+// Tracks abnormal exits detected from conversation logs that the user has
+// already opened/viewed (keyed by agentKey -> exit signature), so switching
+// away does not push the viewed abnormal exit back into "Needs you".
+const seenAbnormalLogExits = new Map<string, string>()
+
+function noteAbnormalLogExitSeen(key: string, sig: string) {
+  if (!key || !sig) return
+  seenAbnormalLogExits.set(key, sig)
+  if (seenAbnormalLogExits.size > 200) {
+    const first = seenAbnormalLogExits.keys().next().value
+    if (first !== undefined) seenAbnormalLogExits.delete(first)
+  }
+}
+
+function isAbnormalLogExitSeen(key: string, sig: string): boolean {
+  return !!key && !!sig && seenAbnormalLogExits.get(key) === sig
+}
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
 import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
@@ -1833,6 +1851,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               convoWorkingSince: overlay.convoWorkingSince,
               convoExited: overlay.exited,
               convoExitedAt: overlay.exitedAt,
+              convoExitAbnormal: overlay.exitAbnormal,
+              herdrExited: r.a.exited,
+              herdrExitAbnormal: r.a.exit_abnormal,
               tmux: e!.s.persistence === 'tmux',
             })
             const endedForRow = overlay.endedCmds
@@ -3693,6 +3714,10 @@ function buildAgentListRows(opts: {
         ''
       const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
       const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
+      const abnormalSig = overlay.exitAbnormal ? `${overlay.exitedAt ?? ''}:${overlay.exitReason ?? ''}` : ''
+      if (abnormalSig && (sideCurrent || sideInSplit)) {
+        noteAbnormalLogExitSeen(e.key, abnormalSig)
+      }
       const rec = reconcileAgentStatus({
         herdrStatus: r.status,
         herdrRawStatus: raw,
@@ -3709,6 +3734,10 @@ function buildAgentListRows(opts: {
         convoWorkingSince: overlay.convoWorkingSince,
         convoExited: overlay.exited,
         convoExitedAt: overlay.exitedAt,
+        convoExitAbnormal: overlay.exitAbnormal,
+        herdrExited: r.a.exited,
+        herdrExitAbnormal: r.a.exit_abnormal,
+        abnormalExitSeen: sideCurrent || sideInSplit || (!!abnormalSig && isAbnormalLogExitSeen(e.key, abnormalSig)),
         tmux: e.s.persistence === 'tmux',
       })
       const rawSt = rec.sideStatus
@@ -3772,8 +3801,11 @@ function buildAgentListRows(opts: {
         lostAt: r.lost ? r.lostAt : undefined,
         bg: bg,
         bgN: r.lost ? undefined : r.a.bg_n,
-        failed: failedOf(r, st),
+        failed: failedOf(r, st) || (st === 'done' && rec.exitAbnormal ? (overlay.exitReason || 'crash') : undefined),
         exited: rec.exited || undefined,
+        exitAbnormal: rec.exitAbnormal || undefined,
+        exitCode: r.a.exit_code,
+        exitSignal: r.a.exit_signal,
         interrupted,
         model: r.lost ? undefined : r.a.model,
         glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
@@ -4045,8 +4077,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     return convo.endedCmds
   }, [convo.status, convo.failing, convo.bind, convo.endedCmds, cur.pane])
   const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
-  const convoEndedExited = useMemo(() => isExitedTurn(convo.entries), [convo.entries])
-  const convoEndedExitedAt = useMemo(() => convoExitedAt(convo.entries), [convo.entries])
+  const convoExitInfo = useMemo(() => classifyConvoExit(convo.entries), [convo.entries])
+  const convoEndedExited = convoExitInfo.exited
+  const convoEndedExitedAt = convoExitInfo.at
+  const convoEndedExitAbnormal = convoExitInfo.abnormal
   const reconciled = useMemo(() => {
     if (!row) return null
     const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(row.a.status as AgentStatus) ? (row.a.status as AgentStatus) : 'unknown'
@@ -4067,9 +4101,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoWorkingSince,
       convoExited: convoEndedExited,
       convoExitedAt: convoEndedExitedAt,
+      convoExitAbnormal: convoEndedExitAbnormal,
+      herdrExited: row.a.exited,
+      herdrExitAbnormal: row.a.exit_abnormal,
+      abnormalExitSeen: true,
       tmux: cur.s.persistence === 'tmux',
     })
-  }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt])
+  }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal])
   // What the bar says of it: reconciled from the shared summary row (both herdr
   // and watched tmux) and the live conversation; an unwatched legacy tmux pane
   // falls back to its process file / log.
@@ -7452,6 +7490,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
       onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
+      onInterrupt={!pi && canPress ? () => press('stop') : undefined}
+      interruptDisabled={sending || !!(said?.busy && said.bind === bindKey)}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}

@@ -500,7 +500,7 @@ function memoryStore(initial = {}) {
   assert.equal(readEntry(zhBlock, 'host.credentialUnreadable'), '已保存的密码或密钥无法解密，请重新输入')
   assert.equal(
     readEntry(zhBlock, 'picker.herdrSuggest'),
-    '安装 herdr：支持跨窗格的子智能体树、单窗格实时终端与读屏推送快捷回复。',
+    '安装 herdr：支持跨窗格的子智能体树与单窗格实时终端。',
   )
   for (const key of [
     'access.missing.unreadableCred',

@@ -805,6 +805,11 @@ export interface HerdrAgent {
   bg_since?: number
   // Claude Code done or idle: the kind of the API error its turn ended on ("rate_limit", "server_error", …).
   failed?: string
+  // Exited process metadata (herdr / tmux remain-on-exit): normal exit vs abnormal (non-zero code / signal / crash).
+  exited?: boolean
+  exit_code?: number
+  exit_signal?: string
+  exit_abnormal?: boolean
   // Claude Code: the model its last turn read was answered by (once one has been read).
   model?: string
   // Commands it left running in the background (done or idle): how many, the first listed.

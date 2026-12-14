@@ -374,7 +374,8 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 		t.Images = imgCount
 	}
 
-	failed := r.Status == "ERROR" || strings.TrimSpace(r.Error) != ""
+	rejected := isAgyRejectedResult(r.Status, r.Error, body)
+	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
 	resText := body
 	if failed && strings.TrimSpace(r.Error) != "" {
 		if resText == "" {
@@ -386,6 +387,7 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 
 	t.Done = true
 	t.Error = failed
+	t.Rejected = rejected
 	cleaned := clean(resText)
 	t.setResult(cleaned)
 	t.ResultLines = lineCount(cleaned)
@@ -688,19 +690,36 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 		}
 	case "Edit":
 		t.Detail = d(str("Path", "TargetFile", "file_path", "path"))
-		oldStr := str("Target", "TargetContent", "old_string")
-		newStr := str("Replacement", "ReplacementContent", "new_string")
-		t.Old = d(oldStr)
-		t.New = d(newStr)
-		if oldStr != "" || newStr != "" {
-			if oldStr == newStr {
-				t.Same = true
-			} else {
-				if oldStr != "" {
-					t.Del = lineCount(oldStr)
+		if editsRaw, ok := args["Edits"].([]any); ok && len(editsRaw) > 0 {
+			var olds, news []string
+			for _, ed := range editsRaw {
+				if m, ok := ed.(map[string]any); ok {
+					o, _ := m["Target"].(string)
+					n, _ := m["Replacement"].(string)
+					olds = append(olds, o)
+					news = append(news, n)
+					if o != n {
+						a, del := replaced(o, n)
+						t.Add += a
+						t.Del += del
+					}
 				}
-				if newStr != "" {
-					t.Add = lineCount(newStr)
+			}
+			t.Old = d(strings.Join(olds, "\n…\n"))
+			t.New = d(strings.Join(news, "\n…\n"))
+			if t.Add == 0 && t.Del == 0 && len(olds) > 0 {
+				t.Same = true
+			}
+		} else {
+			oldStr := str("Target", "TargetContent", "old_string")
+			newStr := str("Replacement", "ReplacementContent", "new_string")
+			t.Old = d(oldStr)
+			t.New = d(newStr)
+			if oldStr != "" || newStr != "" {
+				if oldStr == newStr {
+					t.Same = true
+				} else {
+					t.Add, t.Del = replaced(oldStr, newStr)
 				}
 			}
 		}
@@ -714,11 +733,10 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 					n, _ := m["ReplacementContent"].(string)
 					olds = append(olds, o)
 					news = append(news, n)
-					if o != "" {
-						t.Del += lineCount(o)
-					}
-					if n != "" {
-						t.Add += lineCount(n)
+					if o != n {
+						a, del := replaced(o, n)
+						t.Add += a
+						t.Del += del
 					}
 				}
 			}
@@ -775,6 +793,31 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 		}
 	}
 	return t
+}
+
+func isAgyRejectedResult(status, errText, body string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "REJECTED", "DENIED":
+		return true
+	}
+	for _, s := range []string{errText, body} {
+		low := strings.ToLower(strings.TrimSpace(s))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "rejected by user") ||
+			strings.Contains(low, "rejected by the user") ||
+			strings.Contains(low, "user rejected") ||
+			strings.Contains(low, "user denied") ||
+			strings.Contains(low, "denied by user") ||
+			strings.Contains(low, "denied by the user") ||
+			strings.Contains(low, "permission denied") ||
+			strings.Contains(low, "user declined") ||
+			strings.Contains(low, "not approved") {
+			return true
+		}
+	}
+	return false
 }
 
 func agyParseAsks(args map[string]any) []Ask {

@@ -21,6 +21,8 @@ export type Item =
   // What the agent wrote between its steps: shown as it is, as its answer is.
   | { kind: 'text'; key: string; text: string; truncated?: boolean }
   | { kind: 'answer'; key: string; text: string; truncated?: boolean; ts?: string; span?: number; edits: Edits | null }
+  // Footer for a finished turn that had edits or duration without a trailing assistant text reply.
+  | { kind: 'turnFooter'; key: string; ts?: string; span?: number; edits: Edits | null }
   // What a rewind took back (the agent no longer has it): one line, in its place.
   | { kind: 'gone'; key: string; entries: ConvoEntry[] }
 
@@ -218,10 +220,10 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
     }
     return noteItem(e)
   }
-  let turn: { from?: string; steps: Step[]; to?: string; key: string; bangRunning?: boolean } | null = null
+  let turn: { from?: string; steps: Step[]; to?: string; durationMs?: number; key: string; bangRunning?: boolean } | null = null
   const end = (last: boolean) => {
     if (!turn) return
-    const { steps, key, from, to, bangRunning } = turn
+    const { steps, key, from, to, durationMs, bangRunning } = turn
     turn = null
     const goesOn = last && live
     // (Thinking with nothing in it, as Claude Code mostly logs it, is not a
@@ -281,6 +283,13 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
     }
     // (How long it worked, where it did any work: thinking counts, shown or not.)
     const worked = steps.slice(0, tail).some((x) => !isNote(x) && x.kind !== 'text')
+    const computedSpan =
+      worked && durationMs && durationMs >= 1000
+        ? durationMs
+        : worked && from && to && ms(to) - ms(from) >= 1000
+          ? ms(to) - ms(from)
+          : undefined
+    const turnEdits = edits(work)
     if (answer.length)
       out.push({
         kind: 'answer',
@@ -290,8 +299,16 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
         ts: partTime.get(answer[answer.length - 1]),
         // (Under a second, nothing worth the words — and a history imported
         // all at once, its turns told as of that moment, says "0s" each.)
-        span: worked && from && to && ms(to) - ms(from) >= 1000 ? ms(to) - ms(from) : undefined,
-        edits: edits(work),
+        span: computedSpan,
+        edits: turnEdits,
+      })
+    else if (!goesOn && (turnEdits || computedSpan !== undefined))
+      out.push({
+        kind: 'turnFooter',
+        key: 'f' + key,
+        ts: to,
+        span: computedSpan,
+        edits: turnEdits,
       })
     for (const s of steps.slice(tail)) if (isNote(s)) out.push(makeNote(s))
   }
@@ -332,12 +349,13 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
       continue
     }
     if (!turn) turn = { key: 't' + e.seq, steps: [] } // (the log read begins mid-turn)
-    const tr: { steps: Step[]; to?: string } = turn
+    const tr = turn
     if (e.role !== 'assistant') {
       tr.steps.push(e) // (a note, or the summary of a compaction in the middle of the turn)
       continue
     }
     if (e.ts) tr.to = e.ts
+    if (e.duration_ms && e.duration_ms > 0) tr.durationMs = e.duration_ms
     e.parts.forEach((p, i) => {
       if (p.kind === 'image') return
       if (e.ts) partTime.set(p, e.ts)
@@ -574,4 +592,114 @@ export function verbOf(name: string): Verb | null {
 export const ms = (ts?: string) => {
   const v = ts ? Date.parse(ts) : NaN
   return isNaN(v) ? 0 : v
+}
+
+// Incremental prefix cache for `items(...)` on long conversations (hundreds of
+// turns): completed prefix turns whose entries did not change are reused in
+// O(1) without rescanning or recomputing per-turn edits/summaries.
+export interface ItemsCache {
+  compute: (entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }) => Item[]
+}
+
+const isTurnBoundaryEntry = (e: ConvoEntry): boolean =>
+  !e.gone && ((e.role === 'user' && !e.mid) || (e.role === 'note' && e.parts[0]?.event?.kind === 'scheduled'))
+
+export function createItemsCache(): ItemsCache {
+  let prevEntries: ConvoEntry[] = []
+  let prevItems: Item[] = []
+  let prevClaudeBang = false
+  // Maps entry index (at a top-level non-mid user turn boundary) -> item index in prevItems.
+  let turnEntryIdx: number[] = []
+  let turnItemIdx: number[] = []
+
+  const rebuildIndex = (entries: ConvoEntry[], list: Item[]) => {
+    const seqToItemIdx = new Map<number, number>()
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]
+      if (it.kind === 'user' && !it.e.mid) {
+        seqToItemIdx.set(it.e.seq, i)
+      }
+    }
+    turnEntryIdx = []
+    turnItemIdx = []
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]
+      if (e.role === 'user' && !e.mid && !e.gone) {
+        const itemIdx = seqToItemIdx.get(e.seq)
+        if (itemIdx !== undefined) {
+          turnEntryIdx.push(i)
+          turnItemIdx.push(itemIdx)
+        }
+      }
+    }
+  }
+
+  return {
+    compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
+      const claudeBang = !!opts?.claudeBang
+      if (prevEntries.length > 0 && claudeBang === prevClaudeBang && turnEntryIdx.length >= 2) {
+        // Find first index where entry reference or revision changed.
+        const minLen = Math.min(prevEntries.length, entriesIn.length)
+        let firstDiff = 0
+        while (
+          firstDiff < minLen &&
+          prevEntries[firstDiff] === entriesIn[firstDiff] &&
+          prevEntries[firstDiff].rev === entriesIn[firstDiff].rev
+        ) {
+          firstDiff++
+        }
+        // Keep a 1-turn safety margin before firstDiff so cross-entry pairing
+        // (goalOnce, commandsOnce, mergeNotes, gone runs) can never leak across the cut.
+        let safeIdx = -1
+        for (let t = turnEntryIdx.length - 1; t >= 0; t--) {
+          if (turnEntryIdx[t] < firstDiff && t > 0) {
+            // Back up one more turn if there is a previous entry boundary right before it
+            // (e.g. a /goal event note immediately preceding the user message).
+            const candidate = turnEntryIdx[t - 1]
+            if (candidate > 0 && isTurnBoundaryEntry(entriesIn[candidate])) {
+              safeIdx = t - 1
+              break
+            }
+          }
+        }
+        if (safeIdx >= 0) {
+          const cutEntry = turnEntryIdx[safeIdx]
+          const cutItem = turnItemIdx[safeIdx]
+          const prefixItems = prevItems.slice(0, cutItem)
+          const tailItems = items(entriesIn.slice(cutEntry), live, moving, opts)
+          const combined = prefixItems.concat(tailItems)
+          prevEntries = entriesIn
+          prevItems = combined
+          prevClaudeBang = claudeBang
+          // Update turn index only for the tail turns (O(tail) instead of O(N)!).
+          turnEntryIdx.length = safeIdx
+          turnItemIdx.length = safeIdx
+          const tailSeqToItem = new Map<number, number>()
+          for (let i = 0; i < tailItems.length; i++) {
+            const it = tailItems[i]
+            if (it.kind === 'user' && !it.e.mid) {
+              tailSeqToItem.set(it.e.seq, cutItem + i)
+            }
+          }
+          for (let i = cutEntry; i < entriesIn.length; i++) {
+            const e = entriesIn[i]
+            if (e.role === 'user' && !e.mid && !e.gone) {
+              const itemIdx = tailSeqToItem.get(e.seq)
+              if (itemIdx !== undefined) {
+                turnEntryIdx.push(i)
+                turnItemIdx.push(itemIdx)
+              }
+            }
+          }
+          return combined
+        }
+      }
+      const full = items(entriesIn, live, moving, opts)
+      prevEntries = entriesIn
+      prevItems = full
+      prevClaudeBang = claudeBang
+      rebuildIndex(entriesIn, full)
+      return full
+    },
+  }
 }

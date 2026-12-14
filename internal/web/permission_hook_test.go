@@ -1503,8 +1503,8 @@ func TestPermissionHookSubagentNotificationOnRegistration(t *testing.T) {
 	if !strings.Contains(n1.Title, "Explore") || !strings.Contains(n1.Body, "git status") {
 		t.Fatalf("subagent note missing agent_type or command: title=%q body=%q", n1.Title, n1.Body)
 	}
-	if len(n1.Actions) != 2 || n1.Actions[0].Action != "1" || n1.Actions[1].Action != "2" || n1.Answer == "" {
-		t.Fatalf("expected Allow/Deny quick-reply actions on verbatim Bash approval, got actions=%+v answer=%q", n1.Actions, n1.Answer)
+	if len(n1.Actions) != 0 || n1.Answer != "" {
+		t.Fatalf("subagent Bash approval must not carry quick-reply buttons or answer token, got actions=%+v answer=%q", n1.Actions, n1.Answer)
 	}
 
 	// Duplicate event for the same req ID must NOT re-notify.

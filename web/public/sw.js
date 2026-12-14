@@ -382,7 +382,9 @@ async function showAlert(pushed) {
   const body = (zh && n.body_zh) || n.body || ''
   const url = n.url || '/'
   const tag = n.tag || ''
-  const actions = Array.isArray(n.actions) && n.answer ? n.actions.map((a) => ({ action: a.action, title: (zh && a.title_zh) || a.title })) : []
+  // Quick-approve action buttons on push notifications are intentionally
+  // omitted so users always review the full approval card before acting.
+  const actions = []
 
   let list = []
   try {
@@ -522,9 +524,8 @@ async function showAlert(pushed) {
     silent: !!n.quiet,
     icon: '/icons/icon-192.png',
     badge: '/icons/icon-192.png',
-    // Buttons where the platform shows them (not iOS): an agent's choices.
     actions,
-    data: { url, answer: n.answer || null },
+    data: { url, answer: null },
   })
 }
 
@@ -533,37 +534,9 @@ self.addEventListener('notificationclick', (e) => {
   const data = e.notification.data || {}
   const url = new URL(data.url || '/', self.location.origin)
   if (url.origin !== self.location.origin) return
-  // A button: the choice is pressed in the pane, once, if the agent still
-  // waits as the alert said and its screen is unchanged (the gateway checks
-  // the alert's token); otherwise (or on any failure) the page opens on that
-  // pane's answer, to look first.
-  if (e.action && data.answer && /^[1-9]$/.test(e.action)) {
-    e.waitUntil(
-      fetch('/api/alerts/answer', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: data.answer, key: e.action }),
-      })
-        .then(async (res) => {
-          if (res.ok) return null
-          let code = res.status === 401 ? 'unauthenticated' : 'failed'
-          try {
-            const body = await res.json()
-            if (body && typeof body.error === 'string' && /^[a-z0-9_]{1,40}$/.test(body.error)) {
-              code = body.error
-            }
-          } catch {}
-          url.searchParams.set('answer_err', code)
-          return openPage(url)
-        })
-        .catch(() => {
-          url.searchParams.set('answer_err', 'network')
-          return openPage(url)
-        }),
-    )
-    return
-  }
+  // Any tap (including legacy action buttons on notifications shown before
+  // quick-reply removal) safely degrades to opening the approval card without
+  // submitting an answer.
   e.waitUntil(openPage(url))
 })
 

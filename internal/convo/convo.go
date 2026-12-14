@@ -119,6 +119,9 @@ type Entry struct {
 	// entry becomes gone later than it came (with a new Rev), never back,
 	// but for OpenCode's /redo.
 	Gone bool `json:"gone,omitempty"`
+	// DurationMs records the turn duration in milliseconds when reported
+	// explicitly by the agent log (e.g. Claude Code's turn_duration row).
+	DurationMs int64 `json:"duration_ms,omitempty"`
 }
 
 // Queued is a message the person sent while the agent worked, which it has
@@ -429,6 +432,7 @@ type Tool struct {
 
 	Done        bool   `json:"done,omitempty"`
 	Error       bool   `json:"error,omitempty"`
+	Rejected    bool   `json:"rejected,omitempty"`
 	Result      string `json:"result,omitempty"`
 	ResultLines int    `json:"result_lines,omitempty"` // of the whole result, before it was cut
 	// Truncated: Result is the start of it; ResultTail, when there is one,

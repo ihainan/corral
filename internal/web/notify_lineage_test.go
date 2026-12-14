@@ -286,8 +286,8 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 	if n.Quiet {
 		t.Fatal("subagent needs-you alert should not be quiet")
 	}
-	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" || n.Actions[1].TitleZh != "拒绝" {
-		t.Fatalf("subagent translated actions = %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("subagent approval push must not attach quick-reply buttons or answer token: actions=%+v answer=%q", n.Actions, n.Answer)
 	}
 }
 
@@ -573,8 +573,8 @@ func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("case 3: expected 1 alert, got %d", len(got))
 	}
-	if len(got[0].Actions) != 2 || got[0].Answer == "" {
-		t.Fatalf("normal short command MUST carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
+	if len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("approval push must NOT carry quick-reply buttons or answer token: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
 	}
 }
 

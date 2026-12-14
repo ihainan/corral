@@ -937,6 +937,7 @@ type claudeRow struct {
 	TotalLinesAdded     int64           `json:"totalLinesAdded"`
 	TotalLinesRemoved   int64           `json:"totalLinesRemoved"`
 	TotalDuration       int64           `json:"totalDuration"`
+	DurationMs          int64           `json:"durationMs"`
 	StartTime           int64           `json:"startTime"`
 	ModelUsage          json.RawMessage `json:"modelUsage"`
 	HasUnknownModelCost bool            `json:"hasUnknownModelCost"`
@@ -1231,6 +1232,22 @@ func (c *Claude) line(b []byte) {
 		}
 		if r.Subtype == "turn_duration" {
 			c.turnOver(r.Timestamp)
+			if r.DurationMs > 0 {
+				for i := len(c.entries) - 1; i >= 0; i-- {
+					e := c.entries[i]
+					if e.Gone {
+						continue
+					}
+					if e.Role == RoleUser && !e.Mid {
+						break
+					}
+					if e.Role == RoleAssistant {
+						e.DurationMs = r.DurationMs
+						e.Rev = c.rev
+						break
+					}
+				}
+			}
 		}
 		if len(r.Retracted) > 0 { // (an answer the model's safeguards stopped, withdrawn as another model answers)
 			c.withdraw(r.Retracted)
@@ -2731,6 +2748,7 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	}
 	ref.t.Done = true
 	ref.t.Error = b.IsError
+	ref.t.Rejected = b.IsError && isClaudeRejectedResult(text)
 	ref.t.ResultLines = strings.Count(strings.TrimRight(text, "\n"), "\n") + 1
 	if text == "" {
 		ref.t.ResultLines = 0
@@ -2739,6 +2757,23 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	ref.t.Images, ref.t.Refs = images, refs
 	ref.e.Rev = c.rev
 	delete(c.tools, b.ToolUseID)
+}
+
+// isClaudeRejectedResult reports whether a Claude Code error tool_result came
+// from the user declining/rejecting tool execution rather than a runtime error.
+func isClaudeRejectedResult(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "the user doesn't want to proceed with this tool use") ||
+		strings.Contains(low, "user rejected tool use") ||
+		strings.Contains(low, "user declined") ||
+		strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		(strings.Contains(low, "permission to use ") && strings.Contains(low, "has been denied"))
 }
 
 // lineCount is how many lines s has ("" none; a last newline ends a line).

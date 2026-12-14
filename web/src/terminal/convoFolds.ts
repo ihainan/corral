@@ -38,28 +38,57 @@ export function isWakeNote(it: Item): boolean {
   return false
 }
 
+export interface ComputeFoldsOpts {
+  /** Also fold the latest turn once it is no longer live (turn ended). */
+  foldLatest?: boolean
+  /** Cache key (e.g. current UI language) for per-turn fold memoization. */
+  lang?: string
+}
+
+// Per-turn memoization keyed by the turn's first user Item reference so long
+// conversations (hundreds of finished turns) reuse earlier turns' folds in O(1).
+interface CachedTurnFold {
+  endItem: Item | null
+  foldLatest: boolean
+  lang: string
+  at: [number, FoldEntry][] // offsets relative to turnStart
+  of: [number, string][] // offsets relative to turnStart
+}
+const turnFoldCache = new WeakMap<Item, CachedTurnFold>()
+
 /**
  * Computes per-segment folds for finished turns (a non-mid user message
- * followed by a later non-mid user message). Within a finished turn, wake-up
- * notes split the turn into segments: each segment keeps its trailing `text`
- * (or `answer`) visible and folds only its preceding `work`/`text` items when
- * there are at least 2 of them.
+ * followed by a later non-mid user message, plus the latest turn when
+ * `opts.foldLatest` is true). Within a finished turn, wake-up notes split the
+ * turn into segments: each segment keeps its trailing `text` (or `answer` /
+ * `turnFooter`) visible and folds its preceding `work`/`text` items.
  */
 export function computeFolds(
   list: readonly Item[],
   tr: (key: I18nKey, params?: Record<string, string | number>) => string = t,
+  opts?: ComputeFoldsOpts,
 ): ConvoFolds {
   const at = new Map<number, FoldEntry>()
   const of = new Map<Item, string>()
+  const foldLatest = !!opts?.foldLatest
+  const lang = opts?.lang ?? (tr === t ? '' : 'custom')
   const starts: number[] = []
-  list.forEach((it, i) => {
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i]
     if (it.kind === 'user' && !it.e.mid) starts.push(i)
-  })
+  }
 
-  const foldSegment = (segStart: number, segEnd: number, isLast: boolean) => {
+  const foldSegment = (
+    segStart: number,
+    segEnd: number,
+    isLast: boolean,
+    outAt: [number, FoldEntry][],
+    outOf: [number, string][],
+    baseIdx: number,
+  ) => {
     let cut = -1
     for (let j = segEnd - 1; j >= segStart; j--) {
-      if (list[j].kind === 'answer') {
+      if (list[j].kind === 'answer' || list[j].kind === 'turnFooter') {
         cut = j
         break
       }
@@ -75,9 +104,8 @@ export function computeFolds(
     for (let j = segStart; j < cut; j++) {
       if (list[j].kind === 'work' || list[j].kind === 'text') way.push(j)
     }
-    if (way.length < 2) return
-    const key = 'fold:' + itemKey(list[way[0]])
-    const tools: { name: string; error?: boolean }[] = []
+    if (way.length === 0) return
+    const tools: { name: string; error?: boolean; rejected?: boolean }[] = []
     let textCount = 0
     for (const j of way) {
       const it = list[j]
@@ -88,32 +116,59 @@ export function computeFolds(
       if (it.kind !== 'work') continue
       for (const st of it.steps) if ('kind' in st && st.kind === 'tool' && st.tool) tools.push(st.tool)
     }
+    // Classic segment fold requires >= 2 items; when foldLatest is enabled on a
+    // finished turn, also fold a single Work item containing >= 2 tool calls or
+    // any rejected tool so the finished turn always collapses into one summary line.
+    const singleMultiWork = foldLatest && way.length === 1 && list[way[0]].kind === 'work' && (tools.length >= 2 || tools.some((tl) => tl.rejected))
+    if (way.length < 2 && !singleMultiWork) return
+    const key = 'fold:' + itemKey(list[way[0]])
     const summary = summarizeFoldSteps(
       tools,
       (name) => category(name),
       (c, cnt) => tr(`convo.n.${c}${cnt === 1 ? '1' : ''}` as I18nKey, { n: cnt }),
       (c, f) => tr(c === 'cmd' ? 'convo.fold.errCmdPart' : 'convo.fold.errPart', { n: f }),
       textCount,
+      (c, r) => tr(c === 'cmd' ? 'convo.fold.rejCmdPart' : 'convo.fold.rejPart', { n: r }),
     )
     const label = summary.parts.length
-      ? summary.parts.map((p) => p.text + (p.failedText ?? '')).join(tr('convo.listSep'))
+      ? summary.parts.map((p) => p.text + (p.failedText ?? '') + (p.rejectedText ?? '')).join(tr('convo.listSep'))
       : tr('convo.fold.way')
-    at.set(way[0], { key, label, summary })
-    for (const j of way) of.set(list[j], key)
+    outAt.push([way[0] - baseIdx, { key, label, summary }])
+    for (const j of way) outOf.push([j - baseIdx, key])
   }
 
-  starts.forEach((a, s) => {
-    const b = starts[s + 1]
-    if (b === undefined) return // (the latest turn: as it is)
+  for (let s = 0; s < starts.length; s++) {
+    const a = starts[s]
+    const nextStart = starts[s + 1]
+    if (nextStart === undefined && !foldLatest) continue // (latest turn stays unfolded unless foldLatest)
+    const b = nextStart ?? list.length
+    const isCompletedTurn = nextStart !== undefined
+    const turnAnchor = list[a]
+    const endItem = b > a + 1 ? list[b - 1] : null
+    if (isCompletedTurn && tr === t && lang !== 'custom') {
+      const cached = turnFoldCache.get(turnAnchor)
+      if (cached && cached.endItem === endItem && cached.foldLatest === foldLatest && cached.lang === lang) {
+        for (const [off, entry] of cached.at) at.set(a + off, entry)
+        for (const [off, k] of cached.of) of.set(list[a + off], k)
+        continue
+      }
+    }
+    const localAt: [number, FoldEntry][] = []
+    const localOf: [number, string][] = []
     let segStart = a + 1
     for (let j = a + 1; j < b; j++) {
       if (isWakeNote(list[j])) {
-        if (j > segStart) foldSegment(segStart, j, false)
+        if (j > segStart) foldSegment(segStart, j, false, localAt, localOf, a)
         segStart = j + 1
       }
     }
-    if (segStart < b) foldSegment(segStart, b, true)
-  })
+    if (segStart < b) foldSegment(segStart, b, true, localAt, localOf, a)
+    for (const [off, entry] of localAt) at.set(a + off, entry)
+    for (const [off, k] of localOf) of.set(list[a + off], k)
+    if (isCompletedTurn && tr === t && lang !== 'custom') {
+      turnFoldCache.set(turnAnchor, { endItem, foldLatest, lang, at: localAt, of: localOf })
+    }
+  }
 
   return { at, of }
 }

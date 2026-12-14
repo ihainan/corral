@@ -596,10 +596,10 @@ func TestSubagentWriteEditNotifySuppressesQuickApproveWithoutFullContent(t *test
 		t.Fatalf("#11: Write with content matching filename substring must not carry Allow button: actions=%+v answer=%q", nWriteReadme.Actions, nWriteReadme.Answer)
 	}
 
-	// Short verbatim Bash command STILL gets Allow/Deny buttons.
+	// Short verbatim Bash command also carries NO Allow/Deny buttons or answer token.
 	nBash := dispatch("req-bash", "Bash", `{"command":"echo hi"}`)
-	if len(nBash.Actions) != 2 || nBash.Answer == "" {
-		t.Fatalf("short verbatim Bash should keep Allow/Deny buttons, got actions=%+v answer=%q", nBash.Actions, nBash.Answer)
+	if len(nBash.Actions) != 0 || nBash.Answer != "" {
+		t.Fatalf("Bash push notification must not carry quick-reply buttons or answer token, got actions=%+v answer=%q", nBash.Actions, nBash.Answer)
 	}
 
 	// Direct helper checks (#11):

@@ -77,6 +77,7 @@ function itemText(it: Item, say: Say): string {
     case 'answer':
       return (it.kind === 'answer' ? `**${say.agent}**\n\n` : '') + it.text + (it.truncated ? '\n\n' + say.cut : '')
     case 'work':
+    case 'turnFooter':
       return '' // (its steps, one piece each: see pieces)
     case 'gone':
       return `*${say.gone}*` // (its entries follow, one piece each: see pieces)

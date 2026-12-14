@@ -115,6 +115,14 @@ type herdrAgent struct {
 	// Interrupted: true when the pane's latest ended turn was interrupted by
 	// the user so the sidebar and header show "已中断" instead of "已完成".
 	Interrupted bool `json:"interrupted,omitempty"`
+	// Exited / ExitCode / ExitSignal / ExitAbnormal: populated when an agent
+	// exited cleanly (normal exit -> leaves "Needs you", marked "Exited" in
+	// normal list) or abnormally (non-zero exit code / signal / crash -> stays
+	// in "Needs you" with "Error" tag until viewed/marked read).
+	Exited       bool   `json:"exited,omitempty"`
+	ExitCode     *int   `json:"exit_code,omitempty"`
+	ExitSignal   string `json:"exit_signal,omitempty"`
+	ExitAbnormal bool   `json:"exit_abnormal,omitempty"`
 	// Tmux-only metadata (omitted for herdr panes): pane index inside its
 	// window and the pane's foreground command (`pane_current_command`).
 	PaneIndex  *int   `json:"pane_index,omitempty"`
@@ -341,6 +349,32 @@ func paneSince(p herdr.Pane, times *agentTimes, old bool) int64 {
 	return times.lastWrote(p.ID)
 }
 
+// classifyAgentExit distinguishes normal vs abnormal process exit across all
+// supported coding agents (Claude Code, Codex, Devin, OpenCode, Antigravity):
+//   - killed by signal (non-empty, non-"0") -> abnormal ("exit_signal:<SIG>")
+//   - non-zero exit code -> abnormal ("exit_code:<N>")
+//   - explicit crash/fatal reason -> abnormal ("crash")
+//   - exit code 0 or unknown/missing metadata -> normal exit (fail-safe per policy)
+func classifyAgentExit(code *int, signal, reason string) (abnormal bool, failKind string) {
+	sig := strings.TrimSpace(signal)
+	if sig != "" && sig != "0" {
+		if len(sig) > 32 {
+			sig = sig[:32]
+		}
+		return true, "exit_signal:" + sig
+	}
+	if code != nil && *code != 0 {
+		return true, fmt.Sprintf("exit_code:%d", *code)
+	}
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low != "" && (strings.Contains(low, "crash") || strings.Contains(low, "panic") ||
+		strings.Contains(low, "kill") || strings.Contains(low, "signal") ||
+		strings.Contains(low, "oom") || strings.Contains(low, "error") || strings.Contains(low, "abort")) {
+		return true, "crash"
+	}
+	return false, ""
+}
+
 func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) herdrSummary {
 	out := herdrSummary{T: "herdr", Session: session, Version: s.Version, Workspaces: []herdrWorkspace{}}
 	idx := map[string]int{}
@@ -391,10 +425,24 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool) h
 		if !bare && agyTitleBare(p.Agent, p.Title, cwd) {
 			bare = true
 		}
-		out.Workspaces[i].Agents = append(out.Workspaces[i].Agents,
-			herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
-				Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)})
-		if p.AgentStatus == herdr.StatusBlocked {
+		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
+			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
+		if p.Exited || p.AgentStatus == "exited" {
+			abnormal, failKind := classifyAgentExit(p.ExitCode, p.ExitSignal, p.ExitReason)
+			ag.Exited = true
+			ag.ExitCode = p.ExitCode
+			ag.ExitSignal = strings.TrimSpace(p.ExitSignal)
+			ag.ExitAbnormal = abnormal
+			if abnormal {
+				ag.Status = herdr.StatusDone
+				ag.Failed = failKind
+			} else {
+				ag.Status = herdr.StatusIdle
+				ag.Failed = ""
+			}
+		}
+		out.Workspaces[i].Agents = append(out.Workspaces[i].Agents, ag)
+		if ag.Status == herdr.StatusBlocked {
 			out.Waiting++
 		}
 	}
@@ -471,6 +519,106 @@ type herdrSockets struct {
 	waitKinds map[string]*waitKindTracker
 	// watches: terminal session → active watchHerdr cancellation handle.
 	watches map[string]*herdrWatchHandle
+	// exits: terminal session → pane → exit metadata reported via pane.exited.
+	exits map[string]map[string]paneExitInfo
+}
+
+type paneExitInfo struct {
+	code     *int
+	signal   string
+	reason   string
+	abnormal bool
+	failKind string
+	at       int64
+}
+
+func (h *herdrSockets) recordExit(sessionID, paneID string, code *int, signal, reason string) {
+	if h == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	abnormal, failKind := classifyAgentExit(code, signal, reason)
+	var codeCopy *int
+	if code != nil {
+		v := *code
+		codeCopy = &v
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.exits == nil {
+		h.exits = map[string]map[string]paneExitInfo{}
+	}
+	if h.exits[sessionID] == nil {
+		h.exits[sessionID] = map[string]paneExitInfo{}
+	}
+	h.exits[sessionID][paneID] = paneExitInfo{
+		code:     codeCopy,
+		signal:   strings.TrimSpace(signal),
+		reason:   strings.TrimSpace(reason),
+		abnormal: abnormal,
+		failKind: failKind,
+		at:       time.Now().UnixMilli(),
+	}
+}
+
+func (h *herdrSockets) clearExit(sessionID, paneID string) {
+	if h == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	h.mu.Lock()
+	if m := h.exits[sessionID]; m != nil {
+		delete(m, paneID)
+	}
+	h.mu.Unlock()
+}
+
+func (h *herdrSockets) decorateExits(sessionID string, sum *herdrSummary) {
+	if h == nil || sum == nil || sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	m := h.exits[sessionID]
+	if len(m) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	snap := make(map[string]paneExitInfo, len(m))
+	for k, v := range m {
+		snap[k] = v
+	}
+	h.mu.Unlock()
+	for i := range sum.Workspaces {
+		for j := range sum.Workspaces[i].Agents {
+			a := &sum.Workspaces[i].Agents[j]
+			info, ok := snap[a.PaneID]
+			if !ok {
+				continue
+			}
+			// If the pane resumed working or started waiting again, clear stale exit record.
+			if a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked {
+				h.clearExit(sessionID, a.PaneID)
+				continue
+			}
+			if a.Exited {
+				continue
+			}
+			a.Exited = true
+			a.ExitCode = info.code
+			a.ExitSignal = info.signal
+			a.ExitAbnormal = info.abnormal
+			if info.at > 0 && a.Since == 0 {
+				a.Since = info.at
+			}
+			if info.abnormal {
+				a.Status = herdr.StatusDone
+				if a.Failed == "" {
+					a.Failed = info.failKind
+				}
+			} else {
+				a.Status = herdr.StatusIdle
+				a.Failed = ""
+			}
+		}
+	}
 }
 
 type herdrWatchHandle struct {
@@ -912,6 +1060,7 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.titles, id)
 		delete(h.agyTitles, id)
 		delete(h.waitKinds, id)
+		delete(h.exits, id)
 	} else {
 		h.path[id] = path
 	}
@@ -1419,6 +1568,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
 			sum := summarize(name, snap, times, false)
+			s.herdrSocks.decorateExits(sess.ID, &sum)
 			// Prefer /proc-located session ID over lagging herdr agent_session
 			// for Claude Code / agy panes so rounds, bg/cmd decorators, and
 			// frontend state all follow /branch and /clear immediately.
@@ -2645,10 +2795,6 @@ type herdrAlertVerify struct {
 	promptTool         string
 	logPath            string
 	releasedSubagentID string
-}
-
-func (s *Server) replyToPaneWithAlertCheck(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func(context.Context, *herdr.Client, string) bool, alertBind *herdrAlertVerify) {
-	s.replyToPaneWithInstance(w, r, sess, socket, pane, digest, keys, text, wantChoice, "", still, alertBind)
 }
 
 // replyToPaneWithInstance types an answer (keys, or text and Enter) into a

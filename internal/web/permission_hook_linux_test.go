@@ -654,7 +654,8 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 		t.Fatal("missing handled replacement for subagent 2")
 	}
 
-	// 3. Subagent request answered via push quick-reply button (POST /api/alerts/answer).
+	// 3. Subagent request notification carries no quick-reply token; legacy POST /api/alerts/answer
+	// returns 410 alert_gone without unblocking, and answering via the conversation card unblocks & audits.
 	hookRes3 := make(chan proto.PermissionRegisterResult, 1)
 	go func() {
 		res, _ := svc.Permissions().Register(serveCtx, nil, proto.PermissionRegisterParams{
@@ -674,21 +675,37 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing notification for subagent request 3")
 	}
-	if n3.Answer == "" {
-		t.Fatalf("subagent 3 notification missing quick-reply token: %+v", n3)
+	if len(n3.Actions) != 0 || n3.Answer != "" {
+		t.Fatalf("subagent 3 notification must NOT carry quick-reply actions or token: %+v", n3)
 	}
 	pushResp := alice.do("POST", "/api/alerts/answer", map[string]any{
-		"token": n3.Answer,
+		"token": "stale-token",
 		"key":   "1",
 	})
-	mustStatus(t, pushResp, http.StatusOK, "quick-reply allow subagent 3")
+	mustStatus(t, pushResp, http.StatusGone, "push quick-reply disabled for subagent 3")
+	var reqID3 string
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		var ans convoAnswer
+		h.srv.attachConversationPermission(s1, "", &convoState{agent: "claude"}, &ans)
+		if len(ans.PermissionRequests) == 1 && ans.PermissionRequests[0].AgentID == "sub-e2e-3" {
+			reqID3 = ans.PermissionRequests[0].ID
+			break
+		}
+	}
+	if reqID3 == "" {
+		t.Fatal("subagent request 3 did not arrive in conversation")
+	}
+	mustStatus(t, alice.do("POST", "/api/sessions/"+sessID+"/conversation/permission", map[string]any{
+		"request_id": reqID3,
+		"behavior":   "allow",
+	}), http.StatusOK, "card allow subagent 3")
 	select {
 	case hr := <-hookRes3:
 		if hr.Action != proto.PermissionActionDecision || !strings.Contains(string(hr.Output), `"allow"`) {
 			t.Fatalf("subagent 3 hook result = %+v, want allow decision", hr)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("subagent 3 hook did not unblock after push quick-reply")
+		t.Fatal("subagent 3 hook did not unblock after card allow")
 	}
 
 	// Verify audit logs for both session.permission_answer (subagent + agent_type) and session.permission_to_terminal.

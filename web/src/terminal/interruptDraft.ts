@@ -80,8 +80,18 @@ export interface EntryLikeForInterrupt {
   parts: { kind?: string; text?: string; event?: { kind?: string; ic?: string } }[]
 }
 
+export interface ConvoExitInfo {
+  exited: boolean
+  abnormal: boolean
+  reason?: string
+  at?: number
+}
+
 const EXIT_BYE_RE = /^(Goodbye|Bye|See ya|Catch you later)!?$/
 const EXIT_CMD_RE = /^\/(?:exit|quit)(?:\s|$)/
+const ABNORMAL_EXIT_CODE_RE = /\b(?:process\s+)?exited\s+with\s+(?:exit\s+)?code\s+(-?[1-9]\d*)\b/i
+const ABNORMAL_SIGNAL_RE = /\b(?:killed|terminated)\s+by\s+signal\s+([A-Z0-9]+)\b|\b(SIGKILL|SIGSEGV|SIGABRT|SIGTERM|SIGBUS|SIGFPE)\b/i
+const ABNORMAL_CRASH_RE = /\b(?:fatal\s+error|panic:|segmentation\s+fault|out\s+of\s+memory|oom[\s-]*kill(?:ed)?|crashed)\b/i
 
 function isExitEntry(e: EntryLikeForInterrupt): boolean {
   if (e.role === 'note') {
@@ -97,29 +107,54 @@ function isExitEntry(e: EntryLikeForInterrupt): boolean {
   return false
 }
 
-// isExitedTurn reports whether the latest non-gone, non-empty entry in a
-// conversation is an explicit agent exit (/exit, /quit, "Goodbye!", etc.).
-// Any subsequent user or assistant entry clears it.
-export function isExitedTurn(entries: EntryLikeForInterrupt[]): boolean {
+function abnormalExitReasonOf(e: EntryLikeForInterrupt): string | undefined {
+  if (e.role !== 'note') return undefined
+  for (const p of e.parts) {
+    const text = (p.text ?? '').trim()
+    if (!text) continue
+    const sig = ABNORMAL_SIGNAL_RE.exec(text)
+    if (sig) return 'exit_signal:' + (sig[1] || sig[2]).toUpperCase()
+    const code = ABNORMAL_EXIT_CODE_RE.exec(text)
+    if (code) return 'exit_code:' + code[1]
+    if (ABNORMAL_CRASH_RE.test(text)) return 'crash'
+  }
+  return undefined
+}
+
+// classifyConvoExit inspects the trailing non-gone entry of a conversation log
+// to classify explicit normal exits (/exit, /quit, Goodbye!) vs abnormal exits
+// (non-zero exit code / signal / crash notice). Unknown tails default to
+// { exited: false, abnormal: false }.
+export function classifyConvoExit(entries: EntryLikeForInterrupt[]): ConvoExitInfo {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.gone || e.parts.length === 0) continue
-    return isExitEntry(e)
+    const tsMs = e.ts ? Date.parse(e.ts) : NaN
+    const at = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : undefined
+    if (isExitEntry(e)) {
+      return { exited: true, abnormal: false, at }
+    }
+    const abnormalReason = abnormalExitReasonOf(e)
+    if (abnormalReason) {
+      return { exited: true, abnormal: true, reason: abnormalReason, at }
+    }
+    return { exited: false, abnormal: false }
   }
-  return false
+  return { exited: false, abnormal: false }
+}
+
+// isExitedTurn reports whether the latest non-gone, non-empty entry in a
+// conversation is an explicit agent exit (/exit, /quit, "Goodbye!", or crash exit).
+// Any subsequent user or assistant entry clears it.
+export function isExitedTurn(entries: EntryLikeForInterrupt[]): boolean {
+  return classifyConvoExit(entries).exited
 }
 
 // convoExitedAt returns the unix-ms timestamp of the trailing exit entry when
 // isExitedTurn(entries) is true, or undefined otherwise.
 export function convoExitedAt(entries: EntryLikeForInterrupt[]): number | undefined {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i]
-    if (e.gone || e.parts.length === 0) continue
-    if (!isExitEntry(e)) return undefined
-    const ms = e.ts ? Date.parse(e.ts) : NaN
-    return Number.isFinite(ms) && ms > 0 ? ms : undefined
-  }
-  return undefined
+  const info = classifyConvoExit(entries)
+  return info.exited ? info.at : undefined
 }
 
 function entryUserText(e: EntryLikeForInterrupt): string {

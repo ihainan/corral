@@ -53,33 +53,42 @@ export interface FoldStepPart {
   text: string
   failed: number
   failedText?: string
+  rejected: number
+  rejectedText?: string
 }
 
 export interface FoldStepSummary {
   parts: FoldStepPart[]
   failedTotal: number
+  rejectedTotal: number
 }
 
 const FOLD_CATEGORY_ORDER = ['cmd', 'edit', 'read', 'search', 'web', 'agent', 'other'] as const
 
 /**
  * Summarizes tools hidden behind an outer turn fold, surfacing per-category
- * failure counts so errors are never hidden two fold layers deep.
+ * failure and user-rejection counts so errors and denials are never hidden.
  */
 export function summarizeFoldSteps(
-  tools: readonly { name: string; error?: boolean }[],
+  tools: readonly { name: string; error?: boolean; rejected?: boolean }[],
   categoryOf: (name: string) => string,
   countText: (cat: string, n: number) => string,
   failedPartText: (cat: string, failed: number) => string,
   textCount = 0,
+  rejectedPartText?: (cat: string, rejected: number) => string,
 ): FoldStepSummary {
   const counts = new Map<string, number>()
   const errs = new Map<string, number>()
+  const rejs = new Map<string, number>()
   let failedTotal = 0
+  let rejectedTotal = 0
   for (const tl of tools) {
     const c = categoryOf(tl.name)
     counts.set(c, (counts.get(c) ?? 0) + 1)
-    if (tl.error) {
+    if (tl.rejected) {
+      rejs.set(c, (rejs.get(c) ?? 0) + 1)
+      rejectedTotal++
+    } else if (tl.error) {
       errs.set(c, (errs.get(c) ?? 0) + 1)
       failedTotal++
     }
@@ -89,11 +98,14 @@ export function summarizeFoldSteps(
     const n = counts.get(c)
     if (!n) continue
     const f = errs.get(c) ?? 0
+    const r = rejs.get(c) ?? 0
     parts.push({
       cat: c,
       text: countText(c, n),
       failed: f,
       failedText: f > 0 ? failedPartText(c, f) : undefined,
+      rejected: r,
+      rejectedText: r > 0 && rejectedPartText ? rejectedPartText(c, r) : undefined,
     })
   }
   if (textCount > 0) {
@@ -101,7 +113,8 @@ export function summarizeFoldSteps(
       cat: 'text',
       text: countText('text', textCount),
       failed: 0,
+      rejected: 0,
     })
   }
-  return { parts, failedTotal }
+  return { parts, failedTotal, rejectedTotal }
 }
