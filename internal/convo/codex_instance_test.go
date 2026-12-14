@@ -546,3 +546,47 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		}
 	})
 }
+
+// Round 6 Item 1: HasStrictCodexCallOutput accepts ONLY complete response_item
+// function_call_output / custom_tool_call_output with exact call_id match;
+// turn_aborted, task_complete, thread_rolled_back, command-text item_completed,
+// and incomplete trailing JSON lines MUST NOT produce an approval receipt.
+func TestCodexInstanceHasStrictCallOutput(t *testing.T) {
+	baseCall := `{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_strict_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n"
+
+	for _, tc := range []struct {
+		name  string
+		extra string
+	}{
+		{"turn_aborted", `{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}` + "\n"},
+		{"task_complete", `{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"task_complete"}}` + "\n"},
+		{"thread_rolled_back", `{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"thread_rolled_back"}}` + "\n"},
+		{"item_completed_command_text", `{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"item_99","type":"CommandExecution","status":"completed","command":"npm test"}}}` + "\n"},
+		{"different_call_id", `{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"PASS"}}` + "\n"},
+		{"incomplete_trailing_json", `{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_strict_1","output":"PA`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(baseCall + tc.extra)
+			if HasStrictCodexCallOutput(raw, "call_strict_1") {
+				t.Fatalf("HasStrictCodexCallOutput(%s) = true, want false", tc.name)
+			}
+		})
+	}
+
+	// Verify pending-card dismissal STILL treats turn_aborted as InstanceAnswered.
+	if m := VerifyCodexCallPending([]byte(baseCall+`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"turn_aborted"}}`+"\n"), "call_strict_1"); m.Status != InstanceAnswered {
+		t.Fatalf("VerifyCodexCallPending(turn_aborted) = %v, want InstanceAnswered", m.Status)
+	}
+
+	// Exact matching function_call_output confirms.
+	okFn := []byte(baseCall + `{"timestamp":"2026-12-14T01:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_strict_1","output":"PASS"}}` + "\n")
+	if !HasStrictCodexCallOutput(okFn, "call_strict_1") {
+		t.Fatal("HasStrictCodexCallOutput must return true for exact matching function_call_output")
+	}
+
+	// Exact matching custom_tool_call_output confirms.
+	okCustom := []byte(baseCall + `{"timestamp":"2026-12-14T01:00:02Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_strict_1","output":"done"}}` + "\n")
+	if !HasStrictCodexCallOutput(okCustom, "call_strict_1") {
+		t.Fatal("HasStrictCodexCallOutput must return true for exact matching custom_tool_call_output")
+	}
+}

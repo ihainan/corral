@@ -14,6 +14,7 @@ import (
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -582,6 +583,51 @@ func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) map[stri
 		}
 	}
 	return delivered
+}
+
+// BroadcastApprovalReceipt pushes a server-verified approval receipt over
+// /api/events/ws strictly to authorized viewers of the owning Corral session.
+func (h *eventHub) BroadcastApprovalReceipt(userIDs []int64, receipt store.ApprovalReceipt) {
+	if h == nil || len(userIDs) == 0 || receipt.ChoiceLabel == "" {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T       string                `json:"t"`
+		Receipt store.ApprovalReceipt `json:"receipt"`
+	}{
+		T:       "approval_receipt",
+		Receipt: receipt,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastRawToUsers(userIDs, payload)
+}
+
+func (h *eventHub) broadcastRawToUsers(userIDs []int64, payload []byte) {
+	seen := make(map[int64]struct{}, len(userIDs))
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	var subs []*eventSub
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		for sub := range h.byUser[uid] {
+			subs = append(subs, sub)
+		}
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		sub.trySendHint(payload)
+	}
 }
 
 // BroadcastSessionState pushes a session's state transition (e.g. reconnecting

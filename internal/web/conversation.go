@@ -41,6 +41,7 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -8030,6 +8031,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	semPromptKind := ""
 	semPromptTool := ""
 	semInstanceID := ""
+	semChoiceLabel := ""
+	semToolName := ""
+	semCommand := ""
 	releasedSubagentID := ""
 	var semExpected *convo.PromptSemantic
 	var sshForceFallback bool
@@ -8057,6 +8061,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				if semEntry.screenText != "" {
 					replyScreenText = semEntry.screenText
 					replyScreenFromCache = true
+					initialReplyScreen = semEntry.screenText
 				}
 				if exp := logExpectedFromSemEntry(semEntry); exp != nil {
 					replyLogExpected = exp
@@ -8154,6 +8159,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						return
 					}
 					menuWant = wantTarget
+					semChoiceLabel = wantTarget
 				} else if convo.IsMenuDigitKeys(b.Keys) {
 					wantTarget, rerr := convo.ResolveSemanticDigitTarget(semEntry.sem, b.Keys, b.Choice)
 					if rerr != nil || wantTarget == "" {
@@ -8162,9 +8168,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 						return
 					}
+					semChoiceLabel = wantTarget
 				}
 				semInstanceID = instID
 				semLogPath = logPath
+				semToolName = instToolName
+				if len(instToolInput) > 0 {
+					if kind, primary, _ := convo.ClaudeToolInputDisplay(instToolName, instToolInput); kind == "run" && primary != "" {
+						semCommand = primary
+					}
+				}
 				semPromptKind = string(semEntry.sem.Kind)
 				semPromptTool = semEntry.sem.ToolName
 				gate = "sem:" + semEntry.sem.ContentHash + ":" + semEntry.sem.StateHash + ":" + hex.EncodeToString([]byte(instID))
@@ -9357,6 +9370,48 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		resp := map[string]any{"ok": true, "in_box": inBox}
 		if codexQueued {
 			resp["queued"] = true
+		}
+		if what == "send" && b.Pane != "" {
+			tag := s.paneAlertTag(sess, b.Pane)
+			s.waitAlerts.resetApprovalCount(tag)
+			s.waitAlerts.resetDoneCount(tag)
+		}
+		if what == "reply" && semInstanceID != "" {
+			if choiceKey, ok := isApprovalChoiceReply(b.Keys, text); ok {
+				choiceLabel := verifiedChoiceLabelFromScreen(front.agent, initialReplyScreen, choiceKey, b.Choice)
+				if choiceLabel == "" {
+					choiceLabel = semChoiceLabel
+				}
+				if choiceLabel != "" {
+					u := currentUser(r)
+					var actorID int64
+					actorUser := ""
+					if u != nil {
+						actorID = u.ID
+						actorUser = u.Username
+					}
+					receiptLogPath := front.log
+					if receiptLogPath == "" {
+						receiptLogPath = semLogPath
+					}
+					s.startLogApprovalConfirm(logReceiptConfirmReq{
+						sess:          sess,
+						socket:        socket,
+						pane:          b.Pane,
+						agentKind:     front.agent,
+						agentSession:  front.sid,
+						logPath:       receiptLogPath,
+						origInstID:    semInstanceID,
+						toolName:      semToolName,
+						command:       semCommand,
+						choiceKey:     choiceKey,
+						choiceLabel:   choiceLabel,
+						actorID:       actorID,
+						actorUsername: actorUser,
+						isHerdr:       sess.CurrentPersistence() == store.PersistHerdr,
+					})
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case reason == "corrald_unknown_result":

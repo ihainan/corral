@@ -26,6 +26,9 @@ import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 import { formatScreenSubagentHeading } from './structuredPermLogic'
 import { trimPlainLines } from './ansi'
+import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import type { PushApprovalReceipt } from './pushEventsLogic'
+import { relTime } from '../i18n'
 
 function escLabelKey(action: EscAction): 'convo.pressEscBack' | 'convo.pressEscSkip' | 'convo.pressEscCancel' | 'convo.pressEscDismiss' | 'convo.pressEsc' {
   switch (action) {
@@ -49,7 +52,11 @@ interface Screen {
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
+  log_tool_name?: string
+  log_command_kind?: string
   log_command?: string
+  log_description?: string
+  content_mismatch?: boolean
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -202,6 +209,7 @@ export function useReply(
   const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'prompt' | 'instance' | 'state' | 'menu' | 'unreadable'>('')
   const [notWaitingState, setNotWaitingState] = useState<'' | 'dismissed' | 'in_terminal'>('')
   const [busy, setBusy] = useState(false)
+  const [sendingKey, setSendingKey] = useState<string | null>(null)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
   // is in the back (in memory, as the composer's drafts).
@@ -314,7 +322,7 @@ export function useReply(
     }
   }
 
-  const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
+  const send = async (body: ({ keys: string[]; choice?: string; choiceKey?: string } | { text: string })) => {
     if (!screen || inFlightRef.current || busy || isBusyRef.current?.()) return
     if (guardRef.current && !guardRef.current.canSubmit()) return
     guardRef.current?.markSubmit()
@@ -325,14 +333,20 @@ export function useReply(
     setRefusalCode('')
     setRefusalRecorded(false)
     setNotWaitingState('')
+    const sentScreen = screen
+    const chosenKey = 'keys' in body ? (body.choiceKey ?? (body.keys.length === 1 ? body.keys[0] : null)) : null
+    setSendingKey(chosenKey)
     seq.current++ // a refresh still on its way must not replace what this answer meets
     setReading(false)
     try {
+      const apiBody = 'keys' in body
+        ? { keys: body.keys, ...(body.choice ? { choice: body.choice } : {}) }
+        : { text: body.text }
       await targetRef.current.reply({
-        digest: screen.digest,
-        ...(screen.instance_id ? { instance_id: screen.instance_id } : {}),
+        digest: sentScreen.digest,
+        ...(sentScreen.instance_id ? { instance_id: sentScreen.instance_id } : {}),
         alive: () => live.current,
-        ...body,
+        ...apiBody,
       })
       // The text sent goes from what is kept for the pane (not a newer one
       // typed while this answer was on its way).
@@ -424,7 +438,10 @@ export function useReply(
       }
     } finally {
       inFlightRef.current = false
-      if (live.current) setBusy(false)
+      if (live.current) {
+        setBusy(false)
+        setSendingKey(null)
+      }
     }
   }
   const submit = (e: FormEvent) => {
@@ -434,7 +451,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -836,6 +853,7 @@ function Asked({
   promptNote,
   commandClipped: givenCommandClipped = false,
   onOpenTerminal,
+  rawLines = false,
 }: {
   lines: string[]
   reason?: string
@@ -844,15 +862,21 @@ function Asked({
   promptNote?: string
   commandClipped?: boolean
   onOpenTerminal?: () => void
+  rawLines?: boolean
 }) {
-  const { desc, main, notes, commandClipped } = splitAskedBlock({
-    lines: all,
-    reason,
-    desc: givenDesc,
-    notes: givenNotes,
-    promptNote,
-    commandClipped: givenCommandClipped,
-  })
+  const [expanded, setExpanded] = useState(false)
+  const split = rawLines
+    ? { desc: givenDesc ?? [], main: all, notes: givenNotes ?? [], commandClipped: false }
+    : splitAskedBlock({
+        lines: all,
+        reason,
+        desc: givenDesc,
+        notes: givenNotes,
+        promptNote,
+        commandClipped: givenCommandClipped,
+      })
+  const { desc, main, notes, commandClipped } = split
+  const folded = foldCommandLines(main, expanded)
   let sign: '' | 'add' | 'del' = ''
   return (
     <>
@@ -870,18 +894,30 @@ function Asked({
         </div>
       )}
       {main.length > 0 && (
-        <pre className="convo-pre convo-ask-block">
-          {main.map((l, i) => {
-            const m = /^\s*\d+\s?([-+])/.exec(l)
-            if (m) sign = m[1] === '+' ? 'add' : 'del'
-            else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
-            return (
-              <span key={i} className={sign ? 'convo-' + sign : undefined}>
-                {l + '\n'}
-              </span>
-            )
-          })}
-        </pre>
+        <div className="convo-ask-code-wrap">
+          <pre className="convo-pre convo-ask-block">
+            {folded.visible.map((l, i) => {
+              const m = /^\s*\d+\s?([-+])/.exec(l)
+              if (m) sign = m[1] === '+' ? 'add' : 'del'
+              else if (!(sign && /^\s+[-+]/.test(l))) sign = ''
+              return (
+                <span key={i} className={sign ? 'convo-' + sign : undefined}>
+                  {l + '\n'}
+                </span>
+              )
+            })}
+          </pre>
+          {(folded.folded || folded.canCollapse) && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-ask-fold-btn"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((e) => !e)}
+            >
+              {expanded ? t('reply.collapseLines') : t('reply.showAllLines', { n: folded.total })}
+            </button>
+          )}
+        </div>
       )}
       {notes.map((n, i) => {
         const c = COUNTDOWN.exec(n)
@@ -970,33 +1006,17 @@ function useAnswerKeys(
   }, [on, list])
 }
 
-// What a permission asks, from the log, where the screen shows its end: the
-// last call's command (Bash) or file (an edit), if the last of its words —
-// spaces and the box's own lines aside, as the screen wraps them — are on the
-// screen. null: not that call, or none.
-const SPACES = /[\s│|]+/g
-function fromLog(call: ConvoTool | undefined, screen: string): { kind: 'run' | 'edit'; what: string; desc?: string } | null {
-  if (!call?.detail) return null
-  const run = call.name === 'Bash'
-  const edit = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/.test(call.name)
-  if (!run && !edit) return null
-  const tail = call.detail.replace(SPACES, '').slice(-24)
-  if (tail.length < 4 || !screen.replace(SPACES, '').includes(tail)) return null
-  return { kind: run ? 'run' : 'edit', what: call.detail, desc: run ? call.title : undefined }
-}
-
 // The same, in the conversation, over the composer: the question, what it is
-// of (from the log), its choices (keys 1–9, Esc), a line of text, and the
-// screen itself on demand.
+// of (from the server-verified log command or screen), its choices (keys 1–9,
+// Esc), a line of text, and the screen itself on demand.
 // call: what the log says is asked (the last call of the agent's, not
 // come back): a question of Claude Code's or a plan, drawn from it where
 // the screen shows that very one (see askCard).
 // onAnswered: told when it has been answered here (and when that no longer
 // holds: another question came), so the page says so before the agent's
 // state, read every few seconds, does.
-// pending: the agent's last call not come back, whatever it is — what a
-// permission asks of, drawn from the log where the screen does not show its
-// start (fromLog).
+// pending: the agent's last call not come back, used ONLY when its id matches
+// the server-verified screen instance_id (never fuzzy substring matching).
 // A question's card fades in once, as it comes (motion-1105): the one thing
 // on the page that waits for the person. Once a question (its agent, and
 // the call asking where the log says) — not again as its screen is read
@@ -1023,6 +1043,7 @@ function useFreshAsk(id: string): boolean {
 
 export function InlineReply({
   target,
+  externalReceipt,
   onLoaded,
   resizedAt,
   active = true,
@@ -1038,6 +1059,7 @@ export function InlineReply({
   agentVersion,
 }: {
   target: ReplyTarget
+  externalReceipt?: PushApprovalReceipt | null
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
@@ -1058,8 +1080,6 @@ export function InlineReply({
   const [sent, setSent] = useState<string | null>(null) // (the screen answered)
   const answeredRef = useRef(onAnswered)
   answeredRef.current = onAnswered
-  useEffect(() => answeredRef.current?.(sent !== null), [sent])
-  useEffect(() => () => answeredRef.current?.(false), [])
   const [shown, setShown] = useState(false)
   const answered = useRef('')
   const lastSubmitAt = useRef(0)
@@ -1073,7 +1093,7 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1084,6 +1104,17 @@ export function InlineReply({
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
   })
+  const loadRef = useRef(load)
+  loadRef.current = load
+  // Only show a server-confirmed receipt (backed by hard log result or
+  // structured RPC evidence) when its non-empty instance_id strictly matches
+  // the currently active prompt; never infer confirmation from screen text.
+  const activeReceipt =
+    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)
+      ? externalReceipt
+      : null
+  useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
+  useEffect(() => () => answeredRef.current?.(false), [])
   // A permission's amend: the person's words with Yes or No (Tab on it, then
   // the words, then Enter: ownWords). Typed, or Enter perhaps gone, and
   // failed: said so, not offered again on this prompt.
@@ -1230,17 +1261,14 @@ export function InlineReply({
     if (driven.unsure) setShown(true)
   }, [driven.unsure])
   if (screen) answered.current = screen.digest
-  // Answered, it is read again now and then (each read after the last came
-  // back) while the agent still waits: another question in the same pane,
-  // before the wait was seen to end, shows instead of the note: at once with
-  // choices, else once the screen has stayed other than the one answered
-  // (an agent going on is seen to work before that).
-  const loadRef = useRef(load)
-  loadRef.current = load
+  // Answered (or showing a receipt), read the screen again now and then while
+  // the agent still waits: another question in the same pane, before the wait
+  // was seen to end, clears the receipt and shows the new prompt's buttons.
   const activeRef = useRef(active)
   activeRef.current = active
+  const pollActive = sent !== null || activeReceipt !== null
   useEffect(() => {
-    if (sent === null) return
+    if (!pollActive) return
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     // (Hidden, or behind a terminal tab, it is not read: once shown again, it is, at the next turn.)
@@ -1252,7 +1280,7 @@ export function InlineReply({
       stopped = true
       clearTimeout(timer)
     }
-  }, [sent])
+  }, [pollActive])
   const otherReads = useRef(0)
   useEffect(() => {
     if (sent === null || !screen) return
@@ -1274,14 +1302,22 @@ export function InlineReply({
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })
-  // (What is asked not told apart on the screen, the screen itself shows; a
-  // question of Claude Code's is all its choices.)
-  // (Not told apart there — a long command, the box's top gone up off the
-  // screen — what the log says it asks: its command or file, where the
-  // screen does show that very one (its end found there). 11-05: a long
-  // heredoc showed as a stretch of code from its middle, no telling what.)
-  const logged = !!screen && !ocLiveOnly && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
-  const needScreen = !!screen && (ocLiveOnly || (!block && !cx && !dv && !folds(screen) && !logged))
+  // C3 (hardened): Prefer server-verified log command ONLY for bound run
+  // commands (no fuzzy substring match, never replace file-edit diffs with
+  // bare file paths). For Edit/Write/NotebookEdit, keep the full diff intact
+  // (folded at >12 lines) and surface the path as title.
+  const authCmd = screen
+    ? resolveAuthoritativeCommand({
+        screenLogCommand: screen.log_command,
+        screenLogCommandKind: screen.log_command_kind,
+        screenLogToolName: screen.log_tool_name,
+        screenLogDescription: screen.log_description,
+        screenInstanceId: screen.instance_id,
+        contentMismatch: screen.content_mismatch,
+        pending,
+      })
+    : { lines: null, fromLog: false }
+  const needScreen = !!screen && (ocLiveOnly || (!authCmd.lines && !block && !cx && !dv && !folds(screen)))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
   const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
@@ -1378,7 +1414,10 @@ export function InlineReply({
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
+  const confirm = useConfirm(screen, activeOpts, (keys, choice) => {
+    const keyMatch = activeOpts.find((o) => (choice && (o.rawLabel === choice || o.label === choice)) || (keys.length === 1 && o.key === keys[0]))
+    void send(choice ? { keys, choice, choiceKey: keyMatch?.key } : { keys, choiceKey: keyMatch?.key })
+  }, act, () => !isCardBusyRef.current() && submitGuard.canSubmit())
   // (The card drawn from the log answers by its own steps: no keys here.)
   const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1411,6 +1450,13 @@ export function InlineReply({
     },
   )
   if (notWaitingState === 'dismissed') return null
+  if (activeReceipt) {
+    return (
+      <div className="convo-ask-receipt" role="status">
+        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
+      </div>
+    )
+  }
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // Errors are rendered at the top of the bottom-anchored card so option buttons
@@ -1543,11 +1589,11 @@ export function InlineReply({
   const escAction = screen ? escActionOf(screen.text) : 'reject'
   const shownQ = block?.agent
     ? formatScreenSubagentHeading(block, t)
-    : (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run'
-      ? /^Do you want to proceed\?$/i.test(q) || logged
+    : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
+      ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
         ? t('convo.askRun')
         : questionText(q)
-      : logged?.kind === 'edit'
+      : !block && authCmd.filePathTitle
         ? t('convo.askEdit')
         : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
@@ -1573,14 +1619,22 @@ export function InlineReply({
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
-      {block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
-      {logged && (
-        <div className="convo-ask-asked">
-          {logged.desc && <p className="convo-ask-desc">{logged.desc}</p>}
-          <pre className="convo-ask-block">{logged.what}</pre>
-        </div>
-      )}
-      {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
+      {(() => {
+        if (authCmd.lines && authCmd.lines.length > 0) {
+          const descList = authCmd.desc ? [authCmd.desc] : block?.desc
+          return <Asked lines={authCmd.lines} desc={descList} notes={block?.notes} rawLines onOpenTerminal={showTerminal} />
+        }
+        const fileTitle = authCmd.filePathTitle
+        const blockDesc = fileTitle
+          ? [fileTitle, ...(block?.desc ?? []).filter((d) => d.trim() !== fileTitle)]
+          : block?.desc
+        return (
+          <>
+            {block && <Asked lines={block.lines} reason={block.reason} desc={blockDesc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />}
+            {!block && cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} commandClipped={cx.commandClipped} onOpenTerminal={showTerminal} />}
+          </>
+        )
+      })()}
       {codexPartial && opts.length > 0 && (
         <div className="convo-ask-conflict" role="note">
           <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
@@ -1639,8 +1693,9 @@ export function InlineReply({
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
+                const isSendingThis = busy && sendingKey === o.key
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '') + (isSendingThis ? ' is-sending' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable' || !!o.truncated} onClick={() => !busy && !o.truncated && (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>
@@ -1652,6 +1707,7 @@ export function InlineReply({
                         </span>
                       )}
                     </span>
+                    {isSendingThis && <span className="convo-ask-sending-tag">{t('reply.sendingChoice')}</span>}
                   </button>
                 )
               })}

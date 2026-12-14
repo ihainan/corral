@@ -48,18 +48,22 @@ export interface ConvoListRow {
   bgN?: number // number of pending background subagents reported by herdr/bgProber
   model?: string // (the model its last turn was answered by, where known: said on a child's row)
   failed?: string // (done, not seen yet: the API error its turn ended on — workbench 11-23)
+  exited?: boolean // (latest agent process exited inside its pane, where known from conversation log)
   interrupted?: boolean // (latest ended turn was interrupted by the user: show "已中断" instead of "已完成")
   glance?: () => string // (what it is at — the step under way, or how its answer begins —, read only when its card is shown: doc UI item 9, 11-24)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
   tasks?: RowTask[] // (what it set going in the background, at work or not: hung under its row — UI item 8, 11-25)
   bgOverflow?: number // live host-scanned commands truncated beyond tasks (maxCmdsShown), kept in sync with conversation header count
   since?: number // (unix ms) when its status last changed
+  waitingSince?: number // (unix ms) when this row actually began waiting for user approval/input (never turn-start time)
   createdAt?: number // (unix ms) when this pane or its confirmed lineage edge was created
   current: boolean
   inSplit?: boolean // currently shown in the right split pane
   placeAs?: { status: ConvoListRow['status']; since?: number; cmds?: RowCmds } // (the one shown: where it is placed meanwhile, see asHeld)
   pinned?: number // pinned at the top: its place among the pinned (the order they were pinned)
   projectKey?: string // normalized working directory path (for "Group by project")
+  hostId?: number // Corral host ID for host-filter chips
+  hostName?: string // display host name for host-filter chips
   sessionGroup?: string // host + session display label (for "Group by session")
   sessionGroupKey?: string // canonical session identity key (prevents merging distinct sessions with identical labels)
   sessionGroupLegacy?: string // legacy pre-muxicon display label ("host · sessionWhich") for fold-state migration
@@ -294,6 +298,167 @@ export const isUnseenDoneRow = (r: ConvoListRow, liveKeys: { has(key: string): b
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
   isWaitingForUserRow(r) || isUnseenDoneRow(r, liveKeys)
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
+
+export type TodoReasonTag = {
+  key: 'convo.reason.approve' | 'convo.reason.question' | 'convo.reason.input' | 'convo.reason.error'
+  tone: 'blocked' | 'failed'
+}
+
+// Classifies the concise right-aligned reason pill shown on rows in the
+// "Needs you" group using existing live status data (no screen guessing).
+// Exited agents are intentionally classified as idle by sideState.ts and
+// do not enter the "Needs you" group, so no unreachable "exited" tag is emitted.
+export function todoReasonOf(r: Pick<ConvoListRow, 'status' | 'liveStatus' | 'lastStatus' | 'lost' | 'reconnecting' | 'waitKind' | 'failed'>): TodoReasonTag | null {
+  if (r.lost || r.reconnecting) {
+    if (isWaitingForUserRow(r as ConvoListRow)) {
+      return { key: 'convo.reason.input', tone: 'blocked' }
+    }
+    return null
+  }
+  const st = r.liveStatus ?? r.status
+  if (st === 'blocked') {
+    switch (r.waitKind) {
+      case 'approve':
+      case 'plan':
+      case 'confirm':
+        return { key: 'convo.reason.approve', tone: 'blocked' }
+      case 'question':
+        return { key: 'convo.reason.question', tone: 'blocked' }
+      default:
+        return { key: 'convo.reason.input', tone: 'blocked' }
+    }
+  }
+  if (st === 'done' && r.failed) {
+    return { key: 'convo.reason.error', tone: 'failed' }
+  }
+  return null
+}
+
+export interface HostFilterChip {
+  id: number
+  name: string
+  total: number
+  blockedCount: number
+  approvalCount: number
+  questionCount: number
+  inputCount: number
+  unreadCount: number
+  todoCount: number
+  hasPending: boolean
+}
+
+// Aggregates host filter chips for the agent list when sessions span multiple
+// hosts. Uses the exact same waiting/unseen predicates (`isWaitingForUserRow`
+// and `isUnseenDoneRow`) as the "Needs you" group, mobile waiting count, and
+// top waiting banner so disconnected stale-blocked rows follow one consistent
+// inclusion rule everywhere. Also distinguishes approval vs question vs generic
+// input waits for accurate screen-reader announcements.
+export function buildHostFilterChips(rows: readonly ConvoListRow[], liveKeys?: { has(key: string): boolean }): HostFilterChip[] {
+  const keys = liveKeys ?? new Set(rows.map((r) => r.key))
+  const byHost = new Map<number, HostFilterChip>()
+  for (const r of rows) {
+    if (typeof r.hostId !== 'number' || r.hostId <= 0 || !r.hostName) continue
+    let chip = byHost.get(r.hostId)
+    if (!chip) {
+      chip = {
+        id: r.hostId,
+        name: r.hostName,
+        total: 0,
+        blockedCount: 0,
+        approvalCount: 0,
+        questionCount: 0,
+        inputCount: 0,
+        unreadCount: 0,
+        todoCount: 0,
+        hasPending: false,
+      }
+      byHost.set(r.hostId, chip)
+    }
+    chip.total++
+    if (isWaitingForUserRow(r)) {
+      chip.blockedCount++
+      chip.todoCount++
+      chip.hasPending = true
+      const reason = todoReasonOf(r)
+      if (reason?.key === 'convo.reason.approve') chip.approvalCount++
+      else if (reason?.key === 'convo.reason.question') chip.questionCount++
+      else chip.inputCount++
+    } else if (isUnseenDoneRow(r, keys)) {
+      chip.unreadCount++
+      chip.todoCount++
+      chip.hasPending = true
+    }
+  }
+  if (byHost.size < 2) return []
+  return [...byHost.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) || a.id - b.id)
+}
+
+export function hostFilterAriaKey(
+  chip: Pick<HostFilterChip, 'blockedCount' | 'unreadCount' | 'hasPending'> &
+    Partial<Pick<HostFilterChip, 'approvalCount' | 'questionCount' | 'inputCount'>>,
+):
+  | 'convo.hostFilter.hasApprovalAndUnread'
+  | 'convo.hostFilter.hasApproval'
+  | 'convo.hostFilter.hasQuestionAndUnread'
+  | 'convo.hostFilter.hasQuestion'
+  | 'convo.hostFilter.hasWaitingAndUnread'
+  | 'convo.hostFilter.hasWaiting'
+  | 'convo.hostFilter.hasUnread'
+  | null {
+  const approvals = chip.approvalCount ?? 0
+  const questions = chip.questionCount ?? 0
+  const inputs = chip.inputCount ?? 0
+  if (approvals > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasApprovalAndUnread' : 'convo.hostFilter.hasApproval'
+  }
+  if (questions > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasQuestionAndUnread' : 'convo.hostFilter.hasQuestion'
+  }
+  if (inputs > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasWaitingAndUnread' : 'convo.hostFilter.hasWaiting'
+  }
+  if (chip.blockedCount > 0) {
+    return chip.unreadCount > 0 ? 'convo.hostFilter.hasApprovalAndUnread' : 'convo.hostFilter.hasApproval'
+  }
+  if (chip.unreadCount > 0 || chip.hasPending) return 'convo.hostFilter.hasUnread'
+  return null
+}
+
+// Returns waiting agents (unified with `isWaitingForUserRow`) other than the
+// conversation currently viewed (and any conversation open in a side-by-side
+// split), sorted by true waiting start time (newest wait first) so turn-start
+// times never misorder agents that just began waiting.
+export function otherWaitingAgents(
+  rows: readonly ConvoListRow[],
+  currentKey: string | null,
+  splitKeys?: ReadonlySet<string>,
+): ConvoListRow[] {
+  const waiting: ConvoListRow[] = []
+  for (const r of rows) {
+    if (!isWaitingForUserRow(r)) continue
+    if (currentKey !== null && r.key === currentKey) continue
+    if (splitKeys?.has(r.key)) continue
+    if (r.current || r.inSplit) continue
+    waiting.push(r)
+  }
+  if (waiting.length <= 1) return waiting
+  const waitAt = (r: ConvoListRow) => (r.waitingSince && r.waitingSince > 0 ? r.waitingSince : r.since ?? 0)
+  return waiting.sort((a, b) => waitAt(b) - waitAt(a) || a.key.localeCompare(b.key))
+}
+
+// Formats the display title and disambiguation context for the top waiting
+// banner. When multiple rows share the same title, appends host/workspace so
+// both visual text and screen-reader labels distinguish the target.
+export function waitingBannerTarget(
+  target: Pick<ConvoListRow, 'key' | 'title' | 'where' | 'hostName'>,
+  allRows: readonly Pick<ConvoListRow, 'key' | 'title'>[],
+): { displayTitle: string; where: string; duplicate: boolean } {
+  const norm = target.title.trim().toLowerCase()
+  const duplicate = norm !== '' && allRows.some((r) => r.key !== target.key && r.title.trim().toLowerCase() === norm)
+  const where = (target.where || target.hostName || '').trim()
+  const displayTitle = duplicate && where ? `${target.title} · ${where}` : target.title
+  return { displayTitle, where, duplicate }
+}
 
 // Group header count: for status buckets where a parent tree may pull idle/other
 // members into the group ("todo", "working"), count only rows whose own status
