@@ -15,7 +15,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
@@ -2393,11 +2393,22 @@ export function ConversationView({
         reconnecting: agent.reconnecting,
       })
     : null
+  const showRunning = shouldShowRunningStrip({
+    termShown,
+    convoStatus: convo.status,
+    runningCount: runningItems.length,
+  })
+  const bgCoveredByRunningStrip = isBgBadgeCoveredByRunningStrip({
+    runningStripShown: showRunning,
+    bgSummary,
+    runningItems,
+  })
   const showBgBadge = shouldShowHeaderBgBadge({
     bgCount: bgSummary.count,
     hasStopNote: !!stop,
     hasConvo: !!convo.of,
     convoStatus: convo.status,
+    coveredByRunningStrip: bgCoveredByRunningStrip,
   })
   let status = ''
   if (agent && barDisplay) {
@@ -2420,7 +2431,7 @@ export function ConversationView({
             : 'convo.status.working',
       )
     } else if (barDisplay.primary === 'bg') {
-      if (!showBgBadge) status = t('convo.status.bg')
+      if (!showBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
       status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
@@ -2434,7 +2445,7 @@ export function ConversationView({
     }
   }
   const barBgNote =
-    agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
+    agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
       ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: agent.tasks, bgOverflow: agent.bgTasks?.overflowCount }), t, 'convo.status.bg')
       : ''
   let workedFor = ''
@@ -2852,6 +2863,7 @@ export function ConversationView({
             if (
               shouldSuppressHeaderBgStatus({
                 bgBadgeShown: showBgBadge,
+                coveredByRunningStrip: bgCoveredByRunningStrip,
                 barPrimary: barDisplay?.primary,
                 failing: convo.failing,
                 hasStopNote: !!stop,
@@ -3343,7 +3355,6 @@ export function ConversationView({
         const showQueue = convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && !!convo.queued && convo.queued.length > 0
         const showWaiting = !!(waits && !ask && convo.status === 'ready')
         const showWaitingChildren = waitingChildren.length > 0
-        const showRunning = convo.status === 'ready' && runningItems.length > 0
         const hasScrollStrips = showTasks || showRunning || showQueue
         const stripCount =
           Number(showTasks) +
