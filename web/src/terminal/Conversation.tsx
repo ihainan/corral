@@ -6456,7 +6456,7 @@ export function ListOrderMenu({ disabled }: { disabled?: boolean } = {}) {
   )
 }
 
-export function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, beforeGroups, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
+export function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, statusFilters, beforeGroups, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; statusFilters?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -6835,71 +6835,84 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         </div>
       )}
       {beforeGroups}
-      {hostChips.length >= 2 && (
-        <div
-          className="convo-host-filters"
-          role="tablist"
-          aria-label={t('convo.hostFilter.label')}
-          onKeyDown={(e) => {
-            if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
-            const isLeft = e.key === 'ArrowLeft'
-            const isRight = e.key === 'ArrowRight'
-            const isHome = e.key === 'Home'
-            const isEnd = e.key === 'End'
-            if (!isLeft && !isRight && !isHome && !isEnd) return
-            const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
-            if (!tabs.length) return
-            const curIdx = tabs.indexOf(document.activeElement as HTMLButtonElement)
-            const selectedIdx = activeHostFilter === null ? 0 : Math.max(0, hostChips.findIndex((c) => c.id === activeHostFilter) + 1)
-            const baseIdx = curIdx >= 0 ? curIdx : selectedIdx
-            const nextIdx = isHome
-              ? 0
-              : isEnd
-                ? tabs.length - 1
-                : isRight
-                  ? (baseIdx + 1) % tabs.length
-                  : (baseIdx - 1 + tabs.length) % tabs.length
-            e.preventDefault()
-            e.stopPropagation()
-            const nextFilter = nextIdx === 0 ? null : hostChips[nextIdx - 1]?.id ?? null
-            setHostFilter(nextFilter)
-            tabs[nextIdx]?.focus()
-          }}
-        >
-          <button
-            type="button"
-            role="tab"
-            tabIndex={activeHostFilter === null ? 0 : -1}
-            aria-selected={activeHostFilter === null}
-            className={'convo-host-chip' + (activeHostFilter === null ? ' is-on' : '')}
-            onClick={() => setHostFilter(null)}
-          >
-            <span>{t('convo.hostFilter.all')}</span>
-          </button>
-          {hostChips.map((chip) => {
-            const ariaKey = hostFilterAriaKey(chip)
-            const active = activeHostFilter === chip.id
-            return (
+      {(statusFilters || hostChips.length >= 2) && (
+        <div className="convo-host-filters">
+          {statusFilters && (
+            <div className="convo-filter-group" role="group" aria-label={t('agents.statusFilter.label')}>
+              {statusFilters}
+            </div>
+          )}
+          {statusFilters && hostChips.length >= 2 && (
+            <span className="convo-filter-sep" aria-hidden="true" />
+          )}
+          {hostChips.length >= 2 && (
+            <div
+              className="convo-filter-group"
+              role="tablist"
+              aria-label={t('convo.hostFilter.label')}
+              onKeyDown={(e) => {
+                if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
+                const isLeft = e.key === 'ArrowLeft'
+                const isRight = e.key === 'ArrowRight'
+                const isHome = e.key === 'Home'
+                const isEnd = e.key === 'End'
+                if (!isLeft && !isRight && !isHome && !isEnd) return
+                const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+                if (!tabs.length) return
+                const curIdx = tabs.indexOf(document.activeElement as HTMLButtonElement)
+                const selectedIdx = activeHostFilter === null ? 0 : Math.max(0, hostChips.findIndex((c) => c.id === activeHostFilter) + 1)
+                const baseIdx = curIdx >= 0 ? curIdx : selectedIdx
+                const nextIdx = isHome
+                  ? 0
+                  : isEnd
+                    ? tabs.length - 1
+                    : isRight
+                      ? (baseIdx + 1) % tabs.length
+                      : (baseIdx - 1 + tabs.length) % tabs.length
+                e.preventDefault()
+                e.stopPropagation()
+                const nextFilter = nextIdx === 0 ? null : hostChips[nextIdx - 1]?.id ?? null
+                setHostFilter(nextFilter)
+                tabs[nextIdx]?.focus()
+              }}
+            >
               <button
-                key={chip.id}
                 type="button"
                 role="tab"
-                tabIndex={active ? 0 : -1}
-                aria-selected={active}
-                aria-label={ariaKey ? t(ariaKey, { host: chip.name }) : chip.name}
-                className={'convo-host-chip' + (active ? ' is-on' : '') + (chip.hasPending ? ' has-pending' : '')}
-                onClick={() => setHostFilter(active ? null : chip.id)}
+                tabIndex={activeHostFilter === null ? 0 : -1}
+                aria-selected={activeHostFilter === null}
+                className={'convo-host-chip' + (activeHostFilter === null ? ' is-on' : '')}
+                onClick={() => setHostFilter(null)}
               >
-                {chip.hasPending && (
-                  <span
-                    className={'convo-host-dot ' + (chip.blockedCount > 0 ? 'is-blocked' : 'is-done')}
-                    aria-hidden="true"
-                  />
-                )}
-                <span className="convo-host-chip-name">{chip.name}</span>
+                <span>{t('convo.hostFilter.all')}</span>
               </button>
-            )
-          })}
+              {hostChips.map((chip) => {
+                const ariaKey = hostFilterAriaKey(chip)
+                const active = activeHostFilter === chip.id
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    role="tab"
+                    tabIndex={active ? 0 : -1}
+                    aria-selected={active}
+                    aria-label={ariaKey ? t(ariaKey, { host: chip.name }) : chip.name}
+                    title={chip.name}
+                    className={'convo-host-chip' + (active ? ' is-on' : '') + (chip.hasPending ? ' has-pending' : '')}
+                    onClick={() => setHostFilter(active ? null : chip.id)}
+                  >
+                    {chip.hasPending && (
+                      <span
+                        className={'convo-host-dot ' + (chip.blockedCount > 0 ? 'is-blocked' : 'is-done')}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="convo-host-chip-name">{chip.name}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
       {showHintBanner && sideBanner}

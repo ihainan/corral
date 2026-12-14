@@ -951,10 +951,14 @@ window.__measureToastStack = function(lang, mode, count) {
           '<div class="list-toolbar">' +
             '<label class="list-search"><input type="search" placeholder="Filter agents" /></label>' +
             '<div class="list-toolbar-end">' +
-              '<button type="button" class="agents-phone-mine">' + (lang === 'en' ? 'Needs you' : '等你处理') + '</button>' +
               '<button type="button" class="icon-btn list-order-btn">' + SVG_SM + '</button>' +
               '<button type="button" class="icon-btn list-broadcast-btn">' + SVG_SM + '</button>' +
               '<button type="button" class="icon-btn list-new-btn">' + SVG_SM + '</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="convo-host-filters">' +
+            '<div class="convo-filter-group" role="group">' +
+              '<button type="button" class="convo-host-chip" aria-pressed="false">' + (lang === 'en' ? 'Needs you 1' : '等你处理 1') + '</button>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -1106,10 +1110,14 @@ window.__measurePhoneToolbar = function(lang) {
         '<div class="list-toolbar">' +
           '<label class="list-search"><input type="search" placeholder="' + (lang === 'en' ? 'Filter agents' : '筛选智能体') + '" /></label>' +
           '<div class="list-toolbar-end">' +
-            '<button type="button" class="agents-phone-mine">' + (lang === 'en' ? 'Needs you' : '等你处理') + '</button>' +
             '<button type="button" class="icon-btn list-order-btn">' + SVG_SM + '</button>' +
             '<button type="button" class="icon-btn list-broadcast-btn">' + SVG_SM + '</button>' +
             '<button type="button" class="icon-btn list-new-btn">' + SVG_SM + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="convo-host-filters">' +
+          '<div class="convo-filter-group" role="group">' +
+            '<button type="button" class="convo-host-chip" aria-pressed="false">' + (lang === 'en' ? 'Needs you 1' : '等你处理 1') + '</button>' +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -1117,7 +1125,6 @@ window.__measurePhoneToolbar = function(lang) {
   const tb = document.querySelector('.agents-phone .list-toolbar');
   const items = [
     document.querySelector('.list-search'),
-    document.querySelector('.agents-phone-mine'),
     document.querySelector('.list-order-btn'),
     document.querySelector('.list-broadcast-btn'),
     document.querySelector('.list-new-btn'),
