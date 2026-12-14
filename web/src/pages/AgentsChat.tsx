@@ -73,7 +73,7 @@ import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTit
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
-import { isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
+import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
@@ -7905,14 +7905,13 @@ function PhoneList({
   // every row, the state said twice beside each, a coloured count over
   // them, no groups) that the person found ugly beside the side list.
   // Over it, the way to a new agent and "waiting on me" / "unseen done" filters.
-  type PhoneFilter = 'all' | 'waiting' | 'unseen'
-  const [phoneFilter, setPhoneFilterState] = useState<PhoneFilter>(() => {
+  const [phoneFilter, setPhoneFilterState] = useState<PhoneStatusFilter>(() => {
     const raw = local.get(ONLY_MINE)
     if (raw === '1' || raw === 'waiting') return 'waiting'
     if (raw === 'unseen') return 'unseen'
     return 'all'
   })
-  const setPhoneFilter = (v: PhoneFilter) => {
+  const setPhoneFilter = (v: PhoneStatusFilter) => {
     setPhoneFilterState(v)
     try {
       local.set(ONLY_MINE, v === 'waiting' ? '1' : v === 'unseen' ? 'unseen' : '0')
@@ -7960,29 +7959,49 @@ function PhoneList({
       if (el) listScroll = el.scrollTop
     }
   }, [])
-  const showUnseenChip = unseenCount > 0 || phoneFilter === 'unseen'
-  const waitingChip = (
-    <button
-      type="button"
-      className={'agents-phone-mine' + (phoneFilter === 'waiting' ? ' is-on' : '')}
-      aria-pressed={phoneFilter === 'waiting'}
-      aria-label={t('agents.onlyMineAria', { n: waitingCount })}
-      onClick={() => setPhoneFilter(phoneFilter === 'waiting' ? 'all' : 'waiting')}
-    >
-      {waitingCount > 0 ? t('agents.onlyMineCount', { n: waitingCount }) : t('agents.onlyMine')}
-    </button>
-  )
-  const unseenChip = showUnseenChip ? (
-    <button
-      type="button"
-      className={'agents-phone-mine' + (phoneFilter === 'unseen' ? ' is-on' : '')}
-      aria-pressed={phoneFilter === 'unseen'}
-      aria-label={t('agents.unseenAria', { n: unseenCount })}
-      onClick={() => setPhoneFilter(phoneFilter === 'unseen' ? 'all' : 'unseen')}
-    >
-      {unseenCount > 0 ? t('agents.unseenCount', { n: unseenCount }) : t('agents.unseen')}
-    </button>
-  ) : null
+  const restoreFocusRef = useRef(false)
+  const statusSpecs = buildStatusFilterChips(waitingCount, unseenCount, phoneFilter)
+  useLayoutEffect(() => {
+    if (!restoreFocusRef.current) return
+    restoreFocusRef.current = false
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    const root = box.current
+    if (!root) return
+    const next =
+      root.querySelector<HTMLButtonElement>('.convo-host-filters .convo-host-chip') ??
+      root.querySelector<HTMLButtonElement>('.list-toolbar button:not(:disabled)')
+    next?.focus({ preventScroll: true })
+  }, [phoneFilter, statusSpecs.length])
+  const toggleStatus = (id: 'waiting' | 'unseen', count: number, e: React.MouseEvent<HTMLButtonElement>) => {
+    const turningOff = phoneFilter === id
+    if (turningOff && count === 0 && document.activeElement === e.currentTarget) {
+      restoreFocusRef.current = true
+    }
+    setPhoneFilter(turningOff ? 'all' : id)
+  }
+  const statusFilters = statusSpecs.length > 0 ? (
+    <>
+      {statusSpecs.map((spec) => (
+        <button
+          key={spec.id}
+          type="button"
+          className={'convo-host-chip' + (spec.active ? ' is-on' : '')}
+          aria-pressed={spec.active}
+          aria-label={t(spec.id === 'waiting' ? 'agents.onlyMineAria' : 'agents.unseenAria', { n: spec.count })}
+          onClick={(e) => toggleStatus(spec.id, spec.count, e)}
+        >
+          {spec.id === 'waiting'
+            ? spec.count > 0
+              ? t('agents.onlyMineCount', { n: spec.count })
+              : t('agents.onlyMine')
+            : spec.count > 0
+              ? t('agents.unseenCount', { n: spec.count })
+              : t('agents.unseen')}
+        </button>
+      ))}
+    </>
+  ) : undefined
   return (
     <div className="agents-list agents-phone" ref={box}>
       {!hasAnyAgent && (
@@ -7993,7 +8012,7 @@ function PhoneList({
           </button>
         </div>
       )}
-      {/* (Its toolbar as the side list's: search, "waiting on me", the order, broadcast, new — one non-wrapping row; when "unseen" is also present, both filter chips sit in a slim filter row so search is never crushed.) */}
+      {/* (Its toolbar as the side list's: search, order, broadcast, new; status & host filter pills share one scrollable strip below.) */}
       <AgentList
         rows={shown}
         menus
@@ -8003,15 +8022,7 @@ function PhoneList({
         compact
         showNew
         showSearch={rows.length > SEARCH_FROM}
-        tools={showUnseenChip ? undefined : waitingChip}
-        beforeGroups={
-          showUnseenChip ? (
-            <div className="agents-phone-filters">
-              {waitingChip}
-              {unseenChip}
-            </div>
-          ) : undefined
-        }
+        statusFilters={statusFilters}
         empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
       />
     </div>

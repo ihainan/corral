@@ -7,3 +7,11 @@ herdr 0.9.5 (Apache-2.0)
 Corral container images bundle official prebuilt binaries of herdr
 (https://github.com/herdrdev/herdr) for optional one-click installation on
 user-authorized target hosts.
+
+herdr logo (Apache-2.0)
+-----------------------
+
+The web UI marks herdr sessions with herdr's own ram logo, a single-colour copy
+of the path in https://github.com/herdrdev/herdr/blob/HEAD/assets/logo.svg
+(web/src/terminal/muxIcons.tsx). It is used only to identify herdr sessions,
+not to suggest endorsement by the herdr project.

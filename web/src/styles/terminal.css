@@ -3926,11 +3926,6 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   border: 1px solid var(--term-line); border-radius: var(--r);
   background: color-mix(in srgb, var(--term-fg) 5%, transparent);
 }
-.agents-phone-filters {
-  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0 0 8px;
-  overflow-x: auto; scrollbar-width: none;
-}
-.agents-phone-filters::-webkit-scrollbar { display: none; }
 .agents-phone-no-agents {
   display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
   margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--term-line); border-radius: var(--r);
@@ -3957,21 +3952,6 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-phone .list-toolbar > .list-search:focus-within { border-color: var(--term-accent-text); background: var(--term-bg); }
 .agents-phone .list-search-icon { width: 16px; }
 .agents-phone .list-toolbar > .list-toolbar-end { display: contents; }
-.agents-phone .agents-phone-mine {
-  position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;
-  height: 44px; padding: 0 8px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
-  background: transparent; color: var(--term-fg-2); font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub);
-  font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
-  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
-}
-.agents-phone .agents-phone-mine:hover { background: var(--term-hover); color: var(--term-fg); }
-.agents-phone .agents-phone-mine:active { background: var(--term-key-active); color: var(--term-fg); }
-.agents-phone .agents-phone-mine.is-on {
-  background: var(--term-accent-soft); color: var(--term-accent-text); border-color: var(--term-accent-text); font-weight: 500;
-}
-.agents-phone .agents-phone-mine.is-on:hover { background: color-mix(in srgb, var(--term-accent-text) 18%, transparent); color: var(--term-accent-text); }
-.agents-phone .agents-phone-mine.is-on:active { background: color-mix(in srgb, var(--term-accent-text) 24%, transparent); color: var(--term-accent-text); }
-.agents-phone .agents-phone-mine:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .agents-phone .list-toolbar .list-order-btn,
 .agents-phone .list-toolbar .list-broadcast-btn,
 .agents-phone .list-toolbar .list-new-btn {
@@ -5556,7 +5536,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .list-toolbar .list-order-btn.is-active { background: var(--term-hover); color: var(--term-fg); }
   .list-toolbar :is(.list-order-btn, .list-broadcast-btn, .list-new-btn):focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
   .convo-side .list-search { height: 44px; border-radius: var(--r); }
-  .agents-phone .agents-phone-mine::after { content: ''; position: absolute; inset: -2px 0; }
   .convo-list-head.is-section, .convo-list-head.is-tree, .convo-list-groups.is-flat .convo-list-head { min-height: 44px; }
   .convo-list-groups.is-flat .convo-list-head { padding: 14px 10px 6px; }
   .convo-list-groups.is-flat .convo-list-head.is-section .convo-list-chev { opacity: 1; }
@@ -6098,17 +6077,48 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 10px 8px;
+  padding: 2px 0 6px;
   overflow-x: auto;
+  scroll-padding-inline: 28px;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
 }
 .convo-host-filters::-webkit-scrollbar { display: none; }
+.convo-host-filters.fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.convo-host-filters.fade-l {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+.convo-host-filters.fade-l.fade-r {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+.convo-filter-group {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.convo-filter-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--term-line-strong);
+}
+.convo-picker.is-keyed > .convo-host-filters {
+  padding: 8px 16px 6px;
+  border-bottom: 1px solid var(--term-line);
+}
 .convo-host-chip {
   position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 28px;
   padding: 0 10px;
@@ -6120,11 +6130,17 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
 }
 .convo-host-chip:hover {
   background: color-mix(in srgb, var(--term-fg) 6%, transparent);
+  color: var(--term-fg);
+}
+.convo-host-chip:active {
+  background: var(--term-key-active);
   color: var(--term-fg);
 }
 .convo-host-chip.is-on {
@@ -6132,9 +6148,13 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   background: color-mix(in srgb, var(--term-accent-text) 14%, var(--term-chrome));
   color: var(--term-accent-text);
 }
+.convo-host-chip.is-on:hover {
+  background: color-mix(in srgb, var(--term-accent-text) 18%, var(--term-chrome));
+  color: var(--term-accent-text);
+}
 .convo-host-chip:focus-visible {
-  outline: none;
-  box-shadow: var(--focus);
+  outline: 2px solid var(--term-accent-text);
+  outline-offset: -2px;
 }
 .convo-host-chip-name {
   max-width: 140px;
@@ -6150,11 +6170,35 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .convo-host-dot.is-blocked { background: var(--term-warn-text); }
 .convo-host-dot.is-done { background: var(--term-ok-text); }
+@media (hover: none) {
+  .convo-host-chip:hover:where(:not(:active):not(.is-on)) {
+    background: transparent;
+    color: var(--term-fg-2);
+  }
+  .convo-host-chip.is-on:hover:where(:not(:active)) {
+    background: color-mix(in srgb, var(--term-accent-text) 14%, var(--term-chrome));
+    color: var(--term-accent-text);
+  }
+}
 @media (pointer: coarse) {
+  .agents-phone .list-toolbar:has(+ .convo-host-filters),
+  .convo-side > .list-toolbar:has(+ .convo-host-filters),
+  .convo-picker:not(.is-keyed) > .list-toolbar:has(+ .convo-host-filters) {
+    margin-bottom: 0;
+  }
+  .convo-host-filters {
+    padding: 8px 0;
+  }
+  .convo-picker.is-keyed > .convo-host-filters {
+    padding: 8px 16px;
+  }
+  .convo-host-chip {
+    min-width: 44px;
+  }
   .convo-host-chip::after {
     content: '';
     position: absolute;
-    inset: -9px -2px;
+    inset: -9px -1px;
   }
 }
 

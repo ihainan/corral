@@ -351,6 +351,33 @@ export interface HostFilterChip {
   hasPending: boolean
 }
 
+export type PhoneStatusFilter = 'all' | 'waiting' | 'unseen'
+
+export interface StatusFilterChipSpec {
+  id: 'waiting' | 'unseen'
+  count: number
+  active: boolean
+}
+
+// Uniform visibility rule for both status filter chips ("Needs you" and
+// "Unseen"): render a chip only when its count is > 0 or it is currently
+// selected, so zero-count inactive chips never clutter the filter strip while
+// an active filter remains visible and toggleable even if its count drops to 0.
+export function buildStatusFilterChips(
+  waitingCount: number,
+  unseenCount: number,
+  activeFilter: PhoneStatusFilter,
+): StatusFilterChipSpec[] {
+  const chips: StatusFilterChipSpec[] = []
+  if (waitingCount > 0 || activeFilter === 'waiting') {
+    chips.push({ id: 'waiting', count: waitingCount, active: activeFilter === 'waiting' })
+  }
+  if (unseenCount > 0 || activeFilter === 'unseen') {
+    chips.push({ id: 'unseen', count: unseenCount, active: activeFilter === 'unseen' })
+  }
+  return chips
+}
+
 // Aggregates host filter chips for the agent list when sessions span multiple
 // hosts. Uses the exact same waiting/unseen predicates (`isWaitingForUserRow`
 // and `isUnseenDoneRow`) as the "Needs you" group, mobile waiting count, and
