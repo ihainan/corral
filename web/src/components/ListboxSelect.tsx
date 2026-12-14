@@ -380,6 +380,8 @@ export function ListboxSelect<T extends string = string>({
       )
     })
 
+  const effectiveSheet = open ? sheet : useSheetMode
+
   return (
     <>
       <button
@@ -388,10 +390,9 @@ export function ListboxSelect<T extends string = string>({
         type="button"
         role="combobox"
         className={'input listbox-select-trigger' + (className ? ' ' + className : '')}
-        aria-haspopup={useSheetMode ? 'dialog' : 'listbox'}
+        aria-haspopup={effectiveSheet ? 'dialog' : 'listbox'}
         aria-expanded={open}
         aria-controls={open ? (sheet ? sheetDialogId : listId) : undefined}
-        aria-owns={open && !sheet ? listId : undefined}
         aria-activedescendant={open && !sheet && activeIdx >= 0 ? optId(activeIdx) : undefined}
         aria-labelledby={labelledBy}
         aria-label={labelledBy ? undefined : label}
@@ -487,10 +488,31 @@ function ListboxPopover({
   isTopRef.current = isTop
 
   const [pos, setPos] = useState<PopoverPlacement | null>(null)
+  const [mountNode, setMountNode] = useState<HTMLElement | null>(() =>
+    portalTarget && portalTarget.isConnected ? null : document.body,
+  )
+
+  // Mount inside the active modal dialog at its start (before <form> /
+  // .dialog-actions) via an out-of-flow slot so assistive tech keeps the
+  // listbox inside [aria-modal="true"] without disturbing sticky-footer
+  // `:last-child` selectors.
+  useLayoutEffect(() => {
+    if (!portalTarget || !portalTarget.isConnected) {
+      setMountNode(document.body)
+      return
+    }
+    const slot = document.createElement('div')
+    slot.className = 'listbox-select-portal'
+    portalTarget.insertBefore(slot, portalTarget.firstChild)
+    setMountNode(slot)
+    return () => {
+      slot.remove()
+    }
+  }, [portalTarget])
 
   useLayoutEffect(() => {
     const el = ref.current
-    if (!el) return
+    if (!el || !mountNode) return
     const place = () => {
       const curAnchor = triggerRef.current()?.getBoundingClientRect() ?? anchor
       const next = computePopoverPosition(curAnchor, el.scrollHeight, readViewport())
@@ -517,7 +539,7 @@ function ListboxPopover({
       vv?.removeEventListener('resize', place)
       vv?.removeEventListener('scroll', place)
     }
-  }, [anchor])
+  }, [anchor, mountNode])
 
   useEffect(() => {
     if (!activeId) return
@@ -556,7 +578,7 @@ function ListboxPopover({
     }
   }, [])
 
-  const mountNode = portalTarget && portalTarget.isConnected ? portalTarget : document.body
+  if (!mountNode) return null
   return createPortal(
     <div
       ref={ref}

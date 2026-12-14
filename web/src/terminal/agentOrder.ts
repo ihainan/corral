@@ -62,6 +62,7 @@ export interface ConvoListRow {
   projectKey?: string // normalized working directory path (for "Group by project")
   sessionGroup?: string // host + session display label (for "Group by session")
   sessionGroupKey?: string // canonical session identity key (prevents merging distinct sessions with identical labels)
+  sessionGroupLegacy?: string // legacy pre-muxicon display label ("host · sessionWhich") for fold-state migration
   parentKey?: string // agentKey of confirmed herdr parent within the same server
   lineageSource?: string
   waitKind?: string // when liveStatus === 'blocked', classified wait kind matching askTextData.json
@@ -226,6 +227,8 @@ export function visibleChildTasks(r: ConvoListRow, query: string, collapsed: boo
 
 export interface AgentGroup {
   id: string
+  /** Legacy display-text group IDs that map to this canonical group ID (for migrating persisted fold state). */
+  legacyIds?: string[]
   label?: string
   labelKey?: I18nKey
   sub?: string
@@ -1231,13 +1234,30 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     }
     const kind = (b.isFallback ? 'other' : isProject ? 'project' : 'session') as AgentGroup['kind']
     const counts = groupCounts(sorted, liveParentKeys)
+    const groupId = (isProject ? 'proj:' : 'sess:') + k
+    let legacyIds: string[] | undefined
+    if (kind === 'session') {
+      const legacySet = new Set<string>()
+      for (const r of b.rows) {
+        if (r.sessionGroup) {
+          const lid = 'sess:' + r.sessionGroup
+          if (lid !== groupId) legacySet.add(lid)
+        }
+        if (r.sessionGroupLegacy) {
+          const lid = 'sess:' + r.sessionGroupLegacy
+          if (lid !== groupId) legacySet.add(lid)
+        }
+      }
+      if (legacySet.size) legacyIds = [...legacySet]
+    }
     return {
       k,
       idx,
       maxSince,
       bestRank,
       group: {
-        id: (isProject ? 'proj:' : 'sess:') + k,
+        id: groupId,
+        ...(legacyIds ? { legacyIds } : {}),
         label: b.label,
         labelKey: b.labelKey,
         sub: b.sub,
@@ -1268,6 +1288,49 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
   for (const e of entries) out.push(e.group)
   return out
+}
+
+// Migrates saved group IDs (e.g. legacy display-text `sess:<label>` entries
+// persisted before canonical `sess:<sessionGroupKey>` IDs were introduced) to
+// the matching current group IDs while preserving unmatched IDs (such as
+// offline hosts or project groups).
+export function migrateLegacyGroupIds(
+  saved: readonly string[],
+  groups: readonly Pick<AgentGroup, 'id' | 'legacyIds'>[],
+): { next: string[]; changed: boolean } {
+  if (!saved.length || !groups.length) return { next: [...saved], changed: false }
+  const legacyToNew = new Map<string, string[]>()
+  for (const g of groups) {
+    if (!g.legacyIds?.length) continue
+    for (const lid of g.legacyIds) {
+      let targets = legacyToNew.get(lid)
+      if (!targets) {
+        targets = []
+        legacyToNew.set(lid, targets)
+      }
+      if (!targets.includes(g.id)) targets.push(g.id)
+    }
+  }
+  if (!legacyToNew.size) return { next: [...saved], changed: false }
+  let changed = false
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  for (const id of saved) {
+    const mapped = legacyToNew.get(id)
+    if (mapped) {
+      changed = true
+      for (const nextId of mapped) pushUnique(nextId)
+    } else {
+      pushUnique(id)
+    }
+  }
+  return { next: out, changed }
 }
 
 export type NavEntry =

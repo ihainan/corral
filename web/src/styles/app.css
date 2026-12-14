@@ -1081,8 +1081,11 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .listbox-select-caret { flex: none; color: var(--fg-3); transition: transform 0.14s var(--ease); }
 .listbox-select-trigger[aria-expanded='true'] .listbox-select-caret { transform: rotate(180deg); }
 
+.listbox-select-portal {
+  position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 130; pointer-events: none;
+}
 .listbox-select-pop {
-  position: fixed; z-index: 130; box-sizing: border-box;
+  position: fixed; z-index: 130; box-sizing: border-box; pointer-events: auto;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
   box-shadow: var(--shadow-pop); padding: 4px;
   display: flex; flex-direction: column; gap: 2px;

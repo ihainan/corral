@@ -372,6 +372,129 @@ function findAll(node, pred, out = []) {
   assert.equal(tmuxGroup?.label, 'gpu-node · work · tmux')
 }
 
+// --- D2. Round 3 Item 4: tmux sessionGroupKey distinguishes tmux_socket before meta arrives ---
+{
+  const sockFirst = {
+    id: 't-1',
+    host_id: 7,
+    host_name: 'dev',
+    persistence: 'tmux',
+    mux_session: 'alpha',
+    tmux_session_id: '$1',
+    tmux_socket: 'first',
+  }
+  const sockSecond = {
+    id: 't-2',
+    host_id: 7,
+    host_name: 'dev',
+    persistence: 'tmux',
+    mux_session: 'bravo',
+    tmux_session_id: '$1',
+    tmux_socket: 'second',
+  }
+  const sockDefault = {
+    id: 't-3',
+    host_id: 7,
+    host_name: 'dev',
+    persistence: 'tmux',
+    mux_session: 'charlie',
+    tmux_session_id: '$1',
+    tmux_socket: '',
+  }
+  const kFirst = sessionName.sessionGroupKey(sockFirst)
+  const kSecond = sessionName.sessionGroupKey(sockSecond)
+  const kDefault = sessionName.sessionGroupKey(sockDefault)
+  assert.equal(kFirst, '7|tmux|first|$1', 'tmux_socket included in sessionGroupKey before meta arrives')
+  assert.equal(kSecond, '7|tmux|second|$1', 'distinct tmux_socket produces distinct sessionGroupKey')
+  assert.equal(kDefault, '7|tmux||$1', 'empty default tmux_socket stays distinct from named sockets')
+  assert.notEqual(kFirst, kSecond)
+  assert.notEqual(kFirst, kDefault)
+  assert.equal(
+    sessionName.sessionGroupKey({
+      ...sockFirst,
+      meta: { t: 'tmux', server_pid: 1234, socket_path: '/tmp/first', session_id: '$1' },
+    }),
+    '7|tmux|/tmp/first#1234|$1',
+    'meta.socket_path + server_pid takes precedence when summary is present',
+  )
+
+  const rows = [sockFirst, sockSecond, sockDefault].map((s, idx) => ({
+    key: s.id,
+    title: s.mux_session,
+    where: '',
+    status: 'idle',
+    since: 300 - idx * 50,
+    current: false,
+    mux: 'tmux',
+    sessionGroup: sessionName.sessionOptionLabel(s),
+    sessionGroupKey: sessionName.sessionGroupKey(s),
+  }))
+  const groups = agentOrder.buildAgentGroups(rows, { group: 'session', sort: 'recent' }).filter((g) => g.kind === 'session')
+  assert.equal(groups.length, 3, 'tmux sessions on different sockets with identical $1 must NOT merge into one group')
+}
+
+// --- D3. Round 3 Item 3: Legacy saved session-group collapsed IDs migrate cleanly ---
+{
+  lang = 'en'
+  const sHerdr = { id: 's-h', host_id: 7, host_name: 'dev', persistence: 'herdr', mux_session: 'default' }
+  const sTmux = { id: 's-t', host_id: 7, host_name: 'dev', persistence: 'tmux', mux_session: 'work', tmux_session_id: '$2', tmux_socket: 'custom' }
+  const rows = [
+    {
+      key: 'a',
+      title: 'Claude',
+      where: '',
+      status: 'idle',
+      since: 200,
+      current: false,
+      mux: 'herdr',
+      sessionGroup: sessionName.sessionOptionLabel(sHerdr),
+      sessionGroupKey: sessionName.sessionGroupKey(sHerdr),
+      sessionGroupLegacy: `${sHerdr.host_name} · ${sessionName.sessionWhich(sHerdr, [sHerdr, sTmux])}`,
+    },
+    {
+      key: 'b',
+      title: 'Codex',
+      where: '',
+      status: 'idle',
+      since: 150,
+      current: false,
+      mux: 'tmux',
+      sessionGroup: sessionName.sessionOptionLabel(sTmux),
+      sessionGroupKey: sessionName.sessionGroupKey(sTmux),
+      sessionGroupLegacy: `${sTmux.host_name} · ${sessionName.sessionWhich(sTmux, [sHerdr, sTmux])}`,
+    },
+  ]
+  const groups = agentOrder.buildAgentGroups(rows, { group: 'session', sort: 'recent' })
+  const herdrGroup = groups.find((g) => g.id === 'sess:7|herdr|')
+  const tmuxGroup = groups.find((g) => g.id === 'sess:7|tmux|custom|$2')
+  assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · herdr'), 'pre-muxicon herdr legacy ID registered')
+  assert.ok(herdrGroup?.legacyIds?.includes('sess:dev · default session · herdr'), 'round-1 display-text legacy ID registered')
+  assert.ok(tmuxGroup?.legacyIds?.includes('sess:dev · work'), 'pre-muxicon tmux legacy ID registered')
+  assert.ok(tmuxGroup?.legacyIds?.includes('sess:dev · work · tmux'), 'round-1 tmux display-text legacy ID registered')
+
+  // Migrate both pre-muxicon and round-1 saved IDs while preserving offline/project IDs
+  const m1 = agentOrder.migrateLegacyGroupIds(
+    ['sess:dev · herdr', 'sess:dev · work · tmux', 'sess:offline-host · old', 'proj:/repo'],
+    groups,
+  )
+  assert.equal(m1.changed, true)
+  assert.deepEqual(m1.next, ['sess:7|herdr|', 'sess:7|tmux|custom|$2', 'sess:offline-host · old', 'proj:/repo'])
+
+  // Idempotent once migrated
+  const m2 = agentOrder.migrateLegacyGroupIds(m1.next, groups)
+  assert.equal(m2.changed, false)
+  assert.deepEqual(m2.next, m1.next)
+
+  // Collision case: two distinct sessions sharing the same old display label both inherit collapsed state
+  const collidingGroups = [
+    { id: 'sess:7|herdr|1', legacyIds: ['sess:dev · session 1 · herdr'] },
+    { id: 'sess:7|herdr|', legacyIds: ['sess:dev · session 1 · herdr'] },
+  ]
+  const mCol = agentOrder.migrateLegacyGroupIds(['sess:dev · session 1 · herdr', 'sess:7|herdr|1'], collidingGroups)
+  assert.equal(mCol.changed, true)
+  assert.deepEqual(mCol.next, ['sess:7|herdr|1', 'sess:7|herdr|'])
+}
+
 // --- E. Source wiring across all session selectors/lists ---
 {
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
@@ -382,10 +505,15 @@ function findAll(node, pred, out = []) {
   )
   assert.match(newAgentSrc, /SessionOptionRow/, 'NewAgentDialog uses unified SessionOptionRow')
   assert.match(newAgentSrc, /fallbackFocus=/, 'NewAgentDialog passes fallbackFocus to ListboxSelect (Finding 3)')
+  assert.match(newAgentSrc, /sessionFieldHadFocusRef/, 'NewAgentDialog only recovers focus when session picker held focus (Round 3 Item 2)')
+  assert.ok(!newAgentSrc.includes('!formRef.current?.contains(document.activeElement)'), 'NewAgentDialog does not steal focus from sibling modal dialogs (Round 3 Item 2)')
 
   const listboxSrc = readSrc('../src/components/ListboxSelect.tsx')
   assert.match(listboxSrc, /closest<HTMLElement>\('\[aria-modal="true"\]'\)/, 'ListboxSelect portals inside modal dialog (Finding 6)')
-  assert.match(listboxSrc, /aria-haspopup=\{useSheetMode \? 'dialog' : 'listbox'\}/, 'ListboxSelect aligns aria-haspopup with popup kind (Finding 7)')
+  assert.match(listboxSrc, /insertBefore\(slot, portalTarget\.firstChild\)/, 'ListboxSelect mounts modal portal slot before form to preserve sticky dialog footer (Round 3 Item 1)')
+  assert.match(listboxSrc, /const effectiveSheet = open \? sheet : useSheetMode/, 'ListboxSelect locks aria-haspopup to open popup kind across resize (Round 3 Item 5)')
+  assert.match(listboxSrc, /aria-haspopup=\{effectiveSheet \? 'dialog' : 'listbox'\}/, 'ListboxSelect aligns aria-haspopup with active popup kind (Round 3 Item 5)')
+  assert.ok(!listboxSrc.includes('aria-owns'), 'ListboxSelect omits redundant aria-owns that duplicates combobox AX value (Round 3 Item 5)')
   assert.ok(!listboxSrc.includes('pinFocus='), 'ListboxSelect sheet does not pin focus away from Cancel button (Finding 7)')
   assert.match(listboxSrc, /e\.key === 'Home'[\s\S]*?e\.key === 'End'/, 'ListboxSelect handles Home/End when closed (Finding 8)')
 
@@ -393,6 +521,7 @@ function findAll(node, pred, out = []) {
   assert.match(convoSrc, /hasMixedMux/, 'Conversation sidebar checks mixed mux types before showing herdr badges')
   assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text')
   assert.match(convoSrc, /g\.mux \? \(\s*<MuxIcon/, 'Conversation session group header renders MuxIcon')
+  assert.match(convoSrc, /migrateLegacyGroupIds/, 'Conversation migrates legacy persisted session-group fold IDs (Round 3 Item 3)')
 
   const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
   assert.match(openPickerSrc, /runningChoiceName/, 'OpenPicker running sessions separate name from non-shrinking mux pill (Finding 10)')

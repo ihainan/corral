@@ -59,13 +59,13 @@ export function sessionOptionLabel(s: SessionLabelInput, opts?: { hostOnly?: boo
 // localized label formatting, so distinct sessions that format to identical
 // display text never merge into one sidebar group).
 export function sessionGroupKey(
-  s: Pick<SessionInfo, 'id' | 'host_id' | 'persistence' | 'mux_session' | 'tmux_session_id' | 'meta'>,
+  s: Pick<SessionInfo, 'id' | 'host_id' | 'persistence' | 'mux_session' | 'tmux_session_id' | 'tmux_socket' | 'meta'>,
 ): string {
   if (s.persistence === 'tmux') {
     const meta = s.meta?.t === 'tmux' ? s.meta : undefined
     const sid = s.tmux_session_id || meta?.session_id || ''
     const spid = meta?.server_pid ?? ''
-    const sock = meta?.socket_path ?? ''
+    const sock = meta?.socket_path || s.tmux_socket || ''
     const srv = sock && spid ? `${sock}#${spid}` : spid || sock
     if (sid) return `${s.host_id}|tmux|${srv}|${sid}`
     return `${s.host_id}|tmux|${srv}|name:${s.mux_session ?? ''}`

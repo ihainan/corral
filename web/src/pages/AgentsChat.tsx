@@ -369,6 +369,7 @@ const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : ''
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
 const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
   sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${sessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
 // it runs in, before its program's name — several "claude" are not told
@@ -3721,6 +3722,7 @@ function buildAgentListRows(opts: {
         projectKey: normalizeProjectPath(r.a.cwd),
         sessionGroup: sessionGroupOf(e, all),
         sessionGroupKey: sessionGroupKey(e.s),
+        sessionGroupLegacy: legacySessionGroupOf(e, all),
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
@@ -3782,6 +3784,7 @@ function buildAgentListRows(opts: {
       pinned: pinAt(e.key),
       sessionGroup: sessionGroupOf(e, all),
       sessionGroupKey: sessionGroupKey(e.s),
+      sessionGroupLegacy: legacySessionGroupOf(e, all),
       onPick: (how) => onPick(e, how),
       ...(menuOf ? { menu: () => menuOf(e) } : {}),
     }

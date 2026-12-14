@@ -12,7 +12,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
@@ -6514,7 +6514,18 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       keepNames(SIDE_OPEN_KEY, now)
       return now
     })
-  const toggleFolded = (id: string) => setFoldedNow(toggleKeptName(SIDE_FOLD_KEY, id))
+  const toggleFolded = (id: string, legacyIds?: readonly string[]) => {
+    const migrated = migrateLegacyGroupIds(keptNames(SIDE_FOLD_KEY), groups)
+    if (migrated.changed) keepNames(SIDE_FOLD_KEY, migrated.next)
+    const next = toggleKeptName(SIDE_FOLD_KEY, id)
+    if (legacyIds?.length && legacyIds.some((lid) => next.includes(lid))) {
+      const cleaned = next.filter((x) => !legacyIds.includes(x))
+      keepNames(SIDE_FOLD_KEY, cleaned)
+      setFoldedNow(cleaned)
+      return
+    }
+    setFoldedNow(next)
+  }
   // (Background tasks hung under an agent's row: shut by default, opened out by a tap — UI item 8, 11-25.)
   const [tasksOpen, setTasksOpenNow] = useState<string[]>(() => keptNames(SIDE_TASKS_OPEN_KEY))
   const [tasksAll, setTasksAll] = useState<string[]>([])
@@ -6556,6 +6567,23 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       ? [{ id: 'search', kind: 'other', collapsible: false, rows: inOrder.map(at), headerCount: inOrder.length }]
       : []
     : buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
+  useEffect(() => {
+    if (!groups.length) return
+    if (folded.length) {
+      const migrated = migrateLegacyGroupIds(folded, groups)
+      if (migrated.changed) {
+        keepNames(SIDE_FOLD_KEY, migrated.next)
+        setFoldedNow(migrated.next)
+      }
+    }
+    if (open.length) {
+      const migratedOpen = migrateLegacyGroupIds(open, groups)
+      if (migratedOpen.changed) {
+        keepNames(SIDE_OPEN_KEY, migratedOpen.next)
+        setOpenNow(migratedOpen.next)
+      }
+    }
+  }, [folded, open, groups])
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch || searchExpanded
   const hasMixedMux = useMemo(
     () => rows.some((r) => r.mux === 'herdr') && rows.some((r) => r.mux === 'tmux'),
@@ -6738,7 +6766,10 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           .filter((r): r is ConvoListRow => !!r)
         if (!all.length) return null
         const label = g.labelKey ? t(g.labelKey) : (g.label ?? g.id)
-        const isCollapsed = !!g.collapsible && !query.trim() && folded.includes(g.id)
+        const isCollapsed =
+          !!g.collapsible &&
+          !query.trim() &&
+          (folded.includes(g.id) || !!g.legacyIds?.some((lid) => folded.includes(lid)))
         // The old ones are many and seldom wanted: a few of them are shown
         // and the rest wait behind a tap. The one being read stays shown
         // wherever in the group it is, so going to it never hides it, and
@@ -6747,7 +6778,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           tree: g.tree,
           labelKey: g.labelKey,
           collapsed: isCollapsed,
-          opened: open.includes(g.id),
+          opened: open.includes(g.id) || !!g.legacyIds?.some((lid) => open.includes(lid)),
           searching: !!query.trim(),
         })
         const { visible: of, long, shut, restTopCount: rest, folds } = sliced
@@ -7371,7 +7402,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 data-flip-fade=""
                 aria-expanded={!isCollapsed}
                 title={g.sub}
-                onClick={() => toggleFolded(g.id)}
+                onClick={() => toggleFolded(g.id, g.legacyIds)}
               >
                 {g.kind === 'project' ? (
                   isCollapsed ? <Folder size={15} className="convo-list-gic" aria-hidden="true" /> : <FolderOpen size={15} className="convo-list-gic" aria-hidden="true" />
@@ -7402,7 +7433,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 data-flip={'g:' + g.id}
                 data-flip-fade=""
                 aria-expanded={!isCollapsed}
-                onClick={() => toggleFolded(g.id)}
+                onClick={() => toggleFolded(g.id, g.legacyIds)}
               >
                 <span className="convo-list-slabel">{label}</span>
                 <span className="convo-list-gcount">{g.headerCount}</span>

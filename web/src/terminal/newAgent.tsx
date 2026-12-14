@@ -214,22 +214,24 @@ export function NewAgentDialog({
   const formRef = useRef<HTMLFormElement>(null)
   const staticSessionRef = useRef<HTMLDivElement>(null)
   const recoverSessionFocusRef = useRef(false)
+  const sessionFieldHadFocusRef = useRef(false)
   const prevShowStaticSessionRef = useRef(!parent && herdrs.length === 1 && !!sess)
   const showStaticSession = !parent && herdrs.length === 1 && !!sess
   useEffect(() => {
     const prev = prevShowStaticSessionRef.current
     prevShowStaticSessionRef.current = showStaticSession
     if (!showStaticSession) return
-    const needFocus =
-      recoverSessionFocusRef.current ||
-      (!prev &&
-        typeof document !== 'undefined' &&
-        (!document.activeElement ||
-          document.activeElement === document.body ||
-          document.activeElement === document.documentElement ||
-          !formRef.current?.contains(document.activeElement)))
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    const focusDropped =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    const hadPickerFocus = sessionFieldHadFocusRef.current
+    sessionFieldHadFocusRef.current = false
+    const explicitRecover = recoverSessionFocusRef.current
     recoverSessionFocusRef.current = false
-    if (needFocus) {
+    if (explicitRecover || (!prev && hadPickerFocus && focusDropped)) {
       staticSessionRef.current?.focus?.()
     }
   }, [showStaticSession])
@@ -1558,7 +1560,17 @@ export function NewAgentDialog({
               </div>
             </div>
           ) : (
-            <div className="field">
+            <div
+              className="field"
+              onFocus={() => {
+                sessionFieldHadFocusRef.current = true
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  sessionFieldHadFocusRef.current = false
+                }
+              }}
+            >
               <span id="new-agent-session-label">{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
               <ListboxSelect
                 id="new-agent-session-select"

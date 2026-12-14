@@ -659,6 +659,16 @@ function createMockApiHandler() {
     if (p === '/api/sessions/a1b2c3d4') return sendJson(res, sessions.find((x) => x.id === 'a1b2c3d4') ?? defaultSessions[1])
     if (/^\/api\/sessions\/[^/]+\/models$/.test(p)) return sendJson(res, { models: [], source: 'none', can_refresh: false })
     if (/^\/api\/sessions\/[^/]+\/worktrees$/.test(p)) return sendJson(res, { repo: false, worktrees: [] })
+    if (/^\/api\/sessions\/[^/]+\/files$/.test(p)) {
+      return sendJson(res, {
+        path: url.searchParams.get('path') || '/home/dev',
+        truncated: false,
+        entries: [
+          { name: 'proj-alpha', type: 'dir', link: false, size: 0, mtime: 0, mode: 'drwxr-xr-x' },
+          { name: 'proj-beta', type: 'dir', link: false, size: 0, mtime: 0, mode: 'drwxr-xr-x' },
+        ],
+      })
+    }
     if (/^\/api\/sessions\/[^/]+$/.test(p)) {
       const sid = p.slice('/api/sessions/'.length)
       const hit = sessions.find((x) => x.id === sid)
@@ -2411,9 +2421,60 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assert.ok(!workOptAx.includes('workstationalpha'), `[mux live F9] host and session must not concatenate in AX name (got "${workOptAx}")`)
         assert.match(workOptAx, /workstation[,\s]+alpha[,\s]+tmux/, `[mux live F9] AX name cleanly separates host, session, and mux (got "${workOptAx}")`)
 
+        // Round 3 Item 5 (aria-owns): combobox AX value/name must NOT duplicate the selected value while desktop listbox is open
+        assert.equal(
+          await evalJson(`document.getElementById('new-agent-session-select')?.hasAttribute('aria-owns')`),
+          false,
+          '[mux live R3-5] trigger button must not set redundant aria-owns when listbox is inside modal DOM',
+        )
+        const comboNode = axNodes.find((n) => n.role?.value === 'combobox')
+        assert.ok(comboNode, '[mux live R3-5] AX tree must expose combobox node')
+        const comboText = String(comboNode.value?.value || comboNode.name?.value || '')
+        const alphaHits = (comboText.match(/alpha/g) || []).length
+        assert.equal(alphaHits, 1, `[mux live R3-5] combobox AX text must expose selected session value once, not twice (got "${comboText}")`)
+
         // Close popover via Escape without closing NewAgentDialog
         await pressKey('Escape', 'Escape', 27)
         await waitFor(`!document.querySelector('.listbox-select-pop') && Boolean(document.querySelector('.new-agent-dialog'))`, 'mux live: Esc closes only popover')
+
+        // Round 3 Item 1: Short viewports (820x390, 1440x600) keep sticky Cancel/Start buttons inside dialog viewport when dropdown opens
+        for (const [vw, vh] of [
+          [820, 390],
+          [1440, 600],
+        ]) {
+          await setViewport(vw, vh, false)
+          await new Promise((r) => setTimeout(r, 60))
+          await evalJson(`document.getElementById('new-agent-session-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, `mux live R3-1 ${vw}x${vh}: popover opened`)
+          const footerCheck = await evalJson(`(() => {
+            const dlg = document.querySelector('.new-agent-dialog');
+            const actions = dlg?.querySelector('.dialog-actions');
+            const btns = [...(actions?.querySelectorAll('button') ?? [])];
+            const dRect = dlg.getBoundingClientRect();
+            const aRect = actions.getBoundingClientRect();
+            const aStyle = getComputedStyle(actions);
+            return {
+              sticky: aStyle.position === 'sticky',
+              btnCount: btns.length,
+              actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+              actionsInsideViewport: aRect.top >= 0 && aRect.bottom <= window.innerHeight + 1,
+              btnsVisible: btns.every((b) => {
+                const r = b.getBoundingClientRect();
+                return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+              }),
+            };
+          })()`)
+          assert.equal(footerCheck.sticky, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays position:sticky with popover open`)
+          assert.ok(footerCheck.btnCount >= 2, `[mux live R3-1 ${vw}x${vh}] Cancel and Start buttons present`)
+          assert.equal(footerCheck.actionsInsideDialog, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within dialog visible rect (${JSON.stringify(footerCheck)})`)
+          assert.equal(footerCheck.actionsInsideViewport, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within viewport (${JSON.stringify(footerCheck)})`)
+          assert.equal(footerCheck.btnsVisible, true, `[mux live R3-1 ${vw}x${vh}] Cancel/Start buttons remain visible inside dialog (${JSON.stringify(footerCheck)})`)
+          await pressKey('Escape', 'Escape', 27)
+          await waitFor(`!document.querySelector('.listbox-select-pop')`, `mux live R3-1 ${vw}x${vh}: popover closed`)
+        }
+
+        await setViewport(1440, 900, false)
+        await new Promise((r) => setTimeout(r, 60))
 
         // Finding 1: Open [sBeta, sAlpha, sAlpine], highlight sAlpha (index 1), remove sBeta -> Enter confirms sAlpha (NOT sAlpine!)
         await setLiveSessions([sBeta, sAlpha, sAlpine])
@@ -2451,16 +2512,106 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         })()`)
         assert.equal(focusInsideDesk.inside, true, `[mux live F3 desktop] focus must stay inside NewAgentDialog after sole session selected (${JSON.stringify(focusInsideDesk)})`)
 
-        // Close dialog, test Finding 7 & Finding 3 on 390 touch (mobile bottom sheet)
+        // Round 3 Item 2: Opening RemoteDirPickerDialog and refreshing sessions down to 1 must NOT steal focus from the directory picker
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2: session picker restored with 2 sessions')
+        await evalJson(`document.querySelector('.new-agent-dir-browse').click()`)
+        await waitFor(`Boolean(document.querySelector('.dir-picker-dialog')) && document.querySelectorAll('.dir-picker-row').length >= 1`, 'mux live R3-2: RemoteDirPickerDialog opened with entries')
+        await new Promise((r) => setTimeout(r, 50))
+        // Drop sAlpha so only sAlpine (currently selected) remains -> NewAgentDialog replaces ListboxSelect with static label in background
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2: background session picker collapsed to static label')
+        await new Promise((r) => setTimeout(r, 80))
+        const dirPickerAfterRefresh = await evalJson(`(() => {
+          const dp = document.querySelector('.dir-picker-dialog');
+          const ae = document.activeElement;
+          return {
+            open: Boolean(dp),
+            focusInsideDirPicker: Boolean(dp && ae && dp.contains(ae)),
+            activeTag: ae?.tagName || '',
+            activeCls: ae?.className || '',
+          };
+        })()`)
+        assert.equal(dirPickerAfterRefresh.open, true, '[mux live R3-2] RemoteDirPickerDialog stays open after background session refresh')
+        assert.equal(
+          dirPickerAfterRefresh.focusInsideDirPicker,
+          true,
+          `[mux live R3-2] background session refresh must NOT steal focus from RemoteDirPickerDialog (${JSON.stringify(dirPickerAfterRefresh)})`,
+        )
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.dir-picker-dialog')`, 'mux live R3-2: closed RemoteDirPickerDialog')
+
+        // Also verify when focus IS on the session picker itself and a background refresh drops other sessions, focus still recovers cleanly to static label
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live R3-2b: session picker restored')
+        await evalJson(`document.getElementById('new-agent-session-select').focus()`)
+        await setLiveSessions([sAlpine])
+        await triggerSessionsRefresh()
+        await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live R3-2b: collapsed to static while picker focused')
+        await new Promise((r) => setTimeout(r, 50))
+        const recoveredToStatic = await evalJson(`(() => {
+          const st = document.querySelector('.new-agent-session-static');
+          return Boolean(st && document.activeElement === st);
+        })()`)
+        assert.equal(recoveredToStatic, true, '[mux live R3-2b] when session picker itself held focus, refresh recovers focus to static label')
+
+        // Close dialog, test Round 3 Item 5 (510 <-> 530 resize breakpoint) on mouse narrow viewport
         await pressKey('Escape', 'Escape', 27)
         await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed desktop dialog')
 
-        await setViewport(390, 844, true)
+        await setViewport(510, 700, false)
+        await setLiveSessions([sAlpha, sAlpine])
+        await triggerSessionsRefresh()
+        await new Promise((r) => setTimeout(r, 120))
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'dialog'`, 'mux live R3-5: 510px closed reports dialog')
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-sheet[role="dialog"]'))`, 'mux live R3-5: 510px opened sheet dialog')
+        await setViewport(530, 700, false)
+        await new Promise((r) => setTimeout(r, 80))
+        const afterWiden = await evalJson(`(() => {
+          const trig = document.getElementById('new-agent-session-select');
+          const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
+          return {
+            hasPopup: trig?.getAttribute('aria-haspopup'),
+            ctrlRole: ctrl?.getAttribute('role'),
+          };
+        })()`)
+        assert.equal(afterWiden.hasPopup, 'dialog', `[mux live R3-5] widening 510->530 while sheet open keeps aria-haspopup="dialog" (${JSON.stringify(afterWiden)})`)
+        assert.equal(afterWiden.ctrlRole, 'dialog', '[mux live R3-5] controlled popup remains role="dialog"')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-sheet')`, 'mux live R3-5: sheet closed at 530px')
+        await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'listbox'`, 'mux live R3-5: closed at 530px switches to listbox')
+
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, 'mux live R3-5: 530px opened desktop listbox')
+        await setViewport(510, 700, false)
+        await new Promise((r) => setTimeout(r, 80))
+        const afterNarrow = await evalJson(`(() => {
+          const trig = document.getElementById('new-agent-session-select');
+          const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
+          return {
+            hasPopup: trig?.getAttribute('aria-haspopup'),
+            ctrlRole: ctrl?.getAttribute('role'),
+          };
+        })()`)
+        assert.equal(afterNarrow.hasPopup, 'listbox', `[mux live R3-5] narrowing 530->510 while popover open keeps aria-haspopup="listbox" (${JSON.stringify(afterNarrow)})`)
+        assert.equal(afterNarrow.ctrlRole, 'listbox', '[mux live R3-5] controlled popup remains role="listbox"')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.listbox-select-pop')`, 'mux live R3-5: popover closed at 510px')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live R3-5: closed 510px dialog')
+
+        // Test Finding 7, Round 3 Item 1 (390x700 touch), & Finding 3 on touch bottom sheet
+        await setViewport(390, 700, true)
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
         await new Promise((r) => setTimeout(r, 150))
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live F7 touch: dialog opened on 390')
+        await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live F7 touch: dialog opened on 390x700')
         assert.equal(
           await evalJson(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup')`),
           'dialog',
@@ -2468,6 +2619,30 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         )
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
         await waitFor(`Boolean(document.querySelector('.listbox-select-sheet [role="listbox"]'))`, 'mux live F7 touch: bottom sheet opened')
+
+        // Round 3 Item 1 (390x700 touch): both underlying dialog footer buttons and sheet Cancel remain inside their dialogs & viewport
+        const touchFooterCheck = await evalJson(`(() => {
+          const dlg = document.querySelector('.new-agent-dialog');
+          const actions = dlg?.querySelector('.dialog-actions');
+          const dRect = dlg.getBoundingClientRect();
+          const aRect = actions.getBoundingClientRect();
+          const btns = [...(actions?.querySelectorAll('button') ?? [])];
+          const sheet = document.querySelector('.listbox-select-sheet');
+          const sRect = sheet.getBoundingClientRect();
+          const cancelBtn = sheet.querySelector('button.btn-block');
+          const cRect = cancelBtn.getBoundingClientRect();
+          return {
+            dlgBtnsVisible: btns.length >= 2 && btns.every((b) => {
+              const r = b.getBoundingClientRect();
+              return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+            }),
+            actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+            sheetCancelVisible: cRect.height >= 28 && cRect.top >= sRect.top - 1 && cRect.bottom <= sRect.bottom + 1 && cRect.bottom <= window.innerHeight + 1,
+          };
+        })()`)
+        assert.equal(touchFooterCheck.actionsInsideDialog, true, `[mux live R3-1 390x700] dialog footer stays inside dialog (${JSON.stringify(touchFooterCheck)})`)
+        assert.equal(touchFooterCheck.dlgBtnsVisible, true, `[mux live R3-1 390x700] Cancel/Start buttons stay inside dialog viewport (${JSON.stringify(touchFooterCheck)})`)
+        assert.equal(touchFooterCheck.sheetCancelVisible, true, `[mux live R3-1 390x700] sheet Cancel button stays visible (${JSON.stringify(touchFooterCheck)})`)
         await pressKey('Tab', 'Tab', 9)
         await new Promise((r) => setTimeout(r, 50))
         const afterTab1 = await evalJson(`(() => {
@@ -2501,6 +2676,51 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assert.equal(focusInsideTouch.inside, true, `[mux live F3 touch] focus must stay inside NewAgentDialog after sole session selected in sheet (${JSON.stringify(focusInsideTouch)})`)
         await pressKey('Escape', 'Escape', 27)
         await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed touch dialog')
+
+        // Round 3 Item 3 (live sidebar fold migration): legacy saved display-text fold ID keeps group collapsed after upgrade and migrates to canonical key
+        await setViewport(1440, 900, false)
+        await setLiveSessions([sBeta, sAlpha])
+        await evalJson(`(() => {
+          for (const pk of ['corral.prefs.1', 'corral.prefs.last']) {
+            const prefs = JSON.parse(localStorage.getItem(pk) || '{}');
+            prefs.sidebarGroup = 'session';
+            localStorage.setItem(pk, JSON.stringify(prefs));
+          }
+          const legacyFold = JSON.stringify(['sess:beta · herdr', 'sess:offline-host · kept']);
+          localStorage.setItem('corral.u.1.convo.sideFold', legacyFold);
+          localStorage.setItem('corral.convo.sideFold', legacyFold);
+        })()`)
+        await navigateLiveApp('/agents', { warmup: false })
+        await waitFor(`Boolean(document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]'))`, 'mux live R3-3: session groups rendered')
+        const foldMigrated = await evalJson(`(() => {
+          const grp = document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]');
+          const head = grp?.querySelector('.convo-list-head');
+          const rows = grp?.querySelectorAll('.convo-list-row').length ?? -1;
+          const stored = JSON.parse(localStorage.getItem('corral.u.1.convo.sideFold') || '[]');
+          return {
+            expanded: head?.getAttribute('aria-expanded'),
+            rows,
+            stored,
+          };
+        })()`)
+        assert.equal(foldMigrated.expanded, 'false', `[mux live R3-3] legacy folded session group must remain collapsed after upgrade (${JSON.stringify(foldMigrated)})`)
+        assert.equal(foldMigrated.rows, 0, '[mux live R3-3] collapsed session group hides its rows')
+        assert.ok(Array.isArray(foldMigrated.stored) && foldMigrated.stored.includes('sess:1|herdr|'), `[mux live R3-3] legacy fold ID migrated to canonical ID (${JSON.stringify(foldMigrated.stored)})`)
+        assert.ok(foldMigrated.stored.includes('sess:offline-host · kept'), '[mux live R3-3] unrelated saved fold IDs preserved')
+        assert.ok(!foldMigrated.stored.includes('sess:beta · herdr'), '[mux live R3-3] old display-text fold ID removed after migration')
+        // Clicking header expands cleanly
+        await evalJson(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head').click()`)
+        await waitFor(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head')?.getAttribute('aria-expanded') === 'true'`, 'mux live R3-3: clicking migrated header expands group')
+        // Restore sidebarGroup to default so subsequent checks aren't affected
+        await evalJson(`(() => {
+          for (const pk of ['corral.prefs.1', 'corral.prefs.last']) {
+            const prefs = JSON.parse(localStorage.getItem(pk) || '{}');
+            prefs.sidebarGroup = 'status';
+            localStorage.setItem(pk, JSON.stringify(prefs));
+          }
+          localStorage.removeItem('corral.u.1.convo.sideFold');
+          localStorage.removeItem('corral.convo.sideFold');
+        })()`)
       } finally {
         await setLiveSessions(null)
       }
