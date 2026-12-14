@@ -59,8 +59,11 @@ const adminSysSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystem
   assert.ok(herdrDef.title.includes('herdr 默认会话'))
   assert.ok(herdrDef.body.includes('同一主机账户下的其他 Corral 用户也会受影响') && herdrDef.body.includes('其中的程序都会退出，无法恢复'))
   assert.equal(herdrDef.confirmLabel, '停止 herdr 会话')
-  assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: '' }), 'herdr（默认）')
-  assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: 'default' }), 'herdr（默认）')
+  assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: '' }), 'herdr · 默认会话')
+  assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: 'default' }), 'herdr · 默认会话')
+  assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: '3' }), 'herdr · 会话 3')
+  assert.equal(pageText.adminSessionModeText({ persistence: 'tmux', mux_session: 'default' }), 'tmux · default')
+  assert.equal(pageText.adminSessionModeText({ persistence: 'tmux', mux_session: '0' }), 'tmux · 0')
 
   const herdrNamed = pageText.adminEndSessionCopy({
     username: 'bob',

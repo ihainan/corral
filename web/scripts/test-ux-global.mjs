@@ -154,7 +154,7 @@ const { zh, en } = parseI18nTables(i18nRaw)
   assert.equal(en.get('settings.speech.savePrefs'), 'Save terms')
   assert.match(settingsTsx, /toast\(t\('settings\.speech\.langSaved'\)\)/)
   assert.match(settingsTsx, /chat:\s*`\$\{t\('settings\.status\.groupBy', \{ by: groupText \}\)\} · \$\{translateText\}`/)
-  assert.match(openPickerTsx, /const isNamedDefault = s\.default && !s\.display_name && s\.name\.toLowerCase\(\) === 'default'/)
+  assert.match(openPickerTsx, /const isNamedDefault = s\.default && !s\.display_name && \(!s\.name \|\| s\.name\.toLowerCase\(\) === 'default'\)/)
 }
 
 // ============================================================================

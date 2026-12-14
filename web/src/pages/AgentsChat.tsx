@@ -118,8 +118,8 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, sessionGroupKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
-import { MuxIcon } from '../terminal/muxIcons'
+import { agentKey, legacySessionWhich, sessionGroupKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { MuxBadge } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
@@ -396,7 +396,7 @@ const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : ''
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
 const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
   sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
-const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${legacySessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
 // it runs in, before its program's name — several "claude" are not told
@@ -3278,6 +3278,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+          onSessionCreated={() => {
+            void readSessionsNow()
+          }}
           onViewList={() => {
             setNewAgent(false)
             void readSessionsNow()
@@ -3429,7 +3432,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             const tip = failed ? t('agents.failed') : parts.fullText
             return (
               <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
-                {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
                 <span className="wb-status-session-main mux-name">
                   {parts.host}
                   {parts.name ? (
@@ -3443,7 +3445,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 {parts.mux && (
                   <>
                     <span className="sr-only">, </span>
-                    <span className="wb-status-session-kind">{parts.mux}</span>
+                    <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
                   </>
                 )}
               </StatusItem>

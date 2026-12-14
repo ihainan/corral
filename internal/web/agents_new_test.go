@@ -24,8 +24,10 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -2217,5 +2219,145 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 	}, 200*time.Millisecond, 5*time.Millisecond)
 	if okSent || sendCalls != 1 {
 		t.Fatalf("uncertain error must not retry: ok=%v sendCalls=%d", okSent, sendCalls)
+	}
+}
+
+func TestHerdrSessionWaitReadyAndDone(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+		if cmd == herdr.DiscoverCommand {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte(`{"sessions":[]}`))
+				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				ch.Close()
+			}
+		}
+		return nil
+	})
+	hostID := h.hostFor(admin, srv.Addr.Port)
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "herdr_new", "name": "wait-test"},
+	})
+	mustStatus(t, r, 201, "open herdr_new")
+	sessID := r.json()["id"].(string)
+	uid := h.userID(admin)
+	u := &store.User{ID: uid}
+	sess, err := h.srv.terms.Get(uid, sessID)
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
+	}
+
+	// Cancel any background watch from openSession and reset socket to test deterministic wait.
+	h.srv.herdrSocks.cancelWatch(sessID)
+	h.srv.herdrSocks.set(sessID, "")
+
+	// 1. Register watch, call herdrSessionWait concurrently, then set socket after 30ms -> succeeds.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	wh1 := h.srv.herdrSocks.registerWatch(sessID, cancel1)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		h.srv.herdrSocks.setIfWatching(sessID, wh1, "/run/herdr-ready.sock")
+	}()
+	req1 := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessID+"/agents", nil)
+	req1.SetPathValue("id", sessID)
+	req1 = req1.WithContext(context.WithValue(ctx1, userKey, u))
+	rec1 := httptest.NewRecorder()
+	gotSess, gotSock := h.srv.herdrSessionWait(rec1, req1, 2*time.Second)
+	if gotSess != sess || gotSock != "/run/herdr-ready.sock" {
+		t.Fatalf("herdrSessionWait ready: got sess=%v sock=%q status=%d", gotSess, gotSock, rec1.Code)
+	}
+	h.srv.herdrSocks.clearWatch(sessID, wh1)
+
+	// 2. Watch exits without finding a socket -> herdrSessionWait returns 409 quickly instead of timing out.
+	h.srv.herdrSocks.set(sessID, "")
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	wh2 := h.srv.herdrSocks.registerWatch(sessID, cancel2)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		h.srv.herdrSocks.clearWatch(sessID, wh2)
+	}()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessID+"/agents", nil)
+	req2.SetPathValue("id", sessID)
+	req2 = req2.WithContext(context.WithValue(ctx2, userKey, u))
+	rec2 := httptest.NewRecorder()
+	start := time.Now()
+	gotSess2, gotSock2 := h.srv.herdrSessionWait(rec2, req2, 3*time.Second)
+	elapsed := time.Since(start)
+	if gotSess2 != nil || gotSock2 != "" || rec2.Code != http.StatusConflict {
+		t.Fatalf("herdrSessionWait done: got sess=%v sock=%q status=%d body=%s", gotSess2, gotSock2, rec2.Code, rec2.Body.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("herdrSessionWait should return immediately when watch exits, took %v", elapsed)
+	}
+}
+
+func TestAgentTmuxCmdInSession(t *testing.T) {
+	// Default mode uses new-session + kill-session.
+	defCmd := agentTmuxCmdWithSocket("claude-abc", "/tmp", "claude", "", agentStart{}, "")
+	if !strings.Contains(defCmd, "tcmd new-session") || !strings.Contains(defCmd, "tcmd kill-session") {
+		t.Fatalf("default mode must use new-session/kill-session: %s", defCmd)
+	}
+
+	// inSession mode uses new-window targeting the existing session + kill-window on dead.
+	inSessCmd := agentTmuxCmdWithSocket("claude-abc", "/tmp", "claude", "", agentStart{
+		inSession:         true,
+		targetTmuxSession: "$7",
+	}, "")
+	if !strings.Contains(inSessCmd, "tcmd new-window") || strings.Contains(inSessCmd, "tcmd new-session") {
+		t.Fatalf("inSession mode must use new-window instead of new-session: %s", inSessCmd)
+	}
+	if !strings.Contains(inSessCmd, "tcmd kill-window") || strings.Contains(inSessCmd, "tcmd kill-session") {
+		t.Fatalf("inSession mode must kill-window instead of kill-session on early exit: %s", inSessCmd)
+	}
+
+	// Execute the generated POSIX shell command against a stub tmux binary to
+	// verify window/session/pane output parsing end-to-end.
+	binDir := t.TempDir()
+	fakeTmux := filepath.Join(binDir, "tmux")
+	script := `#!/bin/sh
+[ "$1" = -u ] && shift
+case "$1" in -S|-L) shift 2 ;; esac
+case "$1" in
+  new-window)
+    echo '@9 $7 %12 4321'
+    exit 0
+    ;;
+  list-panes)
+    case "$*" in
+      *pane_dead*) echo 0 ;;
+      *pane_current_command*) echo claude ;;
+    esac
+    exit 0
+    ;;
+  set-option)
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	fakeShell := filepath.Join(binDir, "fakeshell")
+	if err := os.WriteFile(fakeShell, []byte("#!/bin/sh\n[ \"$1\" = -lc ] && exec /bin/sh -c \"$2\"\nexec /bin/sh \"$@\"\n"), 0o755); err != nil {
+		t.Fatalf("write fake shell: %v", err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", inSessCmd)
+	cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin", "HOME=" + binDir, "SHELL=" + fakeShell}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("inSession script failed: %v\n%s", err, string(out))
+	}
+	outStr := string(out)
+	if got := tmuxMadeSessionID(outStr); got != "$7" {
+		t.Fatalf("tmuxMadeSessionID = %q, want $7 (out=%q)", got, outStr)
+	}
+	if !strings.Contains(outStr, "pane %12 4321") || !strings.HasSuffix(strings.TrimSpace(outStr), "started") {
+		t.Fatalf("unexpected inSession output: %q", outStr)
 	}
 }

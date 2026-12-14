@@ -59,7 +59,7 @@ import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
 import { agentKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
-import { MuxIcon } from '../terminal/muxIcons'
+import { MuxBadge } from '../terminal/muxIcons'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
@@ -2965,12 +2965,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         const mux = sessionMuxKind(x)
         const hostShort = x.meta?.t === 'tmux' ? x.meta.host_short : undefined
         const extra = usefulSessionTitle(x.title, { which: w, hostName: x.host_name, hostShort })
-        const base = mux ? sessionOptionLabel(x) : `${x.host_name} · ${w}`
+        const base = `${x.host_name} · ${w}`
         return {
           label: `${base}${extra ? ' · ' + extra : ''}`,
           labelClassName: 'mux-name',
-          icon: mux ? <MuxIcon kind={mux} size={16} /> : <SquareTerminal size={16} />,
-          trail: x.id === id ? <Check size={16} /> : undefined,
+          icon: <SquareTerminal size={16} />,
+          trail:
+            mux || x.id === id ? (
+              <span className="term-switcher-trail">
+                {mux && <MuxBadge kind={mux} size={12} />}
+                {x.id === id && <Check size={16} />}
+              </span>
+            ) : undefined,
           hint: agentsLine(x),
           onSelect: () => x.id !== id && navigate('/t/' + x.id),
         }
@@ -3513,7 +3519,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                   const fallback = `${info.host_name} · ${sessionWhich(info, sessions ?? [info])}`
                   return (
                     <>
-                      {parts.mux && <MuxIcon kind={parts.mux} size={14} className="term-host-mux-ic" />}
                       <span className="term-host-name mux-name">
                         {parts.mux
                           ? (
@@ -3533,7 +3538,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                       {parts.mux && (
                         <>
                           <span className="sr-only">, </span>
-                          <span className="term-host-mux-kind">{parts.mux}</span>
+                          <MuxBadge kind={parts.mux} size={12} className="term-host-mux-kind" />
                         </>
                       )}
                     </>
@@ -4118,7 +4123,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               const fallback = `${info.host_name} · ${sessionWhich(info, [info])}`
               return (
                 <>
-                  {parts.mux && <MuxIcon kind={parts.mux} size={13} />}
                   <span className="wb-status-session-main mux-name">
                     {parts.mux
                       ? (
@@ -4138,7 +4142,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                   {parts.mux && (
                     <>
                       <span className="sr-only">, </span>
-                      <span className="wb-status-session-kind">{parts.mux}</span>
+                      <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
                     </>
                   )}
                 </>

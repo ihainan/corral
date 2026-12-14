@@ -1,17 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, RefreshCw, RotateCw, Search, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
+import { createMuxSession } from '../connect'
 import { formatShortDate, t } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
-import { ListboxSelect } from '../components/ListboxSelect'
+import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
 import { paneName } from './agents'
-import { SessionOptionRow } from './muxIcons'
+import { MuxBadge, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel } from './sessionName'
+import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic'
+import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import { WorktreePickerDialog } from './WorktreePickerDialog'
 import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
@@ -96,6 +99,11 @@ type AgentModelsResponse = {
   refresh_error?: string
 }
 const CUSTOM_MODEL = '__custom__'
+export const NEW_HERDR_SESSION_VALUE = '__corral_new_herdr__'
+export const NEW_TMUX_SESSION_VALUE = '__corral_new_tmux__'
+const isNewSessionChoice = (v: string): boolean => v === NEW_HERDR_SESSION_VALUE || v === NEW_TMUX_SESSION_VALUE
+const newSessionKindOf = (v: string): 'herdr_new' | 'tmux_new' | null =>
+  v === NEW_HERDR_SESSION_VALUE ? 'herdr_new' : v === NEW_TMUX_SESSION_VALUE ? 'tmux_new' : null
 const agentModelFlights = new AgentModelFlightTracker<AgentModelsResponse>()
 
 // pi is read-only in phase 1: a searched pi session can only be opened if it is
@@ -160,6 +168,7 @@ export function NewAgentDialog({
   initialHostName,
   onDone,
   onOpen,
+  onSessionCreated,
   onViewList,
   onInstallHerdr,
   onClose,
@@ -171,15 +180,32 @@ export function NewAgentDialog({
   initialHostName?: string
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
+  onSessionCreated?: (s: SessionInfo) => void
   onViewList?: () => void
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
+  const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>([])
+  const allSessions = useMemo(() => {
+    if (!createdSessions.length) return sessions
+    const ids = new Set(sessions.map((s) => s.id))
+    return [...sessions, ...createdSessions.filter((s) => !ids.has(s.id))]
+  }, [sessions, createdSessions])
   // (Where one may be started: herdr's sessions, and tmux's — locked to parent's herdr session for subagents.)
-  const { ready: herdrs, pendingState: sessionPendingState } = classifyNewAgentSessions(sessions, {
+  const { ready: classifiedHerdrs, pendingState: sessionPendingState } = classifyNewAgentSessions(allSessions, {
     parentSessionId: parent?.sessionId,
   })
+  // Include sessions just created from this dialog even before watchHerdr publishes initial meta.
+  const herdrs = useMemo(() => {
+    if (parent || !createdSessions.length) return classifiedHerdrs
+    const ids = new Set(classifiedHerdrs.map((s) => s.id))
+    const extra = createdSessions.filter(
+      (s) => !ids.has(s.id) && (s.persistence === 'herdr' || s.persistence === 'tmux'),
+    )
+    return extra.length ? [...classifiedHerdrs, ...extra] : classifiedHerdrs
+  }, [classifiedHerdrs, createdSessions, parent])
   const [availHosts, setAvailHosts] = useState<Host[]>([])
+  const [hostsLoaded, setHostsLoaded] = useState(false)
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   useEffect(() => {
@@ -189,17 +215,21 @@ export function NewAgentDialog({
         if (!alive) return
         setAvailHosts(list)
         if (herdrs.length === 0 && !parent) {
-          const preferred = pickInstallHerdrTarget(list, sessions)
+          const preferred = pickInstallHerdrTarget(list, allSessions)
           if (preferred) setInstallHostId(preferred.id)
         }
       })
       .catch(() => {})
+      .finally(() => {
+        if (alive) setHostsLoaded(true)
+      })
     return () => {
       alive = false
     }
-  }, [herdrs.length, parent, sessions])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [herdrs.length === 0, parent])
   const [hostLock, setHostLock] = useState<number | undefined>(parent ? undefined : initialHostId)
-  const hostLockCheck = !parent && hostLock ? classifyNewAgentSessions(sessions, { hostLock }) : null
+  const hostLockCheck = !parent && hostLock ? classifyNewAgentSessions(allSessions, { hostLock }) : null
   const [sid, setSid] = useState(
     () =>
       resolveInitialAgentSession({
@@ -210,13 +240,75 @@ export function NewAgentDialog({
         lastUsedSessionId: readLastSession(),
       }).sid,
   )
-  const sess = herdrs.find((s) => s.id === sid)
+  const [newHostId, setNewHostId] = useState<number>(() => initialHostId ?? 0)
+  const [newSessionName, setNewSessionName] = useState('')
+  const [newSessionNameErr, setNewSessionNameErr] = useState('')
+  const [creatingSession, setCreatingSession] = useState(false)
+  const submittingRef = useRef(false)
+
+  const createKind = parent ? null : newSessionKindOf(sid)
+  const sess = createKind ? undefined : herdrs.find((s) => s.id === sid)
+  const eligibleNewHosts = useMemo(
+    () => (parent ? [] : availHosts.filter((h) => resolveHostNewMuxOptions(h, allSessions).length > 0)),
+    [parent, availHosts, allSessions],
+  )
+  const lockedHost = useMemo(
+    () => (!parent && hostLock ? availHosts.find((h) => h.id === hostLock) ?? null : null),
+    [parent, hostLock, availHosts],
+  )
+  const selectedNewHost = useMemo(() => {
+    if (parent) return null
+    if (hostLock) return lockedHost
+    if (sess) return availHosts.find((h) => h.id === sess.host_id) ?? null
+    if (newHostId > 0) {
+      const hit = availHosts.find((h) => h.id === newHostId)
+      if (hit) return hit
+    }
+    return (
+      eligibleNewHosts.find((h) => hostMuxAvailability(h, allSessions).herdr) ??
+      eligibleNewHosts[0] ??
+      availHosts[0] ??
+      null
+    )
+  }, [parent, hostLock, lockedHost, sess, newHostId, availHosts, eligibleNewHosts, allSessions])
+  const newMuxOptions = useMemo(
+    () => (parent || !selectedNewHost ? [] : resolveHostNewMuxOptions(selectedNewHost, allSessions)),
+    [parent, selectedNewHost, allSessions],
+  )
+  const hostScopedExisting = useMemo(() => {
+    if (parent) return herdrs
+    if (hostLock && !herdrs.some((s) => s.host_id === hostLock)) return []
+    return herdrs
+  }, [parent, hostLock, herdrs])
+  const requestedHostHasSessions = !parent && !!hostLock && herdrs.some((s) => s.host_id === hostLock)
+  const requestedHostMissing = !parent && !!hostLock && !requestedHostHasSessions
+  const canCreateForLockedHost = requestedHostMissing && (hostLockCheck?.pendingState ?? 'none') === 'none' && newMuxOptions.length > 0
+  const canCreateWithoutSessions = !parent && !hostLock && herdrs.length === 0 && sessionPendingState === 'none' && newMuxOptions.length > 0
+
+  // Auto-select the recommended new-session option when the target host (or all
+  // hosts) currently have no running sessions, and keep createKind compatible if
+  // the user switches target hosts.
+  useEffect(() => {
+    if (parent) return
+    if (canCreateForLockedHost || canCreateWithoutSessions) {
+      if (!isNewSessionChoice(sid)) {
+        const nextChoice = newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE
+        setSid(nextChoice)
+        if (selectedNewHost && newHostId !== selectedNewHost.id) setNewHostId(selectedNewHost.id)
+      }
+    }
+    if (createKind && newMuxOptions.length > 0 && !newMuxOptions.some((o) => o.kind === createKind)) {
+      setSid(newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE)
+      setNewSessionNameErr('')
+    }
+  }, [parent, canCreateForLockedHost, canCreateWithoutSessions, sid, createKind, newMuxOptions, selectedNewHost, newHostId])
+
   const formRef = useRef<HTMLFormElement>(null)
   const staticSessionRef = useRef<HTMLDivElement>(null)
   const recoverSessionFocusRef = useRef(false)
   const sessionFieldHadFocusRef = useRef(false)
-  const prevShowStaticSessionRef = useRef(!parent && herdrs.length === 1 && !!sess)
-  const showStaticSession = !parent && herdrs.length === 1 && !!sess
+  const showStaticSession = !parent && hostScopedExisting.length === 1 && newMuxOptions.length === 0 && !!sess
+  const prevShowStaticSessionRef = useRef(showStaticSession)
   useEffect(() => {
     const prev = prevShowStaticSessionRef.current
     prevShowStaticSessionRef.current = showStaticSession
@@ -235,7 +327,18 @@ export function NewAgentDialog({
       staticSessionRef.current?.focus?.()
     }
   }, [showStaticSession])
-  const currentHost = useMemo(() => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : null), [availHosts, sess])
+  const currentHost = useMemo(
+    () => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : selectedNewHost),
+    [availHosts, sess, selectedNewHost],
+  )
+  const activeHostId = sess?.host_id ?? currentHost?.id ?? 0
+  // Any existing ready session on the same host (used for directory browse /
+  // model cache / resume search when creating a new session on a host that
+  // already has another session open).
+  const hostHelperSess = useMemo(
+    () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
+    [sess, activeHostId, herdrs],
+  )
   const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
     () => resolveHostAgentKinds(currentHost?.capabilities?.agents),
     [currentHost?.capabilities?.agents],
@@ -246,15 +349,15 @@ export function NewAgentDialog({
   const [recheckErr, setRecheckErr] = useState('')
   const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
   const recheckHostAgents = async () => {
-    if (!sess || recheckingAgents) return
+    if (!activeHostId || recheckingAgents) return
     setRecheckingAgents(true)
     setRecheckErr('')
     try {
-      const r = await api<{ ok: boolean; host?: Host }>('POST', `/api/hosts/${sess.host_id}/probe`, undefined, { timeoutMs: 60000 })
+      const r = await api<{ ok: boolean; host?: Host }>('POST', `/api/hosts/${activeHostId}/probe`, undefined, { timeoutMs: 60000 })
       if (r.host) {
         setAvailHosts((prev) => prev.map((h) => (h.id === r.host!.id ? r.host! : h)))
       } else {
-        const fresh = await api<Host>('GET', `/api/hosts/${sess.host_id}`)
+        const fresh = await api<Host>('GET', `/api/hosts/${activeHostId}`)
         setAvailHosts((prev) => prev.map((h) => (h.id === fresh.id ? fresh : h)))
       }
     } catch (e) {
@@ -269,21 +372,24 @@ export function NewAgentDialog({
       window.setTimeout(() => setCopiedGuide((cur) => (cur === kindKey ? null : cur)), 1500)
     }
   }
-  const requestedHostMissing = !parent && !!hostLock && !herdrs.some((s) => s.host_id === hostLock)
-  const sessionGone = !parent && !sess && herdrs.length > 0 && !requestedHostMissing
+  const sessionGone = !parent && !sess && !createKind && herdrs.length > 0 && !requestedHostMissing
+  const dirHostRef = useMemo(
+    () => hostHelperSess ?? (activeHostId > 0 ? { id: '', host_id: activeHostId } : undefined),
+    [hostHelperSess, activeHostId],
+  )
   // (Folders the agents on this host work in, then the ones started on this host lately.)
-  const dirs = useMemo(() => computeHostDirs(sess, local, parent?.dir), [sess, parent?.dir])
+  const dirs = useMemo(() => computeHostDirs(dirHostRef, local, parent?.dir), [dirHostRef, parent?.dir])
 
   const [tab, setTab] = useState<TabMode>('new')
-  const [defaultDir, setDefaultDir] = useState(() => computeHostDefaultDir(sess, local, parent?.dir))
+  const [defaultDir, setDefaultDir] = useState(() => computeHostDefaultDir(dirHostRef, local, parent?.dir))
   const [dir, setDir] = useState(() => defaultDir)
-  const lastDirHostId = useRef<number | null>(sess?.host_id ?? null)
+  const lastDirHostId = useRef<number | null>(activeHostId > 0 ? activeHostId : null)
   useEffect(() => {
     if (parent) return
-    const hostId = sess?.host_id ?? null
+    const hostId = activeHostId > 0 ? activeHostId : null
     if (hostId === null || hostId <= 0) return
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
-      const nextDefault = computeHostDefaultDir(sess, local)
+      const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       setDir(nextDefault)
       setScopeDirCount(1)
@@ -296,25 +402,25 @@ export function NewAgentDialog({
       setPoolWarnings([])
       setError('')
     } else if (lastDirHostId.current === null && dir === '~/') {
-      const nextDefault = computeHostDefaultDir(sess, local)
+      const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       setDir(nextDefault)
     }
     lastDirHostId.current = hostId
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sess?.host_id, parent])
+  }, [activeHostId, parent])
   const [kind, setKind] = useState<Kind>(
-    () => pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, sess?.host_id)) ?? 'claude',
+    () => pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
   )
   const manualKindHost = useRef<number | null>(null)
   useEffect(() => {
-    const hostId = sess?.host_id ?? 0
+    const hostId = activeHostId
     if (visibleKinds.length === 0) return
     const manualHere = manualKindHost.current === hostId && visibleKinds.includes(kind)
     if (manualHere) return
     const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
     if (next && next !== kind) setKind(next)
-  }, [sess?.host_id, visibleKinds, unknownKinds, kind])
+  }, [activeHostId, visibleKinds, unknownKinds, kind])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
@@ -340,8 +446,8 @@ export function NewAgentDialog({
       mountedRef.current = false
     }
   }, [])
-  const sessId = sess?.id ?? ''
-  const sessHostId = sess?.host_id ?? 0
+  const sessId = sess?.id ?? hostHelperSess?.id ?? ''
+  const sessHostId = sess?.host_id ?? activeHostId
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
@@ -490,7 +596,7 @@ export function NewAgentDialog({
   const [error, setError] = useState('')
   const errRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
-    if (error) errRef.current?.scrollIntoView({ block: 'nearest' })
+    if (error) errRef.current?.scrollIntoView({ block: 'center' })
   }, [error])
   useEffect(() => {
     setDupConfirmRec(null)
@@ -628,7 +734,7 @@ export function NewAgentDialog({
   const activeResume = tab === 'resume' && picked ? picked.id : ''
   const canFork = activeKind === 'claude' || activeKind === 'codex'
   const copying = fork && canFork && !!activeResume
-  const isHerdrSess = !!sess && !!herdrOf(sess)
+  const isHerdrSess = (!!sess && !!herdrOf(sess)) || createKind === 'herdr_new'
   const canWorktree = tab === 'new' && !(parent && placement === 'split') && (isHerdrSess || (kind !== 'opencode' && kind !== 'agy' && kind !== 'devin'))
   const inWorktree = worktree && canWorktree
   const moreParts: string[] = []
@@ -640,9 +746,32 @@ export function NewAgentDialog({
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
 
+  const liveNewNameErrKey = createKind && newSessionName ? newSessionNameErrorKey(createKind, newSessionName) : ''
+  const existingNamesOnTargetHost = useMemo(() => {
+    if (!createKind || !selectedNewHost) return []
+    const targetKind = createKind === 'tmux_new' ? 'tmux' : 'herdr'
+    const targetSock = selectedNewHost.tmux_socket ?? ''
+    return allSessions
+      .filter(
+        (s) =>
+          s.host_id === selectedNewHost.id &&
+          s.persistence === targetKind &&
+          (targetKind !== 'tmux' || (s.tmux_socket ?? '') === targetSock),
+      )
+      .map((s) => s.mux_session ?? '')
+  }, [createKind, selectedNewHost, allSessions])
+  const dupNewNameErr =
+    createKind && newSessionName && !liveNewNameErrKey && isDuplicateMuxName(createKind === 'tmux_new' ? 'tmux' : 'herdr', newSessionName, existingNamesOnTargetHost)
+      ? t('error.session_name_taken')
+      : ''
+  const effectiveNewNameErr = newSessionNameErr || (liveNewNameErrKey ? t(liveNewNameErrKey) : '') || dupNewNameErr
+  const tmuxNewNamePreview =
+    createKind === 'tmux_new' && !effectiveNewNameErr ? tmuxNormalizedPreview(newSessionName) : null
+
   const hasUnsavedInput = !!(
     first.trim() ||
     label.trim() ||
+    newSessionName.trim() ||
     worktree ||
     worktreeBranch.trim() ||
     fork ||
@@ -671,29 +800,45 @@ export function NewAgentDialog({
     />
   ) : null
 
-  if (requestedHostMissing && !sess) {
+  if (requestedHostMissing && !sess && !canCreateForLockedHost) {
     const hostPending = hostLockCheck?.pendingState ?? 'none'
+    const waitingForHost = hostPending === 'none' && !hostsLoaded
     return (
       <>
         <Dialog title={t('newAgent.title')} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={<Bot size={18} />}>
           <p className="lead">
-            {hostPending === 'loading'
+            {waitingForHost || hostPending === 'loading'
               ? t('newAgent.loadingSessions')
               : hostPending === 'reconnecting'
                 ? t('newAgent.herdrReconnecting')
-                : t('newAgent.hostNoSession', { name: initialHostName || String(hostLock) })}
+                : t('newAgent.hostNoSession', { name: initialHostName || lockedHost?.name || String(hostLock) })}
           </p>
           <div className="dialog-actions">
             <button type="button" className="btn" onClick={close}>
               {t('common.close')}
             </button>
-            {herdrs.length > 0 && (
+            {!waitingForHost && hostPending === 'none' && lockedHost && lockedHost.capabilities?.herdr !== 'installed' && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (onInstallHerdr) onInstallHerdr(lockedHost)
+                  else setInlineInstallHost(lockedHost)
+                }}
+              >
+                <Download size={15} aria-hidden="true" />
+                {t('herdrInstall.btn')}
+              </button>
+            )}
+            {(herdrs.length > 0 || eligibleNewHosts.length > 0) && (
               <button
                 type="button"
                 className="btn btn-primary"
                 onClick={() => {
                   setHostLock(undefined)
                   setSid(herdrs[0]?.id ?? '')
+                  setNewSessionName('')
+                  setNewSessionNameErr('')
                   setFork(false)
                   setWorktree(false)
                   setWorktreeBranch('')
@@ -714,8 +859,8 @@ export function NewAgentDialog({
     )
   }
 
-  if (!herdrs.length) {
-    if (sessionPendingState !== 'none') {
+  if (!herdrs.length && !canCreateWithoutSessions && !canCreateForLockedHost) {
+    if (sessionPendingState !== 'none' || (!parent && !hostsLoaded)) {
       return (
         <>
           <Dialog
@@ -726,7 +871,7 @@ export function NewAgentDialog({
             icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
           >
             <p className="lead">
-              {t(sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
+              {t(!parent && !hostsLoaded ? 'newAgent.loadingSessions' : sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
             </p>
             <div className="dialog-actions">
               <button type="button" className="btn" onClick={close}>
@@ -845,7 +990,7 @@ export function NewAgentDialog({
   }
 
   const finishLaunch = async (
-    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string },
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string },
     targetSess: SessionInfo,
     useDir: string,
     useKind: Kind,
@@ -879,6 +1024,11 @@ export function NewAgentDialog({
       toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
     if (r.tmux) {
+      if (r.in_session) {
+        submittingRef.current = false
+        onDone(targetSess, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+        return
+      }
       let opened: SessionInfo
       try {
         opened = await api<SessionInfo>('POST', '/api/sessions', {
@@ -896,11 +1046,14 @@ export function NewAgentDialog({
         setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
         setBusy(false)
         setCheckingUncertain(false)
+        submittingRef.current = false
         return
       }
+      submittingRef.current = false
       onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
       return
     }
+    submittingRef.current = false
     onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
   }
 
@@ -959,7 +1112,8 @@ export function NewAgentDialog({
   }
 
   const startSession = async (override?: OldSession, opts?: { confirmDuplicate?: boolean }) => {
-    if (!sess || busy) return
+    if (submittingRef.current || busy) return
+    if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
     if (tab === 'resume' && !target) return
     if (tab === 'new' && noneInstalled) return
@@ -986,15 +1140,87 @@ export function NewAgentDialog({
       setError(t('newAgent.invalidModel'))
       return
     }
+    if (createKind) {
+      if (effectiveNewNameErr) {
+        setNewSessionNameErr(effectiveNewNameErr)
+        return
+      }
+    }
 
     if (opts?.confirmDuplicate) {
       keyFor.sig = ''
     }
 
+    submittingRef.current = true
     setDupConfirmRec(null)
     setUncertainRec(null)
     setBusy(true)
     setError('')
+    setNewSessionNameErr('')
+
+    let targetSess: SessionInfo | undefined = sess
+    let launchedInNewTmux = false
+    if (!targetSess && createKind && selectedNewHost) {
+      setCreatingSession(true)
+      try {
+        const created = await createMuxSession({
+          hostId: selectedNewHost.id,
+          kind: createKind,
+          name: newSessionName || undefined,
+          listedSocket: createKind === 'tmux_new' ? (selectedNewHost.tmux_socket ?? '') : undefined,
+        })
+        if (!mountedRef.current) return
+        const expectedPersistence = createKind === 'herdr_new' ? 'herdr' : 'tmux'
+        if (created.persistence !== expectedPersistence) {
+          void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
+          setError(
+            t(expectedPersistence === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
+              name: selectedNewHost.name,
+            }),
+          )
+          setCreatingSession(false)
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
+        targetSess = created
+        launchedInNewTmux = expectedPersistence === 'tmux'
+        setCreatedSessions((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]))
+        setSid(created.id)
+        onSessionCreated?.(created)
+      } catch (err) {
+        if (!mountedRef.current) return
+        if (err instanceof ApiError) {
+          if (err.code === 'session_name_taken' || err.code === 'invalid_session_name') {
+            setNewSessionNameErr(err.human)
+            setError(t('newAgent.createSessionFailed', { why: err.human }))
+          } else if (err.code === 'password_required') {
+            setError(t('newAgent.createSessionPasswordRequired', { name: selectedNewHost.name }))
+          } else if (err.code === 'host_key_unknown' || err.code === 'host_key_changed') {
+            setError(t('newAgent.createSessionHostKey', { name: selectedNewHost.name }))
+          } else {
+            setError(t('newAgent.createSessionFailed', { why: err.human }))
+          }
+        } else {
+          setError(t('newAgent.createSessionFailed', { why: errorText(err) }))
+        }
+        setCreatingSession(false)
+        setBusy(false)
+        submittingRef.current = false
+        return
+      } finally {
+        if (mountedRef.current) setCreatingSession(false)
+      }
+    }
+
+    if (!targetSess) {
+      setBusy(false)
+      submittingRef.current = false
+      return
+    }
+
+    const useInSession = launchedInNewTmux || (targetSess.persistence === 'tmux' && createdSessions.some((x) => x.id === targetSess!.id))
+    const targetIsHerdr = targetSess.persistence === 'herdr'
     const body = {
       dir: useDir,
       kind: useKind,
@@ -1002,16 +1228,17 @@ export function NewAgentDialog({
       resume: useResume,
       fork: useFork,
       worktree: !useResume && inWorktree,
-      ...(!useResume && inWorktree && isHerdrSess && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
+      ...(!useResume && inWorktree && targetIsHerdr && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
       ...(parent ? { parent_pane: parent.pane, placement } : {}),
       ...(useModel ? { model: useModel } : {}),
       ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
+      ...(useInSession ? { in_session: true } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(sess.id + '\n' + JSON.stringify(body))
+    const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
     try {
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
-      await finishLaunch(r, sess, useDir, useKind, useResume, useFork)
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      await finishLaunch(r, targetSess, useDir, useKind, useResume, useFork)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'recent_uncertain') {
         keyFor.sig = ''
@@ -1019,7 +1246,7 @@ export function NewAgentDialog({
         const prevWorkspace = typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
         const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
         setDupConfirmRec({
-          sessionId: sess.id,
+          sessionId: targetSess.id,
           dir: useDir,
           kind: useKind,
           key: prevKey,
@@ -1028,6 +1255,7 @@ export function NewAgentDialog({
         })
         setError('')
         setBusy(false)
+        submittingRef.current = false
         return
       }
       const errCode = err instanceof ApiError ? err.code : undefined
@@ -1038,6 +1266,7 @@ export function NewAgentDialog({
       if (!uncertain && err instanceof ApiError) {
         applyDefiniteError(err, useDir)
         setBusy(false)
+        submittingRef.current = false
         return
       }
 
@@ -1053,7 +1282,7 @@ export function NewAgentDialog({
         check: () =>
           api<NewAgentCheckResult>(
             'POST',
-            `/api/sessions/${sess.id}/agents/check`,
+            `/api/sessions/${targetSess!.id}/agents/check`,
             { key: reqKey },
             { timeoutMs: 12000 },
           ),
@@ -1062,7 +1291,7 @@ export function NewAgentDialog({
       setCheckingUncertain(false)
 
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, sess, useDir, useKind, useResume, useFork, { fromCheck: true })
+        await finishLaunch(reconciled.result, targetSess, useDir, useKind, useResume, useFork, { fromCheck: true })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -1071,6 +1300,7 @@ export function NewAgentDialog({
         setDupConfirmRec(null)
         setError(t('newAgent.paneGone'))
         setBusy(false)
+        submittingRef.current = false
         return
       }
       if (reconciled.outcome === 'failed') {
@@ -1079,6 +1309,7 @@ export function NewAgentDialog({
         }
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, useDir)
         setBusy(false)
+        submittingRef.current = false
         return
       }
 
@@ -1086,7 +1317,7 @@ export function NewAgentDialog({
       // clicking Start again sends the same idempotency key and replays the
       // server's original result instead of launching a duplicate.
       setUncertainRec({
-        sessionId: sess.id,
+        sessionId: targetSess.id,
         dir: useDir,
         kind: useKind,
         key: reqKey,
@@ -1099,6 +1330,7 @@ export function NewAgentDialog({
         setError(t('newAgent.unknown') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
       }
       setBusy(false)
+      submittingRef.current = false
     }
   }
 
@@ -1142,7 +1374,7 @@ export function NewAgentDialog({
             ref={browseDirBtn}
             type="button"
             className="btn new-agent-dir-browse"
-            disabled={!sess || busy}
+            disabled={!hostHelperSess || busy}
             onClick={() => setDirPickerOpen(true)}
           >
             <Folder size={15} aria-hidden="true" />
@@ -1152,7 +1384,7 @@ export function NewAgentDialog({
             ref={wtPickerBtn}
             type="button"
             className="btn new-agent-dir-browse"
-            disabled={!sess || busy}
+            disabled={!hostHelperSess || busy}
             onClick={() => setWtPickerOpen(true)}
           >
             <GitFork size={15} aria-hidden="true" />
@@ -1168,7 +1400,7 @@ export function NewAgentDialog({
     </div>
   )
   const selectKind = (k: Kind) => {
-    manualKindHost.current = sess?.host_id ?? null
+    manualKindHost.current = activeHostId || null
     setKind(k)
   }
   const onKindKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -1218,7 +1450,7 @@ export function NewAgentDialog({
             <button
               type="button"
               className="btn"
-              disabled={recheckingAgents || !sess}
+              disabled={recheckingAgents || !activeHostId}
               onClick={() => void recheckHostAgents()}
             >
               <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
@@ -1551,70 +1783,178 @@ export function NewAgentDialog({
             </button>
           </div>
         )}
-        {!parent && (sess || sessionGone) && (
-          herdrs.length === 1 && sess && !sessionGone ? (
+        {!parent && (sess || createKind || sessionGone) && (
+          showStaticSession && sess && !sessionGone ? (
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
               <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
                 <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
               </div>
             </div>
-          ) : (
-            <div
-              className="field"
-              onFocus={() => {
-                sessionFieldHadFocusRef.current = true
-              }}
-              onBlur={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  sessionFieldHadFocusRef.current = false
-                }
-              }}
-            >
-              <span id="new-agent-session-label">{t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <ListboxSelect
-                id="new-agent-session-select"
-                label={t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}
-                labelledBy="new-agent-session-label"
-                value={sess ? sid : ''}
-                placeholder={t('newAgent.selectSession')}
-                invalid={sessionGone}
-                fallbackFocus={() =>
-                  staticSessionRef.current ??
-                  formRef.current?.querySelector<HTMLElement>(
-                    'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
-                  ) ??
-                  null
-                }
-                options={herdrs.map((s) => ({
-                  value: s.id,
-                  text: sessionOptionLabel(s),
-                  render: <SessionOptionRow session={s} />,
-                }))}
-                onChange={(nextId) => {
-                  if (herdrs.length === 1) recoverSessionFocusRef.current = true
-                  asked.current++
-                  const nextSess = herdrs.find((s) => s.id === nextId)
-                  setSid(nextId)
-                  setPool(null)
-                  setPoolError(null)
-                  setPoolWarnings([])
-                  setPicked(null)
-                  setError('')
-                  if (nextSess && sess && nextSess.host_id !== sess.host_id) {
-                    setFork(false)
-                    setWorktree(false)
-                    setWorktreeBranch('')
+          ) : (() => {
+            const existingOptions: ListboxOption<string>[] = hostScopedExisting.map((s) => ({
+              value: s.id,
+              text: sessionOptionLabel(s),
+              render: <SessionOptionRow session={s} />,
+            }))
+            const newOptions: ListboxOption<string>[] = newMuxOptions.map((opt, idx) => {
+              const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
+              const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
+              return {
+                value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
+                text: `${actionLabel} · ${muxKind}`,
+                separator: existingOptions.length > 0 && idx === 0,
+                render: (
+                  <span className="session-opt is-new-action" data-mux={muxKind}>
+                    <Plus size={15} className="session-opt-ic" aria-hidden="true" />
+                    <span className="session-opt-main">
+                      <span className="session-opt-name">{actionLabel}</span>
+                    </span>
+                    <span className="sr-only">, </span>
+                    <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
+                  </span>
+                ),
+              }
+            })
+            const sessionSelectOptions = [...existingOptions, ...newOptions]
+            const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
+            return (
+              <div
+                className="field"
+                onFocus={() => {
+                  sessionFieldHadFocusRef.current = true
+                }}
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    sessionFieldHadFocusRef.current = false
                   }
                 }}
-              />
-              {sessionGone && (
-                <p className="err new-agent-field-err" role="alert">
-                  {t('newAgent.sessionGone')}
-                </p>
-              )}
-            </div>
-          )
+              >
+                <span id="new-agent-session-label">{sessionLabelText}</span>
+                <ListboxSelect
+                  id="new-agent-session-select"
+                  label={sessionLabelText}
+                  labelledBy="new-agent-session-label"
+                  value={sess || createKind ? sid : ''}
+                  placeholder={t('newAgent.selectSession')}
+                  disabled={busy}
+                  invalid={sessionGone}
+                  fallbackFocus={() =>
+                    staticSessionRef.current ??
+                    formRef.current?.querySelector<HTMLElement>(
+                      'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+                    ) ??
+                    null
+                  }
+                  options={sessionSelectOptions}
+                  onChange={(nextId) => {
+                    if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
+                    asked.current++
+                    const nextCreate = newSessionKindOf(nextId)
+                    const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
+                    if (nextCreate && selectedNewHost && newHostId !== selectedNewHost.id) {
+                      setNewHostId(selectedNewHost.id)
+                    }
+                    setSid(nextId)
+                    setNewSessionNameErr('')
+                    setPool(null)
+                    setPoolError(null)
+                    setPoolWarnings([])
+                    setPicked(null)
+                    setError('')
+                    if (nextSess && sess && nextSess.host_id !== sess.host_id) {
+                      setFork(false)
+                      setWorktree(false)
+                      setWorktreeBranch('')
+                    }
+                  }}
+                />
+                {sessionGone && (
+                  <p className="err new-agent-field-err" role="alert">
+                    {t('newAgent.sessionGone')}
+                  </p>
+                )}
+                {createKind && selectedNewHost && (
+                  <div className="new-agent-new-session">
+                    {(canCreateForLockedHost || canCreateWithoutSessions) && (
+                      <p className="hint">
+                        {canCreateForLockedHost
+                          ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
+                          : t('newAgent.noSessionsCreateHint')}
+                      </p>
+                    )}
+                    {!hostLock && eligibleNewHosts.length > 1 && (
+                      <div className="field">
+                        <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
+                        <ListboxSelect
+                          id="new-agent-new-host-select"
+                          label={t('newAgent.newSessionHost')}
+                          labelledBy="new-agent-new-host-label"
+                          value={String(selectedNewHost.id)}
+                          disabled={busy}
+                          options={eligibleNewHosts.map((h) => ({
+                            value: String(h.id),
+                            text: `${h.name} (${h.username}@${h.address})`,
+                            render: (
+                              <span className="session-opt">
+                                <span className="session-opt-main mux-name">
+                                  <span className="session-opt-host">{h.name}</span>
+                                  <span className="session-opt-sep" aria-hidden="true"> · </span>
+                                  <span className="sr-only">, </span>
+                                  <span className="session-opt-name">{h.username}@{h.address}</span>
+                                </span>
+                              </span>
+                            ),
+                          }))}
+                          onChange={(val) => {
+                            const nextHostId = Number(val)
+                            if (nextHostId > 0) {
+                              setNewHostId(nextHostId)
+                              setNewSessionNameErr('')
+                              setError('')
+                            }
+                          }}
+                        />
+                      </div>
+                    )}
+                    <label className="field" htmlFor="new-agent-new-session-name">
+                      <span>{t('picker.newName')}</span>
+                      <input
+                        id="new-agent-new-session-name"
+                        className="input"
+                        type="text"
+                        maxLength={256}
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={busy}
+                        value={newSessionName}
+                        placeholder={t('newAgent.newSessionNamePlaceholder')}
+                        aria-invalid={!!effectiveNewNameErr || undefined}
+                        aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
+                        onChange={(e) => {
+                          setNewSessionName(e.target.value)
+                          if (newSessionNameErr) setNewSessionNameErr('')
+                        }}
+                      />
+                    </label>
+                    {effectiveNewNameErr && (
+                      <p id="new-agent-new-session-err" className="err" role="alert">
+                        {effectiveNewNameErr}
+                      </p>
+                    )}
+                    {tmuxNewNamePreview && (
+                      <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
+                    )}
+                    {!effectiveNewNameErr && !tmuxNewNamePreview && (
+                      <p className="hint">
+                        {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })()
         )}
         {parent && (
           <div className="field">
@@ -1724,7 +2064,9 @@ export function NewAgentDialog({
             )}
             {poolError && visibleOlds.length > 0 && searchErrorBox}
             <div className="new-agent-olds is-search" role="listbox" aria-label={t('newAgent.tab.resume')}>
-              {poolBusy && pool === null ? (
+              {!sessId ? (
+                <p className="hint new-agent-empty">{t('newAgent.resumeNeedsSession')}</p>
+              ) : poolBusy && pool === null ? (
                 <p className="hint new-agent-empty">{t('common.loading')}</p>
               ) : visibleOlds.length === 0 && poolError ? (
                 searchErrorBox
@@ -1865,38 +2207,52 @@ export function NewAgentDialog({
             {t(pickedPiReadOnly ? 'common.close' : 'common.cancel')}
           </button>
           {!pickedPiReadOnly && (
-            <button type="submit" className="btn btn-primary" disabled={busy || !sess || !activeDir || (tab === 'new' && (noneInstalled || customModelInvalid)) || (tab === 'resume' && !picked)}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              aria-busy={busy || undefined}
+              disabled={
+                busy ||
+                (!sess && (!createKind || !selectedNewHost)) ||
+                (!!createKind && !!effectiveNewNameErr) ||
+                !activeDir ||
+                (tab === 'new' && (noneInstalled || customModelInvalid)) ||
+                (tab === 'resume' && !picked)
+              }
+            >
               {t(
                 checkingUncertain
                   ? 'newAgent.checking'
-                  : busy
-                    ? 'newAgent.starting'
-                    : tab === 'resume' && pickedRunning && !copying
-                      ? 'newAgent.openRunning'
-                      : copying
-                        ? 'newAgent.forkGo'
-                        : tab === 'resume' || activeResume
-                          ? 'newAgent.resume'
-                          : 'newAgent.start',
+                  : creatingSession
+                    ? 'newAgent.creatingSession'
+                    : busy
+                      ? 'newAgent.starting'
+                      : tab === 'resume' && pickedRunning && !copying
+                        ? 'newAgent.openRunning'
+                        : copying
+                          ? 'newAgent.forkGo'
+                          : tab === 'resume' || activeResume
+                            ? 'newAgent.resume'
+                            : 'newAgent.start',
               )}
             </button>
           )}
         </div>
       </form>
     </Dialog>
-      {dirPickerOpen && sess && (
+      {dirPickerOpen && hostHelperSess && (
         <RemoteDirPickerDialog
-          sessionId={sess.id}
+          sessionId={hostHelperSess.id}
           initialPath={dir}
           onSelect={(pickedDir) => setDir(pickedDir)}
           onClose={() => setDirPickerOpen(false)}
           returnFocus={() => browseDirBtn.current}
         />
       )}
-      {wtPickerOpen && sess && (
+      {wtPickerOpen && hostHelperSess && (
         <WorktreePickerDialog
-          sessionId={sess.id}
-          hostId={sess.host_id}
+          sessionId={hostHelperSess.id}
+          hostId={hostHelperSess.host_id}
           initialDir={dir}
           runningAgents={hostRunningAgents}
           onSelect={(pickedDir) => setDir(pickedDir)}
