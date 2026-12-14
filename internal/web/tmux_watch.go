@@ -434,12 +434,25 @@ func parseTmuxListPanesOpts(raw string, includeDead bool) []tmuxPaneRecord {
 		if err != nil || panePID <= 0 {
 			continue
 		}
-		paneDead, deadStatus, deadSignal, deadOK := parseTmuxDeadField(paneDeadStr)
-		if !isZeroOrOne(paneActiveStr) || !deadOK || !isZeroOrOne(ephemeralStr) {
-			continue
-		}
-		if ephemeralStr == "1" || (paneDead && !includeDead) {
-			continue
+		var paneDead bool
+		var deadStatus *int
+		var deadSignal string
+		if includeDead {
+			var deadOK bool
+			paneDead, deadStatus, deadSignal, deadOK = parseTmuxDeadField(paneDeadStr)
+			if !isZeroOrOne(paneActiveStr) || !deadOK || !isZeroOrOne(ephemeralStr) {
+				continue
+			}
+			if ephemeralStr == "1" {
+				continue
+			}
+		} else {
+			if !isZeroOrOne(paneActiveStr) || !isZeroOrOne(paneDeadStr) || !isZeroOrOne(ephemeralStr) {
+				continue
+			}
+			if paneDeadStr == "1" || ephemeralStr == "1" {
+				continue
+			}
 		}
 		if !tmuxTTYRE.MatchString(tty) {
 			continue
@@ -3575,7 +3588,8 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		}
 	}
 	w.mu.Unlock()
-	cmd := convoLocateTmuxAllWithSocket(sock)
+	exitsOn := w.mgr != nil && w.mgr.s.exitedAgentsEnabled()
+	cmd := convoLocateTmuxAllWithSocketAndExits(sock, exitsOn)
 	rctx, cancel := context.WithTimeout(ctx, tmuxScanTimeout)
 	var out []byte
 	var err error
@@ -3610,7 +3624,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		return
 	}
 	var panes []tmuxPaneRecord
-	if w.mgr != nil && w.mgr.s.exitedAgentsEnabled() {
+	if exitsOn {
 		panes = parseTmuxListPanesWithDead(located.tmuxPanesRaw)
 	} else {
 		panes = parseTmuxListPanes(located.tmuxPanesRaw)
@@ -3629,7 +3643,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	if w.mgr != nil && w.mgr.s != nil && sampleSess != nil {
 		w.mgr.s.convoScans.seed(sampleSess, cmd, out, now, began)
 		if cfgSock := sampleSess.CurrentTmuxSocket(); cfgSock != sock {
-			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocket(cfgSock), out, now, began)
+			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocketAndExits(cfgSock, exitsOn), out, now, began)
 		}
 		for _, proc := range located.procs {
 			if proc.agent == "opencode" && proc.ocService {

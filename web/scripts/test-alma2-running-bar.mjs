@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveRunningBarInfo } from '../src/terminal/runningStatusBar.ts'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo } from '../src/terminal/runningStatusBar.ts'
 
 const toolName = (n) => n
 const partTime = (p) => p.ts
@@ -215,23 +215,64 @@ assert.equal(midTurnInfo.isTool, true)
 assert.equal(midTurnInfo.toolLabel, 'Bash')
 assert.equal(midTurnInfo.desc, 'sleep 240')
 
-// 5e. Background task completion arriving AFTER a completed answer (waking an
-//     idle agent into a new turn) DOES start a new turn timer.
-const postAnswerTaskEntries = [
-  { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'start build' }] },
-  { seq: 2, role: 'assistant', ts: '2026-12-14T10:00:10Z', parts: [{ kind: 'text', text: 'Build running in background.' }] },
-  { seq: 3, role: 'note', ts: '2026-12-14T10:05:00Z', parts: [{ kind: 'event', event: { kind: 'task', task: 'cmd', task_id: 'b2', status: 'done', code: 0, text: 'build' } }] },
+// 5e. Round 4 #3: 10:00 user -> 10:01 assistant progress text -> 10:02 bg task
+//     completed -> 10:03 Bash running. Neither the top header timer nor the
+//     bottom running status bar may reset to 10:02; BOTH must share 10:00.
+const progressEntries = [
+  { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'deploy and verify' }] },
+  { seq: 2, role: 'assistant', ts: '2026-12-14T10:01:00Z', parts: [{ kind: 'text', text: 'Step 1 done, running checks next.' }] },
+  { seq: 3, role: 'note', ts: '2026-12-14T10:02:00Z', parts: [{ kind: 'event', event: { kind: 'task', task: 'cmd', task_id: 'b2', status: 'done', code: 0, text: 'build' } }] },
+  { seq: 4, role: 'assistant', ts: '2026-12-14T10:03:00Z', parts: [{ kind: 'tool', tool: { id: 'fg_verify', name: 'Bash', detail: 'make verify', done: false } }] },
+]
+const progressBashPart = { kind: 'tool', tool: { id: 'fg_verify', name: 'Bash', detail: 'make verify', done: false }, ts: '2026-12-14T10:03:00Z' }
+const progressList = [
+  { kind: 'user', e: progressEntries[0] },
+  { kind: 'text', key: 't2', text: 'Step 1 done, running checks next.' },
+  { kind: 'note', e: progressEntries[2] },
+  { kind: 'work', key: 'w4', steps: [progressBashPart], live: true, busy: progressBashPart },
+]
+const rawFallbackTs = findCurrentTurnStartTs(progressEntries)
+assert.equal(rawFallbackTs, Date.parse('2026-12-14T10:00:00Z'), 'Round 4 #3: findCurrentTurnStartTs must not reset on mid-turn task notice after progress text')
+const topStartedAt = resolveActiveTurnStart({
+  list: progressList,
+  fallbackStartedAt: rawFallbackTs,
+  agentSince: Date.parse('2026-12-14T10:00:00Z'),
+  partTimeOf: partTime,
+})
+const bottomInfo = resolveRunningBarInfo({
+  list: progressList,
+  fallbackStartedAt: topStartedAt,
+  agentSince: Date.parse('2026-12-14T10:00:00Z'),
+  thinkingLabel: 'Thinking',
+  workingLabel: 'Working',
+  toolDisplayName: toolName,
+  thoughtTitleOf: (s) => s,
+  partTimeOf: partTime,
+})
+assert.equal(topStartedAt, Date.parse('2026-12-14T10:00:00Z'), 'Round 4 #3: top header timer must stay at 10:00')
+assert.equal(bottomInfo.startedAt, topStartedAt, 'Round 4 #3: top and bottom timers must share the exact same turn start')
+assert.equal(formatElapsedClock(computeElapsedMs(bottomInfo.startedAt, Date.parse('2026-12-14T10:03:10Z'))), '3:10')
+
+// 5f. Background task completion arriving AFTER a genuinely completed answer
+//     (waking an idle agent into a new turn) starts a new turn timer consistently
+//     on both top and bottom.
+const postAnswerTaskList = [
+  { kind: 'user', e: { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'start build' }] } },
+  { kind: 'answer', key: 'a1', text: 'Build running in background.', ts: '2026-12-14T10:00:10Z', edits: null },
+  { kind: 'note', e: { seq: 3, role: 'note', ts: '2026-12-14T10:05:00Z', parts: [{ kind: 'event', event: { kind: 'task', task: 'cmd', task_id: 'b2', status: 'done', code: 0, text: 'build' } }] } },
+  { kind: 'work', key: 'w5', steps: [progressBashPart], live: true, busy: progressBashPart },
 ]
 assert.equal(
-  findCurrentTurnStartTs(postAnswerTaskEntries),
+  resolveActiveTurnStart({ list: postAnswerTaskList, fallbackStartedAt: Date.parse('2026-12-14T10:00:00Z'), partTimeOf: partTime }),
   Date.parse('2026-12-14T10:05:00Z'),
-  'post-answer task wake-up after idle turn should start a new turn timer',
+  'post-answer task wake-up after completed answer starts a new turn timer',
 )
 
 // 6. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
 const convoSrc = fs.readFileSync(path.join(root, 'src/terminal/Conversation.tsx'), 'utf8')
 assert.match(convoSrc, /addEventListener\('visibilitychange', sync\)/, 'useTick must re-sync on visibilitychange')
 assert.match(convoSrc, /addEventListener\('pageshow', sync\)/, 'useTick must re-sync on pageshow')
+assert.match(convoSrc, /resolveActiveTurnStart\(\{/, 'Conversation.tsx must use resolveActiveTurnStart so top header and bottom running bar share one turn start')
 assert.match(convoSrc, /<RunningStatusBar[\s\S]*?<ComposerSlotOf\.Provider/, 'RunningStatusBar must render directly above composer slot')
 
 const chatSrc = fs.readFileSync(path.join(root, 'src/pages/AgentsChat.tsx'), 'utf8')

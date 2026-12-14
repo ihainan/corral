@@ -1527,8 +1527,19 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 		provisional := false
 		for _, t := range tools {
 			t.ID = id
-			if t.CallGroup != "" && id != "" {
-				t.CallGroup = clip(id+":"+t.CallGroup, maxID)
+			if t.CallGroup != "" {
+				suffix := ":" + t.CallGroup
+				base := id
+				if base == "" {
+					base = clip(p.ID, maxID)
+				}
+				if base == "" {
+					base = "seq" + strconv.Itoa(c.seq+1)
+				}
+				if len(base)+len(suffix) > maxID && maxID > len(suffix) {
+					base = clip(base, maxID-len(suffix))
+				}
+				t.CallGroup = clip(base+suffix, maxID)
 			}
 			if t.fromCall && c.itemCmds {
 				// (Each of its things is told of on its own, once done: its

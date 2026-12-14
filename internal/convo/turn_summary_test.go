@@ -696,3 +696,71 @@ func TestRound3_Review2_15_AgyHunkStartLineAndUnknownLineNumbers(t *testing.T) {
 		t.Fatalf("edit without StartLine should leave OldStart/NewStart=0 so UI omits line numbers, got %+v", withoutLines)
 	}
 }
+
+// Round 4 #4: Antigravity multi-chunk edit submitted out of line order (line 30
+// first, then line 10 adding +1 line) must sort by original StartLine before
+// accumulating NewStart offsets so the line-30 hunk shows NewStart == 31.
+func TestRound4_4_AgyOutOfOrderChunksSortedNewStart(t *testing.T) {
+	p := New("agy")
+	p.Feed([]byte(strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-14T10:00:00Z","content":"out of order edits"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T10:00:02Z","tool_calls":[{"name":"multi_replace_file_content","args":{"TargetFile":"/repo/ooo.go","ReplacementChunks":[{"StartLine":30,"EndLine":30,"TargetContent":"oldB","ReplacementContent":"newB"},{"StartLine":10,"EndLine":10,"TargetContent":"oldA","ReplacementContent":"newA\naddedA"}]}}]}`,
+	}, "\n") + "\n"))
+	var got *Tool
+	for _, e := range p.Since(0) {
+		for _, pt := range e.Parts {
+			if pt.Tool != nil && pt.Tool.Detail == "/repo/ooo.go" {
+				got = pt.Tool
+			}
+		}
+	}
+	if got == nil || len(got.Patch) != 2 {
+		t.Fatalf("expected 2 hunks on /repo/ooo.go, got %+v", got)
+	}
+	byOld := map[int]Hunk{}
+	for _, h := range got.Patch {
+		byOld[h.OldStart] = h
+	}
+	if h10, ok := byOld[10]; !ok || h10.NewStart != 10 {
+		t.Fatalf("line-10 hunk = %+v (ok=%v), want OldStart=10 NewStart=10", h10, ok)
+	}
+	if h30, ok := byOld[30]; !ok || h30.NewStart != 31 {
+		t.Fatalf("line-30 hunk = %+v (ok=%v), want OldStart=30 NewStart=31", h30, ok)
+	}
+	if got.Patch[0].OldStart != 10 || got.Patch[1].OldStart != 30 {
+		t.Fatalf("hunks should be emitted in ascending line order, got %+v", got.Patch)
+	}
+}
+
+// Round 4 #5: Single Codex exec_command heredoc apply_patch touching multiple
+// files must assign a shared CallGroup so it counts as 1 edit invocation.
+func TestRound4_5_CodexHeredocMultiFilePatchCallGroup(t *testing.T) {
+	cx := NewCodex()
+	heredocCmd := "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.go\n@@\n-oldA\n+newA\n*** Update File: b.go\n@@\n-oldB\n+newB\n*** End Patch\nEOF"
+	argsBytes, _ := json.Marshal(map[string]string{"cmd": heredocCmd})
+	argsStr, _ := json.Marshal(string(argsBytes))
+	cx.Feed([]byte(strings.Join([]string{
+		`{"timestamp":"2026-12-14T10:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"patch via heredoc"}}`,
+		`{"timestamp":"2026-12-14T10:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"heredoc_1","name":"exec_command","arguments":` + string(argsStr) + `}}`,
+		`{"timestamp":"2026-12-14T10:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"heredoc_1","output":"Success. Updated the following files:\nM a.go\nM b.go\n"}}`,
+	}, "\n") + "\n"))
+	var aTool, bTool *Tool
+	for _, e := range cx.Since(0) {
+		for _, pt := range e.Parts {
+			if pt.Tool == nil {
+				continue
+			}
+			if pt.Tool.Detail == "a.go" {
+				aTool = pt.Tool
+			} else if pt.Tool.Detail == "b.go" {
+				bTool = pt.Tool
+			}
+		}
+	}
+	if aTool == nil || bTool == nil {
+		t.Fatalf("expected both a.go and b.go tools, got a=%+v b=%+v", aTool, bTool)
+	}
+	if aTool.CallGroup == "" || aTool.CallGroup != bTool.CallGroup {
+		t.Fatalf("heredoc multi-file apply_patch must share non-empty CallGroup: a=%q b=%q", aTool.CallGroup, bTool.CallGroup)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -821,9 +822,38 @@ func agyEditHunks(chunks []agyEditChunk) (hunks []Hunk, add, del int, short bool
 		}
 		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 	}
+	// Sort numbered chunks by original file StartLine ascending before
+	// accumulating NewStart line offsets so out-of-order submissions (e.g. line
+	// 30 before line 10) compute accurate shifted NewStart line numbers and emit
+	// hunks in top-to-bottom file order. Unnumbered chunks (startLine == 0)
+	// retain their original order.
+	ordered := make([]agyEditChunk, len(chunks))
+	copy(ordered, chunks)
+	hasNumbered := false
+	for _, ch := range ordered {
+		if ch.startLine > 0 {
+			hasNumbered = true
+			break
+		}
+	}
+	if hasNumbered {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			ai, aj := ordered[i].startLine, ordered[j].startLine
+			if ai <= 0 && aj <= 0 {
+				return false
+			}
+			if ai <= 0 {
+				return false
+			}
+			if aj <= 0 {
+				return true
+			}
+			return ai < aj
+		})
+	}
 	size := 0
 	delta := 0
-	for _, ch := range chunks {
+	for _, ch := range ordered {
 		o, n := ch.old, ch.new
 		if o == n {
 			continue

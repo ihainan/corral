@@ -59,6 +59,11 @@ func codexFn(ns, name, args string) (tools []*Tool, tasks []Task) {
 		// (A patch applied by a command: its files, as the code mode's are.)
 		if p := heredocPatch(cmd); p != "" {
 			if ts := patchTools(p); len(ts) > 0 {
+				if len(ts) > 1 {
+					for _, t := range ts {
+						t.CallGroup = "patch#0"
+					}
+				}
 				return ts, nil
 			}
 		}

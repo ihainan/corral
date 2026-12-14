@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -450,5 +451,97 @@ func TestExitedAgentsFlagOffMatchesBaseline9344b4eb(t *testing.T) {
 	}
 	if len(tr.exited) != 0 {
 		t.Fatalf("flag OFF must not populate tr.exited, got %+v", tr.exited)
+	}
+}
+
+// Round 4 #1: when CORRAL_EXITED_AGENTS is off, the tmux list-panes format
+// string must match 9344b4eb byte-for-byte (no pane_dead_status/pane_dead_signal).
+func TestRound4_1_TmuxListPanesFormatMatches9344b4ebWhenFlagOff(t *testing.T) {
+	const want9344b4eb = `tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}#{pane_dead}${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{pane_title}"`
+	offCmd := convoLocateTmuxAllWithSocketAndExits("", false)
+	if !strings.Contains(offCmd, want9344b4eb) {
+		t.Fatalf("flag OFF list-panes format does not match 9344b4eb verbatim:\n%s", offCmd)
+	}
+	if strings.Contains(offCmd, "pane_dead_status") || strings.Contains(offCmd, "pane_dead_signal") {
+		t.Fatalf("flag OFF list-panes must not query pane_dead_status/pane_dead_signal")
+	}
+	if defCmd := convoLocateTmuxAllCommand(); defCmd != offCmd {
+		t.Fatalf("default convoLocateTmuxAllCommand() must match flag-OFF command")
+	}
+
+	onCmd := convoLocateTmuxAllWithSocketAndExits("", true)
+	if !strings.Contains(onCmd, `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`) {
+		t.Fatalf("flag ON list-panes must query pane_dead_status/pane_dead_signal")
+	}
+}
+
+// Round 4 #2: pane_closed / pane_removed / pane_exited with unexpected field
+// types (such as string "exit_code":"1" or unparseable exit_code) must NEVER
+// fail unmarshaling or skip wait/permission cleanup whether the flag is OFF or ON.
+func TestRound4_2_HerdrPaneEventTolerantDecodeCleanup(t *testing.T) {
+	seedWait := func(srv *Server, sessID, paneID string) string {
+		tag := srv.paneAlertTagByID(sessID, paneID)
+		srv.waitAlerts.mu.Lock()
+		if srv.waitAlerts.lastInput == nil {
+			srv.waitAlerts.lastInput = map[string]time.Time{}
+		}
+		srv.waitAlerts.lastInput[tag] = time.Now()
+		srv.waitAlerts.mu.Unlock()
+		return tag
+	}
+	hasWait := func(srv *Server, tag string) bool {
+		srv.waitAlerts.mu.Lock()
+		defer srv.waitAlerts.mu.Unlock()
+		_, ok := srv.waitAlerts.lastInput[tag]
+		return ok
+	}
+
+	const sessID = "sess12345678"
+	const paneID = "w1:p1"
+
+	// Flag OFF: pane_closed & pane_removed with string "exit_code":"1" still clean up.
+	for _, ev := range []string{"pane_closed", "pane_removed"} {
+		srvOff := &Server{cfg: &config.Config{ExitedAgents: false}}
+		tag := seedWait(srvOff, sessID, paneID)
+		srvOff.noteHerdrPaneEvent(sessID, ev, json.RawMessage(`{"pane_id":"w1:p1","exit_code":"1"}`))
+		if hasWait(srvOff, tag) {
+			t.Fatalf("flag OFF %s with string exit_code failed to clear wait state", ev)
+		}
+	}
+
+	// Flag ON: pane_closed / pane_removed with string exit_code still clean up,
+	// AND pane_exited tolerates string "1", numeric 1, and invalid "oops".
+	for _, tc := range []struct {
+		name         string
+		ev           string
+		payload      string
+		wantRecord   bool
+		wantAbnormal bool
+	}{
+		{"closed_string_exit_code", "pane_closed", `{"pane_id":"w1:p1","exit_code":"1"}`, false, false},
+		{"removed_string_exit_code", "pane_removed", `{"pane":{"pane_id":"w1:p1","exit_code":"1"}}`, false, false},
+		{"exited_string_exit_code", "pane_exited", `{"pane_id":"w1:p1","exit_code":"1"}`, true, true},
+		{"exited_int_exit_code", "pane_exited", `{"pane_id":"w1:p1","exit_code":1}`, true, true},
+		{"exited_bad_exit_code", "pane_exited", `{"pane_id":"w1:p1","exit_code":"oops"}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srvOn := &Server{cfg: &config.Config{ExitedAgents: true}}
+			tag := seedWait(srvOn, sessID, paneID)
+			srvOn.noteHerdrPaneEvent(sessID, tc.ev, json.RawMessage(tc.payload))
+			if hasWait(srvOn, tag) {
+				t.Fatalf("%s: failed to clear wait state", tc.name)
+			}
+			if tc.wantRecord {
+				srvOn.herdrSocks.mu.Lock()
+				info, ok := srvOn.herdrSocks.exits[sessID][paneID]
+				srvOn.herdrSocks.mu.Unlock()
+				if !ok {
+					t.Fatalf("%s: expected recorded exit", tc.name)
+				}
+				if info.abnormal != tc.wantAbnormal {
+					t.Fatalf("%s: abnormal=%v, want %v (info=%+v)", tc.name, info.abnormal, tc.wantAbnormal, info)
+				}
+			}
+		})
 	}
 }

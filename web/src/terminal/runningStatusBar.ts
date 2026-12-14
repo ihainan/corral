@@ -87,8 +87,8 @@ export function isWakeEntryParts(parts: readonly ConvoPart[]): boolean {
 // Reports whether a non-scheduled wake note at list[idx] arrived after the
 // previous turn had already completed (so it actually woke an idle agent into
 // a new turn), rather than arriving mid-turn while the current turn is still
-// running (e.g. a background command completing while a foreground Bash call
-// is still executing).
+// running (e.g. a background command completing after progress text or while a
+// foreground Bash call is still executing).
 function wakeNoteStartsNewTurnInList(list: readonly Item[], idx: number): boolean {
   for (let j = idx - 1; j >= 0; j--) {
     const prev = list[j]
@@ -99,30 +99,12 @@ function wakeNoteStartsNewTurnInList(list: readonly Item[], idx: number): boolea
   return false
 }
 
-// Reports whether a non-scheduled wake note at entries[idx] arrived after the
-// previous turn had already completed (an assistant text reply with no open
-// tools in the turn), rather than mid-turn while a foreground tool or step is
-// still running.
-function wakeNoteStartsNewTurnInEntries(entries: readonly ConvoEntry[], idx: number): boolean {
-  let sawCompletedAnswer = false
-  for (let j = idx - 1; j >= 0; j--) {
-    const prev = entries[j]
-    if (prev.gone) continue
-    if (prev.role === 'user' && !prev.mid) break
-    if (prev.role === 'note' && isScheduledWakeParts(prev.parts)) break
-    if (prev.role === 'assistant') {
-      const hasOpenTool = prev.parts.some((p) => p.kind === 'tool' && p.tool && !p.tool.done)
-      if (hasOpenTool) return false
-      if (!sawCompletedAnswer) {
-        const hasText = prev.parts.some((p) => p.kind === 'text' && (p.text ?? '').trim() !== '')
-        if (!hasText) return false
-        sawCompletedAnswer = true
-      }
-    }
-  }
-  return sawCompletedAnswer
-}
-
+// Finds the start timestamp of the current turn from raw log entries.
+// Non-scheduled background task / peer notices never reset the turn timer here
+// because raw entries cannot distinguish mid-turn assistant progress text from
+// a finished turn; only a new user prompt (!mid) or scheduled wake starts a
+// turn. Both the top header and bottom running status bar share
+// resolveActiveTurnStart(list, ...) below as the single source of truth.
 export function findCurrentTurnStartTs(entries: readonly ConvoEntry[]): number {
   const parseTs = (ts?: string): number => {
     if (!ts) return 0
@@ -137,25 +119,23 @@ export function findCurrentTurnStartTs(entries: readonly ConvoEntry[]): number {
       const ts = parseTs(e.ts)
       if (ts > 0) return ts
     }
-    if (e.role === 'note' && isWakeEntryParts(e.parts) && wakeNoteStartsNewTurnInEntries(entries, i)) {
-      const ts = parseTs(e.ts)
-      if (ts > 0) return ts
-    }
   }
   return 0
 }
 
-export function resolveRunningBarInfo(input: {
+interface ActiveTurnSegment {
+  segStart: number
+  busy: ConvoPart | undefined
+  startedAt: number
+}
+
+function resolveActiveTurnSegment(input: {
   list: readonly Item[]
   fallbackStartedAt?: number
   agentSince?: number
-  thinkingLabel: string
-  workingLabel: string
-  toolDisplayName: (name: string) => string
-  thoughtTitleOf: (text: string) => string
   partTimeOf: (p: ConvoPart) => string | undefined
-}): RunningBarInfo {
-  const { list, fallbackStartedAt = 0, agentSince = 0, thinkingLabel, workingLabel, toolDisplayName, thoughtTitleOf, partTimeOf } = input
+}): ActiveTurnSegment {
+  const { list, fallbackStartedAt = 0, agentSince = 0, partTimeOf } = input
   const parseTs = (ts?: string): number => {
     if (!ts) return 0
     const v = Date.parse(ts)
@@ -163,9 +143,10 @@ export function resolveRunningBarInfo(input: {
   }
 
   // Walk backwards to locate the start of the active turn/wake segment so a
-  // scheduled/background wake-up turn (e.g. Claude Code /loop firing at 11:00
-  // after a 10:00 user prompt) is timed from the wake boundary rather than the
-  // stale user message an hour earlier.
+  // scheduled wake-up turn (e.g. Claude Code /loop firing at 11:00 after a
+  // 10:00 user prompt) is timed from the wake boundary, while any mid-turn
+  // background task notice (whether preceded by user, progress text, or tools)
+  // never resets the current turn timer.
   let segStart = 0
   let boundaryKind: 'none' | 'user' | 'wake' | 'prevAnswer' = 'none'
   let boundaryTs = 0
@@ -243,6 +224,33 @@ export function resolveRunningBarInfo(input: {
   } else {
     startedAt = fallbackStartedAt || agentSince || earliestSegTs || busyTs
   }
+
+  return { segStart, busy, startedAt }
+}
+
+// Single source of truth for the active turn start timestamp used by BOTH the
+// conversation header timer and the bottom running status bar.
+export function resolveActiveTurnStart(input: {
+  list: readonly Item[]
+  fallbackStartedAt?: number
+  agentSince?: number
+  partTimeOf: (p: ConvoPart) => string | undefined
+}): number {
+  return resolveActiveTurnSegment(input).startedAt
+}
+
+export function resolveRunningBarInfo(input: {
+  list: readonly Item[]
+  fallbackStartedAt?: number
+  agentSince?: number
+  thinkingLabel: string
+  workingLabel: string
+  toolDisplayName: (name: string) => string
+  thoughtTitleOf: (text: string) => string
+  partTimeOf: (p: ConvoPart) => string | undefined
+}): RunningBarInfo {
+  const { thinkingLabel, workingLabel, toolDisplayName, thoughtTitleOf } = input
+  const { busy, startedAt } = resolveActiveTurnSegment(input)
 
   if (busy?.tool) {
     const { label, desc, fullText } = describeToolForBar(busy.tool, toolDisplayName)

@@ -4,6 +4,7 @@ package web
 // messages, unless the user is looking at that session right now.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1203,42 +1205,25 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	default:
 		return
 	}
-	var payload struct {
-		PaneID   string `json:"pane_id"`
-		ExitCode *int   `json:"exit_code"`
-		Signal   any    `json:"signal"`
-		Reason   string `json:"reason"`
-		Pane     *struct {
-			PaneID   string `json:"pane_id"`
-			ID       string `json:"id"`
-			ExitCode *int   `json:"exit_code"`
-			Signal   any    `json:"signal"`
-			Reason   string `json:"reason"`
+	// Decode only pane identity first (identical to 9344b4eb) so unexpected
+	// extra fields (e.g. string "exit_code":"1") on pane_closed / pane_removed
+	// or pane_exited NEVER fail unmarshaling or skip cleanup.
+	var base struct {
+		PaneID string `json:"pane_id"`
+		Pane   *struct {
+			PaneID string `json:"pane_id"`
+			ID     string `json:"id"`
 		} `json:"pane"`
 	}
-	if json.Unmarshal(data, &payload) != nil {
+	if json.Unmarshal(data, &base) != nil {
 		return
 	}
-	pid := payload.PaneID
-	exitCode := payload.ExitCode
-	rawSig := payload.Signal
-	reason := payload.Reason
-	if payload.Pane != nil {
-		if pid == "" {
-			if payload.Pane.PaneID != "" {
-				pid = payload.Pane.PaneID
-			} else {
-				pid = payload.Pane.ID
-			}
-		}
-		if exitCode == nil {
-			exitCode = payload.Pane.ExitCode
-		}
-		if rawSig == nil {
-			rawSig = payload.Pane.Signal
-		}
-		if reason == "" {
-			reason = payload.Pane.Reason
+	pid := base.PaneID
+	if pid == "" && base.Pane != nil {
+		if base.Pane.PaneID != "" {
+			pid = base.Pane.PaneID
+		} else {
+			pid = base.Pane.ID
 		}
 	}
 	if pid == "" {
@@ -1248,15 +1233,7 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		s.notePaneInput(sessionID, pid)
 	} else if isClosed {
 		if isExited {
-			sigStr := ""
-			switch v := rawSig.(type) {
-			case string:
-				sigStr = strings.TrimSpace(v)
-			case float64:
-				if v > 0 {
-					sigStr = fmt.Sprintf("%d", int(v))
-				}
-			}
+			exitCode, sigStr, reason := parseHerdrExitMetadata(data)
 			s.herdrSocks.recordExit(sessionID, pid, exitCode, sigStr, reason)
 		}
 		// Do not clearExit on pane_closed / pane_removed: herdr emits pane_removed
@@ -1265,6 +1242,83 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}
+}
+
+func parseTolerantExitCode(raw json.RawMessage) *int {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return &n
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return &v
+		}
+	}
+	return nil
+}
+
+func parseTolerantSignal(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil && n > 0 {
+		return strconv.Itoa(n)
+	}
+	return ""
+}
+
+func parseTolerantString(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func parseHerdrExitMetadata(data json.RawMessage) (*int, string, string) {
+	var raw struct {
+		ExitCode json.RawMessage `json:"exit_code"`
+		Signal   json.RawMessage `json:"signal"`
+		Reason   json.RawMessage `json:"reason"`
+		Pane     *struct {
+			ExitCode json.RawMessage `json:"exit_code"`
+			Signal   json.RawMessage `json:"signal"`
+			Reason   json.RawMessage `json:"reason"`
+		} `json:"pane"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return nil, "", ""
+	}
+	exitCode := parseTolerantExitCode(raw.ExitCode)
+	sigStr := parseTolerantSignal(raw.Signal)
+	reason := parseTolerantString(raw.Reason)
+	if raw.Pane != nil {
+		if exitCode == nil {
+			exitCode = parseTolerantExitCode(raw.Pane.ExitCode)
+		}
+		if sigStr == "" {
+			sigStr = parseTolerantSignal(raw.Pane.Signal)
+		}
+		if reason == "" {
+			reason = parseTolerantString(raw.Pane.Reason)
+		}
+	}
+	return exitCode, sigStr, reason
 }
 
 func (s *Server) recordNotifySuppression(userID int64, kind, agent, reason string) {

@@ -78,7 +78,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveRunningBarInfo } from './runningStatusBar'
+import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, resolveActiveTurnStart, resolveRunningBarInfo } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -1177,7 +1177,16 @@ export function ConversationView({
   // How long this turn has gone on: from the last user prompt OR the latest
   // wake-up event (scheduled task / peer / background completion), whichever
   // started the current turn most recently.
-  const lastUser = useMemo(() => findCurrentTurnStartTs(convo.entries), [convo.entries])
+  const lastUser = useMemo(
+    () =>
+      resolveActiveTurnStart({
+        list,
+        fallbackStartedAt: findCurrentTurnStartTs(convo.entries),
+        agentSince: agent?.since ?? 0,
+        partTimeOf: (p) => partTime.get(p),
+      }),
+    [list, convo.entries, agent?.since],
+  )
 
   // Another conversation in front (another pane, another tab's, or another
   // log of the same pane: /clear, /resume): from its end, nothing of the one

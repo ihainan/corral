@@ -313,10 +313,14 @@ func convoLocateTmuxAllCommand() string {
 }
 
 func convoLocateTmuxAllWithSocket(tmuxSocketPath string) string {
+	return convoLocateTmuxAllWithSocketAndExits(tmuxSocketPath, false)
+}
+
+func convoLocateTmuxAllWithSocketAndExits(tmuxSocketPath string, withExits bool) string {
 	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
-	return convoLocateWithSession("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath)
+	return convoLocateWithSessionExits("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits)
 }
 
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
@@ -495,13 +499,21 @@ func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
 }
 
 func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string) string {
+	return convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, false)
+}
+
+func convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool) string {
+	deadFmt := `#{pane_dead}`
+	if withExits {
+		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
+	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 ` + tmuxCmdHelperSh + `
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
-  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{pane_title}" 2>/dev/null); then
+  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{pane_title}" 2>/dev/null); then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else
@@ -4376,7 +4388,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		cmd := fullCmd
 		useTmuxShared := sess.CurrentPersistence() == "tmux" && tmuxPaneArg != ""
 		if useTmuxShared {
-			cmd = convoLocateTmuxAllWithSocket(boundSock)
+			cmd = convoLocateTmuxAllWithSocketAndExits(boundSock, s.exitedAgentsEnabled())
 		}
 		base := "locate.full"
 		var fullGate func() bool
