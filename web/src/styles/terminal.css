@@ -760,7 +760,7 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 @media (pointer: coarse), (any-pointer: coarse) {
   .term-root .composer-insert::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: max(100%, 44px); height: max(100%, 44px); }
 }
-.composer-keys { margin-right: 8px; color: var(--term-fg-3); font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.composer-keys { flex: 0 10 auto; margin-right: 8px; color: var(--term-fg-3); font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* (Which key sends, said once something is typed: an empty box says nothing
    it will not need yet. Kept in its place, so the tools do not move.) */
 /* (On the agents' page, none while the box is empty; a terminal's keeps them, as it
@@ -6539,10 +6539,16 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
 }
-.convo-runbar-dotsep {
+.convo-runbar-tokens {
+  color: var(--term-fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+}
+.convo-runbar-meta-sep {
   color: var(--term-fg-3);
   user-select: none;
 }
@@ -6550,42 +6556,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   color: var(--term-fg-2);
   font-family: var(--font-mono);
   font-size: var(--fs-note);
-  font-variant-numeric: tabular-nums;
-}
-.convo-runbar-stop {
-  position: relative;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  padding: 2px 8px;
-  border: 1px solid color-mix(in srgb, var(--term-danger-text) 35%, var(--term-line));
-  border-radius: var(--r-sm);
-  background: var(--term-bg);
-  color: var(--term-danger-text);
-  font: inherit;
-  font-size: var(--fs-note);
   line-height: var(--lh-note);
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.convo-runbar-stop::after {
-  content: '';
-  position: absolute;
-  inset: -10px -6px;
-}
-.convo-runbar-stop:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--term-danger-text) 12%, var(--term-bg));
-}
-.convo-runbar-stop:focus-visible {
-  outline: 2px solid var(--term-accent-text);
-  outline-offset: 2px;
-}
-.convo-runbar-stop:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+  font-variant-numeric: tabular-nums;
 }
 .convo-runbar-detail {
   display: flex;

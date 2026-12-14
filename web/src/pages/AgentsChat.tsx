@@ -4,7 +4,7 @@ import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Chevron
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
-import { resolveComposerSendTips, resolveComposerStopPlacement } from '../terminal/composerSendTip'
+import { resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
@@ -6020,6 +6020,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     hasDraft: !!draft.trim(),
     hasUpload: !!up,
   })
+  const stopNote = said?.what === 'stop' && said.bind === bindKey ? said.text : undefined
+  const interruptDisabled = sending || !!(said?.busy && said.bind === bindKey)
   // (queue: a Codex's, queued after its turn — Tab, its own "tab to queue
   // message" — not into the turn it is at, as Enter is.)
   // Shared by the composer, diff review comments, and multi-agent broadcast so
@@ -6633,6 +6635,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               if (files.length) void upload(files)
             }}
           />
+          <ComposerModelSlot shown={!waits && !askHides && !panelOpen && !composerDisabled} />
+          <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
           <div className="spacer" />
           {suggestion && !draft && !hasKeyboardPointer() && (
             <button type="button" className="btn btn-ghost composer-insert" onClick={takeSuggestion} title={suggestion}>
@@ -6645,18 +6649,23 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
             </span>
           )}
-          <ComposerModelSlot shown={!waits && !askHides && !panelOpen && !composerDisabled} />
-          <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
           {(() => {
             const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
             const tipPlan = resolveComposerSendTips({
               agent: tipAgent,
               working,
               hasDraft: !!draft.trim(),
+              hasUpload: !!up,
               canShowAlt: !sending && !blocked && !up,
               showShortcut: !isTouch,
               sendKey,
               sendNowKey,
+            })
+            const stopAttrs = resolveComposerStopAttrs({
+              interruptDisabled,
+              stopNote,
+              stopLabel: t('convo.stop'),
+              showEscHint: !isTouch && stopPlacement.escStops,
             })
             const fmtTip = (key: I18nKey, shortcut?: string) =>
               t(key) + (shortcut ? t('convo.sendTip.keyWrap', { key: shortcut }) : '')
@@ -6682,26 +6691,28 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                   <button
                     type="button"
                     className="composer-send is-stop"
-                    disabled={sending}
+                    disabled={stopAttrs.disabled}
                     onClick={() => press('stop')}
-                    aria-label={t('convo.stop')}
-                    title={t('convo.stop') + (!isTouch && stopPlacement.escStops ? ' (Esc)' : '')}
+                    aria-label={stopAttrs.ariaLabel}
+                    title={stopAttrs.title}
                   >
-                    <Square size={14} fill="currentColor" strokeWidth={0} />
+                    <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
                   </button>
                 )}
-                <ComposerActionBtn
-                  className={'composer-send' + (tipPlan.primaryShowLabel ? ' is-labeled' : '')}
-                  ariaLabel={t(tipPlan.primaryLabelKey)}
-                  tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
-                  disabled={sending || !!blocked || (!draft.trim() && !up)}
-                  onClick={() => send()}
-                >
-                  <ArrowUp size={tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
-                  {tipPlan.primaryShowLabel && (
-                    <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
-                  )}
-                </ComposerActionBtn>
+                {tipPlan.showPrimary && (
+                  <ComposerActionBtn
+                    className={'composer-send' + (tipPlan.primaryShowLabel ? ' is-labeled' : '')}
+                    ariaLabel={t(tipPlan.primaryLabelKey)}
+                    tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
+                    disabled={sending || !!blocked || (!draft.trim() && !up)}
+                    onClick={() => send()}
+                  >
+                    <ArrowUp size={tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
+                    {tipPlan.primaryShowLabel && (
+                      <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
+                    )}
+                  </ComposerActionBtn>
+                )}
               </>
             )
           })()}
@@ -7505,9 +7516,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
       onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
-      onInterrupt={!pi && canPress ? () => press('stop') : undefined}
-      interruptDisabled={sending || !!(said?.busy && said.bind === bindKey)}
-      stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
+      stop={stopNote}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}
       selfRow={curLineageRow}

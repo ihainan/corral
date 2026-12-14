@@ -379,8 +379,8 @@ window.__measureLiveFixes = function(cfg) {
           '<div class="composer-tools">' +
             '<span class="composer-plus"><button type="button" class="icon-btn" id="btn-plus">' + SVG_PLUS + '</button></span>' +
             '<span class="composer-tools-full"><button type="button" class="icon-btn">F</button></span>' +
-            '<div class="spacer"></div>' +
             '<button type="button" class="speech-mic-btn" id="btn-mic"><span class="speech-mic-face">' + SVG_MIC + '</span></button>' +
+            '<div class="spacer"></div>' +
             '<span class="composer-tip-wrap">' +
               '<button type="button" class="composer-send is-alt is-labeled" id="btn-alt">' +
                 SVG_ALT +
