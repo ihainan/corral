@@ -1,6 +1,7 @@
 package convo
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,4 +247,169 @@ func TestToolRejectedAcrossAllFiveAgents(t *testing.T) {
 			t.Fatalf("agy rejected tool = %+v, want Done=true Error=true Rejected=true", cmdTool)
 		}
 	})
+}
+
+// Review #4: Ordinary stdout/body text like "rejected by the user" or "not approved"
+// in a successful tool result must NEVER be misclassified as rejected or failed.
+func TestReview4_ToolOutputTextNotFalselyMarkedRejected(t *testing.T) {
+	t.Run("codex_completed_command_stdout", func(t *testing.T) {
+		p := New("codex")
+		p.Feed([]byte(strings.Join([]string{
+			`{"timestamp":"2026-12-14T10:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"read fixture"}}`,
+			`{"timestamp":"2026-12-14T10:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd1","command":["cat","fixture.txt"],"status":"completed","exit_code":0,"output":"rejected by the user\n"}}}`,
+			`{"timestamp":"2026-12-14T10:00:03Z","type":"response_item","payload":{"type":"function_call","call_id":"call_cat","name":"exec_command","arguments":"{\"cmd\":\"cat fixture.txt\"}"}}`,
+			`{"timestamp":"2026-12-14T10:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_cat","output":"Wall time: 0.01 seconds\nProcess exited with code 0\nOutput:\nrejected by the user\n"}}`,
+		}, "\n") + "\n"))
+		var seen int
+		for _, e := range p.Since(0) {
+			for _, pt := range e.Parts {
+				if pt.Tool == nil {
+					continue
+				}
+				seen++
+				if pt.Tool.Error || pt.Tool.Rejected {
+					t.Fatalf("codex completed command with 'rejected by the user' stdout was falsely flagged: %+v", pt.Tool)
+				}
+			}
+		}
+		if seen < 2 {
+			t.Fatalf("expected 2 codex tools parsed, got %d", seen)
+		}
+	})
+
+	t.Run("agy_done_read_file_body", func(t *testing.T) {
+		p := New("agy")
+		p.Feed([]byte(strings.Join([]string{
+			`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-14T10:00:00Z","content":"read doc"}`,
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T10:00:01Z","tool_calls":[{"name":"read_file","args":{"Path":"/repo/notes.txt"}}]}`,
+			`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-14T10:00:02Z","content":"This item was not approved in earlier review."}`,
+		}, "\n") + "\n"))
+		var readTool *Tool
+		for _, e := range p.Since(0) {
+			for _, pt := range e.Parts {
+				if pt.Tool != nil {
+					readTool = pt.Tool
+				}
+			}
+		}
+		if readTool == nil || !readTool.Done || readTool.Error || readTool.Rejected {
+			t.Fatalf("agy DONE read_file with 'not approved' body was falsely flagged: %+v", readTool)
+		}
+	})
+
+	t.Run("devin_ok_result_body", func(t *testing.T) {
+		p := New("devin")
+		p.Feed([]byte(strings.Join([]string{
+			`{"k":"u","id":"u1","t":"2026-12-14T10:00:00Z","c":"check"}`,
+			`{"k":"a","id":"a1","t":"2026-12-14T10:00:01Z","tc":[{"id":"dv_ok","name":"read_file","args":{"path":"/repo/x.txt"}}]}`,
+			`{"k":"r","id":"r1","t":"2026-12-14T10:00:02Z","call":"dv_ok","ok":true,"c":"rejected by the user"}`,
+		}, "\n") + "\n"))
+		var got *Tool
+		for _, e := range p.Since(0) {
+			for _, pt := range e.Parts {
+				if pt.Tool != nil {
+					got = pt.Tool
+				}
+			}
+		}
+		if got == nil || !got.Done || got.Error || got.Rejected {
+			t.Fatalf("devin ok=true tool with 'rejected by the user' body was falsely flagged: %+v", got)
+		}
+	})
+}
+
+// Review #5: Codex `*** Delete File` and OpenCode delete-only `apply_patch`
+// must count deleted lines and include deleted hunks rather than reporting 0.
+func TestReview5_DeleteFileCountsDeletedLinesCodexAndOpenCode(t *testing.T) {
+	t.Run("codex_delete_file_patch_and_filechange", func(t *testing.T) {
+		p := New("codex")
+		p.Feed([]byte(strings.Join([]string{
+			`{"timestamp":"2026-12-14T10:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"delete obsolete"}}`,
+			`{"timestamp":"2026-12-14T10:00:01Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_del","name":"apply_patch","input":"*** Begin Patch\n*** Delete File: obsolete.txt\n*** End Patch"}}`,
+			`{"timestamp":"2026-12-14T10:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"call_del","status":"completed","changes":{"obsolete.txt":{"type":"delete","content":"one\ntwo\n"}}}}}`,
+			`{"timestamp":"2026-12-14T10:00:03Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_del","output":"Success. Updated the following files:\nD obsolete.txt\n"}}`,
+		}, "\n") + "\n"))
+		var delTool *Tool
+		for _, e := range p.Since(0) {
+			for _, pt := range e.Parts {
+				if pt.Tool != nil && pt.Tool.Detail == "obsolete.txt" {
+					delTool = pt.Tool
+				}
+			}
+		}
+		if delTool == nil || delTool.Del != 2 || delTool.Add != 0 || len(delTool.Patch) == 0 {
+			t.Fatalf("codex Delete File tool = %+v, want Del=2 Add=0 with delete hunk", delTool)
+		}
+	})
+
+	t.Run("opencode_delete_only_patch_with_metadata", func(t *testing.T) {
+		p := New("opencode")
+		patchJSON := `{"type":"tool","callID":"oc_del1","tool":"apply_patch","state":{"status":"completed","input":{"patchText":"*** Begin Patch\n*** Delete File: obsolete.txt\n*** End Patch"},"metadata":{"files":[{"filePath":"/repo/obsolete.txt","relativePath":"obsolete.txt","type":"delete","before":"one\ntwo\n","deletions":2}]}}}`
+		rowBytes, _ := json.Marshal(OpenCodeRow{K: "p", ID: "p1", M: "m2", C: 1765706401000, U: 1765706402000, D: patchJSON})
+		p.Feed([]byte(strings.Join([]string{
+			`{"k":"m","id":"m1","c":1765706400000,"u":1765706400000,"d":"{\"role\":\"user\",\"time\":{\"created\":1765706400000}}"}`,
+			`{"k":"p","id":"p0","m":"m1","c":1765706400000,"u":1765706400000,"d":"{\"type\":\"text\",\"text\":\"delete file\"}"}`,
+			`{"k":"m","id":"m2","c":1765706401000,"u":1765706402000,"d":"{\"role\":\"assistant\",\"time\":{\"created\":1765706401000,\"completed\":1765706402000}}"}`,
+			string(rowBytes),
+		}, "\n") + "\n"))
+		var delTool *Tool
+		for _, e := range p.Since(0) {
+			for _, pt := range e.Parts {
+				if pt.Tool != nil && pt.Tool.Detail == "obsolete.txt" {
+					delTool = pt.Tool
+				}
+			}
+		}
+		if delTool == nil || delTool.Del != 2 || delTool.Add != 0 || len(delTool.Patch) == 0 {
+			t.Fatalf("opencode Delete File tool = %+v, want Del=2 Add=0 with delete hunk", delTool)
+		}
+	})
+}
+
+// Review #9: Antigravity Edits array expansion must keep unchanged context as
+// neutral context lines and separate edits into distinct Hunks without marking
+// context or synthetic "…" separators as added/removed.
+func TestReview9_AgyEditsExpandWithoutContextOrEllipsisAsDiff(t *testing.T) {
+	p := New("agy")
+	p.Feed([]byte(strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-14T10:00:00Z","content":"two edits"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T10:00:02Z","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/f.go","Edits":[{"Target":"keep\noldA","Replacement":"keep\nnewA"},{"Target":"oldB","Replacement":"newB"}]}}]}`,
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-14T10:00:03Z","content":"ok"}`,
+	}, "\n") + "\n"))
+	var editTool *Tool
+	for _, e := range p.Since(0) {
+		for _, pt := range e.Parts {
+			if pt.Tool != nil && pt.Tool.Name == "Edit" {
+				editTool = pt.Tool
+			}
+		}
+	}
+	if editTool == nil || editTool.Add != 2 || editTool.Del != 2 {
+		t.Fatalf("agy Edits counts = %+v, want Add=2 Del=2", editTool)
+	}
+	if editTool.Old != "" || editTool.New != "" {
+		t.Fatalf("agy Edits should use Patch hunks instead of Old/New with ellipsis, got Old=%q New=%q", editTool.Old, editTool.New)
+	}
+	if len(editTool.Patch) != 2 {
+		t.Fatalf("agy Edits hunks = %+v, want 2 separate hunks", editTool.Patch)
+	}
+	var addLines, delLines, ctxLines int
+	for _, h := range editTool.Patch {
+		for _, l := range h.Lines {
+			if strings.Contains(l, "…") {
+				t.Fatalf("synthetic ellipsis separator leaked into hunk line: %q", l)
+			}
+			switch {
+			case strings.HasPrefix(l, "+"):
+				addLines++
+			case strings.HasPrefix(l, "-"):
+				delLines++
+			case strings.HasPrefix(l, " "):
+				ctxLines++
+			}
+		}
+	}
+	if addLines != 2 || delLines != 2 || ctxLines != 1 {
+		t.Fatalf("agy Edits hunk lines: add=%d del=%d ctx=%d (hunks=%+v), want add=2 del=2 ctx=1", addLines, delLines, ctxLines, editTool.Patch)
+	}
 }

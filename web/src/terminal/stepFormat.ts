@@ -66,11 +66,54 @@ export interface FoldStepSummary {
 const FOLD_CATEGORY_ORDER = ['cmd', 'edit', 'read', 'search', 'web', 'agent', 'other'] as const
 
 /**
+ * Normalizes a tool's call ID so multi-file patch records split by the parser
+ * (e.g. OpenCode `call_1` / `call_1#1` or Codex shared `call_1`) map to the
+ * same logical invocation when counting calls, errors, and user rejections.
+ */
+export function canonicalCallId(id?: string): string {
+  if (!id) return ''
+  return id.replace(/#\d+$/, '')
+}
+
+export interface FoldToolInput {
+  id?: string
+  name: string
+  error?: boolean
+  rejected?: boolean
+}
+
+export function deduplicateToolCalls<T extends FoldToolInput>(
+  tools: readonly T[],
+  categoryOf: (name: string) => string,
+): { cat: string; error: boolean; rejected: boolean }[] {
+  const out: { cat: string; error: boolean; rejected: boolean }[] = []
+  const byCall = new Map<string, number>()
+  for (const tl of tools) {
+    const cat = categoryOf(tl.name)
+    const cid = canonicalCallId(tl.id)
+    if (cid) {
+      const k = `${cat}\0${cid}`
+      const idx = byCall.get(k)
+      if (idx !== undefined) {
+        if (tl.rejected) out[idx].rejected = true
+        if (tl.error) out[idx].error = true
+        continue
+      }
+      byCall.set(k, out.length)
+    }
+    out.push({ cat, error: !!tl.error, rejected: !!tl.rejected })
+  }
+  return out
+}
+
+/**
  * Summarizes tools hidden behind an outer turn fold, surfacing per-category
  * failure and user-rejection counts so errors and denials are never hidden.
+ * Multi-file tool invocations sharing a callID count once as a single call and
+ * at most once as failed/rejected (per-file counts live separately in edits).
  */
 export function summarizeFoldSteps(
-  tools: readonly { name: string; error?: boolean; rejected?: boolean }[],
+  tools: readonly FoldToolInput[],
   categoryOf: (name: string) => string,
   countText: (cat: string, n: number) => string,
   failedPartText: (cat: string, failed: number) => string,
@@ -82,13 +125,13 @@ export function summarizeFoldSteps(
   const rejs = new Map<string, number>()
   let failedTotal = 0
   let rejectedTotal = 0
-  for (const tl of tools) {
-    const c = categoryOf(tl.name)
+  for (const call of deduplicateToolCalls(tools, categoryOf)) {
+    const c = call.cat
     counts.set(c, (counts.get(c) ?? 0) + 1)
-    if (tl.rejected) {
+    if (call.rejected) {
       rejs.set(c, (rejs.get(c) ?? 0) + 1)
       rejectedTotal++
-    } else if (tl.error) {
+    } else if (call.error) {
       errs.set(c, (errs.get(c) ?? 0) + 1)
       failedTotal++
     }

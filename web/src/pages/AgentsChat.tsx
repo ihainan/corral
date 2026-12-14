@@ -4105,7 +4105,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       convoExitAbnormal: convoEndedExitAbnormal,
       herdrExited: row.a.exited,
       herdrExitAbnormal: row.a.exit_abnormal,
-      abnormalExitSeen: true,
+      // When the backend owns the abnormal exit state (row.a.exited &&
+      // row.a.exit_abnormal), keep viewStatus = 'done' until POST .../seen
+      // actually transitions row.a.status to 'idle'; otherwise doneHere's
+      // agent?.status === 'done' guard never fires /seen and Error reappears
+      // on switching away.
+      abnormalExitSeen: !(row.a.exited && row.a.exit_abnormal) ? true : row.a.status === 'idle',
       tmux: cur.s.persistence === 'tmux',
     })
   }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal])
@@ -4349,7 +4354,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       manuallyUnreadKeys.delete(k)
     }
   }, [cur.key])
-  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince }) && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
+  const exitedAbnormalDone = !!(row?.a.exited && row.a.exit_abnormal && row.a.status === 'done')
+  const seenConvoReady = exitedAbnormalDone || canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)

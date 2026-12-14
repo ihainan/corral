@@ -118,6 +118,54 @@ assert.equal(fallbackInfo.isTool, false)
 assert.equal(fallbackInfo.toolLabel, 'Working')
 assert.equal(fallbackInfo.desc, '')
 
+// 5b. Review #10: Scheduled task turn fires at 11:00 after a 10:00 user prompt,
+//     tool starts at 11:00:05, page opened/resumed at 11:00:10 -> MUST show 0:10
+//     (NOT 1:00:10 from the 10:00 user prompt).
+const schedTool = {
+  kind: 'tool',
+  tool: { id: 'cron_t1', name: 'Bash', detail: 'python3 check_health.py', done: false },
+  ts: '2026-12-14T11:00:05Z',
+}
+const schedInfo = resolveRunningBarInfo({
+  list: [
+    { kind: 'user', e: { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'set up hourly cron' }] } },
+    { kind: 'answer', key: 'a1', text: 'Scheduled.', ts: '2026-12-14T10:00:10Z' },
+    { kind: 'note', e: { seq: 3, role: 'note', ts: '2026-12-14T11:00:00Z', parts: [{ kind: 'event', event: { kind: 'scheduled', text: 'hourly check' } }] } },
+    { kind: 'work', key: 'w-sched', steps: [schedTool], live: true, busy: schedTool },
+  ],
+  // Even if caller passes stale 10:00 fallbackStartedAt, wake boundary MUST win!
+  fallbackStartedAt: Date.parse('2026-12-14T10:00:00Z'),
+  agentSince: Date.parse('2026-12-14T11:00:00Z'),
+  thinkingLabel: 'Thinking',
+  workingLabel: 'Working',
+  toolDisplayName: toolName,
+  thoughtTitleOf: (s) => s,
+  partTimeOf: partTime,
+})
+assert.equal(schedInfo.startedAt, Date.parse('2026-12-14T11:00:00Z'))
+assert.equal(
+  formatElapsedClock(computeElapsedMs(schedInfo.startedAt, Date.parse('2026-12-14T11:00:10Z'))),
+  '0:10',
+  'Review #10: scheduled turn timer must count from scheduled wake start (0:10), not 10:00 user message (1:00:10)',
+)
+
+// 5c. Post-answer wake turn without explicit note timestamp still uses agentSince/step time, not 10:00 user prompt.
+const schedNoNoteTs = resolveRunningBarInfo({
+  list: [
+    { kind: 'user', e: { seq: 1, role: 'user', ts: '2026-12-14T10:00:00Z', parts: [{ kind: 'text', text: 'set up hourly cron' }] } },
+    { kind: 'answer', key: 'a1', text: 'Scheduled.', ts: '2026-12-14T10:00:10Z' },
+    { kind: 'work', key: 'w-sched2', steps: [schedTool], live: true, busy: schedTool },
+  ],
+  fallbackStartedAt: Date.parse('2026-12-14T10:00:00Z'),
+  agentSince: Date.parse('2026-12-14T11:00:00Z'),
+  thinkingLabel: 'Thinking',
+  workingLabel: 'Working',
+  toolDisplayName: toolName,
+  thoughtTitleOf: (s) => s,
+  partTimeOf: partTime,
+})
+assert.equal(schedNoNoteTs.startedAt, Date.parse('2026-12-14T11:00:00Z'))
+
 // 6. Wiring assertions in Conversation.tsx and AgentsChat.tsx.
 const convoSrc = fs.readFileSync(path.join(root, 'src/terminal/Conversation.tsx'), 'utf8')
 assert.match(convoSrc, /addEventListener\('visibilitychange', sync\)/, 'useTick must re-sync on visibilitychange')

@@ -104,6 +104,32 @@ async function main() {
   assert.deepEqual(todo?.rows.map((r) => r.key), ['s1:p2'])
   assert.deepEqual(idle?.rows.map((r) => r.key).sort(), ['s1:p1', 's1:p3'])
 
+  // 4. Review #3: Opening a backend abnormal exit MUST keep viewStatus='done'
+  //    until POST .../seen transitions backend status to 'idle', so /seen is
+  //    actually sent and Error does not reappear upon switching away.
+  const abnViewingBeforeSeen = reconcileAgentStatus({
+    herdrStatus: 'done',
+    herdrRawStatus: 'done',
+    herdrExited: true,
+    herdrExitAbnormal: true,
+    abnormalExitSeen: false,
+    convoLive: false,
+  })
+  assert.equal(abnViewingBeforeSeen.viewStatus, 'done')
+  assert.equal(abnViewingBeforeSeen.sideStatus, 'done')
+
+  const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+  assert.match(
+    agentsChatSrc,
+    /abnormalExitSeen:\s*!\(row\.a\.exited && row\.a\.exit_abnormal\)\s*\?\s*true\s*:\s*row\.a\.status === 'idle'/,
+    'AgentsChat must not flip viewStatus to idle before /seen fires on backend abnormal exits',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const exitedAbnormalDone = !!\(row\?\.a\.exited && row\.a\.exit_abnormal && row\.a\.status === 'done'\)/,
+    'AgentsChat must allow /seen on backend abnormal exited panes even if pane log is gone',
+  )
+
   console.log('alma2 exited agents tests: all passed')
 }
 

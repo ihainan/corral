@@ -1255,9 +1255,10 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 				}
 			}
 			s.herdrSocks.recordExit(sessionID, pid, exitCode, sigStr, reason)
-		} else {
-			s.herdrSocks.clearExit(sessionID, pid)
 		}
+		// Do not clearExit on pane_closed / pane_removed: herdr emits pane_removed
+		// right after pane_exited when removing the exited pane, and decorateExits
+		// retains the exited record until seen/TTL or replaced by a new agent.
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}

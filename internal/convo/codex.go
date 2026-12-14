@@ -126,6 +126,7 @@ type codexOut struct {
 	text   string
 	failed bool
 	images int
+	ran    bool     // true when output came from an executed command/script (not harness rejection)
 	goesOn bool     // (a command still running when its call came back)
 	going  []string // (processes a code-mode script left running: codeModeGoing)
 	at     string   // (when it came back: of an orphan, for leftGoing when its call is read)
@@ -1174,12 +1175,18 @@ func (c *Codex) fileChanged(r *codexRow, id string, changes map[string]codexChan
 				if strings.Contains(t.Title, " → ") {
 					old.Title = t.Title
 				}
+				if old.Add == 0 && old.Del == 0 && (t.Add > 0 || t.Del > 0 || len(t.Patch) > 0) {
+					old.Patch, old.Add, old.Del, old.PatchCut = t.Patch, t.Add, t.Del, t.PatchCut
+				}
 				continue
 			}
 			for _, x := range was {
 				if strings.HasSuffix(t.Detail, "/"+x.Detail) && x.Detail != "" {
 					if strings.Contains(t.Title, " → ") {
 						x.Title = t.Title
+					}
+					if x.Add == 0 && x.Del == 0 && (t.Add > 0 || t.Del > 0 || len(t.Patch) > 0) {
+						x.Patch, x.Add, x.Del, x.PatchCut = t.Patch, t.Add, t.Del, t.PatchCut
 					}
 					t = nil
 					break
@@ -1227,8 +1234,13 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 	if len(it.Parsed) > 0 && it.Parsed[0].Cmd != "" {
 		cmd = it.Parsed[0].Cmd // (what it means to run, without the shell it runs it in)
 	}
-	rejected := it.Status == "declined" || it.Status == "rejected" || isCodexRejectedResult(it.Output)
-	failed := it.Status == "failed" || rejected || (it.ExitCode != nil && *it.ExitCode != 0)
+	statusDeclined := it.Status == "declined" || it.Status == "rejected"
+	nonZeroExit := it.ExitCode != nil && *it.ExitCode != 0
+	failed := it.Status == "failed" || statusDeclined || nonZeroExit
+	// Only treat structured declined/rejected status (or a failed harness call
+	// with no child process exit code) as user rejection; never scan stdout of
+	// an executed command (e.g. `cat fixture.txt` containing "rejected by the user").
+	rejected := statusDeclined || (it.Status == "failed" && it.ExitCode == nil && isCodexRejectedResult(it.Output))
 	out := it.Output
 	if it.ExitCode != nil && *it.ExitCode != 0 {
 		out = fmt.Sprintf("Exit code %d\n%s", *it.ExitCode, out)
@@ -1557,7 +1569,7 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 			return
 		}
 		var out codexOut
-		out.text, out.failed, out.images = codexResult(p.Output)
+		out.text, out.failed, out.images, out.ran = codexResultInfo(p.Output)
 		out.goesOn, out.at = cmdGoesOn(p.Output), r.Timestamp
 		if p.Type == "custom_tool_call_output" {
 			out.going = codeModeGoing(p.Output)
@@ -1615,7 +1627,10 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			break
 		}
 	}
-	rejected := isCodexRejectedResult(out.text)
+	// Never scan output of an executed command (out.ran == true) for rejection
+	// phrases: stdout text like `cat fixture.txt` printing "rejected by the user"
+	// is ordinary command output, not a user approval rejection.
+	rejected := !out.ran && isCodexRejectedResult(out.text)
 	failed := out.failed || rejected || codexExit.MatchString(out.text)
 	for i, t := range ts {
 		if t.waits && !failed {

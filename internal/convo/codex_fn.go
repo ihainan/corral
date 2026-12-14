@@ -303,6 +303,11 @@ func codexAsks(raw json.RawMessage) []Ask {
 // {"output", "metadata": {"exit_code"}}; content blocks are read for their
 // words. Anything else is as it came.
 func codexResult(raw json.RawMessage) (text string, failed bool, images int) {
+	text, failed, images, _ = codexResultInfo(raw)
+	return
+}
+
+func codexResultInfo(raw json.RawMessage) (text string, failed bool, images int, ran bool) {
 	var s string
 	if t := strings.TrimSpace(string(raw)); strings.HasPrefix(t, "{") {
 		s = t // (an object as it is: its wrapping, if it is Codex's, comes off below)
@@ -313,7 +318,7 @@ func codexResult(raw json.RawMessage) (text string, failed bool, images int) {
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(raw, &blocks) != nil {
-			return "", false, 0
+			return "", false, 0, false
 		}
 		for _, b := range blocks {
 			if strings.Contains(b.Type, "image") {
@@ -330,7 +335,7 @@ func codexResult(raw json.RawMessage) (text string, failed bool, images int) {
 			var blocks []json.RawMessage
 			if json.Unmarshal(w["content"], &blocks) == nil {
 				text, failed, pics := mcpResult(json.RawMessage(t))
-				return text, failed, images + pics
+				return text, failed, images + pics, !failed
 			}
 		}
 	}
@@ -344,20 +349,21 @@ func codexResult(raw json.RawMessage) (text string, failed bool, images int) {
 			if json.Unmarshal(w["output"], &out) == nil {
 				_ = json.Unmarshal(w["metadata"], &meta)
 				if meta.ExitCode != nil && *meta.ExitCode != 0 {
-					return fmt.Sprintf("Exit code %d\n%s", *meta.ExitCode, out), true, images
+					return fmt.Sprintf("Exit code %d\n%s", *meta.ExitCode, out), true, images, true
 				}
-				return out, false, images
+				return out, false, images, meta.ExitCode != nil
 			}
 		}
 	}
 	if m := cmdHead.FindStringSubmatch(s); m != nil {
 		s = s[len(m[0]):]
 		if code, _ := strconv.Atoi(m[1]); code != 0 {
-			return fmt.Sprintf("Exit code %d\n%s", code, s), true, images
+			return fmt.Sprintf("Exit code %d\n%s", code, s), true, images, true
 		}
-		return s, false, images
+		return s, false, images, true
 	}
-	return codexHead.ReplaceAllString(s, ""), codexFailed.MatchString(s), images
+	scriptRan := codexHead.MatchString(s)
+	return codexHead.ReplaceAllString(s, ""), codexFailed.MatchString(s), images, scriptRan && !codexFailed.MatchString(s)
 }
 
 // cmdHead: the head Codex puts on what a command printed (its exit code,
@@ -448,7 +454,11 @@ func changeTool(path string, ch codexChange) *Tool {
 		lines := strings.Split(strings.TrimSuffix(ch.Content, "\n"), "\n")
 		diff = fmt.Sprintf("@@ -0,0 +1,%d @@\n+%s", len(lines), strings.Join(lines, "\n+"))
 	case "delete":
-		t.Title, diff = "delete", ""
+		t.Title = "delete"
+		if diff == "" && ch.Content != "" {
+			lines := strings.Split(strings.TrimSuffix(ch.Content, "\n"), "\n")
+			diff = fmt.Sprintf("@@ -1,%d +0,0 @@\n-%s", len(lines), strings.Join(lines, "\n-"))
+		}
 	}
 	t.Patch, t.Add, t.Del, t.PatchCut = unifiedHunks(diff)
 	if ch.Move != "" {

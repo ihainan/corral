@@ -204,6 +204,89 @@ async function main() {
   }
   const cachedMs = performance.now() - cachedStart
 
+  // 6. Review #6: 21-file patch where parser splits first 20 files into tools
+  //    and puts more_files=1 on the 20th tool -> edits.more === 1 (total 21 files).
+  const patchParts = []
+  for (let i = 0; i < 20; i++) {
+    patchParts.push({
+      kind: 'tool',
+      tool: {
+        id: i === 0 ? 'patch21' : `patch21#${i}`,
+        name: 'Write',
+        detail: `file_${i + 1}.txt`,
+        add: 1,
+        del: 0,
+        done: true,
+        ...(i === 19 ? { more_files: 1 } : {}),
+      },
+    })
+  }
+  const patchList = items(
+    [
+      { seq: 1, rev: 1, id: 'u21', role: 'user', ts: '2026-12-14T11:00:00Z', parts: [{ kind: 'text', text: 'create 21 files' }] },
+      { seq: 2, rev: 1, id: 'a21', role: 'assistant', ts: '2026-12-14T11:00:05Z', parts: [...patchParts, { kind: 'text', text: 'Created all 21.' }] },
+    ],
+    false,
+    false,
+  )
+  const patchAns = patchList.find((it) => it.kind === 'answer')
+  assert.ok(patchAns?.edits, '21-file patch should produce edits')
+  assert.equal(patchAns.edits.files.length, 20)
+  assert.equal(patchAns.edits.more, 1, 'Review #6: more_files on non-nested edit tool must propagate to edits.more')
+  assert.equal(patchAns.edits.files.length + patchAns.edits.more, 21)
+
+  // 7. Review #7: Unfinished/running write interrupted by abort (done=false)
+  //    must NOT be counted as modified in turn edits summary.
+  const abortedWriteList = items(
+    [
+      { seq: 1, rev: 1, id: 'u-abort', role: 'user', ts: '2026-12-14T11:10:00Z', parts: [{ kind: 'text', text: 'write file' }] },
+      {
+        seq: 2,
+        rev: 1,
+        id: 'a-abort',
+        role: 'assistant',
+        ts: '2026-12-14T11:10:02Z',
+        parts: [{ kind: 'tool', tool: { id: 'w-unfin', name: 'Write', detail: 'never-created.txt', add: 2, del: 0, done: false } }],
+      },
+      { seq: 3, rev: 1, id: 'a-abort-int', role: 'note', ts: '2026-12-14T11:10:03Z', parts: [{ kind: 'text', text: '[Request interrupted by user]' }] },
+    ],
+    false,
+    false,
+  )
+  const abortedFooter = abortedWriteList.find((it) => it.kind === 'turnFooter' || it.kind === 'answer')
+  assert.equal(abortedFooter?.edits ?? null, null, 'Review #7: unfinished write (done=false) must not appear in turn edits')
+
+  // 8. Review #8: Single multi-file OpenCode apply_patch rejected once (callID
+  //    split into oc_rej & oc_rej#1) must count as 1 edit call and 1 rejection,
+  //    NOT 2 edits and 2 rejections.
+  const rejMultiList = items(
+    [
+      { seq: 1, rev: 1, id: 'u-rej', role: 'user', ts: '2026-12-14T11:20:00Z', parts: [{ kind: 'text', text: 'patch a and b' }] },
+      {
+        seq: 2,
+        rev: 1,
+        id: 'a-rej',
+        role: 'assistant',
+        ts: '2026-12-14T11:20:02Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'oc_rej', name: 'Edit', detail: 'a.go', add: 1, del: 1, done: true, error: true, rejected: true } },
+          { kind: 'tool', tool: { id: 'oc_rej#1', name: 'Edit', detail: 'b.go', add: 1, del: 1, done: true, error: true, rejected: true } },
+          { kind: 'text', text: 'Patch was denied.' },
+        ],
+      },
+    ],
+    false,
+    false,
+  )
+  const rejMultiFolds = computeFolds(rejMultiList, i18n.t, { foldLatest: true, lang: 'en' })
+  assert.equal(rejMultiFolds.at.size, 1, 'rejected multi-file patch turn should fold')
+  const [rejMultiEntry] = [...rejMultiFolds.at.values()]
+  assert.equal(rejMultiEntry.summary.rejectedTotal, 1, 'Review #8: 1 rejected multi-file apply_patch must count as 1 rejection, not 2')
+  assert.equal(rejMultiEntry.summary.parts[0].rejected, 1)
+  assert.match(rejMultiEntry.summary.parts[0].text, /\b1\b/, 'Review #8: call count for 1 split callID must be 1, not 2')
+  const rejMultiAns = rejMultiList.find((it) => it.kind === 'answer')
+  assert.equal(rejMultiAns?.edits ?? null, null, 'rejected multi-file patch must not count as edited files')
+
   assert.equal(lastCached.length, lastUncached.length, 'cached incremental output must match uncached output length')
   // Verify earlier completed turns keep identical object references across streaming ticks!
   assert.equal(lastCached[0], initialCached[0], 'earlier turn item references should be preserved by cache')

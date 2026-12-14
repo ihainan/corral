@@ -626,8 +626,12 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if !strings.Contains(n.BodyZh, "删除哪个数据库") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("review counterexample failed: log question leaked onto live screen menu: bodyZh=%q", n.BodyZh)
 	}
-	if len(n.Actions) != 2 || n.Actions[0].Title != "Production" || n.Actions[1].Title != "Test" {
-		t.Fatalf("expected live screen buttons Production/Test, got %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
+	}
+	// In-app screen parsing still preserves live screen choices Production/Test.
+	if wLive := waitQuestionFor("claude", dbDeleteScr); len(wLive.menu) != 2 || wLive.menu[0].label != "Production" || wLive.menu[1].label != "Test" {
+		t.Fatalf("expected live in-app menu Production/Test, got %+v", wLive.menu)
 	}
 
 	// Case 2: Live screen shows Bash command approval with verified pending
@@ -670,8 +674,11 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 	if n.TitleZh != "博客改版：请求运行 rm -rf build" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("stale AskUserQuestion polluted live Bash approval: title=%q body=%q", n.TitleZh, n.BodyZh)
 	}
-	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" {
-		t.Fatalf("live Bash approval buttons missing: %+v", n.Actions)
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("live Bash push alert must omit quick-reply actions/token, got actions=%+v answer=%q", n.Actions, n.Answer)
+	}
+	if wBash := waitQuestionFor("claude", approveScr); len(wBash.menu) != 2 || wBash.menu[0].label != "Yes" || wBash.menu[1].label != "No" {
+		t.Fatalf("expected live in-app Bash menu Yes/No, got %+v", wBash.menu)
 	}
 
 	// Case 3: Live screen has NO menu (status bar only) -> uses log question as text, NO buttons and NO digest.

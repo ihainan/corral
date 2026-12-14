@@ -240,18 +240,33 @@ func TestTmuxSessionTrackerTransitionsAndRestart(t *testing.T) {
 		t.Fatalf("%%2 occupant not updated: %+v", tr.panes["%2"])
 	}
 
-	// 5. Pane %0 agent exits back to plain shell -> removed from summary and emits gone transition + reloc.
+	// 5. Pane %0 agent exits back to plain shell -> retained as normal exited agent
+	// (Exited=true, Status=idle) while still emitting gone transition, then pruned after retention TTL.
 	t5 := t4.Add(5 * time.Second)
 	res6 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pNewClaude}), nil, t5.UnixMilli(), t5, nil)
-	if len(res6.summary.Workspaces) != 1 || res6.summary.Workspaces[0].ID != "@1" {
-		t.Fatalf("expected only @1 after %%0 exited, got %+v", res6.summary.Workspaces)
-	}
 	if len(res6.transitions) != 1 || res6.transitions[0].tr.Pane.ID != "%0" || res6.transitions[0].tr.To != herdr.StatusGone {
 		t.Fatalf("expected gone transition for %%0, got %+v", res6.transitions)
 	}
+	var foundExited0 *herdrAgent
+	for _, ws := range res6.summary.Workspaces {
+		for i := range ws.Agents {
+			if ws.Agents[i].PaneID == "%0" {
+				foundExited0 = &ws.Agents[i]
+			}
+		}
+	}
+	if foundExited0 == nil || !foundExited0.Exited || foundExited0.Status != herdr.StatusIdle || foundExited0.ExitAbnormal {
+		t.Fatalf("expected %%0 retained as normal exited idle agent, got %+v", foundExited0)
+	}
+	// After exitedAgentRetention elapses, %0 is pruned leaving only @1.
+	t6 := t5.Add(exitedAgentRetention + time.Second)
+	res7 := tr.applyScan("dev", "$0", "1000", "", []tmuxPaneRecord{pane0, pane1, pane2Restarted}, matchTmuxPaneProcs([]tmuxPaneRecord{pane0, pane1, pane2Restarted}, []convoProc{pNewClaude}), nil, t6.UnixMilli(), t6, nil)
+	if len(res7.summary.Workspaces) != 1 || res7.summary.Workspaces[0].ID != "@1" {
+		t.Fatalf("expected only @1 after %%0 exit retention expired, got %+v", res7.summary.Workspaces)
+	}
 
 	// 6. Mark lost preserves last snapshot with Lost=true.
-	bLost, changed := tr.markLost(t5.Add(30 * time.Second).UnixMilli())
+	bLost, changed := tr.markLost(t6.Add(30 * time.Second).UnixMilli())
 	if !changed {
 		t.Fatal("markLost should publish updated summary")
 	}

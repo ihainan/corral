@@ -63,45 +63,115 @@ function describeToolForBar(tool: ConvoTool, toolDisplayName: (name: string) => 
   return { label, desc, fullText }
 }
 
+const WAKE_EVENT_KINDS = new Set(['peer', 'task', 'scheduled'])
+const WAKE_SAID_ICONS = new Set(['monitor', 'bg', 'agent', 'goal'])
+
+export function isWakeEntryParts(parts: readonly ConvoPart[]): boolean {
+  for (const p of parts) {
+    if (p.kind !== 'event' || !p.event) continue
+    const ev = p.event
+    if (WAKE_EVENT_KINDS.has(ev.kind)) return true
+    if (ev.kind === 'goal' && !ev.set) return true
+    if (ev.kind === 'said' && !!ev.ic && WAKE_SAID_ICONS.has(ev.ic)) return true
+  }
+  return false
+}
+
 export function resolveRunningBarInfo(input: {
   list: readonly Item[]
   fallbackStartedAt?: number
+  agentSince?: number
   thinkingLabel: string
   workingLabel: string
   toolDisplayName: (name: string) => string
   thoughtTitleOf: (text: string) => string
   partTimeOf: (p: ConvoPart) => string | undefined
 }): RunningBarInfo {
-  const { list, fallbackStartedAt = 0, thinkingLabel, workingLabel, toolDisplayName, thoughtTitleOf, partTimeOf } = input
+  const { list, fallbackStartedAt = 0, agentSince = 0, thinkingLabel, workingLabel, toolDisplayName, thoughtTitleOf, partTimeOf } = input
   const parseTs = (ts?: string): number => {
     if (!ts) return 0
     const v = Date.parse(ts)
     return Number.isFinite(v) && v > 0 ? v : 0
   }
 
-  let busy: ConvoPart | undefined
+  // Walk backwards to locate the start of the active turn/wake segment so a
+  // scheduled/background wake-up turn (e.g. Claude Code /loop firing at 11:00
+  // after a 10:00 user prompt) is timed from the wake boundary rather than the
+  // stale user message an hour earlier.
+  let segStart = 0
+  let boundaryKind: 'none' | 'user' | 'wake' | 'prevAnswer' = 'none'
+  let boundaryTs = 0
+  let sawActiveWork = false
   for (let i = list.length - 1; i >= 0; i--) {
     const it = list[i]
-    if (it.kind === 'user' && !it.e.mid) break
-    if (it.kind === 'work' && it.live) {
-      if (it.busy) {
-        busy = it.busy
-        break
+    if (it.kind === 'work') {
+      if (it.live || i === list.length - 1) sawActiveWork = true
+      continue
+    }
+    if (it.kind === 'user' && !it.e.mid) {
+      segStart = i + 1
+      boundaryKind = 'user'
+      boundaryTs = parseTs(it.e.ts)
+      break
+    }
+    if (it.kind === 'note' && isWakeEntryParts(it.e.parts)) {
+      segStart = i + 1
+      boundaryKind = 'wake'
+      boundaryTs = parseTs(it.e.ts)
+      break
+    }
+    if ((it.kind === 'answer' || it.kind === 'turnFooter') && sawActiveWork) {
+      segStart = i + 1
+      boundaryKind = 'prevAnswer'
+      boundaryTs = parseTs(it.ts)
+      break
+    }
+  }
+
+  let busy: ConvoPart | undefined
+  let earliestSegTs = 0
+  const noteTs = (ts: number) => {
+    if (ts > 0 && (earliestSegTs === 0 || ts < earliestSegTs)) earliestSegTs = ts
+  }
+  for (let i = list.length - 1; i >= segStart; i--) {
+    const it = list[i]
+    if (it.kind === 'work') {
+      for (const st of it.steps) {
+        if ('role' in st) noteTs(parseTs(st.ts))
+        else noteTs(parseTs(partTimeOf(st)))
       }
-      for (let j = it.steps.length - 1; j >= 0; j--) {
-        const st = it.steps[j]
-        if ('kind' in st && st.tool && !st.tool.done) {
-          busy = st
-          break
+      if (it.live && !busy) {
+        if (it.busy) {
+          busy = it.busy
+        } else {
+          for (let j = it.steps.length - 1; j >= 0; j--) {
+            const st = it.steps[j]
+            if ('kind' in st && st.tool && !st.tool.done) {
+              busy = st
+              break
+            }
+          }
         }
       }
-      if (busy) break
     }
+  }
+
+  const busyTs = busy ? parseTs(partTimeOf(busy)) : 0
+  let startedAt = 0
+  if (boundaryKind === 'wake') {
+    const newerAgentSince = agentSince > 0 && (fallbackStartedAt <= 0 || agentSince > fallbackStartedAt) ? agentSince : 0
+    startedAt = boundaryTs || newerAgentSince || earliestSegTs || busyTs
+  } else if (boundaryKind === 'prevAnswer') {
+    const newerAgentSince = agentSince > 0 && (boundaryTs <= 0 || agentSince >= boundaryTs) ? agentSince : 0
+    startedAt = newerAgentSince || earliestSegTs || busyTs
+  } else if (boundaryKind === 'user') {
+    startedAt = boundaryTs || fallbackStartedAt || earliestSegTs || busyTs
+  } else {
+    startedAt = fallbackStartedAt || agentSince || earliestSegTs || busyTs
   }
 
   if (busy?.tool) {
     const { label, desc, fullText } = describeToolForBar(busy.tool, toolDisplayName)
-    const startedAt = fallbackStartedAt || parseTs(partTimeOf(busy))
     return {
       toolLabel: label,
       desc,
@@ -115,7 +185,6 @@ export function resolveRunningBarInfo(input: {
   if (busy?.kind === 'thinking') {
     const text = (busy.text ?? '').trim()
     const desc = text ? thoughtTitleOf(text) : ''
-    const startedAt = fallbackStartedAt || parseTs(partTimeOf(busy))
     return {
       toolLabel: thinkingLabel,
       desc,
@@ -130,7 +199,7 @@ export function resolveRunningBarInfo(input: {
     toolLabel: workingLabel,
     desc: '',
     fullText: '',
-    startedAt: fallbackStartedAt,
+    startedAt,
     isTool: false,
     isThinking: false,
   }

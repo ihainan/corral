@@ -59,7 +59,7 @@ import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } 
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
-import { taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
+import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
@@ -78,7 +78,7 @@ import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './she
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
-import { computeElapsedMs, formatElapsedClock, resolveRunningBarInfo } from './runningStatusBar'
+import { computeElapsedMs, formatElapsedClock, isWakeEntryParts, resolveRunningBarInfo } from './runningStatusBar'
 
 const PeerCtx = createContext<{
   peers?: Record<string, ConvoPeerInfo>
@@ -1174,9 +1174,19 @@ export function ConversationView({
   const agentsOut = working && !outCall ? (convo.running?.filter((r) => r.kind === 'agent').length ?? 0) : 0
   // (Quiet, waiting on those: the list over the composer says so in its head, not a line of the thread.)
   const waitingOn = convo.status === 'ready' && (quiet || quietLong > 0) && agentsOut > 0 ? agentsOut : 0
-  // How long this turn has gone on: from the last thing the person wrote.
+  // How long this turn has gone on: from the last user prompt OR the latest
+  // wake-up event (scheduled task / peer / background completion), whichever
+  // started the current turn most recently.
   const lastUser = useMemo(() => {
-    for (let i = convo.entries.length - 1; i >= 0; i--) if (convo.entries[i].role === 'user' && !convo.entries[i].mid && !convo.entries[i].gone) return ms(convo.entries[i].ts)
+    for (let i = convo.entries.length - 1; i >= 0; i--) {
+      const e = convo.entries[i]
+      if (e.gone) continue
+      if (e.role === 'user' && !e.mid) return ms(e.ts)
+      if (e.role === 'note' && isWakeEntryParts(e.parts)) {
+        const ts = ms(e.ts)
+        if (ts > 0) return ts
+      }
+    }
     return 0
   }, [convo.entries])
 
@@ -3449,6 +3459,7 @@ export function ConversationView({
           <RunningStatusBar
             list={list}
             fallbackStartedAt={lastUser || agent?.since || 0}
+            agentSince={agent?.since}
             now={now}
             onInterrupt={onInterrupt}
             interruptDisabled={interruptDisabled}
@@ -3738,6 +3749,7 @@ function AskDock({ children }: { children: ReactNode }) {
 function RunningStatusBar({
   list,
   fallbackStartedAt,
+  agentSince,
   now,
   onInterrupt,
   interruptDisabled,
@@ -3745,6 +3757,7 @@ function RunningStatusBar({
 }: {
   list: readonly Item[]
   fallbackStartedAt: number
+  agentSince?: number
   now: number
   onInterrupt?: () => void
   interruptDisabled?: boolean
@@ -3761,13 +3774,14 @@ function RunningStatusBar({
       resolveRunningBarInfo({
         list,
         fallbackStartedAt,
+        agentSince,
         thinkingLabel: t('convo.live.thinking'),
         workingLabel: t('convo.workingNow'),
         toolDisplayName: toolName,
         thoughtTitleOf: thoughtTitle,
         partTimeOf: (p) => partTime.get(p),
       }),
-    [list, fallbackStartedAt],
+    [list, fallbackStartedAt, agentSince],
   )
 
   const hasDetail = Boolean(info.fullText || info.desc)
@@ -10475,9 +10489,9 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
     .map((c) => said(c, tools.filter((tl) => category(tl.name) === c)))
     .join(t('convo.sep'))
   const failedOnes = tools.filter((tl) => tl.error && !tl.rejected)
-  const failed = failedOnes.length
-  const rejectedOnes = tools.filter((tl) => tl.rejected)
-  const rejected = rejectedOnes.length
+  const dedupCalls = deduplicateToolCalls(tools, category)
+  const failed = dedupCalls.filter((c) => c.error && !c.rejected).length
+  const rejected = dedupCalls.filter((c) => c.rejected).length
   const busy = it.busy
   const now = useTick(!!busy)
   // (Of thinking only: that it thought, and the start of it.)

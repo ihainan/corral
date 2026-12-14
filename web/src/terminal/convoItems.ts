@@ -474,7 +474,9 @@ export function edits(steps: Step[]): Edits | null {
   }
   for (const s of steps) {
     const tl = !isNote(s) ? s.tool : undefined
-    if (!tl || tl.error) continue
+    // Only count successfully completed edits (unfinished/running, errored, or
+    // rejected writes/patches never modified disk and must not enter +/- totals).
+    if (!tl || !tl.done || tl.error || tl.rejected) continue
     // A command that changed files (its own patch for each) counts as an
     // edit does; its line stays a command's.
     if (tl.files?.length) {
@@ -484,6 +486,7 @@ export function edits(steps: Step[]): Edits | null {
       continue
     }
     if (category(tl.name) !== 'edit') continue
+    more += tl.more_files ?? 0
     put(tl.detail ?? '', tl.add ?? 0, tl.del ?? 0, tl)
   }
   return files.size ? { files: [...files.values()], add, del, more } : null

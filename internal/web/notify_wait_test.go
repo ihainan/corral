@@ -644,18 +644,20 @@ func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Demo"}}, Panes: []herdr.Pane{pane}}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
 
-	// 1. Wrapped complete label -> button carries full "Yes, run command".
+	// 1. Wrapped complete label -> push alert carries no quick-reply actions or token
+	// (tapping opens the in-app approval card, whose menu was verified above).
 	setScr(narrowAgy)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
-	if len(got) != 1 || len(got[0].Actions) != 2 {
-		t.Fatalf("wrapped agy alert actions = %+v", got)
+	if len(got) != 1 || len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("wrapped agy push alert must omit quick-reply actions/token, got %+v", got)
 	}
-	if got[0].Actions[0].Title != "Yes, run command" || got[0].Actions[1].Title != "No, cancel" {
-		t.Fatalf("wrapped agy button titles = %+v, want Yes, run command / No, cancel", got[0].Actions)
+	if !strings.Contains(got[0].Body, "pwd") {
+		t.Fatalf("wrapped agy push alert body = %q, want command context", got[0].Body)
 	}
 
-	// 2. Truncated label ending with ellipsis ("Yes, run…") -> button 1 MUST NOT be generated.
+	// 2. Truncated label ending with ellipsis ("Yes, run…") -> ResolveMenuDigitTarget
+	// still refuses incomplete option 1, and push alert omits quick-reply actions.
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
@@ -668,15 +670,13 @@ func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
 		"  2. No, cancel",
 		"esc to cancel",
 	}, "\n")
+	if _, err := convo.ResolveMenuDigitTarget("agy", truncatedAgy, []string{"1"}, "Yes, run command"); err == nil {
+		t.Fatalf("ResolveMenuDigitTarget should reject truncated option 1")
+	}
 	setScr(truncatedAgy)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Demo", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got = waitForNotes(t, notes, mu, 1, 400*time.Millisecond)
-	if len(got) != 1 {
-		t.Fatalf("truncated agy alert count = %d, want 1", len(got))
-	}
-	for _, act := range got[0].Actions {
-		if act.Action == "1" {
-			t.Fatalf("truncated option 1 MUST NOT generate a button, got %+v", got[0].Actions)
-		}
+	if len(got) != 1 || len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("truncated agy push alert must omit quick-reply actions/token, got %+v", got)
 	}
 }

@@ -3,6 +3,7 @@ package convo
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -191,6 +192,16 @@ type ocToolState struct {
 			Additions int    `json:"additions"`
 			Deletions int    `json:"deletions"`
 		} `json:"filediff"`
+		Files []struct {
+			FilePath     string `json:"filePath"`
+			RelativePath string `json:"relativePath"`
+			Type         string `json:"type"`
+			Diff         string `json:"diff"`
+			Before       string `json:"before"`
+			After        string `json:"after"`
+			Additions    int    `json:"additions"`
+			Deletions    int    `json:"deletions"`
+		} `json:"files"`
 	} `json:"metadata"`
 }
 
@@ -722,6 +733,7 @@ func (c *OpenCode) tools(p ocPartData, at int64) []*Tool {
 		_ = json.Unmarshal(st.Input, &in)
 		ts := patchTools(firstNonEmpty(in.Patch, in.PatchText))
 		if len(ts) > 0 {
+			enrichOpenCodePatchTools(ts, st.Metadata)
 			baseID := clip(p.CallID, maxID)
 			for i, t := range ts {
 				if baseID != "" {
@@ -827,6 +839,157 @@ func isOpenCodeRejectedResult(errText string) bool {
 		strings.Contains(low, "denied by user") ||
 		strings.Contains(low, "denied by the user") ||
 		strings.Contains(low, "user declined")
+}
+
+// enrichOpenCodePatchTools backfills per-file hunks and line counts (notably
+// for `*** Delete File:` declarations whose patch text carries no body lines)
+// from OpenCode's apply_patch metadata (`metadata.files`, `metadata.diff`, or
+// `metadata.filediff`).
+func enrichOpenCodePatchTools(ts []*Tool, md *struct {
+	Exit     *int   `json:"exit"`
+	Diff     string `json:"diff"`
+	FileDiff *struct {
+		Patch     string `json:"patch"`
+		Additions int    `json:"additions"`
+		Deletions int    `json:"deletions"`
+	} `json:"filediff"`
+	Files []struct {
+		FilePath     string `json:"filePath"`
+		RelativePath string `json:"relativePath"`
+		Type         string `json:"type"`
+		Diff         string `json:"diff"`
+		Before       string `json:"before"`
+		After        string `json:"after"`
+		Additions    int    `json:"additions"`
+		Deletions    int    `json:"deletions"`
+	} `json:"files"`
+}) {
+	if md == nil || len(ts) == 0 {
+		return
+	}
+	pathMatches := func(toolPath, candA, candB string) bool {
+		if toolPath == "" {
+			return false
+		}
+		for _, c := range []string{candA, candB} {
+			if c == "" {
+				continue
+			}
+			if c == toolPath || strings.HasSuffix(c, "/"+toolPath) || strings.HasSuffix(toolPath, "/"+c) {
+				return true
+			}
+		}
+		return false
+	}
+	// 1. Per-file metadata.files (OpenCode 2.x apply_patch).
+	for _, t := range ts {
+		if t.Add > 0 || t.Del > 0 || len(t.Patch) > 0 {
+			continue
+		}
+		for _, f := range md.Files {
+			if !pathMatches(t.Detail, f.FilePath, f.RelativePath) {
+				continue
+			}
+			if f.Diff != "" {
+				if hunks, add, del, short := unifiedHunks(f.Diff); len(hunks) > 0 || add > 0 || del > 0 {
+					t.Patch, t.Add, t.Del, t.PatchCut = hunks, add, del, short
+					break
+				}
+			}
+			if f.Type == "delete" && f.Before != "" {
+				lines := strings.Split(strings.TrimSuffix(f.Before, "\n"), "\n")
+				syn := fmt.Sprintf("@@ -1,%d +0,0 @@\n-%s", len(lines), strings.Join(lines, "\n-"))
+				t.Patch, t.Add, t.Del, t.PatchCut = unifiedHunks(syn)
+				break
+			}
+			if f.Additions > 0 || f.Deletions > 0 {
+				t.Add, t.Del = f.Additions, f.Deletions
+				break
+			}
+		}
+	}
+	// 2. Combined unified diff in metadata.diff (split per file header).
+	if md.Diff != "" {
+		perFile := splitUnifiedDiffByFile(md.Diff)
+		for _, t := range ts {
+			if t.Add > 0 || t.Del > 0 || len(t.Patch) > 0 {
+				continue
+			}
+			for path, chunk := range perFile {
+				if !pathMatches(t.Detail, path, "") {
+					continue
+				}
+				if hunks, add, del, short := unifiedHunks(chunk); len(hunks) > 0 || add > 0 || del > 0 {
+					t.Patch, t.Add, t.Del, t.PatchCut = hunks, add, del, short
+					break
+				}
+			}
+		}
+	}
+	// 3. Single-file metadata.filediff fallback.
+	if len(ts) == 1 && md.FileDiff != nil && ts[0].Add == 0 && ts[0].Del == 0 && len(ts[0].Patch) == 0 {
+		if md.FileDiff.Patch != "" {
+			if hunks, add, del, short := unifiedHunks(md.FileDiff.Patch); len(hunks) > 0 || add > 0 || del > 0 {
+				ts[0].Patch, ts[0].Add, ts[0].Del, ts[0].PatchCut = hunks, add, del, short
+			}
+		}
+		if ts[0].Add == 0 && ts[0].Del == 0 && (md.FileDiff.Additions > 0 || md.FileDiff.Deletions > 0) {
+			ts[0].Add, ts[0].Del = md.FileDiff.Additions, md.FileDiff.Deletions
+		}
+	}
+}
+
+func splitUnifiedDiffByFile(diff string) map[string]string {
+	out := map[string]string{}
+	var curPath string
+	var cur []string
+	flush := func() {
+		if curPath != "" && len(cur) > 0 {
+			out[curPath] = strings.Join(cur, "\n")
+		}
+		curPath = ""
+		cur = nil
+	}
+	stripPrefix := func(p string) string {
+		p = strings.TrimSpace(p)
+		if idx := strings.IndexByte(p, '\t'); idx >= 0 {
+			p = strings.TrimSpace(p[:idx])
+		}
+		if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
+			p = p[2:]
+		}
+		return p
+	}
+	for _, line := range strings.Split(diff, "\n") {
+		switch {
+		case strings.HasPrefix(line, "Index: "):
+			flush()
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "Index: "))
+		case strings.HasPrefix(line, "diff --git "):
+			flush()
+		case strings.HasPrefix(line, "--- "):
+			p := stripPrefix(strings.TrimPrefix(line, "--- "))
+			if curPath != "" && len(cur) > 0 {
+				flush()
+			}
+			if p != "" && p != "/dev/null" {
+				curPath = p
+			}
+			cur = append(cur, line)
+		case strings.HasPrefix(line, "+++ "):
+			p := stripPrefix(strings.TrimPrefix(line, "+++ "))
+			if curPath == "" && p != "" && p != "/dev/null" {
+				curPath = p
+			}
+			cur = append(cur, line)
+		default:
+			if curPath != "" || len(cur) > 0 {
+				cur = append(cur, line)
+			}
+		}
+	}
+	flush()
+	return out
 }
 
 // todos: the task list a todowrite set, if it is the latest.
