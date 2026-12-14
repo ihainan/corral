@@ -537,11 +537,11 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 		tr.panes["%0"].exitTok = "clate111111111111"
 		instID := tr.panes["%0"].instanceID
 
-		// Scan 2: pane disappears BEFORE exit file is read -> inferred exit_unknown (abnormal).
+		// Scan 2: idle pane disappears BEFORE exit file is read -> inferred normal exit.
 		now = now.Add(time.Second)
 		tr.applyScanFull("dev", "$0", "888", "/tmp/s", nil, nil, nil, now.UnixMilli(), now, nil, nil, nil, nil)
-		if tr.exited[instID] == nil || !tr.exited[instID].exitAbnormal || tr.exited[instID].failed != "exit_unknown" || tr.exited[instID].confidence != exitConfInferred {
-			t.Fatalf("expected inferred exit_unknown first, got %+v", tr.exited[instID])
+		if tr.exited[instID] == nil || tr.exited[instID].exitAbnormal || tr.exited[instID].confidence != exitConfInferred {
+			t.Fatalf("expected inferred normal exit first, got %+v", tr.exited[instID])
 		}
 
 		// Scan 3: late explicit exit file arrives with exit_code=7 -> MUST upgrade tr.exited[instID] from exit_unknown to exit_code:7!

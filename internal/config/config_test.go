@@ -698,8 +698,8 @@ func TestExitedAgentsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.ExitedAgents {
-		t.Fatal("CORRAL_EXITED_AGENTS must default to on (true)")
+	if c.ExitedAgents {
+		t.Fatal("CORRAL_EXITED_AGENTS must default to off (false)")
 	}
 
 	for _, truthy := range []string{"on", "true", "1", "ON", ""} {

@@ -354,7 +354,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		tr.exitedAgentsEnabled = true
 		now := time.Date(2026, 12, 15, 11, 10, 0, 0, time.UTC)
 		pane := tmuxPaneRecord{ServerPID: "888", ServerStart: "1700000000", SocketPath: "/tmp/s", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%0", PanePID: 500, PaneTTY: "/dev/pts/1", CurrentCmd: "codex"}
-		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo"}
+		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo", procStatus: "busy"}
 		tr.applyScanFull("dev", "$0", "888", "/tmp/s", []tmuxPaneRecord{pane}, map[string]*convoProc{tmuxPaneMatchKey("888", "%0"): &proc}, nil, now.UnixMilli(), now, nil, nil, nil, nil)
 		tr.panes["%0"].exitTok = "cdown000000000000"
 		instID := tr.panes["%0"].instanceID
@@ -859,25 +859,18 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						t.Fatalf("expected started in launch output:\n%s", out)
 					}
 					tokInfo, hasTok := tmuxMadeExitToken(string(out))
+					// Parse the exact pane ID emitted by agentTmuxCmdWithSocket ("pane %N <pid>")
+					// so new_window tests never depend on which window happens to be active in list-panes.
 					paneID := ""
 					for _, ln := range strings.Split(string(out), "\n") {
-						if rest, ok := strings.CutPrefix(strings.TrimSpace(ln), "made "); ok {
-							if f := strings.Fields(rest); len(f) >= 2 && tmuxPane.MatchString(f[1]) {
-								paneID = f[1]
+						if rest, ok := strings.CutPrefix(strings.TrimSpace(ln), "pane "); ok {
+							if f := strings.Fields(rest); len(f) >= 1 && tmuxPane.MatchString(f[0]) {
+								paneID = f[0]
 							}
 						}
 					}
 					if paneID == "" {
-						// Fallback: query newest pane in targetSess.
-						if po, pe := exec.Command("tmux", "-S", sockPath, "list-panes", "-t", targetSess, "-F", "#{pane_id}").CombinedOutput(); pe == nil {
-							lines := strings.Fields(strings.TrimSpace(string(po)))
-							if len(lines) > 0 {
-								paneID = lines[len(lines)-1]
-							}
-						}
-					}
-					if paneID == "" {
-						t.Fatalf("missing pane id in output:\n%s", out)
+						t.Fatalf("missing pane line in launch output:\n%s", out)
 					}
 
 					if cfg == "default" {
@@ -915,14 +908,9 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							t.Fatalf("default cfg left dead pane %s behind! panes=%q", paneID, string(b))
 						}
 						readCmd := tmuxCheckLiveAndReadExitTokensCommand(sockPath, "", []string{tokInfo.tok}, nil)
-						co, ce := exec.Command("/bin/sh", "-c", readCmd).CombinedOutput()
-						if ce != nil {
-							t.Fatalf("read exit token failed: %v %s", ce, co)
-						}
-						// Run with matching XDG_CACHE_HOME!
 						rc := exec.Command("/bin/sh", "-c", readCmd)
 						rc.Env = env
-						co, ce = rc.CombinedOutput()
+						co, ce := rc.CombinedOutput()
 						if ce != nil {
 							t.Fatalf("read exit token failed: %v %s", ce, co)
 						}

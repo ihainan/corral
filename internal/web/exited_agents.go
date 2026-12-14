@@ -194,9 +194,12 @@ func posixSignalName(sig int) string {
 //   - explicit non-zero exit code -> abnormal ("exit_code:<N>"), exitConfExplicit
 //   - explicit exit code 0 -> normal (""), exitConfExplicit
 //   - explicit fatal reason -> abnormal ("crash"), exitConfReason
-//   - missing code and signal -> ALWAYS abnormal ("exit_unknown"), exitConfInferred
-//     (never silently treated as normal/seen when exit metadata is absent).
-func classifyAgentExitDetailed(code *int, signal, reason string) (abnormal bool, failKind string, conf int) {
+//   - missing code, signal, and fatal reason:
+//   - wasActive=true (agent was working/blocked, or an unobserved pending launch) ->
+//     abnormal ("exit_unknown"), exitConfInferred
+//   - wasActive=false (agent was idle/done, e.g. user closed pane) ->
+//     normal (""), exitConfInferred
+func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool) (abnormal bool, failKind string, conf int) {
 	sig := strings.TrimSpace(signal)
 	if sig != "" && sig != "0" {
 		if n, err := strconv.Atoi(sig); err == nil && n > 0 {
@@ -221,7 +224,10 @@ func classifyAgentExitDetailed(code *int, signal, reason string) (abnormal bool,
 		strings.Contains(low, "oom") || strings.Contains(low, "error") || strings.Contains(low, "abort")) {
 		return true, "crash", exitConfReason
 	}
-	return true, "exit_unknown", exitConfInferred
+	if wasActive {
+		return true, "exit_unknown", exitConfInferred
+	}
+	return false, "", exitConfInferred
 }
 
 // tmuxExitFileRecord represents one exit-status record written by a pane-level
@@ -571,15 +577,45 @@ func isForeignKeyErr(err error) bool {
 // exitedAgentManager manages bounded, monotonically merged, SQLite-persisted
 // exited-agent records keyed by (ownerID, hostID, instanceID).
 type exitedAgentManager struct {
-	mu       sync.Mutex
-	writeMu  sync.Mutex // serializes SQLite mutations so concurrent recordExit calls never write out of order
-	s        *Server
-	loaded   map[int64]bool                                    // ownerID -> loaded from SQLite
-	records  map[int64]map[int64]map[string]*store.ExitedAgent // ownerID -> hostID -> instanceID -> record
-	onEvict  func(ownerID, hostID int64, evicted []string)
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	writeMu     sync.Mutex // serializes SQLite mutations so concurrent recordExit calls never write out of order
+	s           *Server
+	loaded      map[int64]bool                                    // ownerID -> loaded from SQLite
+	records     map[int64]map[int64]map[string]*store.ExitedAgent // ownerID -> hostID -> instanceID -> record
+	unpersisted map[int64]map[int64]map[string]bool               // ownerID -> hostID -> instanceID -> SQLite write still pending (R3-3)
+	onEvict     func(ownerID, hostID int64, evicted []string)
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	wg          sync.WaitGroup
+}
+
+func (m *exitedAgentManager) isUnpersistedLocked(ownerID, hostID int64, instID string) bool {
+	return m.unpersisted[ownerID][hostID][instID]
+}
+
+func (m *exitedAgentManager) setUnpersistedLocked(ownerID, hostID int64, instID string, v bool) {
+	if !v {
+		if hm := m.unpersisted[ownerID][hostID]; hm != nil {
+			delete(hm, instID)
+			if len(hm) == 0 {
+				delete(m.unpersisted[ownerID], hostID)
+			}
+			if len(m.unpersisted[ownerID]) == 0 {
+				delete(m.unpersisted, ownerID)
+			}
+		}
+		return
+	}
+	if m.unpersisted == nil {
+		m.unpersisted = map[int64]map[int64]map[string]bool{}
+	}
+	if m.unpersisted[ownerID] == nil {
+		m.unpersisted[ownerID] = map[int64]map[string]bool{}
+	}
+	if m.unpersisted[ownerID][hostID] == nil {
+		m.unpersisted[ownerID][hostID] = map[string]bool{}
+	}
+	m.unpersisted[ownerID][hostID][instID] = true
 }
 
 func (m *exitedAgentManager) startPruner() {
@@ -715,7 +751,11 @@ func (m *exitedAgentManager) pruneAndCapLocked(ownerID, hostID, nowMs int64) []s
 	over := len(hm) - exitedAgentMaxPerHost
 	for i := 0; i < over && i < len(cands); i++ {
 		delete(hm, cands[i].id)
+		m.setUnpersistedLocked(ownerID, hostID, cands[i].id, false)
 		evicted = append(evicted, cands[i].id)
+	}
+	for _, id := range evicted {
+		m.setUnpersistedLocked(ownerID, hostID, id, false)
 	}
 	return evicted
 }
@@ -935,6 +975,13 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if m.s != nil {
 		st = m.s.store
 	}
+	// R3-3: if a previous SQLite write failed for this instance, we MUST retry
+	// persistence even when the arriving observation is identical (changed==false)
+	// and only report persisted=true once SQLite actually accepts the upsert.
+	needPersist := changed || m.isUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID)
+	if changed && st != nil && in.OwnerID > 0 && in.HostID > 0 {
+		m.setUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID, true)
+	}
 	m.mu.Unlock()
 
 	persisted := true
@@ -943,7 +990,7 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
 		}
-		if changed {
+		if needPersist {
 			pctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 			err := st.UpsertExitedAgent(pctx, result)
 			cancel()
@@ -955,12 +1002,28 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 					if hm := m.records[in.OwnerID][in.HostID]; hm != nil {
 						delete(hm, in.InstanceID)
 					}
+					m.setUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID, false)
 					m.mu.Unlock()
 					return result, false, false
 				}
+				m.mu.Lock()
+				if hm := m.records[in.OwnerID][in.HostID]; hm != nil && hm[in.InstanceID] != nil {
+					m.setUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID, true)
+				}
+				m.mu.Unlock()
 				if m.s != nil && m.s.log != nil {
 					m.s.log.Warn("exited agent persist failed; will retry", "owner", in.OwnerID, "host", in.HostID, "inst", in.InstanceID, "err", err)
 				}
+			} else {
+				m.mu.Lock()
+				if hm := m.records[in.OwnerID][in.HostID]; hm != nil {
+					if cur := hm[in.InstanceID]; cur == nil || cur.UpdatedAt == result.UpdatedAt {
+						m.setUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID, false)
+					}
+				} else {
+					m.setUnpersistedLocked(in.OwnerID, in.HostID, in.InstanceID, false)
+				}
+				m.mu.Unlock()
 			}
 		}
 		if len(evicted) > 0 {
@@ -1289,11 +1352,22 @@ func (m *exitedAgentManager) pruneAllExpired(ctx context.Context) {
 		ids     []string
 	}
 	var evicted []evKey
+	var retryPersist []store.ExitedAgent
 	m.mu.Lock()
 	for uid, byHost := range m.records {
 		for hid := range byHost {
 			if ev := m.pruneAndCapLocked(uid, hid, nowMs); len(ev) > 0 {
 				evicted = append(evicted, evKey{ownerID: uid, hostID: hid, ids: ev})
+			}
+		}
+	}
+	for uid, byHost := range m.unpersisted {
+		for hid, byInst := range byHost {
+			hm := m.records[uid][hid]
+			for id := range byInst {
+				if hm != nil && hm[id] != nil && uid > 0 && hid > 0 {
+					retryPersist = append(retryPersist, cloneExitedAgent(*hm[id]))
+				}
 			}
 		}
 	}
@@ -1305,6 +1379,25 @@ func (m *exitedAgentManager) pruneAllExpired(ctx context.Context) {
 
 	if st != nil {
 		m.writeMu.Lock()
+		for _, rec := range retryPersist {
+			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+			err := st.UpsertExitedAgent(rctx, rec)
+			rcancel()
+			if err == nil {
+				m.mu.Lock()
+				if hm := m.records[rec.OwnerID][rec.HostID]; hm == nil || hm[rec.InstanceID] == nil || hm[rec.InstanceID].UpdatedAt == rec.UpdatedAt {
+					m.setUnpersistedLocked(rec.OwnerID, rec.HostID, rec.InstanceID, false)
+				}
+				m.mu.Unlock()
+			} else if isForeignKeyErr(err) {
+				m.mu.Lock()
+				if hm := m.records[rec.OwnerID][rec.HostID]; hm != nil {
+					delete(hm, rec.InstanceID)
+				}
+				m.setUnpersistedLocked(rec.OwnerID, rec.HostID, rec.InstanceID, false)
+				m.mu.Unlock()
+			}
+		}
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = st.PruneExitedAgents(pctx, nowMs)
 		_ = st.PruneExitedPendingLaunches(pctx, nowMs-exitedPendingMaxAge.Milliseconds(), nowMs-exitedPendingInferTimeout.Milliseconds())
@@ -1324,6 +1417,9 @@ func (m *exitedAgentManager) forgetHost(ownerID, hostID int64) {
 	if byHost := m.records[ownerID]; byHost != nil {
 		delete(byHost, hostID)
 	}
+	if byHost := m.unpersisted[ownerID]; byHost != nil {
+		delete(byHost, hostID)
+	}
 	m.mu.Unlock()
 }
 
@@ -1333,6 +1429,7 @@ func (m *exitedAgentManager) forgetOwner(ownerID int64) {
 	}
 	m.mu.Lock()
 	delete(m.records, ownerID)
+	delete(m.unpersisted, ownerID)
 	delete(m.loaded, ownerID)
 	m.mu.Unlock()
 }

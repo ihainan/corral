@@ -508,9 +508,11 @@ func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID
 
 func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
 	deadFmt := `#{pane_dead}`
+	startTimeFmt := ""
 	exitsCollect := ""
 	if withExits {
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
+		startTimeFmt = `${us}#{start_time}`
 		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
 			exitsCollect = "\n" + sn
 		}
@@ -521,7 +523,7 @@ mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
-  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{start_time}${us}#{pane_title}" 2>/dev/null); then
+  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else
@@ -3386,7 +3388,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	perfOutcome := "ok"
 	q := r.URL.Query()
 	var lookSnap tmuxPaneLookSnap
-	if sess.CurrentPersistence() == store.PersistTmux && pane != "" && lookID.MatchString(look) {
+	if s.exitedAgentsEnabled() && sess.CurrentPersistence() == store.PersistTmux && pane != "" && lookID.MatchString(look) {
 		lookSnap = s.tmuxWatch.snapshotPaneForLook(sess, pane)
 	}
 	perfTrigger := convoReadTrigger(q.Get("src"))
@@ -3868,10 +3870,16 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			})
 		}
 		if lookID.MatchString(look) && st.reason == "" {
-			snap := lookSnap
-			postUnlock = append(postUnlock, func() {
-				s.tmuxWatch.markSeenForConvoLook(sess, pane, snap)
-			})
+			if s.exitedAgentsEnabled() {
+				snap := lookSnap
+				postUnlock = append(postUnlock, func() {
+					s.tmuxWatch.markSeenForConvoLook(sess, pane, snap)
+				})
+			} else {
+				postUnlock = append(postUnlock, func() {
+					s.tmuxWatch.markSeen(sess, pane)
+				})
+			}
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)

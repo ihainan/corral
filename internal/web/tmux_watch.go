@@ -1505,7 +1505,8 @@ func (tr *tmuxSessionTracker) applyScanFull(
 							res.consumedTokens = append(res.consumedTokens, ef.Token)
 						}
 					}
-					abnormal, failKind, conf := classifyAgentExitDetailed(exitCode, exitSig, "")
+					wasActive := prev.status == herdr.StatusWorking || prev.status == herdr.StatusBlocked
+					abnormal, failKind, conf := classifyAgentExitDetailed(exitCode, exitSig, "", wasActive)
 					prevStatus := prev.status
 					if tr.primed && prevStatus == herdr.StatusBlocked {
 						res.transitions = append(res.transitions, tmuxTransitionEvent{
@@ -1833,10 +1834,14 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if lookupWorktree != nil {
 			wt = lookupWorktree(cwd)
 		}
+		liveInstID := ""
+		if tr.exitedAgentsEnabled {
+			liveInstID = st.instanceID
+		}
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
-			InstanceID:  st.instanceID,
+			InstanceID:  liveInstID,
 			CurrentCmd:  pane.CurrentCmd,
 			Agent:       proc.agent,
 			Status:      st.status,
@@ -1946,7 +1951,8 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			if target == nil {
 				continue
 			}
-			abn, fk, econf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "")
+			wasActive := target.exitAbnormal && target.confidence < exitConfExplicit
+			abn, fk, econf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "", wasActive)
 			if econf > target.confidence {
 				upgrade := *target
 				upgrade.exitCode = cloneIntPtr(ef.ExitCode)
@@ -2079,8 +2085,9 @@ func (tr *tmuxSessionTracker) buildExitedRecordLocked(
 	source := prev.exitSource
 
 	// Prefer explicit exit file from pane-died hook if available.
+	wasActive := prev.status == herdr.StatusWorking || prev.status == herdr.StatusBlocked
 	if ef != nil {
-		abn, fk, econf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "")
+		abn, fk, econf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "", wasActive)
 		if econf >= conf {
 			exitCode = cloneIntPtr(ef.ExitCode)
 			exitSig = ef.Signal
@@ -2090,12 +2097,11 @@ func (tr *tmuxSessionTracker) buildExitedRecordLocked(
 			source = "tmux:hook"
 		}
 	} else if !prev.exited {
-		wasActive := prev.status == herdr.StatusWorking || prev.status == herdr.StatusBlocked
 		if returnedToShell && !wasActive {
 			// Idle agent cleanly exited back to its live shell prompt.
 			exitAbnormal, failKind, conf = false, "", exitConfInferred
 		} else {
-			exitAbnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "")
+			exitAbnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "", wasActive)
 		}
 		source = "tmux:inferred"
 	}
@@ -5284,7 +5290,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			if ef.PanePID > 0 && pl.panePID > 0 && ef.PanePID != pl.panePID {
 				continue
 			}
-			abn, fk, conf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "")
+			// Pending launches that exited before ever being observed default to
+			// exit_unknown (abnormal) when exit metadata is missing.
+			abn, fk, conf := classifyAgentExitDetailed(ef.ExitCode, ef.Signal, "", true)
 			srv := pl.serverKey
 			if srv == "" {
 				srv = tmuxServerIdentityKey(ef.ServerPID, ef.ServerStart)
@@ -5849,15 +5857,19 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 		var failKind string
 		var conf int
 		source := "tmux:session_exit"
+		// Unobserved pending launches (st.status == "") and working/blocked agents
+		// are classified as exit_unknown when exit metadata is missing; idle/done
+		// panes closed without exit metadata default to normal exit.
+		wasActive := st.status == "" || st.status == herdr.StatusWorking || st.status == herdr.StatusBlocked
 		if hasEF {
 			exitCode = cloneIntPtr(ef.ExitCode)
 			exitSig = ef.Signal
-			abnormal, failKind, conf = classifyAgentExitDetailed(exitCode, exitSig, "")
+			abnormal, failKind, conf = classifyAgentExitDetailed(exitCode, exitSig, "", wasActive)
 			source = "tmux:hook"
 		} else if lp, ok := livePanes[ps.paneID]; ok && lp.Dead {
 			exitCode = cloneIntPtr(lp.DeadStatus)
 			exitSig = lp.DeadSignal
-			abnormal, failKind, conf = classifyAgentExitDetailed(exitCode, exitSig, "")
+			abnormal, failKind, conf = classifyAgentExitDetailed(exitCode, exitSig, "", wasActive)
 			source = "tmux:dead_pane"
 		} else if st.exited {
 			exitCode = cloneIntPtr(st.exitCode)
@@ -5870,7 +5882,7 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 			}
 			source = st.exitSource
 		} else {
-			abnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "")
+			abnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "", wasActive)
 		}
 		round := st.round + 1
 		if round <= 0 {

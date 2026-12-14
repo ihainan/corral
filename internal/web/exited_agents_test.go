@@ -23,7 +23,7 @@ func TestClassifyAgentExit(t *testing.T) {
 		failKind string
 	}{
 		{"normal exit code 0", intPtr(0), "", "", false, ""},
-		{"unknown exit (no metadata) is abnormal exit_unknown", nil, "", "", true, "exit_unknown"},
+		{"unknown exit (no metadata, idle) defaults to normal", nil, "", "", false, ""},
 		{"non-zero exit code 1", intPtr(1), "", "", true, "exit_code:1"},
 		{"non-zero exit code 137", intPtr(137), "", "", true, "exit_code:137"},
 		{"killed by SIGKILL", nil, "SIGKILL", "", true, "exit_signal:SIGKILL"},
@@ -75,7 +75,7 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 			}
 		})
 
-		t.Run(ag+"_unknown_exit_is_abnormal", func(t *testing.T) {
+		t.Run(ag+"_unknown_exit_defaults_normal", func(t *testing.T) {
 			snap := &herdr.Snapshot{
 				Workspaces: []herdr.Workspace{{ID: "w1", Label: "proj", Number: 1}},
 				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: ag, AgentStatus: "exited", Exited: true}},
@@ -83,8 +83,8 @@ func TestHerdrSummarizeExitedNormalAndAbnormalAcross5Agents(t *testing.T) {
 			}
 			sum := summarize("s1", snap, &agentTimes{at: map[string]agentTime{}}, false, true)
 			got := sum.Workspaces[0].Agents[0]
-			if !got.Exited || !got.ExitAbnormal || got.Status != herdr.StatusDone || got.Failed != "exit_unknown" {
-				t.Fatalf("%s unknown exit = %+v, want Exited=true ExitAbnormal=true Status=done Failed=exit_unknown", ag, got)
+			if !got.Exited || got.ExitAbnormal || got.Status != herdr.StatusIdle {
+				t.Fatalf("%s unknown exit = %+v, want Exited=true ExitAbnormal=false Status=idle", ag, got)
 			}
 		})
 	}
@@ -360,17 +360,13 @@ func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
 		t.Fatalf("expected retained exited agent when tmux pane deleted, got %+v", resGone.summary.Workspaces)
 	}
 	ag := resGone.summary.Workspaces[0].Agents[0]
-	if !ag.Exited || !ag.ExitAbnormal || ag.Status != herdr.StatusDone || ag.Failed != "exit_unknown" || ag.Agent != "codex" || ag.Title != "Codex Task" {
-		t.Fatalf("retained tmux exited agent = %+v, want Exited=true ExitAbnormal=true Status=done Failed=exit_unknown", ag)
-	}
-	// Mark seen -> moves to idle and expires after 24h seen TTL.
-	if _, ok := tr.markSeenInst("%5", ag.InstanceID); !ok {
-		t.Fatalf("markSeenInst(%q) failed", ag.InstanceID)
+	if !ag.Exited || ag.ExitAbnormal || ag.Status != herdr.StatusIdle || ag.Agent != "codex" || ag.Title != "Codex Task" {
+		t.Fatalf("retained tmux exited agent = %+v", ag)
 	}
 	now = now.Add(exitedAgentSeenTTL + time.Second)
 	resPruned := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", nil, nil, nil, now.UnixMilli(), now, nil)
 	if len(resPruned.summary.Workspaces) != 0 {
-		t.Fatalf("expected seen tmux exited agent pruned after 24h TTL, got %+v", resPruned.summary.Workspaces)
+		t.Fatalf("expected normal tmux exited agent pruned after 24h TTL, got %+v", resPruned.summary.Workspaces)
 	}
 
 	code7 := 7
@@ -573,7 +569,7 @@ func TestRound4_2_HerdrPaneEventTolerantDecodeCleanup(t *testing.T) {
 				if pend == nil {
 					t.Fatalf("%s: expected recorded pending exit", tc.name)
 				}
-				abn, _, _ := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason)
+				abn, _, _ := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, false)
 				if abn != tc.wantAbnormal {
 					t.Fatalf("%s: abnormal=%v, want %v (pend=%+v)", tc.name, abn, tc.wantAbnormal, pend)
 				}

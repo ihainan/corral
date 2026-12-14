@@ -1122,6 +1122,60 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 		exitTok = newExitToken()
 	}
 
+	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true), emit the exact
+	// baseline launch script without any tmux version/option/hook probing
+	// (only retaining the outer `exec /bin/sh -c` improvement on inner).
+	if exitTok == "" {
+		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+sid=${made%% *}
+pane_info=${made#* }
+t="${sid}:"
+sh=$(basename "${SHELL:-/bin/sh}")
+dead() {
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  echo exited
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
+  tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
+  exit 3
+}`
+		if how.inSession && how.targetTmuxSession != "" {
+			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+wid=${made%% *}
+rest=${made#* }
+sid=${rest%% *}
+pane_info=${rest#* }
+t="$wid"
+sh=$(basename "${SHELL:-/bin/sh}")
+dead() {
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  echo exited
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
+  tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
+  exit 3
+}`
+		}
+		outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+			createSnippet + `
+# (Its login shell's profile read first, however long that takes (10 s
+# at most): the agent in its place, then a moment for it to fail at once
+# — review b2b-4.)
+i=0
+while [ $i -lt 20 ]; do
+  sleep 0.5; dead
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
+  i=$((i + 1))
+done
+sleep 1.5; dead
+tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
+# (The pane it was made with, as tmux said on making it: the one the agent
+# runs in, whichever is active there later. Not split by the shell: zsh
+# does not split words — review fork4b-4.)
+case $sid in '$'[0-9]*) echo "session $sid";; esac
+case $pane_info in %*' '*) echo "pane $pane_info";; esac
+echo started`
+		return "/bin/sh -c " + q(outer)
+	}
+
 	// Pre-flight check: inspect tmux version (>= 3.2 required for pane-level
 	// pane-died hooks) and user-configured remain-on-exit / pane-died hooks
 	// (global and target session for in-session launches). Whenever the user
@@ -1172,7 +1226,7 @@ if [ "$user_roe" = "0" ] && [ "$user_hook" = "0" ] && corral_tmux_ge32; then
   use_hook=1
 fi
 hook_sh="{ d=\"\${XDG_CACHE_HOME:-\$HOME/.cache}/corral/exits\"; mkdir -p \"\$d\" 2>/dev/null && chmod 700 \"\$d\" 2>/dev/null && printf \"v2 ` + exitTok + ` %s %s %s %s status=%s signal=%s ts=%s\n\" \"#{pid}\" \"#{start_time}\" \"#{pane_id}\" \"#{pane_pid}\" \"#{pane_dead_status}\" \"#{pane_dead_signal}\" \"\$(date +%s 2>/dev/null || echo 0)\" > \"\$d/.` + exitTok + `.tmp\" 2>/dev/null && mv -f \"\$d/.` + exitTok + `.tmp\" \"\$d/` + exitTok + `\" 2>/dev/null; } || true"
-hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{@corral_starting}' '' 'kill-pane'"`
+hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{!:#{@corral_starting}}' 'set-option -pu remain-on-exit' ; if-shell -F '#{&&:#{&&:#{pane_dead},#{!:#{@corral_starting}}},#{==:#{pane_pid},#{@corral_orig_pid}}}' 'kill-pane'"`
 	} else {
 		preflightSnippet += "\nuse_hook=0"
 	}
@@ -1185,7 +1239,7 @@ hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{@corral
 
 	createSnippet := `
 if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 elif [ "$user_roe" = "1" ]; then
   made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
 else
@@ -1205,7 +1259,7 @@ dead() {
 	if how.inSession && how.targetTmuxSession != "" {
 		createSnippet = `
 if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 elif [ "$user_roe" = "1" ]; then
   made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
 else
@@ -1242,6 +1296,7 @@ if [ "$use_hook" = "1" ]; then
     tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
     tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
     tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_orig_pid >/dev/null 2>&1 || true
     use_hook=0
   fi
 fi

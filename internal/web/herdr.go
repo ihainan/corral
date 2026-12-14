@@ -366,7 +366,7 @@ func paneSince(p herdr.Pane, times *agentTimes, old bool) int64 {
 //   - explicit crash/fatal reason -> abnormal ("crash")
 //   - missing code and signal -> abnormal ("exit_unknown")
 func classifyAgentExit(code *int, signal, reason string) (abnormal bool, failKind string) {
-	abn, fk, _ := classifyAgentExitDetailed(code, signal, reason)
+	abn, fk, _ := classifyAgentExitDetailed(code, signal, reason, false)
 	return abn, fk
 }
 
@@ -1010,7 +1010,8 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 	var toPersist *store.ExitedAgent
 	if stable != "" {
 		if act := t.active[stable]; act != nil {
-			abnormal, failKind, conf := classifyAgentExitDetailed(code, signal, reason)
+			wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
+			abnormal, failKind, conf := classifyAgentExitDetailed(code, signal, reason, wasActive)
 			if act.round > minRound {
 				minRound = act.round
 			}
@@ -1032,7 +1033,8 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 			// shell exit code (e.g. `exit 7`) belongs to the shell, NOT the agent.
 			delete(t.returnedToShell, stable)
 		} else if existing := t.findExitedForStableLocked(stable, "", ""); existing != nil {
-			abnormal, failKind, conf := classifyAgentExitDetailed(code, signal, reason)
+			wasActive := existing.abnormal && existing.confidence < exitConfExplicit
+			abnormal, failKind, conf := classifyAgentExitDetailed(code, signal, reason, wasActive)
 			ex, changed := t.mergeExitLocked(
 				existing.instanceID, stable, existing.procPID, existing.procStart, paneID, existing.terminalID,
 				existing.wsID, existing.wsLabel, existing.wsNum, nil,
@@ -1614,7 +1616,8 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 
 			if pend != nil && !a.Exited && (!hasSnapEvSeq || snapEvSeq < pend.seq) {
 				// Early exit event arrived for this pane before we had a snapshot of it.
-				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason)
+				wasActive := a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked
+				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, wasActive)
 				procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
 				instID := t.computeInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session)
 				ex, changed := t.mergeExitLocked(
@@ -1653,10 +1656,12 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				var instID string
 				var procPID, procStart int64
 				var minRound int64
+				wasActive := false
 				if act := t.active[stable]; act != nil {
 					instID = act.instanceID
 					procPID, procStart = act.procPID, act.procStart
 					minRound = paneMinRound(a.PaneID, act.round)
+					wasActive = act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
 					delete(t.active, stable)
 				} else if prevEx := t.findExitedForStableLocked(stable, a.Agent, a.Session); prevEx != nil {
 					// Reuse persisted exited instance ID across gateway restarts (N11).
@@ -1694,7 +1699,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 						effSeq = pend.seq
 					}
 				}
-				abnormal, failKind, conf := classifyAgentExitDetailed(effCode, effSignal, effReason)
+				abnormal, failKind, conf := classifyAgentExitDetailed(effCode, effSignal, effReason, wasActive)
 				ex, changed := t.mergeExitLocked(
 					instID, stable, procPID, procStart, a.PaneID, sanitizeTermID(a.TerminalID),
 					ws.ID, ws.Label, ws.Number, a,
@@ -1769,10 +1774,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				// A different agent/process took over the same terminal directly: finalize the previous one.
 				if act != nil {
 					wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
-					abnormal, failKind, conf := false, "", exitConfInferred
-					if wasActive {
-						abnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "")
-					}
+					abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
 					agCopy := act.lastAgent
 					ex, changed := t.mergeExitLocked(
 						act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
@@ -1831,10 +1833,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			t.returnedToShell[stable] = true
 		}
 		wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
-		abnormal, failKind, conf := false, "", exitConfInferred
-		if !retShell || wasActive {
-			abnormal, failKind, conf = classifyAgentExitDetailed(nil, "", "")
-		}
+		abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
 		agCopy := act.lastAgent
 		ex, changed := t.mergeExitLocked(
 			act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
@@ -3895,13 +3894,21 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
-		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, b.Round, b.Session, b.InstanceID)
+		reqInst := ""
+		if s.exitedAgentsEnabled() {
+			reqInst = b.InstanceID
+		}
+		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, b.Round, b.Session, reqInst)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
 		}
 		if marked {
-			s.onInstanceMarkedSeen(sess, pane, markedInstID, markedExited)
+			if s.exitedAgentsEnabled() {
+				s.onInstanceMarkedSeen(sess, pane, markedInstID, markedExited)
+			} else {
+				s.onPaneMarkedSeen(sess, pane)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 		return
@@ -3985,7 +3992,11 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
-		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, b.Session, b.InstanceID, b.Round)
+		reqInst := ""
+		if s.exitedAgentsEnabled() {
+			reqInst = b.InstanceID
+		}
+		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, b.Session, reqInst, b.Round)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
