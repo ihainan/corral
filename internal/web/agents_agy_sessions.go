@@ -83,7 +83,7 @@ try:
              AND COALESCE(nesting_depth, 0) = 0
              AND COALESCE(killed, 0) = 0
              AND (COALESCE(app_data_dir, '') = '' OR app_data_dir = 'antigravity-cli')
-           ORDER BY last_modified_time DESC LIMIT 200"""
+           ORDER BY last_modified_time DESC, conversation_id ASC LIMIT 200"""
     for cid, title, preview, mod, uris_raw in con.execute(q):
         try:
             uris = json.loads(uris_raw) if uris_raw else []

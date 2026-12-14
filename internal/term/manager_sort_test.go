@@ -95,3 +95,46 @@ func TestManagerTrimEndedDeterministicOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerRunningDeterministicOrder(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	m := &Manager{sessions: make(map[string]*Session)}
+	ids := []string{"run-h", "run-b", "run-f", "run-a", "run-e", "run-c", "run-g", "run-d"}
+	for _, id := range ids {
+		s := newSortTestSession(id, 42, now, StateRunning)
+		s.HostID = 7
+		m.sessions[id] = s
+	}
+	newest := newSortTestSession("run-newest", 42, now.Add(time.Second), StateRunning)
+	newest.HostID = 7
+	m.sessions[newest.ID] = newest
+
+	oldest := newSortTestSession("run-oldest", 42, now.Add(-time.Second), StateRunning)
+	oldest.HostID = 7
+	m.sessions[oldest.ID] = oldest
+
+	// Noise sessions on another host / ended state must be excluded.
+	otherHost := newSortTestSession("run-other-host", 42, now, StateRunning)
+	otherHost.HostID = 99
+	m.sessions[otherHost.ID] = otherHost
+
+	closed := newSortTestSession("run-closed", 42, now, StateClosed)
+	closed.HostID = 7
+	m.sessions[closed.ID] = closed
+
+	want := []string{
+		"run-newest",
+		"run-a", "run-b", "run-c", "run-d", "run-e", "run-f", "run-g", "run-h",
+		"run-oldest",
+	}
+	for round := 0; round < 50; round++ {
+		got := m.Running(42, 7)
+		gotIDs := make([]string, len(got))
+		for i, s := range got {
+			gotIDs[i] = s.ID
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("round %d: Running() order = %v, want %v", round, gotIDs, want)
+		}
+	}
+}

@@ -1390,16 +1390,25 @@ func (m *Manager) List(owner int64) []Info {
 	return out
 }
 
-// Running returns a user's live sessions to a host (used for side channels).
+// Running returns a user's live sessions to a host (used for side channels and
+// host open pickers) in the same deterministic order as List (CreatedAt desc,
+// then ID asc).
 func (m *Manager) Running(owner, hostID int64) []*Session {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	var out []*Session
 	for _, s := range m.sessions {
 		if s.OwnerID == owner && s.HostID == hostID && s.State() == StateRunning {
 			out = append(out, s)
 		}
 	}
+	m.mu.Unlock()
+	sort.SliceStable(out, func(i, j int) bool {
+		ci, cj := out[i].Created.Unix(), out[j].Created.Unix()
+		if ci != cj {
+			return ci > cj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

@@ -71,11 +71,17 @@ func parseBgSubScan(out string) map[string][]bgAgent {
 		}
 	}
 	for _, l := range got {
+		// Preserve the remote scan's sub-second mtime order for entries sharing
+		// the same whole-second meta timestamp so subsShown never drops a newer
+		// subagent in favor of an older one with a smaller ID.
 		slices.SortStableFunc(l, func(a, b bgAgent) int {
-			if a.Since != b.Since {
-				return int(min(max(b.Since-a.Since, -1), 1))
+			if a.Since == b.Since {
+				return 0
 			}
-			return strings.Compare(a.ID, b.ID)
+			if b.Since < a.Since {
+				return -1
+			}
+			return 1
 		})
 	}
 	return got

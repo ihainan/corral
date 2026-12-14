@@ -213,7 +213,7 @@ const { suggest } = await import(completeUrl)
   assert.match(agentsChatSrc, /\.sort\(\(a, b\) => a\[1\]\.seen - b\[1\]\.seen \|\| a\[0\]\.localeCompare\(b\[0\]\)\)/)
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-  assert.match(convoSrc, /\(b\.resets_at > now \? b\.used : 0\) - \(a\.resets_at > now \? a\.used : 0\) \|\| a\.resets_at - b\.resets_at/)
+  assert.match(convoSrc, /pickMostUsedQuotaWindow\(groups, pick, now\)/)
 }
 
 console.log('stable-sort: all tests passed')
