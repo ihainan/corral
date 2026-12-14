@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
 import { t } from '../i18n'
 import { CLOSE_MENUS, Dialog, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
+import { shouldCloseOnScroll } from './popoverScroll'
 import {
   computePopoverPosition,
   findFirstEnabledIndex,
@@ -566,7 +567,9 @@ function ListboxPopover({
       }
     }
     const onScroll = (e: Event) => {
-      if (outside(e.target)) onCloseRef.current(false)
+      if (shouldCloseOnScroll(e.target, triggerRef.current(), ref.current)) {
+        onCloseRef.current(false)
+      }
     }
     const onCloseAll = () => onCloseRef.current(false)
     document.addEventListener('pointerdown', onDown, true)

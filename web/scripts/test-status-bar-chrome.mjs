@@ -8,6 +8,7 @@ const readRel = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
 const rawPrefsSrc = readRel('../src/prefs.ts')
 const rawChatSendSrc = readRel('../src/terminal/chatSend.ts')
 const rawUiSrc = readRel('../src/components/ui.tsx')
+const rawPopoverScrollSrc = readRel('../src/components/popoverScroll.ts')
 const indexHtml = readRel('../index.html')
 const appCss = readRel('../src/styles/app.css')
 const terminalCss = readRel('../src/styles/terminal.css')
@@ -96,6 +97,8 @@ function transpileUi() {
     .replace(/^import \{ isPlainPrimaryClick \} from '\.\.\/linkPolicy'\r?\n/m, 'const isPlainPrimaryClick = () => true;\n')
     .replace(/^import \{ refreshChromeColor \} from '\.\.\/prefs'\r?\n/m, 'const { refreshChromeColor } = globalThis.__sbPrefs;\n')
     .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, 'const AppLink = () => null;\n')
+    // (The real dismissal rule, inlined: a data: module cannot import a sibling file.)
+    .replace(/^import \{ shouldCloseOnScroll \} from '\.\/popoverScroll'\r?\n/m, () => rawPopoverScrollSrc.replace(/^export /gm, '') + '\n')
   return ts.transpileModule(src, {
     compilerOptions: {
       module: ts.ModuleKind.ESNext,

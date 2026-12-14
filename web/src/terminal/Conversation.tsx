@@ -18,6 +18,7 @@ import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
+import { shouldCloseOnScroll } from '../components/popoverScroll'
 import { AppLink } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -9852,7 +9853,7 @@ const UPLOADED = /\/\.cache\/corral\/uploads\/[^/]+$/
 const baseOf = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 
 // Inline/standalone picture chip with desktop hover thumbnail popover.
-function PicChip({ path, said, inline, thumb, onOpen }: { path: string; said: string; inline?: boolean; thumb?: (p: string, signal: AbortSignal) => Promise<Blob>; onOpen: (p: string) => void }) {
+export function PicChip({ path, said, inline, thumb, onOpen }: { path: string; said: string; inline?: boolean; thumb?: (p: string, signal: AbortSignal) => Promise<Blob>; onOpen: (p: string) => void }) {
   const btnRef = useRef<HTMLButtonElement>(null)
   const [tipRect, setTipRect] = useState<{ top: number; bottom: number; left: number; right: number } | null>(null)
   const [blob, setBlob] = useState<Blob | null>(null)
@@ -9870,7 +9871,9 @@ function PicChip({ path, said, inline, thumb, onOpen }: { path: string; said: st
 
   useEffect(() => {
     if (!tipRect) return
-    const onScroll = () => clearTip()
+    const onScroll = (e: Event) => {
+      if (shouldCloseOnScroll(e.target, btnRef.current)) clearTip()
+    }
     window.addEventListener('scroll', onScroll, true)
     return () => window.removeEventListener('scroll', onScroll, true)
   }, [tipRect, clearTip])

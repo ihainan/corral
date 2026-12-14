@@ -252,6 +252,8 @@ const transformedUi = rawUiSrc
   .replace(/^import \{ isPlainPrimaryClick \} from '\.\.\/linkPolicy'\r?\n/m, 'const isPlainPrimaryClick = () => true;\n')
   .replace(/^import \{ refreshChromeColor \} from '\.\.\/prefs'\r?\n/m, 'const refreshChromeColor = () => {};\n')
   .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, "const AppLink = (props) => React.createElement('a', props, props.children);\n")
+  // (The real dismissal rule, inlined: a data: module cannot import a sibling file.)
+  .replace(/^import \{ shouldCloseOnScroll \} from '\.\/popoverScroll'\r?\n/m, () => readRel('../src/components/popoverScroll.ts').replace(/^export /gm, '') + '\n')
 
 const harness = createReactHarness()
 globalThis.__stReact = harness.React
