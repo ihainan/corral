@@ -1154,7 +1154,7 @@ func (s *Server) attemptHostReconnect(hr *hostReconnect, entries []*reconnectEnt
 		// Post-reattach hooks (mirroring restore.go).
 		switch e.sess.CurrentPersistence() {
 		case store.PersistHerdr:
-			go s.watchHerdr(e.sess, h)
+			s.startHerdrWatch(e.sess, h)
 		case store.PersistTmux:
 			s.bindTmuxSessionIDOnAttach(hr.ctx, e.sess)
 			s.readTmuxPrefixOnAttach(hr.ctx, e.sess)

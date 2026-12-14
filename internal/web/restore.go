@@ -488,7 +488,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistHerdr {
-		go s.watchHerdr(sess, h)
+		s.startHerdrWatch(sess, h)
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(parent, sess)

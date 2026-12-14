@@ -92,7 +92,7 @@ const herdrDefaultAgents = {
 }
 assert.deepEqual(endSessionConfirmInfo(herdrDefaultAgents, [herdrDefaultAgents]), {
   host: '101',
-  name: 'herdr',
+  name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,
   agents: 3,
@@ -109,7 +109,7 @@ const herdrEmpty = {
 assert.equal(knownRunningAgents(herdrEmpty), 0)
 assert.deepEqual(endSessionConfirmInfo(herdrEmpty, [herdrEmpty]), {
   host: '101',
-  name: 'herdr',
+  name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,
   agents: 0,
@@ -124,7 +124,7 @@ const herdrDefaultLost = {
 }
 assert.deepEqual(endSessionConfirmInfo(herdrDefaultLost, [herdrDefaultLost]), {
   host: '101',
-  name: 'herdr',
+  name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,
   agents: null,

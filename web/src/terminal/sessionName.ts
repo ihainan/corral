@@ -78,19 +78,15 @@ export function sessionGroupKey(
 }
 
 // Own name (without trailing mux type) for a running session entry in
-// HostChoices (OpenPicker). Default-session translation applies only to herdr;
-// tmux always preserves its real remote name (e.g. "default").
+// HostChoices (OpenPicker). Reuses sessionShortName so herdr default/numbered
+// sessions match Hosts and dropdowns while tmux keeps its real remote name.
 export function runningChoiceName(r: {
   kind: 'shell' | 'tmux' | 'herdr'
   name: string
   display_name?: string
 }): string {
   if (r.kind === 'shell') return r.display_name || t('picker.shell')
-  if (r.display_name) return r.display_name
-  if (r.kind === 'herdr') {
-    return !r.name || r.name === 'default' ? t('picker.herdrDefault') : r.name
-  }
-  return r.name
+  return sessionShortName({ persistence: r.kind, mux_session: r.name, display_name: r.display_name })
 }
 
 // Plain-text label for a running session entry in HostChoices (OpenPicker),
@@ -106,16 +102,27 @@ export function runningChoiceLabel(r: {
 }
 
 // Which session of its host a session is, as tabs and lists name it:
-// tmux's or herdr's own name; a plain shell is numbered among the host's
-// plain shells (of `all`) only when there are several.
+// reuses sessionShortName for herdr/tmux (so display_name, default/numbered
+// herdr labels, and verbatim tmux names are consistent everywhere); a plain
+// shell is numbered among the host's plain shells (of `all`) only when there
+// are several.
 export function sessionWhich(s: SessionInfo, all: SessionInfo[]): string {
+  if (s.persistence === 'herdr') return sessionShortName(s)
+  if (s.persistence === 'tmux') return sessionShortName(s) || 'tmux'
   if (s.display_name) return s.display_name
-  if (s.persistence === 'tmux') return s.mux_session || 'tmux'
-  if (s.persistence === 'herdr') return s.mux_session && s.mux_session !== 'default' ? 'herdr ' + s.mux_session : 'herdr'
   // (Numbered as they were opened, not by where their tabs are: a tab moved
   // keeps its name. Opened in one second, by their ids: in some order that stays.)
   const shells = all.filter((x) => x.host_id === s.host_id && x.persistence !== 'tmux' && x.persistence !== 'herdr').sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
   return shells.length > 1 ? t('tabs.shellN', { n: shells.indexOf(s) + 1 }) : t('tabs.shell')
+}
+
+// Pre-muxicon legacy session label ("herdr" / "herdr <name>") kept solely for
+// migrating previously persisted sidebar group fold IDs.
+export function legacySessionWhich(s: SessionInfo, all: SessionInfo[]): string {
+  if (s.display_name) return s.display_name
+  if (s.persistence === 'tmux') return s.mux_session || 'tmux'
+  if (s.persistence === 'herdr') return s.mux_session && s.mux_session !== 'default' ? 'herdr ' + s.mux_session : 'herdr'
+  return sessionWhich(s, all)
 }
 
 // One agent of one herdr or tmux session on a host, whichever of the gateway's

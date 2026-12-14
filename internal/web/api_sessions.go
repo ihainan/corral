@@ -663,7 +663,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistHerdr {
-		go s.watchHerdr(sess, h)
+		s.startHerdrWatch(sess, h)
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(ctx, sess)

@@ -179,6 +179,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Model            string `json:"model"`           // (optional startup --model value for new sessions)
 		Key              string `json:"key"`
 		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
+		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
 	}
 	err := readJSON(r, &b)
 	if err == nil && b.Kind == "pi" {
@@ -221,9 +222,11 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
 		return
 	}
-	// (A tmux session's: the agent in a tmux session of its own — see newAgent.)
+	// (A tmux session's: the agent in a tmux session of its own — or in a new
+	// window of this tmux session when in_session is set — see newAgent.)
 	var sess *term.Session
 	var socket string
+	var targetTmuxSession string
 	if ts, err := s.terms.Get(currentUser(r).ID, r.PathValue("id")); err == nil && ts.CurrentPersistence() == "tmux" {
 		if b.Placement == "split" {
 			writeError(w, http.StatusConflict, "unsupported", "split subagent is only supported in herdr sessions")
@@ -237,8 +240,18 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "not_running", "this session is not running")
 			return
 		}
+		if b.InSession {
+			targetTmuxSession = ts.CurrentTmuxSessionID()
+			if targetTmuxSession == "" {
+				targetTmuxSession = ts.CurrentTmuxSession()
+			}
+			if targetTmuxSession == "" || (!tmuxSessionIDRE.MatchString(targetTmuxSession) && !validTmuxSessionName(targetTmuxSession)) {
+				writeError(w, http.StatusConflict, "not_running", "this session is not running")
+				return
+			}
+		}
 		sess = ts
-	} else if sess, socket = s.herdrSession(w, r); sess == nil {
+	} else if sess, socket = s.herdrSessionWait(w, r, 15*time.Second); sess == nil {
 		return
 	}
 	u := currentUser(r)
@@ -315,7 +328,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -359,6 +372,8 @@ type agentStart struct {
 	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
 	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
 	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
+	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
+	targetTmuxSession    string // validated tmux session ID or name when inSession is true
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart, run *newAgentRun) {
@@ -464,10 +479,17 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 		}
 	}
-	// From a tmux session (no herdr): the agent in a tmux session of its own,
+	// From a tmux session (no herdr): the agent in a tmux session of its own
+	// (or in a new window of this tmux session when how.inSession is set),
 	// named after it, in the folder; the page opens a terminal on it.
 	if socket == "" {
 		name := agentName(label, kind)
+		sessionName := name
+		if how.inSession {
+			if cur := sess.CurrentTmuxSession(); cur != "" {
+				sessionName = cur
+			}
+		}
 		// (A Codex's or Claude Code's conversation taken up or copied: in the
 		// config home its log is in.)
 		home := ""
@@ -485,7 +507,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
 				OwnerID:     sess.OwnerID,
 				HostID:      sess.HostID,
-				TmuxSession: name,
+				TmuxSession: sessionName,
 				TmuxSocket:  tmuxSock,
 			}); terr == nil {
 				how.permHookLaunch = tok
@@ -531,10 +553,18 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 			return
 		}
-		out2 := map[string]any{"tmux": name, "tmux_socket": tmuxSock}
+		out2 := map[string]any{"tmux": sessionName, "tmux_socket": tmuxSock}
+		if how.inSession {
+			out2["in_session"] = true
+		}
 		tmuxSID := tmuxMadeSessionID(string(out))
 		if tmuxSID != "" {
 			out2["tmux_session_id"] = tmuxSID
+		}
+		if how.inSession {
+			if tp, ok := tmuxMadePane(sess, string(out)); ok && tp.pane != "" {
+				out2["pane"] = tp.pane
+			}
 		}
 		if how.permHookLaunch != "" {
 			var tmuxPaneID string
@@ -554,11 +584,14 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
-			sent := ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", name, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
+			sent := ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
 			out2["prompt_sent"] = sent
 			if !sent {
 				out2["prompt"] = how.prompt
 			}
+		}
+		if how.inSession {
+			s.tmuxWatch.nudge(sess.ID)
 		}
 		writeJSON(w, http.StatusOK, out2)
 		return
@@ -1043,8 +1076,7 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 	sock = sanitizeTmuxSocketArg(sock)
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
-	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
-		`made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+	createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
 pane_info=${made#* }
 t="${sid}:"
@@ -1055,7 +1087,25 @@ dead() {
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
   exit 3
-}
+}`
+	if how.inSession && how.targetTmuxSession != "" {
+		createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+wid=${made%% *}
+rest=${made#* }
+sid=${rest%% *}
+pane_info=${rest#* }
+t="$wid"
+sh=$(basename "${SHELL:-/bin/sh}")
+dead() {
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  echo exited
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
+  tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
+  exit 3
+}`
+	}
+	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+		createSnippet + `
 # (Its login shell's profile read first, however long that takes (10 s
 # at most): the agent in its place, then a moment for it to fail at once
 # — review b2b-4.)

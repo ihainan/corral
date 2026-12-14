@@ -48,7 +48,7 @@ import { noteSessions, noteVisibleHosts, sessionAgents, waitingAgents } from '..
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
-import { MuxBadge, MuxIcon } from '../terminal/muxIcons'
+import { MuxBadge } from '../terminal/muxIcons'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { local } from '../storage'
 import { setPrefs, usePrefs, usePrefsConfirmed } from '../prefs'
@@ -1111,21 +1111,13 @@ function SessionRow(props: {
           }}
         />
         <span className="hosts-row-icon" aria-hidden="true">
-          {model.iconKind === 'agent' ? (
-            <Bot size={19} strokeWidth={1.75} />
-          ) : mux ? (
-            <MuxIcon kind={mux} size={18} />
-          ) : (
-            <SquareTerminal size={19} strokeWidth={1.75} />
-          )}
+          {/* (The session type is said once, by the badge after the title.) */}
+          {model.iconKind === 'agent' ? <Bot size={19} strokeWidth={1.75} /> : <SquareTerminal size={19} strokeWidth={1.75} />}
         </span>
         <span className="hosts-row-body">
           <span className="hosts-row-title-wrap">
-            {mux === 'herdr' && !s.display_name && model.iconKind === 'agent' && (
-              <MuxIcon kind="herdr" size={14} className="hosts-row-mux-ic" />
-            )}
             <span className="hosts-row-title mux-name">{model.title}</span>
-            {mux && (s.display_name || mux === 'tmux') && <MuxBadge kind={mux} size={12} />}
+            {mux && <MuxBadge kind={mux} size={12} />}
           </span>
           <span className="hosts-row-sub mux-name" id={'sd-' + s.id}>
             {model.subtitle}

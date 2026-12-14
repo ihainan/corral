@@ -30,6 +30,8 @@ export interface ListboxOption<T extends string = string> {
   renderTrigger?: ReactNode
   disabled?: boolean
   title?: string
+  /** Optional top divider separating this option from the options above it. */
+  separator?: boolean
 }
 
 export interface ListboxSelectProps<T extends string = string> {
@@ -366,7 +368,8 @@ export function ListboxSelect<T extends string = string>({
             (inSheet ? ' is-sheet' : '') +
             (isActive ? ' is-active' : '') +
             (isSelected ? ' is-selected' : '') +
-            (opt.disabled ? ' is-disabled' : '')
+            (opt.disabled ? ' is-disabled' : '') +
+            (opt.separator && idx > 0 ? ' has-sep' : '')
           }
           onMouseDown={(e) => e.preventDefault()}
           onMouseEnter={() => !opt.disabled && setActiveValue(opt.value)}

@@ -837,8 +837,10 @@ func (h *herdrSockets) decorateExits(sessionID string, sum *herdrSummary) {
 }
 
 type herdrWatchHandle struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel      context.CancelFunc
+	ready       chan struct{}
+	readyClosed bool
+	done        chan struct{}
 }
 
 type watchedServer struct {
@@ -1279,6 +1281,10 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.lastAgents, id)
 	} else {
 		h.path[id] = path
+		if wh := h.watches[id]; wh != nil && !wh.readyClosed {
+			wh.readyClosed = true
+			close(wh.ready)
+		}
 	}
 }
 
@@ -1370,7 +1376,7 @@ func (h *herdrSockets) get(id string) string {
 }
 
 func (h *herdrSockets) registerWatch(id string, cancel context.CancelFunc) *herdrWatchHandle {
-	wh := &herdrWatchHandle{cancel: cancel, done: make(chan struct{})}
+	wh := &herdrWatchHandle{cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
 	h.mu.Lock()
 	if h.watches == nil {
 		h.watches = map[string]*herdrWatchHandle{}
@@ -1382,6 +1388,12 @@ func (h *herdrSockets) registerWatch(id string, cancel context.CancelFunc) *herd
 		prev.cancel()
 	}
 	return wh
+}
+
+func (h *herdrSockets) watchHandle(id string) *herdrWatchHandle {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.watches[id]
 }
 
 func (h *herdrSockets) clearWatch(id string, wh *herdrWatchHandle) {
@@ -1411,6 +1423,10 @@ func (h *herdrSockets) setIfWatching(id string, wh *herdrWatchHandle, path strin
 		return false
 	}
 	h.path[id] = path
+	if path != "" && !wh.readyClosed {
+		wh.readyClosed = true
+		close(wh.ready)
+	}
 	return true
 }
 
@@ -1429,12 +1445,20 @@ func (s *Server) stopHerdrWatch(sess *term.Session) {
 	s.endSessionAlerts(sess)
 }
 
-// watchHerdr runs for the life of a herdr-attached session (or until cancelled
-// by a late fallback to a plain shell).
-func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
+// startHerdrWatch registers the watch handle synchronously before spawning
+// watchHerdrWithHandle so an immediate follow-up request (e.g. POST
+// /api/sessions/{id}/agents right after POST /api/sessions) can wait for the
+// socket without racing goroutine scheduling.
+func (s *Server) startHerdrWatch(sess *term.Session, h *store.Host) {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	wh := s.herdrSocks.registerWatch(sess.ID, cancel)
+	go s.watchHerdrWithHandle(ctx, cancel, wh, sess, h)
+}
+
+// watchHerdrWithHandle runs for the life of a herdr-attached session (or until
+// cancelled by a late fallback to a plain shell).
+func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.CancelFunc, wh *herdrWatchHandle, sess *term.Session, h *store.Host) {
+	defer cancel()
 	defer s.herdrSocks.clearWatch(sess.ID, wh)
 	go func() {
 		select {
@@ -2128,21 +2152,44 @@ func (s *Server) herdrConn(w http.ResponseWriter, r *http.Request, ctx context.C
 	return herdrDial(w, ctx, sess, socket), sess
 }
 
-// herdrSession is one of the user's running sessions with herdr, and its
-// socket; or nil, with the error written.
-func (s *Server) herdrSession(w http.ResponseWriter, r *http.Request) (*term.Session, string) {
+// herdrSessionWait behaves like herdrSession, except when a newly opened herdr
+// session is still discovering its socket via watchHerdr it waits up to wait
+// for discovery (or watch/session termination) before returning herdr_unavailable.
+func (s *Server) herdrSessionWait(w http.ResponseWriter, r *http.Request, wait time.Duration) (*term.Session, string) {
 	u := currentUser(r)
 	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, ""
 	}
-	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" || sess.State() != term.StateRunning {
-		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
-		return nil, ""
+	if socket := s.herdrSocks.get(sess.ID); socket != "" && sess.State() == term.StateRunning {
+		return sess, socket
 	}
-	return sess, socket
+	if wait > 0 && sess.CurrentPersistence() == store.PersistHerdr && sess.State() == term.StateRunning {
+		if wh := s.herdrSocks.watchHandle(sess.ID); wh != nil {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-wh.ready:
+			case <-wh.done:
+			case <-sess.Finished():
+			case <-r.Context().Done():
+				return nil, ""
+			case <-timer.C:
+			}
+		}
+		if socket := s.herdrSocks.get(sess.ID); socket != "" && sess.State() == term.StateRunning {
+			return sess, socket
+		}
+	}
+	writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
+	return nil, ""
+}
+
+// herdrSession is one of the user's running sessions with herdr, and its
+// socket; or nil, with the error written.
+func (s *Server) herdrSession(w http.ResponseWriter, r *http.Request) (*term.Session, string) {
+	return s.herdrSessionWait(w, r, 0)
 }
 
 // herdrDial connects to a session's herdr, or writes the error and returns nil.

@@ -371,7 +371,7 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 .wb-status-left > .wb-status-item.wb-status-session { flex: 0 1 auto; min-width: 0; max-width: min(320px, 38vw); }
 .wb-status-session-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .wb-status-session-kind {
-  flex: none; display: inline-flex; align-items: center;
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
   padding: 0 6px; border-radius: 999px;
   background: color-mix(in srgb, var(--wb-fg-3, var(--fg-3)) 14%, transparent);
   color: var(--wb-fg-2, var(--fg-2));
@@ -1062,7 +1062,7 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .session-opt-sep { color: var(--fg-3); }
 .session-opt-name { color: var(--fg); }
 .session-opt-kind {
-  flex: none; display: inline-flex; align-items: center;
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
   padding: 0 6px; border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 6%, transparent);
   color: var(--fg-3);
@@ -1110,6 +1110,11 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .listbox-select-opt.is-selected { background: var(--accent-soft); }
 .listbox-select-opt.is-selected.is-active { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
 .listbox-select-opt.is-disabled { opacity: 0.5; cursor: not-allowed; }
+.listbox-select-opt.has-sep { position: relative; margin-top: 6px; }
+.listbox-select-opt.has-sep::before {
+  content: ''; position: absolute; top: -4px; left: 8px; right: 8px;
+  height: 1px; background: var(--line); pointer-events: none;
+}
 .listbox-select-opt-body { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; overflow: hidden; }
 .listbox-select-opt-check {
   flex: none; width: 16px; display: inline-flex; align-items: center; justify-content: center;
@@ -5037,7 +5042,6 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   gap: 6px;
   min-width: 0;
 }
-.hosts-row-mux-ic { flex: none; color: var(--fg-3); }
 .hosts-row-title {
   min-width: 0;
   flex: 0 1 auto;
