@@ -249,7 +249,7 @@ func TestCodexNarrowRealFixturesAndWidthMatrix(t *testing.T) {
 			screen: buildCodexApprovalScreenAtWidth(22, origHeader, origEnv, "当前沙箱为可写，是否允许在工作区外执行指定的 touch 命令？", origCmd, origOpts),
 		},
 		{
-			name:   "different_option_text",
+			name: "different_option_text",
 			screen: buildCodexApprovalScreenAtWidth(22, origHeader, origEnv, origReason, origCmd, []string{
 				"Yes, always proceed (y)",
 				origOpts[1],
@@ -257,7 +257,7 @@ func TestCodexNarrowRealFixturesAndWidthMatrix(t *testing.T) {
 			}),
 		},
 		{
-			name:   "different_option_count",
+			name: "different_option_count",
 			screen: buildCodexApprovalScreenAtWidth(22, origHeader, origEnv, origReason, origCmd, []string{
 				origOpts[0],
 				origOpts[2],
