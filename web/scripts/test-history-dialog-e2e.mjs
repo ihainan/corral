@@ -602,7 +602,21 @@ function createMockServer() {
             first: { role: 'user', text: item.first || item.title },
             tail: [
               { role: 'user', text: '把桌面端双栏和移动端底部面板的样式都走现有主题变量。' },
-              { role: 'assistant', text: '已完成桌面 940 双栏与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量。' },
+              {
+                role: 'assistant',
+                text: [
+                  '已完成 **桌面 940 双栏** 与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量：',
+                  '',
+                  '- 浅色与深色主题共享 `term-vars` 变量',
+                  '- 超长标记测试：`' + 'very_long_identifier_segment_'.repeat(6) + 'end`',
+                  '',
+                  '```bash',
+                  'sqlite3 /home/dev/projects/corral/state_5.sqlite "PRAGMA table_info(threads);" --header --column --verbose-diagnostics-flag-for-wide-code-block-overflow-check-1234567890-abcdef',
+                  '```',
+                  '',
+                  '参考 [设计文档](https://docs.example/history) 与 ![预览截图](https://img.example/remote-should-not-load.png) [坏链接](javascript:alert(1))',
+                ].join('\n'),
+              },
               { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
             ],
             hit_context: hitLoc
@@ -610,7 +624,13 @@ function createMockServer() {
                   { role: 'user', text: '旧版 Codex 的 SQLite 表里可能没有 thread_source 字段怎么办？' },
                   {
                     role: 'assistant',
-                    text: '在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句。',
+                    text: [
+                      '在旧版数据库里没有 **thread_source** 列，必须先执行检查再拼接 `SELECT` 语句：',
+                      '',
+                      '```sql',
+                      'PRAGMA table_info(threads); -- verify thread_source column before selecting',
+                      '```',
+                    ].join('\n'),
                     is_hit: true,
                   },
                   { role: 'user', text: '很好，顺便把单元测试里旧 schema 的用例也补上。' },
@@ -872,6 +892,7 @@ try {
       const body = dlg.querySelector('.hist-body');
       const bar = dlg.querySelector('.hist-bar');
       const foot = dlg.querySelector('.hist-foot');
+      const pv = dlg.querySelector('.hist-pv');
       const overflowX = [];
       if (dlg.scrollWidth > dlg.clientWidth + 1) overflowX.push('dialog:' + dlg.scrollWidth + '>' + dlg.clientWidth);
       if (dlgRect.left < -1 || dlgRect.right > window.innerWidth + 1) {
@@ -880,6 +901,9 @@ try {
       if (body && body.scrollWidth > body.clientWidth + 1) overflowX.push('hist-body:' + body.scrollWidth + '>' + body.clientWidth);
       if (bar && bar.scrollWidth > bar.clientWidth + 1) overflowX.push('hist-bar:' + bar.scrollWidth + '>' + bar.clientWidth);
       if (foot && foot.scrollWidth > foot.clientWidth + 1) overflowX.push('hist-foot:' + foot.scrollWidth + '>' + foot.clientWidth);
+      if (pv && pv.getClientRects().length > 0 && pv.scrollWidth > pv.clientWidth + 1) {
+        overflowX.push('hist-pv:' + pv.scrollWidth + '>' + pv.clientWidth);
+      }
 
       // Equal control height in filter bar on desktop (> 900)
       let barHeightDiff = 0;
@@ -954,7 +978,36 @@ try {
   // 1. Desktop functional & keyboard walkthrough (1440x900, zh-CN, light)
   // =========================================================================
   await openHistory({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, warningsMode: 'none' })
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a .md-code pre'))`, 'assistant markdown rendered in preview')
   await checkGeometry('1440-zh-light-list', { width: 1440, mobile: false, inPreview: true })
+  const pvMdCheck = await evalJson(`(() => {
+    const a = document.querySelector('.hist-pv-a');
+    if (!a) return { ok: false, reason: 'missing .hist-pv-a' };
+    const text = a.textContent || '';
+    const pre = a.querySelector('.md-code pre');
+    return {
+      ok: true,
+      hasStrong: Boolean(a.querySelector('strong')),
+      hasList: Boolean(a.querySelector('ul li')),
+      hasCodePre: Boolean(pre),
+      codeScrollable: Boolean(pre && pre.scrollWidth > pre.clientWidth),
+      rawStars: text.includes('**桌面'),
+      rawFence: text.includes('\`\`\`bash'),
+      imgCount: a.querySelectorAll('img').length,
+      badLinks: [...a.querySelectorAll('a')].filter((el) => (el.getAttribute('href') || '').startsWith('javascript:')).length,
+      safeLinkCount: [...a.querySelectorAll('a')].filter((el) => (el.getAttribute('href') || '').startsWith('https://')).length,
+    };
+  })()`)
+  assert.equal(pvMdCheck.ok, true)
+  assert.equal(pvMdCheck.hasStrong, true, 'preview assistant message must render bold as <strong>')
+  assert.equal(pvMdCheck.hasList, true, 'preview assistant message must render lists as <ul><li>')
+  assert.equal(pvMdCheck.hasCodePre, true, 'preview assistant message must render fenced code blocks')
+  assert.equal(pvMdCheck.codeScrollable, true, 'wide code block must scroll horizontally inside <pre> instead of expanding container')
+  assert.equal(pvMdCheck.rawStars, false, 'preview must not show raw ** Markdown markers')
+  assert.equal(pvMdCheck.rawFence, false, 'preview must not show raw ```bash fences')
+  assert.equal(pvMdCheck.imgCount, 0, 'preview must never render <img> tags (no remote image auto-load)')
+  assert.equal(pvMdCheck.badLinks, 0, 'preview must reject javascript: links')
+  assert.ok(pvMdCheck.safeLinkCount >= 2, 'preview must render safe https links and image-as-link')
   await shot('1440-zh-light-list')
 
   // Verify tab names, 5 agents (no pi), worktree formatting, running vs maybe-running pills
@@ -1075,7 +1128,7 @@ try {
   // Rapid double Enter inside search input -> runs body search, ZERO agent launches (#9)
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'body hits rendered with highlights')
+  await waitFor(`Boolean(document.querySelector('.hist-day-body')) && document.querySelectorAll('.hist-row .hist-row-t2 .hist-mark').length >= 1`, 'body hits rendered with highlights')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'double Enter in search box must NEVER launch agent (#9)')
 
   // Verify E19 at 1440px: body hit <mark class="hist-mark"> inside .hist-row-t2 is completely visible (not clipped)
@@ -1137,7 +1190,7 @@ try {
   // Restore PRAGMA query for subsequent body hit assertions
   await setInputValue('.hist-search input', 'PRAGMA')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'PRAGMA body hits restored')
+  await waitFor(`Boolean(document.querySelector('.hist-day-body')) && document.querySelectorAll('.hist-row .hist-row-t2 .hist-mark').length >= 1`, 'PRAGMA body hits restored')
 
   // Verify search progress footer says "已查 … 还有更早的" + "继续查找"
   const searchState = await evalJson(`({
@@ -1147,12 +1200,13 @@ try {
   assert.ok(searchState.progress.includes('已查') && searchState.progress.includes('还有更早'), `progress text: ${searchState.progress}`)
   assert.equal(searchState.hasContBtn, true, 'Continue searching button present')
 
-  // Click the body hit row -> preview displays hit_context
+  // Click the body hit row -> preview displays hit_context with Markdown + code-block search highlights
   await evalJson(`(() => {
     const bodyRows = [...document.querySelectorAll('.hist-row')];
     bodyRows[bodyRows.length - 1].click();
   })()`)
-  await waitFor(`Boolean(document.querySelector('.hist-pv-hit-box .is-hit'))`, 'preview renders hit_context')
+  await waitFor(`Boolean(document.querySelector('.hist-pv-hit-box .is-hit .md-code pre .hist-mark'))`, 'preview renders hit_context with highlighted code block')
+  await checkGeometry('1440-zh-light-search-preview', { width: 1440, mobile: false, inPreview: true })
   await shot('1440-zh-light-search')
 
   // Check highlight contrast in light theme

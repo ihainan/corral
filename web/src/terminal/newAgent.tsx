@@ -7,7 +7,9 @@ import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../com
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
+import { isDark } from '../prefs'
 import { AgentGlyph, ModelGlyph } from './agentIcons'
+import { SafeMarkdown } from './markdown'
 import { paneName } from './agents'
 import { MuxBadge, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel } from './sessionName'
@@ -3786,6 +3788,28 @@ export function NewAgentDialog({
     const pvMeta = [t(`newAgent.kind.${picked.kind}`), pvTime, pvTurns].filter(Boolean).join(' · ')
     const hitCtx = pv?.hit_context ?? []
     const tailMsgs = pv?.tail ?? []
+    const pvThemeCls = isDark() ? 'dark' : 'light'
+    const pvHighlight = isSearchMode ? (text: string) => renderHighlighted(text, searchQ) : undefined
+    const renderPreviewMsg = (m: { role: 'user' | 'assistant'; text: string; is_hit?: boolean }, key: string) => {
+      const hitCls = m.is_hit ? ' is-hit' : ''
+      if (m.role === 'assistant') {
+        return (
+          <div key={key} className={`hist-pv-a convo-md term-vars ${pvThemeCls}${hitCls}`}>
+            <SafeMarkdown
+              text={m.text}
+              highlight={pvHighlight}
+              onCopyCode={(c) => void copyText(c)}
+              copyLabel={t('common.copy')}
+            />
+          </div>
+        )
+      }
+      return (
+        <div key={key} className={`hist-pv-u${hitCls}`}>
+          {pvHighlight ? pvHighlight(m.text) : m.text}
+        </div>
+      )
+    }
 
     return (
       <div className="hist-pv">
@@ -3867,14 +3891,7 @@ export function NewAgentDialog({
           {hitCtx.length > 0 && (
             <div className="hist-pv-hit-box">
               <div className="hist-pv-lb">{t('newAgent.history.hitSection')}</div>
-              {hitCtx.map((m, i) => (
-                <div
-                  key={`hit-${i}`}
-                  className={(m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a') + (m.is_hit ? ' is-hit' : '')}
-                >
-                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
-                </div>
-              ))}
+              {hitCtx.map((m, i) => renderPreviewMsg(m, `hit-${i}`))}
             </div>
           )}
 
@@ -3903,9 +3920,7 @@ export function NewAgentDialog({
               {pv.first && (
                 <>
                   <div className="hist-pv-lb">{t('newAgent.history.opening')}</div>
-                  <div className="hist-pv-u">
-                    {isSearchMode ? renderHighlighted(pv.first.text, searchQ) : pv.first.text}
-                  </div>
+                  {renderPreviewMsg(pv.first, 'first')}
                 </>
               )}
               {pv.omitted_turns && pv.omitted_turns > 0 ? (
@@ -3913,11 +3928,7 @@ export function NewAgentDialog({
               ) : pv.has_gap ? (
                 <div className="hist-pv-gap">{t('newAgent.history.omittedSome')}</div>
               ) : null}
-              {tailMsgs.map((m, i) => (
-                <div key={`tail-${i}`} className={m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a'}>
-                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
-                </div>
-              ))}
+              {tailMsgs.map((m, i) => renderPreviewMsg(m, `tail-${i}`))}
               {pv.tail_only_tools && tailMsgs.length === 0 ? (
                 <p className="hint">{t('newAgent.history.tailOnlyTools')}</p>
               ) : !pv.first && tailMsgs.length === 0 && hitCtx.length === 0 ? (

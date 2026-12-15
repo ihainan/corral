@@ -5446,6 +5446,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 
 /* Right preview pane */
 .hist-pvw {
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -5454,7 +5455,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .hist-pv {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 16px 20px;
@@ -5553,6 +5556,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
   font-size: var(--fs-sub);
   line-height: var(--lh-sub);
 }
@@ -5560,6 +5564,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
   border-radius: var(--r);
@@ -5583,7 +5589,36 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   overflow-wrap: anywhere;
 }
 .hist-pv-a {
+  min-width: 0;
+  max-width: 100%;
   color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.hist-pv-a p,
+.hist-pv-a ul,
+.hist-pv-a ol,
+.hist-pv-a .md-code,
+.hist-pv-a .md-table,
+.hist-pv-a blockquote {
+  margin: 0 0 8px;
+}
+.hist-pv-a h3,
+.hist-pv-a h4,
+.hist-pv-a h5,
+.hist-pv-a h6 {
+  margin: 12px 0 6px;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+}
+.hist-pv-a .md-code,
+.hist-pv-a .md-table {
+  max-width: 100%;
+  min-width: 0;
+}
+.hist-pv-a .md-code pre code {
+  white-space: pre;
+}
+.hist-pv-a .md-fallback {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

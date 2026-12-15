@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Code } from './Code'
 import { t } from '../i18n'
 import { Check } from 'lucide-react'
@@ -13,21 +13,106 @@ import { classifyLink } from '../linkPolicy'
 // inside a paragraph is kept as a line break, as the agent shows it in the
 // terminal (joining lines with spaces would also space Chinese apart).
 
+// Optional search-term highlighter threaded into Markdown text, inline code,
+// file links, and fenced code blocks (when a match occurs).
+export const HighlightOf = createContext<((text: string) => ReactNode) | undefined>(undefined)
+
 // soft: a paragraph's lines are one line, as Markdown files mean them (a file
 // looked at); else each line break is kept, as an agent's words mean theirs.
-export function Markdown({ text, onCopyCode, copyLabel = 'Copy', soft = false }: { text: string; onCopyCode?: (code: string) => void; copyLabel?: string; soft?: boolean }) {
+export function Markdown({
+  text,
+  onCopyCode,
+  copyLabel = 'Copy',
+  soft = false,
+  highlight,
+}: {
+  text: string
+  onCopyCode?: (code: string) => void
+  copyLabel?: string
+  soft?: boolean
+  highlight?: (text: string) => ReactNode
+}) {
   const copy = onCopyCode ? { fn: onCopyCode, label: copyLabel } : undefined
-  return <>{blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft)}</>
+  try {
+    const content = <>{blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight)}</>
+    return highlight ? <HighlightOf.Provider value={highlight}>{content}</HighlightOf.Provider> : content
+  } catch {
+    return <div className="md-fallback">{highlight ? highlight(text) : text}</div>
+  }
+}
+
+export interface SafeMarkdownProps {
+  text: string
+  onCopyCode?: (code: string) => void
+  copyLabel?: string
+  soft?: boolean
+  highlight?: (text: string) => ReactNode
+  renderImpl?: (props: {
+    text: string
+    onCopyCode?: (code: string) => void
+    copyLabel?: string
+    soft?: boolean
+    highlight?: (text: string) => ReactNode
+  }) => ReactNode
+}
+
+// Error-boundary wrapper around Markdown so a renderer failure degrades to
+// plain text instead of breaking the surrounding preview or dialog.
+export class SafeMarkdown extends ReactBase.Component<SafeMarkdownProps, { failedText: string | null }> {
+  state: { failedText: string | null } = { failedText: null }
+
+  static getDerivedStateFromError(): { failedText: string | null } {
+    return { failedText: '__err__' }
+  }
+
+  static getDerivedStateFromProps(
+    nextProps: SafeMarkdownProps,
+    prevState: { failedText: string | null },
+  ): { failedText: string | null } | null {
+    if (prevState.failedText !== null && prevState.failedText !== '__err__' && prevState.failedText !== nextProps.text) {
+      return { failedText: null }
+    }
+    return null
+  }
+
+  componentDidCatch() {
+    this.setState({ failedText: this.props.text })
+  }
+
+  render() {
+    const { text, onCopyCode, copyLabel, soft, highlight, renderImpl } = this.props
+    if (this.state.failedText !== null) {
+      return <div className="md-fallback">{highlight ? highlight(text) : text}</div>
+    }
+    try {
+      if (renderImpl) {
+        return renderImpl({ text, onCopyCode, copyLabel, soft, highlight })
+      }
+      return <Markdown text={text} onCopyCode={onCopyCode} copyLabel={copyLabel} soft={soft} highlight={highlight} />
+    } catch {
+      return <div className="md-fallback">{highlight ? highlight(text) : text}</div>
+    }
+  }
 }
 
 type Copy = { fn: (code: string) => void; label: string } | undefined
+type HighlightFn = ((text: string) => ReactNode) | undefined
 
 // What an inline code span is drawn as, where its page has more to say of
 // some (the conversation: a file's path, to be acted on); null: as code.
 export const CodeSpanOf = createContext<((text: string) => ReactNode | null) | undefined>(undefined)
 function InlineCode({ text }: { text: string }) {
   const draw = useContext(CodeSpanOf)
-  return draw?.(text) ?? <code>{breakable(text)}</code>
+  const hl = useContext(HighlightOf)
+  if (draw) {
+    const custom = draw(text)
+    if (custom != null) return custom
+  }
+  if (hl) {
+    const marked = hl(text)
+    if (marked !== text) return <code>{marked}</code>
+  }
+  return <code>{breakable(text)}</code>
 }
 // A long name in code (a test's, a path): may wrap after its _ / . - :, as a
 // reader would break it, before it is cut anywhere (see terminal.css).
@@ -49,9 +134,10 @@ export function breakable(text: string): ReactNode {
 export const FileLinkOf = createContext<((label: string, target: string) => ReactNode | null) | undefined>(undefined)
 function FileLink({ label, target, rel = false }: { label: string; target: string; rel?: boolean }) {
   const draw = useContext(FileLinkOf)
+  const hl = useContext(HighlightOf)
   const words = label.replace(/^`(.*)`$/, '$1') // ("[`a.go`](…)": the words, not their quotes)
   // (A relative one the page cannot act on — none of a file, or no session: its words, as written.)
-  return draw?.(words, target) ?? (rel ? <>{inline(label)}</> : <code title={target}>{words}</code>)
+  return draw?.(words, target) ?? (rel ? <>{inline(label, hl)}</> : <code title={target}>{hl ? hl(words) : words}</code>)
 }
 function decodeFileTarget(target: string): string {
   try {
@@ -101,12 +187,12 @@ function headingText(s: string): string {
   return s.slice(0, end)
 }
 
-function blocks(lines: string[], copy: Copy, depth: number, soft = false): ReactNode[] {
+function blocks(lines: string[], copy: Copy, depth: number, soft = false, hl?: HighlightFn): ReactNode[] {
   const out: ReactNode[] = []
   let i = 0
   let para: string[] = []
   const flush = () => {
-    if (para.length) out.push(<p key={out.length}>{inlineLines(para, soft)}</p>)
+    if (para.length) out.push(<p key={out.length}>{inlineLines(para, soft, hl)}</p>)
     para = []
   }
   while (i < lines.length) {
@@ -148,7 +234,7 @@ function blocks(lines: string[], copy: Copy, depth: number, soft = false): React
       flush()
       const level = Math.min(m[1].length + 2, 6)
       const H = `h${level}` as 'h3'
-      out.push(<H key={out.length}>{inline(headingText(m[2]))}</H>)
+      out.push(<H key={out.length}>{inline(headingText(m[2]), hl)}</H>)
       i++
       continue
     }
@@ -162,7 +248,7 @@ function blocks(lines: string[], copy: Copy, depth: number, soft = false): React
       flush()
       const q: string[] = []
       while (i < lines.length && quote.test(lines[i])) q.push(lines[i++].replace(quote, ''))
-      out.push(<blockquote key={out.length}>{blocks(q, copy, depth + 1, soft)}</blockquote>)
+      out.push(<blockquote key={out.length}>{blocks(q, copy, depth + 1, soft, hl)}</blockquote>)
       continue
     }
     if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
@@ -177,11 +263,11 @@ function blocks(lines: string[], copy: Copy, depth: number, soft = false): React
         <div className="md-table" key={out.length}>
           <table>
             <thead>
-              <tr>{head.map((c, j) => <th key={j} style={{ textAlign: align[j] }}>{inline(c)}</th>)}</tr>
+              <tr>{head.map((c, j) => <th key={j} style={{ textAlign: align[j] }}>{inline(c, hl)}</th>)}</tr>
             </thead>
             <tbody>
               {rows.map((r, k) => (
-                <tr key={k}>{head.map((_, j) => <td key={j} style={{ textAlign: align[j] }}>{inline(r[j] ?? '')}</td>)}</tr>
+                <tr key={k}>{head.map((_, j) => <td key={j} style={{ textAlign: align[j] }}>{inline(r[j] ?? '', hl)}</td>)}</tr>
               ))}
             </tbody>
           </table>
@@ -239,8 +325,8 @@ function blocks(lines: string[], copy: Copy, depth: number, soft = false): React
                     {task[1] !== ' ' && <Check size={11} strokeWidth={3} aria-hidden="true" />}
                   </span>
                 )}
-                {n ? inlineLines(words, true) : inline(words[0])}
-                {sub.some((s) => s.trim()) && blocks(sub, copy, depth + 1, soft)}
+                {n ? inlineLines(words, true, hl) : inline(words[0], hl)}
+                {sub.some((s) => s.trim()) && blocks(sub, copy, depth + 1, soft, hl)}
               </li>
             )
           })}
@@ -298,7 +384,7 @@ const unspaced = /[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/
 const lastSeen = (l: string) => l.trimEnd().replace(/[*_~`]+$/, '').slice(-1)
 const firstSeen = (l: string) => l.trimStart().replace(/^[*_~`]+/, '').slice(0, 1)
 
-function inlineLines(lines: string[], soft = false): ReactNode {
+function inlineLines(lines: string[], soft = false, hl?: HighlightFn): ReactNode {
   return lines.map((l, k) => {
     const brk = k > 0 && (!soft || hardEnd(lines[k - 1]))
     const glued = k > 0 && !brk && unspaced.test(lastSeen(lines[k - 1])) && unspaced.test(firstSeen(l))
@@ -307,7 +393,7 @@ function inlineLines(lines: string[], soft = false): ReactNode {
     return (
       <Fragment key={k}>
         {brk ? <br /> : k > 0 && !glued ? ' ' : null}
-        {inline(text.trim())}
+        {inline(text.trim(), hl)}
       </Fragment>
     )
   })
@@ -318,29 +404,29 @@ function inlineLines(lines: string[], soft = false): ReactNode {
 // forward from where the text has got to, and its next match kept, so a long
 // line is not searched again from the start for every span on it.
 const wide = '\\u3000-\\u303f\\uff00-\\uffef' // full-width punctuation ends a bare address
-const spans: { re: RegExp; make: (m: RegExpExecArray, key: number) => ReactNode }[] = [
+const spans: { re: RegExp; make: (m: RegExpExecArray, key: number, hl?: HighlightFn) => ReactNode }[] = [
   { re: /`([^`]+)`/g, make: (m, k) => <InlineCode key={k} text={m[1]} /> },
   // (A mark written to be shown as itself — \* — not as emphasis; the backslash not shown. Not in code: that is matched first.)
-  { re: /\\([!-/:-@[-`{-~])/g, make: (m, k) => <Fragment key={k}>{m[1]}</Fragment> },
+  { re: /\\([!-/:-@[-`{-~])/g, make: (m, k, hl) => <Fragment key={k}>{hl ? hl(m[1]) : m[1]}</Fragment> },
   // (A line break written as HTML, as in a table's cell: the one tag taken; any other stays text.)
   { re: /<br\s*\/?>/gi, make: (_m, k) => <br key={k} /> },
   // (A picture: never loaded from elsewhere — a link to it, by its words.)
-  { re: /!\[([^\]]{0,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k) => link(m[2], m[1] || m[2], k) },
+  { re: /!\[([^\]]{0,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k, hl) => link(m[2], hl ? hl(m[1] || m[2]) : m[1] || m[2], k) },
   // (A link's words are only words: no code span in them is drawn as more — a button in a link opens both.)
-  { re: /\[([^\]]{1,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k) => link(m[2], <CodeSpanOf.Provider value={undefined}>{inline(m[1])}</CodeSpanOf.Provider>, k) },
+  { re: /\[([^\]]{1,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k, hl) => link(m[2], <CodeSpanOf.Provider value={undefined}>{inline(m[1], hl)}</CodeSpanOf.Provider>, k) },
   // (Its words may hold one level of [brackets] — a route's [id].ts; its path one level of (parens).)
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\((\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/g, make: (m, k) => <FileLink key={k} label={m[1]} target={m[2]} /> },
   // (A file:// link to a file on the host, as Antigravity CLI writes them: "[a.go](file:///home/me/a.go#L10-L20)".)
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(file:\/\/(?:localhost)?(\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/gi, make: (m, k) => <FileLink key={k} label={m[1]} target={decodeFileTarget(m[2])} /> },
   // (A link to a file relative to the agent's folder, as Claude Code writes them: "[a.ts](src/a.ts#L42)". No scheme, no anchor alone.)
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(((?![a-zA-Z][\w+.-]*:|#|\/)[^\s()<>]{1,1024})\)/g, make: (m, k) => <FileLink key={k} label={m[1]} target={m[2]} rel /> },
-  { re: new RegExp(`https?://[^\\s<>()${wide}"']{0,2000}[^\\s<>()${wide}"'.,;:!?]`, 'g'), make: (m, k) => link(m[0], m[0], k) },
+  { re: new RegExp(`https?://[^\\s<>()${wide}"']{0,2000}[^\\s<>()${wide}"'.,;:!?]`, 'g'), make: (m, k, hl) => link(m[0], hl ? hl(m[0]) : m[0], k) },
   // (Its last a code span whole, or a mark that is neither a space nor a backtick: **`SKILL.md`** bold too — 11-13,
   // before, a bold ending in code kept its stars.)
-  { re: /\*\*\*(?=[^\s*])([^*]{0,1000}?[^\s*])\*\*\*/g, make: (m, k) => <strong key={k}><em>{inline(m[1])}</em></strong> },
-  { re: /\*\*(?=\S)((?:`[^`]{0,500}`|[^`]){0,1000}?(?:`[^`]{0,500}`|[^`\s]))\*\*/g, make: (m, k) => <strong key={k}>{inline(m[1])}</strong> },
-  { re: /~~(?=\S)([^~]{0,2000}?\S)~~/g, make: (m, k) => <del key={k}>{inline(m[1])}</del> },
-  { re: /(?<![*\w])\*(?=\S)([^*]{0,2000}?\S)\*(?![*\w])/g, make: (m, k) => <em key={k}>{inline(m[1])}</em> },
+  { re: /\*\*\*(?=[^\s*])([^*]{0,1000}?[^\s*])\*\*\*/g, make: (m, k, hl) => <strong key={k}><em>{inline(m[1], hl)}</em></strong> },
+  { re: /\*\*(?=\S)((?:`[^`]{0,500}`|[^`]){0,1000}?(?:`[^`]{0,500}`|[^`\s]))\*\*/g, make: (m, k, hl) => <strong key={k}>{inline(m[1], hl)}</strong> },
+  { re: /~~(?=\S)([^~]{0,2000}?\S)~~/g, make: (m, k, hl) => <del key={k}>{inline(m[1], hl)}</del> },
+  { re: /(?<![*\w])\*(?=\S)([^*]{0,2000}?\S)\*(?![*\w])/g, make: (m, k, hl) => <em key={k}>{inline(m[1], hl)}</em> },
 ]
 
 function link(href: string, children: ReactNode, key: number) {
@@ -356,7 +442,7 @@ function link(href: string, children: ReactNode, key: number) {
   )
 }
 
-function inline(s: string): ReactNode[] {
+function inline(s: string, hl?: HighlightFn): ReactNode[] {
   const out: ReactNode[] = []
   const next: (RegExpExecArray | null | undefined)[] = spans.map(() => undefined) // undefined: not searched yet
   let pos = 0
@@ -373,11 +459,17 @@ function inline(s: string): ReactNode[] {
     }
     if (best < 0) break
     const m = next[best]!
-    if (m.index > pos) out.push(s.slice(pos, m.index))
-    out.push(spans[best].make(m, out.length))
+    if (m.index > pos) {
+      const slice = s.slice(pos, m.index)
+      out.push(hl ? <Fragment key={out.length}>{hl(slice)}</Fragment> : slice)
+    }
+    out.push(spans[best].make(m, out.length, hl))
     pos = m.index + m[0].length
   }
-  if (pos < s.length) out.push(s.slice(pos))
+  if (pos < s.length) {
+    const tail = s.slice(pos)
+    out.push(hl ? <Fragment key={out.length}>{hl(tail)}</Fragment> : tail)
+  }
   return out
 }
 
@@ -387,6 +479,9 @@ function inline(s: string): ReactNode[] {
 function CodePre({ text, lang }: { text: string; lang?: string }) {
   const ref = useRef<HTMLPreElement>(null)
   const [more, setMore] = useState(false)
+  const hl = useContext(HighlightOf)
+  const highlighted = hl ? hl(text) : text
+  const useHl = hl !== undefined && highlighted !== text
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -402,7 +497,7 @@ function CodePre({ text, lang }: { text: string; lang?: string }) {
   }, [text])
   return (
     <pre ref={ref} className={more ? 'is-more' : undefined}>
-      <Code text={text} lang={lang} />
+      {useHl ? <code>{highlighted}</code> : <Code text={text} lang={lang} />}
     </pre>
   )
 }
