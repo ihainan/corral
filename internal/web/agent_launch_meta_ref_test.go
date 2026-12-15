@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const agentConfigMaxBytes = 64 << 10 // 64 KiB cap per config file
+const agentConfigMaxBytes = 1 << 20 // 1 MiB cap per config file
 
 var launchProfileNameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
@@ -453,7 +453,7 @@ func parseAgySettingsJSON(raw []byte) (model, effort string) {
 }
 
 // readLocalAgentConfigs reads all supported CLI configs from home and dir using
-// strict root containment, 64 KiB cap, and no external symlink following.
+// strict root containment, 1 MiB cap, and no external symlink following.
 // Used directly in unit tests to verify every parsing rule in pure Go.
 func readLocalAgentConfigs(home, dir string, env map[string]string) map[string]AgentModelPreview {
 	out := map[string]AgentModelPreview{}

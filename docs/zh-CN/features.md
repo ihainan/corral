@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/features.md sha256:39590d2a8721 -->
+<!-- i18n-source: docs/features.md sha256:68bdd05cdb85 -->
 [English](../features.md) | **简体中文**
 
 # 功能详解
@@ -31,7 +31,7 @@ Corral 在你控制的网关上保持持久化 SSH 连接，同时向浏览器�
   - OpenCode：`~/.config/opencode/{config.json,opencode.jsonc,opencode.json}` 与 `<目录>/{opencode.jsonc,opencode.json}`（`model`、`variant`、`agent.build.{model,variant}`）。
   - Devin：`~/.config/devin/config.json` 与 `<目录>/.devin/{config.json,config.local.json}`（`agent.model`）。
   - Antigravity CLI：`~/.gemini/antigravity-cli/settings.json`（`model`、`effort`）。
-  - **安全边界与限制**：仅以只读方式读取固定路径，单文件上限 64 KiB，拒绝指向配置根目录之外的符号链接，且仅在主机侧提取模型名与推理强度两个字段——原文配置、密钥、令牌与带凭据的 API 地址绝不传回浏览器、也不写入日志。读取结果带 60 秒短时缓存与 3 秒超时（失败或超时时静默隐藏模型，不阻塞浮层和启动）。未写入登录配置文件的临时交互 Shell 环境变量无法读取，因此界面会注明「模型按配置文件推断」。
+  - **安全边界与限制**：仅以只读方式读取固定路径，单文件上限 1 MiB，拒绝指向配置根目录之外的符号链接，且仅在主机侧提取模型名与推理强度两个字段——原文配置、密钥、令牌与带凭据的 API 地址绝不传回浏览器、也不写入日志。读取结果带 60 秒短时缓存与 3 秒超时（失败或超时时静默隐藏模型，不阻塞浮层和启动）。未写入登录配置文件的临时交互 Shell 环境变量无法读取，因此界面会注明「模型按配置文件推断」。
 - **启动前预检**——与模型读取合并为单次轻量只读远程检查：核查所选智能体命令是否已安装（优先复用未过期的主机能力检测结果，过期时自动重检）、目标目录是否存在且可进入，以及所选会话后端（`herdr` 或 `tmux`）是否可用。未安装的智能体以灰态显示为**未安装 · 查看安装方法**且不可启动，点击或按键可展开官方安装命令并提供复制按钮——**Corral 绝不代替用户安装任何软件**。若预检本身因网络或超时失败，不会阻止启动，而是按现有启动流程继续并在出错时给出常规提示。
 
 ### Git Worktree 识别

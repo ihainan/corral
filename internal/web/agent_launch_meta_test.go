@@ -315,9 +315,37 @@ func TestAgentConfigSecuritySizeCapAndSymlinks(t *testing.T) {
 		t.Skip("python3 not available")
 	}
 
-	t.Run("rejects files over 64 KiB for all CLIs", func(t *testing.T) {
+	// A real ~/.claude/settings.json with a long permission list was 72 KB and its model went missing.
+	t.Run("reads large but ordinary configs for all CLIs", func(t *testing.T) {
 		home := t.TempDir()
-		pad := strings.Repeat(" ", 70000)
+		rules := strings.Repeat(`"Bash(go test ./internal/web/...)",`, 8000) + `"Read"` // ~280 KB
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"permissions":{"allow":[`+rules+`]},"model":"fable","effortLevel":"high"}`)
+		writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), `model = "gpt-6.3-astra"`+"\n"+strings.Repeat("# trusted project\n", 8000))
+		writeTestFile(t, filepath.Join(home, ".config", "opencode", "opencode.json"), `{"permissions":[`+rules+`],"model":"openai/gpt-6"}`)
+		writeTestFile(t, filepath.Join(home, ".config", "devin", "config.json"), `{"allow":[`+rules+`],"agent":{"model":"swe-2-high"}}`)
+		writeTestFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), `{"allow":[`+rules+`],"model":"gemini-4-neon-high"}`)
+
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("expected parse ok")
+		}
+		if got := info.Models["claude"]; got.Model != "fable" || got.Effort != "high" {
+			t.Fatalf("claude: %+v", got)
+		}
+		goRes := readLocalAgentConfigs(home, home, nil)
+		for _, kind := range []string{"claude", "codex", "opencode", "devin", "agy"} {
+			if info.Models[kind].Model == "" {
+				t.Errorf("%s: model missing from a large config: %+v", kind, info.Models)
+			}
+			if goRes[kind].Model != info.Models[kind].Model {
+				t.Errorf("%s: parsers disagree: %+v vs %+v", kind, goRes[kind], info.Models[kind])
+			}
+		}
+	})
+
+	t.Run("rejects files over 1 MiB for all CLIs", func(t *testing.T) {
+		home := t.TempDir()
+		pad := strings.Repeat(" ", 1<<20)
 		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","pad":"`+pad+`"}`)
 		writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), `model = "gpt-6.3-astra"`+"\n# "+pad+"\n")
 		writeTestFile(t, filepath.Join(home, ".config", "opencode", "opencode.json"), `{"model":"openai/gpt-6","pad":"`+pad+`"}`)

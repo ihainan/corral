@@ -224,7 +224,7 @@ func sanitizeLaunchModel(kind, raw string) string {
 
 // agentConfigReadPy runs on the remote host under `python3 -I` (isolated mode).
 // It reads ONLY fixed config file paths under $HOME and the target directory,
-// enforces a strict 64 KiB cap, refuses symlinks resolving outside their config
+// enforces a strict 1 MiB cap (a settings.json with a long permission list passes 64 KiB), refuses symlinks resolving outside their config
 // root directory, parses only model and reasoning effort, rejects secrets and
 // "default", and prints nonce-tagged lines to stdout. Raw config bytes and
 // secret fields never leave the host.
@@ -234,7 +234,7 @@ try:
 except Exception:
     tomllib = None
 
-MAX_BYTES = 65536
+MAX_BYTES = 1048576
 NONCE = sys.argv[1]
 DIR = sys.argv[2] if len(sys.argv) > 2 else ''
 HOME = os.path.expanduser('~')
