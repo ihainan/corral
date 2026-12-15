@@ -99,7 +99,7 @@ function transpileUi() {
     .replace(/^import \{ refreshChromeColor \} from '\.\.\/prefs'\r?\n/m, 'const { refreshChromeColor } = globalThis.__sbPrefs;\n')
     .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, 'const AppLink = () => null;\n')
     // (The real dismissal rule, inlined: a data: module cannot import a sibling file.)
-    .replace(/^import \{ shouldCloseOnScroll \} from '\.\/popoverScroll'\r?\n/m, () => rawPopoverScrollSrc.replace(/^export /gm, '') + '\n')
+    .replace(/^import \{[^}]+\} from '\.\/popoverScroll'\r?\n/m, () => rawPopoverScrollSrc.replace(/^export /gm, '') + '\n')
   return ts.transpileModule(src, {
     compilerOptions: {
       module: ts.ModuleKind.ESNext,

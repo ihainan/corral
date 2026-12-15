@@ -406,9 +406,21 @@ async function runFlagOffBrowserChecks(bin) {
         if (await evalJson(`Boolean(${expr})`)) return
         await new Promise((r) => setTimeout(r, 80))
       }
-      const diag = await evalJson(`JSON.stringify({ href: location.href, text: (document.body?.innerText || '').slice(0, 400) })`)
-      throw new Error(`Timed out waiting for ${label}: ${diag}`)
+      const diag = await evalJson(`JSON.stringify({ href: location.href, text: (document.body?.innerText || '').slice(0, 400), ready: document.readyState, age: Math.round(performance.now()), root: (document.getElementById('root')?.innerHTML || '').slice(0, 600) })`)
+      throw new Error(`Timed out waiting for ${label}: ${diag}\n${pageLog.slice(-120).join('\n')}`)
     }
+    // The requests and page errors so far, printed only when a wait times out: a
+    // page left blank says nothing of what it was waiting for.
+    const pageLog = []
+    const at = Date.now()
+    ws.addEventListener('message', (ev) => {
+      const { method, params: q = {} } = JSON.parse(String(ev.data))
+      if (method === 'Network.requestWillBeSent') pageLog.push(`${Date.now() - at} ${q.requestId} ${q.request.method} ${q.request.url}`)
+      else if (method === 'Network.loadingFinished') pageLog.push(`${Date.now() - at} ${q.requestId} done`)
+      else if (method === 'Network.loadingFailed') pageLog.push(`${Date.now() - at} ${q.requestId} failed ${q.errorText}`)
+      else if (method === 'Runtime.exceptionThrown') pageLog.push(`${Date.now() - at} error ${JSON.stringify(q.exceptionDetails).slice(0, 400)}`)
+    })
+    await send('Network.enable')
     await send('Page.enable')
     await send('Runtime.enable')
     await send('Emulation.setFocusEmulationEnabled', { enabled: true })

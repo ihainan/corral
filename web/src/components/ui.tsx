@@ -6,7 +6,7 @@ import { subscribeLang, t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
-import { shouldCloseOnScroll } from './popoverScroll'
+import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from './popoverScroll'
 
 export const isCoarse = () =>
   typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
@@ -882,30 +882,55 @@ function Popover({ anchor, at, trigger, onClose, label, children }: { anchor: DO
   triggerRef.current = trigger
   const isTopRef = useRef(isTop)
   isTopRef.current = isTop
+  const sideRef = useRef<PopoverSide | null>(null)
   const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null)
   // Placed below the trigger if it fits, else above, else wherever there is
   // more room with the list scrolling inside. Re-placed when the content
   // changes size (items that load after opening).
   useLayoutEffect(() => {
+    sideRef.current = null
     const el = ref.current
     if (!el) return
     const place = () => {
       const w = el.offsetWidth
       const h = el.scrollHeight
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null
+      const vl = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0
+      const vt = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
+      const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
+      const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
+      const vr = vl + vw
+      const vb = vt + vh
       const gap = at === 'point' ? 2 : 6
-      const below = window.innerHeight - anchor.bottom - 8 - gap
-      const above = anchor.top - 8 - gap
+      const below = vb - anchor.bottom - 8 - gap
+      const above = anchor.top - vt - 8 - gap
       const down = h <= below || below >= above
       const maxHeight = Math.max(120, down ? below : above)
-      const top = down ? anchor.bottom + gap : Math.max(8, anchor.top - gap - Math.min(h, maxHeight))
+      const top = down ? anchor.bottom + gap : Math.max(vt + 8, anchor.top - gap - Math.min(h, maxHeight))
       // (From a point: its top left corner there, as a system's context menu.)
-      const left = Math.min(Math.max(8, at === 'point' ? anchor.left : anchor.right - w), window.innerWidth - w - 8)
+      let left: number
+      if (at === 'point') {
+        const minLeft = vl + 8
+        const maxLeft = Math.max(minLeft, vr - w - 8)
+        left = Math.min(Math.max(minLeft, anchor.left), maxLeft)
+      } else {
+        const placed = placePopoverLeft(anchor, w, vl, vr, { margin: 8, lockedSide: sideRef.current })
+        if (w > 0) sideRef.current = placed.side
+        left = placed.left
+      }
       setPos((p) => (p && p.top === top && p.left === left && p.maxHeight === maxHeight ? p : { top, left, maxHeight }))
     }
     place()
     const ro = new ResizeObserver(place)
     ro.observe(el)
-    return () => ro.disconnect()
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null
+    vv?.addEventListener('resize', place)
+    vv?.addEventListener('scroll', place)
+    return () => {
+      ro.disconnect()
+      vv?.removeEventListener('resize', place)
+      vv?.removeEventListener('scroll', place)
+    }
   }, [anchor, at])
   useEffect(() => {
     // The trigger toggles the menu itself; treating it as "outside" would

@@ -387,10 +387,350 @@ export function agentSupportsStartupModel(kind: StartableAgentKind | null | unde
   return !!kind && STARTUP_MODEL_KINDS.has(kind)
 }
 
-// OpenCode and Antigravity automatically fetch their model list once when a
-// host has no cached list yet.
+export interface AgentModelEffort {
+  level: string
+  value?: string
+}
+
+export interface AgentModelChoice {
+  value: string
+  label: string
+  desc?: string
+  provider?: string
+  efforts?: AgentModelEffort[]
+  default_effort?: string
+  aliases?: string[]
+}
+
+export const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export const CODEX_GENERIC_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
+export const AGENT_MODEL_STALE_MS = 12 * 60 * 60 * 1000
+
+const CLAUDE_HAIKU_RE = /(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])/i
+const STARTUP_EFFORT_RE = /^[a-z]{1,32}$/
+
+export function agentSupportsStandaloneEffort(kind: StartableAgentKind | null | undefined): boolean {
+  return kind === 'claude' || kind === 'codex'
+}
+
+export function agentSupportsEffortPicker(kind: StartableAgentKind | null | undefined): boolean {
+  return kind === 'claude' || kind === 'codex' || kind === 'devin' || kind === 'agy'
+}
+
+export function isValidStartupEffort(kind: StartableAgentKind | null | undefined, effort: string): boolean {
+  const e = effort.trim()
+  if (!e) return true
+  if (!agentSupportsStandaloneEffort(kind)) return false
+  return STARTUP_EFFORT_RE.test(e)
+}
+
+export function isAgentModelCacheStale(
+  res: { stale?: boolean; cached_at?: number },
+  nowMs = Date.now(),
+): boolean {
+  if (res.stale === true) return true
+  if (res.stale === false) return false
+  if (typeof res.cached_at === 'number' && Number.isFinite(res.cached_at) && res.cached_at > 0) {
+    return nowMs - res.cached_at * 1000 > AGENT_MODEL_STALE_MS
+  }
+  return false
+}
+
+// Codex, Devin, OpenCode, and Antigravity automatically fetch their model list
+// once when a host has no detected list yet (none/fallback) or when the cached
+// list is older than 12 hours.
 export function shouldAutoFetchAgentModels(kind: StartableAgentKind | null | undefined): boolean {
-  return kind === 'opencode' || kind === 'agy'
+  return kind === 'codex' || kind === 'devin' || kind === 'opencode' || kind === 'agy'
+}
+
+const OPENCODE_PROVIDER_TITLES: Record<string, string> = {
+  'opencode-go': 'OpenCode Go',
+  opencode: 'OpenCode Zen',
+  'opencode-zen': 'OpenCode Zen',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  google: 'Google',
+  deepseek: 'DeepSeek',
+  xai: 'xAI',
+  mistral: 'Mistral',
+  moonshot: 'Moonshot',
+  moonshotai: 'Moonshot',
+  zhipu: 'Zhipu',
+  zhipuai: 'Zhipu',
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+  groq: 'Groq',
+  minimax: 'MiniMax',
+  qwen: 'Qwen',
+  dashscope: 'Bailian',
+  bailian: 'Bailian',
+}
+
+export function openCodeGroupInfo(value: string): { key: string; title: string; shortName: string } | null {
+  const v = value.trim()
+  const slash = v.indexOf('/')
+  if (slash <= 0 || slash + 1 >= v.length) return null
+  const prefix = v.slice(0, slash)
+  const shortName = v.slice(slash + 1)
+  const key = prefix.toLowerCase()
+  const title = OPENCODE_PROVIDER_TITLES[key] ?? prefix
+  return { key, title, shortName }
+}
+
+export function openCodeDisplayModelName(choice: Pick<AgentModelChoice, 'value' | 'label' | 'desc'>): string {
+  const info = openCodeGroupInfo(choice.value)
+  const rawLabel = (choice.label || '').trim()
+  if (info) {
+    if (rawLabel) {
+      const lSlash = rawLabel.indexOf('/')
+      if (lSlash > 0 && rawLabel.slice(0, lSlash).toLowerCase() === info.key && lSlash + 1 < rawLabel.length) {
+        return rawLabel.slice(lSlash + 1)
+      }
+      if (!rawLabel.includes('/')) return rawLabel
+    }
+    return info.shortName
+  }
+  return rawLabel || choice.value
+}
+
+export function matchHostConfigModel(
+  choices: readonly AgentModelChoice[],
+  rawModel?: string,
+): { choice: AgentModelChoice; matchedEffort?: string } | null {
+  const raw = (rawModel ?? '').trim()
+  if (!raw) return null
+  const low = raw.toLowerCase()
+  if (low === 'default' || low === 'auto') return null
+
+  for (const c of choices) {
+    if (c.value.toLowerCase() === low) return { choice: c }
+  }
+  for (const c of choices) {
+    if (!c.efforts) continue
+    for (const e of c.efforts) {
+      if (e.value && e.value.toLowerCase() === low) {
+        return { choice: c, matchedEffort: e.level }
+      }
+    }
+  }
+  for (const c of choices) {
+    if (c.aliases?.some((a) => a.toLowerCase() === low)) {
+      return { choice: c }
+    }
+  }
+  for (const c of choices) {
+    if (c.label && c.label.toLowerCase() === low) return { choice: c }
+  }
+  // Claude full ID (e.g. "claude-sonnet-5-5" or "claude-opus-5-5[1m]") matching alias choice ("sonnet", "opus[1m]").
+  const claudeAlias = /^claude-(opus|sonnet|haiku|fable)(?:-|$)/.exec(low)
+  if (claudeAlias) {
+    const want1m = low.includes('[1m]')
+    const aliasVal = want1m ? `${claudeAlias[1]}[1m]` : claudeAlias[1]
+    const hit = choices.find((c) => c.value.toLowerCase() === aliasVal)
+    if (hit) return { choice: hit }
+  }
+  return null
+}
+
+export interface ResolvedEffortState {
+  visible: boolean
+  disabled: boolean
+  disabledReason?: 'unsupported' | 'unmatched_host' | 'needs_model'
+  efforts: AgentModelEffort[]
+  defaultEffort?: string
+  defaultOrigin?: 'host' | 'model'
+  matchedHost: { choice: AgentModelChoice; matchedEffort?: string } | null
+}
+
+export function resolveEffortState(opts: {
+  kind: StartableAgentKind
+  modelChoice: string
+  isCustom: boolean
+  cachedModels: readonly AgentModelChoice[]
+  hostModelRaw?: string
+  hostEffortRaw?: string
+}): ResolvedEffortState {
+  const { kind, modelChoice, isCustom, cachedModels, hostModelRaw, hostEffortRaw } = opts
+  const matchedHost = matchHostConfigModel(cachedModels, hostModelRaw)
+  const cleanHostEffort = (hostEffortRaw ?? '').trim().toLowerCase()
+  const validHostEffort = cleanHostEffort && cleanHostEffort !== 'default' ? cleanHostEffort : ''
+
+  if (!agentSupportsEffortPicker(kind)) {
+    return { visible: false, disabled: true, efforts: [], matchedHost }
+  }
+
+  if (isCustom) {
+    if (kind === 'claude') {
+      return {
+        visible: true,
+        disabled: false,
+        efforts: CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+        matchedHost,
+      }
+    }
+    if (kind === 'codex') {
+      return {
+        visible: true,
+        disabled: false,
+        efforts: CODEX_GENERIC_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+        matchedHost,
+      }
+    }
+    // Devin / Antigravity: hide effort picker when entering a custom model.
+    return { visible: false, disabled: true, efforts: [], matchedHost }
+  }
+
+  // Explicit model picked from list.
+  if (modelChoice !== '') {
+    const selected = cachedModels.find((c) => c.value === modelChoice) ?? null
+    const effs = selected?.efforts ?? []
+    if (effs.length === 0) {
+      return {
+        visible: true,
+        disabled: true,
+        disabledReason: 'unsupported',
+        efforts: [],
+        matchedHost,
+      }
+    }
+    return {
+      visible: true,
+      disabled: false,
+      efforts: effs,
+      defaultEffort: selected?.default_effort || undefined,
+      defaultOrigin: selected?.default_effort ? 'model' : undefined,
+      matchedHost,
+    }
+  }
+
+  // Following host config (modelChoice === '').
+  if (kind === 'claude') {
+    if (matchedHost) {
+      const effs = matchedHost.choice.efforts ?? []
+      if (effs.length === 0) {
+        return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
+      }
+      return {
+        visible: true,
+        disabled: false,
+        efforts: effs,
+        defaultEffort: validHostEffort || matchedHost.choice.default_effort || undefined,
+        defaultOrigin: validHostEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined,
+        matchedHost,
+      }
+    }
+    if (hostModelRaw && CLAUDE_HAIKU_RE.test(hostModelRaw)) {
+      return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
+    }
+    return {
+      visible: true,
+      disabled: false,
+      efforts: CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+      defaultEffort: validHostEffort || undefined,
+      defaultOrigin: validHostEffort ? 'host' : undefined,
+      matchedHost,
+    }
+  }
+
+  if (kind === 'codex') {
+    if (matchedHost) {
+      const effs = matchedHost.choice.efforts ?? []
+      if (effs.length > 0) {
+        return {
+          visible: true,
+          disabled: false,
+          efforts: effs,
+          defaultEffort: validHostEffort || matchedHost.choice.default_effort || undefined,
+          defaultOrigin: validHostEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined,
+          matchedHost,
+        }
+      }
+    }
+    return {
+      visible: true,
+      disabled: false,
+      efforts: CODEX_GENERIC_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+      defaultEffort: validHostEffort || undefined,
+      defaultOrigin: validHostEffort ? 'host' : undefined,
+      matchedHost,
+    }
+  }
+
+  // Devin / Antigravity when following host config: can only change effort if
+  // host config's model matches a listed group with effort variants.
+  if (matchedHost) {
+    const effs = matchedHost.choice.efforts ?? []
+    if (effs.length === 0) {
+      return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
+    }
+    const defEff = validHostEffort || matchedHost.matchedEffort || matchedHost.choice.default_effort || undefined
+    const defOrigin = validHostEffort || matchedHost.matchedEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined
+    return {
+      visible: true,
+      disabled: false,
+      efforts: effs,
+      defaultEffort: defEff,
+      defaultOrigin: defOrigin,
+      matchedHost,
+    }
+  }
+
+  return {
+    visible: true,
+    disabled: true,
+    disabledReason: hostModelRaw && hostModelRaw.trim() && hostModelRaw.trim().toLowerCase() !== 'default' && hostModelRaw.trim().toLowerCase() !== 'auto'
+      ? 'unmatched_host'
+      : 'needs_model',
+    efforts: [],
+    matchedHost,
+  }
+}
+
+export function resolveNewAgentLaunchParams(opts: {
+  kind: StartableAgentKind
+  modelChoice: string
+  customModel: string
+  effortChoice: string
+  isCustom: boolean
+  cachedModels: readonly AgentModelChoice[]
+  hostModelRaw?: string
+}): { model: string; effort: string } {
+  const { kind, modelChoice, customModel, effortChoice, isCustom, cachedModels, hostModelRaw } = opts
+  const eff = effortChoice.trim()
+
+  if (!agentSupportsStartupModel(kind)) {
+    return { model: '', effort: '' }
+  }
+  if (kind === 'opencode') {
+    return {
+      model: isCustom ? customModel.trim() : modelChoice.trim(),
+      effort: '',
+    }
+  }
+  if (agentSupportsStandaloneEffort(kind)) {
+    return {
+      model: isCustom ? customModel.trim() : modelChoice.trim(),
+      effort: eff,
+    }
+  }
+  // Devin / Antigravity: effort selects a variant slug passed via --model.
+  if (isCustom) {
+    return { model: customModel.trim(), effort: '' }
+  }
+  if (modelChoice !== '') {
+    const selected = cachedModels.find((c) => c.value === modelChoice) ?? null
+    if (eff && selected?.efforts) {
+      const hit = selected.efforts.find((e) => e.level === eff)
+      if (hit?.value) return { model: hit.value, effort: '' }
+    }
+    return { model: modelChoice.trim(), effort: '' }
+  }
+  if (eff) {
+    const matched = matchHostConfigModel(cachedModels, hostModelRaw)
+    const hit = matched?.choice.efforts?.find((e) => e.level === eff)
+    if (hit?.value) return { model: hit.value, effort: '' }
+  }
+  return { model: '', effort: '' }
 }
 
 export function agentModelFlightKey(hostId: number, sessionId: string, kind: StartableAgentKind): string {
@@ -409,7 +749,7 @@ export type ModelRefreshErrorKey =
   | 'newAgent.modelRefreshFailed'
 
 export function modelRefreshErrorKey(kind: StartableAgentKind, refreshError?: string): ModelRefreshErrorKey {
-  if (shouldAutoFetchAgentModels(kind)) {
+  if (kind === 'opencode' || kind === 'agy') {
     switch (refreshError) {
       case 'command_not_found':
         return 'newAgent.modelRefreshCommandNotFound'
@@ -659,6 +999,7 @@ const DEFINITE_NEW_AGENT_ERROR_CODES = new Set([
   'sftp_failed',
   'herdr_unavailable',
   'invalid_model',
+  'invalid_effort',
   'read_only_agent',
   'no_session',
   'bad_message',

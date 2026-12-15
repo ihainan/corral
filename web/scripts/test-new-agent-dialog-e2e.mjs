@@ -638,11 +638,11 @@ function createMockServerState() {
           }
           sendJson(res, {
             models: {
-              claude: { model: 'sonnet', effort: 'high', source: 'settings' },
-              codex: { model: 'gpt-5.3-codex', effort: 'high', source: 'config' },
-              devin: { model: 'swe-2', source: 'config' },
-              opencode: { model: 'deepseek-v4-pro', source: 'config' },
-              agy: { model: 'gemini-4-neon', effort: 'high', source: 'config' },
+              claude: { model: 'sonnet', effort: 'high', source: 'config' },
+              codex: { model: 'gpt-6.3-astra', effort: 'medium', source: 'config' },
+              devin: { model: 'swe-2.1-medium', source: 'config' },
+              opencode: { model: 'opencode-go/deepseek-r1', source: 'config' },
+              agy: { model: 'gemini-4-neon-high', effort: 'high', source: 'config' },
             },
             preflight,
           })
@@ -653,24 +653,115 @@ function createMockServerState() {
       if (rest === 'agent-models') {
         const kind = url.searchParams.get('kind') || 'claude'
         passGate('models', () => {
+          const claudeEffs = [
+            { level: 'low', value: 'low' },
+            { level: 'medium', value: 'medium' },
+            { level: 'high', value: 'high' },
+            { level: 'xhigh', value: 'xhigh' },
+            { level: 'max', value: 'max' },
+          ]
+          const codexEffs = [
+            { level: 'low', value: 'low' },
+            { level: 'medium', value: 'medium' },
+            { level: 'high', value: 'high' },
+            { level: 'xhigh', value: 'xhigh' },
+            { level: 'ultra', value: 'ultra' },
+            { level: 'persistent', value: 'persistent' },
+          ]
+          const dvEffs = (base) => [
+            { level: 'low', value: `${base}-low` },
+            { level: 'medium', value: `${base}-medium` },
+            { level: 'high', value: `${base}-high` },
+            { level: 'max', value: `${base}-max` },
+          ]
           const catalog = {
             claude: [
-              { value: 'sonnet', label: 'Sonnet 4.6', desc: 'Balanced' },
-              { value: 'opus', label: 'Opus 4.6', desc: 'Deep reasoning' },
-              { value: 'haiku', label: 'Haiku 4.5', desc: 'Fast' },
+              { value: 'opus', label: 'Opus 5.5', desc: 'Deep reasoning', efforts: claudeEffs },
+              { value: 'sonnet', label: 'Sonnet 5.5', desc: 'Balanced', efforts: claudeEffs },
+              { value: 'fable', label: 'Fable 5.2', desc: 'Creative', efforts: claudeEffs },
+              { value: 'haiku', label: 'Haiku 5.5', desc: 'Fast' },
+              { value: 'opus[1m]', label: 'Opus 5.5 (1M)', desc: 'Long context', efforts: claudeEffs },
             ],
             codex: [
-              { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex', desc: 'Default coding' },
-              { value: 'o4-mini', label: 'o4-mini', desc: 'Fast reasoning' },
+              { value: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', default_effort: 'medium', efforts: codexEffs },
+              { value: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', default_effort: 'medium', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', default_effort: 'high', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', default_effort: 'medium', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6.1-sol', label: 'GPT-6.1-Sol', default_effort: 'medium', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6-astra', label: 'GPT-6-Astra', default_effort: 'medium', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6-sol', label: 'GPT-6-Sol', default_effort: 'medium', efforts: codexEffs.slice(0, 4) },
+              { value: 'gpt-6-luna', label: 'GPT-6-Luna', default_effort: 'low', efforts: codexEffs.slice(0, 3) },
+              { value: 'gpt-5.6-luna', label: 'GPT-5.6-Luna', default_effort: 'low', efforts: codexEffs.slice(0, 3) },
             ],
-            devin: [{ value: 'swe-2', label: 'swe-2' }],
-            opencode: [{ value: 'deepseek-v4-pro', label: 'deepseek-v4-pro' }],
-            agy: [{ value: 'gemini-4-neon', label: 'gemini-4-neon' }],
+            devin: [
+              { value: 'adaptive', label: 'Adaptive', desc: 'adaptive' },
+              { value: 'swe-2.1-medium', label: 'SWE-2.1', aliases: ['swe-2.1'], default_effort: 'medium', efforts: dvEffs('swe-2.1') },
+              { value: 'swe-2-medium', label: 'SWE-2', aliases: ['swe-2'], default_effort: 'medium', efforts: dvEffs('swe-2') },
+              { value: 'claude-opus-5-5-high', label: 'Claude Opus 5.5', default_effort: 'high', efforts: dvEffs('claude-opus-5-5') },
+              { value: 'claude-fable-5-2-medium', label: 'Claude Fable 5.2', default_effort: 'medium', efforts: dvEffs('claude-fable-5-2') },
+              { value: 'gpt-6.2-sol-medium', label: 'GPT-6.2 Sol', default_effort: 'medium', efforts: dvEffs('gpt-6.2-sol') },
+              { value: 'gemini-4-argon-high', label: 'Gemini 4 Argon', default_effort: 'high', efforts: dvEffs('gemini-4-argon') },
+              { value: 'grok-4.7-high', label: 'Grok 4.7', default_effort: 'high', efforts: dvEffs('grok-4.7') },
+              { value: 'glm-5.3-medium', label: 'GLM-5.3', default_effort: 'medium', efforts: dvEffs('glm-5.3') },
+              { value: 'deepseek-v3.2-high', label: 'DeepSeek V3.2', default_effort: 'high', efforts: dvEffs('deepseek-v3.2') },
+              { value: 'kimi-k2.5-medium', label: 'Kimi K2.5', default_effort: 'medium', efforts: dvEffs('kimi-k2.5') },
+              { value: 'qwen3-max-high', label: 'Qwen3 Max', default_effort: 'high', efforts: dvEffs('qwen3-max') },
+            ],
+            opencode: [
+              { value: 'opencode-go/kimi-k2.5', label: 'kimi-k2.5' },
+              { value: 'opencode-go/glm-5.3', label: 'glm-5.3' },
+              { value: 'opencode-go/deepseek-r1', label: 'deepseek-r1' },
+              { value: 'opencode-go/qwen3-coder-plus', label: 'qwen3-coder-plus' },
+              { value: 'opencode-go/hy4-flash', label: 'hy4-flash' },
+              { value: 'opencode-go/longcat-flash', label: 'longcat-flash' },
+              { value: 'opencode-go/minimax-m2.5', label: 'minimax-m2.5' },
+              { value: 'opencode-go/mimo-v2-pro', label: 'mimo-v2-pro' },
+              { value: 'opencode/big-pickle', label: 'big-pickle' },
+              { value: 'opencode/beam', label: 'beam' },
+              { value: 'opencode/step-3.5-flash', label: 'step-3.5-flash' },
+              { value: 'opencode/muse-spark', label: 'muse-spark' },
+            ],
+            agy: [
+              {
+                value: 'gemini-4-neon-high',
+                label: 'Gemini 4 Neon',
+                aliases: ['gemini-4-neon'],
+                default_effort: 'high',
+                efforts: [
+                  { level: 'low', value: 'gemini-4-neon-low' },
+                  { level: 'medium', value: 'gemini-4-neon-medium' },
+                  { level: 'high', value: 'gemini-4-neon-high' },
+                ],
+              },
+              {
+                value: 'claude-opus-5-5-high',
+                label: 'Claude Opus 5.5',
+                aliases: ['claude-opus-5-5'],
+                default_effort: 'high',
+                efforts: [
+                  { level: 'low', value: 'claude-opus-5-5-low' },
+                  { level: 'high', value: 'claude-opus-5-5-high' },
+                ],
+              },
+              {
+                value: 'gpt-6.2-sol-medium',
+                label: 'GPT-6.2 Sol',
+                default_effort: 'medium',
+                efforts: [
+                  { level: 'medium', value: 'gpt-6.2-sol-medium' },
+                  { level: 'high', value: 'gpt-6.2-sol-high' },
+                ],
+              },
+              { value: 'nemotron-3-super', label: 'Nemotron 3 Super' },
+              { value: 'mistral-large-3', label: 'Mistral Large 3' },
+            ],
           }
           sendJson(res, {
             models: catalog[kind] || [],
             source: 'detected',
-            can_refresh: true,
+            can_refresh: kind !== 'claude',
+            cached_at: Math.floor(Date.now() / 1000),
+            stale: false,
           })
         })
         return
@@ -932,6 +1023,12 @@ try {
       err: document.querySelector('.new-agent-err')?.textContent,
       fieldErr: [...document.querySelectorAll('.new-agent-field-err')].map((e) => e.textContent),
       modelText: document.querySelector('.new-agent-model-trigger')?.textContent,
+      activeType: document.activeElement?.getAttribute('type'),
+      openLists: [...document.querySelectorAll('.listbox-select-pop, .listbox-select-sheet, [role="menu"]')].map((e) => ({
+        cls: e.className,
+        query: e.querySelector('input')?.value,
+        options: [...e.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"]')].map((o) => o.textContent.trim()).slice(0, 40),
+      })),
     })`).catch(() => null)
     const reqs = await getRequests().catch(() => null)
     throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)} reqs=${JSON.stringify(reqs)} trouble=${JSON.stringify(pageTrouble.slice(-8))} open=${JSON.stringify([...openRequests.values()].slice(-12))})`)
@@ -1087,6 +1184,14 @@ try {
     assert.equal(hasQuick, false, `${ctx}: .quick-new must never exist`)
   }
 
+  // The terminal takes the focus once, as it is put on the page. Moving it to the
+  // bar before then is undone, and the key that follows goes to the terminal: wait
+  // for the terminal first.
+  const focusTermBar = async (label) => {
+    await waitFor(`Boolean(document.querySelector('.term-root .xterm textarea') && document.querySelector('.term-bar button'))`, label + ' (terminal on the page)')
+    await waitFor(`(() => { const b = document.querySelector('.term-bar button'); b?.focus(); return Boolean(b) && document.activeElement === b })()`, label)
+  }
+
   const waitForDialogOpen = async (ctx) => {
     await waitFor(
       `(() => { const d = document.querySelector('.new-agent-dialog'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
@@ -1200,7 +1305,7 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('open -> Enter launch')
   await waitFor(
-    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('gpt-5.3-codex')`,
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('GPT-6.3-Astra')`,
     'launch-info loaded for default agent codex',
   )
   const preLaunch = await evalJson(`({
@@ -1321,7 +1426,7 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('keyboard rules')
   await waitFor(
-    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet') && !document.querySelector('button[type="submit"]').disabled`,
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('Sonnet 5.5') && !document.querySelector('button[type="submit"]').disabled`,
     'preflight & models settled for keyboard rules',
   )
 
@@ -1351,20 +1456,15 @@ try {
   assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in open Session listbox must NEVER submit')
 
-  // 5c. Item 2: Model <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
+  // 5c. Item 2: Model ListboxSelect open -> Ctrl+Enter inside portaled listbox NEVER submits!
   await evalJson(`document.getElementById('new-agent-model-select').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-model-select'`, 'model select focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'Enter on Model opens menu')
-  await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
-  await waitFor(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'model menuitem focused')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in portaled Model menu!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Model menu must keep dialog open')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model menu must NEVER submit')
-  if (await evalJson(`Boolean(document.querySelector('[role="menu"]'))`)) {
-    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await waitFor(`!document.querySelector('[role="menu"]')`, 'Model menu closed')
-  }
+  await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'Enter on Model opens listbox')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in open Model listbox!
+  await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed Model listbox')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Model listbox must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
   //     AND Item 7: ~/shared/projects/corral-api and /home/ihainan/shared/projects/corral-api stay separate!
@@ -1443,7 +1543,7 @@ try {
   )
   assert.equal(checkedAfterDirDigit, 'Claude Code', 'typing inside dir input must not switch agent card')
   await waitFor(
-    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet') && !document.querySelector('button[type="submit"]').disabled`,
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('Sonnet 5.5') && !document.querySelector('button[type="submit"]').disabled`,
     'preflight settled for /sub path',
   )
 
@@ -1564,7 +1664,7 @@ try {
   )
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('gpt-5.3-codex')`,
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('GPT-6.3-Astra')`,
     'Item 4d: launchInfo landed after cancel',
   )
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4d: field edit during wait must cancel pending start')
@@ -1690,8 +1790,7 @@ try {
   // Wait until terminal page has fetched /api/sessions (knownSession('sess-b') ready)
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'Item 6: terminal bar ready on /t/sess-b')
   // Move focus out of .xterm canvas onto the terminal bar (since default keysFirst is 'terminal')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
-  await waitFor(`!document.activeElement?.closest('.xterm')`, 'Item 6a: focus on terminal bar outside .xterm')
+  await focusTermBar('Item 6a: focus on terminal bar outside .xterm')
   // 9a. Alt+N from /t/sess-b
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 6a: Alt+N from /t/sess-b')
@@ -1774,7 +1873,7 @@ try {
   await setGate({ name: 'launchInfo', hold: false })
   await setGate({ name: 'models', hold: false })
   await waitFor(
-    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet')`,
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('Sonnet 5.5')`,
     'model info finished loading after gate release',
   )
   const modelRectAfterLoading = await evalJson(`(() => {
@@ -1870,8 +1969,7 @@ try {
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-1a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-1a: /api/sessions held at server gate')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
-  await waitFor(`!document.activeElement?.closest('.xterm')`, 'R3-1a: focus on terminal bar')
+  await focusTermBar('R3-1a: focus on terminal bar')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1a: Alt+N from /t/sess-b while /api/sessions pending')
   const r3PendingState = await evalJson(`({
@@ -1921,7 +2019,7 @@ try {
     route: '/t/sess-plain3',
   })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1b: /t/sess-plain3 mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1b: Alt+N from plain shell on Host 3')
   await waitFor(
@@ -1958,7 +2056,7 @@ try {
   //        back minutes later), and still let another host's session be picked.
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, betaReconnecting: true, route: '/t/sess-b' })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1c: /t/sess-b mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1c: Alt+N from a reconnecting terminal')
   await waitFor(
@@ -2214,16 +2312,16 @@ try {
       name: 'model',
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'R3-3 model menu')
-        await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((el) => /custom/i.test(el.textContent || '')).click()`)
+        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 model listbox')
+        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
       },
     },
     {
       name: 'customModel',
       setup: async () => {
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'R3-3 customModel setup menu')
-        await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((el) => /custom/i.test(el.textContent || '')).click()`)
+        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 customModel setup listbox')
+        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
         await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 customModel input')
       },
       edit: async () => {
@@ -2395,7 +2493,7 @@ try {
     },
   })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-5: /t/sess-b mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-5: legacy global dir vs Host B default')
   assert.equal(
@@ -2563,10 +2661,19 @@ try {
         '.new-agent-dir-browse',
         '.new-agent-kinds [role="radio"]',
         '#new-agent-model-select',
-        '.new-agent-model-refresh',
+        '#new-agent-effort-select',
         '.new-agent-more-toggle',
         '.dialog-actions > button',
       ];
+      const modelTrigRect = dlg.querySelector('#new-agent-model-select')?.getBoundingClientRect();
+      const effortTrigRect = dlg.querySelector('#new-agent-effort-select')?.getBoundingClientRect();
+      const modelEffortAligned = Boolean(
+        modelTrigRect &&
+          effortTrigRect &&
+          Math.abs(modelTrigRect.top - effortTrigRect.top) <= 1.5 &&
+          Math.abs(modelTrigRect.height - effortTrigRect.height) <= 1.5 &&
+          effortTrigRect.left > modelTrigRect.right,
+      );
       const interactive = [];
       for (const sel of requiredSelectors) {
         const found = [...dlg.querySelectorAll(sel)];
@@ -2610,6 +2717,9 @@ try {
         dispBounds: { l: Math.round(dispRect.left), r: Math.round(dispRect.right), firstBtnL: Math.round(firstBtnLeft) },
         dirDisplayText: rawText,
         touchIssues,
+        modelEffortAligned,
+        modelTrigRect: modelTrigRect ? { t: Math.round(modelTrigRect.top), h: Math.round(modelTrigRect.height), r: Math.round(modelTrigRect.right) } : null,
+        effortTrigRect: effortTrigRect ? { t: Math.round(effortTrigRect.top), h: Math.round(effortTrigRect.height), l: Math.round(effortTrigRect.left) } : null,
         activeTag,
         activeRole,
         docOverflow,
@@ -2639,6 +2749,13 @@ try {
       m.tailVisibleInBox,
       true,
       `[${tag}] trailing '/terminal' must be visibly rendered inside dir box (rects=${JSON.stringify(m.tailRects)} bounds=${JSON.stringify(m.dispBounds)})`,
+    )
+
+    // Model & Effort triggers sit side-by-side on the same row with equal height
+    assert.equal(
+      m.modelEffortAligned,
+      true,
+      `[${tag}] model & effort triggers must be on the same row and equal height (model=${JSON.stringify(m.modelTrigRect)} effort=${JSON.stringify(m.effortTrigRect)})`,
     )
 
     // No horizontal overflow
@@ -2675,19 +2792,243 @@ try {
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
           await waitForDialogOpen(`geometry ${vp.width} ${lang} ${theme} ${agentCount}`)
           await waitFor(
-            `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet')`,
+            `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('Sonnet 5.5')`,
             `geometry model loaded ${vp.width} ${lang} ${theme} ${agentCount}`,
           )
           await checkDialogGeometry({ width: vp.width, lang, theme, agentCount, mobile: vp.mobile })
+          // Check both Model and Effort menus fit completely inside the visible viewport.
+          if (agentCount === 5) {
+            for (const trigId of ['new-agent-model-select', 'new-agent-effort-select']) {
+              await evalJson(`document.getElementById('${trigId}').click()`)
+              await waitFor(
+                `(() => {
+                  const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+                  if (!el) return false;
+                  const anims = el.getAnimations ? el.getAnimations() : [];
+                  return anims.every((a) => a.playState !== 'running');
+                })()`,
+                `open ${trigId} at ${vp.width} ${lang} ${theme}`,
+              )
+              const popCheck = await evalJson(`(() => {
+                const el = document.querySelector('.listbox-select-pop') || document.querySelector('.listbox-select-sheet');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                const vw = window.innerWidth;
+                const vh = window.innerHeight;
+                const opts = [...el.querySelectorAll('[role="option"]')];
+                const minRowH = opts.length ? Math.min(...opts.map((o) => o.getBoundingClientRect().height)) : 0;
+                return {
+                  inView: r.left >= -1 && r.top >= -1 && r.right <= vw + 1 && r.bottom <= vh + 1,
+                  r: { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) },
+                  vw,
+                  vh,
+                  optCount: opts.length,
+                  minRowH: Math.round(minRowH),
+                };
+              })()`)
+              assert.ok(popCheck && popCheck.optCount > 0, `[${vp.width} ${lang} ${theme}] ${trigId} must have options`)
+              assert.equal(
+                popCheck.inView,
+                true,
+                `[${vp.width} ${lang} ${theme}] ${trigId} menu must stay inside viewport (${JSON.stringify(popCheck)})`,
+              )
+              if (vp.width <= 520) {
+                assert.ok(popCheck.minRowH >= 44, `[${vp.width} ${lang} ${theme}] ${trigId} phone row height ${popCheck.minRowH} must be >= 44`)
+              }
+              await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+              await waitFor(
+                `!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`,
+                `close ${trigId} at ${vp.width} ${lang} ${theme}`,
+              )
+            }
+          }
         }
       }
     }
   }
 
   // =========================================================================
+  // 11b. All 5 agents model + effort pickers, icons, grouping, pi absence,
+  //      and exact launch POST request bodies
+  // =========================================================================
+  {
+    await openAgentsPage({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, agentCount: 5 })
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('5-agent model & effort audit')
+
+    // Resume tab has NO pi chip
+    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+    await waitFor(`document.querySelectorAll('.new-agent-chips .new-agent-chip').length >= 1`, 'resume chips')
+    const resumeChips = await evalJson(`[...document.querySelectorAll('.new-agent-chips .new-agent-chip')].map((el) => el.textContent.trim().toLowerCase())`)
+    assert.ok(!resumeChips.includes('pi'), `pi must not appear in resume filter chips: ${JSON.stringify(resumeChips)}`)
+    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
+    await waitFor(`Boolean(document.getElementById('new-agent-model-select'))`, 'back on new tab')
+
+    const pickAgent = async (idx) => {
+      await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${idx}].click()`)
+    }
+    const openModelMenu = async () => {
+      await evalJson(`document.getElementById('new-agent-model-select').click()`)
+      await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'model menu opened')
+    }
+    const closePop = async () => {
+      if (await evalJson(`Boolean(document.querySelector('.listbox-select-pop, .listbox-select-sheet'))`)) {
+        await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+        await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'menu closed')
+      }
+    }
+    const auditModelIcons = async (agentName) => {
+      const rows = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => {
+        const ic = el.querySelector('.convo-model-ic');
+        const svg = ic?.tagName?.toLowerCase() === 'svg' ? ic : ic?.querySelector('svg');
+        return {
+          text: el.textContent.trim(),
+          family: ic?.getAttribute('data-model-family') || null,
+          hasIcon: Boolean(ic && svg),
+        };
+      })`)
+      assert.ok(rows.length >= 2, `${agentName}: expected model rows`)
+      for (const r of rows) {
+        assert.equal(r.hasIcon, true, `${agentName}: row "${r.text}" must render an icon`)
+      }
+      return rows
+    }
+
+    // 1) Claude: Claude icon on all Claude rows, Haiku disables effort, submit Opus + Max -> { model: 'opus', effort: 'max' }
+    await pickAgent(0)
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Sonnet 5.5')`, 'claude host default resolved to Sonnet 5.5')
+    await openModelMenu()
+    const claudeRows = await auditModelIcons('claude')
+    assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
+    // Select Haiku -> effort disabled
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 5.5')).click()`)
+    await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
+    // Select Opus 5.5 + Max -> submit
+    await openModelMenu()
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5')).click()`)
+    await waitFor(`document.getElementById('new-agent-effort-select').disabled === false`, 'Opus enables effort')
+    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'claude effort menu opened')
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '最高').click()`)
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'claude dialog closed after submit')
+    await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'claude submitted')
+    const claudeReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+    assert.equal(claudeReq.kind, 'claude')
+    assert.equal(claudeReq.model, 'opus')
+    assert.equal(claudeReq.effort, 'max')
+
+    // 2) Codex: 9 models, Ultra & Persistent capitalized, host config + Ultra -> { effort: 'ultra' } (no model!)
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('codex audit')
+    await pickAgent(1)
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('GPT-6.3-Astra')`, 'codex loaded')
+    await openModelMenu()
+    const codexRows = await auditModelIcons('codex')
+    assert.equal(codexRows.length, 9 + 2, `Codex expected 9 models + default + custom, got ${codexRows.length}`)
+    await closePop()
+    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'codex effort menu opened')
+    const codexEffLabels = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => el.textContent.trim())`)
+    assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Ultra').click()`)
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'codex dialog closed after submit')
+    await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'codex submitted')
+    const codexReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+    assert.equal(codexReq.kind, 'codex')
+    assert.equal(codexReq.model, undefined, 'Codex following host config with effort override must omit model')
+    assert.equal(codexReq.effort, 'ultra')
+
+    // 3) Devin: 12 grouped rows (== group count), searchable, select SWE-2.1 + High -> { model: 'swe-2.1-high' } (no effort!)
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('devin audit')
+    await pickAgent(2)
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('SWE-2.1')`, 'devin loaded')
+    await openModelMenu()
+    assert.equal(await evalJson(`Boolean(document.querySelector('.listbox-select-search input'))`), true, 'Devin (>10 models) must show search box')
+    const devinRows = await auditModelIcons('devin')
+    assert.equal(devinRows.length, 12 + 2, `Devin model rows must equal group count (12) + default + custom, got ${devinRows.length}`)
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'SWE-2.1').click()`)
+    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'devin effort menu opened')
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '高').click()`)
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'devin dialog closed after submit')
+    await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'devin submitted')
+    const devinReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+    assert.equal(devinReq.kind, 'devin')
+    assert.equal(devinReq.model, 'swe-2.1-high')
+    assert.equal(devinReq.effort, undefined, 'Devin must pass variant slug via model, not effort')
+
+    // 4) OpenCode: no effort box, prefix groups OpenCode Go & OpenCode Zen, rows strip prefix, search matches prefix, submits full value!
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('opencode audit')
+    await pickAgent(3)
+    await waitFor(`document.getElementById('new-agent-effort-select') === null`, 'OpenCode hides effort box')
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('deepseek-r1')`, 'OpenCode host default resolved')
+    await openModelMenu()
+    const ocGroups = await evalJson(`[...document.querySelectorAll('.listbox-select-group')].map((el) => el.textContent.trim())`)
+    assert.deepEqual(ocGroups, ['OpenCode Go', 'OpenCode Zen'], `OpenCode group headers mismatch: ${JSON.stringify(ocGroups)}`)
+    const ocRows = await auditModelIcons('opencode')
+    assert.ok(ocRows.some((r) => r.text === 'kimi-k2.5' && r.family === 'kimi'), 'OpenCode kimi row strips prefix and uses kimi icon')
+    assert.ok(ocRows.some((r) => r.text === 'hy4-flash' && r.family === 'hunyuan'), 'OpenCode hy4-flash uses hunyuan icon')
+    assert.ok(ocRows.some((r) => r.text === 'big-pickle' && r.family === 'fallback'), 'OpenCode big-pickle uses neutral fallback icon')
+    // Search by prefix "opencode-go"
+    await evalJson(`(() => {
+      const inp = document.querySelector('.listbox-select-search input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'opencode-go');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'kimi-k2.5').click()`)
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'opencode dialog closed after submit')
+    await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'opencode submitted')
+    const ocReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+    assert.equal(ocReq.kind, 'opencode')
+    assert.equal(ocReq.model, 'opencode-go/kimi-k2.5')
+    assert.equal(ocReq.effort, undefined)
+
+    // 5) Antigravity: 5 grouped rows, select Gemini 4 Neon + Low -> { model: 'gemini-4-neon-low' }
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('agy audit')
+    await pickAgent(4)
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Gemini 4 Neon')`, 'agy loaded')
+    await openModelMenu()
+    const agyRows = await auditModelIcons('agy')
+    assert.equal(agyRows.length, 5 + 2, `Agy expected 5 grouped models + default + custom, got ${agyRows.length}`)
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Gemini 4 Neon').click()`)
+    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'agy effort menu opened')
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '低').click()`)
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'agy dialog closed after submit')
+    await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'agy submitted')
+    const agyReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+    assert.equal(agyReq.kind, 'agy')
+    assert.equal(agyReq.model, 'gemini-4-neon-low')
+    assert.equal(agyReq.effort, undefined)
+  }
+
+  // =========================================================================
   // 12. Optional screenshot capture (.brief/shots) when --shots-dir is passed
+  //     5 agents x (model menu open, effort menu open) x 390/820/1440 (zh-CN light),
+  //     plus en dark at 390 & 1440.
   // =========================================================================
   if (shotsDirArg) {
+    const agentSpecs = [
+      { idx: 0, slug: 'claude', waitText: 'Sonnet 5.5', hasEffort: true },
+      { idx: 1, slug: 'codex', waitText: 'GPT-6.3-Astra', hasEffort: true },
+      { idx: 2, slug: 'devin', waitText: 'SWE-2.1', hasEffort: true },
+      { idx: 3, slug: 'opencode', waitText: 'deepseek-r1', hasEffort: false },
+      { idx: 4, slug: 'agy', waitText: 'Gemini 4 Neon', hasEffort: true },
+    ]
     const captureSet = async (lang, theme, widths) => {
       for (const vp of widths) {
         await openAgentsPage({
@@ -2700,64 +3041,53 @@ try {
           preflightMode: 'ok',
         })
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitForDialogOpen(`shot new ${vp.width} ${lang} ${theme}`)
-        await waitFor(
-          `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet')`,
-          `shot model loaded ${vp.width} ${lang} ${theme}`,
-        )
-        await shot(`${lang}-${theme}-${vp.width}-new`)
+        await waitForDialogOpen(`shot base ${vp.width} ${lang} ${theme}`)
+        for (const ag of agentSpecs) {
+          await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${ag.idx}].click()`)
+          await waitFor(
+            `document.querySelector('.new-agent-model-trigger')?.textContent?.includes(${JSON.stringify(ag.waitText)})`,
+            `shot ${ag.slug} loaded ${vp.width} ${lang} ${theme}`,
+          )
+          if (ag.idx === 0) {
+            await shot(`${lang}-${theme}-${vp.width}-resting`)
+          }
+          // Model menu open
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(
+            `(() => {
+              const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+              if (!el) return false;
+              const anims = el.getAnimations ? el.getAnimations() : [];
+              return anims.every((a) => a.playState !== 'running');
+            })()`,
+            `shot ${ag.slug} model menu ${vp.width}`,
+          )
+          await shot(`${lang}-${theme}-${vp.width}-${ag.slug}-model`)
+          await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+          await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, `shot close ${ag.slug} model`)
 
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input'))`, `shot more ${vp.width}`)
-        await shot(`${lang}-${theme}-${vp.width}-more`)
-
-        await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
-        await waitFor(`document.querySelectorAll('.new-agent-olds [role="option"]').length >= 1`, `shot resume ${vp.width}`)
-        await shot(`${lang}-${theme}-${vp.width}-resume`)
-
-        await openAgentsPage({
-          lang,
-          theme,
-          width: vp.width,
-          height: vp.height,
-          mobile: vp.mobile,
-          agentCount: 5,
-          preflightMode: 'missing_dir',
-        })
-        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitForDialogOpen(`shot preflight ${vp.width} ${lang} ${theme}`)
-        await waitFor(
-          `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('button[type="submit"]').disabled`,
-          `shot preflight err ${vp.width}`,
-        )
-        await shot(`${lang}-${theme}-${vp.width}-preflight`)
+          // Effort menu open (where supported)
+          if (ag.hasEffort) {
+            await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+            await waitFor(
+              `(() => {
+                const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+                if (!el) return false;
+                const anims = el.getAnimations ? el.getAnimations() : [];
+                return anims.every((a) => a.playState !== 'running');
+              })()`,
+              `shot ${ag.slug} effort menu ${vp.width}`,
+            )
+            await shot(`${lang}-${theme}-${vp.width}-${ag.slug}-effort`)
+            await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+            await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, `shot close ${ag.slug} effort`)
+          }
+        }
       }
     }
 
     await captureSet('zh-CN', 'light', viewports)
     await captureSet('en', 'dark', [viewports[0], viewports[2]])
-    for (const extra of [
-      { lang: 'en', theme: 'light', vp: viewports[2], name: 'en-light-1440-new' },
-      { lang: 'en', theme: 'light', vp: viewports[0], name: 'en-light-390-new' },
-      { lang: 'zh-CN', theme: 'dark', vp: viewports[2], name: 'zh-CN-dark-1440-new' },
-    ]) {
-      await openAgentsPage({
-        lang: extra.lang,
-        theme: extra.theme,
-        width: extra.vp.width,
-        height: extra.vp.height,
-        mobile: extra.vp.mobile,
-        agentCount: 5,
-        preflightMode: 'ok',
-      })
-      await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-      await waitForDialogOpen(`shot ${extra.name}`)
-      await waitFor(
-        `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet')`,
-        `shot model loaded ${extra.name}`,
-      )
-      await shot(extra.name)
-    }
   }
 
   console.log('test-new-agent-dialog-e2e: all tests passed')
