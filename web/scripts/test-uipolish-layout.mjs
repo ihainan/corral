@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -2108,6 +2108,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               { name: 'hover', value: 'hover' },
             ],
       })
+      await waitViewportReady(evalJson, width, height, { mobile: touch })
     }
     const WARMUP_TIMEOUT_MS = 60000
     const CHECK_TIMEOUT_MS = 30000
@@ -2259,7 +2260,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             assert.ok(d <= 1.5, `${ctx} session group header icon & label vertically centered (delta=${d.toFixed(2)})`)
           }
           if (shotsDirArg) {
-            await new Promise((r) => setTimeout(r, 260))
+            await waitGeometryStable(
+              evalJson,
+              `(() => {
+                const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet, .dialog');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+              })()`,
+              `${ctx} mux-picker screenshot geometry`,
+            )
             mkdirSync(shotsDirArg, { recursive: true })
             const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
             writeFileSync(join(shotsDirArg, `mux-${width}-${theme}-${lang}.png`), Buffer.from(data, 'base64'))
@@ -2737,27 +2747,40 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           [1440, 600],
         ]) {
           await setViewport(vw, vh, false)
-          await new Promise((r) => setTimeout(r, 60))
           await evalJson(`document.getElementById('new-agent-session-select').click()`)
           await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, `mux live R3-1 ${vw}x${vh}: popover opened`)
-          const footerCheck = await evalJson(`(() => {
-            const dlg = document.querySelector('.new-agent-dialog');
-            const actions = dlg?.querySelector('.dialog-actions');
-            const btns = [...(actions?.querySelectorAll('button') ?? [])];
-            const dRect = dlg.getBoundingClientRect();
-            const aRect = actions.getBoundingClientRect();
-            const aStyle = getComputedStyle(actions);
-            return {
-              sticky: aStyle.position === 'sticky',
-              btnCount: btns.length,
-              actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
-              actionsInsideViewport: aRect.top >= 0 && aRect.bottom <= window.innerHeight + 1,
-              btnsVisible: btns.every((b) => {
-                const r = b.getBoundingClientRect();
-                return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
-              }),
-            };
-          })()`)
+          const footerCheck = await waitGeometryStable(
+            evalJson,
+            `(() => {
+              const dlg = document.querySelector('.new-agent-dialog');
+              const actions = dlg?.querySelector('.dialog-actions');
+              const pop = document.querySelector('.listbox-select-pop[role="listbox"]');
+              if (!dlg || !actions || !pop) return null;
+              const btns = [...actions.querySelectorAll('button')];
+              const dRect = dlg.getBoundingClientRect();
+              const aRect = actions.getBoundingClientRect();
+              const pRect = pop.getBoundingClientRect();
+              const aStyle = getComputedStyle(actions);
+              return {
+                sticky: aStyle.position === 'sticky',
+                btnCount: btns.length,
+                innerHeight: window.innerHeight,
+                dlgTop: Math.round(dRect.top),
+                dlgBottom: Math.round(dRect.bottom),
+                actTop: Math.round(aRect.top),
+                actBottom: Math.round(aRect.bottom),
+                popTop: Math.round(pRect.top),
+                popBottom: Math.round(pRect.bottom),
+                actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+                actionsInsideViewport: aRect.top >= 0 && aRect.bottom <= window.innerHeight + 1,
+                btnsVisible: btns.every((b) => {
+                  const r = b.getBoundingClientRect();
+                  return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+                }),
+              };
+            })()`,
+            `mux live R3-1 ${vw}x${vh} dialog footer geometry`,
+          )
           assert.equal(footerCheck.sticky, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays position:sticky with popover open`)
           assert.ok(footerCheck.btnCount >= 2, `[mux live R3-1 ${vw}x${vh}] Cancel and Start buttons present`)
           assert.equal(footerCheck.actionsInsideDialog, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within dialog visible rect (${JSON.stringify(footerCheck)})`)
@@ -2768,7 +2791,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         }
 
         await setViewport(1440, 900, false)
-        await new Promise((r) => setTimeout(r, 60))
 
         // Finding 1: Open [sBeta, sAlpha, sAlpine], highlight sAlpha (index 1), remove sBeta -> Enter confirms sAlpha (NOT sAlpine!)
         await setLiveSessions([sBeta, sAlpha, sAlpine])
@@ -2874,7 +2896,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
         await waitFor(`Boolean(document.querySelector('.listbox-select-sheet[role="dialog"]'))`, 'mux live R3-5: 510px opened sheet dialog')
         await setViewport(530, 700, false)
-        await new Promise((r) => setTimeout(r, 80))
         const afterWiden = await evalJson(`(() => {
           const trig = document.getElementById('new-agent-session-select');
           const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
@@ -2892,7 +2913,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
         await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, 'mux live R3-5: 530px opened desktop listbox')
         await setViewport(510, 700, false)
-        await new Promise((r) => setTimeout(r, 80))
         const afterNarrow = await evalJson(`(() => {
           const trig = document.getElementById('new-agent-session-select');
           const ctrl = document.getElementById(trig?.getAttribute('aria-controls') || '');
@@ -2923,25 +2943,39 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await waitFor(`Boolean(document.querySelector('.listbox-select-sheet [role="listbox"]'))`, 'mux live F7 touch: bottom sheet opened')
 
         // Round 3 Item 1 (390x700 touch): both underlying dialog footer buttons and sheet Cancel remain inside their dialogs & viewport
-        const touchFooterCheck = await evalJson(`(() => {
-          const dlg = document.querySelector('.new-agent-dialog');
-          const actions = dlg?.querySelector('.dialog-actions');
-          const dRect = dlg.getBoundingClientRect();
-          const aRect = actions.getBoundingClientRect();
-          const btns = [...(actions?.querySelectorAll('button') ?? [])];
-          const sheet = document.querySelector('.listbox-select-sheet');
-          const sRect = sheet.getBoundingClientRect();
-          const cancelBtn = sheet.querySelector('button.btn-block');
-          const cRect = cancelBtn.getBoundingClientRect();
-          return {
-            dlgBtnsVisible: btns.length >= 2 && btns.every((b) => {
-              const r = b.getBoundingClientRect();
-              return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
-            }),
-            actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
-            sheetCancelVisible: cRect.height >= 28 && cRect.top >= sRect.top - 1 && cRect.bottom <= sRect.bottom + 1 && cRect.bottom <= window.innerHeight + 1,
-          };
-        })()`)
+        const touchFooterCheck = await waitGeometryStable(
+          evalJson,
+          `(() => {
+            const dlg = document.querySelector('.new-agent-dialog');
+            const actions = dlg?.querySelector('.dialog-actions');
+            const sheet = document.querySelector('.listbox-select-sheet');
+            const cancelBtn = sheet?.querySelector('button.btn-block');
+            if (!dlg || !actions || !sheet || !cancelBtn) return null;
+            const dRect = dlg.getBoundingClientRect();
+            const aRect = actions.getBoundingClientRect();
+            const btns = [...actions.querySelectorAll('button')];
+            const sRect = sheet.getBoundingClientRect();
+            const cRect = cancelBtn.getBoundingClientRect();
+            return {
+              innerHeight: window.innerHeight,
+              dlgTop: Math.round(dRect.top),
+              dlgBottom: Math.round(dRect.bottom),
+              actTop: Math.round(aRect.top),
+              actBottom: Math.round(aRect.bottom),
+              sheetTop: Math.round(sRect.top),
+              sheetBottom: Math.round(sRect.bottom),
+              cancelTop: Math.round(cRect.top),
+              cancelBottom: Math.round(cRect.bottom),
+              dlgBtnsVisible: btns.length >= 2 && btns.every((b) => {
+                const r = b.getBoundingClientRect();
+                return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
+              }),
+              actionsInsideDialog: aRect.top >= dRect.top - 1 && aRect.bottom <= dRect.bottom + 1,
+              sheetCancelVisible: cRect.height >= 28 && cRect.top >= sRect.top - 1 && cRect.bottom <= sRect.bottom + 1 && cRect.bottom <= window.innerHeight + 1,
+            };
+          })()`,
+          'mux live R3-1 390x700 touch dialog & sheet geometry',
+        )
         assert.equal(touchFooterCheck.actionsInsideDialog, true, `[mux live R3-1 390x700] dialog footer stays inside dialog (${JSON.stringify(touchFooterCheck)})`)
         assert.equal(touchFooterCheck.dlgBtnsVisible, true, `[mux live R3-1 390x700] Cancel/Start buttons stay inside dialog viewport (${JSON.stringify(touchFooterCheck)})`)
         assert.equal(touchFooterCheck.sheetCancelVisible, true, `[mux live R3-1 390x700] sheet Cancel button stays visible (${JSON.stringify(touchFooterCheck)})`)
@@ -3199,7 +3233,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
                   await cdp('Page.bringToFront')
                   await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
                   await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, `listboxscroll shot ${w} ${theme} ${lang}: dialog open`)
-                  await new Promise((r) => setTimeout(r, 220))
+                  await waitGeometryStable(
+                    evalJson,
+                    `(() => {
+                      const dlg = document.querySelector('.new-agent-dialog');
+                      if (!dlg) return null;
+                      const r = dlg.getBoundingClientRect();
+                      return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+                    })()`,
+                    `listboxscroll shot ${w} ${theme} ${lang} dialog geometry`,
+                  )
                   await evalJson(`(async () => {
                     const inp = document.getElementById('new-agent-dir-input');
                     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -3785,7 +3828,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // Open Settings modal from the Rail icon
       await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
       await waitFor(`document.querySelector('.dialog.settings-modal')`, `${label} modal opened from rail`)
-      await new Promise((r) => setTimeout(r, 80))
+      await waitGeometryStable(
+        evalJson,
+        `(() => {
+          const dlg = document.querySelector('.dialog.settings-modal');
+          if (!dlg) return null;
+          const r = dlg.getBoundingClientRect();
+          return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+        })()`,
+        `${label} settings modal geometry`,
+      )
 
       const modalInfo = await evalJson(`(() => {
         const dlg = document.querySelector('.dialog.settings-modal');
@@ -3957,7 +4009,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // Rotate portrait -> landscape
     await setViewport(1180, 820, true)
-    await new Promise((r) => setTimeout(r, 80))
     const afterRotate = await evalJson(`({
       modalOpen: !!document.querySelector('.dialog.settings-modal'),
       val: document.getElementById('s-display')?.value,
@@ -3969,18 +4020,28 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // Narrow below 820px (iPad Split View 500x820)
     await setViewport(500, 820, true)
-    await new Promise((r) => setTimeout(r, 80))
-    const afterSplitView = await evalJson(`(() => {
-      const dlg = document.querySelector('.dialog.settings-modal');
-      const side = dlg?.querySelector('.sm-side');
-      const main = dlg?.querySelector('.sm-main');
-      return {
-        modalOpen: !!dlg,
-        val: document.getElementById('s-display')?.value,
-        dlgW: dlg ? Math.round(dlg.getBoundingClientRect().width) : 0,
-        stacked: side && main ? side.getBoundingClientRect().bottom <= main.getBoundingClientRect().top + 1 : false,
-      };
-    })()`)
+    const afterSplitView = await waitGeometryStable(
+      evalJson,
+      `(() => {
+        const dlg = document.querySelector('.dialog.settings-modal');
+        if (!dlg) return null;
+        const side = dlg.querySelector('.sm-side');
+        const main = dlg.querySelector('.sm-main');
+        const dr = dlg.getBoundingClientRect();
+        const sr = side?.getBoundingClientRect();
+        const mr = main?.getBoundingClientRect();
+        return {
+          modalOpen: true,
+          val: document.getElementById('s-display')?.value,
+          dlgW: Math.round(dr.width),
+          dlgH: Math.round(dr.height),
+          sideBottom: sr ? Math.round(sr.bottom) : null,
+          mainTop: mr ? Math.round(mr.top) : null,
+          stacked: sr && mr ? sr.bottom <= mr.top + 1 : false,
+        };
+      })()`,
+      'split view 500x820 settings modal geometry',
+    )
     assert.equal(afterSplitView.modalOpen, true, 'split view (<820px) keeps open Settings modal until closed')
     assert.equal(afterSplitView.val, 'Unsaved Tablet Draft', 'split view (<820px) preserves unsaved input')
     assert.ok(afterSplitView.dlgW <= 500, `split view modal fits within 500px (got ${afterSplitView.dlgW})`)
@@ -4854,6 +4915,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
                 ]),
           ],
         })
+        await waitViewportReady(evalJson, w, h, { mobile: touch })
       }
 
       const openConvoMenuAndClick = async (pattern, label) => {
@@ -6171,7 +6233,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await evalJson(`localStorage.clear(); localStorage.setItem('corral.lang', ${JSON.stringify(fc.lang)})`)
         await navigateLiveApp('/t/sess-1?files=1')
         await waitFor(`document.querySelector('.files-dialog [data-name="README.md"]')`, `[Files ${fc.label}] listing mounted`)
-        await new Promise((r) => setTimeout(r, 80))
+        await waitGeometryStable(
+          evalJson,
+          `(() => {
+            const dlg = document.querySelector('.dialog.files-dialog');
+            if (!dlg) return null;
+            const r = dlg.getBoundingClientRect();
+            return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+          })()`,
+          `[Files ${fc.label}] FilesDialog geometry`,
+        )
 
         const dlgGeo = await evalJson(`(() => {
           const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -6224,7 +6295,17 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Open Markdown preview -> long URL wraps with zero horizontal overflow + theme matches terminal scheme
         await evalJson(`document.querySelector('.files-dialog [data-name="README.md"] .files-entry').click()`)
         await waitFor(`document.querySelector('.text-preview-md')`, `[Files ${fc.label}] Markdown preview mounted`)
-        await new Promise((r) => setTimeout(r, 60))
+        await waitGeometryStable(
+          evalJson,
+          `(() => {
+            const dlg = document.querySelector('.text-preview-dialog');
+            const box = document.querySelector('.text-preview');
+            if (!dlg || !box) return null;
+            const r = dlg.getBoundingClientRect();
+            return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height), scrollW: box.scrollWidth, clientW: box.clientWidth };
+          })()`,
+          `[Files ${fc.label}] Markdown preview geometry`,
+        )
         const mdGeo = await evalJson(`(() => {
           const dlg = document.querySelector('.text-preview-dialog');
           const box = document.querySelector('.text-preview');
@@ -6259,7 +6340,17 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Open code preview -> check default wrap state (ON on 390, OFF on 820/1440) and toggle behavior
         await evalJson(`document.querySelector('.files-dialog [data-name="long-line.ts"] .files-entry').click()`)
         await waitFor(`document.querySelector('.text-preview-code')`, `[Files ${fc.label}] code preview mounted`)
-        await new Promise((r) => setTimeout(r, 60))
+        await waitGeometryStable(
+          evalJson,
+          `(() => {
+            const dlg = document.querySelector('.text-preview-dialog');
+            const box = document.querySelector('.text-preview');
+            if (!dlg || !box) return null;
+            const r = dlg.getBoundingClientRect();
+            return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height), scrollW: box.scrollWidth, clientW: box.clientWidth };
+          })()`,
+          `[Files ${fc.label}] code preview geometry`,
+        )
         const codeGeo = await evalJson(`(async () => {
           const box = document.querySelector('.text-preview');
           const wrapBtn = [...document.querySelectorAll('.text-preview-dialog .dlg-tools .icon-btn')].find((b) => b.hasAttribute('aria-pressed'));

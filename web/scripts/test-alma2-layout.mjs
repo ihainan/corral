@@ -5,7 +5,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -407,13 +407,18 @@ window.__renderAlma2 = function(theme, lang, width) {
     const themes = ['light', 'dark']
     const langs = ['zh-CN', 'en']
 
-    for (const vp of widths) {
+    const setViewport = async (width, height, touch) => {
       await cdp('Emulation.setDeviceMetricsOverride', {
-        width: vp.w,
-        height: vp.h,
-        deviceScaleFactor: vp.touch ? 2 : 1,
-        mobile: vp.touch,
+        width,
+        height,
+        deviceScaleFactor: touch ? 2 : 1,
+        mobile: touch,
       })
+      await waitViewportReady(evalJson, width, height, { mobile: touch })
+    }
+
+    for (const vp of widths) {
+      await setViewport(vp.w, vp.h, vp.touch)
       for (const theme of themes) {
         for (const lang of langs) {
           const ctx = `${vp.w}px/${theme}/${lang}`
