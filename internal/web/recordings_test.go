@@ -22,11 +22,28 @@ func withRecording(t *testing.T) harnessOpt {
 	}
 }
 
+func waitSessionRecording(t *testing.T, h *harness, sessID string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if r, err := h.store.LatestRecordingBySession(t.Context(), sessID); err == nil {
+			return r.ID
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recording row for session %s never created", sessID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func waitFinished(t *testing.T, h *harness, id string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if r, err := h.store.RecordingByID(t.Context(), id); err == nil && r.EndedAt != 0 {
+			return
+		}
+		if r, err := h.store.LatestRecordingBySession(t.Context(), id); err == nil && r.EndedAt != 0 {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -55,13 +72,14 @@ func TestSessionsAreRecorded(t *testing.T) {
 	if err := sess.Write(t.Context(), []byte("echo-me-中文\n")); err != nil {
 		t.Fatal(err)
 	}
+	recID := waitSessionRecording(t, h, id)
 	time.Sleep(300 * time.Millisecond)
 	// Still recording: listed, not deletable.
-	if r := admin.do("DELETE", "/api/recordings/"+id, nil); r.Status != 409 {
+	if r := admin.do("DELETE", "/api/recordings/"+recID, nil); r.Status != 409 {
 		t.Fatalf("delete while recording: %d", r.Status)
 	}
 	mustStatus(t, bob.do("DELETE", "/api/sessions/"+id, nil), 200, "close session")
-	waitFinished(t, h, id)
+	waitFinished(t, h, recID)
 
 	list := bob.do("GET", "/api/recordings", nil).json()["recordings"].([]any)
 	if len(list) != 1 || list[0].(map[string]any)["owner_name"] != "bob" {
@@ -73,13 +91,13 @@ func TestSessionsAreRecorded(t *testing.T) {
 	if n := len(admin.do("GET", "/api/recordings", nil).json()["recordings"].([]any)); n != 1 {
 		t.Fatalf("admin sees %d recordings", n)
 	}
-	cast := bob.do("GET", "/api/recordings/"+id+"/cast", nil)
+	cast := bob.do("GET", "/api/recordings/"+recID+"/cast", nil)
 	mustStatus(t, cast, 200, "play own")
 	if !strings.HasPrefix(string(cast.Body), `{"version":2,`) || !strings.Contains(string(cast.Body), "echo-me-中文") {
 		t.Fatalf("cast: %.300s", cast.Body)
 	}
-	mustStatus(t, carol.do("GET", "/api/recordings/"+id+"/cast", nil), 404, "someone else's")
-	mustStatus(t, admin.do("GET", "/api/recordings/"+id+"/cast", nil), 200, "admin plays")
+	mustStatus(t, carol.do("GET", "/api/recordings/"+recID+"/cast", nil), 404, "someone else's")
+	mustStatus(t, admin.do("GET", "/api/recordings/"+recID+"/cast", nil), 200, "admin plays")
 	found := false
 	for _, a := range auditActions(t, h) {
 		found = found || a == "recording.view"
@@ -87,9 +105,9 @@ func TestSessionsAreRecorded(t *testing.T) {
 	if !found {
 		t.Fatal("watching is not audited")
 	}
-	mustStatus(t, bob.do("DELETE", "/api/recordings/"+id, nil), 403, "owner deletes")
-	mustStatus(t, admin.do("DELETE", "/api/recordings/"+id, nil), 200, "admin deletes")
-	if _, err := os.Stat(h.srv.recordingPath(id)); !os.IsNotExist(err) {
+	mustStatus(t, bob.do("DELETE", "/api/recordings/"+recID, nil), 403, "owner deletes")
+	mustStatus(t, admin.do("DELETE", "/api/recordings/"+recID, nil), 200, "admin deletes")
+	if _, err := os.Stat(h.srv.recordingPath(recID)); !os.IsNotExist(err) {
 		t.Fatal("file left after delete")
 	}
 }
@@ -100,21 +118,22 @@ func TestOldRecordingsArePruned(t *testing.T) {
 	srv := h.sshServer(t.TempDir())
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": h.hostFor(admin, srv.Addr.Port)})
 	id := r.json()["id"].(string)
+	recID := waitSessionRecording(t, h, id)
 	mustStatus(t, admin.do("DELETE", "/api/sessions/"+id, nil), 200, "close")
-	waitFinished(t, h, id)
+	waitFinished(t, h, recID)
 	h.srv.pruneRecordingsOnce()
-	if _, err := h.store.RecordingByID(t.Context(), id); err != nil {
+	if _, err := h.store.RecordingByID(t.Context(), recID); err != nil {
 		t.Fatal("a fresh recording was pruned")
 	}
 	old := time.Now().AddDate(0, 0, -31).Unix()
-	if err := h.store.SetRecordingEnd(t.Context(), id, old); err != nil {
+	if err := h.store.SetRecordingEnd(t.Context(), recID, old); err != nil {
 		t.Fatal(err)
 	}
 	h.srv.pruneRecordingsOnce()
-	if _, err := h.store.RecordingByID(t.Context(), id); err == nil {
+	if _, err := h.store.RecordingByID(t.Context(), recID); err == nil {
 		t.Fatal("an old recording was kept")
 	}
-	if _, err := os.Stat(h.srv.recordingPath(id)); !os.IsNotExist(err) {
+	if _, err := os.Stat(h.srv.recordingPath(recID)); !os.IsNotExist(err) {
 		t.Fatal("old file kept")
 	}
 }
@@ -136,33 +155,26 @@ func TestRecordingRetentionPrunesByEndTime(t *testing.T) {
 	}
 
 	// 1. Long-running session started 2 days ago and still recording (ended_at == 0): must NOT be pruned.
-	liveID := openRec()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := h.store.RecordingByID(t.Context(), liveID); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("live recording row never created")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	liveSessID := openRec()
+	liveID := waitSessionRecording(t, h, liveSessID)
 	twoDaysAgo := time.Now().AddDate(0, 0, -2).Unix()
 	if err := h.store.SetRecordingStart(t.Context(), liveID, twoDaysAgo); err != nil {
 		t.Fatal(err)
 	}
 
 	// 2. Recording started 2 days ago but ended just now: must NOT be pruned.
-	justEndedID := openRec()
-	mustStatus(t, admin.do("DELETE", "/api/sessions/"+justEndedID, nil), 200, "close just-ended")
+	justEndedSessID := openRec()
+	justEndedID := waitSessionRecording(t, h, justEndedSessID)
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+justEndedSessID, nil), 200, "close just-ended")
 	waitFinished(t, h, justEndedID)
 	if err := h.store.SetRecordingStart(t.Context(), justEndedID, twoDaysAgo); err != nil {
 		t.Fatal(err)
 	}
 
 	// 3. Recording ended 2 days ago: MUST be pruned.
-	expiredID := openRec()
-	mustStatus(t, admin.do("DELETE", "/api/sessions/"+expiredID, nil), 200, "close expired")
+	expiredSessID := openRec()
+	expiredID := waitSessionRecording(t, h, expiredSessID)
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+expiredSessID, nil), 200, "close expired")
 	waitFinished(t, h, expiredID)
 	threeDaysAgo := time.Now().AddDate(0, 0, -3).Unix()
 	if err := h.store.SetRecordingStart(t.Context(), expiredID, threeDaysAgo); err != nil {
@@ -185,7 +197,7 @@ func TestRecordingRetentionPrunesByEndTime(t *testing.T) {
 	}
 
 	// Clean up live session before test teardown.
-	mustStatus(t, admin.do("DELETE", "/api/sessions/"+liveID, nil), 200, "close live")
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+liveSessID, nil), 200, "close live")
 	waitFinished(t, h, liveID)
 }
 
@@ -195,13 +207,14 @@ func TestShutdownCompletesRecordings(t *testing.T) {
 	srv := h.sshServer(t.TempDir())
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": h.hostFor(admin, srv.Addr.Port)})
 	id := r.json()["id"].(string)
+	recID := waitSessionRecording(t, h, id)
 	sess, _ := h.terms.Get(h.userID(admin), id)
 	sess.Write(t.Context(), []byte("before-shutdown\n"))
 	time.Sleep(200 * time.Millisecond)
 	// As the gateway stops: terminals first, then the server.
 	h.terms.Shutdown()
 	h.srv.Close()
-	rec, err := h.store.RecordingByID(t.Context(), id)
+	rec, err := h.store.RecordingByID(t.Context(), recID)
 	if err != nil || rec.EndedAt == 0 || rec.Bytes <= 0 {
 		t.Fatalf("recording after shutdown: %+v %v", rec, err)
 	}
@@ -319,6 +332,93 @@ func TestSignInAs(t *testing.T) {
 	for in, want := range map[string]string{" BOB ": "bob", "　Bob ": "bob", "Kob": "Kob", "ÄBC": "Äbc"} {
 		if got := signInAs(in)["as"]; got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// P1-1: Restoring a recorded tmux session under its preserved SessionID after a
+// gateway restart must create a fresh recording segment with its own ID and
+// file (instead of failing on UNIQUE constraint / O_EXCL against the pre-restart
+// recording) while linking both segments to the same session_id.
+func TestRecordingSurvivesGatewayRestoreWithPreservedSessionID(t *testing.T) {
+	h := newHarness(t, withRecording(t))
+	admin := h.admin()
+	hostID, _ := statefulTmuxHost(t, h, admin)
+
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "open recorded tmux")
+	origID := r.json()["id"].(string)
+
+	// Wait until the first recording row has been created and received output.
+	waitRecCount := func(want int, wantFinished bool) []map[string]any {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			raw := admin.do("GET", "/api/recordings", nil).json()["recordings"].([]any)
+			if len(raw) >= want {
+				out := make([]map[string]any, 0, len(raw))
+				allDone := true
+				for _, x := range raw {
+					m := x.(map[string]any)
+					out = append(out, m)
+					if wantFinished && m["ended_at"].(float64) == 0 {
+						allDone = false
+					}
+				}
+				if !wantFinished || allDone {
+					return out
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("expected %d recordings (finished=%v)", want, wantFinished)
+		return nil
+	}
+	waitRecCount(1, false)
+	time.Sleep(150 * time.Millisecond)
+
+	// Clean gateway restart: finishes recording #1 and keeps open_tabs.
+	h.restart()
+	waitRecCount(1, true)
+
+	// Restore under the exact same SessionID.
+	h.restoreNow(h.kept())
+	if got := h.restored()["work"]; got != "restored" {
+		t.Fatalf("restore outcome = %q, want restored", got)
+	}
+	running := h.terms.List(h.userID(admin))
+	if len(running) != 1 || running[0].ID != origID {
+		t.Fatalf("restored session = %+v, want preserved ID %q", running, origID)
+	}
+
+	// Recording #2 must start cleanly without recording.failed, and finish when closed.
+	waitRecCount(2, false)
+	time.Sleep(150 * time.Millisecond)
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+origID, nil), 200, "close restored session")
+	recs := waitRecCount(2, true)
+
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 recording segments across restart, got %d: %+v", len(recs), recs)
+	}
+	if recs[0]["id"] == recs[1]["id"] {
+		t.Fatalf("recording segments must have distinct IDs: %+v", recs)
+	}
+	for i, rec := range recs {
+		if rec["session_id"] != origID {
+			t.Fatalf("recording[%d].session_id = %v, want %q", i, rec["session_id"], origID)
+		}
+		rid := rec["id"].(string)
+		cast := admin.do("GET", "/api/recordings/"+rid+"/cast", nil)
+		mustStatus(t, cast, 200, "play recording "+rid)
+		if !strings.HasPrefix(string(cast.Body), `{"version":2,`) {
+			t.Fatalf("recording %s invalid cast header: %.120s", rid, cast.Body)
+		}
+	}
+	for _, act := range auditActions(t, h) {
+		if act == "recording.failed" {
+			t.Fatalf("unexpected recording.failed audit entry after gateway restore")
 		}
 	}
 }

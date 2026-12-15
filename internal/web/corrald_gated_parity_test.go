@@ -548,8 +548,42 @@ func (h *isolatedTmuxHarness) setScreen(screen, title string) {
 	_ = os.Remove(filepath.Join(h.stateDir, "on_enter2.screen"))
 	_ = os.WriteFile(filepath.Join(h.stateDir, "screen.txt"), []byte(screen), 0o600)
 	_ = os.WriteFile(filepath.Join(h.stateDir, "title.txt"), []byte(title), 0o600)
-	// Wait for tmux pane to reflect updated frame & title.
-	time.Sleep(60 * time.Millisecond)
+	// Wait for the tmux pane to reflect the updated frame and title. A fixed 60ms
+	// sleep was not enough on the loaded build server (gate alma3g3: the next
+	// capture still showed the previous frame, so ocBoxDigest failed), so poll
+	// until every non-empty line of the frame and the title are visible. The wait
+	// is soft: callers whose fake agent rewrites the frame still proceed.
+	h.waitScreenShown(screen, title, 5*time.Second)
+}
+
+func (h *isolatedTmuxHarness) waitScreenShown(screen, title string, limit time.Duration) {
+	h.t.Helper()
+	var want []string
+	for _, line := range strings.Split(screen, "\n") {
+		if l := strings.TrimRight(line, " \t\r"); strings.TrimSpace(l) != "" {
+			want = append(want, strings.TrimSpace(l))
+		}
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		time.Sleep(20 * time.Millisecond)
+		cmd := exec.Command(h.tmuxBin, "-L", h.socketName, "-u", "display-message", "-p", "-t", h.paneID, "#{pane_title}")
+		cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+h.tmuxTmpDir)
+		gotTitle, _ := cmd.Output()
+		cmd = exec.Command(h.tmuxBin, "-L", h.socketName, "-u", "capture-pane", "-p", "-t", h.paneID)
+		cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+h.tmuxTmpDir)
+		pane, _ := cmd.Output()
+		ok := title == "" || strings.TrimSpace(string(gotTitle)) == strings.TrimSpace(title)
+		for _, w := range want {
+			if !ok {
+				break
+			}
+			ok = strings.Contains(string(pane), w)
+		}
+		if ok || time.Now().After(deadline) {
+			return
+		}
+	}
 }
 
 func (h *isolatedTmuxHarness) capture(ansi bool) []byte {

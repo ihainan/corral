@@ -526,8 +526,8 @@ func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
 	if len(got[0].Actions) != 0 || got[0].Answer != "" {
 		t.Fatalf("200-alnum command MUST NOT carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
 	}
-	if got[0].URL != agentAddress(sessID, "w1:p1") {
-		t.Fatalf("expected conversation URL %q, got %q", agentAddress(sessID, "w1:p1"), got[0].URL)
+	if got[0].URL != agentAddressForSession(sess, "w1:p1") {
+		t.Fatalf("expected conversation URL %q, got %q", agentAddressForSession(sess, "w1:p1"), got[0].URL)
 	}
 
 	// Case 2: Short command containing password=demo123 -> masked -> NO buttons.

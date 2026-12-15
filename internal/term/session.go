@@ -228,6 +228,7 @@ type Preview struct {
 
 type Session struct {
 	ID       string
+	BufEpoch string // random per-process ring-buffer incarnation; changes on restore even when ID is preserved
 	OwnerID  int64
 	HostID   int64
 	HostName string

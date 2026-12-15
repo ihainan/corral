@@ -237,7 +237,13 @@ export function TerminalTabs({ current }: { current: string }) {
     const inst = instanceRef.current // (the gateway's run as known when the list was asked for: see keepTabs)
     const signedIn = authGen() // (and whose: a list of another sign-in is kept as no one's)
     let readAtGw = 0
-    api<SessionInfo[]>('GET', '/api/sessions', undefined, { onResponse: (r) => (readAtGw = readAt(r)) })
+    let respInst: string | null = null
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+      onResponse: (r) => {
+        readAtGw = readAt(r)
+        respInst = r.headers.get('X-Corral-Instance')
+      },
+    })
       .then((l) => {
         // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
         if (authGen() === signedIn) noteSessions(l, readAtGw)
@@ -247,7 +253,7 @@ export function TerminalTabs({ current }: { current: string }) {
         setSessions(next)
         setInitialError('')
         setListAt(at)
-        void keepTabs(running, inst, signedIn)
+        void keepTabs(running, respInst || inst, signedIn)
       })
       // (The tabs stay as they were; the next poll tries again. The counts are said to be of before.)
       .catch((e) => {
@@ -279,11 +285,13 @@ export function TerminalTabs({ current }: { current: string }) {
     let kept = readKept(userRef.current)
     reopening.current = true
     try {
-      // (The gateway's run asked again only when tabs went, as their ids say:
-      // a restart, or closed. Not by name: another device opening them again
-      // after a restart gives new ids, of a run this page has not seen. review488)
+      // (The gateway's run asked again when tabs went OR when X-Corral-Instance
+      // changed — a restart that preserves session IDs leaves gone=false, so we
+      // must still refresh kept.instance or the first manual close after deploy
+      // would be mistaken for a restart-lost tab and reopened.)
       const gone = !!kept && kept.tabs.some((k) => !running.some((s) => s.id === k.id))
-      const b = gone || !instanceRef.current || userRef.current === undefined ? await probeBootstrap() : { instance: instanceRef.current, user: { id: userRef.current } }
+      const instanceChanged = !!inst && !!instanceRef.current && inst !== instanceRef.current
+      const b = gone || instanceChanged || !instanceRef.current || userRef.current === undefined ? await probeBootstrap() : { instance: instanceRef.current, user: { id: userRef.current } }
       if (!b?.instance || !b.user || authGen() !== signedIn) return
       instanceRef.current = b.instance
       if (userRef.current !== b.user.id) {
@@ -291,8 +299,10 @@ export function TerminalTabs({ current }: { current: string }) {
         kept = readKept(b.user.id)
       }
       // (Which to open again: by host, kind and name, as another device or
-      // tab may have opened them again already.)
-      const missing = kept ? kept.tabs.filter((k) => !keptOpen(k, running)) : []
+      // tab may have opened them again already. Exclude tabs the user already
+      // explicitly closed locally so a close before the first post-deploy poll
+      // is never undone.)
+      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !keptOpen(k, running)) : []
       const user = b.user.id
       // (A list of the run before, or of one not known: asked for again, so it is not kept as this run's.)
       if (b.instance !== inst) {
@@ -303,6 +313,7 @@ export function TerminalTabs({ current }: { current: string }) {
         let failed = 0
         for (const k of missing) {
           if (authGen() !== signedIn) return
+          if (endedAt.current.has(k.id)) continue
           try {
             const r = await api<SessionInfo | { choices?: unknown }>('POST', '/api/sessions', { host_id: k.host_id, ...estimateSize(), open: k.open })
             if (!('id' in r)) failed++

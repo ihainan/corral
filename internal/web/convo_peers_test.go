@@ -117,7 +117,7 @@ func TestPeerOnlineSenderMatchesCorralNameAndLink(t *testing.T) {
 		t.Fatalf("tmux peers = %+v, want 1", tPeers)
 	}
 	pt := tPeers["300:1200"]
-	if pt.SessionID != "sess-tmux" || pt.Pane != "" || pt.Title != "tmux-worker" || pt.HostName != "devbox" || pt.Persistence != "tmux" || pt.MuxSession != "main" {
+	if pt.SessionID != "sess-tmux" || pt.Pane != "%1" || pt.Title != "tmux-worker" || pt.HostName != "devbox" || pt.Persistence != "tmux" || pt.MuxSession != "main" {
 		t.Fatalf("tmux pt = %+v", pt)
 	}
 }
@@ -712,5 +712,72 @@ func TestPeerTitleMatchesSidebarNamingRule(t *testing.T) {
 	peersAfterUnlink := srv.resolveConvoPeers(sess, &convoState{parser: parser})
 	if got := peersAfterUnlink["102:1002"].Title; got != "Main Agent" {
 		t.Fatalf("after lineage unlink, w1:p2 title = %q, want %q", got, "Main Agent")
+	}
+}
+
+// P1-2 + P3-9 + P3-10: Tmux peer info preserves leading/trailing whitespace
+// and up to 256-byte session names, and carries tmux server identity fields.
+func TestPeerTmuxIdentityAndWhitespaceSessionName(t *testing.T) {
+	cfg := "1|10.0.0.1|22|alice|password|0"
+	longName := " " + strings.Repeat("a", 180) + " "
+	tmuxSess := &term.Session{
+		ID:             "sess-tmux-id",
+		OwnerID:        1,
+		HostID:         10,
+		HostName:       "devbox",
+		HostConfig:     cfg,
+		Persistence:    "tmux",
+		TmuxSession:    longName,
+		TmuxSessionID:  "$4",
+		TmuxServerPID:  "4242",
+		TmuxSocketPath: "/tmp/tmux-1000/alt",
+	}
+	srv := &Server{}
+	tmuxProc := convoProc{pid: 300, start: 1200, agent: "claude", sid: "44444444-4444-4444-4444-444444444444", tmuxPane: "%1", tmuxServerPID: "4242", tty: "/dev/pts/3"}
+	srv.recordLocatedProcs(tmuxSess, tmuxLocated("%1", "4242", "/dev/pts/3", "✳ tmux-worker", tmuxProc), true, "", time.Now())
+
+	parser := makePeerParser(t, peerMsgLine("u1", 300, 1200, "ai-tm"))
+	peers := srv.resolveConvoPeers(tmuxSess, &convoState{parser: parser})
+	pt, ok := peers["300:1200"]
+	if !ok {
+		t.Fatalf("expected peer 300:1200, got %+v", peers)
+	}
+	if pt.MuxSession != longName {
+		t.Fatalf("MuxSession = %q (len %d), want %q (len %d)", pt.MuxSession, len(pt.MuxSession), longName, len(longName))
+	}
+	if pt.TmuxSocket != "/tmp/tmux-1000/alt" || pt.TmuxServerPID != "4242" || pt.TmuxSessionID != "$4" {
+		t.Fatalf("tmux peer server identity = (%q, %q, %q), want (/tmp/tmux-1000/alt, 4242, $4)", pt.TmuxSocket, pt.TmuxServerPID, pt.TmuxSessionID)
+	}
+}
+
+// P2-9: Tmux peer info must include the exact sender pane ID (l.tmuxActive) so
+// clicking the peer link targets the sending pane instead of whichever pane
+// happens to be focused later.
+func TestPeerTmuxIncludesExactSenderPane(t *testing.T) {
+	cfg := "1|10.0.0.1|22|alice|password|0"
+	tmuxSess := &term.Session{
+		ID:             "sess-tmux-pane",
+		OwnerID:        1,
+		HostID:         10,
+		HostName:       "devbox",
+		HostConfig:     cfg,
+		Persistence:    "tmux",
+		TmuxSession:    "dev",
+		TmuxSessionID:  "$0",
+		TmuxServerPID:  "1001",
+		TmuxSocketPath: "/tmp/tmux-1000/default",
+	}
+	srv := &Server{}
+	tmuxProc := convoProc{pid: 301, start: 1201, agent: "claude", sid: "44444444-4444-4444-4444-444444444445", tmuxPane: "%1", tmuxServerPID: "1001", tty: "/dev/pts/4"}
+	srv.recordLocatedProcs(tmuxSess, tmuxLocated("%1", "1001", "/dev/pts/4", "✳ sender-pane-1", tmuxProc), true, "", time.Now())
+
+	parser := makePeerParser(t, peerMsgLine("u1", 301, 1201, "ai-tm1"))
+	peers := srv.resolveConvoPeers(tmuxSess, &convoState{parser: parser})
+	pt, ok := peers["301:1201"]
+	if !ok {
+		t.Fatalf("expected peer 301:1201, got %+v", peers)
+	}
+	if pt.Pane != "%1" {
+		t.Fatalf("tmux peer Pane = %q, want %%1", pt.Pane)
 	}
 }

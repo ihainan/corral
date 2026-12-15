@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ihainan/corral/internal/store"
@@ -21,6 +22,102 @@ import (
 // gateway that is killed, not stopped).
 const tabHeartbeat = 10 * time.Minute
 
+func formatTmuxRemoteServer(socketPath, serverPID string) string {
+	switch {
+	case socketPath != "" && serverPID != "":
+		return socketPath + "#" + serverPID
+	case serverPID != "":
+		return serverPID
+	default:
+		return socketPath
+	}
+}
+
+func splitTmuxRemoteServer(v string) (socketPath, serverPID string) {
+	if v == "" {
+		return "", ""
+	}
+	if i := strings.LastIndexByte(v, '#'); i >= 0 {
+		return v[:i], v[i+1:]
+	}
+	if isDigits(v) {
+		return "", v
+	}
+	return v, ""
+}
+
+func sessionRemoteIdentity(sess *term.Session) (remoteID, remoteServer string) {
+	if sess == nil {
+		return "", ""
+	}
+	switch sess.CurrentPersistence() {
+	case store.PersistTmux:
+		pid, sock := sess.CurrentTmuxServerIdentity()
+		return sess.CurrentTmuxSessionID(), formatTmuxRemoteServer(sock, pid)
+	case store.PersistHerdr:
+		sock, dir := sess.CurrentHerdrIdentity()
+		return dir, sock
+	default:
+		return "", ""
+	}
+}
+
+// remoteIdentityMatches verifies that a probed remote mux session is the same
+// remote instance that was previously persisted in open_tabs. Whenever either
+// side carries an instance ID or server identity, both sides must be non-empty
+// and match (failing closed on pre-0055 legacy rows with empty remote_id /
+// remote_server so a session recreated during upgrade never inherits an old ID).
+// Only when both stored and probed fields are empty (e.g. minimal stand-in
+// mocks that emit no instance identity) does it treat them as matching.
+func remoteIdentityMatches(kind, storedID, storedServer, probedID, probedServer string) bool {
+	if storedID != "" || probedID != "" {
+		if storedID == "" || probedID == "" || probedID != storedID {
+			return false
+		}
+	}
+	if storedServer != "" || probedServer != "" {
+		if storedServer == "" || probedServer == "" {
+			return false
+		}
+		if kind == store.PersistTmux {
+			sSock, sPID := splitTmuxRemoteServer(storedServer)
+			pSock, pPID := splitTmuxRemoteServer(probedServer)
+			if sPID != "" || pPID != "" {
+				if sPID == "" || pPID == "" || pPID != sPID {
+					return false
+				}
+			}
+			if sSock != "" || pSock != "" {
+				if sSock == "" || pSock == "" || pSock != sSock {
+					return false
+				}
+			}
+			return true
+		}
+		if probedServer != storedServer {
+			return false
+		}
+	}
+	return true
+}
+
+// tabWithinRestoreWindow reports whether a persisted open_tabs record is still
+// within both the gateway restart freshness window (restoreFresh) and the
+// configured idle detach timeout.
+func tabWithinRestoreWindow(t *store.OpenTab, now time.Time, detachTimeout time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if now.Sub(time.Unix(t.AliveAt, 0)) > restoreFresh {
+		return false
+	}
+	idle := time.Unix(t.IdleSince, 0)
+	if t.IdleSince == 0 {
+		idle = time.Unix(t.AliveAt, 0)
+	}
+	return now.Sub(idle) <= detachTimeout
+}
+
 // tabOf is the record of a session just set up.
 func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 	kind, name := sess.CurrentPersistence(), sess.Info().MuxSession
@@ -33,8 +130,10 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 	if !snap.IdleSince.IsZero() {
 		idle = snap.IdleSince.Unix()
 	}
+	remoteID, remoteServer := sessionRemoteIdentity(sess)
 	return &store.OpenTab{SessionID: sess.ID, OwnerID: owner, HostID: host, Kind: kind, Name: name, HerdrDefault: def,
-		HostConfig: cfg, Cols: snap.Cols, Rows: snap.Rows, IdleSince: idle, AliveAt: time.Now().Unix()}
+		HostConfig: cfg, Cols: snap.Cols, Rows: snap.Rows, IdleSince: idle, AliveAt: time.Now().Unix(),
+		RemoteID: remoteID, RemoteServer: remoteServer}
 }
 
 // registerOpened is the Register of a session a person opens (tmux or
@@ -43,7 +142,7 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 // and while the host is as it was dialed (changed: refused too).
 // The database failing otherwise: opened all the same, not kept (it is not
 // opened again after a restart; the browser still does).
-func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSocket bool) func(context.Context, *term.Session) error {
+func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSocket bool, remoteID, remoteServer string) func(context.Context, *term.Session) error {
 	return func(ctx context.Context, sess *term.Session) error {
 		p := sess.CurrentPersistence()
 		if p != store.PersistTmux && p != store.PersistHerdr {
@@ -53,7 +152,14 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSo
 		if scfg := sess.CurrentHostConfig(); scfg != "" {
 			actualCfg = scfg
 		}
-		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, actualCfg), login, s.auth.LoginRule(),
+		rec := tabOf(sess, owner, host, actualCfg)
+		if remoteID != "" && rec.RemoteID == "" {
+			rec.RemoteID = remoteID
+		}
+		if remoteServer != "" && rec.RemoteServer == "" {
+			rec.RemoteServer = remoteServer
+		}
+		err := s.store.RegisterTab(ctx, rec, login, s.auth.LoginRule(),
 			func(h *store.Host) bool {
 				if explicitSocket && p == store.PersistTmux {
 					return hostConfig(h) == baseHostConfig(actualCfg)
@@ -125,7 +231,8 @@ func (s *Server) tabEnded(sess *term.Session) {
 		if idle.IsZero() {
 			idle = snap.EndedAt
 		}
-		err = s.store.KeepTabs(ctx, []store.TabState{{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: snap.EndedAt.Unix(), IdleSince: idle.Unix(), Cols: snap.Cols, Rows: snap.Rows}})
+		remoteID, remoteServer := sessionRemoteIdentity(sess)
+		err = s.store.KeepTabs(ctx, []store.TabState{{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: snap.EndedAt.Unix(), IdleSince: idle.Unix(), Cols: snap.Cols, Rows: snap.Rows, RemoteID: remoteID, RemoteServer: remoteServer}})
 	} else {
 		err = s.store.DeleteTab(ctx, sess.OwnerID, sess.ID)
 	}
@@ -176,7 +283,8 @@ func (s *Server) keepRunningTabs(ctx context.Context) {
 		if !snap.IdleSince.IsZero() {
 			idle = snap.IdleSince.Unix()
 		}
-		states = append(states, store.TabState{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: now, IdleSince: idle, Cols: snap.Cols, Rows: snap.Rows})
+		remoteID, remoteServer := sessionRemoteIdentity(sess)
+		states = append(states, store.TabState{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: now, IdleSince: idle, Cols: snap.Cols, Rows: snap.Rows, RemoteID: remoteID, RemoteServer: remoteServer})
 	}
 	if err := s.store.KeepTabs(ctx, states); err != nil && ctx.Err() == nil {
 		s.log.Warn("open tabs: running sessions not recorded", "err", err)
