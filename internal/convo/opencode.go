@@ -184,11 +184,15 @@ type ocPartData struct {
 }
 
 type ocToolState struct {
-	Status   string          `json:"status"`
-	Input    json.RawMessage `json:"input"`
-	Output   string          `json:"output"`
-	Error    string          `json:"error"`
-	Title    string          `json:"title"`
+	Status string          `json:"status"`
+	Input  json.RawMessage `json:"input"`
+	Output string          `json:"output"`
+	Error  string          `json:"error"`
+	Title  string          `json:"title"`
+	Time   *struct {
+		Start int64 `json:"start"`
+		End   int64 `json:"end"`
+	} `json:"time"`
 	Metadata *struct {
 		Exit     *int   `json:"exit"`
 		Diff     string `json:"diff"`
@@ -827,16 +831,21 @@ func (c *OpenCode) toolSingle(p ocPartData, st *ocToolState, at int64) *Tool {
 
 // done: what came back of a call, once it has.
 func (c *OpenCode) done(t *Tool, st *ocToolState) {
+	if st.Time != nil && st.Time.Start > 0 {
+		t.StartedAt = ocTime(st.Time.Start)
+	}
 	switch st.Status {
+	case "running":
+		t.Running = true
 	case "completed":
-		t.Done = true
+		t.Done, t.Running = true, false
 		t.setResult(clean(st.Output))
 		t.ResultLines = lineCount(st.Output)
 		if md := st.Metadata; md != nil && md.Exit != nil && *md.Exit != 0 {
 			t.Error = true
 		}
 	case "error":
-		t.Done, t.Error = true, true
+		t.Done, t.Running, t.Error = true, false, true
 		t.Rejected = isOpenCodeRejectedResult(st.Error)
 		t.setResult(clean(st.Error))
 		t.ResultLines = lineCount(st.Error)

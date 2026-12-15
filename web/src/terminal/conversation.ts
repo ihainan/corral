@@ -38,6 +38,8 @@ export interface ConvoTool {
   files?: ConvoToolFile[]
   more_files?: number
   done?: boolean
+  running?: boolean
+  started_at?: string
   error?: boolean
   rejected?: boolean
   result?: string

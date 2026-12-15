@@ -413,51 +413,97 @@ function baseStatus(overrides = {}) {
 
 // 6. Workbench status bar model.
 {
-  assert.deepEqual(corraldStatusBarModel(baseStatus({ state: 'running', version: '0.3.1' })), {
-    kind: 'running',
-    version: '0.3.1',
-    degraded: false,
-  })
+  // Healthy running helper daemon is hidden from the workbench status bar.
+  assert.equal(corraldStatusBarModel(baseStatus({ state: 'running', version: '0.3.1', caps: { locate: 'ok', watch: 'ok' } })), null)
+  assert.equal(corraldStatusBarModel(baseStatus({ state: 'running', version: '0.3.1' })), null)
   assert.deepEqual(corraldStatusBarModel(baseStatus({ state: 'updating', version: '0.3.1' })), {
     kind: 'updating',
     version: '0.3.1',
     degraded: false,
+    degradedCaps: [],
   })
+  assert.deepEqual(
+    corraldStatusBarModel(baseStatus({ state: 'running', version: '0.3.1', caps: { locate: 'ok', watch: 'failed' } })),
+    {
+      kind: 'degraded',
+      version: '0.3.1',
+      degraded: true,
+      degradedCaps: ['watch'],
+    },
+  )
+  assert.deepEqual(
+    corraldStatusBarModel(baseStatus({ state: 'running', version: '0.3.1', caps: { locate: 'ok', watch: 'failed', convo: 'degraded' } })),
+    {
+      kind: 'degraded',
+      version: '0.3.1',
+      degraded: true,
+      degradedCaps: ['convo', 'watch'],
+    },
+  )
   for (const hidden of ['off', 'installing', 'stopped', 'paused', 'lost', 'error', 'removing', 'remove_pending', 'rebind', 'incompatible']) {
     assert.equal(corraldStatusBarModel(baseStatus({ state: hidden, version: '0.3.1' })), null, `status bar should hide ${hidden}`)
   }
 
-  // Issue 19: status bar label never includes version; full version goes into tooltip title.
+  // Issue 19: status bar label never includes version; full version and affected caps go into tooltip title.
   const longVer = 'v0.2.0-workbench-20261128-2335-41d32f4'
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: longVer, degraded: false }), {
-    labelKey: 'corrald.statusBar',
-    titleKey: 'corrald.statusBarTitle',
-    version: longVer,
-  })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: longVer, degraded: false }), {
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: longVer, degraded: false, degradedCaps: [] }), {
     labelKey: 'corrald.statusBarUpdating',
     titleKey: 'corrald.statusBarTitleUpdating',
     version: longVer,
+    firstCap: '',
+    degradedCaps: [],
+    degradedCount: 0,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: longVer, degraded: true }), {
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: '', degraded: false, degradedCaps: [] }), {
+    labelKey: 'corrald.statusBarUpdating',
+    titleKey: 'corrald.statusBarHint',
+    version: '',
+    firstCap: '',
+    degradedCaps: [],
+    degradedCount: 0,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: ['watch'] }), {
+    labelKey: 'corrald.statusBarDegradedCap',
+    titleKey: 'corrald.statusBarTitleDegradedCaps',
+    version: longVer,
+    firstCap: 'watch',
+    degradedCaps: ['watch'],
+    degradedCount: 1,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: ['convo', 'watch'] }), {
+    labelKey: 'corrald.statusBarDegradedCaps',
+    titleKey: 'corrald.statusBarTitleDegradedCaps',
+    version: longVer,
+    firstCap: 'convo',
+    degradedCaps: ['convo', 'watch'],
+    degradedCount: 2,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: '', degraded: true, degradedCaps: ['watch'] }), {
+    labelKey: 'corrald.statusBarDegradedCap',
+    titleKey: 'corrald.statusBarTitleDegradedCapsNoVer',
+    version: '',
+    firstCap: 'watch',
+    degradedCaps: ['watch'],
+    degradedCount: 1,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: [] }), {
     labelKey: 'corrald.statusBarDegraded',
     titleKey: 'corrald.statusBarTitleDegraded',
     version: longVer,
-  })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: '', degraded: false }), {
-    labelKey: 'corrald.statusBar',
-    titleKey: 'corrald.statusBarHint',
-    version: '',
+    firstCap: '',
+    degradedCaps: [],
+    degradedCount: 0,
   })
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-  for (const key of ['corrald.statusBar', 'corrald.statusBarUpdating', 'corrald.statusBarDegraded']) {
+  for (const key of ['corrald.statusBar', 'corrald.statusBarUpdating', 'corrald.statusBarDegraded', 'corrald.statusBarDegradedCap', 'corrald.statusBarDegradedCaps']) {
     const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
     assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
     for (const m of matches) {
       assert.equal(m[1].includes('{version}'), false, `${key} label must not embed {version}: ${m[1]}`)
+      assert.doesNotMatch(m[1], /^Helper(?:\b|$)(?!\s+daemon)/i, `${key} English label must use unified 'Helper daemon' terminology, not bare 'Helper': ${m[1]}`)
     }
   }
-  for (const key of ['corrald.statusBarTitle', 'corrald.statusBarTitleUpdating', 'corrald.statusBarTitleDegraded']) {
+  for (const key of ['corrald.statusBarTitle', 'corrald.statusBarTitleUpdating', 'corrald.statusBarTitleDegraded', 'corrald.statusBarTitleDegradedCaps']) {
     const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
     assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
     for (const m of matches) {

@@ -357,17 +357,21 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 }
 /* (A touch screen, a tablet's: the bar's buttons — its context, quota, counts — 44 high to touch, 22 was not) */
 @media (pointer: coarse), (any-pointer: coarse) { :root { --wb-status: calc(44px + env(safe-area-inset-bottom, 0px)); } }
-.wb-status-left { display: flex; align-items: center; gap: 14px; min-width: 0; overflow: clip; } /* (clip, not hidden: a button in it focused scrolled it, its first mark pushed out — 11-23) */
+.wb-status-left { --wb-status-gap: 14px; --wb-btn-bleed: 6px; display: flex; align-items: center; gap: var(--wb-status-gap); min-width: 0; overflow: clip; } /* (clip, not hidden: a button in it focused scrolled it, its first mark pushed out — 11-23) */
 .wb-status-gap { flex: 1; }
 .wb-status-slot { display: contents; }
 .wb-status-ab { font-variant-numeric: tabular-nums; }
 .wb-status-runs { display: contents; }
-.wb-quota { display: inline-flex; align-items: center; gap: 12px; }
-.wb-quota-label { display: inline-flex; align-items: center; gap: 6px; } /* (the word and whose plan, as one) */
+.wb-status-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-status-corrald { max-width: 340px; }
+.wb-quota { display: inline-flex; align-items: center; gap: 6px; }
+.wb-quota-label { display: inline-flex; align-items: center; gap: 6px; }
+.wb-quota-agent-sep, .wb-quota-win-sep { color: var(--wb-fg-3, var(--fg-3)); }
+.wb-quota-until { display: inline-flex; align-items: center; gap: 6px; }
 /* Short of room, the bar keeps each of its items whole (squeezed, a host's name and the branch's icon were cut
    into): what is past its room is cut at the left part's end, the quota last of it; a long branch takes no more
-   than its share; narrower, the quota's times to reset go, then the quota (it is in the context's details too) — 11-23. */
-.wb-status-left .wb-status-item, .wb-status-left .convo-runs.in-status, .wb-status-counts { flex: none; }
+   than its share; narrower, the quota's times to reset go, then the agent name (full text stays in tooltip/aria-label). */
+.wb-status-left .wb-status-item, .wb-status-left .convo-runs.in-status > .convo-runs-item, .wb-status-counts { flex: none; }
 .wb-status-left > .wb-status-item.wb-status-session { flex: 0 1 auto; min-width: 0; max-width: min(320px, 38vw); }
 .wb-status-session-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .wb-status-session-kind {
@@ -383,14 +387,15 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 @media (max-width: 1099px) { .wb-quota-until { display: none; } }
 @media (max-width: 959px) {
   .wb-status { gap: 10px; }
-  .wb-status-left { gap: 10px; }
+  .wb-status-left { --wb-status-gap: 12px; --wb-btn-bleed: 4px; }
   .wb-status-left > .wb-status-item:first-child { flex: 0 1 auto; max-width: 120px; }
   .wb-status-left > .wb-status-item.wb-status-session { max-width: min(200px, 34vw); }
   .wb-status-branch { max-width: 104px; }
-  .wb-quota { gap: 8px; }
-  .wb-quota-label-text { display: none; }
+  .wb-status-corrald { max-width: 180px; }
+  .wb-quota { gap: 6px; }
+  .wb-quota-agent-name, .wb-quota-agent-sep { display: none; }
 }
-.wb-quota-win { display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; }
+.wb-quota-win { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
 .wb-quota.is-stale { opacity: 0.6; }
 .wb-quota-win.is-warn { color: var(--wb-warn, var(--warn)); }
 .wb-quota-win.is-danger { color: var(--wb-danger, var(--danger)); font-weight: 500; }
@@ -400,12 +405,28 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 }
 .wb-status-counts { font-variant-numeric: tabular-nums; }
 .wb-status-counts.is-stale { opacity: 0.6; }
-.wb-status-item { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.wb-status-item.is-btn { height: 22px; padding: 0 6px; margin: 0 -6px; border: 0; border-radius: var(--r-sm); background: none; font: inherit; color: inherit; cursor: pointer; }
+.wb-status-item { position: relative; display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: visible; }
+.wb-status-item.is-btn { height: 22px; padding: 0 var(--wb-btn-bleed, 6px); margin: 0 calc(var(--wb-btn-bleed, 6px) * -1); border: 0; border-radius: var(--r-sm); background: none; font: inherit; color: inherit; cursor: pointer; }
 @media (pointer: coarse), (any-pointer: coarse) { .wb-status-item.is-btn { height: 44px; min-width: 44px; justify-content: center; } }
 .wb-status-item.is-btn:hover { background: var(--wb-hover, var(--bg-hover)); color: var(--wb-fg, var(--fg)); }
 .wb-status-item.is-danger { color: var(--wb-danger, var(--danger)); }
 .wb-status-item.is-warn { color: var(--wb-warn, var(--warn)); }
+.wb-status-left .wb-status-item[data-wb-sep]::before,
+.wb-status-left .convo-runs.in-status > .convo-runs-item[data-wb-sep]::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--wb-status-gap, 14px) / -2);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 12px;
+  background: var(--wb-line-strong, var(--wb-line, var(--line-strong)));
+  pointer-events: none;
+}
+.wb-status-left .wb-status-item.is-btn[data-wb-sep]::before,
+.wb-status-left .convo-runs.in-status > .convo-runs-item[data-wb-sep]::before {
+  left: calc(var(--wb-status-gap, 14px) / -2 + var(--wb-btn-bleed, 6px));
+}
 .wb-status-mark { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--wb-ok, var(--ok)); }
 .wb-status-mark.is-off { background: none; box-shadow: inset 0 0 0 1.5px var(--wb-fg-3, var(--fg-3)); }
 .wb-status-mark.is-trouble { background: var(--wb-warn, var(--warn)); }
@@ -415,6 +436,8 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
   .wb-rail-hint kbd { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .wb-status-mark { background: CanvasText; }
   .wb-status-mark.is-off { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
+  .wb-status-left .wb-status-item[data-wb-sep]::before,
+  .wb-status-left .convo-runs.in-status > .convo-runs-item[data-wb-sep]::before { background: CanvasText; }
 }
 /* Round a page that scrolls (hosts, keys, settings…): on the window. */
 .shell.wb-shell { display: block; padding: var(--corrald-banner-h, 0px) 0 var(--wb-status) var(--wb-rail); }
@@ -3328,6 +3351,15 @@ details.adv > .form { margin-top: 16px; }
 .corrald-sec {
   margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line);
   display: flex; flex-direction: column; gap: 8px;
+}
+.corrald-sec:focus, .corrald-embedded:focus,
+.corrald-sec:focus-visible, .corrald-embedded:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.corrald-sec:focus > .corrald-group, .corrald-embedded:focus > .corrald-group {
+  border-color: var(--accent-text);
+  box-shadow: var(--focus);
 }
 .corrald-sec h3 { margin: 0; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; }
 .corrald-group {

@@ -9,9 +9,10 @@ import {
   type CorraldStatus,
 } from '../corraldApi'
 import { corraldStatusBarModel, corraldStatusBarTextKeys, detectCorraldTransition, shouldPollCorrald } from '../corraldLogic'
-import { t } from '../i18n'
+import { formatList, t } from '../i18n'
 import { navigate } from '../router'
 import { StatusItem } from '../workbench'
+import { formatCapName } from './CorraldDialogs'
 import { useToast } from './ui'
 
 // Deduplicates one-time lost/error notices across re-renders per session.
@@ -121,17 +122,32 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
   const model = corraldStatusBarModel(status)
   if (!model) return null
 
-  const { labelKey, titleKey, version } = corraldStatusBarTextKeys(model)
-  const label = t(labelKey)
-  const title = version ? t(titleKey, { version }) : t(titleKey)
+  const { labelKey, titleKey, version, firstCap, degradedCaps: caps, degradedCount } = corraldStatusBarTextKeys(model)
+  const label =
+    labelKey === 'corrald.statusBarDegradedCap'
+      ? t(labelKey, { cap: formatCapName(firstCap) })
+      : labelKey === 'corrald.statusBarDegradedCaps'
+        ? t(labelKey, { cap: formatCapName(firstCap), n: degradedCount, more: degradedCount - 1 })
+        : t(labelKey)
+  const capsText = caps.length > 0 ? formatList(caps.map(formatCapName)) : ''
+  const title =
+    titleKey === 'corrald.statusBarTitleDegradedCaps'
+      ? t(titleKey, { version, caps: capsText })
+      : titleKey === 'corrald.statusBarTitleDegradedCapsNoVer'
+        ? t(titleKey, { caps: capsText })
+        : version
+          ? t(titleKey, { version })
+          : t(titleKey)
 
   return (
     <StatusItem
-      onClick={() => navigate(`/hosts/${hostId}/edit`)}
+      className="wb-status-corrald"
+      onClick={() => navigate(`/hosts/${hostId}/edit?tab=tools#corrald`)}
       title={title}
+      ariaLabel={title}
       tone={model.degraded ? 'warn' : undefined}
     >
-      {label}
+      <span className="wb-status-label">{label}</span>
     </StatusItem>
   )
 }

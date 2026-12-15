@@ -442,16 +442,50 @@ function mergeNotes(entries: ConvoEntry[]): Set<ConvoEntry> {
 // (What was taken back within a turn, as a step of it: the line it shows as.)
 const goneMark = new WeakMap<ConvoEntry, Item>()
 
-// The step under way: the latest call not come back (of several run at
-// once, any), else thinking when that is the last thing.
+// Parallelizable subagent dispatch calls keep the existing latest-step selection
+// when every unfinished call in the run is a subagent dispatch.
+export const isParallelTool = (tl: ConvoTool): boolean => tl.name === 'Agent' || tl.name === 'Task'
+
+// Pick the active tool from an ordered list of unfinished tool parts:
+// 1. Prefer tools explicitly marked as running by the agent log (e.g. OpenCode
+//    status="running", Codex CommandExecution status="in_progress").
+// 2. If all unfinished tools are parallel subagent dispatches (and none has an
+//    explicit running marker), keep the existing latest-first rule.
+// 3. Otherwise pick the earliest tool by explicit per-tool started_at timestamp
+//    when available, breaking ties by earliest order in the turn.
+function pickActivePendingTool(pending: readonly ConvoPart[]): ConvoPart {
+  if (pending.length === 1) return pending[0]
+  const runningOnes = pending.filter((p) => !!p.tool?.running)
+  const pool = runningOnes.length > 0 ? runningOnes : pending
+  if (pool.every((p) => !!p.tool && isParallelTool(p.tool))) {
+    return pool[pool.length - 1]
+  }
+  let best = pool[0]
+  let bestTs = ms(best.tool?.started_at)
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i]
+    const ts = ms(cand.tool?.started_at)
+    if (ts > 0 && (bestTs === 0 || ts < bestTs)) {
+      best = cand
+      bestTs = ts
+    }
+  }
+  return best
+}
+
+// The step under way: the active unfinished call (earliest / explicitly running,
+// or latest when all unfinished calls are parallel subagent dispatches), else
+// thinking when that is the last thing.
 export function underWay(steps: Step[]): ConvoPart | undefined {
+  const pending: ConvoPart[] = []
   let last: ConvoPart | undefined
-  for (let i = steps.length - 1; i >= 0; i--) {
+  for (let i = 0; i < steps.length; i++) {
     const s = steps[i]
     if (isNote(s) || isTaskCall(s)) continue
-    if (s.tool && !s.tool.done) return s
-    last ??= s
+    if (s.tool && !s.tool.done) pending.push(s)
+    last = s
   }
+  if (pending.length > 0) return pickActivePendingTool(pending)
   return last?.kind === 'thinking' ? last : undefined
 }
 

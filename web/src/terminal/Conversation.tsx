@@ -68,7 +68,7 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, describeEditsBadge, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { category, createItemsCache, describeEditsBadge, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, underWay, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
@@ -1497,7 +1497,7 @@ export function ConversationView({
       pin()
     }
     markRead()
-  }, [list, pending, working, quiet, convo.tasks, !!ask, isStandaloneEmptyState, convo.status, convo.reason])
+  }, [list, pending, working, quiet, convo.tasks, !!ask, showRunbar, isStandaloneEmptyState, convo.status, convo.reason])
   // Following the end is left by any move the page did not make itself:
   // the person's scrolling, or the browser's own jump (finding in the page,
   // a screen reader); a move made by the list laid out anew (a card opened
@@ -3332,7 +3332,9 @@ export function ConversationView({
                 <OpenSub.Provider value={openSub}>
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
                     <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
-                      <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                      <RunbarShown.Provider value={showRunbar}>
+                        <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                      </RunbarShown.Provider>
                     </WaitSince.Provider>
                   </SubSummaryCtx.Provider>
                 </OpenSub.Provider>
@@ -3942,6 +3944,19 @@ function RunningStatusBar({
           <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
             {elapsedText}
           </span>
+          {info.queuedCount > 0 && (
+            <>
+              <span className="convo-runbar-meta-sep" aria-hidden="true">·</span>
+              <span
+                className="convo-runbar-queued"
+                title={t('convo.runbar.queued', { n: info.queuedCount })}
+                aria-label={t('convo.runbar.queued', { n: info.queuedCount })}
+              >
+                <span className="convo-runbar-queued-full">{t('convo.runbar.queued', { n: info.queuedCount })}</span>
+                <span className="convo-runbar-queued-short" aria-hidden="true">+{info.queuedCount}</span>
+              </span>
+            </>
+          )}
         </span>
       </div>
     </div>
@@ -6258,12 +6273,20 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
     const tone = effectiveWindowTone(baseTone, fc)
     const fcText = formatForecastSummary(fc, now, lang)
-    return { name, used, end, tone, fcText }
+    const pct = Math.round(used)
+    const usedText = t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
+    const resetText = end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
+    return { name, kind, used, pct, end, tone, fcText, usedText, resetText }
   })
-  // (Said as Orca's bottom bar says it, as the person asked (11-23): used, whose plan (its agent's mark), each
-  // window's part and how long until it resets — "This week 8%" alone read as nothing in particular. More on hover.)
+  const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
+  const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
+  const ariaSummary = [
+    agentName,
+    ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
+  ].join(' · ')
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
+    ariaSummary,
     ...winViews.map(({ name, used, end, fcText }) => {
       const base = t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))
       return fcText ? `${base} · ${fcText}` : base
@@ -6271,18 +6294,23 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
   ].filter(Boolean).join('\n')
   return (
-    <StatusItem title={title} onClick={() => openSettingsModal('subscriptions')}>
+    <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => openSettingsModal('subscriptions')}>
       <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
         <span className="wb-quota-label">
-          <span className="wb-quota-label-text">{t('wb.quotaLabel')}</span>
-          <AgentIcon program={codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'} size={12} bare />
+          <AgentIcon program={agentProgram} size={12} bare />
+          <span className="wb-quota-agent-name">{agentName}</span>
+          <span className="wb-quota-agent-sep" aria-hidden="true">·</span>
         </span>
-        {winViews.map(({ name, used, end, tone }) => (
+        {winViews.map(({ name, usedText, resetText, tone }, idx) => (
           <span key={name} className={'wb-quota-win' + (tone ? ' is-' + tone : '')}>
-            {/* (each in its own box: as one run of text there was no gap between them) */}
-            <span>{t(name)}</span>
-            <span>{Math.round(used)}%</span>
-            {end > now && <span className="wb-quota-until">{untilShort(end - now)}</span>}
+            {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
+            <span>{usedText}</span>
+            {resetText && (
+              <span className="wb-quota-until">
+                <span aria-hidden="true">·</span>
+                <span>{resetText}</span>
+              </span>
+            )}
           </span>
         ))}
       </span>
@@ -9307,6 +9335,9 @@ const SubSummaryCtx = createContext<{ running: ConvoRunning[]; scanOf?: string; 
 // The turn under way, as Claude Code's spinner line says it beside its seconds — "(9s · ↓ 1.2k tokens · thinking
 // with high effort)": the tokens written so far and how hard it thinks, for the line of the step under way (doc UI 30).
 const TurnLive = createContext<{ out?: number; effort?: string; runbarShown?: boolean }>({})
+// Separate boolean context so Work rows re-render only when RunningStatusBar
+// toggles on/off, never on per-second turn token ticks.
+const RunbarShown = createContext(false)
 // (In a subagent's conversation "the person" is the agent that sent it: what it
 // wrote is written in Markdown, for a model, and shown so.)
 const WordsAsWritten = createContext(false)
@@ -10608,40 +10639,49 @@ function SubagentBatch({
 function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
+  const runbarShown = useContext(RunbarShown)
+  const busy = it.busy
+  // While the composer-docked RunningStatusBar is visible, do not repeat the
+  // active step in the thread's collapsed group header; summarize already-
+  // completed steps instead (expanding the group still reveals the live step).
+  const hideLiveInHead = runbarShown && it.live && it.moving && !!busy
+  const showBusyInHead = !!busy && !hideLiveInHead
   const tools = it.steps.flatMap((s) => (!isNote(s) && s.tool ? [s.tool] : []))
+  const summaryTools = hideLiveInHead ? tools.filter((tl) => !!tl.done) : tools
   const counts = new Map<Category, number>()
-  for (const tl of tools) counts.set(category(tl.name), (counts.get(category(tl.name)) ?? 0) + 1)
+  for (const tl of summaryTools) counts.set(category(tl.name), (counts.get(category(tl.name)) ?? 0) + 1)
   const order: Category[] = ['edit', 'cmd', 'read', 'search', 'web', 'agent', 'other']
   // (What it did, named where a name says more than a count: the files it
   // changed, the one command it ran; counts for the rest.)
   const sum = order
     .filter((c) => counts.has(c))
-    .map((c) => said(c, tools.filter((tl) => category(tl.name) === c)))
+    .map((c) => said(c, summaryTools.filter((tl) => category(tl.name) === c)))
     .join(t('convo.sep'))
-  const failedOnes = tools.filter((tl) => tl.error && !tl.rejected)
-  const dedupCalls = deduplicateToolCalls(tools, category)
+  const failedOnes = summaryTools.filter((tl) => tl.error && !tl.rejected)
+  const dedupCalls = deduplicateToolCalls(summaryTools, category)
   const failed = dedupCalls.filter((c) => c.error && !c.rejected).length
   const rejected = dedupCalls.filter((c) => c.rejected).length
-  const busy = it.busy
-  const now = useTick(!!busy)
+  const now = useTick(showBusyInHead)
   // (Of thinking only: that it thought, and the start of it.)
-  const thought = !tools.length ? it.steps.find((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking') : undefined
-  const head = sum ? '' : thought ? t('convo.thinking') : it.live ? t('convo.workingNow') : t('convo.steps')
+  const thought = !summaryTools.length
+    ? it.steps.find((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && (!hideLiveInHead || (x !== busy && !!x.text?.trim())))
+    : undefined
+  const head = sum ? '' : thought ? t('convo.thinking') : it.live && !hideLiveInHead ? t('convo.workingNow') : t('convo.steps')
   // While a step is under way, the line says it (what it runs, for how long);
   // the counts come back once it is done.
   const waitSince = useContext(WaitSince)
-  const rawSince = busy && partTime.has(busy) ? ms(partTime.get(busy)) : 0
+  const rawSince = busy?.tool?.started_at ? ms(busy.tool.started_at) : busy && partTime.has(busy) ? ms(partTime.get(busy)) : 0
   // (Under way while the agent is not at work: it waits for the person, to
   // be let run it or to be answered — not running, not for that long.)
-  const asks = !!busy && !it.moving
+  const asks = showBusyInHead && !it.moving
   const since = asks && waitSince && waitSince > 0 ? waitSince : rawSince
   // (At work between its steps — "Working", no step under way: the same
   // light over its word as over a step's, not a word that looks left behind. 11-14.)
-  const between = !busy && !!it.live && !thought && !sum
+  const between = !showBusyInHead && !hideLiveInHead && !!it.live && !thought && !sum
   const [shine, setShine] = useState<HTMLSpanElement | null>(null)
-  useRunWhileSeen(shine, (!!busy && !asks) || between)
+  useRunWhileSeen(shine, (showBusyInHead && !asks) || between)
   const secs = since > 0 && now >= since ? duration(now - since) : ''
-  const thinking = !!busy && !busy.tool
+  const thinking = showBusyInHead && !busy!.tool
   // Shut, what is said of it without opening: the subagents it sent off, by
   // name, each to be read; and with calls beside it the last of what it
   // thought, a line (at most one for a run, however long it thought).
@@ -10653,17 +10693,17 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   )
   const hasSubBatch = sent.length >= 2
   const pureSubagent = isPureSubagentWorkGroup(it.steps)
-  const lastThought = tools.length
-    ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim())
+  const lastThought = summaryTools.length
+    ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim() && (!hideLiveInHead || x !== busy))
     : undefined
-  const previewThoughtText = !busy ? (thought?.text ?? (!open ? lastThought?.text ?? '' : '')) : ''
+  const previewThoughtText = !showBusyInHead ? (thought?.text ?? (!open ? lastThought?.text ?? '' : '')) : ''
   const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
   const shownThoughtText = thought ? (previewTr.status === 'done' && previewTr.text ? previewTr.text : thought.text ?? '') : ''
   const shownLastThoughtText = lastThought ? (previewTr.status === 'done' && previewTr.text ? previewTr.text : lastThought.text ?? '') : ''
   // The line's mark, from what its words say: the step under way (or waited
   // on); thinking; else the kind its counts name first.
   const first = order.find((c) => counts.has(c))
-  const Mark = busy ? (busy.tool ? stepIcon(busy.tool) : ThinkIcon) : thought ? ThinkIcon : first ? categoryIcon(first) : WorkIcon
+  const Mark = showBusyInHead ? (busy!.tool ? stepIcon(busy!.tool) : ThinkIcon) : thought ? ThinkIcon : first ? categoryIcon(first) : WorkIcon
   // When a contiguous work group contains only subagent dispatches (>= 2),
   // omit the redundant outer group header and render the summary card flush
   // left, aligned with other tool rows.
@@ -10690,16 +10730,16 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   if (!shows)
     return (
       <div className="convo-work" data-work={it.key}>
-        <div className={'convo-work-head is-static' + ((busy && !asks) || between ? ' is-live' : '')}>
+        <div className={'convo-work-head is-static' + ((showBusyInHead && !asks) || between ? ' is-live' : '')}>
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          {busy && asks ? (
+          {showBusyInHead && asks ? (
             <span className="convo-work-text is-live is-asking">
-              <span className="convo-asking-text">{waitText(busy.tool)}</span>
+              <span className="convo-asking-text">{waitText(busy!.tool)}</span>
               {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
             </span>
-          ) : busy ? (
+          ) : showBusyInHead ? (
             <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{busy.tool ? liveText(busy.tool) : t('convo.live.thinking')}</span>
+              <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
               <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
             </span>
           ) : between ? (
@@ -10715,17 +10755,17 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
     )
   return (
     <div ref={setWorkEl} className="convo-work" data-work={it.key}>
-      <button type="button" className={'convo-work-head' + ((busy && !asks) || between ? ' is-live' : '') + (!busy && failed > 0 ? ' is-failed' : '')} aria-expanded={open} onClick={() => onToggle(it.key, !open)} title={isTouchOnly ? undefined : t(open ? (mac ? 'convo.foldHint' : 'convo.foldHintPlain') : mac ? 'convo.openHint' : 'convo.openHintPlain')}>
+      <button type="button" className={'convo-work-head' + ((showBusyInHead && !asks) || between ? ' is-live' : '') + (!showBusyInHead && failed > 0 ? ' is-failed' : '')} aria-expanded={open} onClick={() => onToggle(it.key, !open)} title={isTouchOnly ? undefined : t(open ? (mac ? 'convo.foldHint' : 'convo.foldHintPlain') : mac ? 'convo.openHint' : 'convo.openHintPlain')}>
         <ChevronRight size={14} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
         <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-        {busy && asks ? (
+        {showBusyInHead && asks ? (
           <span className="convo-work-text is-live is-asking">
-            <span className="convo-asking-text">{waitText(busy.tool)}</span>
+            <span className="convo-asking-text">{waitText(busy!.tool)}</span>
             {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
           </span>
-        ) : busy ? (
+        ) : showBusyInHead ? (
           <span className="convo-work-text is-live">
-            <span ref={setShine} className="convo-shimmer">{busy.tool ? liveText(busy.tool) : t('convo.live.thinking')}</span>
+            <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
             <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
           </span>
         ) : (
@@ -10789,7 +10829,7 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
                 )
               )
             ) : s.tool ? (
-              <ToolRow key={i} tool={s.tool} onCopy={onCopy} live={s === busy} />
+              <ToolRow key={i} tool={s.tool} onCopy={onCopy} live={s === busy && showBusyInHead} />
             ) : s.kind === 'thinking' ? (
               <Thinking key={i} text={s.text ?? ''} live={s === busy} />
             ) : null,
@@ -10893,7 +10933,7 @@ export function waitKindOfKept(sessionId: string, pane: string | undefined, sinc
   let i = es.length - 1
   while (i >= 0 && !(es[i].role === 'user' && !es[i].mid)) i--
   const parts = es.slice(i + 1).flatMap((e) => (e.role === 'assistant' ? e.parts : []))
-  const open = [...parts].reverse().find((p) => p.kind === 'tool' && p.tool && !p.tool.done)
+  const open = underWay(parts)
   if (!open?.tool) return undefined
   if (open.tool.name === 'AskUserQuestion') return 'question'
   if (open.tool.name === 'ExitPlanMode') return 'plan'
@@ -10908,7 +10948,7 @@ export function glanceOf(sessionId: string, pane: string | undefined, status: st
   let i = es.length - 1
   while (i >= 0 && !(es[i].role === 'user' && !es[i].mid)) i--
   const parts = es.slice(i + 1).flatMap((e) => (e.role === 'assistant' ? e.parts : []))
-  const open = [...parts].reverse().find((p) => p.kind === 'tool' && p.tool && !p.tool.done)
+  const open = underWay(parts)
   if (status === 'blocked') return open?.tool ? waitText(open.tool) : ''
   if (status === 'working' && open?.tool) return liveText(open.tool)
   const said = [...parts].reverse().find((p) => p.kind === 'text' && p.text?.trim())

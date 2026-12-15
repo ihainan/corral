@@ -8,6 +8,7 @@ export interface RunningBarInfo {
   startedAt: number
   isTool: boolean
   isThinking: boolean
+  queuedCount: number
 }
 
 export function computeElapsedMs(startedAt: number, now: number): number {
@@ -123,9 +124,47 @@ export function findCurrentTurnStartTs(entries: readonly ConvoEntry[]): number {
   return 0
 }
 
+const TASK_TOOL_NAMES = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite'])
+
+function isParallelSubagentTool(tl: ConvoTool): boolean {
+  return tl.name === 'Agent' || tl.name === 'Task'
+}
+
+function parseIsoMs(ts?: string): number {
+  if (!ts) return 0
+  const v = Date.parse(ts)
+  return Number.isFinite(v) && v > 0 ? v : 0
+}
+
+function pickActiveUnfinishedTool(pending: readonly ConvoPart[]): { busy: ConvoPart; queuedCount: number } {
+  if (pending.length === 1) return { busy: pending[0], queuedCount: 0 }
+  const runningOnes = pending.filter((p) => !!p.tool?.running)
+  const pool = runningOnes.length > 0 ? runningOnes : pending
+  const allParallel = pool.every((p) => !!p.tool && isParallelSubagentTool(p.tool))
+  if (allParallel) {
+    const allPendingParallel = pending.every((p) => !!p.tool && isParallelSubagentTool(p.tool))
+    return {
+      busy: pool[pool.length - 1],
+      queuedCount: allPendingParallel ? 0 : pending.length - 1,
+    }
+  }
+  let best = pool[0]
+  let bestTs = parseIsoMs(best.tool?.started_at)
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i]
+    const ts = parseIsoMs(cand.tool?.started_at)
+    if (ts > 0 && (bestTs === 0 || ts < bestTs)) {
+      best = cand
+      bestTs = ts
+    }
+  }
+  return { busy: best, queuedCount: pending.length - 1 }
+}
+
 interface ActiveTurnSegment {
   segStart: number
   busy: ConvoPart | undefined
+  queuedCount: number
   startedAt: number
 }
 
@@ -136,11 +175,7 @@ function resolveActiveTurnSegment(input: {
   partTimeOf: (p: ConvoPart) => string | undefined
 }): ActiveTurnSegment {
   const { list, fallbackStartedAt = 0, agentSince = 0, partTimeOf } = input
-  const parseTs = (ts?: string): number => {
-    if (!ts) return 0
-    const v = Date.parse(ts)
-    return Number.isFinite(v) && v > 0 ? v : 0
-  }
+  const parseTs = parseIsoMs
 
   // Walk backwards to locate the start of the active turn/wake segment so a
   // scheduled wake-up turn (e.g. Claude Code /loop firing at 11:00 after a
@@ -184,6 +219,7 @@ function resolveActiveTurnSegment(input: {
   }
 
   let busy: ConvoPart | undefined
+  let queuedCount = 0
   let earliestSegTs = 0
   const noteTs = (ts: number) => {
     if (ts > 0 && (earliestSegTs === 0 || ts < earliestSegTs)) earliestSegTs = ts
@@ -193,25 +229,31 @@ function resolveActiveTurnSegment(input: {
     if (it.kind === 'work') {
       for (const st of it.steps) {
         if ('role' in st) noteTs(parseTs(st.ts))
-        else noteTs(parseTs(partTimeOf(st)))
+        else {
+          if (st.tool?.started_at) noteTs(parseTs(st.tool.started_at))
+          noteTs(parseTs(partTimeOf(st)))
+        }
       }
       if (!busy) {
-        if (it.live && it.busy) {
-          busy = it.busy
-        } else {
-          for (let j = it.steps.length - 1; j >= 0; j--) {
-            const st = it.steps[j]
-            if ('kind' in st && st.tool && !st.tool.done) {
-              busy = st
-              break
-            }
+        const pending: ConvoPart[] = []
+        for (const st of it.steps) {
+          if ('kind' in st && st.tool && !st.tool.done && !TASK_TOOL_NAMES.has(st.tool.name)) {
+            pending.push(st)
           }
+        }
+        if (pending.length > 0) {
+          const picked = pickActiveUnfinishedTool(pending)
+          busy = picked.busy
+          queuedCount = picked.queuedCount
+        } else if (it.live && it.busy) {
+          busy = it.busy
+          queuedCount = 0
         }
       }
     }
   }
 
-  const busyTs = busy ? parseTs(partTimeOf(busy)) : 0
+  const busyTs = busy ? parseTs(busy.tool?.started_at) || parseTs(partTimeOf(busy)) : 0
   let startedAt = 0
   if (boundaryKind === 'wake') {
     const newerAgentSince = agentSince > 0 && (fallbackStartedAt <= 0 || agentSince > fallbackStartedAt) ? agentSince : 0
@@ -225,7 +267,7 @@ function resolveActiveTurnSegment(input: {
     startedAt = fallbackStartedAt || agentSince || earliestSegTs || busyTs
   }
 
-  return { segStart, busy, startedAt }
+  return { segStart, busy, queuedCount, startedAt }
 }
 
 // Single source of truth for the active turn start timestamp used by BOTH the
@@ -250,7 +292,7 @@ export function resolveRunningBarInfo(input: {
   partTimeOf: (p: ConvoPart) => string | undefined
 }): RunningBarInfo {
   const { thinkingLabel, workingLabel, toolDisplayName, thoughtTitleOf } = input
-  const { busy, startedAt } = resolveActiveTurnSegment(input)
+  const { busy, queuedCount, startedAt } = resolveActiveTurnSegment(input)
 
   if (busy?.tool) {
     const { label, desc, fullText } = describeToolForBar(busy.tool, toolDisplayName)
@@ -261,6 +303,7 @@ export function resolveRunningBarInfo(input: {
       startedAt,
       isTool: true,
       isThinking: false,
+      queuedCount,
     }
   }
 
@@ -274,6 +317,7 @@ export function resolveRunningBarInfo(input: {
       startedAt,
       isTool: false,
       isThinking: true,
+      queuedCount: 0,
     }
   }
 
@@ -284,6 +328,7 @@ export function resolveRunningBarInfo(input: {
     startedAt,
     isTool: false,
     isThinking: false,
+    queuedCount: 0,
   }
 }
 
@@ -296,13 +341,34 @@ export function shouldShowRunningBar(opts: {
   return opts.working && !opts.hasAsk && !opts.compactIdle && !opts.termShown
 }
 
-// Pure live progress items (synthetic "Working" placeholder or a single active
-// tool/thinking step with no completed steps or notes to expand) duplicate the
-// bottom RunningStatusBar. Multi-step collapsible work groups and waiting-for-
-// approval rows (moving === false) stay visible in the conversation thread.
+// Reports whether a live work group has any already-completed content (completed
+// tools, prior thinking blocks, inline notes, or a multi-subagent batch) to
+// summarize in the conversation thread while RunningStatusBar shows the active step.
+export function hasCompletedWorkContent(it: Extract<Item, { kind: 'work' }>): boolean {
+  let subagentDispatches = 0
+  for (const x of it.steps) {
+    if ('role' in x) return true
+    if (x.tool) {
+      if (x.tool.done) return true
+      if (isParallelSubagentTool(x.tool) && !!x.tool.title) {
+        subagentDispatches++
+        if (subagentDispatches >= 2) return true
+      }
+    } else if (x.kind === 'thinking' && x !== it.busy && !!x.text?.trim()) {
+      return true
+    }
+  }
+  return false
+}
+
+// Pure live progress items (synthetic "Working" placeholder or live moving work
+// groups with only unfinished/current step(s) and no completed steps or notes to
+// summarize) duplicate the bottom RunningStatusBar. Multi-step collapsible work
+// groups with completed work and waiting-for-approval rows (moving === false)
+// stay visible in the conversation thread.
 export function isPureLiveWorkItem(it: Item): boolean {
   if (it.kind !== 'work' || !it.live || !it.moving) return false
-  return !it.steps.some((x) => 'role' in x || (x !== it.busy && (!!x.tool || x.kind === 'thinking')))
+  return !hasCompletedWorkContent(it)
 }
 
 export function shouldSuppressInlineLiveWork(it: Item, runbarShown: boolean): boolean {
