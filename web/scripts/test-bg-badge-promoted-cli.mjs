@@ -4,16 +4,14 @@
 // composer-above running strip across phone (390x844), tablet (820x1180), and
 // desktop (1440x900) viewports in zh-CN / en and light / dark themes.
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import react from '@vitejs/plugin-react'
-import { build as viteBuild } from 'vite'
 import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -51,29 +49,6 @@ function findChromium() {
     }
   }
   return candidates.find((p) => existsSync(p))
-}
-
-function createSpeechWorkletPlugin(rootDir) {
-  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
-  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
-  const workletSrc = join(rootDir, 'src/speech/pcm-worklet.js')
-  let assetFileName = ''
-  return {
-    name: 'speech-worklet-asset-e2e',
-    buildStart() {
-      const source = readFileSync(workletSrc, 'utf8')
-      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
-      assetFileName = `assets/pcm-worklet-${hash}.js`
-      this.emitFile({ type: 'asset', fileName: assetFileName, source })
-    },
-    resolveId(id) {
-      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
-    },
-    load(id) {
-      if (id !== WORKLET_RESOLVED) return
-      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
-    },
-  }
 }
 
 const MIME = {
@@ -142,7 +117,7 @@ function createScenarioState() {
       baseAgent.bg_cmd_list = [
         { task: AGY_TASK, title: AGY_CMD, desc: AGY_WHAT, since: startedMs, out: `/tmp/${AGY_TASK}.output` },
       ]
-    } else if (scenario === 'mixed-cli-and-plain' || scenario === 'mixed-with-ended') {
+    } else if (scenario === 'mixed-cli-and-plain' || scenario === 'mixed-with-ended' || scenario === 'mixed-host-only-plain') {
       baseAgent.bg_agent_list = [
         { id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD },
       ]
@@ -248,7 +223,7 @@ function createScenarioState() {
       },
     ]
     const endedCmds =
-      scenario === 'promoted-with-ended' || scenario === 'mixed-with-ended' || scenario === 'ended-only'
+      scenario === 'promoted-with-ended' || scenario === 'mixed-with-ended' || scenario === 'mixed-host-only-plain' || scenario === 'ended-only'
         ? ended3
         : undefined
     return {
@@ -363,24 +338,9 @@ if (!bin || typeof WebSocket !== 'function') {
 
 const cacheBase = join(webDir, 'node_modules', '.cache', 'bg-badge-e2e')
 mkdirSync(cacheBase, { recursive: true })
-const buildOutDir = mkdtempSync(join(cacheBase, 'dist-'))
+const buildOutDir = await appDist()
 const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 if (shotsDirArg) mkdirSync(shotsDirArg, { recursive: true })
-
-await viteBuild({
-  root: webDir,
-  configFile: false,
-  logLevel: 'silent',
-  plugins: [react(), createSpeechWorkletPlugin(webDir)],
-  build: {
-    outDir: buildOutDir,
-    emptyOutDir: true,
-    target: 'es2022',
-    minify: false,
-    reportCompressedSize: false,
-    chunkSizeWarningLimit: 900,
-  },
-})
 
 const { handler: apiHandler } = createScenarioState()
 const server = http.createServer((req, res) => {
@@ -412,7 +372,7 @@ let ws = null
 try {
   let chromeStderr = ''
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 30_000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 60000)
     proc.stderr.on('data', (chunk) => {
       chromeStderr = (chromeStderr + chunk.toString()).slice(-4096)
       const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chromeStderr)
@@ -653,11 +613,12 @@ try {
     }
   }
 
-  // 3. Mixed (Rules 1 & 3): 1 promoted CLI subagent + 1 plain background command (+ optional ended cmds):
-  //    Header badge MUST appear in "live" mode with dot, counting ONLY the 1 uncovered plain command
-  //    ("后台 1" / "1 in background", excluding covered CLI and ended cmds), and sheet lists all items cleanly!
+  // 3. Mixed: when BOTH promoted CLI and plain background command are listed in the
+  //    visible running strip, neither duplicates into the header live badge (0 badge when
+  //    no ended items; muted ended badge when ended items exist). Only an uncovered
+  //    host-only plain command (absent from runningItems) produces a live "后台 1" badge!
   for (const vp of viewports) {
-    for (const scenario of ['mixed-cli-and-plain', 'mixed-stale-herdr', 'mixed-with-ended']) {
+    for (const scenario of ['mixed-cli-and-plain', 'mixed-stale-herdr', 'mixed-with-ended', 'mixed-host-only-plain']) {
       for (const { lang, theme } of [
         { lang: 'zh-CN', theme: 'light' },
         { lang: 'en', theme: 'dark' },
@@ -666,40 +627,59 @@ try {
         const st = await inspectDom()
         const ctx = `[${vp.label} ${scenario} ${lang} ${theme}]`
         assert.equal(st.stripVisible, true, `${ctx} running strip must be visible`)
-        assert.equal(st.badgeCount, 1, `${ctx} header bg badge must be visible for mixed work`)
-        assert.equal(st.badgeMode, 'live', `${ctx} mixed badge mode must be "live"`)
-        assert.equal(st.badgeIsEnded, false, `${ctx} live badge must not have .is-ended class`)
-        assert.equal(st.badgeHasDot, true, `${ctx} live badge must render running dot`)
-        assert.equal(
-          st.badgeText,
-          lang === 'zh-CN' ? '后台 1' : '1 in background',
-          `${ctx} live badge must count ONLY the 1 uncovered plain command (got "${st.badgeText}")`,
-        )
-        assert.notEqual(
-          st.badgeColor,
-          endedColorsByTheme.get(theme),
-          `${ctx} live badge color must visually differ from ended badge color`,
-        )
-        assert.ok(
-          st.badgeRect && st.barRect && st.badgeRect.width > 20 && st.badgeRect.height >= 20 && st.badgeRect.right <= st.barRect.right + 1,
-          `${ctx} header bg badge must fit cleanly inside header bar`,
-        )
         assert.equal(st.docOverflowX, false, `${ctx} page must not horizontally overflow`)
 
-        if (scenario === 'mixed-with-ended' && vp.label === 'phone-390' && lang === 'zh-CN' && theme === 'light') {
-          await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
-          // Click header badge on phone -> opens background tasks bottom sheet with 2 live rows + folded ended toggle
-          await evalJson(`document.querySelector('.convo-bar-bg')?.click()`)
-          await waitFor(`document.querySelector('.scard-dialog [data-sec="running"]')`, `${ctx} phone bg sheet opened`)
-          const sheetInfo = await evalJson(`(() => ({
-            liveRows: document.querySelectorAll('.scard-dialog .scard-row').length,
-            hasEndedFold: Boolean(document.querySelector('.scard-dialog .scard-bg-fold')),
-          }))()`)
-          assert.equal(sheetInfo.liveRows, 2, `${ctx} phone bg sheet must show exactly 2 deduplicated live items`)
-          assert.equal(sheetInfo.hasEndedFold, true, `${ctx} phone bg sheet must still expose ended items`)
-          await saveShot(`${vp.label}-${lang}-${theme}-mixed-sheet`)
-        } else if (scenario === 'mixed-with-ended' && lang === 'zh-CN' && theme === 'light') {
-          await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
+        if (scenario === 'mixed-cli-and-plain' || scenario === 'mixed-stale-herdr') {
+          assert.equal(st.badgeCount, 0, `${ctx} header bg badge must be hidden when strip lists both CLI and plain cmd (got "${st.badgeText}")`)
+          assert.ok(
+            !/(后台运行中|Working in the background|子智能体运行中|subagent running)/.test(st.statusText),
+            `${ctx} header status must not repeat background text (got "${st.statusText}")`,
+          )
+        } else if (scenario === 'mixed-with-ended') {
+          assert.equal(st.badgeCount, 1, `${ctx} ended badge must remain visible when ended items exist`)
+          assert.equal(st.badgeMode, 'ended', `${ctx} all live items covered -> badge mode must be "ended"`)
+          assert.equal(st.badgeIsEnded, true, `${ctx} ended badge must carry .is-ended class`)
+          assert.equal(st.badgeHasDot, false, `${ctx} ended badge must NOT render running dot`)
+          assert.equal(
+            st.badgeText,
+            lang === 'zh-CN' ? '已结束 3' : '3 ended',
+            `${ctx} header must show ended count only when both live items are in running strip (got "${st.badgeText}")`,
+          )
+        } else {
+          // mixed-host-only-plain: plain cmd is absent from runningItems -> uncovered live count = 1
+          assert.equal(st.badgeCount, 1, `${ctx} header bg badge must be visible for uncovered host-only plain cmd`)
+          assert.equal(st.badgeMode, 'live', `${ctx} uncovered host-only plain cmd badge mode must be "live"`)
+          assert.equal(st.badgeIsEnded, false, `${ctx} live badge must not have .is-ended class`)
+          assert.equal(st.badgeHasDot, true, `${ctx} live badge must render running dot`)
+          assert.equal(
+            st.badgeText,
+            lang === 'zh-CN' ? '后台 1' : '1 in background',
+            `${ctx} live badge must count ONLY the 1 uncovered host-only plain command (got "${st.badgeText}")`,
+          )
+          assert.notEqual(
+            st.badgeColor,
+            endedColorsByTheme.get(theme),
+            `${ctx} live badge color must visually differ from ended badge color`,
+          )
+          assert.ok(
+            st.badgeRect && st.barRect && st.badgeRect.width > 20 && st.badgeRect.height >= 20 && st.badgeRect.right <= st.barRect.right + 1,
+            `${ctx} header bg badge must fit cleanly inside header bar`,
+          )
+          if (vp.label === 'phone-390' && lang === 'zh-CN' && theme === 'light') {
+            await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
+            // Click header badge on phone -> opens background tasks bottom sheet with 2 live rows + folded ended toggle
+            await evalJson(`document.querySelector('.convo-bar-bg')?.click()`)
+            await waitFor(`document.querySelector('.scard-dialog [data-sec="running"]')`, `${ctx} phone bg sheet opened`)
+            const sheetInfo = await evalJson(`(() => ({
+              liveRows: document.querySelectorAll('.scard-dialog .scard-row').length,
+              hasEndedFold: Boolean(document.querySelector('.scard-dialog .scard-bg-fold')),
+            }))()`)
+            assert.equal(sheetInfo.liveRows, 2, `${ctx} phone bg sheet must show exactly 2 deduplicated live items`)
+            assert.equal(sheetInfo.hasEndedFold, true, `${ctx} phone bg sheet must still expose ended items`)
+            await saveShot(`${vp.label}-${lang}-${theme}-mixed-sheet`)
+          } else if (lang === 'zh-CN' && theme === 'light') {
+            await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
+          }
         }
       }
     }
@@ -725,6 +705,5 @@ try {
   if (ws) ws.close()
   proc.kill('SIGTERM')
   await new Promise((r) => server.close(r))
-  removeTempDir(buildOutDir)
   removeTempDir(chromeUserDataDir)
 }

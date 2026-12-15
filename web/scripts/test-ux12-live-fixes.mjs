@@ -204,45 +204,24 @@ function extractBlocks(css, header) {
     'narrow .composer-send must enforce >= 36px touch width',
   )
 
-  // @media (pointer: coarse) must restore pill padding/background-clip for ALL
-  // .convo-dock .composer-send.is-labeled buttons (both primary and alt).
+  // @media (pointer: coarse) must restore pill padding/background-clip for
+  // .convo-dock .composer-send.is-labeled primary button.
   assert.match(
     termCss,
     /\.convo-dock\s+\.composer-send\.is-labeled,\s*\.convo-dock\s+\.composer-send\.is-labeled:hover\s*\{[^}]*min-width:\s*36px;[^}]*background-clip:\s*border-box;/,
     'coarse pointer .convo-dock .composer-send.is-labeled must keep pill padding and border-box clip',
   )
 
-  // @media (pointer: coarse) and (max-width: 899.98px) must NOT force is-alt.is-labeled
-  // to a 44px circle while its short label is still visible.
+  // @media (pointer: coarse) and (max-width: 899.98px) must NOT force is-labeled
+  // to a 44px circle while its label is still visible.
   const coarse899 = extractBlocks(termCss, '@media (pointer: coarse) and (max-width: 899.98px)').join('\n')
   assert.doesNotMatch(
     coarse899,
     /border-radius:\s*50%/,
-    '@media (pointer: coarse) and (max-width: 899.98px) must not force labeled alt button into a circle while text is visible',
+    '@media (pointer: coarse) and (max-width: 899.98px) must not force labeled button into a circle while text is visible',
   )
 
-  // @container convo-dock (max-width: 360px) collapses alt cleanly: hides BOTH full
-  // and short labels before shrinking to an icon circle >= 36px (44px on coarse).
-  const blocks360 = extractBlocks(termCss, '@container convo-dock (max-width: 360px)')
-  assert.ok(blocks360.length >= 2, 'expected fine and coarse @container convo-dock (max-width: 360px) blocks')
-  const narrow360 = blocks360.join('\n')
-  assert.match(
-    narrow360,
-    /\.composer-send\.is-alt\.is-labeled\s+\.composer-send-label-short\s*\{\s*display:\s*none;\s*\}/,
-    'at <= 360px dock width, alt short label must hide before switching to circular icon button',
-  )
-  assert.match(
-    narrow360,
-    /\.composer-send\.is-alt\.is-labeled\s*\{[^}]*width:\s*36px;\s*min-width:\s*36px;/,
-    'at <= 360px dock width, collapsed alt icon button must be >= 36px',
-  )
-  assert.match(
-    narrow360,
-    /\.convo-dock\s+\.composer-send\.is-alt\.is-labeled[^}]*width:\s*44px;\s*min-width:\s*44px;/,
-    'at <= 360px dock width on coarse pointer, collapsed alt icon button must be 44px',
-  )
-
-  // Verify worst-case zh-CN and en button widths fit without overflow at 320, 360, 390, 430.
+  // Verify worst-case zh-CN and en single primary button widths fit without overflow at 320, 360, 390, 430.
   const readI18n = (key) => {
     const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace(/\./g, '\\.')}':\\s*'([^']+)'`, 'g'))].map((m) => m[1])
     assert.equal(matches.length, 2, `expected zh and en entries for ${key}`)
@@ -251,9 +230,6 @@ function extractBlocks(css, header) {
   const labels = {
     sendQueue: readI18n('convo.sendQueue'),
     sendSteer: readI18n('convo.sendSteer'),
-    queueAfterShort: readI18n('convo.queueAfterShort'),
-    claudeSendNowShort: readI18n('convo.claudeSendNowShort'),
-    agySendNowShort: readI18n('convo.agySendNowShort'),
   }
   // Conservative upper-bound text width estimate at 12px UI font (12px/CJK char, 7.2px/Latin char).
   const estTextPx = (s) => [...s].reduce((sum, ch) => sum + (ch.charCodeAt(0) > 127 ? 12.5 : 7.2), 0)
@@ -262,24 +238,17 @@ function extractBlocks(css, header) {
   for (const viewport of [320, 360, 390, 430]) {
     const dockW = viewport - 24 // 12px left + 12px right .convo-dock padding
     const toolsInnerW = dockW - 2 - 8 // 2px border + 8px tools horizontal padding
-    const altCollapsed = dockW <= 360
     for (const lang of ['zh', 'en']) {
-      for (const [altText, priText] of [
-        [labels.queueAfterShort[lang], labels.sendSteer[lang]], // Codex
-        [labels.claudeSendNowShort[lang], labels.sendQueue[lang]], // Claude
-        [labels.agySendNowShort[lang], labels.sendQueue[lang]], // Antigravity
-      ]) {
+      for (const priText of [labels.sendSteer[lang], labels.sendQueue[lang]]) {
         const plusW = 40 // coarse .icon-btn
         const micW = 44 // .speech-mic-btn
-        const altW = altCollapsed ? 44 : estPillPx(altText)
-        const stopW = 44 // coarse .composer-send.is-stop
         const priW = estPillPx(priText)
-        const gaps = 12 // 4 * 2px gap + 2 * 2px margin-left
-        const total = plusW + micW + altW + stopW + priW + gaps
-        assert.ok(altW >= 36 && stopW >= 36 && priW >= 36, `every action button >= 36px at ${viewport}px (${lang})`)
+        const gaps = 6 // 2 * 2px gap
+        const total = plusW + micW + priW + gaps
+        assert.ok(priW >= 36, `primary action button >= 36px at ${viewport}px (${lang})`)
         assert.ok(
           total <= toolsInnerW,
-          `composer toolbar overflow at ${viewport}px (${lang}: "${altText}" + "${priText}"): ${total}px > ${toolsInnerW}px`,
+          `composer toolbar overflow at ${viewport}px (${lang}: "${priText}"): ${total}px > ${toolsInnerW}px`,
         )
       }
     }
@@ -382,14 +351,6 @@ window.__measureLiveFixes = function(cfg) {
             '<button type="button" class="speech-mic-btn" id="btn-mic"><span class="speech-mic-face">' + SVG_MIC + '</span></button>' +
             '<div class="spacer"></div>' +
             '<span class="composer-tip-wrap">' +
-              '<button type="button" class="composer-send is-alt is-labeled" id="btn-alt">' +
-                SVG_ALT +
-                '<span class="composer-send-label composer-send-label-full">' + cfg.altFull + '</span>' +
-                '<span class="composer-send-label composer-send-label-short">' + cfg.altShort + '</span>' +
-              '</button>' +
-            '</span>' +
-            '<button type="button" class="composer-send is-stop" id="btn-stop">' + SVG_STOP + '</button>' +
-            '<span class="composer-tip-wrap">' +
               '<button type="button" class="composer-send is-labeled" id="btn-pri">' +
                 SVG_UP +
                 '<span class="composer-send-label">' + cfg.priLabel + '</span>' +
@@ -429,8 +390,6 @@ window.__measureLiveFixes = function(cfg) {
   const runs = root.querySelector('.convo-runs');
   const plus = document.getElementById('btn-plus');
   const mic = document.getElementById('btn-mic');
-  const alt = document.getElementById('btn-alt');
-  const stop = document.getElementById('btn-stop');
   const pri = document.getElementById('btn-pri');
   const via = document.getElementById('btn-via');
   const viaIcon = via.querySelector('.convo-runs-via-icon');
@@ -439,7 +398,6 @@ window.__measureLiveFixes = function(cfg) {
   const ctxBtn = document.getElementById('btn-ctx');
   const popViaRow = document.getElementById('pop-via-row');
   const popViaLink = document.getElementById('pop-via-link');
-  const altShortEl = alt.querySelector('.composer-send-label-short');
   const priLabelEl = pri.querySelector('.composer-send-label');
 
   return {
@@ -454,12 +412,8 @@ window.__measureLiveFixes = function(cfg) {
     buttons: {
       plus: rectObj(plus),
       mic: rectObj(mic),
-      alt: rectObj(alt),
-      stop: rectObj(stop),
       pri: rectObj(pri),
     },
-    altShortDisplay: getComputedStyle(altShortEl).display,
-    altShortRect: rectObj(altShortEl),
     priLabelDisplay: getComputedStyle(priLabelEl).display,
     priLabelRect: rectObj(priLabelEl),
     viaDisplay: getComputedStyle(via).display,
@@ -629,8 +583,6 @@ window.__measureLiveFixes = function(cfg) {
               const ordered = [
                 ['plus', m.buttons.plus],
                 ['mic', m.buttons.mic],
-                ['alt', m.buttons.alt],
-                ['stop', m.buttons.stop],
                 ['pri', m.buttons.pri],
               ]
               for (const [name, r] of ordered) {
@@ -643,9 +595,6 @@ window.__measureLiveFixes = function(cfg) {
                 const [na, a] = ordered[i]
                 const [nb, b] = ordered[i + 1]
                 assert.ok(a.right <= b.left + 1, `${tag}: ${na} (right=${a.right.toFixed(1)}) overlaps ${nb} (left=${b.left.toFixed(1)})`)
-              }
-              if (m.altShortDisplay !== 'none') {
-                assert.ok(m.altShortRect.height <= 22, `${tag}: alt short label wrapped (h=${m.altShortRect.height})`)
               }
               if (m.priLabelDisplay !== 'none') {
                 assert.ok(m.priLabelRect.height <= 22, `${tag}: primary label wrapped (h=${m.priLabelRect.height})`)

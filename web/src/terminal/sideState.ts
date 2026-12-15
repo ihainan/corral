@@ -2195,38 +2195,82 @@ export interface HeaderBgBadgeState {
 //
 // - When the running strip is hidden (e.g. terminal view or session not ready),
 //   every live item (and overflow) counts as uncovered.
-// - When the running strip is visible, a live item in `bgSummary.live` is
-//   covered iff it is a running subagent shown in `runningItems`, matching by
-//   stable subagent `id` OR — for a background command promoted to any CLI
-//   subagent (Antigravity, Codex, Claude Code, Devin, OpenCode, etc.) — by
-//   either its promoted subagent `id` or original command `task` ID.
-// - Ordinary unpromoted plain background commands (`kind === 'cmd'` not
-//   promoted in `runningItems`) and overflow items are never treated as covered.
+// - When the running strip is visible, ANY live item in `bgSummary.live` — whether
+//   a subagent (`kind === 'agent'`) or a plain background command (`kind === 'cmd'`)
+//   — is covered if it is already listed in `runningItems`, matching by:
+//   1. stable ID (`id` or promoted original command `task` ID); OR
+//   2. for host-scanned commands with synthetic IDs (`isSyntheticHostCmd`, e.g.
+//      `env-<pid>`, `codex-<pid>`, `monitor-<pid>`, `agy-<pid>`, or `fromHost`),
+//      the shared `sameBgCmd` identity check against an unmatched running item
+//      (strict 1-to-1 matching so one strip item never masks two live items).
+// - Items absent from `runningItems` and overflow items remain uncovered.
 export function countUncoveredLiveBgItems(opts: {
   runningStripShown: boolean
   bgSummary: Pick<AgentBgTasks, 'live' | 'overflowCount'>
-  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task' | 'cmd' | 'cmd_cut' | 'fromHost' | 'ts'>[]
 }): number {
   const overflow = Math.max(0, opts.bgSummary.overflowCount)
   if (!opts.runningStripShown || opts.runningItems.length === 0) {
     return opts.bgSummary.live.length + overflow
   }
-  const stripAgentIds = new Set<string>()
-  for (const r of opts.runningItems) {
-    if (r.kind === 'agent' && r.id) stripAgentIds.add(r.id)
-  }
-  const stripPromotedTasks = promotedTaskIdsOf(opts.runningItems)
-  let uncovered = 0
-  for (const x of opts.bgSummary.live) {
-    let covered = false
-    if (x.kind === 'agent') {
-      covered =
-        (!!x.id && (stripAgentIds.has(x.id) || stripPromotedTasks.has(x.id))) ||
-        (!!x.agent && !!x.task && (stripPromotedTasks.has(x.task) || stripAgentIds.has(x.task)))
-    } else if (x.kind === 'cmd') {
-      covered = !!x.id && stripPromotedTasks.has(x.id)
+  const stripAgentIdxById = new Map<string, number>()
+  const stripCmdIdxById = new Map<string, number>()
+  const stripPromotedIdxByTask = new Map<string, number>()
+  for (let i = 0; i < opts.runningItems.length; i++) {
+    const r = opts.runningItems[i]
+    if (!r.id) continue
+    if (r.kind === 'agent') {
+      if (!stripAgentIdxById.has(r.id)) stripAgentIdxById.set(r.id, i)
+      if (r.agent && r.task && !stripPromotedIdxByTask.has(r.task)) stripPromotedIdxByTask.set(r.task, i)
+    } else if (r.kind === 'cmd') {
+      if (!stripCmdIdxById.has(r.id)) stripCmdIdxById.set(r.id, i)
     }
-    if (!covered) uncovered++
+  }
+  const usedRunning = new Set<number>()
+  const pendingCmds: RowTask[] = []
+  let uncovered = 0
+  // Pass 1: exact stable ID matches (self id and promoted original command task ID).
+  for (const x of opts.bgSummary.live) {
+    let hitIdx: number | undefined
+    if (x.kind === 'agent') {
+      if (x.id) hitIdx = stripAgentIdxById.get(x.id) ?? stripPromotedIdxByTask.get(x.id)
+      if (hitIdx === undefined && x.agent && x.task) {
+        hitIdx = stripPromotedIdxByTask.get(x.task) ?? stripAgentIdxById.get(x.task)
+      }
+      if (hitIdx !== undefined) usedRunning.add(hitIdx)
+      else uncovered++
+    } else if (x.kind === 'cmd') {
+      if (x.id) hitIdx = stripPromotedIdxByTask.get(x.id) ?? stripCmdIdxById.get(x.id)
+      if (hitIdx !== undefined) usedRunning.add(hitIdx)
+      else pendingCmds.push(x)
+    } else {
+      uncovered++
+    }
+  }
+  // Pass 2: match remaining host-scanned commands with synthetic IDs (env-/codex-/
+  // monitor-/agy-N or fromHost) against unmatched runningItems via sameBgCmd (1-to-1).
+  if (pendingCmds.length > 0) {
+    const candidates: { idx: number; synthetic: boolean; ident: BgCmdIdentity }[] = []
+    for (let i = 0; i < opts.runningItems.length; i++) {
+      if (usedRunning.has(i)) continue
+      const r = opts.runningItems[i]
+      if (!r.id) continue
+      if (r.kind !== 'cmd' && !(r.kind === 'agent' && r.agent)) continue
+      candidates.push({
+        idx: i,
+        synthetic: !!r.fromHost || isSyntheticHostCmd(r.id) || (!!r.task && isSyntheticHostCmd(r.task)),
+        ident: { id: r.id, cmd: r.cmd, cmdCut: isTaskCmdCut(r), sinceMs: parseBgStartMs(r.ts) },
+      })
+    }
+    for (const x of pendingCmds) {
+      const xSynthetic = !!x.fromHost || (!!x.id && isSyntheticHostCmd(x.id))
+      const xIdent = taskCmdIdentity(x)
+      const hit = candidates.find(
+        (c) => !usedRunning.has(c.idx) && (xSynthetic || c.synthetic) && sameBgCmd(xIdent, c.ident),
+      )
+      if (hit) usedRunning.add(hit.idx)
+      else uncovered++
+    }
   }
   return uncovered + overflow
 }
@@ -2234,8 +2278,8 @@ export function countUncoveredLiveBgItems(opts: {
 // Single source of truth for the conversation header's clickable background
 // badge ("后台 N" / "已结束 N") so the header never duplicates items already
 // shown in the composer-above running strip:
-// 1. Live items: counts ONLY items NOT covered by the visible running strip
-//    (when the strip is hidden, all live items count as uncovered).
+// 1. Live items: counts ONLY items (agents or commands) NOT covered by the
+//    visible running strip (when the strip is hidden, all live items count as uncovered).
 // 2. Ended inspectable items only (all live covered by strip, or 0 live):
 //    switches to `mode: 'ended'` with `count = ended.length` (distinct muted
 //    appearance without a running dot).
@@ -2247,7 +2291,7 @@ export function countUncoveredLiveBgItems(opts: {
 export function resolveHeaderBgBadge(opts: {
   runningStripShown: boolean
   bgSummary: Pick<AgentBgTasks, 'live' | 'ended' | 'overflowCount'>
-  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task' | 'cmd' | 'cmd_cut' | 'fromHost' | 'ts'>[]
   hasStopNote: boolean
   hasConvo: boolean
   convoStatus: string
@@ -2277,26 +2321,21 @@ export function resolveHeaderBgBadge(opts: {
 }
 
 // Reports whether every item represented by the header background badge
-// (`bgSummary`: live items, ended inspectable items, and overflow) consists
-// exclusively of running subagents already shown in the visible composer-above
-// running strip (`RunningWork`).
+// (`bgSummary`: live items, ended inspectable items, and overflow) is already
+// shown in the visible composer-above running strip (`RunningWork`), covering
+// both subagents and plain background commands via `countUncoveredLiveBgItems`.
 //
-// Applies the same CLI promotion identity rule as `conversationRunningItems`:
-// a live background command upgraded to a CLI subagent (Codex, Claude Code,
-// Devin, OpenCode, Antigravity, etc.) matches by either its subagent ID (`id`)
-// or its original command task ID (`task`). Returns false whenever the strip
-// is hidden (e.g. terminal view or session not ready), any overflow or ended
-// item exists, any unpromoted plain command is present in either source, or
-// any live item in `bgSummary` is absent from `runningItems`.
+// Returns false whenever the strip is hidden (e.g. terminal view or session
+// not ready), any overflow or ended inspectable item exists, or any live item
+// in `bgSummary` is absent from `runningItems`.
 export function isBgBadgeCoveredByRunningStrip(opts: {
   runningStripShown: boolean
   bgSummary: Pick<AgentBgTasks, 'live' | 'ended' | 'overflowCount'>
-  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task' | 'cmd' | 'cmd_cut' | 'fromHost' | 'ts'>[]
 }): boolean {
   if (!opts.runningStripShown) return false
   if (opts.bgSummary.overflowCount > 0 || opts.bgSummary.ended.length > 0) return false
   if (opts.bgSummary.live.length === 0 || opts.runningItems.length === 0) return false
-  if (opts.runningItems.some((x) => x.kind !== 'agent')) return false
   return countUncoveredLiveBgItems(opts) === 0
 }
 
@@ -2304,8 +2343,9 @@ export function isBgBadgeCoveredByRunningStrip(opts: {
 // background-tasks badge ("后台 N" / "N in background") is shown. Both the
 // header status logic and the badge rendering depend on this helper so text
 // and pill never diverge. When `coveredByRunningStrip` is true, the badge is
-// omitted because the visible subagent strip above the composer already shows
-// the complete count, names, durations, and expandable list.
+// omitted because the visible running strip above the composer already shows
+// all running subagents and background commands with their names, durations,
+// and expandable detail actions.
 export function shouldShowHeaderBgBadge(opts: {
   bgCount: number
   hasStopNote: boolean
@@ -2323,10 +2363,10 @@ export function shouldShowHeaderBgBadge(opts: {
 }
 
 // When background work is already expressed by the header background badge or
-// by the visible composer-above subagent strip, omit the redundant header
-// "Working in the background" status (and its dot/container). Read-failing
-// notices, stop feedback notes, stale status ('stale'), and cases where
-// neither the badge nor the strip covers background work keep header text visible.
+// by the visible composer-above running strip (subagents and/or commands), omit
+// the redundant header "Working in the background" status (and its dot/container).
+// Read-failing notices, stop feedback notes, stale status ('stale'), and cases
+// where neither the badge nor the strip covers background work keep header text visible.
 export function shouldSuppressHeaderBgStatus(opts: {
   bgBadgeShown: boolean
   coveredByRunningStrip?: boolean
@@ -2337,8 +2377,8 @@ export function shouldSuppressHeaderBgStatus(opts: {
   return (opts.bgBadgeShown || Boolean(opts.coveredByRunningStrip)) && !opts.failing && !opts.hasStopNote && opts.barPrimary === 'bg'
 }
 
-// Secondary background note appended to done/failed header status ("· N subagents running").
-// Suppressed whenever the header background badge or the visible subagent strip
+// Secondary background note appended to done/failed header status ("· N running").
+// Suppressed whenever the header background badge or the visible running strip
 // already expresses the background work so it is not repeated in text/tooltip.
 export function shouldShowHeaderBgNote(opts: {
   bgBadgeShown: boolean

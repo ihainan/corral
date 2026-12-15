@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-15",
+		Zh: []string{
+			"主机组件更新失败、恢复到旧版本时，随后立即重新连接的客户端不再被一并断开。",
+		},
+		En: []string{
+			"When a host helper update fails and the old version resumes, a client that reconnects right away is no longer disconnected along with the old connections.",
+		},
+	},
+	{
 		Version: "2026-12-14",
 		Zh: []string{
 			"主机辅助进程在保留旧版本目录和清理重试结果时，遇到时间相同的条目改为按名称或编号确定先后，每次清理保留的内容一致。",

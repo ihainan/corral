@@ -559,11 +559,13 @@ export class ApiError extends Error {
   status: number
   code: string
   extra: Record<string, unknown>
-  constructor(status: number, code: string, message: string, extra?: Record<string, unknown>) {
+  retryAfter?: string
+  constructor(status: number, code: string, message: string, extra?: Record<string, unknown>, retryAfter?: string | null) {
     super(message)
     this.status = status
     this.code = code
     this.extra = extra ?? {}
+    if (retryAfter) this.retryAfter = retryAfter
   }
   // A sentence for the user, from the error code when we have a translation.
   get human(): string {
@@ -638,7 +640,7 @@ export function onAuthChange(f: () => void): () => void {
 export function bumpAuthGen(startup = false) {
   authGeneration++
   if (!startup) for (const f of authListeners) f()
-  if (!startup) early.clear() // (asked for as another sign-in, or none)
+  if (!startup) clearEarly() // (asked for as another sign-in, or none)
   else for (const e of early.values()) e.gen = authGeneration
 }
 
@@ -656,6 +658,10 @@ export function askEarly(paths: string[]) {
     res.catch(() => {}) // (one never taken may fail unseen; the one taking it asks again)
     early.set(p, { at: Date.now(), gen: authGeneration, res, ctl })
   }
+}
+export function clearEarly() {
+  for (const e of early.values()) e.ctl.abort()
+  early.clear()
 }
 function takeEarly(path: string): Early | undefined {
   const e = early.get(path)
@@ -686,6 +692,7 @@ export interface ApiOptions {
   signal?: AbortSignal
   timeoutMs?: number
   onResponse?: (res: Response) => void // (its headers, as it came)
+  noEarlyRetry?: boolean // surface an early request's failure directly instead of re-fetching immediately
 }
 
 export async function api<T>(method: string, path: string, body?: unknown, opts: ApiOptions = {}): Promise<T> {
@@ -701,7 +708,10 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
     try {
       const asked = method === 'GET' && body === undefined ? takeEarly(path) : undefined
       // (Its time out and its cancelling are this request's, as if asked now.)
-      if (asked) ctl.signal.addEventListener('abort', () => asked.ctl.abort())
+      if (asked) {
+        if (ctl.signal.aborted) asked.ctl.abort()
+        else ctl.signal.addEventListener('abort', () => asked.ctl.abort(), { once: true })
+      }
       const fresh = () =>
         fetch(path, {
           method,
@@ -712,8 +722,9 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
           body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
         })
       // (One answered with a refusal is asked again: it may be of a moment
-      // before — a password changed since, say.)
-      res = asked ? await asked.res.then((r) => (r.ok ? r : fresh()), fresh) : await fresh()
+      // before — a password changed since, say. Callers with their own retry
+      // policy can opt out via noEarlyRetry.)
+      res = asked ? (opts.noEarlyRetry ? await asked.res : await asked.res.then((r) => (r.ok ? r : fresh()), fresh)) : await fresh()
       noteGatewayVersion(res.headers?.get('X-Corral-Version'))
       opts.onResponse?.(res)
       // The timeout and cancellation cover reading the body too.
@@ -734,7 +745,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
     if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable' && !(method === 'POST' && path === '/api/me/tokens')) mfaRequired(sentAt)
-    throw new ApiError(res.status, fallbackErrorCode(res.status, data), data?.message ?? '', data?.extra)
+    throw new ApiError(res.status, fallbackErrorCode(res.status, data), data?.message ?? '', data?.extra, res.headers?.get('Retry-After'))
   }
   return data as T
 }
@@ -767,7 +778,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
       if (xhr.status === 401) unauthorized(sentAt)
       if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
-      reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra))
+      reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra, xhr.getResponseHeader?.('Retry-After')))
     }
     xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
     xhr.onabort = () => reject(new ApiError(0, 'aborted', ''))

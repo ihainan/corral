@@ -1,19 +1,16 @@
-// Pure policy helpers for the conversation composer's primary Send and
-// secondary Send-Now / Queue-After buttons and their instant custom tooltips.
+// Pure policy helpers for the conversation composer's single primary action
+// button (Send / Queue / Steer / Stop), its secondary action menu, instant
+// desktop tooltips, touch long-press guard, and post-switch accidental-click guard.
 // Kept free of React/DOM imports so Node test scripts can verify every agent,
-// working state, viewport width, touch long-press / drift guard, tooltip
-// placement, and keyboard/touch combination directly.
+// working state, touch long-press / drift guard, tooltip placement, and
+// keyboard/touch combination directly.
 
 export type ComposerTipAgent = 'claude' | 'agy' | 'codex' | 'other'
 
 export interface ComposerAltTipSpec {
   kind: 'sendNow' | 'queueAfter'
   labelKey: 'convo.claudeSendNow' | 'convo.agySendNow' | 'convo.queueAfter'
-  shortLabelKey: 'convo.claudeSendNowShort' | 'convo.agySendNowShort' | 'convo.queueAfterShort'
-  tipKey: 'convo.sendTip.claudeNow' | 'convo.sendTip.agyNow' | 'convo.sendTip.codexQueueAfter'
   shortcut?: string
-  showTextOnWide: boolean
-  showTextOnNarrow: boolean
 }
 
 export interface ComposerSendTipPlan {
@@ -25,27 +22,20 @@ export interface ComposerSendTipPlan {
   alt: ComposerAltTipSpec | null
 }
 
-// Breakpoint (px) at which "Send now" displays its text label beside the icon.
-// Matches landscape tablet (1180x820) and desktop (1440); phone (390x844) and
-// portrait tablet (820x1180) use the compact icon button with touch-visible tip.
-export const SEND_NOW_LABEL_MIN_W = 900
-
-// Hold duration (ms) for revealing the custom tooltip on touch without firing click.
+// Hold duration (ms) for opening the secondary action menu on touch without firing send.
 export const SEND_TIP_LONG_PRESS_MS = 380
 
 // Finger movement threshold (px) that cancels a pending long-press and suppresses click.
 export const SEND_TIP_MOVE_PX = 10
 
-// Duration (ms) after finger release before a touch-opened tooltip auto-dismisses.
-export const SEND_TIP_AUTO_DISMISS_MS = 2000
-
 // Max distance (px) from button bottom to composer-box top where desktop hover
-// tooltips also clear the composer box; touch tooltips always clear the box.
+// tooltips also clear the composer box.
 export const SEND_TIP_DESKTOP_CLEAR_MAX_PX = 160
 
-export function shouldShowSendNowLabel(viewportWidth: number): boolean {
-  return viewportWidth >= SEND_NOW_LABEL_MIN_W
-}
+// Brief guard window (ms) after the single primary button switches between Stop
+// and Send/Queue/Steer during which pointer clicks are ignored so an in-flight
+// tap cannot accidentally trigger the newly swapped action (keyboard unaffected).
+export const COMPOSER_MODE_SWITCH_GUARD_MS = 250
 
 export function resolveComposerSendTips(opts: {
   agent: ComposerTipAgent
@@ -84,11 +74,7 @@ export function resolveComposerSendTips(opts: {
           ? {
               kind: 'sendNow',
               labelKey: 'convo.claudeSendNow',
-              shortLabelKey: 'convo.claudeSendNowShort',
-              tipKey: 'convo.sendTip.claudeNow',
               shortcut: showShortcut ? sendNowKey : undefined,
-              showTextOnWide: true,
-              showTextOnNarrow: true,
             }
           : null,
     }
@@ -106,11 +92,7 @@ export function resolveComposerSendTips(opts: {
           ? {
               kind: 'sendNow',
               labelKey: 'convo.agySendNow',
-              shortLabelKey: 'convo.agySendNowShort',
-              tipKey: 'convo.sendTip.agyNow',
               shortcut: showShortcut ? sendNowKey : undefined,
-              showTextOnWide: true,
-              showTextOnNarrow: true,
             }
           : null,
     }
@@ -128,11 +110,7 @@ export function resolveComposerSendTips(opts: {
           ? {
               kind: 'queueAfter',
               labelKey: 'convo.queueAfter',
-              shortLabelKey: 'convo.queueAfterShort',
-              tipKey: 'convo.sendTip.codexQueueAfter',
               shortcut: undefined,
-              showTextOnWide: true,
-              showTextOnNarrow: true,
             }
           : null,
     }
@@ -148,9 +126,39 @@ export function resolveComposerSendTips(opts: {
   }
 }
 
+export function formatComposerSendTip(
+  plan: ComposerSendTipPlan,
+  translate: (
+    key:
+      | ComposerSendTipPlan['primaryTipKey']
+      | ComposerAltTipSpec['labelKey']
+      | 'convo.sendTip.keyWrap',
+    params?: { key: string },
+  ) => string,
+): string {
+  const primary =
+    translate(plan.primaryTipKey) +
+    (plan.primaryShortcut ? translate('convo.sendTip.keyWrap', { key: plan.primaryShortcut }) : '')
+  if (plan.alt?.shortcut) {
+    return `${primary} · ${translate(plan.alt.labelKey)}${translate('convo.sendTip.keyWrap', { key: plan.alt.shortcut })}`
+  }
+  return primary
+}
+
+export function shouldIgnoreComposerClick(opts: {
+  isPointer: boolean
+  switchedAt: number
+  now: number
+  guardMs?: number
+}): boolean {
+  if (!opts.isPointer || !opts.switchedAt) return false
+  const guard = opts.guardMs ?? COMPOSER_MODE_SWITCH_GUARD_MS
+  return opts.now - opts.switchedAt < guard
+}
+
 // Pure touch-press state machine for ComposerActionBtn:
 // - Short tap without drift -> allows click.
-// - Long-press firing -> opens touch tip and swallows the subsequent click.
+// - Long-press firing -> opens secondary action menu and swallows the subsequent click.
 // - Drift beyond SEND_TIP_MOVE_PX or pointercancel -> cancels pending timer AND
 //   swallows the subsequent click so releasing after drift never sends by mistake.
 // - If no synthetic click arrives after pointerup (e.g. finger lifted outside
@@ -223,9 +231,8 @@ export function touchPressLongFire(state: TouchPressState): { state: TouchPressS
 
 export function touchPressCancel(state: TouchPressState): {
   state: TouchPressState
-  startAutoDismiss: boolean
 } {
-  if (!state.active) return { state, startAutoDismiss: false }
+  if (!state.active) return { state }
   return {
     state: {
       ...state,
@@ -233,17 +240,15 @@ export function touchPressCancel(state: TouchPressState): {
       cancelled: true,
       suppressClick: true,
     },
-    startAutoDismiss: state.longPressed,
   }
 }
 
 export function touchPressUp(state: TouchPressState): {
   state: TouchPressState
-  startAutoDismiss: boolean
   scheduleSuppressReset: boolean
 } {
   if (!state.active) {
-    return { state, startAutoDismiss: false, scheduleSuppressReset: false }
+    return { state, scheduleSuppressReset: false }
   }
   const suppressed = state.longPressed || state.moved || state.cancelled || state.suppressClick
   return {
@@ -252,7 +257,6 @@ export function touchPressUp(state: TouchPressState): {
       active: false,
       suppressClick: suppressed,
     },
-    startAutoDismiss: state.longPressed,
     scheduleSuppressReset: suppressed,
   }
 }
@@ -273,20 +277,16 @@ export function touchPressExpireSuppress(state: TouchPressState): TouchPressStat
 }
 
 // Compute CSS `bottom` offset (px) for `.composer-tip` relative to `.composer-tip-wrap`
-// so touch tooltips (and compact desktop boxes) sit cleanly above the top edge of
-// `.composer-box` instead of covering draft text inside `.composer-input`.
+// so compact desktop boxes place the hover/focus tooltip cleanly above `.composer-box`.
 export function computeComposerTipBottomPx(
   wrapRect: { bottom: number; height: number },
   boxRect: { top: number } | null,
-  mode: 'hover' | 'focus' | 'touch',
+  _mode: 'hover' | 'focus',
   gap = 8,
 ): number {
   const base = Math.round(wrapRect.height) + gap
   if (!boxRect) return base
   const clearBox = Math.round(wrapRect.bottom - boxRect.top) + gap
-  if (mode === 'touch') {
-    return Math.max(base, clearBox)
-  }
   if (clearBox <= SEND_TIP_DESKTOP_CLEAR_MAX_PX) {
     return Math.max(base, clearBox)
   }
@@ -294,12 +294,15 @@ export function computeComposerTipBottomPx(
 }
 
 export interface ComposerStopPlacement {
-  // Keep the Stop button anchored in the composer toolbar regardless of draft
-  // content or viewport size, so typing never moves Stop to the top header.
+  // Show the Stop button in the composer's single primary slot only while
+  // working with an empty draft and no pending upload.
   inComposer: boolean
-  // Only fall back to the top bar Stop button when the composer is hidden
+  // Fall back to the top bar Stop button when the composer is hidden
   // (e.g. replaced by an approval/question card).
   inHeader: boolean
+  // Keep Stop always reachable in the conversation header ⋮ menu while working,
+  // including when the composer holds a draft or upload.
+  inHeaderMenu: boolean
   // Bare Esc in the composer stops the agent only from an empty input outside
   // the brief post-send guard window.
   escStops: boolean
@@ -315,10 +318,12 @@ export function resolveComposerStopPlacement(opts: {
   hasUpload: boolean
 }): ComposerStopPlacement {
   const active = !opts.pi && opts.canPress
+  const hasContent = opts.hasDraft || opts.hasUpload
   return {
-    inComposer: active && !opts.askHides,
+    inComposer: active && !opts.askHides && !hasContent,
     inHeader: active && opts.askHides,
-    escStops: active && !opts.askHides && !opts.hasDraft && !opts.hasUpload && !opts.sending && !opts.sentAt,
+    inHeaderMenu: active,
+    escStops: active && !opts.askHides && !hasContent && !opts.sending && !opts.sentAt,
   }
 }
 

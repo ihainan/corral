@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
-import { build as viteBuild } from 'vite'
 import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -282,27 +280,6 @@ function findChromium() {
     }
   }
   return candidates.find((p) => p && existsSync(p)) ?? null
-}
-
-function createSpeechWorkletPlugin(dir) {
-  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
-  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
-  const workletSource = readFileSync(join(dir, 'src/speech/pcm-worklet.js'), 'utf8')
-  const hash = createHash('sha256').update(workletSource).digest('hex').slice(0, 8)
-  const assetFileName = `assets/pcm-worklet-${hash}.js`
-  return {
-    name: 'speech-worklet-asset',
-    buildStart() {
-      this.emitFile({ type: 'asset', fileName: assetFileName, source: workletSource })
-    },
-    resolveId(id) {
-      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
-    },
-    load(id) {
-      if (id !== WORKLET_RESOLVED) return
-      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
-    },
-  }
 }
 
 const STATIC_MIME = {
@@ -618,17 +595,10 @@ async function runBrowserTests(bin) {
 
   const cacheBase = join(webDir, 'node_modules', '.cache', 'files-ux-test')
   mkdirSync(cacheBase, { recursive: true })
-  const distDir = mkdtempSync(join(cacheBase, 'dist-'))
   const userDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 
   console.log('[files-ux] stage 2: building web bundle for Chromium')
-  await viteBuild({
-    root: webDir,
-    configFile: false,
-    logLevel: 'silent',
-    plugins: [react(), createSpeechWorkletPlugin(webDir)],
-    build: { outDir: distDir, emptyOutDir: true, target: 'es2022', minify: false, reportCompressedSize: false },
-  })
+  const distDir = await appDist()
   console.log('[files-ux] stage 2: web bundle built')
   const indexHtml = readFileSync(join(distDir, 'index.html'))
   const srv = http.createServer((req, res) => {
@@ -662,7 +632,7 @@ async function runBrowserTests(bin) {
   let ws = null
   try {
     const wsUrl = await new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new Error('Chromium CDP timeout: ' + stderr)), 30000)
+      const timer = setTimeout(() => rej(new Error('Chromium CDP timeout: ' + stderr)), 60000)
       proc.stderr.on('data', (c) => {
         stderr += c.toString()
         const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
@@ -1754,7 +1724,6 @@ async function runBrowserTests(bin) {
     })
     srv.closeAllConnections?.()
     srv.close()
-    try { rmSync(distDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch {}
     try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch {}
   }
 }
