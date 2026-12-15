@@ -1204,7 +1204,7 @@ def main():
                                         )
                                         try:
                                             while True:
-                                                if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                                                if bytes_read >= max_bytes or (not (probed_count == 1 and msgs_done == 1) and (time.monotonic() - t0) >= soft_sec):
                                                     part_paused = True
                                                     break
                                                 prow = pcur.fetchone()
@@ -1283,7 +1283,7 @@ def main():
                                 )
                                 try:
                                     while True:
-                                        if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                                        if bytes_read >= max_bytes or (not (probed_count == 1 and msgs_done == 1) and (time.monotonic() - t0) >= soft_sec):
                                             part_paused = True
                                             break
                                         prow = pcur.fetchone()

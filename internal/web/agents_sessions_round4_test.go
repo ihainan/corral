@@ -451,6 +451,49 @@ func TestRound4BodySearchSoftTimeoutDoesNotSkipNormalFirstLine(t *testing.T) {
 	}
 }
 
+// The same on a slow host for OpenCode: with the time already used up, the first message of a batch is still read
+// (bounded by bytes), not passed over as too long.
+func TestRound4OpenCodeSlowHostStillReadsFirstMessage(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "proj-oc-slow")
+	_ = os.MkdirAll(proj, 0o755)
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	_ = os.MkdirAll(ocDir, 0o755)
+	db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := "ses_ocslow000000000001"
+	nowMS := time.Now().UnixMilli()
+	_, err = db.Exec(`
+		CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_archived INTEGER, revert TEXT);
+		CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER);
+		CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, ordinal INTEGER, data TEXT);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO session_v2 VALUES (?, NULL, ?, 'Slow', ?, NULL, NULL)`, []any{sid, proj, nowMS}},
+		{`INSERT INTO session_message VALUES ('m1', ?, 1, 'assistant', '{}', ?)`, []any{sid, nowMS}},
+		{`INSERT INTO session_part VALUES ('p1', ?, 'm1', 0, '{"type":"text","text":"SLOW_HOST_NEEDLE"}')`, []any{sid}},
+	} {
+		if _, err := db.Exec(q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	resp := runPyBody(t, home, agentSessionsBodyParams{
+		Query: "SLOW_HOST_NEEDLE", Kinds: []string{"opencode"}, MaxHits: 40, MaxBytes: 32 << 20, SoftSec: 0.000001,
+	})
+	if len(resp.Hits) != 1 || resp.SkippedLong {
+		t.Fatalf("hits=%+v skipped=%v", resp.Hits, resp.SkippedLong)
+	}
+}
+
 // Round 4 #6: OpenCode message with many large session_part rows (and >1 MiB single value).
 // Asserts ACTUAL SQLite fetched bytes (metered via sqlite3.Cursor wrapper), NOT self-reported bytes_read.
 func TestRound4OpenCodeActualSQLiteReadCaps(t *testing.T) {
