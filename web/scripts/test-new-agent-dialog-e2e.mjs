@@ -602,6 +602,19 @@ try {
     ws.addEventListener('error', rejectOpen, { once: true })
   })
 
+  // What the page said and what it is still waiting for, told when a wait runs out.
+  const pageTrouble = []
+  const openRequests = new Map()
+  const notePageEvent = ({ method, params }) => {
+    if (method === 'Runtime.exceptionThrown') pageTrouble.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text)
+    else if (method === 'Runtime.consoleAPICalled' && params.type === 'error') pageTrouble.push(params.args?.map((a) => a.value ?? a.description).join(' '))
+    else if (method === 'Network.requestWillBeSent') openRequests.set(params.requestId, params.request.url)
+    else if (method === 'Network.loadingFinished') openRequests.delete(params.requestId)
+    else if (method === 'Network.loadingFailed') {
+      pageTrouble.push(`${params.errorText} ${openRequests.get(params.requestId) ?? ''}`)
+      openRequests.delete(params.requestId)
+    }
+  }
   let nextId = 1
   const pending = new Map()
   ws.addEventListener('message', (ev) => {
@@ -610,6 +623,7 @@ try {
       ws.send(JSON.stringify({ id: nextId++, method: 'Page.handleJavaScriptDialog', params: { accept: true } }))
       return
     }
+    notePageEvent(msg)
     if (msg.id && pending.has(msg.id)) {
       const { resolve: resP, reject: rejP } = pending.get(msg.id)
       pending.delete(msg.id)
@@ -640,6 +654,7 @@ try {
   await cdp('Page.enable')
   await cdp('Runtime.enable')
   await cdp('DOM.enable')
+  await cdp('Network.enable')
 
   const evalJson = async (expr) => {
     const r = await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
@@ -657,6 +672,8 @@ try {
     }
     const diag = await evalJson(`({
       path: location.pathname + location.search,
+      ready: document.readyState,
+      text: document.body?.innerText?.slice(0, 300),
       active: document.activeElement ? document.activeElement.tagName + '#' + document.activeElement.id + '.' + document.activeElement.className : null,
       submitDisabled: document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled,
       err: document.querySelector('.new-agent-err')?.textContent,
@@ -664,7 +681,7 @@ try {
       modelText: document.querySelector('.new-agent-model-trigger')?.textContent,
     })`).catch(() => null)
     const reqs = await getRequests().catch(() => null)
-    throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)} reqs=${JSON.stringify(reqs)})`)
+    throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)} reqs=${JSON.stringify(reqs)} trouble=${JSON.stringify(pageTrouble.slice(-8))} open=${JSON.stringify([...openRequests.values()].slice(-12))})`)
   }
 
   const waitForFn = async (fn, label, timeoutMs = 15_000) => {
