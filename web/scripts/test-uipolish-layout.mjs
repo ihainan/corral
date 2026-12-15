@@ -3817,13 +3817,34 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await spaNavigate('/')
       await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `${label} rail settings icon`)
 
-      // Scroll background page first so we can verify no page-behind scroll while modal is open
-      await evalJson(`(() => {
+      // Scroll background page first so we can verify no page-behind scroll while modal is open.
+      // Wait for fonts and layout/scroll-anchoring after viewport resize + navigation to settle
+      // before recording bgScrollBefore so background layout shifts do not perturb scrollY by 1-2px.
+      const bgScrollBefore = await evalJson(`(async () => {
+        if (document.fonts && document.fonts.ready) {
+          try { await document.fonts.ready; } catch {}
+        }
         const content = document.getElementById('main-content');
         if (content) content.style.minHeight = '2400px';
         window.scrollTo(0, 140);
+        let prevY = -1;
+        let prevH = -1;
+        let stable = 0;
+        for (let i = 0; i < 20 && stable < 3; i++) {
+          await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 25)));
+          const y = window.scrollY;
+          const h = document.documentElement.scrollHeight;
+          if (y === prevY && h === prevH) {
+            stable++;
+          } else {
+            stable = 0;
+            prevY = y;
+            prevH = h;
+          }
+        }
+        return window.scrollY;
       })()`)
-      const bgScrollBefore = await evalJson(`window.scrollY`)
+      assert.ok(bgScrollBefore > 0, `[${label}] background page scrolled before opening modal (got ${bgScrollBefore})`)
 
       // Open Settings modal from the Rail icon
       await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)

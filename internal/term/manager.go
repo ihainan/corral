@@ -94,6 +94,9 @@ type Manager struct {
 	reconnectWindow time.Duration
 	maxPerUser      int
 	OnEnd           func(s *Session, state string, duration time.Duration)
+	// OnBeforeClose, when set, runs right before closing the SSH client when a
+	// session ends in StateExited (remote process exited while transport is live).
+	OnBeforeClose func(s *Session, state string, client *ssh.Client)
 	// OnLost, when set, is called when a session's SSH transport drops
 	// unexpectedly (not a remote exit, not Close/pendingCloseReason, not gateway
 	// shutdown). Return true if the caller transitioned the session via
@@ -580,6 +583,9 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		client.Close()
 		abandon(st)
 		return nil, ErrTmuxSessionMismatch
+	}
+	if m.OnBeforeClose != nil {
+		s.onBeforeClose = m.OnBeforeClose
 	}
 	s.onEnd = func(s *Session) {
 		m.trimEnded(s.OwnerID)

@@ -366,6 +366,7 @@ type agentStart struct {
 	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 	model                string // (optional validated startup model, passed via modelFlag[kind])
 	key                  string // (idempotency key, reused as spawn evidence_key)
+	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
 	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
@@ -513,6 +514,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				how.permHookLaunch = tok
 			}
 		}
+		if !s.exitedAgentsEnabled() {
+			how.noExitRecord = true
+		}
 		s.newAgents.markPaneAttempted(run)
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
@@ -564,6 +568,40 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		if how.inSession {
 			if tp, ok := tmuxMadePane(sess, string(out)); ok && tp.pane != "" {
 				out2["pane"] = tp.pane
+			}
+		}
+		if s.exitedAgentsEnabled() {
+			if tokInfo, ok := tmuxMadeExitToken(string(out)); ok {
+				if tp, ok := tmuxMadePane(sess, string(out)); ok && tp.pane != "" {
+					panePID := tokInfo.panePID
+					if panePID <= 0 && tp.panePID != "" {
+						panePID, _ = strconv.ParseInt(tp.panePID, 10, 64)
+					}
+					srvKey := tmuxServerIdentityKey(tokInfo.srvPID, tokInfo.srvStart)
+					instID := ""
+					if srvKey != "" && panePID > 0 {
+						instID = exitedAgentInstanceID(
+							s, sess.OwnerID, sess.HostID, "tmux",
+							srvKey, tp.pane, tmuxProcIdentityKey(0, 0, panePID, tokInfo.paneStart),
+						)
+					}
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID:    sess.OwnerID,
+						hostID:     sess.HostID,
+						serverKey:  srvKey,
+						muxSession: sessionName,
+						sessionID:  tmuxSID,
+						paneID:     tp.pane,
+						panePID:    panePID,
+						paneStart:  tokInfo.paneStart,
+						agent:      kind,
+						title:      label,
+						cwd:        dir,
+						exitTok:    tokInfo.tok,
+						instanceID: instID,
+						launchedAt: exitedNow().UnixMilli(),
+					})
+				}
 			}
 		}
 		if how.permHookLaunch != "" {
@@ -1069,14 +1107,26 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 	// Run the user's login shell first (so /etc/profile and user rc files load
 	// CODEX_HOME, API keys, and login PATH), then hand off to POSIX /bin/sh to
 	// append common + nvm/fnm paths afterward (so /etc/profile cannot clear
-	// them and zsh/fish glob/syntax rules never apply).
+	// them and zsh/fish glob/syntax rules never apply). The agent itself is
+	// always launched with `exec`, keeping pane_current_command, pane_current_path,
+	// process tree, and environment probing identical to a direct launch.
 	//
 	// Known limitation: outer single-quote escaping when the remote SSH account's
 	// login shell is fish has not been verified on a real fish binary.
 	sock = sanitizeTmuxSocketArg(sock)
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
-	createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+
+	exitTok := ""
+	if !how.noExitRecord {
+		exitTok = newExitToken()
+	}
+
+	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true), emit the exact
+	// baseline launch script (byte-for-byte identical to origin/main) without
+	// outer exec or any tmux version/option/hook probing.
+	if exitTok == "" {
+		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
 pane_info=${made#* }
 t="${sid}:"
@@ -1088,8 +1138,8 @@ dead() {
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
   exit 3
 }`
-	if how.inSession && how.targetTmuxSession != "" {
-		createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+		if how.inSession && how.targetTmuxSession != "" {
+			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 wid=${made%% *}
 rest=${made#* }
 sid=${rest%% *}
@@ -1103,9 +1153,9 @@ dead() {
   tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
   exit 3
 }`
-	}
-	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
-		createSnippet + `
+		}
+		outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+			createSnippet + `
 # (Its login shell's profile read first, however long that takes (10 s
 # at most): the agent in its place, then a moment for it to fail at once
 # — review b2b-4.)
@@ -1123,7 +1173,231 @@ tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
 case $sid in '$'[0-9]*) echo "session $sid";; esac
 case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
+		return "/bin/sh -c " + q(outer)
+	}
+
+	// When CORRAL_EXITED_AGENTS is on, prepend outer `exec` so dash /bin/sh
+	// does not stay as a wrapper parent (preserving pane_pid == agent and real
+	// pane_dead_signal on SIGTERM/SIGKILL). The startup dead-check below extends
+	// its wait for POSIX sh so agents that exit or receive SIGTERM within ~4s
+	// of launch are still caught as startup failures.
+	inner = `exec ` + inner
+
+	// Pre-flight check: inspect tmux version (>= 3.2 required for pane-level
+	// pane-died hooks) and user-configured remain-on-exit / pane-died hooks
+	// (global and target session for in-session launches). Whenever the user
+	// already configures non-off remain-on-exit (on, 1, failed, ...) or any
+	// pane-died hook, Corral does NOT install its own hook or alter pane options.
+	preflightSnippet := `
+corral_tmux_ge32() {
+  _v=$(tmux -V 2>/dev/null || true)
+  _v=${_v#tmux }
+  _v=${_v#next-}
+  _maj=${_v%%.*}
+  _rest=${_v#*.}
+  _min=""
+  while [ -n "$_rest" ]; do
+    case $_rest in
+      [0-9]*) _c=${_rest%"${_rest#?}"}; _min="${_min}${_c}"; _rest=${_rest#?} ;;
+      *) break ;;
+    esac
+  done
+  case $_maj:$_min in
+    ''|*:|*[!0-9:]*) return 1 ;;
+  esac
+  [ "$_maj" -gt 3 ] || { [ "$_maj" -eq 3 ] && [ "$_min" -ge 2 ]; }
+}
+corral_roe_set() {
+  case "$1" in
+    ""|off|0) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+user_roe=0
+for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
+  if corral_roe_set "$_rv"; then user_roe=1; break; fi
+done
+user_hook=0
+if tcmd show-hooks -g pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -gw pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi`
+	if how.inSession && how.targetTmuxSession != "" {
+		preflightSnippet += `
+for _rv in "$(tcmd show-options -sv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -wv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)"; do
+  if corral_roe_set "$_rv"; then user_roe=1; break; fi
+done
+if tcmd show-hooks -t ` + q(how.targetTmuxSession) + ` pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -w -t ` + q(how.targetTmuxSession) + ` pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi`
+	}
+	if exitTok != "" {
+		preflightSnippet += `
+use_hook=0
+if [ "$user_roe" = "0" ] && [ "$user_hook" = "0" ] && corral_tmux_ge32; then
+  use_hook=1
+fi
+hook_sh="{ d=\"\${XDG_CACHE_HOME:-\$HOME/.cache}/corral/exits\"; mkdir -p \"\$d\" 2>/dev/null && chmod 700 \"\$d\" 2>/dev/null && printf \"v2 ` + exitTok + ` %s %s %s %s status=%s signal=%s ts=%s\n\" \"#{pid}\" \"#{start_time}\" \"#{pane_id}\" \"#{pane_pid}\" \"#{pane_dead_status}\" \"#{pane_dead_signal}\" \"\$(date +%s 2>/dev/null || echo 0)\" > \"\$d/.` + exitTok + `.tmp\" 2>/dev/null && mv -f \"\$d/.` + exitTok + `.tmp\" \"\$d/` + exitTok + `\" 2>/dev/null; } || true"
+hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{!:#{@corral_starting}}' 'set-option -pu remain-on-exit' ; if-shell -F '#{&&:#{&&:#{pane_dead},#{!:#{@corral_starting}}},#{==:#{pane_pid},#{@corral_orig_pid}}}' 'kill-pane'"`
+	} else {
+		preflightSnippet += "\nuse_hook=0"
+	}
+
+	cleanupStartupTok := ""
+	if exitTok != "" {
+		cleanupStartupTok = `
+  [ "$use_hook" = "1" ] && rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/` + exitTok + `" "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/.` + exitTok + `.tmp" 2>/dev/null`
+	}
+
+	createSnippet := `
+if [ "$use_hook" = "1" ]; then
+  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+elif [ "$user_roe" = "1" ]; then
+  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
+else
+  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+fi
+sid=${made%% *}
+pane_info=${made#* }
+t="${sid}:"
+sh=$(basename "${SHELL:-/bin/sh}")
+dead() {
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  echo exited
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
+  tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
+  exit 3
+}`
+	if how.inSession && how.targetTmuxSession != "" {
+		createSnippet = `
+if [ "$use_hook" = "1" ]; then
+  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+elif [ "$user_roe" = "1" ]; then
+  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
+else
+  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+fi
+wid=${made%% *}
+rest=${made#* }
+sid=${rest%% *}
+pane_info=${rest#* }
+t="$wid"
+sh=$(basename "${SHELL:-/bin/sh}")
+dead() {
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  echo exited
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
+  tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
+  exit 3
+}`
+	}
+	exitHookSnippet := ""
+	if exitTok != "" {
+		// Re-check global config after cold tmux server start (when ~/.tmux.conf
+		// wasn't loaded until new-session booted the server). Then clear @corral_starting
+		// and handle the tiny window if the pane died right after the final dead() check.
+		exitHookSnippet = `
+pid_pane=${pane_info%% *}
+pane_pid=${pane_info#* }
+if [ "$use_hook" = "1" ]; then
+  for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
+    if corral_roe_set "$_rv"; then user_roe=1; break; fi
+  done
+  if tcmd show-hooks -g pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -gw pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi
+  if [ "$user_roe" = "1" ] || [ "$user_hook" = "1" ]; then
+    tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_orig_pid >/dev/null 2>&1 || true
+    use_hook=0
+  fi
+fi
+if [ "$use_hook" = "1" ]; then
+  srv_info=$(tcmd display-message -p '#{pid} #{start_time}' 2>/dev/null || true)
+  srv_pid=${srv_info%% *}
+  srv_start=${srv_info#* }
+  [ "$srv_start" = "$srv_info" ] && srv_start=""
+  pane_start=""
+  if [ -r "/proc/$pane_pid/stat" ]; then
+    pane_start=$(awk '{s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[20]}' "/proc/$pane_pid/stat" 2>/dev/null || true)
+  fi
+  tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
+  if [ "$(tcmd display-message -p -t "$pid_pane" '#{pane_dead}' 2>/dev/null || echo 0)" = "1" ]; then
+    tcmd kill-pane -t "$pid_pane" >/dev/null 2>&1 || true
+  fi
+  echo "exittok ` + exitTok + ` ${srv_pid:--} ${srv_start:--} ${pane_pid:--} ${pane_start:--}"
+elif [ "$user_roe" = "0" ]; then
+  tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
+fi`
+	} else {
+		exitHookSnippet = `
+if [ "$user_roe" = "0" ]; then
+  tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
+fi`
+	}
+	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+		preflightSnippet + createSnippet + `
+# (Its login shell's profile read first, however long that takes (10 s
+# at most): the agent in its place, then a moment for it to fail at once
+# — review b2b-4.)
+i=0
+while [ $i -lt 20 ]; do
+  sleep 0.5; dead
+  [ "$(tcmd list-panes -t "$t" -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
+  i=$((i + 1))
+done
+if [ "$sh" = "sh" ]; then
+  j=0
+  while [ $j -lt 9 ]; do
+    sleep 0.5; dead
+    j=$((j + 1))
+  done
+else
+  sleep 1.5; dead
+fi` + exitHookSnippet + `
+# (The pane it was made with, as tmux said on making it: the one the agent
+# runs in, whichever is active there later. Not split by the shell: zsh
+# does not split words — review fork4b-4.)
+case $sid in '$'[0-9]*) echo "session $sid";; esac
+case $pane_info in %*' '*) echo "pane $pane_info";; esac
+echo started`
 	return "/bin/sh -c " + q(outer)
+}
+
+type tmuxExitTokenInfo struct {
+	tok       string
+	srvPID    string
+	srvStart  string
+	panePID   int64
+	paneStart int64
+}
+
+// tmuxMadeExitToken extracts ("exittok <token> <srv_pid> <srv_start> <pane_pid> <pane_start>")
+// printed by agentTmuxCmdWithSocket when the pane-level pane-died hook was installed.
+func tmuxMadeExitToken(out string) (tmuxExitTokenInfo, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == "exittok" && exitedTokenRE.MatchString(f[1]) {
+			info := tmuxExitTokenInfo{tok: f[1]}
+			if len(f) >= 3 && f[2] != "-" {
+				if _, err := strconv.ParseInt(f[2], 10, 64); err == nil {
+					info.srvPID = f[2]
+				}
+			}
+			if len(f) >= 4 && f[3] != "-" {
+				if _, err := strconv.ParseInt(f[3], 10, 64); err == nil {
+					info.srvStart = f[3]
+				}
+			}
+			if len(f) >= 5 && f[4] != "-" {
+				if n, err := strconv.ParseInt(f[4], 10, 64); err == nil && n > 0 {
+					info.panePID = n
+				}
+			}
+			if len(f) >= 6 && f[5] != "-" {
+				if n, err := strconv.ParseInt(f[5], 10, 64); err == nil && n > 0 {
+					info.paneStart = n
+				}
+			}
+			return info, true
+		}
+	}
+	return tmuxExitTokenInfo{}, false
 }
 
 // tmuxMadeSessionID extracts the immutable tmux #{session_id} ("$N") printed by

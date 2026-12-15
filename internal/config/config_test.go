@@ -709,7 +709,7 @@ func TestExitedAgentsConfig(t *testing.T) {
 			t.Fatalf("CORRAL_EXITED_AGENTS=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ExitedAgents, err)
 		}
 	}
-	for _, falsy := range []string{"off", "false", "0", ""} {
+	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
 		t.Setenv("CORRAL_EXITED_AGENTS", falsy)
 		c, err = Load()
 		if err != nil || c.ExitedAgents {

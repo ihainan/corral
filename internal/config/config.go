@@ -117,9 +117,10 @@ type Config struct {
 	SpeechAllowUser    bool
 	SpeechDailyMinutes int
 
-	// Experimental: retain exited agent rows (normal -> "Exited" in the regular
-	// list; abnormal -> stays in "Needs you" with an "Error" tag until read).
-	// Off by default until redesigned (see docs/configuration.md).
+	// Retain exited agent rows (experimental, disabled by default; set
+	// CORRAL_EXITED_AGENTS=on to opt in). Normal exits -> "Exited" in the
+	// regular list; abnormal -> stays in "Needs you" with an "Error" tag until
+	// viewed/marked read.
 	ExitedAgents bool
 
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.

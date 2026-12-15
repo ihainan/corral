@@ -659,13 +659,15 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     stack: false,
     screen: 'chat',
     pick,
+    exitedAgentsOn: false,
     LAST: 'corral.last',
     local: { set() {} },
     history: { state: null },
     FROM_LIST: {},
     newTabId: () => `t-new-${++idSeq}`,
+    entryInst: () => undefined,
     tabPick: (x) => ({ s: x.s, pane: x.pane, key: x.key }),
-    chatAddress: (x) => `/agents?s=${'s' in x && typeof x.s === 'object' ? x.s.id : x.s}&pane=${x.pane ?? ''}`,
+    chatAddress: (x, _exitedOn) => `/agents?s=${'s' in x && typeof x.s === 'object' ? x.s.id : x.s}&pane=${x.pane ?? ''}`,
     putWorkspace: (w) => {
       workspaceRef.current = w
     },

@@ -6095,6 +6095,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   background: color-mix(in srgb, var(--term-fg) 6%, var(--term-chrome));
   color: var(--term-fg-2);
 }
+.convo-list-exited.is-abnormal {
+  border-color: color-mix(in srgb, var(--term-danger-text) 35%, transparent);
+  background: color-mix(in srgb, var(--term-danger-text) 12%, var(--term-chrome));
+  color: var(--term-danger-text);
+}
 
 .convo-host-filters {
   flex: none;
