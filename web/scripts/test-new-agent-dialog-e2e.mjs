@@ -1054,6 +1054,12 @@ try {
       err: document.querySelector('.new-agent-err')?.textContent,
       fieldErr: [...document.querySelectorAll('.new-agent-field-err')].map((e) => e.textContent),
       modelText: document.querySelector('.new-agent-model-trigger')?.textContent,
+      activeType: document.activeElement?.getAttribute('type'),
+      openLists: [...document.querySelectorAll('.listbox-select-pop, .listbox-select-sheet, [role="menu"]')].map((e) => ({
+        cls: e.className,
+        query: e.querySelector('input')?.value,
+        options: [...e.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"]')].map((o) => o.textContent.trim()).slice(0, 40),
+      })),
     })`).catch(() => null)
     const reqs = await getRequests().catch(() => null)
     throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)} reqs=${JSON.stringify(reqs)} trouble=${JSON.stringify(pageTrouble.slice(-8))} open=${JSON.stringify([...openRequests.values()].slice(-12))})`)
@@ -2997,6 +3003,7 @@ try {
     await waitForDialogOpen('opencode audit')
     await pickAgent(3)
     await waitFor(`document.getElementById('new-agent-effort-select') === null`, 'OpenCode hides effort box')
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('deepseek-r1')`, 'OpenCode host default resolved')
     await openModelMenu()
     const ocGroups = await evalJson(`[...document.querySelectorAll('.listbox-select-group')].map((el) => el.textContent.trim())`)
     assert.deepEqual(ocGroups, ['OpenCode Go', 'OpenCode Zen'], `OpenCode group headers mismatch: ${JSON.stringify(ocGroups)}`)
@@ -3010,7 +3017,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'opencode-go');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`)
-    await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 8`, 'OpenCode prefix search filters to 8 OpenCode Go models')
+    await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'kimi-k2.5').click()`)
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)

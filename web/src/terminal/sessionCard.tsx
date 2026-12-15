@@ -17,6 +17,7 @@ import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff
 import { api, ApiError } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
+import { placePopoverLeft, type PopoverSide } from '../components/popoverScroll'
 import { recordGitInfoWorktree } from './worktreeCache'
 import { resolveCardSessionIdentity } from './sessionIdentity'
 import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
@@ -974,18 +975,33 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
 // button), a sheet from the bottom otherwise.
 export function SessionCard({ data, acts, quota, anchor, sheet, onClose }: { data: CardData; acts: CardActs; quota?: ReactNode; anchor: HTMLElement | null; sheet: boolean; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null)
-  const [at, setAt] = useState<{ top: number; right: number; maxHeight: number } | null>(null)
+  const sideRef = useRef<PopoverSide | null>(null)
+  const [at, setAt] = useState<{ top: number; left: number; maxHeight: number } | null>(null)
   useLayoutEffect(() => {
+    sideRef.current = null
     if (sheet || !anchor) return
     const place = () => {
       const r = anchor.getBoundingClientRect()
       const vv = window.visualViewport
-      const h = vv ? vv.height : window.innerHeight
-      setAt({ top: r.bottom + 8, right: Math.max(8, window.innerWidth - r.right), maxHeight: Math.max(160, h - r.bottom - 24) })
+      const vl = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0
+      const vt = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
+      const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
+      const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
+      const w = box.current?.offsetWidth || Math.min(340, Math.max(0, vw - 16))
+      const placed = placePopoverLeft(r, w, vl, vl + vw, { margin: 8, lockedSide: sideRef.current })
+      if (w > 0) sideRef.current = placed.side
+      setAt({ top: r.bottom + 8, left: placed.left, maxHeight: Math.max(160, vt + vh - r.bottom - 24) })
     }
     place()
+    const vv = window.visualViewport
     window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
+    vv?.addEventListener('resize', place)
+    vv?.addEventListener('scroll', place)
+    return () => {
+      window.removeEventListener('resize', place)
+      vv?.removeEventListener('resize', place)
+      vv?.removeEventListener('scroll', place)
+    }
   }, [anchor, sheet])
   // Shut by Escape or a press outside (not on its own button: that toggles it); the focus back to the button.
   // (Its close kept in a ref: a new one each time its page draws must not set this up again, and take the focus back.)
@@ -1030,7 +1046,7 @@ export function SessionCard({ data, acts, quota, anchor, sheet, onClose }: { dat
     )
   if (!at) return null
   return createPortal(
-    <div ref={box} className="scard scard-pop" role="dialog" aria-label={t('card.title')} tabIndex={-1} style={{ top: at.top, right: at.right, maxHeight: at.maxHeight }}>
+    <div ref={box} className="scard scard-pop" role="dialog" aria-label={t('card.title')} tabIndex={-1} style={{ top: at.top, left: at.left, maxHeight: at.maxHeight }}>
       <CardBody data={data} acts={acts} quota={quota} close={onClose} />
     </div>,
     document.body,
