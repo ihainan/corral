@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-16",
+		Zh: []string{
+			"向 Claude Code 发送斜杠命令后，若终端画面正好处于重绘中途、命令补全面板尚未画完，主机组件不再只读一帧就放弃发送，而会在短时间内复看画面（最多约 300 毫秒），待面板出现后正常关闭并发送命令；复看期间每次仍会核对窗格归属且绝不误发给审批或提问界面。",
+		},
+		En: []string{
+			"After pasting a slash command into Claude Code, if the terminal happens to be mid-redraw and the command completion palette has not finished drawing yet, the host helper no longer gives up on a single capture; it now rechecks briefly (up to about 300 ms) so the palette is dismissed and the command is sent once ready, while still re-verifying pane ownership and refusing immediately if an approval or question prompt appears.",
+		},
+	},
+	{
 		Version: "2026-12-15",
 		Zh: []string{
 			"在卡片上修改 Claude Code 提问里终端中已输入但未提交的草稿时，主机辅助进程会在清空前核对光标仍在草稿行且题目未变，并支持逐行清空多行折行草稿。",
