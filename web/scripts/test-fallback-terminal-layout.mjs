@@ -5,7 +5,7 @@ import http from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -491,6 +491,7 @@ window.__renderHarness = function(lang) {
       '--headless',
       '--disable-gpu',
       '--no-sandbox',
+      ...testBrowserFlags,
       '--remote-debugging-port=0',
       'about:blank',
     ],

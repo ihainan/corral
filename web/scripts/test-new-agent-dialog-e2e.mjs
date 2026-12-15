@@ -36,7 +36,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -902,6 +902,7 @@ const proc = spawn(
     '--disable-gpu',
     '--no-sandbox',
     `--user-data-dir=${chromeUserDataDir}`,
+    ...testBrowserFlags,
     '--remote-debugging-port=0',
     'about:blank',
   ],
@@ -2481,6 +2482,22 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-4: zero start-agent requests on not_found')
   await closeDialogViaEsc('R3-4')
 
+  // R3-5a. Opened before the sessions are known, the folder is "~/" for now: it becomes the one this host's
+  //        running agent works in once they are.
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/agents' })
+  await setGate({ name: 'sessions', hold: true, resetArrivals: true })
+  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
+  await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-5a: /t/sess-b mounted while sessions gated')
+  await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-5a: /api/sessions held at server gate')
+  await focusTermBar('R3-5a: focus on terminal bar')
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-5a: dialog open while sessions pending')
+  assert.equal(await evalJson(`document.getElementById('new-agent-dir-input')?.value`), '~/', 'R3-5a: no folder is known yet')
+  await setGate({ name: 'sessions', hold: false })
+  await waitFor(`document.getElementById('new-agent-dir-input')?.value === ${JSON.stringify(BETA_DIR)}`, 'R3-5a: the folder of the running agent once the sessions are known')
+  await closeDialogViaEsc('R3-5a')
+
   // R3-5. Legacy global corral.newAgentDirs must NOT become Host 2's default dir
   //       (Host 2 running agent dir BETA_DIR wins), while legacy dir remains at end of recent menu.
   await openAgentsPage({
@@ -2498,6 +2515,8 @@ try {
   await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-5: legacy global dir vs Host B default')
+  // (The sessions may still be on their way when the dialog opens: see R3-5a.)
+  await waitFor(`!['', '~/'].includes(document.getElementById('new-agent-dir-input')?.value ?? '')`, 'R3-5: default folder known')
   assert.equal(
     await evalJson(`document.getElementById('new-agent-dir-input')?.value`),
     BETA_DIR,

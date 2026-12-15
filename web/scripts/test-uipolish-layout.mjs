@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1956,6 +1956,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       '--disable-gpu',
       '--no-sandbox',
       `--user-data-dir=${chromeUserDataDir}`,
+      ...testBrowserFlags,
       '--remote-debugging-port=0',
       'about:blank',
     ],

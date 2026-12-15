@@ -20,7 +20,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -727,6 +727,7 @@ const proc = spawn(
     '--disable-gpu',
     '--no-sandbox',
     `--user-data-dir=${chromeUserDataDir}`,
+    ...testBrowserFlags,
     '--remote-debugging-port=0',
     'about:blank',
   ],
@@ -837,10 +838,6 @@ try {
     const sep = urlPath.includes('?') ? '&' : '?'
     const [pathAndQ, hash = ''] = urlPath.split('#')
     const bustUrl = `${baseUrl}${pathAndQ}${sep}_r=${Date.now()}${hash ? '#' + hash : ''}`
-    // Through a blank page: straight from a page that is still busy, Chromium now and then drops the new page's own
-    // script and style loads right after it opens (ERR_ABORTED), and the page stays blank.
-    await send('Page.navigate', { url: 'about:blank' })
-    await waitFor('location.href === "about:blank" && document.readyState === "complete"', 'about:blank')
     await send('Page.navigate', { url: bustUrl })
     await waitFor('!window.__outgoing && document.readyState === "complete"', `load ${urlPath}`)
     await waitViewportReady(evalJson, width, height, { mobile })
