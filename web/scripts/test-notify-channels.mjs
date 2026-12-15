@@ -270,6 +270,7 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(logic.formatDeliveryReason('failed', 'timeout'), '请求超时')
   assert.equal(logic.formatDeliveryReason('failed', 'tls_error'), 'TLS 证书校验失败')
   assert.equal(logic.formatDeliveryKindLabel('needs'), '需要处理')
+  assert.equal(logic.formatDeliveryKindLabel('diagnostic'), '诊断提醒')
   assert.equal(i18n.t('push.sendTestNotification'), '发送测试通知')
 
   i18n.setLang('en')
@@ -279,6 +280,7 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(logic.formatDeliveryStatusLabel('failed'), 'Failed')
   assert.equal(logic.formatDeliveryReason('suppressed', 'viewing'), 'Actively viewing session')
   assert.equal(logic.formatDeliveryReason('failed', 'timeout'), 'Request timed out')
+  assert.equal(logic.formatDeliveryKindLabel('diagnostic'), 'Diagnostic')
   assert.equal(i18n.t('push.sendTestNotification'), 'Send test notification')
 }
 
