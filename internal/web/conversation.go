@@ -6349,7 +6349,37 @@ gate_enter() {
         check_tmux_pane || exit 22
         case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
-      sleep 0.3
+      # (About 2 s at most; by the clock too, a look at a slow host being slow.
+      # 300 ms of frames not known are let by: one may be half drawn.)
+      _pn=0 _po=0 _pt=$(date +%s)
+      while [ "$_pn" -lt 40 ] && [ $(($(date +%s) - _pt)) -le 3 ]; do
+        if sleep 0.05 2>/dev/null; then _pn=$((_pn + 1)); else sleep 1; _pn=$((_pn + 20)); fi
+        # (Its session file may be read half written: owned, below, looks
+        # once more before anything is pressed.)
+        front
+        case $? in
+          0) ;;
+          22) exit 22 ;;
+          *) _po=$((_po + 1)); [ "$_po" -lt 6 ] || exit 16; continue ;;
+        esac
+        waiting
+        case $st:$wf in
+          title-unread:*|waiting:*)
+            [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+        esac
+        owner 1
+        if [ "$o" = main ]; then
+          [ "$st" = waiting ] || break
+          continue
+        fi
+        [ "$o" = none ] || break
+        if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+          _po=0
+          continue
+        fi
+        _po=$((_po + 1))
+        [ "$_po" -lt 6 ] || break
+      done
     fi
   fi
   [ -n "$gate" ] || return 0

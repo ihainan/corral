@@ -155,7 +155,15 @@ func main() {
 	inputLogPath := filepath.Join(stateDir, "input.log")
 	readyPath := filepath.Join(stateDir, "ready")
 	pidPath := filepath.Join(stateDir, "pid")
+	genPath := filepath.Join(stateDir, "gen")
 	sessPath := os.Getenv("FAKE_CLAUDE_SESS_FILE")
+	if sessPath == "" {
+		cfg := os.Getenv("CLAUDE_CONFIG_DIR")
+		if cfg == "" {
+			cfg = filepath.Join(os.Getenv("HOME"), ".claude")
+		}
+		sessPath = filepath.Join(cfg, "sessions", strconv.Itoa(os.Getpid())+".json")
+	}
 
 	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
 
@@ -213,15 +221,19 @@ func main() {
 					if hasStatus == nil {
 						_ = os.Remove(statusPath)
 					}
-					go func(nextScreen []byte, d int, st []byte, applySt bool) {
+					genBefore, _ := os.ReadFile(genPath)
+					go func(nextScreen []byte, d int, st []byte, applySt bool, wantGen []byte) {
 						if d > 0 {
 							time.Sleep(time.Duration(d) * time.Millisecond)
+						}
+						if curGen, _ := os.ReadFile(genPath); !bytes.Equal(curGen, wantGen) {
+							return
 						}
 						if applySt && sessPath != "" {
 							_ = os.WriteFile(sessPath, st, 0o600)
 						}
 						_ = os.WriteFile(screenPath, nextScreen, 0o600)
-					}(b, delayMs, statusBytes, hasStatus == nil)
+					}(b, delayMs, statusBytes, hasStatus == nil, genBefore)
 				}
 				acc = nil
 			}
@@ -231,7 +243,34 @@ func main() {
 				onEsc := filepath.Join(stateDir, "on_esc.screen")
 				if b, rerr := os.ReadFile(onEsc); rerr == nil {
 					_ = os.Remove(onEsc)
-					_ = os.WriteFile(screenPath, b, 0o600)
+					delayMs := 0
+					if db, derr := os.ReadFile(filepath.Join(stateDir, "on_esc.delay_ms")); derr == nil {
+						delayMs, _ = strconv.Atoi(strings.TrimSpace(string(db)))
+						_ = os.Remove(filepath.Join(stateDir, "on_esc.delay_ms"))
+					}
+					statusPath := filepath.Join(stateDir, "on_esc.status_json")
+					statusBytes, hasStatus := os.ReadFile(statusPath)
+					if hasStatus == nil {
+						_ = os.Remove(statusPath)
+					}
+					genBefore, _ := os.ReadFile(genPath)
+					if delayMs > 0 {
+						go func(nextScreen []byte, d int, st []byte, applySt bool, wantGen []byte) {
+							time.Sleep(time.Duration(d) * time.Millisecond)
+							if curGen, _ := os.ReadFile(genPath); !bytes.Equal(curGen, wantGen) {
+								return
+							}
+							if applySt && sessPath != "" {
+								_ = os.WriteFile(sessPath, st, 0o600)
+							}
+							_ = os.WriteFile(screenPath, nextScreen, 0o600)
+						}(b, delayMs, statusBytes, hasStatus == nil, genBefore)
+					} else {
+						if hasStatus == nil && sessPath != "" {
+							_ = os.WriteFile(sessPath, statusBytes, 0o600)
+						}
+						_ = os.WriteFile(screenPath, b, 0o600)
+					}
 				}
 			}
 
@@ -307,6 +346,7 @@ type isolatedTmuxHarness struct {
 	sessFile   string
 	sender     *agent.PaneSender
 	locator    *agent.Locator
+	screenGen  int
 }
 
 func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, extraEnv []string, openFiles []string) *isolatedTmuxHarness {
@@ -540,10 +580,14 @@ func (h *isolatedTmuxHarness) setClaudeSession(sid, status, waitingFor string) {
 
 func (h *isolatedTmuxHarness) setScreen(screen, title string) {
 	h.t.Helper()
+	h.screenGen++
+	_ = os.WriteFile(filepath.Join(h.stateDir, "gen"), []byte(strconv.Itoa(h.screenGen)), 0o600)
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.screen"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.delay_ms"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.status_json"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_esc.screen"))
+	_ = os.Remove(filepath.Join(h.stateDir, "on_esc.delay_ms"))
+	_ = os.Remove(filepath.Join(h.stateDir, "on_esc.status_json"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_enter.screen"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_enter2.screen"))
 	_ = os.WriteFile(filepath.Join(h.stateDir, "screen.txt"), []byte(screen), 0o600)
@@ -743,6 +787,12 @@ const (
 	claudeMainIdleScreen = "● Previous reply\n\n" +
 		"────────────────────────────────────────────────────────\n" +
 		"❯ \n" +
+		"────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+	claudeMainIdleSuggestionScreen = "● Previous reply\n\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"❯ Try \"explain this codebase\"\n" +
 		"────────────────────────────────────────────────────────\n" +
 		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 
@@ -953,6 +1003,16 @@ func TestConvoGatedTmuxParityClaude(t *testing.T) {
 		h.setScreen(claudeMainIdleScreen, "")
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, "free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact", 0)
+
+	// Slash command palette dismissal taking 600ms after Escape (exceeds the old 300ms fixed sleep).
+	h.assertParity("claude_slash_palette_escape_delayed_600ms", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("600"), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, "free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact", 0)
 
@@ -2005,4 +2065,536 @@ func TestIsolatedTmuxAgentNoOrphanOnSIGKILL(t *testing.T) {
 		meta.ServerPID, pidAlive(meta.ServerPID),
 		findProcessesMatching(t, meta.SocketName),
 	)
+}
+
+// TestConvoGatedTmuxPaletteWaitParity cross-validates the shell (convoGatedWithTmux)
+// and Go (agent.PaneSender) slash-command palette dismissal polling on tmux:
+// 0ms and 600ms delays succeed with 1 Escape + 1 Enter; never-closing palette
+// and approval/question prompts appearing mid-wait refuse with 1 Escape and 0 Enters.
+func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
+	sid := "11111111-1111-4111-8111-111111111199"
+	h := startIsolatedTmuxAgent(t, "claude", "", nil, nil)
+
+	postPaste := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		endMarker := []byte("\x1b[201~")
+		idx := bytes.Index(raw, endMarker)
+		if idx < 0 {
+			t.Fatalf("bracketed paste end marker missing in pane input %q", raw)
+		}
+		return raw[idx+len(endMarker):]
+	}
+
+	assertPaletteCase := func(name string, setup func(), wantExit int, wantPostPaste []byte) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			setup()
+			h.resetInputLog()
+			shExit, shOut := h.runShell("free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
+			shIn := h.readInputLog()
+
+			setup()
+			h.resetInputLog()
+			goExit, goOut := h.runGo("free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
+			goIn := h.readInputLogMatching(shIn)
+
+			if shExit != wantExit || goExit != wantExit {
+				t.Fatalf("exit mismatch: shell=%d go=%d want=%d (shOut=%q goOut=%q)", shExit, goExit, wantExit, shOut, goOut)
+			}
+			if !bytes.Equal(shOut, goOut) {
+				t.Fatalf("stdout mismatch:\nshell: %q\ngo:    %q", shOut, goOut)
+			}
+			if !bytes.Equal(shIn, goIn) {
+				t.Fatalf("pane input mismatch:\nshell: %q\ngo:    %q", shIn, goIn)
+			}
+			gotPost := postPaste(t, shIn)
+			if !bytes.Equal(gotPost, wantPostPaste) {
+				t.Fatalf("post-paste keys = %q, want %q (full input=%q)", gotPost, wantPostPaste, shIn)
+			}
+		})
+	}
+
+	assertPaletteCase("delay_0ms_succeeds", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	assertPaletteCase("delay_600ms_succeeds", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("600"), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	assertPaletteCase("never_closes_refuses_16_no_enter", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+	}, 16, []byte("\x1b"))
+
+	approvalSessJSON := fmt.Sprintf(
+		`{"pid":%d,"sessionId":%q,"procStart":"%d","status":"waiting","waitingFor":"permission prompt"}`,
+		h.agentPID, sid, h.agentStart,
+	)
+	assertPaletteCase("approval_prompt_during_wait_refuses_5_no_enter", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeQuestionScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("200"), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.status_json"), []byte(approvalSessJSON), 0o600)
+	}, 5, []byte("\x1b"))
+
+	assertPaletteCase("question_screen_only_during_wait_refuses_16_no_enter", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeQuestionScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("200"), 0o600)
+	}, 16, []byte("\x1b"))
+}
+
+// TestConvoGatedHerdrPaletteWaitParity cross-validates the shell (convoGated
+// herdr mode) and Go (agent.PaneSender herdr mode) slash-command palette
+// dismissal polling across the same scenarios as the tmux parity test.
+func TestConvoGatedHerdrPaletteWaitParity(t *testing.T) {
+	for _, p := range []string{"sh", "python3", "awk", "sha256sum"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skip("missing " + p)
+		}
+	}
+
+	home := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "corral-hdp-pal-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "h.sock")
+
+	paneID := "w1:p1"
+	sid := "44444444-4444-4444-8444-444444444499"
+	helper := exec.Command("python3", "-c", fmt.Sprintf(`import pty, os, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["HERDR_PANE_ID"] = %q
+    os.environ["HERDR_SOCKET_PATH"] = %q
+    os.execvp("sleep", ["sleep", "60"])
+print(pid, flush=True)
+time.sleep(60)`, paneID, sockPath))
+	outPipe, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = helper.Process.Kill()
+		_, _ = helper.Process.Wait()
+	})
+	var pid int64
+	if _, err := fmt.Fscan(outPipe, &pid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		killAndWaitPIDs([]int{int(pid)}, 2*time.Second)
+	})
+	startStr := waitForProcStart(t, int(pid))
+	start, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait until /proc/<pid>/environ exposes HERDR_PANE_ID (after execvp).
+	envPath := fmt.Sprintf("/proc/%d/environ", pid)
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if b, rerr := os.ReadFile(envPath); rerr == nil && bytes.Contains(b, []byte("HERDR_PANE_ID="+paneID)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child process did not expose HERDR_PANE_ID in time")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessFile := filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid))
+	setSess := func(status, wf string) {
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"procStart":"%d","status":%q,"waitingFor":%q}`, pid, sid, start, status, wf)
+		if err := os.WriteFile(sessFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	var recorded []recordedHerdrRPC
+	screen := ""
+	nextAfterPaste := ""
+	nextAfterEsc := ""
+	nextAfterEscDelay := time.Duration(0)
+	nextAfterEscStatus := ""
+	nextAfterEscWF := ""
+	nextAfterEnter := ""
+	runGen := 0
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	selfPID := os.Getpid()
+	selfUID := uint32(os.Geteuid())
+	isTestPeer := func(conn net.Conn) bool {
+		uc, ok := conn.(*net.UnixConn)
+		if !ok {
+			return false
+		}
+		_, peerPID, err := daemon.CheckPeerCred(uc, selfUID)
+		if err != nil || peerPID <= 0 {
+			return false
+		}
+		cur := peerPID
+		for i := 0; i < 16; i++ {
+			if cur == selfPID {
+				return true
+			}
+			if cur <= 1 {
+				return false
+			}
+			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cur))
+			if err != nil {
+				return false
+			}
+			idx := bytes.LastIndexByte(b, ')')
+			if idx < 0 || idx+2 >= len(b) {
+				return false
+			}
+			fields := strings.Fields(string(b[idx+2:]))
+			if len(fields) < 2 {
+				return false
+			}
+			ppid, err := strconv.Atoi(fields[1])
+			if err != nil || ppid == cur {
+				return false
+			}
+			cur = ppid
+		}
+		return false
+	}
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if !isTestPeer(conn) {
+					return
+				}
+				sc := bufio.NewScanner(conn)
+				if !sc.Scan() {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if json.Unmarshal(sc.Bytes(), &req) != nil {
+					return
+				}
+				mu.Lock()
+				recorded = append(recorded, recordedHerdrRPC{Method: req.Method, Params: req.Params})
+				var resp map[string]any
+				switch req.Method {
+				case "pane.read":
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
+				case "pane.send_text":
+					if nextAfterPaste != "" {
+						screen = nextAfterPaste
+						nextAfterPaste = ""
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				case "pane.send_keys":
+					keys, _ := req.Params["keys"].([]any)
+					if len(keys) == 1 && keys[0] == "esc" && (nextAfterEsc != "" || nextAfterEscStatus != "") {
+						nextSc := nextAfterEsc
+						nextSt := nextAfterEscStatus
+						nextWF := nextAfterEscWF
+						delay := nextAfterEscDelay
+						gen := runGen
+						nextAfterEsc = ""
+						nextAfterEscStatus = ""
+						nextAfterEscWF = ""
+						nextAfterEscDelay = 0
+						if delay > 0 {
+							go func() {
+								time.Sleep(delay)
+								mu.Lock()
+								defer mu.Unlock()
+								if runGen != gen {
+									return
+								}
+								if nextSt != "" {
+									setSess(nextSt, nextWF)
+								}
+								if nextSc != "" {
+									screen = nextSc
+								}
+							}()
+						} else {
+							if nextSt != "" {
+								setSess(nextSt, nextWF)
+							}
+							if nextSc != "" {
+								screen = nextSc
+							}
+						}
+					}
+					if len(keys) == 1 && keys[0] == "enter" && nextAfterEnter != "" {
+						screen = nextAfterEnter
+						nextAfterEnter = ""
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				default:
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				}
+				mu.Unlock()
+				b, _ := json.Marshal(resp)
+				_, _ = conn.Write(append(b, '\n'))
+			}(c)
+		}
+	}()
+
+	shimDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	herdrShim := `#!/usr/bin/env python3
+import json, os, socket, sys
+sock = os.environ["HERDR_SOCKET_PATH"]
+args = sys.argv[1:]
+assert args[0] == "pane"
+sub = args[1]
+pane = args[2]
+if sub == "read":
+    params = {"pane_id": pane, "source": "visible", "strip_ansi": True}
+    i = 3
+    while i < len(args):
+        if args[i] == "--source":
+            params["source"] = args[i+1]; i += 2
+        elif args[i] == "--lines":
+            params["lines"] = int(args[i+1]); i += 2
+        elif args[i] == "--format" and args[i+1] == "ansi":
+            params["format"] = "ansi"; params.pop("strip_ansi", None); i += 2
+        else:
+            i += 1
+    req = {"id": "1", "method": "pane.read", "params": params}
+elif sub == "send-text":
+    req = {"id": "1", "method": "pane.send_text", "params": {"pane_id": pane, "text": args[3]}}
+elif sub == "send-keys":
+    req = {"id": "1", "method": "pane.send_keys", "params": {"pane_id": pane, "keys": args[3:]}}
+else:
+    sys.exit(2)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+s.sendall((json.dumps(req) + "\n").encode())
+data = b""
+while b"\n" not in data:
+    chunk = s.recv(65536)
+    if not chunk: break
+    data += chunk
+s.close()
+resp = json.loads(data.decode())
+if resp.get("error"):
+    sys.exit(1)
+if sub == "read":
+    sys.stdout.write(resp["result"]["read"]["text"])
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "herdr"), []byte(herdrShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	uid := uint32(os.Geteuid())
+	val := agent.NewPathValidator(home, uid, "/proc")
+	loc, err := agent.NewLocator(agent.LocatorOptions{
+		Home: home,
+		UID:  &uid,
+		OnHerdrSockets: func(scope string, sockets []string) {
+			val.UpdateHerdrSockets(scope, sockets)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSess("idle", "")
+	_ = loc.Locate(context.Background(), proto.AgentLocateParams{Mode: "herdr"})
+	if !val.HasHerdrSocket(sockPath) {
+		t.Fatalf("Locator did not discover herdr socket %q", sockPath)
+	}
+
+	herdrExec := agent.NewHerdrExecutorForTest(uid, "/proc", val)
+	sender := agent.NewPaneSender(loc, val, agent.NewTmuxExecutor(home), herdrExec)
+	missingSys := filepath.Join(home, "no-sys-run")
+	stateRun := filepath.Join(home, ".local", "state", "corral", "run")
+	if err := os.MkdirAll(stateRun, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sender.SetLockDirsForTest(missingSys, stateRun)
+	origSysRunBase := convoSystemRunBase
+	convoSystemRunBase = missingSys
+	t.Cleanup(func() { convoSystemRunBase = origSysRunBase })
+
+	writeRPCsOnly := func(all []recordedHerdrRPC) []recordedHerdrRPC {
+		var out []recordedHerdrRPC
+		for _, r := range all {
+			if r.Method == "pane.send_text" || r.Method == "pane.send_keys" {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	runCase := func(name string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			// 1. Shell script run.
+			mu.Lock()
+			runGen++
+			recorded = nil
+			mu.Unlock()
+			setup()
+			cmdStr := convoGated("free", "herdr", "", paneID, sockPath, pid, start, sid, "8", nil, 0)
+			c := exec.Command("sh", "-c", cmdStr)
+			c.Env = append(os.Environ(), "HOME="+home, "PATH="+shimDir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+home)
+			c.Stdin = strings.NewReader("/compact")
+			shOut, shErr := c.Output()
+			shExit := 0
+			if shErr != nil {
+				var ee *exec.ExitError
+				if errors.As(shErr, &ee) {
+					shExit = ee.ExitCode()
+				} else {
+					t.Fatalf("shell err: %v", shErr)
+				}
+			}
+			mu.Lock()
+			shWrites := writeRPCsOnly(recorded)
+			mu.Unlock()
+
+			// 2. Go PaneSender run.
+			mu.Lock()
+			runGen++
+			recorded = nil
+			mu.Unlock()
+			setup()
+			goRes := sender.Send(context.Background(), proto.PaneSendParams{
+				OpID:    proto.NewOpID(time.Now()),
+				Mode:    "herdr",
+				Pane:    paneID,
+				Socket:  sockPath,
+				PID:     pid,
+				Start:   start,
+				SID:     sid,
+				LenSpec: "8",
+				Text:    []byte("/compact"),
+				Gate:    "free",
+			})
+			mu.Lock()
+			goWrites := writeRPCsOnly(recorded)
+			mu.Unlock()
+
+			if shExit != wantExit || goRes.Exit != wantExit {
+				t.Fatalf("exit mismatch: sh=%d go=%d want=%d", shExit, goRes.Exit, wantExit)
+			}
+			if !bytes.Equal(shOut, goRes.Out) {
+				t.Fatalf("stdout mismatch: sh=%q go=%q", shOut, goRes.Out)
+			}
+			if !reflect.DeepEqual(shWrites, wantWrites) {
+				t.Fatalf("shell write RPCs mismatch:\ngot:  %+v\nwant: %+v", shWrites, wantWrites)
+			}
+			if !reflect.DeepEqual(goWrites, wantWrites) {
+				t.Fatalf("go write RPCs mismatch:\ngot:  %+v\nwant: %+v", goWrites, wantWrites)
+			}
+		})
+	}
+
+	pasteRPC := recordedHerdrRPC{Method: "pane.send_text", Params: map[string]any{"pane_id": paneID, "text": "\x1b[200~/compact\x1b[201~"}}
+	escRPC := recordedHerdrRPC{Method: "pane.send_keys", Params: map[string]any{"pane_id": paneID, "keys": []any{"esc"}}}
+	enterRPC := recordedHerdrRPC{Method: "pane.send_keys", Params: map[string]any{"pane_id": paneID, "keys": []any{"enter"}}}
+
+	runCase("delay_0ms_succeeds", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("delay_600ms_succeeds", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainPastedScreen
+		nextAfterEscDelay = 600 * time.Millisecond
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("never_closes_refuses_16_no_enter", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = ""
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC})
+
+	runCase("approval_prompt_during_wait_refuses_5_no_enter", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeQuestionScreen
+		nextAfterEscDelay = 200 * time.Millisecond
+		nextAfterEscStatus = "waiting"
+		nextAfterEscWF = "permission prompt"
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 5, []recordedHerdrRPC{pasteRPC, escRPC})
+
+	runCase("question_screen_only_during_wait_refuses_16_no_enter", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeQuestionScreen
+		nextAfterEscDelay = 200 * time.Millisecond
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC})
 }

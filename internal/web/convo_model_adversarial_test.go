@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -266,6 +267,118 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=1; }
 				pressed, _ := os.ReadFile(log)
 				if code != tc.want || (len(pressed) > 0) != tc.escape {
 					t.Fatalf("exit %d, keys %q, output %s; want %d, Escape %v", code, pressed, out, tc.want, tc.escape)
+				}
+			})
+		}
+	}
+}
+
+func TestPickerEnterGatePalettePolling(t *testing.T) {
+	cmd := convoGatedCommand("free", "herdr", "", "p1", "sock", 1, 1, sidA, 6, nil, 0)
+	raw, err := exec.Command("sh", "-c", `sh() { printf '%s' "$2"; }; `+cmd).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	foeStart := strings.Index(script, "front_or_exit() {")
+	if foeStart < 0 {
+		t.Fatal("front_or_exit not found")
+	}
+	foeEnd := strings.Index(script[foeStart:], "\n}\n")
+	if foeEnd < 0 {
+		t.Fatal("front_or_exit end not found")
+	}
+	frontOrExit := script[foeStart : foeStart+foeEnd+3]
+	start := strings.Index(script, "gate_enter() {")
+	if start < 0 {
+		t.Fatal("gate_enter not found")
+	}
+	end := strings.Index(script[start:], "\nif [ -n \"$gate\" ]; then")
+	if end < 0 {
+		t.Fatal("gate_enter end not found")
+	}
+	gate := frontOrExit + script[start:start+end]
+
+	paletteScr := "    /compact Compact conversation\n    /clear Clear conversation"
+	questionScr := "Do you want to run ls?\n❯ 1. Yes\n  2. No"
+
+	for _, mode := range []string{"herdr", "tmux"} {
+		for _, tc := range []struct {
+			name        string
+			frontFailAt int // the poll at which the instance check fails once (0 = never)
+			flipAt      int // 1-based poll count when post-Escape state changes (0 = never)
+			nextOwner   string
+			nextState   string
+			nextWhy     string
+			nextScreen  string
+			wantExit    int
+			wantEscapes int
+			wantSleeps  int
+		}{
+			{"closes_at_poll_12", 0, 12, "main", "idle", "", ownerMain, 0, 1, 12},
+			{"instance_check_fails_once_then_closes", 2, 5, "main", "idle", "", ownerMain, 0, 1, 5},
+			{"never_closes_times_out_16", 0, 0, "none", "idle", "", paletteScr, 16, 1, 40},
+			{"approval_prompt_aborts_early_5", 0, 3, "none", "waiting", "permission prompt", questionScr, 5, 1, 3},
+			{"question_screen_aborts_early_16", 0, 3, "none", "idle", "", questionScr, 16, 1, 8},
+			{"subagent_aborts_at_once_16", 0, 3, "subagent", "idle", "", "", 16, 1, 3},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				keysLog := filepath.Join(dir, "keys")
+				sleepsLog := filepath.Join(dir, "sleeps")
+				stubs := `
+kind=claude cx= gate=free cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0
+front() { [ "$CASE_FRONT_FAILS_AT" = 0 ] || [ "$polls" != "$CASE_FRONT_FAILS_AT" ]; }
+check_tmux_pane() { return 0; }
+waiting() {
+  if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
+    st=$CASE_NEXT_STATE wf=$CASE_NEXT_WHY
+  else
+    st=idle wf=
+  fi
+}
+owner() {
+  if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
+    o=$CASE_NEXT_OWNER os=$CASE_NEXT_SCREEN
+  else
+    o=none os=$CASE_INIT_SCREEN
+  fi
+}
+owned() { owner 1; [ "$o" = main ] || exit 16; }
+sleep() { polls=$((polls + 1)); printf '%s\n' "$1" >>"$CASE_SLEEPS"; }
+herdr() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
+tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
+`
+				c := exec.Command("sh", "-c", stubs+gate+"\ngate_enter\n")
+				c.Env = append(os.Environ(),
+					"mode="+mode,
+					"CASE_INIT_SCREEN="+paletteScr,
+					"CASE_FLIP_AT="+strconv.Itoa(tc.flipAt),
+					"CASE_FRONT_FAILS_AT="+strconv.Itoa(tc.frontFailAt),
+					"CASE_NEXT_OWNER="+tc.nextOwner,
+					"CASE_NEXT_STATE="+tc.nextState,
+					"CASE_NEXT_WHY="+tc.nextWhy,
+					"CASE_NEXT_SCREEN="+tc.nextScreen,
+					"CASE_LOG="+keysLog,
+					"CASE_SLEEPS="+sleepsLog,
+				)
+				out, err := c.CombinedOutput()
+				code := 0
+				if err != nil {
+					var ee *exec.ExitError
+					if !errors.As(err, &ee) {
+						t.Fatal(err)
+					}
+					code = ee.ExitCode()
+				}
+				keysBytes, _ := os.ReadFile(keysLog)
+				sleepsBytes, _ := os.ReadFile(sleepsLog)
+				gotEscapes := strings.Count(string(keysBytes), "\n")
+				gotSleeps := strings.Count(string(sleepsBytes), "\n")
+				if code != tc.wantExit || gotEscapes != tc.wantEscapes || gotSleeps != tc.wantSleeps {
+					t.Fatalf("got (exit=%d escapes=%d sleeps=%d out=%q keys=%q), want (exit=%d escapes=%d sleeps=%d)",
+						code, gotEscapes, gotSleeps, string(out), string(keysBytes),
+						tc.wantExit, tc.wantEscapes, tc.wantSleeps)
 				}
 			})
 		}

@@ -29,7 +29,9 @@ const (
 	// OpenCode are sensitive to paste/key/screen pacing).
 	gatedPastePause    = 300 * time.Millisecond
 	gatedKeyPause      = 300 * time.Millisecond
-	gatedPalettePause  = 300 * time.Millisecond
+	gatedPaletteStep   = 50 * time.Millisecond
+	gatedPaletteIters  = 40
+	gatedPaletteOdd    = 6 // unrecognized frames in a row (300 ms) before giving up: one may be a redraw in progress
 	gatedScreenPause   = 700 * time.Millisecond
 	gatedPollStep      = 100 * time.Millisecond
 	gatedPastedIters   = 47
@@ -1340,8 +1342,54 @@ func (r *gatedRun) gateEnter() int {
 					return 6
 				}
 			}
-			if !r.sleep(gatedPalettePause) {
-				return 6
+			// Poll up to ~2s (40 × 50ms) until the palette closes and focus
+			// returns to "main". Never resend Escape; abort at once if it has
+			// come to wait for an answer or another owner has the focus.
+			odd := 0
+			for n := 0; n < gatedPaletteIters; n++ {
+				if !r.sleep(gatedPaletteStep) {
+					return 6
+				}
+				if !r.front() {
+					if r.paneMoved {
+						return exitTmuxPaneMoved
+					}
+					// (Its session file may be read half written; owned() below
+					// looks once more before anything is pressed.)
+					if odd++; odd >= gatedPaletteOdd {
+						return 16
+					}
+					continue
+				}
+				r.waiting()
+				if r.paneMoved {
+					return exitTmuxPaneMoved
+				}
+				if r.st == "title-unread" || r.st == "waiting" {
+					if !(r.st == "waiting" && r.wf == "dialog open") {
+						return 5
+					}
+				}
+				r.owner(true)
+				if r.paneMoved {
+					return exitTmuxPaneMoved
+				}
+				if r.oVal == "main" {
+					if r.st != "waiting" {
+						break
+					}
+					continue
+				}
+				if r.oVal != "none" {
+					break
+				}
+				if r.osStr != "" && claudePalette(r.osStr) {
+					odd = 0
+					continue
+				}
+				if odd++; odd >= gatedPaletteOdd {
+					break
+				}
 			}
 		}
 	}
