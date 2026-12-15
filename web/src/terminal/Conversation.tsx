@@ -88,7 +88,7 @@ const PeerCtx = createContext<{
   peerTitles?: ReadonlyMap<string, string>
   okAt?: number
   failing?: boolean
-  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void
+  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void
 }>({})
 const WaitSince = createContext<number | undefined>(undefined)
 
@@ -492,7 +492,7 @@ export function ConversationView({
   tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
   tabProgram?: string // persisted program of this group's active tab (fallback icon when selfRow/summary is temporarily missing)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
-  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void // open a backend-verified live Corral peer session/pane
+  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void // open a backend-verified live Corral peer session/pane
   active?: boolean // (its tab is the one shown: polling & live updates run)
   keysActive?: boolean // (defaults to active: per-pane keyboard shortcuts such as Ctrl+O, [, ], ?)
   splitPane?: ConvoSplitPane // (optional secondary conversation shown side by side)
@@ -4698,14 +4698,14 @@ function PeerSenderHead({ from, peerPid, peerStart }: { from?: string; peerPid?:
             if (!onOpenPeer) return
             e.preventDefault()
             e.stopPropagation()
-            onOpenPeer(resolved.sessionId, resolved.pane, peerClickHow(e))
+            onOpenPeer(resolved.sessionId, resolved.pane, peerClickHow(e), resolved.href)
           }}
           onMouseDown={(e) => e.button === 1 && e.preventDefault()}
           onAuxClick={(e) => {
             if (e.button !== 1 || !onOpenPeer) return
             e.preventDefault()
             e.stopPropagation()
-            onOpenPeer(resolved.sessionId, resolved.pane, 'tab')
+            onOpenPeer(resolved.sessionId, resolved.pane, 'tab', resolved.href)
           }}
         >
           {resolved.name}

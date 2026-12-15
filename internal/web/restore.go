@@ -242,7 +242,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		drop("skipped:idle")
 		return
 	}
-	for _, rs := range s.terms.Running(t.OwnerID, t.HostID) {
+	for _, rs := range s.terms.Active(t.OwnerID, t.HostID) {
 		if rs.ID == t.SessionID {
 			out.outcome = "gone" // (this gateway's own: recorded after the records were read)
 			return
@@ -363,9 +363,11 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		}
 	}()
 
-	// Still there?
+	// Still there? Only reuse t.SessionID when the probed remote mux instance
+	// matches the persisted remote_id / remote_server; if a same-name session was
+	// destroyed and recreated while the gateway was down, mint a fresh ID.
 	opts := term.StartOptions{Cols: t.Cols, Rows: t.Rows, Persistence: t.Kind, HostConfig: t.HostConfig, AttachOnly: true, IdleSince: idle}
-	there, tmuxID, err := muxRunning(ctx, client, tabSock, t)
+	there, tmuxID, remoteID, remoteServer, err := muxRunning(ctx, client, tabSock, t)
 	switch {
 	case ctx.Err() != nil:
 		keep(gone())
@@ -379,6 +381,9 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	case !there:
 		drop("skipped:not_running")
 		return
+	}
+	if remoteIdentityMatches(t.Kind, t.RemoteID, t.RemoteServer, remoteID, remoteServer) {
+		opts.SessionID = t.SessionID
 	}
 	switch t.Kind {
 	case store.PersistTmux:
@@ -427,6 +432,12 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	opts.Register = func(ctx context.Context, sess *term.Session) error {
 		rec := tabOf(sess, t.OwnerID, t.HostID, t.HostConfig)
 		rec.Name, rec.HerdrDefault = t.Name, t.HerdrDefault // (as recorded: not told again from the name. review526-5)
+		if remoteID != "" {
+			rec.RemoteID = remoteID
+		}
+		if remoteServer != "" {
+			rec.RemoteServer = remoteServer
+		}
 		err := s.store.ReplaceTab(ctx, t.SessionID, rec, s.auth.LoginRule(),
 			func(nh *store.Host) bool { return hostConfigFor(nh, t.Kind, tabSock) == t.HostConfig })
 		switch {
@@ -510,35 +521,40 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 }
 
 // muxRunning: the record's tmux or herdr session is still at the host.
-// For tmux, also returns the matched session's immutable #{session_id} ($N).
-func muxRunning(ctx context.Context, c *ssh.Client, tmuxSocket string, t *store.OpenTab) (bool, string, error) {
+// Also returns the remote instance identity (for tmux: immutable #{session_id}
+// and socket_path#server_pid; for herdr: session_dir and socket_path) so
+// restore/takeover can detect remotely recreated same-name sessions.
+func muxRunning(ctx context.Context, c *ssh.Client, tmuxSocket string, t *store.OpenTab) (running bool, tmuxID, remoteID, remoteServer string, err error) {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	switch t.Kind {
 	case store.PersistTmux:
 		installed, list, err := tmuxSessions(pctx, c, tmuxSocket)
 		if err != nil || !installed {
-			return false, "", err
+			return false, "", "", "", err
 		}
 		for _, m := range list {
 			if m.Name == t.Name {
-				return true, m.ID, nil
+				return true, m.ID, m.ID, formatTmuxRemoteServer(m.SocketPath, m.ServerPID), nil
 			}
 		}
-		return false, "", nil
+		return false, "", "", "", nil
 	case store.PersistHerdr:
 		list, err := herdr.Discover(pctx, c)
 		if errors.Is(err, herdr.ErrNotInstalled) {
-			return false, "", nil
+			return false, "", "", "", nil
 		}
 		if err != nil {
-			return false, "", err
+			return false, "", "", "", err
 		}
-		return slices.ContainsFunc(list, func(m herdr.SessionInfo) bool {
-			return m.Running && (t.HerdrDefault && m.Default || !t.HerdrDefault && !m.Default && m.Name == t.Name)
-		}), "", nil
+		for _, m := range list {
+			if m.Running && (t.HerdrDefault && m.Default || !t.HerdrDefault && !m.Default && m.Name == t.Name) {
+				return true, "", m.SessionDir, m.SocketPath, nil
+			}
+		}
+		return false, "", "", "", nil
 	}
-	return false, "", nil
+	return false, "", "", "", nil
 }
 
 // dbOr: a database error, unless ctx ended (then why).

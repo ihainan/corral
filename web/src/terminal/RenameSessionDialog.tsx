@@ -78,11 +78,21 @@ export function RenameSessionDialog({
           /* ignore */
         }
       }
+      const tmuxSocketPath =
+        (updated.meta?.t === 'tmux' ? updated.meta.socket_path : '') ||
+        (session.meta?.t === 'tmux' ? session.meta.socket_path : '') ||
+        ''
+      const tmuxServerPid =
+        (updated.meta?.t === 'tmux' ? updated.meta.server_pid : '') ||
+        (session.meta?.t === 'tmux' ? session.meta.server_pid : '') ||
+        ''
       notifySessionRenamed({
         id: updated.id,
         host_id: updated.host_id,
         persistence: updated.persistence,
         ...(tmuxSocket !== undefined ? { tmuxSocket } : {}),
+        ...(tmuxSocketPath ? { tmuxSocketPath } : {}),
+        ...(tmuxServerPid ? { tmuxServerPid } : {}),
         ...(tmuxSessionId ? { tmuxSessionId } : {}),
         oldMuxSession: session.mux_session ?? '',
         newMuxSession: updated.mux_session ?? '',

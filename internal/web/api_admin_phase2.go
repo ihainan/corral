@@ -232,8 +232,8 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	for _, rid := range summary.RecordingIDs {
 		recSet[rid] = struct{}{}
 	}
-	for _, sid := range closedSessionIDs {
-		recSet[sid] = struct{}{}
+	for _, rid := range s.activeRecordingIDsForSessions(closedSessionIDs) {
+		recSet[rid] = struct{}{}
 	}
 	if len(recSet) > 0 && s.rec != nil {
 		s.waitRecordingsInactive(recSet, 2*time.Second)

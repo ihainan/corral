@@ -2,7 +2,15 @@ import type { SessionInfo } from '../api'
 import { setChromeColor } from '../prefs'
 
 // A tmux session's agent, whichever of the gateway's sessions shows it.
-export const tmuxKey = (s: SessionInfo) => `${s.host_id}|tmux|${s.mux_session ?? ''}`
+// Scoped by tmux server identity (socket_path / tmux_socket + server_pid) when
+// known so two tmux servers with the same session name on one host never collide.
+export const tmuxKey = (s: SessionInfo) => {
+  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+  const spid = meta?.server_pid ?? ''
+  const sock = meta?.socket_path || s.tmux_socket || ''
+  const srv = sock && spid ? `${sock}#${spid}` : spid || sock
+  return srv ? `${s.host_id}|tmux|${srv}|${s.mux_session ?? ''}` : `${s.host_id}|tmux|${s.mux_session ?? ''}`
+}
 
 // The terminal's look on the whole page (no page scroll, toasts under the
 // bar) while any page that holds it is mounted. When the last holder leaves,
