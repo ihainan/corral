@@ -2,14 +2,12 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttribut
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type Host, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
-import { formatShortDate, t, type I18nKey } from '../i18n'
+import { effortName, formatShortDate, t } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
-import { LlmProviderIcon } from '../components/LlmProviderIcon'
-import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
-import { AgentGlyph } from './agentIcons'
+import { AgentGlyph, ModelGlyph } from './agentIcons'
 import { paneName } from './agents'
 import { MuxBadge, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel } from './sessionName'
@@ -31,29 +29,34 @@ import {
   computeHostDirs,
   dedupeHostDirs,
   formatDisplayDir,
-  formatLaunchModel,
-  formatLaunchModelParts,
   formatShortDir,
+  isAgentModelCacheStale,
   isBadFolderFormatError,
   isReadyHerdrMeta,
   isUncertainNewAgentError,
   isValidAgentDir,
+  isValidStartupEffort,
   isValidStartupModel,
   matchRunningAgentSession,
   mergePreflightAgents,
   modelRefreshErrorKey,
   normalizeLaunchDir,
+  openCodeDisplayModelName,
+  openCodeGroupInfo,
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
+  resolveEffortState,
   resolveHostAgentKinds,
   resolveNewAgentDraft,
+  resolveNewAgentLaunchParams,
   shouldAutoFetchAgentModels,
   shouldPreserveNewAgentKey,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   writeRecentDirForHost,
   type AgentLaunchInfoResponse,
+  type AgentModelChoice,
   type NewAgentCheckResult,
   type NewAgentStartMeta,
   type StartableAgentKind,
@@ -105,16 +108,17 @@ export interface NewSubagentParent {
 }
 
 type Kind = StartableAgentKind
-type SearchKind = Kind | 'pi'
 type Placement = 'split' | 'workspace'
 type TabMode = 'new' | 'resume'
-type OldSession = { id: string; kind: SearchKind; dir: string; modified: number; title?: string; first?: string }
-type CachedModelChoice = { value: string; label: string; desc?: string; provider?: string }
+type OldSession = { id: string; kind: Kind; dir: string; modified: number; title?: string; first?: string }
+type CachedModelChoice = AgentModelChoice
 type ModelListSource = 'detected' | 'fallback' | 'none'
 type AgentModelsResponse = {
   models?: CachedModelChoice[]
   source?: ModelListSource
   can_refresh?: boolean
+  cached_at?: number
+  stale?: boolean
   refreshed?: boolean
   refresh_error?: string
 }
@@ -125,11 +129,14 @@ const isNewSessionChoice = (v: string): boolean => v === NEW_HERDR_SESSION_VALUE
 const newSessionKindOf = (v: string): 'herdr_new' | 'tmux_new' | null =>
   v === NEW_HERDR_SESSION_VALUE ? 'herdr_new' : v === NEW_TMUX_SESSION_VALUE ? 'tmux_new' : null
 const agentModelFlights = new AgentModelFlightTracker<AgentModelsResponse>()
-
-// pi is read-only in phase 1: a searched pi session can only be opened if it is
-// already running; closed pi sessions cannot be resumed from this dialog.
-export function canResumeOldSession(kind: string, isRunning: boolean): boolean {
-  return kind !== 'pi' || isRunning
+const agentModelAutoRefreshed = new Map<string, number>()
+const AGENT_MODEL_AUTO_COOLDOWN_MS = 10 * 60 * 1000
+const wasModelAutoRefreshed = (key: string): boolean => {
+  const at = agentModelAutoRefreshed.get(key)
+  return at !== undefined && Date.now() - at < AGENT_MODEL_AUTO_COOLDOWN_MS
+}
+const markModelAutoRefreshed = (key: string) => {
+  agentModelAutoRefreshed.set(key, Date.now())
 }
 
 const LAST_SESSION = 'corral.newAgentLastSession'
@@ -692,6 +699,7 @@ export function NewAgentDialog({
   }, [activeHostId, visibleKinds, unknownKinds, kind, preflightPending, waitingPreflight])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
+  const [effortChoice, setEffortChoice] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
   const [modelSource, setModelSource] = useState<ModelListSource>('none')
   const [canRefreshModels, setCanRefreshModels] = useState(false)
@@ -806,21 +814,9 @@ export function NewAgentDialog({
       if (launchInfoTimerRef.current === timer) launchInfoTimerRef.current = null
     }
   }, [sessId, dir, tab, launchInfoRefreshTick])
-  const translateEffort = (e: string): string => {
-    const key = `convo.effort.${e}` as I18nKey
-    const tr = t(key)
-    return tr === key ? e : tr
-  }
-  const currentInferredParts = (() => {
-    const m = launchInfo?.models?.[kind]
-    if (!m) return null
-    return formatLaunchModelParts(m.model, m.effort, translateEffort)
-  })()
-  const currentInferredModel = (() => {
-    const m = launchInfo?.models?.[kind]
-    if (!m) return ''
-    return formatLaunchModel(m.model, m.effort, translateEffort)
-  })()
+  const hostLaunchModel = launchInfo?.models?.[kind]
+  const hostConfigModelRaw = (hostLaunchModel?.model ?? '').trim()
+  const hostConfigEffortRaw = (hostLaunchModel?.effort ?? '').trim()
   const preflightDirWarn = (() => {
     const shortD = formatShortDir(dir.trim() || '~/')
     const pre = launchInfo?.preflight
@@ -861,10 +857,11 @@ export function NewAgentDialog({
       const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
       const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
       prevModelTargetRef.current = targetKey
-      // (A model chosen while the session list was loading stays.)
+      // (A model/effort chosen while the session list was loading stays.)
       if (!loadedOnly) {
         setModelChoice('')
         setCustomModel('')
+        setEffortChoice('')
       }
     }
     setCachedModels([])
@@ -882,29 +879,44 @@ export function NewAgentDialog({
     const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
     const isCurrent = () => alive && mountedRef.current && seq === modelReqSeq.current
 
-    const applyRefreshResult = (rr: AgentModelsResponse) => {
+    const applyRefreshResult = (rr: AgentModelsResponse, preserveExistingOnFail = false) => {
       if (!isCurrent()) return
       const nextList = Array.isArray(rr.models) ? rr.models : []
-      setCachedModels(nextList)
-      setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+      if (rr.refreshed === false) {
+        if (!preserveExistingOnFail || nextList.length > 0) {
+          if (!preserveExistingOnFail) {
+            setCachedModels(nextList)
+            setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+          }
+        }
+        setCanRefreshModels(!!rr.can_refresh || true)
+        setModelLoadFailed(false)
+        setRefreshNotice(t(modelRefreshErrorKey(reqKind, rr.refresh_error)))
+        return
+      }
+      if (!preserveExistingOnFail || nextList.length > 0) {
+        setCachedModels(nextList)
+        setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+      }
       setCanRefreshModels(!!rr.can_refresh)
       setModelLoadFailed(false)
-      if (rr.refreshed === false) {
-        setRefreshNotice(t(modelRefreshErrorKey(reqKind, rr.refresh_error)))
-      }
     }
 
-    const attachRefresh = (p: Promise<AgentModelsResponse>, restoreCacheOnError = false) => {
-      setFetchingModels(true)
+    const attachRefresh = (
+      p: Promise<AgentModelsResponse>,
+      opts?: { restoreCacheOnError?: boolean; background?: boolean },
+    ) => {
+      const background = !!opts?.background
+      if (!background) setFetchingModels(true)
       setRefreshingModels(true)
       setRefreshNotice('')
       void p
-        .then(applyRefreshResult)
+        .then((rr) => applyRefreshResult(rr, background))
         .catch((err) => {
           if (!isCurrent()) return
           const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
           setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
-          if (restoreCacheOnError) {
+          if (opts?.restoreCacheOnError) {
             void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
               .then((r) => {
                 if (!isCurrent()) return
@@ -925,10 +937,20 @@ export function NewAgentDialog({
 
     const existingFlight = agentModelFlights.get(flightKey)
     if (existingFlight) {
-      setCachedModels([])
-      setModelSource('none')
       setCanRefreshModels(true)
-      attachRefresh(existingFlight, true)
+      // Read existing cache immediately so a background refresh never causes a blank flicker.
+      void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
+        .then((r) => {
+          if (!isCurrent()) return
+          const list = Array.isArray(r.models) ? r.models : []
+          if (list.length > 0) {
+            setCachedModels(list)
+            setModelSource(r.source ?? 'detected')
+            setFetchingModels(false)
+          }
+        })
+        .catch(() => {})
+      attachRefresh(existingFlight, { restoreCacheOnError: true, background: false })
       return () => {
         alive = false
       }
@@ -945,14 +967,24 @@ export function NewAgentDialog({
         setModelSource(src)
         setCanRefreshModels(canRef)
         setModelLoadFailed(false)
-        if (shouldAutoFetchAgentModels(reqKind) && canRef && list.length === 0 && src === 'none') {
+        const needInitial = shouldAutoFetchAgentModels(reqKind) && canRef && (src === 'none' || src === 'fallback')
+        const needStale =
+          shouldAutoFetchAgentModels(reqKind) &&
+          canRef &&
+          src === 'detected' &&
+          isAgentModelCacheStale(r) &&
+          !wasModelAutoRefreshed(flightKey)
+        if (needInitial || needStale) {
+          const runBackground = list.length > 0
+          if (runBackground) setFetchingModels(false)
+          if (needStale) markModelAutoRefreshed(flightKey)
           const p = agentModelFlights.run(flightKey, () =>
             api<AgentModelsResponse>(
               'GET',
               `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}&refresh=1`,
             ),
           )
-          attachRefresh(p)
+          attachRefresh(p, { background: runBackground })
         } else {
           setFetchingModels(false)
         }
@@ -984,7 +1016,7 @@ export function NewAgentDialog({
 
   // Search & resume closed conversations state (all folders & all agent kinds).
   const [searchQ, setSearchQ] = useState('')
-  const [kindFilter, setKindFilter] = useState<'all' | SearchKind>('all')
+  const [kindFilter, setKindFilter] = useState<'all' | Kind>('all')
   const [scope, setScope] = useState<'all' | 'folder'>('all')
   const [scopeDirCount, setScopeDirCount] = useState(1)
   const [closedOnly, setClosedOnly] = useState(true)
@@ -1181,7 +1213,7 @@ export function NewAgentDialog({
     }
   }, [tab, visibleOlds, picked])
 
-  const activeKind: SearchKind = tab === 'resume' && picked ? picked.kind : kind
+  const activeKind: Kind = tab === 'resume' && picked ? picked.kind : kind
   const activeDir = tab === 'resume' && picked ? picked.dir : dir.trim()
   const activeResume = tab === 'resume' && picked ? picked.id : ''
   const canFork = activeKind === 'claude' || activeKind === 'codex'
@@ -1228,7 +1260,8 @@ export function NewAgentDialog({
     worktreeBranch.trim() ||
     fork ||
     dir.trim() !== defaultDir.trim() ||
-    (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== ''))
+    (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== '')) ||
+    effortChoice !== ''
   )
   const close = () => {
     cancelPendingStart()
@@ -1430,7 +1463,7 @@ export function NewAgentDialog({
     } else if (err.code === 'sftp_unavailable') {
       setError(t('newAgent.sftpUnavailable'))
     } else if (err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
-    else if (err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
+    else if (err.code === 'invalid_effort') setError(t('newAgent.invalidEffort'))
     else if (err.code === 'no_session') setError(t('fork.noSession'))
     else if (err.code === 'ssh_channels_busy' || err.code === 'herdr_busy') setError(t('newAgent.sshBusy'))
     else if (err.code === 'start_failed') {
@@ -1605,14 +1638,24 @@ export function NewAgentDialog({
         onOpen(open.s, open.pane)
         return
       }
-      if (target.kind === 'pi') return
     }
     const useDir = target ? target.dir : dir.trim()
-    if (target && target.kind === 'pi') return
-    const useKind: Kind = target && target.kind !== 'pi' ? target.kind : kind
+    const useKind: Kind = target ? target.kind : kind
     const useResume = target ? target.id : ''
     const useFork = !!(target && fork && (useKind === 'claude' || useKind === 'codex'))
-    const useModel = !useResume && agentSupportsStartupModel(useKind) ? (modelChoice === CUSTOM_MODEL ? customModel.trim() : modelChoice.trim()) : ''
+    const launchModelEffort = !useResume
+      ? resolveNewAgentLaunchParams({
+          kind: useKind,
+          modelChoice,
+          customModel,
+          effortChoice,
+          isCustom: modelChoice === CUSTOM_MODEL,
+          cachedModels,
+          hostModelRaw: launchInfo?.models?.[useKind]?.model,
+        })
+      : { model: '', effort: '' }
+    const useModel = launchModelEffort.model
+    const useEffort = launchModelEffort.effort
     if (!useDir) return
     if (!isValidAgentDir(useDir)) {
       setError(t('worktree.err.badFolder'))
@@ -1620,6 +1663,10 @@ export function NewAgentDialog({
     }
     if (useModel && !isValidStartupModel(useModel)) {
       setError(t('newAgent.invalidModel'))
+      return
+    }
+    if (useEffort && !isValidStartupEffort(useKind, useEffort)) {
+      setError(t('newAgent.invalidEffort'))
       return
     }
     if (createKind) {
@@ -1641,6 +1688,7 @@ export function NewAgentDialog({
       useDir,
       useKind,
       useModel,
+      useEffort,
       useLabel: label.trim(),
       useWorktree: !useResume && inWorktree,
       useWorktreeBranch: worktreeBranch.trim(),
@@ -1806,6 +1854,7 @@ export function NewAgentDialog({
       ...(snap.useWorktree && targetIsHerdr && snap.useWorktreeBranch ? { worktree_branch: snap.useWorktreeBranch } : {}),
       ...(parent ? { parent_pane: parent.pane, placement: snap.usePlacement } : {}),
       ...(snap.useModel ? { model: snap.useModel } : {}),
+      ...(snap.useEffort ? { effort: snap.useEffort } : {}),
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
@@ -1936,12 +1985,11 @@ export function NewAgentDialog({
       setPicked(visibleOlds[next])
     } else if (e.key === 'Enter' && picked) {
       e.preventDefault()
-      if (canResumeOldSession(picked.kind, !!matchRunningAgentSession(picked, running, runningOpenCodeDirs))) void startSession(picked)
+      void startSession(picked)
     }
   }
 
   const pickedRunning = picked ? matchRunningAgentSession(picked, running, runningOpenCodeDirs) : undefined
-  const pickedPiReadOnly = tab === 'resume' && !!picked && !canResumeOldSession(picked.kind, !!pickedRunning)
   const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
   const submitDisabled =
     busy ||
@@ -1978,7 +2026,7 @@ export function NewAgentDialog({
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
       e.preventDefault()
-      if (!submitDisabled && !pickedPiReadOnly) void startSession()
+      if (!submitDisabled) void startSession()
     }
   }
 
@@ -2235,8 +2283,9 @@ export function NewAgentDialog({
     const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
     if (agentModelFlights.has(flightKey)) return
     const seq = ++modelReqSeq.current
+    const hadList = cachedModels.length > 0
     setRefreshingModels(true)
-    if (cachedModels.length === 0) setFetchingModels(true)
+    if (!hadList) setFetchingModels(true)
     setRefreshNotice('')
     try {
       const r = await agentModelFlights.run(flightKey, () =>
@@ -2247,11 +2296,19 @@ export function NewAgentDialog({
       )
       if (!mountedRef.current || seq !== modelReqSeq.current) return
       const list = Array.isArray(r.models) ? r.models : []
-      setCachedModels(list)
-      setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
-      setCanRefreshModels(!!r.can_refresh)
       if (r.refreshed === false) {
+        if (!hadList) {
+          setCachedModels(list)
+          setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+        }
+        setCanRefreshModels(!!r.can_refresh || true)
         setRefreshNotice(t(modelRefreshErrorKey(reqKind, r.refresh_error)))
+      } else {
+        if (list.length > 0 || !hadList) {
+          setCachedModels(list)
+          setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+        }
+        setCanRefreshModels(!!r.can_refresh)
       }
     } catch (err) {
       if (!mountedRef.current || seq !== modelReqSeq.current) return
@@ -2265,14 +2322,32 @@ export function NewAgentDialog({
     }
   }
 
-  const selectedModelItem = modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
-  const selectedModelProvider =
-    modelChoice === CUSTOM_MODEL
-      ? inferModelProvider(customModel)
-      : selectedModelItem
-        ? resolveModelProvider(selectedModelItem)
-        : null
-  const hasAnyModelIcon = cachedModels.some((m) => resolveModelProvider(m) !== null)
+  const effortState = resolveEffortState({
+    kind,
+    modelChoice,
+    isCustom: modelChoice === CUSTOM_MODEL,
+    cachedModels,
+    hostModelRaw: hostConfigModelRaw,
+    hostEffortRaw: hostConfigEffortRaw,
+  })
+  const selectedModelItem =
+    modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
+  const matchedHostChoice = effortState.matchedHost?.choice ?? null
+  const hostModelDisplay = matchedHostChoice
+    ? kind === 'opencode'
+      ? openCodeDisplayModelName(matchedHostChoice)
+      : matchedHostChoice.label || matchedHostChoice.value
+    : hostConfigModelRaw && hostConfigModelRaw.toLowerCase() !== 'default' && hostConfigModelRaw.toLowerCase() !== 'auto'
+      ? hostConfigModelRaw
+      : ''
+  const hostModelIconArg = matchedHostChoice ? matchedHostChoice.value : hostConfigModelRaw
+  const selectedModelDisplay = selectedModelItem
+    ? kind === 'opencode'
+      ? openCodeDisplayModelName(selectedModelItem)
+      : selectedModelItem.label || selectedModelItem.value
+    : modelChoice
+  const selectedModelIconArg = selectedModelItem ? selectedModelItem.value : modelChoice
+
   const selectModelValue = (v: string) => {
     cancelPendingStart()
     setModelChoice(v)
@@ -2281,48 +2356,218 @@ export function NewAgentDialog({
     } else {
       setCustomModel('')
     }
+    const nextEffState = resolveEffortState({
+      kind,
+      modelChoice: v,
+      isCustom: v === CUSTOM_MODEL,
+      cachedModels,
+      hostModelRaw: hostConfigModelRaw,
+      hostEffortRaw: hostConfigEffortRaw,
+    })
+    if (effortChoice !== '' && (nextEffState.disabled || !nextEffState.visible || !nextEffState.efforts.some((e) => e.level === effortChoice))) {
+      setEffortChoice('')
+    }
   }
-  const defaultModelLabel = currentInferredModel
-    ? t('newAgent.modelFromConfig', { model: currentInferredModel })
-    : t('newAgent.modelDefault')
-  const buildModelMenuItems = (): MenuItem[] => {
-    const gap = hasAnyModelIcon ? <span className="menu-ic-gap" aria-hidden="true" /> : undefined
-    const items: MenuItem[] = [
+
+  const modelListboxOptions: ListboxOption<string>[] = (() => {
+    const opts: ListboxOption<string>[] = [
       {
-        label: defaultModelLabel,
-        icon: gap,
-        trail: modelChoice === '' ? <Check size={15} /> : undefined,
-        onSelect: () => selectModelValue(''),
+        value: '',
+        text: hostModelDisplay ? `${hostModelDisplay} ${t('newAgent.fromHostConfig')}` : t('newAgent.modelDefault'),
+        searchText: `${hostConfigModelRaw} ${t('newAgent.modelDefault')} ${t('newAgent.fromHostConfig')}`,
+        render: (
+          <span className="new-agent-picker-row">
+            <ModelGlyph model={hostModelDisplay ? hostModelIconArg : undefined} desc={hostModelDisplay || undefined} size={15} />
+            <span className="new-agent-picker-name">{hostModelDisplay || t('newAgent.modelDefault')}</span>
+            {hostModelDisplay && <span className="new-agent-picker-meta">{t('newAgent.fromHostConfig')}</span>}
+          </span>
+        ),
       },
     ]
+
     if (cachedModels.length > 0) {
-      const groupTitle = modelSource === 'detected' ? t('newAgent.modelSourceDetected') : t('newAgent.modelSourceFallback')
-      cachedModels.forEach((m, idx) => {
-        const prov = resolveModelProvider(m)
-        items.push({
-          separator: idx === 0,
-          group: idx === 0 ? groupTitle : undefined,
-          label: m.label || m.value,
-          hint: m.label && m.label !== m.value ? m.value : undefined,
-          icon: prov ? <LlmProviderIcon provider={prov} size={16} /> : gap,
-          trail: modelChoice === m.value ? <Check size={15} /> : undefined,
-          onSelect: () => selectModelValue(m.value),
+      if (kind === 'opencode') {
+        const grouped: { key: string; title: string; items: CachedModelChoice[] }[] = []
+        const byKey = new Map<string, { key: string; title: string; items: CachedModelChoice[] }>()
+        const ungrouped: CachedModelChoice[] = []
+        for (const m of cachedModels) {
+          const info = openCodeGroupInfo(m.value)
+          if (!info) {
+            ungrouped.push(m)
+            continue
+          }
+          let g = byKey.get(info.key)
+          if (!g) {
+            g = { key: info.key, title: info.title, items: [] }
+            byKey.set(info.key, g)
+            grouped.push(g)
+          }
+          g.items.push(m)
+        }
+        let firstGroup = true
+        for (const g of grouped) {
+          g.items.forEach((m, idx) => {
+            const display = openCodeDisplayModelName(m)
+            opts.push({
+              value: m.value,
+              text: display,
+              title: m.value,
+              searchText: `${m.value} ${m.desc ?? ''} ${g.title} ${g.key}`,
+              group: g.title,
+              groupKey: g.key,
+              separator: firstGroup && idx === 0,
+              render: (
+                <span className="new-agent-picker-row">
+                  <ModelGlyph model={m.value} desc={display} size={15} />
+                  <span className="new-agent-picker-name">{display}</span>
+                </span>
+              ),
+            })
+          })
+          firstGroup = false
+        }
+        ungrouped.forEach((m, idx) => {
+          const display = m.label || m.value
+          opts.push({
+            value: m.value,
+            text: display,
+            title: m.value,
+            searchText: `${m.value} ${m.desc ?? ''}`,
+            separator: firstGroup && idx === 0,
+            render: (
+              <span className="new-agent-picker-row">
+                <ModelGlyph model={m.value} desc={display} size={15} />
+                <span className="new-agent-picker-name">{display}</span>
+              </span>
+            ),
+          })
         })
-      })
+      } else {
+        const fallbackGroup = modelSource === 'fallback' ? t('newAgent.modelSourceFallback') : undefined
+        cachedModels.forEach((m, idx) => {
+          const display = m.label || m.value
+          const autoNote = kind === 'devin' && m.value.toLowerCase() === 'adaptive' ? t('newAgent.modelAutoSelect') : ''
+          opts.push({
+            value: m.value,
+            text: display,
+            title: m.label && m.label !== m.value ? `${m.label} (${m.value})` : display,
+            searchText: `${m.value} ${m.desc ?? ''} ${(m.aliases ?? []).join(' ')}`,
+            group: fallbackGroup,
+            groupKey: fallbackGroup ? 'fallback' : undefined,
+            separator: idx === 0,
+            render: (
+              <span className="new-agent-picker-row">
+                <ModelGlyph model={display} desc={m.value} size={15} />
+                <span className="new-agent-picker-name">{display}</span>
+                {autoNote && <span className="new-agent-picker-meta">{autoNote}</span>}
+              </span>
+            ),
+          })
+        })
+      }
     }
-    items.push({
+
+    opts.push({
+      value: CUSTOM_MODEL,
+      text: t('newAgent.modelCustom'),
       separator: true,
-      label: t('newAgent.modelCustom'),
-      icon: gap,
-      trail: modelChoice === CUSTOM_MODEL ? <Check size={15} /> : undefined,
-      onSelect: () => selectModelValue(CUSTOM_MODEL),
+      render: (
+        <span className="new-agent-picker-row">
+          <ModelGlyph size={15} />
+          <span className="new-agent-picker-name">{t('newAgent.modelCustom')}</span>
+        </span>
+      ),
     })
-    return items
-  }
-  const modelTriggerSub =
-    selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
-      ? selectedModelItem.value
-      : ''
+    return opts
+  })()
+
+  const effortDefaultOriginLabel =
+    effortState.defaultOrigin === 'host'
+      ? t('newAgent.fromHostConfig')
+      : effortState.defaultOrigin === 'model'
+        ? t('newAgent.effortModelDefault')
+        : ''
+  const effortDefaultDisplay = effortState.defaultEffort
+    ? effortName(effortState.defaultEffort)
+    : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
+
+  const effortListboxOptions: ListboxOption<string>[] = (() => {
+    const opts: ListboxOption<string>[] = [
+      {
+        value: '',
+        text: effortDefaultOriginLabel ? `${effortDefaultDisplay} ${effortDefaultOriginLabel}` : effortDefaultDisplay,
+        render: (
+          <span className="new-agent-picker-row is-effort">
+            <span className="new-agent-picker-name">{effortDefaultDisplay}</span>
+            {effortDefaultOriginLabel && <span className="new-agent-picker-meta">{effortDefaultOriginLabel}</span>}
+          </span>
+        ),
+      },
+    ]
+    effortState.efforts.forEach((e, idx) => {
+      const lbl = effortName(e.level)
+      opts.push({
+        value: e.level,
+        text: lbl,
+        separator: idx === 0,
+        render: (
+          <span className="new-agent-picker-row is-effort">
+            <span className="new-agent-picker-name">{lbl}</span>
+          </span>
+        ),
+      })
+    })
+    return opts
+  })()
+
+  const effortDisabledReasonText =
+    effortState.disabledReason === 'unmatched_host'
+      ? t('newAgent.effortUnmatchedHost')
+      : effortState.disabledReason === 'needs_model'
+        ? t('newAgent.effortNeedsModel')
+        : ''
+
+  const modelTriggerContent =
+    fetchingModels && modelChoice === '' && cachedModels.length === 0 ? (
+      <span className="new-agent-model-val">
+        <RotateCw size={14} className="spin new-agent-model-spin" aria-hidden="true" />
+        <span className="new-agent-model-val-text">{t('newAgent.modelFetching')}</span>
+      </span>
+    ) : modelChoice === '' ? (
+      <span className="new-agent-model-val">
+        {hostModelDisplay && <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={16} />}
+        <span className="new-agent-model-val-text">{hostModelDisplay || t('newAgent.modelDefault')}</span>
+        {hostModelDisplay && <span className="new-agent-model-origin">{t('newAgent.fromHostConfig')}</span>}
+      </span>
+    ) : modelChoice === CUSTOM_MODEL ? (
+      <span className="new-agent-model-val">
+        <ModelGlyph model={customModel.trim() || undefined} size={16} />
+        <span className="new-agent-model-val-text">{customModel.trim() || t('newAgent.modelCustom')}</span>
+      </span>
+    ) : (
+      <span className="new-agent-model-val">
+        <ModelGlyph model={selectedModelIconArg} desc={selectedModelDisplay} size={16} />
+        <span className="new-agent-model-val-text">{selectedModelDisplay}</span>
+      </span>
+    )
+
+  const effortTriggerContent = effortState.disabled ? (
+    <span className="new-agent-effort-val">
+      <span className="new-agent-model-val-text">
+        {effortState.disabledReason === 'unsupported' ? t('newAgent.effortUnsupported') : t('newAgent.modelDefault')}
+      </span>
+    </span>
+  ) : effortChoice !== '' ? (
+    <span className="new-agent-effort-val">
+      <span className="new-agent-model-val-text">{effortName(effortChoice)}</span>
+    </span>
+  ) : (
+    <span className="new-agent-effort-val">
+      <span className="new-agent-model-val-text">{effortDefaultDisplay}</span>
+      {effortDefaultOriginLabel && <span className="new-agent-model-origin">{effortDefaultOriginLabel}</span>}
+    </span>
+  )
+
   const modelRefreshLabel = t(
     refreshingModels || fetchingModels
       ? 'newAgent.modelRefreshing'
@@ -2330,76 +2575,76 @@ export function NewAgentDialog({
         ? 'newAgent.modelRetry'
         : 'newAgent.modelRefresh',
   )
+  const triggerModelRetryOrRefresh = () => {
+    if (modelLoadFailed) {
+      setModelRetryTick((n) => n + 1)
+    } else {
+      void refreshModelList()
+    }
+  }
   const modelField = !noneInstalled ? (
     agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <div className="new-agent-field-head">
-          <span id="new-agent-model-label">{t('newAgent.model')}</span>
-          {(canRefreshModels || modelLoadFailed) && (
-            <button
-              type="button"
-              className="new-agent-model-refresh"
-              aria-label={modelRefreshLabel}
-              title={modelRefreshLabel}
-              disabled={refreshingModels || fetchingModels || busy}
-              onClick={() => {
-                if (modelLoadFailed) {
-                  setModelRetryTick((n) => n + 1)
-                } else {
-                  void refreshModelList()
-                }
-              }}
-            >
-              <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
-            </button>
+        <div className={'new-agent-model-row' + (effortState.visible ? ' has-effort' : '')}>
+          <div className="new-agent-model-col">
+            <div className="new-agent-field-head">
+              <span id="new-agent-model-label">{t('newAgent.model')}</span>
+              {(canRefreshModels || modelLoadFailed) && (
+                <button
+                  type="button"
+                  className="new-agent-model-refresh"
+                  aria-label={modelRefreshLabel}
+                  title={modelRefreshLabel}
+                  disabled={refreshingModels || fetchingModels || busy}
+                  onClick={triggerModelRetryOrRefresh}
+                >
+                  <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <ListboxSelect
+              id="new-agent-model-select"
+              label={t('newAgent.model')}
+              labelledBy="new-agent-model-label"
+              value={modelChoice}
+              options={modelListboxOptions}
+              triggerContent={modelTriggerContent}
+              disabled={busy}
+              className="new-agent-model-trigger"
+              popClassName="new-agent-model-pop"
+              popMinWidth={280}
+              searchable={cachedModels.length > 10}
+              searchPlaceholder={t('convo.modelSearch')}
+              emptyText={t('newAgent.modelNoMatch')}
+              onChange={selectModelValue}
+            />
+          </div>
+          {effortState.visible && (
+            <div className="new-agent-effort-col">
+              <div className="new-agent-field-head">
+                <span id="new-agent-effort-label">{t('newAgent.effort')}</span>
+              </div>
+              <ListboxSelect
+                id="new-agent-effort-select"
+                label={t('newAgent.effort')}
+                labelledBy="new-agent-effort-label"
+                describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
+                title={effortDisabledReasonText || undefined}
+                value={effortChoice}
+                options={effortListboxOptions}
+                triggerContent={effortTriggerContent}
+                disabled={busy || effortState.disabled}
+                className="new-agent-effort-trigger"
+                popClassName="new-agent-effort-pop"
+                popMinWidth={224}
+                onChange={(v) => {
+                  cancelPendingStart()
+                  setEffortChoice(v)
+                }}
+              />
+            </div>
           )}
         </div>
-        <Menu
-          label={t('newAgent.model')}
-          heading={t('newAgent.model')}
-          items={buildModelMenuItems}
-          button={(open, toggle) => (
-            <button
-              id="new-agent-model-select"
-              type="button"
-              className="input new-agent-model-trigger"
-              aria-labelledby="new-agent-model-label new-agent-model-select"
-              aria-haspopup="menu"
-              aria-expanded={open}
-              disabled={busy}
-              onClick={toggle}
-            >
-              <span className="new-agent-model-val">
-                {selectedModelProvider && <LlmProviderIcon provider={selectedModelProvider} size={16} />}
-                <span className="new-agent-model-val-text">
-                  {fetchingModels && modelChoice === '' ? (
-                    t('newAgent.modelFetching')
-                  ) : modelChoice === '' ? (
-                    currentInferredParts ? (
-                      <>
-                        {currentInferredParts.model}
-                        {currentInferredParts.effort && (
-                          <>
-                            <span className="new-agent-model-sep" aria-hidden="true"> · </span>
-                            {currentInferredParts.effort}
-                          </>
-                        )}
-                      </>
-                    ) : (
-                      t('newAgent.modelDefault')
-                    )
-                  ) : modelChoice === CUSTOM_MODEL ? (
-                    customModel.trim() || t('newAgent.modelCustom')
-                  ) : (
-                    selectedModelItem?.label || modelChoice
-                  )}
-                </span>
-                {modelTriggerSub && <span className="new-agent-model-val-sub">{modelTriggerSub}</span>}
-              </span>
-              <ChevronDown size={15} className="new-agent-model-caret" aria-hidden="true" />
-            </button>
-          )}
-        />
         {modelChoice === CUSTOM_MODEL && (
           <>
             <input
@@ -2426,8 +2671,22 @@ export function NewAgentDialog({
             )}
           </>
         )}
+        {effortDisabledReasonText && (
+          <p id="new-agent-effort-hint" className="hint">{effortDisabledReasonText}</p>
+        )}
         {refreshNotice && (
-          <p className="hint" role="status">{refreshNotice}</p>
+          <p className="hint new-agent-model-notice" role="status">
+            <span>{refreshNotice}</span>
+            {(canRefreshModels || modelLoadFailed) && !refreshingModels && !fetchingModels && !busy && (
+              <button
+                type="button"
+                className="new-agent-model-retry-link"
+                onClick={triggerModelRetryOrRefresh}
+              >
+                {t('newAgent.modelRetry')}
+              </button>
+            )}
+          </p>
         )}
       </div>
     ) : (
@@ -2867,7 +3126,7 @@ export function NewAgentDialog({
             </div>
             <div className="new-agent-filters">
               <div className="new-agent-chips" role="group" aria-label={t('newAgent.kind')}>
-                {(['all', 'claude', 'codex', 'devin', 'opencode', 'agy', 'pi'] as const).map((k) => (
+                {(['all', 'claude', 'codex', 'devin', 'opencode', 'agy'] as const).map((k) => (
                   <button key={k} type="button" className={'new-agent-chip' + (kindFilter === k ? ' is-on' : '')} onClick={() => setKindFilter(k)}>
                     {k !== 'all' && <AgentGlyph program={k} />}
                     <span>{k === 'all' ? t('newAgent.filterAll') : t(`newAgent.kind.${k}`)}</span>
@@ -2928,7 +3187,7 @@ export function NewAgentDialog({
                       className={'new-agent-resrow' + (selected ? ' on' : '')}
                       onClick={() => setPicked(o)}
                       onDoubleClick={() => {
-                        if (canResumeOldSession(o.kind, !!open)) void startSession(o)
+                        void startSession(o)
                       }}
                     >
                       <span className="new-agent-res-ic">
@@ -2963,7 +3222,6 @@ export function NewAgentDialog({
                 {t('newAgent.maybeRunningHint')}
               </p>
             )}
-            {pickedPiReadOnly && <p className="hint">{t('newAgent.piReadOnly')}</p>}
             {picked && canFork && (
               <div className="field">
                 <label className="check">
@@ -3043,35 +3301,33 @@ export function NewAgentDialog({
         )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
-            {t(pickedPiReadOnly ? 'common.close' : 'common.cancel')}
+            {t('common.cancel')}
           </button>
-          {!pickedPiReadOnly && (
-            <button
-              type="submit"
-              className="btn btn-primary"
-              aria-busy={busy || waitingPreflight || undefined}
-              disabled={submitDisabled}
-            >
-              {t(
-                checkingUncertain
-                  ? 'newAgent.checking'
-                  : creatingSession
-                    ? 'newAgent.creatingSession'
-                    : busy || waitingPreflight
-                      ? 'newAgent.starting'
-                      : tab === 'resume' && pickedRunning && !copying
-                        ? 'newAgent.openRunning'
-                        : copying
-                          ? 'newAgent.forkGo'
-                          : tab === 'resume' || activeResume
-                            ? 'newAgent.resume'
-                            : 'newAgent.start',
-              )}
-              {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-                <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
-              )}
-            </button>
-          )}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            aria-busy={busy || waitingPreflight || undefined}
+            disabled={submitDisabled}
+          >
+            {t(
+              checkingUncertain
+                ? 'newAgent.checking'
+                : creatingSession
+                  ? 'newAgent.creatingSession'
+                  : busy || waitingPreflight
+                    ? 'newAgent.starting'
+                    : tab === 'resume' && pickedRunning && !copying
+                      ? 'newAgent.openRunning'
+                      : copying
+                        ? 'newAgent.forkGo'
+                        : tab === 'resume' || activeResume
+                          ? 'newAgent.resume'
+                          : 'newAgent.start',
+            )}
+            {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+              <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
+            )}
+          </button>
         </div>
       </form>
     </Dialog>

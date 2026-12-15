@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/features.md sha256:a969a546ad8c -->
+<!-- i18n-source: docs/features.md sha256:7d948cc0a574 -->
 [English](../features.md) | **简体中文**
 
 # 功能详解
@@ -25,7 +25,7 @@ Corral 在你控制的网关上保持持久化 SSH 连接，同时向浏览器�
 ### 键盘优先的「新智能体」对话框、实际模型显示与启动前预检
 
 - **统一的键盘优先「新智能体」对话框**——在非文本输入处按 `Alt+N`（macOS 为 `⌥N`）即可打开，也可点击列表「+」、通过命令面板（`⌘K` / `Ctrl+K` → **新建智能体**）或在手机和平板点击现有**新建**按钮进入。由于 Chrome、Edge、Firefox 与 Safari 普通标签页均保留 `Ctrl+N` / `⌘N` 用于新建浏览器窗口，默认采用跨浏览器可用的 `Alt+N` / `⌥N`；在已安装为独立应用（PWA）时额外响应 `Ctrl+N` / `⌘N`。焦点位于终端（`.xterm`）内时遵循既有的 `takenFromTerminal` 规则，不抢占终端所需按键；已有弹窗打开时快捷键不响应。所有入口均直接打开同一个**新智能体**对话框，自动带入当前正在查看且仍存在的对话会话与目录（在终端页 `/t/:id` 触发时始终保留终端 ID 并在会话列表尚未返回时等待定位，若该主机缺少可用 `herdr`/`tmux` 则停留在该主机并说明原因，绝不静默切换到其他主机，用户仍可在会话下拉中手动改选；无当前对话时默认目录按「本机自己的历史目录 → 本机运行中智能体目录 → `~/`」优先级回填，旧版全局 `corral.newAgentDirs` 仅置于最近目录菜单末尾作手动选择，且指定主机时不会带入其他主机目录）以及该主机上次使用的智能体，打开后焦点停留在已选智能体卡片上，直接按 `Enter` 即可启动（按下启动时即固定提交字段，若当前输入的预检尚未返回，按钮显示忙碌并最多等待 2.5 秒且不受后台主机/会话/模型刷新影响；手机与平板不弹出软键盘）。在智能体卡片组（全站固定顺序：Claude Code、Codex、Devin、OpenCode、Antigravity）内，方向键或数字 `1`–`5` 可切换选中（仅选中不启动），`Enter` 启动所选智能体，在**新建对话**标签页非弹出菜单内可按 `Ctrl`/`⌘+Enter` 启动且尊重输入法组合输入。目录输入框占满整行，未聚焦时将家目录路径简写为 `~/`（聚焦编辑时始终保持真实路径），通过开头省略保证末尾可见，行内右侧提供最近目录菜单与文件夹浏览图标按钮，标签行右侧为**选择 worktree**按钮。启动成功沿用现有启动对账逻辑并自动打开新会话。
-- **实际会用的模型与推理强度显示**——紧跟智能体卡片下方的**模型**选择框会完整展示启动后实际会用的模型和推理强度（如 `sonnet · 高`、`gpt-6.3-astra · high`），读不到实际配置时显示**跟随主机配置**而非笼统的「默认」。数据在目标主机侧通过单次只读调用从各 CLI 固定配置路径解析：
+- **实际模型与思考级别分开选择**——紧跟智能体卡片下方并排展示**模型**与**思考级别**两个选择框，直接呈现启动后实际会用的模型（含匹配后的完整名称与统一模型图标）及思考级别，读不到实际配置时显示**跟随主机配置**而非笼统的「默认」。每个模型只占一行，**思考级别**仅列出所选模型支持的级别（OpenCode 无启动级别参数，不显示级别框；Codex 与 Devin 无实测缓存时自动读取一次、缓存超过 12 小时时在后台静默刷新；OpenCode 按前缀分组为 **OpenCode Go** / **OpenCode Zen**，超过 10 项提供搜索）。主机默认配置在目标主机侧通过单次只读调用从各 CLI 固定配置路径解析：
   - Claude Code：`~/.claude/settings.json`、`<目录>/.claude/settings.json`、`<目录>/.claude/settings.local.json`，以及登录 Shell 中可见的 `ANTHROPIC_MODEL` / `CLAUDE_CODE_EFFORT_LEVEL` 环境变量覆盖。
   - Codex：`~/.codex/config.toml`（`model`、`model_reasoning_effort`、当前激活的 `profile` 内联表或 `~/.codex/<profile>.config.toml`）与 `<目录>/.codex/config.toml`。
   - OpenCode：`~/.config/opencode/{config.json,opencode.jsonc,opencode.json}` 与 `<目录>/{opencode.jsonc,opencode.json}`（`model`、`variant`、`agent.build.{model,variant}`）。

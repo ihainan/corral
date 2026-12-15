@@ -347,17 +347,17 @@ const patchedNewAgent = newAgentTsx
     'const api = (...a) => globalThis.__uxApi(...a), ApiError = globalThis.__uxApiError, authGen = () => 0, errorText = (e) => e?.message || String(e);\n',
   )
   .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e, formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
-  .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p });\n')
+  .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p }, p.triggerContent ?? null);\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal;\n')
-  .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+  .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{[^}]*SessionOptionRow[^}]*\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = ({ session, hostOnly }) => React.createElement("span", { "data-mux": session.persistence }, [session.host_name, !hostOnly && (session.display_name || session.mux_session), session.persistence].filter(Boolean).join(" · "));\n')
   .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => [s.host_name, s.display_name || s.mux_session, s.persistence].filter(Boolean).join(" · ");\n')
@@ -375,7 +375,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatShortDir, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -613,9 +613,9 @@ function mount(initialProps, apiHandler) {
   assert.equal(uncheckedBadges.length, 2, 'claude and agy should display unchecked badge')
 
   // C13: choose custom model and type invalid string with spaces -> inline error shown immediately
-  const menu = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select'))
-  const customItem = menu.props['data-items']().find((it) => it.label === 'newAgent.modelCustom')
-  customItem.onSelect()
+  const modelLb = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
+  const customOpt = modelLb.props.options.find((it) => it.text === 'newAgent.modelCustom')
+  modelLb.props.onChange(customOpt.value)
   dlg.render()
   const customInput = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.className?.includes('new-agent-model-custom'))
   customInput.props.onChange({ target: { value: 'bad model name' } })
@@ -697,10 +697,10 @@ function mount(initialProps, apiHandler) {
   dlg.render()
   await flush()
   dlg.render()
-  const menuItems1 = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select')).props['data-items']()
-  const opusItem = menuItems1.find((it) => it.label === 'Opus')
+  const modelLb1 = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
+  const opusItem = modelLb1.props.options.find((it) => it.text === 'Opus')
   assert.ok(opusItem, 'retry must load Claude models')
-  opusItem.onSelect()
+  modelLb1.props.onChange(opusItem.value)
   dlg.render()
 
   // C14: switch to Resume tab and back to New tab -> Opus stays selected!
@@ -710,16 +710,16 @@ function mount(initialProps, apiHandler) {
   dlg.render()
   newTab.props.onClick()
   dlg.render()
-  const triggerAfterTab = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.id === 'new-agent-model-select')
+  const triggerAfterTab = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
   assert.ok(textOf(triggerAfterTab).includes('Opus'), 'switching to Resume and back must preserve selected model')
 
   // C11: switch kind to codex while codex fetch is pending -> Opus is cleared immediately & trigger shows fetching!
   const codexBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.title === 'newAgent.kind.codex')
   codexBtn.props.onClick()
   dlg.render()
-  const triggerPending = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.id === 'new-agent-model-select')
+  const triggerPending = findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
   assert.equal(textOf(triggerPending), 'newAgent.modelFetching')
-  const pendingMenuLabels = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select')).props['data-items']().map((it) => it.label)
+  const pendingMenuLabels = triggerPending.props.options.map((it) => it.text)
   assert.ok(!pendingMenuLabels.includes('Opus'), 'previous agent models must be cleared immediately on switch')
 
   dCodex.resolve({ models: [{ value: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' }], source: 'detected', can_refresh: true })
@@ -887,13 +887,13 @@ function mount(initialProps, apiHandler) {
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
 
     // 2. Selecting preset model -> guard=true.
-    const modelMenu = () => findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select'))
-    const opusItem = modelMenu().props['data-items']().find((it) => it.label === 'Opus')
-    opusItem.onSelect()
+    const modelLb = () => findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
+    const opusItem = modelLb().props.options.find((it) => it.text === 'Opus')
+    modelLb().props.onChange(opusItem.value)
     dlg.render()
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'preset model selection must enable close guard')
-    const defaultItem = modelMenu().props['data-items']().find((it) => it.label === 'newAgent.modelDefault')
-    defaultItem.onSelect()
+    const defaultItem = modelLb().props.options.find((it) => it.value === '')
+    modelLb().props.onChange(defaultItem.value)
     dlg.render()
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
 

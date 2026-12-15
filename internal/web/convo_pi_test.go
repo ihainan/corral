@@ -425,44 +425,38 @@ func TestAgentSessionsSearchPi(t *testing.T) {
 	if agentKinds["pi"] {
 		t.Fatalf("agentKinds[\"pi\"] must remain false (no new pi creation in phase 1)")
 	}
-	if !isSearchAgentKind("pi") {
-		t.Fatalf("isSearchAgentKind(\"pi\") must be true")
+	if isSearchAgentKind("pi") {
+		t.Fatalf("isSearchAgentKind(\"pi\") must be false (pi excluded from resume history)")
 	}
 
 	home := t.TempDir()
 	sessDir := filepath.Join(home, ".pi", "agent", "sessions", "--w-myproj--")
 	sid1 := "88888888-8888-7888-8888-888888888881"
-	sid2 := "88888888-8888-7888-8888-888888888882"
 	writePiSessionFile(t, sessDir, "2026-12-01T19-10-00-000Z_"+sid1+".jsonl", sid1, "/w/myproj", "fix router bug", "Router Refactor", time.Now())
-	writePiSessionFile(t, sessDir, "2026-12-01T19-12-00-000Z_"+sid2+".jsonl", sid2, "/w/myproj", "inspect memory leak", "", time.Now().Add(time.Second))
-	// Invalid filename + symlink should be ignored.
-	_ = os.WriteFile(filepath.Join(sessDir, "bad.jsonl"), []byte(`{"type":"session","id":"88888888-8888-7888-8888-888888888883","cwd":"/w/myproj"}`+"\n"), 0o600)
-	outside := filepath.Join(t.TempDir(), "ext.jsonl")
-	_ = os.WriteFile(outside, []byte(`{"type":"session","id":"88888888-8888-7888-8888-888888888884","cwd":"/w/myproj"}`+"\n"), 0o600)
-	_ = os.Symlink(outside, filepath.Join(sessDir, "2026-12-01T19-15-00-000Z_88888888-8888-7888-8888-888888888884.jsonl"))
 
-	// Search by title
-	c1 := exec.Command("sh", "-c", agentSessionsSearchCommand("router refactor", "pi", ""))
+	// Unfiltered search (no kind specified) must never return pi sessions.
+	c1 := exec.Command("sh", "-c", agentSessionsSearchCommand("", "", ""))
 	c1.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
 	out1, err := c1.Output()
 	if err != nil {
-		t.Fatalf("search by title: %v", err)
+		t.Fatalf("unfiltered search: %v", err)
 	}
 	got1 := parseAgentSessions(out1)
-	if len(got1) != 1 || got1[0].ID != sid1 || got1[0].Kind != "pi" || got1[0].Title != "Router Refactor" || got1[0].First != "fix router bug" {
-		t.Fatalf("search by title got %s -> %+v", out1, got1)
+	for _, s := range got1 {
+		if s.Kind == "pi" {
+			t.Fatalf("unfiltered agent-sessions search leaked pi session: %+v", s)
+		}
 	}
 
-	// Search by first user message
-	c2 := exec.Command("sh", "-c", agentSessionsSearchCommand("memory leak", "pi", ""))
+	// Filtering by query matching pi session text also returns no pi sessions.
+	c2 := exec.Command("sh", "-c", agentSessionsSearchCommand("router refactor", "", ""))
 	c2.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
 	out2, err := c2.Output()
 	if err != nil {
-		t.Fatalf("search by first msg: %v", err)
+		t.Fatalf("query search: %v", err)
 	}
-	got2 := parseAgentSessions(out2)
-	if len(got2) != 1 || got2[0].ID != sid2 || got2[0].Kind != "pi" || got2[0].First != "inspect memory leak" {
-		t.Fatalf("search by first msg got %s -> %+v", out2, got2)
+	if got2 := parseAgentSessions(out2); len(got2) != 0 {
+		t.Fatalf("query search must exclude pi sessions, got %+v", got2)
 	}
 }
 
