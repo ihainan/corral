@@ -934,6 +934,11 @@ async function main() {
         )
         await cdp.evalJs(`document.querySelector('.dialog .btn-danger')?.click()`)
         await waitFor('webhook-deleted-locally', () => webhookMock.hasSaved === false, 2000)
+        // The page clears its form when the answer arrives; until then the dialog covers it.
+        await waitFor('webhook-delete-dialog-closed', () =>
+          cdp.evalJs(`!document.querySelector('.dialog') && !(document.body?.innerText || '').includes('https://hooks.example.com/old')`),
+          4000,
+        )
 
         // Immediately enter a new URL while follow-up GET keeps failing (503) and save.
         await cdp.evalJs(`(() => {

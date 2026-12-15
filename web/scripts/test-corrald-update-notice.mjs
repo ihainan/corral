@@ -12,6 +12,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 function findChrome() {
   const candidates = [
@@ -36,8 +37,7 @@ function findChrome() {
   return candidates.find((p) => existsSync(p)) || null
 }
 
-const rootDir = fileURLToPath(new URL('..', import.meta.url))
-const distDir = path.join(rootDir, 'dist')
+let distDir = '' // the app as built from these sources; set before the browser part
 
 function readSrc(rel) {
   return readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
@@ -622,6 +622,7 @@ async function runBrowserTests() {
   const seenBatches = []
   const changelogReqs = []
 
+  distDir = await appDist()
   const appServer = http.createServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1')
     const p = u.pathname
