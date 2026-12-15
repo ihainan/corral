@@ -58,7 +58,7 @@ func TestParseBgTailsSaid(t *testing.T) {
 		`{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"先看看。"}]}}`,
 		`{"type":"assistant","uuid":"a2","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}`,
 		`{"type":"user","uuid":"r2","message":{"content":[{"type":"tool_result","content":"ok"}]}}`,
-		`{"type":"assistant","uuid":"a3","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"已提交修复\n\n并部署到   ssh.inner。"}]}}`,
+		`{"type":"assistant","uuid":"a3","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"已提交修复\n\n并部署到   host-a.example。"}]}}`,
 		`{"type":"assistant","uuid":"s1","isSidechain":true,"message":{"content":[{"type":"text","text":"a subagent's"}]}}`,
 		`{"type":"user","uuid":"m1","isMeta":true,"message":{"content":"caveat"}}`,
 		`{"type":"system","subtype":"turn_duration","uuid":"t1"}`,
@@ -71,7 +71,7 @@ func TestParseBgTailsSaid(t *testing.T) {
 		`{"type":"system","subtype":"turn_duration","uuid":"t2"}`,
 	}, "\n")
 	got := parseBgTails([]byte(out))
-	if s := got[bgSid1].said; s != "已提交修复 并部署到 ssh.inner。" {
+	if s := got[bgSid1].said; s != "已提交修复 并部署到 host-a.example。" {
 		t.Errorf("said: %q", s)
 	}
 	if s := got[bgSid2].said; s != "" {

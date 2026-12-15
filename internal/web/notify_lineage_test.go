@@ -86,8 +86,8 @@ func newTestNotifyServer(sessID string, snap *herdr.Snapshot, lt *lineageTracker
 	if lt != nil {
 		s.herdrSocks.setLineage(sessID, lt)
 	}
-	sess := &term.Session{ID: sessID, OwnerID: 1, HostID: 10, HostName: "101"}
-	host := &store.Host{ID: 10, Name: "101"}
+	sess := &term.Session{ID: sessID, OwnerID: 1, HostID: 10, HostName: "host-a"}
+	host := &store.Host{ID: 10, Name: "host-a"}
 	return s, sess, host
 }
 
@@ -280,7 +280,7 @@ func TestSubagentNeedsYouDelay(t *testing.T) {
 	if n.TitleZh != "WP2 下载按钮：子智能体请求运行 npm test" || n.Title != "WP2 下载按钮: Subagent request to run npm test" {
 		t.Fatalf("subagent titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "Codex 要运行命令：npm test\n由「博客改版」派出 · Codex · 101" {
+	if n.BodyZh != "Codex 要运行命令：npm test\n由「博客改版」派出 · Codex · host-a" {
 		t.Fatalf("subagent bodyZh = %q", n.BodyZh)
 	}
 	if n.Quiet {
@@ -333,7 +333,7 @@ func TestConfirmWaitUnknownScreen(t *testing.T) {
 	if n.TitleZh != "等你处理：Acme - Blog" || n.Title != "Needs you: Acme - Blog" {
 		t.Fatalf("confirm-wait titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if strings.Contains(n.BodyZh, "Gemini 4 Neon") || n.BodyZh != "Antigravity CLI 停下来等你输入（没有读到具体问题）\nAntigravity CLI · 101" {
+	if strings.Contains(n.BodyZh, "Gemini 4 Neon") || n.BodyZh != "Antigravity CLI 停下来等你输入（没有读到具体问题）\nAntigravity CLI · host-a" {
 		t.Fatalf("confirm-wait bodyZh = %q", n.BodyZh)
 	}
 	if n.Quiet {
@@ -387,7 +387,7 @@ func TestFailedTurnSendsErrorStop(t *testing.T) {
 	if n.TitleZh != "出错停止：修复登录跳转" || n.Title != "Stopped with an error: 修复登录跳转" {
 		t.Fatalf("failed titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "API 限流，这一轮没有完成\nClaude Code · 101 · Acme-Blog" {
+	if n.BodyZh != "API 限流，这一轮没有完成\nClaude Code · host-a · Acme-Blog" {
 		t.Fatalf("failed bodyZh = %q", n.BodyZh)
 	}
 	if n.Quiet {
@@ -441,7 +441,7 @@ func TestDoneUsesConvoTitleAndIsQuiet(t *testing.T) {
 	if n.TitleZh != "已完成：修复登录跳转" || n.Title != "Done: 修复登录跳转" {
 		t.Fatalf("done titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "已修复重定向循环，测试全部通过。\nClaude Code · 101 · Acme-Blog" {
+	if n.BodyZh != "已修复重定向循环，测试全部通过。\nClaude Code · host-a · Acme-Blog" {
 		t.Fatalf("done bodyZh = %q", n.BodyZh)
 	}
 	if !n.Quiet {
@@ -476,7 +476,7 @@ func TestClaudePendingLogAsk(t *testing.T) {
 	if n.TitleZh != "博客改版：提问：首页用哪种布局？" || n.Title != "博客改版: Question: 首页用哪种布局？" {
 		t.Fatalf("question titles: en=%q zh=%q", n.Title, n.TitleZh)
 	}
-	if n.BodyZh != "首页用哪种布局？（3 个选项）\nClaude Code · 101 · Acme-Blog" {
+	if n.BodyZh != "首页用哪种布局？（3 个选项）\nClaude Code · host-a · Acme-Blog" {
 		t.Fatalf("question bodyZh = %q", n.BodyZh)
 	}
 }
@@ -784,7 +784,7 @@ func TestSessionClosedDuringLineageWaitSendsNoDone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get session: %v", err)
 	}
-	host := &store.Host{ID: sess.HostID, Name: "101"}
+	host := &store.Host{ID: sess.HostID, Name: "host-a"}
 	lt := makeLineageTracker(
 		map[string]livePaneInfo{
 			"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TerminalID: "t-parent", Agent: "claude", Status: herdr.StatusWorking},

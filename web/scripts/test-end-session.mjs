@@ -55,7 +55,7 @@ assert.deepEqual(endSessionEndpoint('a/b'), { method: 'POST', path: '/api/sessio
 const herdrWithAgents = {
   id: 's1',
   host_id: 1,
-  host_name: '101',
+  host_name: 'host-a',
   state: 'running',
   created_at: 1,
   viewers: 1,
@@ -75,7 +75,7 @@ const herdrWithAgents = {
 }
 assert.equal(knownRunningAgents(herdrWithAgents), 3)
 assert.deepEqual(endSessionConfirmInfo(herdrWithAgents, [herdrWithAgents]), {
-  host: '101',
+  host: 'host-a',
   name: 'Acme Studio (work)',
   kind: 'herdr',
   isDefaultHerdr: false,
@@ -91,7 +91,7 @@ const herdrDefaultAgents = {
   display_name: undefined,
 }
 assert.deepEqual(endSessionConfirmInfo(herdrDefaultAgents, [herdrDefaultAgents]), {
-  host: '101',
+  host: 'host-a',
   name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,
@@ -108,7 +108,7 @@ const herdrEmpty = {
 }
 assert.equal(knownRunningAgents(herdrEmpty), 0)
 assert.deepEqual(endSessionConfirmInfo(herdrEmpty, [herdrEmpty]), {
-  host: '101',
+  host: 'host-a',
   name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,
@@ -123,7 +123,7 @@ const herdrDefaultLost = {
   meta: { ...herdrWithAgents.meta, lost: true },
 }
 assert.deepEqual(endSessionConfirmInfo(herdrDefaultLost, [herdrDefaultLost]), {
-  host: '101',
+  host: 'host-a',
   name: 'newAgent.sessionDefault',
   kind: 'herdr',
   isDefaultHerdr: true,

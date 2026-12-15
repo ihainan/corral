@@ -841,7 +841,7 @@ function createMockApiHandler() {
         })
       }
       const sampleTurns = [
-        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a Hainanese speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
+        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a DemoSpeech speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
         { at: 2, ts: '2026-12-06T10:26:00.000Z', preview: '1. Cap GPU quota usage at 30%. 2. Prefer reproducible scripts with clean checkpointing and resumable logs.' },
         { at: 3, ts: '2026-12-06T10:44:00.000Z', preview: 'Start the preprocessing batch before the nightly quota reset.' },
         { at: 4, ts: '2026-12-07T03:55:00.000Z', preview: 'You decide on the tokenizer vocabulary size after running the ablation.' },
@@ -887,7 +887,7 @@ function createMockApiHandler() {
     }
     if (p === '/api/sessions/a1b2c3d4/conversation/turns' || p === '/api/sessions/sess-1/conversation/turns') {
       const sampleTurns = [
-        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a Hainanese speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
+        { at: 1, ts: '2026-12-06T10:07:00.000Z', preview: 'I want to train a DemoSpeech speech translation model (Whisper-like) and benchmark evaluation pipelines end to end.' },
         { at: 2, ts: '2026-12-06T10:26:00.000Z', preview: '1. Cap GPU quota usage at 30%. 2. Prefer reproducible scripts with clean checkpointing and resumable logs.' },
         { at: 3, ts: '2026-12-06T10:44:00.000Z', preview: 'Start the preprocessing batch before the nightly quota reset.' },
         { at: 4, ts: '2026-12-07T03:55:00.000Z', preview: 'You decide on the tokenizer vocabulary size after running the ablation.' },
@@ -1284,11 +1284,11 @@ window.__measureDirInput = function() {
   document.documentElement.classList.add('term-mode');
   document.body.innerHTML =
     '<div class="dialog new-agent-dialog" style="width:100%;max-width:520px;padding:16px;">' +
-      '<div class="field"><label>Session</label><select class="select"><option>101 · herdr</option></select></div>' +
+      '<div class="field"><label>Session</label><select class="select"><option>host-a · herdr</option></select></div>' +
       '<div class="field"><label>Directory</label>' +
         '<div class="new-agent-dir-box">' +
           '<div class="new-agent-dir-field">' +
-            '<input class="input new-agent-dir-input" value="/home/ihainan/shared/Projects/AI" />' +
+            '<input class="input new-agent-dir-input" value="/home/dev/projects/workspace" />' +
           '</div>' +
           '<button type="button" class="new-agent-dir-icon new-agent-dir-browse" aria-label="Browse"></button>' +
         '</div>' +
@@ -1315,8 +1315,8 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
 
   const rows = [
     { host: 'Home Services', name: isZh ? '默认会话' : 'Default session', mux: 'herdr', selected: false },
-    { host: '101', name: 'ZGCAI Services', mux: 'herdr', selected: true },
-    { host: '101', name: 'corral-ihainan-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
+    { host: 'host-a', name: 'Demo Services', mux: 'herdr', selected: true },
+    { host: 'host-a', name: 'corral-dev-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
     { host: 'gpu-node-alpha', name: 'training-pipeline-multi-gpu-tmux-session-long-identifier-9876543210', mux: 'tmux', selected: false, isLong: true },
   ];
   const optRowHtml = (r) =>
@@ -1344,7 +1344,7 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
         '<div class="convo-list-group is-tree">' +
           '<button type="button" class="convo-list-head is-tree">' +
             HERDR_G +
-            '<span class="convo-list-gname mux-name">101 · ZGCAI Services · herdr</span>' +
+            '<span class="convo-list-gname mux-name">host-a · Demo Services · herdr</span>' +
             '<span class="convo-list-gcount">1</span>' +
           '</button>' +
           '<div class="convo-list-tree">' +
@@ -1738,9 +1738,9 @@ window.__measureMediumAndLight = function() {
       '<button class="btn preset-chip">+ Slack</button>' +
     '</div>' +
     '<table class="desk-table desk-audit"><thead><tr><th class="desk-col-time">Time</th><th class="desk-col-user">User</th><th class="desk-col-act">Act</th><th class="desk-col-target">Target</th><th>Detail</th><th class="desk-col-ip">IP</th></tr></thead>' +
-      '<tbody><tr><td>12:20</td><td>ihainan</td><td>Sign in</td><td>101</td><td>ok</td><td class="desk-col-ip tnum" id="audit-ip">192.168.100.101</td></tr></tbody></table>' +
+      '<tbody><tr><td>12:20</td><td>dev</td><td>Sign in</td><td>host-a</td><td>ok</td><td class="desk-col-ip tnum" id="audit-ip">198.51.100.10</td></tr></tbody></table>' +
     '<table class="desk-table desk-users"><thead><tr><th class="desk-col-user">User</th><th class="desk-col-role">Role</th><th class="desk-col-state">State</th><th class="desk-col-signIn">Sign-in</th><th class="desk-col-sessions">Sessions</th><th class="desk-col-active">Active</th><th class="desk-col-created">Created</th><th class="desk-col-menu"></th></tr></thead>' +
-      '<tbody><tr><td>ihainan</td><td class="desk-col-role" id="user-role">Administrator</td><td>Enabled</td><td>Password</td><td>4</td><td>now</td><td>10-18</td><td></td></tr></tbody></table>';
+      '<tbody><tr><td>dev</td><td class="desk-col-role" id="user-role">Administrator</td><td>Enabled</td><td>Password</td><td>4</td><td>now</td><td>10-18</td><td></td></tr></tbody></table>';
 
   const formRect = rect(document.getElementById('form-page'));
   const saveBtn = rect(document.querySelector('#form-page .btn-primary'));
@@ -3042,10 +3042,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         {
           const hostBoth = {
             id: 101,
-            name: '101',
-            address: '10.0.0.101',
+            name: 'host-a',
+            address: '10.0.0.10',
             port: 22,
-            username: 'ihainan',
+            username: 'dev',
             auth: 'key',
             credential_id: 1,
             host_key_trusted: true,
@@ -3059,9 +3059,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           const hostTmuxOnly = {
             id: 102,
             name: 'gpu-tmux',
-            address: '10.0.0.102',
+            address: '10.0.0.11',
             port: 22,
-            username: 'ihainan',
+            username: 'dev',
             auth: 'key',
             credential_id: 1,
             host_key_trusted: true,
@@ -3072,10 +3072,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               agents: { claude: 'installed', codex: 'installed', opencode: 'missing', agy: 'missing', devin: 'missing' },
             },
           }
-          const hDef = mkLiveSess('sh-def', 101, '101', 'herdr', 'default')
-          const hNum = mkLiveSess('sh-num', 101, '101', 'herdr', '3')
-          const hRaw = mkLiveSess('sh-raw', 101, '101', 'herdr', 'corral-ihainan-3')
-          const hNamed = mkLiveSess('sh-named', 101, '101', 'herdr', 'zgcai', 'ZGCAI Services')
+          const hDef = mkLiveSess('sh-def', 101, 'host-a', 'herdr', 'default')
+          const hNum = mkLiveSess('sh-num', 101, 'host-a', 'herdr', '3')
+          const hRaw = mkLiveSess('sh-raw', 101, 'host-a', 'herdr', 'corral-dev-3')
+          const hNamed = mkLiveSess('sh-named', 101, 'host-a', 'herdr', 'demo', 'Demo Services')
           const tWork = mkLiveSess('st-work', 102, 'gpu-tmux', 'tmux', 'work')
           const tDef = mkLiveSess('st-def', 102, 'gpu-tmux', 'tmux', 'default')
 
@@ -3102,8 +3102,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             [
               ['Default session', 'herdr', 1, 1, 0],
               ['Session 3', 'herdr', 1, 1, 0],
-              ['corral-ihainan-3', 'herdr', 1, 1, 0],
-              ['ZGCAI Services', 'herdr', 1, 1, 0],
+              ['corral-dev-3', 'herdr', 1, 1, 0],
+              ['Demo Services', 'herdr', 1, 1, 0],
               ['work', 'tmux', 1, 1, 0],
               ['default', 'tmux', 1, 1, 0],
             ].sort(byTitle),
@@ -5098,7 +5098,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await evalJson(`(() => {
         const input = document.querySelector('.convo-overlay-panel .convo-search-input');
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setter.call(input, 'Hainanese');
+        setter.call(input, 'DemoSpeech');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`)
       await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1c search hit rendered')
@@ -5202,10 +5202,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       await evalJson(`(() => {
         const input = document.querySelector('.convo-overlay-panel .convo-search-input');
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setter.call(input, 'Hainanese');
+        setter.call(input, 'DemoSpeech');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`)
-      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1f Hainanese hit rendered')
+      await waitFor(`document.querySelectorAll('.convo-overlay-panel .convo-search-hit').length >= 1`, 'R9-1f DemoSpeech hit rendered')
       await waitConvoGeometryStable(true, false)
       const assertFirstMsgVisibleBelowOverlay = async (triggerLabel, expectedHitIdx, expectAssistant) => {
         await waitFor(
@@ -5213,9 +5213,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           `R9-1f (${triggerLabel}) active hit index ${expectedHitIdx}`,
         )
         const targetCond = expectAssistant
-          ? `/Understood\\. Working on:.*Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`
-          : `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '') && !/Understood\\. Working on:/.test(document.querySelector('.convo-found')?.textContent || '')`
-        await waitFor(targetCond, `R9-1f (${triggerLabel}) highlighted expected Hainanese message`)
+          ? `/Understood\\. Working on:.*DemoSpeech/.test(document.querySelector('.convo-found')?.textContent || '')`
+          : `/DemoSpeech/.test(document.querySelector('.convo-found')?.textContent || '') && !/Understood\\. Working on:/.test(document.querySelector('.convo-found')?.textContent || '')`
+        await waitFor(targetCond, `R9-1f (${triggerLabel}) highlighted expected DemoSpeech message`)
         await waitConvoGeometryStable(true, true)
         const m = await evalJson(`(() => {
           const panel = document.querySelector('.convo-overlay-panel.convo-search:not(.convo-turns)');
@@ -5259,7 +5259,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // 4) Click result closes panel, removes scroll top padding, and keeps first message visible
       await evalJson(`document.querySelector('.convo-overlay-panel .convo-search-hit').click()`)
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1f click hit closes panel')
-      await waitFor(`/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`, 'R9-1f click hit highlights first message')
+      await waitFor(`/DemoSpeech/.test(document.querySelector('.convo-found')?.textContent || '')`, 'R9-1f click hit highlights first message')
       await waitConvoGeometryStable(false, true)
       const clickFirstMetrics = await evalJson(`(() => {
         const sc = document.querySelector('.convo-scroll');
@@ -5379,7 +5379,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       })()`)
       await waitFor(`!document.querySelector('.convo-overlay-panel')`, 'R9-1d picking a turn closes panel')
       await waitFor(
-        `/Hainanese/.test(document.querySelector('.convo-found')?.textContent || '')`,
+        `/DemoSpeech/.test(document.querySelector('.convo-found')?.textContent || '')`,
         'R9-1d turn target highlighted after close',
       )
       const turnPickVis = await evalJson(`(() => {
@@ -5395,7 +5395,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       })()`)
       assert.equal(turnPickVis.overlayGone, true, '[R9-1d turns] overlay closed before highlight')
       assert.equal(turnPickVis.inView, true, '[R9-1d turns] jumped older message is visible and unobstructed')
-      assert.match(turnPickVis.text, /Hainanese/, '[R9-1d turns] scrolled to the picked older message')
+      assert.match(turnPickVis.text, /DemoSpeech/, '[R9-1d turns] scrolled to the picked older message')
 
       // R9-1h (Round-2 Finding #6): Opening, growing, shrinking, and closing a desktop top overlay
       // when .convo-scroll is positioned near the bottom (un-stuck) must compensate scrollTop from

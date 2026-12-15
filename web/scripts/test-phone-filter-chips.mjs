@@ -76,8 +76,8 @@ const { computeHorizontalFade, filterFadeClassName } = filterStripMod
 
   // Independent host filter chip builder still requires >= 2 hosts.
   const singleHostRows = [
-    { key: 's1:p1', title: 'A', where: 'h1', hostId: 1, hostName: '101', status: 'done', current: false, onPick: () => {} },
-    { key: 's1:p2', title: 'B', where: 'h1', hostId: 1, hostName: '101', status: 'idle', current: false, onPick: () => {} },
+    { key: 's1:p1', title: 'A', where: 'h1', hostId: 1, hostName: 'host-a', status: 'done', current: false, onPick: () => {} },
+    { key: 's1:p2', title: 'B', where: 'h1', hostId: 1, hostName: 'host-a', status: 'idle', current: false, onPick: () => {} },
   ]
   assert.deepEqual(buildHostFilterChips(singleHostRows), [])
 
@@ -305,7 +305,7 @@ function sampleRows(isZh) {
   return '<div class="convo-list-groups">' +
     '<div class="convo-list-group">' +
       '<div class="convo-list-head">' + (isZh ? '进行中' : 'Running') + ' <span>2</span></div>' +
-      '<div class="convo-list-item"><button type="button" class="convo-list-row"><span class="convo-list-text"><span class="convo-list-line"><span class="convo-list-title">build-pipeline-refactor</span><span class="convo-list-when"><span class="convo-list-sdot is-done"></span><span class="convo-list-when-t">2m</span></span></span><span class="convo-list-sub"><span class="convo-list-where">101 · ~/work/corral</span></span></span></button></div>' +
+      '<div class="convo-list-item"><button type="button" class="convo-list-row"><span class="convo-list-text"><span class="convo-list-line"><span class="convo-list-title">build-pipeline-refactor</span><span class="convo-list-when"><span class="convo-list-sdot is-done"></span><span class="convo-list-when-t">2m</span></span></span><span class="convo-list-sub"><span class="convo-list-where">host-a · ~/work/corral</span></span></span></button></div>' +
       '<div class="convo-list-item"><button type="button" class="convo-list-row"><span class="convo-list-text"><span class="convo-list-line"><span class="convo-list-title">audit-log-cleanup</span><span class="convo-list-when"><span class="convo-list-sdot is-done"></span><span class="convo-list-when-t">5m</span></span></span><span class="convo-list-sub"><span class="convo-list-where">Home Services · ~/srv</span></span></span></button></div>' +
     '</div>' +
   '</div>';
@@ -337,7 +337,7 @@ function filterStripHtml(isZh, variant) {
   const hostGroup = (variant === 'both' || variant === 'both-unseen-only' || variant === 'host-only')
     ? '<div class="convo-filter-group" role="tablist" aria-label="' + (isZh ? '按主机筛选' : 'Filter by host') + '">' +
         '<button type="button" role="tab" aria-selected="true" class="convo-host-chip is-on" id="host-chip-all"><span>' + allLbl + '</span></button>' +
-        '<button type="button" role="tab" aria-selected="false" class="convo-host-chip has-pending"><span class="convo-host-dot is-done"></span><span class="convo-host-chip-name">101</span></button>' +
+        '<button type="button" role="tab" aria-selected="false" class="convo-host-chip has-pending"><span class="convo-host-dot is-done"></span><span class="convo-host-chip-name">host-a</span></button>' +
         '<button type="button" role="tab" aria-selected="false" class="convo-host-chip"><span class="convo-host-chip-name">Home Services</span></button>' +
         '<button type="button" role="tab" aria-selected="false" class="convo-host-chip has-pending" id="host-chip-long" title="staging-worker-very-long-hostname-02"><span class="convo-host-dot is-blocked"></span><span class="convo-host-chip-name">staging-worker-very-long-hostname-02</span></button>' +
       '</div>'

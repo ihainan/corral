@@ -174,8 +174,8 @@ function createMockServerState() {
     const list = [
       {
         id: 1,
-        name: '101',
-        address: '10.0.0.101',
+        name: 'host-a',
+        address: '10.0.0.10',
         port: 22,
         username: 'dev',
         auth: 'key',
@@ -234,7 +234,7 @@ function createMockServerState() {
       {
         id: 'sess-a1',
         host_id: 1,
-        host_name: '101',
+        host_name: 'host-a',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'main',
@@ -243,7 +243,7 @@ function createMockServerState() {
         viewers: 1,
         cols: 120,
         rows: 40,
-        title: '101',
+        title: 'host-a',
         meta: {
           t: 'herdr',
           session: 'main',
@@ -274,7 +274,7 @@ function createMockServerState() {
       {
         id: 'sess-a2',
         host_id: 1,
-        host_name: '101',
+        host_name: 'host-a',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'work',
@@ -283,7 +283,7 @@ function createMockServerState() {
         viewers: 1,
         cols: 120,
         rows: 40,
-        title: '101',
+        title: 'host-a',
         meta: {
           t: 'herdr',
           session: 'work',
@@ -356,7 +356,7 @@ function createMockServerState() {
       list.push({
         id: 'sess-lost',
         host_id: 1,
-        host_name: '101',
+        host_name: 'host-a',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'lost-mux',
@@ -365,7 +365,7 @@ function createMockServerState() {
         viewers: 1,
         cols: 120,
         rows: 40,
-        title: '101',
+        title: 'host-a',
         meta: {
           t: 'herdr',
           session: 'lost-mux',
@@ -420,7 +420,7 @@ function createMockServerState() {
       list.unshift({
         id: 'sess-a0',
         host_id: 1,
-        host_name: '101',
+        host_name: 'host-a',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'helper0',
@@ -429,7 +429,7 @@ function createMockServerState() {
         viewers: 1,
         cols: 120,
         rows: 40,
-        title: '101',
+        title: 'host-a',
         meta: {
           t: 'herdr',
           session: 'helper0',
@@ -2066,7 +2066,7 @@ try {
     submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
   })`)
   assert.ok(r3PlainState.errText.includes('plain-only'), `R3-1b: error must mention plain-only host (${JSON.stringify(r3PlainState)})`)
-  assert.equal(r3PlainState.sessionBtn.includes('101'), false, `R3-1b: must NOT auto-select Host 1 (${JSON.stringify(r3PlainState)})`)
+  assert.equal(r3PlainState.sessionBtn.includes('host-a'), false, `R3-1b: must NOT auto-select Host 1 (${JSON.stringify(r3PlainState)})`)
   assert.equal(r3PlainState.submitDisabled, true, 'R3-1b: Start must be disabled when terminal host cannot create mux')
   // Pressing Enter on card & Ctrl+Enter must send zero requests
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
