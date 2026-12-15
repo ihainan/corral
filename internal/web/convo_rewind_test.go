@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -428,13 +429,19 @@ func TestClaudeRewindDuplicateText(t *testing.T) {
 		{Seq: 2, ID: "a1", Role: convo.RoleAssistant, Parts: []convo.Part{{Kind: convo.KindText, Text: "ok 1"}}},
 		{Seq: 3, ID: "u2", Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: "continue"}}},
 	}
-	plan, perr := buildClaudeRewindPlan(entries, "u1", "")
+	// Only the tail of the log is loaded and the neighbours are alike: nothing
+	// tells the messages apart.
+	entries = append(entries,
+		convo.Entry{Seq: 4, ID: "u3", Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: "continue"}}},
+		convo.Entry{Seq: 5, ID: "u4", Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: "continue"}}})
+	plan, perr := buildClaudeRewindPlan(entries, "u2", "")
 	if perr != nil {
 		t.Fatalf("buildClaudeRewindPlan error: %v", perr)
 	}
 	if !plan.Ambiguous {
 		t.Fatal("expected Ambiguous=true for duplicate user message first line")
 	}
+	plan.PartialLog, plan.HasTargetIndex = true, false
 	fp := &fakeClaudeRewindPane{curScreen: ccNormalScreen("❯ continue", "")}
 	_, err := claudeRewind(context.Background(), fp, plan)
 	if err == nil || err.code != "ambiguous_message" {
@@ -462,6 +469,67 @@ func TestClaudeRewindDuplicateText(t *testing.T) {
 	wantKeys := []string{"esc+esc", "esc"}
 	if got := fp2.recordedKeys(); !slices.Equal(got, wantKeys) {
 		t.Fatalf("keys = %v, want %v", got, wantKeys)
+	}
+}
+
+// The same words sent more than once ("continue"): each of them is found by
+// its neighbours, or by its place counted from both ends of the list.
+func TestClaudeRewindAlikeMessagesByPlace(t *testing.T) {
+	for _, texts := range [][]string{
+		{"continue", "fix the tests", "continue"},
+		{"continue", "continue", "continue", "continue"},
+		{"list the fruit", "continue", "continue", "continue", "list the fruit"},
+	} {
+		var entries []convo.Entry
+		for i, s := range texts {
+			entries = append(entries, convo.Entry{ID: fmt.Sprintf("u%d", i), Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: s}}})
+		}
+		for i := range texts {
+			plan, perr := buildClaudeRewindPlan(entries, fmt.Sprintf("u%d", i), "")
+			if perr != nil || (plan.Ambiguous && !plan.tellsAlikeApart()) {
+				t.Fatalf("%q #%d refused: %v", texts, i, perr)
+			}
+			rows := append(slices.Clone(texts), "(current)")
+			for sel := range texts {
+				pk, ok := parseRewindPicker(ccPickerScreen("above", rows, sel))
+				if !ok {
+					t.Fatalf("%q: list not read", texts)
+				}
+				if got, _, _ := verifyPickerTarget(pk, plan, plan.displayTexts()); got != (sel == i) {
+					t.Errorf("%q: want #%d, selected #%d: matched=%v", texts, i, sel, got)
+				}
+			}
+			// One message more in the list than in the log: the place is unknown.
+			longer := append([]string{"continue"}, rows...)
+			for sel := range texts {
+				pk, _ := parseRewindPicker(ccPickerScreen("above", longer, sel+1))
+				if got, _, _ := verifyPickerTarget(pk, plan, plan.displayTexts()); got && plan.Ambiguous {
+					t.Errorf("%q: list longer than the log, yet #%d matched for #%d", texts, sel, i)
+				}
+			}
+		}
+	}
+}
+
+func TestClaudeRewindFoldedRefill(t *testing.T) {
+	long := strings.Repeat("a row of text\n", 39) + "the last row"
+	for _, c := range []struct {
+		name, box, want string
+		ok              bool
+	}{
+		{"whole message", "[Pasted text #8 +39 lines]", long, true},
+		{"words before and after", "look at this: [Pasted text #2 +39 lines] thanks", "look at this: " + long + " thanks", true},
+		{"picture and paste", "[Image #3] [Pasted text #2 +39 lines]", "[Image #1] " + long, true},
+		{"other size", "[Pasted text #8 +38 lines]", long, false},
+		{"something typed after it", "[Pasted text #8 +39 lines] and more", long, false},
+		{"something typed before it", "no [Pasted text #8 +39 lines]", long, false},
+		{"a picture added", "[Image #1] [Pasted text #8 +39 lines]", long, false},
+		{"two pastes", "[Pasted text #8 +20 lines][Pasted text #9 +19 lines]", long, false},
+		{"one-line message", "[Pasted text #8 +3 lines]", "one line", false},
+	} {
+		if got := matchInputRefillAny(c.box, []string{c.want}); got != c.ok {
+			t.Errorf("%s: matched=%v, want %v", c.name, got, c.ok)
+		}
 	}
 }
 

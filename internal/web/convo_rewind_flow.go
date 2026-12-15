@@ -34,6 +34,8 @@ var (
 	rewindCheckingCodeRe = regexp.MustCompile(`(?i)^checking for code changes(?:…|\.\.\.)?$`)
 	rewindPrevSessionRe  = regexp.MustCompile(`(?i)\s+\(previous session\)$`)
 	rewindImageTokenRe   = regexp.MustCompile(`\[Image #\d+\]`)
+	// (A long paste folded by Claude Code, spaces squeezed out.)
+	rewindFoldRe         = regexp.MustCompile(`\[Pastedtext#\d+\+(\d+)lines\]`)
 	rewindCodeRestoredRe = regexp.MustCompile(`^The code will be restored(?: [+-][0-9]+(?:,[0-9]+)*)* in `)
 	rewindSafeShellPath  = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./~-]+$`)
 )
@@ -974,9 +976,58 @@ func matchInputRefill(boxText, targetText string) bool {
 	return len(wantParas) > 0 && slices.Equal(gotParas, wantParas)
 }
 
+// matchInputRefillFolded is matchInputRefill for a long message, which Claude
+// Code puts back folded ("[Pasted text #8 +39 lines]"): what is written around
+// the one fold must be the target's beginning and end, and the part between
+// must have exactly as many newlines as the fold says. (The box was empty
+// before the rewind, so a fold of that size is the message just put back.)
+func matchInputRefillFolded(boxText, targetText string) bool {
+	if countImageTokens(boxText) != countImageTokens(targetText) {
+		return false
+	}
+	box := squeeze(normalizeImageTokens(boxText))
+	m := rewindFoldRe.FindStringSubmatchIndex(box)
+	if m == nil || rewindFoldRe.MatchString(box[m[1]:]) {
+		return false
+	}
+	want := strings.ReplaceAll(normalizeImageTokens(targetText), "\r\n", "\n")
+	rest, ok := cutSqueezed(want, box[:m[0]], false)
+	if !ok {
+		return false
+	}
+	if rest, ok = cutSqueezed(rest, box[m[1]:], true); !ok {
+		return false
+	}
+	n, err := strconv.Atoi(box[m[2]:m[3]])
+	return err == nil && n > 0 && strings.Count(strings.Trim(rest, "\n"), "\n") == n
+}
+
+// cutSqueezed takes part (its white space squeezed out) off the beginning or
+// the end of s, whose white space does not count.
+func cutSqueezed(s, part string, atEnd bool) (string, bool) {
+	left, rs := []rune(part), []rune(s)
+	for len(left) > 0 {
+		if len(rs) == 0 {
+			return "", false
+		}
+		i, k := 0, 0
+		if atEnd {
+			i, k = len(rs)-1, len(left)-1
+		}
+		if squeeze(string(rs[i])) != "" {
+			if rs[i] != left[k] {
+				return "", false
+			}
+			left = slices.Delete(left, k, k+1)
+		}
+		rs = slices.Delete(rs, i, i+1)
+	}
+	return string(rs), true
+}
+
 func matchInputRefillAny(boxText string, candidates []string) bool {
 	for _, c := range candidates {
-		if matchInputRefill(boxText, c) {
+		if matchInputRefill(boxText, c) || matchInputRefillFolded(boxText, c) {
 			return true
 		}
 	}
@@ -1035,6 +1086,13 @@ func (p claudeRewindPlan) displayTexts() []string {
 		return []string{p.TargetText}
 	}
 	return nil
+}
+
+// tellsAlikeApart reports whether messages that begin alike can be told apart
+// at all: by their neighbours, or — the whole log being loaded — by the place
+// in the list, counted from both its ends (checked by pickerDisambiguated).
+func (p claudeRewindPlan) tellsAlikeApart() bool {
+	return p.CanDisambiguate || (p.Ambiguous && p.HasTargetIndex && !p.PartialLog)
 }
 
 func (p claudeRewindPlan) otherMatchesPicker(selected string) bool {
@@ -1292,10 +1350,12 @@ func buildClaudeRewindPlanWithMsg(entries []convo.Entry, targetID string, fullMs
 	if targetIdx+1 < len(users) {
 		nextDisp = users[targetIdx+1].disp
 	}
+	// (The first and the last message have no neighbour on one side: an alike
+	// one that has a neighbour there is told apart by that.)
 	ambiguous := false
 	targetPrevFirst := rewindNormSpace(firstNonEmptyLine(prevDisp))
 	targetNextFirst := rewindNormSpace(firstNonEmptyLine(nextDisp))
-	canDisambiguate := targetPrevFirst != "" && targetNextFirst != ""
+	canDisambiguate := true
 	otherDisplays := make([]string, 0, max(0, len(users)-1))
 	for i, u := range users {
 		if i == targetIdx {
@@ -1505,9 +1565,16 @@ func pickerDisambiguated(p rewindPicker, plan claudeRewindPlan, displayTexts []s
 				tripleMatches++
 			}
 		}
-		return tripleMatches == 1
+		if tripleMatches == 1 {
+			return true
+		}
+	} else if plan.CanDisambiguate || !plan.Ambiguous {
+		return true
 	}
-	return true
+	// Alike with the same neighbours ("continue" three times over): only the
+	// place tells, and only when it is known from both ends of the list, which
+	// then is as long as the log says.
+	return useGlobalIndex && plan.Steps > 0 && steps == plan.Steps
 }
 
 type pickerAnchor struct {
@@ -1641,7 +1708,7 @@ func closeRewindPanel(ctx context.Context, pane claudeRewindPane, recheck bool) 
 }
 
 func claudeRewind(ctx context.Context, pane claudeRewindPane, plan claudeRewindPlan) (claudeRewindResult, *rewindError) {
-	if plan.Ambiguous && !plan.CanDisambiguate {
+	if plan.Ambiguous && !plan.tellsAlikeApart() {
 		return claudeRewindResult{}, rwErr(http.StatusConflict, "ambiguous_message", "multiple messages share the same first line")
 	}
 	displayTexts := plan.displayTexts()
@@ -1728,7 +1795,7 @@ func claudeRewind(ctx context.Context, pane claudeRewindPane, plan claudeRewindP
 		}
 		return cleanup(rwErr(http.StatusConflict, "picker_not_opened", "rewind picker did not open"))
 	}
-	if pk.matchCount(displayTexts...) > 1 && !plan.CanDisambiguate {
+	if pk.matchCount(displayTexts...) > 1 && !plan.tellsAlikeApart() {
 		return cleanup(rwErr(http.StatusConflict, "ambiguous_message", "multiple messages share the same first line"))
 	}
 	for range plan.Steps {
