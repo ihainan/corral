@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, applySessionStatePush, forgetSessions, setExitedAgentsEnabled, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
 import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
@@ -13,7 +13,7 @@ import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './b
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { isServerRoute, match, navigate, safeNextPath, useHash, usePath } from './router'
+import { isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -38,7 +38,7 @@ import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
 import { modalShown } from './shown'
 import { onMac, takenFromTerminal } from './terminal/pageKeys'
-import { decideNewAgentKey } from './terminal/newAgentPolicy'
+import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
 import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
 
 interface Session {
@@ -390,6 +390,10 @@ function NewAgentShortcutHost() {
   const toast = useToast()
 
   useEffect(() => {
+    if (path !== '/agents') clearNewAgentAsk()
+  }, [path])
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const decision = decideNewAgentKey(e, {
         modalOpen: modalShown(),
@@ -405,15 +409,25 @@ function NewAgentShortcutHost() {
       if (decision.notifyTakenFromTerminal) {
         takenFromTerminal(e, decision.shortcutLabel, (m) => toast(m), (key) => t('keys.taken', { key }))
       }
-      askNewAgent()
-      if (pathRef.current !== '/agents') navigate('/agents')
+      const curPath = pathRef.current
+      if (curPath === '/agents') {
+        askNewAgent()
+        return
+      }
+      const termMatch = match('/t/:id', curPath)
+      const termAsk = termMatch ? buildTerminalNewAgentAsk(knownSession(termMatch.id)) : undefined
+      navigate('/agents', false, null, false, () => askNewAgent(termAsk))
     }
     const offAuth = onAuthChange(() => {
       clearNewAgentAsk()
     })
+    const offNav = onNavigate(() => {
+      if (location.pathname !== '/agents') clearNewAgentAsk()
+    })
     window.addEventListener('keydown', onKey, true)
     return () => {
       offAuth()
+      offNav()
       window.removeEventListener('keydown', onKey, true)
     }
   }, [toast])

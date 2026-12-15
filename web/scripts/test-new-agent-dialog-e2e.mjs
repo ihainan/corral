@@ -1,25 +1,33 @@
 // Real headless Chromium E2E test for the unified NewAgentDialog:
 // 1. Entry points (+, command palette, Alt+N, cross-page Alt+N, host-targeted palette)
 //    all open the same .new-agent-dialog; .quick-new never exists.
-// 2. Smart defaults match the currently viewed conversation (session + dir);
-//    host-targeted open never leaks another host's directory;
-//    opening and pressing Enter launches with the expected session, dir, and agent,
-//    and rapid double-Enter sends only 1 POST /api/sessions/:id/agents request.
-// 3. Keyboard rules: initial focus on checked agent card (no soft keyboard on touch),
+// 2. Smart defaults match the currently viewed conversation (session + dir) only when
+//    that session is still available (lost/closed sessions never leak dir into another
+//    session); with no conversation in view, last-used folder on the host beats running
+//    agent folders; terminal page (/t/:id) Alt+N and palette plain "New agent" target
+//    that terminal's host & session without leaking the agents page's last conversation.
+// 3. Leave-guard safety: Alt+N / palette from real /settings/account with unsaved edits
+//    drops the ask when staying, and opens the dialog only when leave is confirmed.
+// 4. Deterministic gated double-Enter dedup, model-field zero-height-jump while loading,
+//    and pending-preflight start wait (stops on preflight error, starts on ok, Escape/Cancel
+//    or editing a field cancels pending start, 2.5s timeout starts anyway).
+// 5. Keyboard rules: initial focus on checked agent card (no soft keyboard on touch),
 //    digits 1-5 select only in card group without launching, canonical card order,
-//    Enter on Session/Model opens dropdown without launching, Enter in Folder submits
-//    form when valid, Enter in Textarea inserts newline, Ctrl+Enter submits from anywhere,
-//    IME composition Enter never submits, preflight failure disables submit & blocks Enter
-//    and displays the reason under the corresponding field.
-// 4. Folder controls: home path displays as ~/..., unfocused long path keeps tail visible
-//    without overlapping inline buttons, recent-folders <Menu> selects a dir (and hides
-//    arrow when empty), Browse opens RemoteDirPickerDialog and returns focus on close,
-//    Choose a worktree opens WorktreePickerDialog and returns focus on close.
-// 5. Loading launch-info / models causes zero height jump on the Model field.
-// 6. Geometry matrix: 390 / 820 / 1440 x zh-CN / en x light / dark x 5 / 4 / 3 agents:
+//    Enter on Session/Model opens dropdown without launching, Ctrl+Enter inside open
+//    Session ListboxSelect / Model Menu / Recent Folders Menu NEVER submits,
+//    Ctrl+Enter on Resume tab NEVER submits, Enter in Folder submits when valid,
+//    Enter in Textarea inserts newline, Ctrl+Enter submits on New tab, IME composition
+//    Enter never submits, all-missing preflight moves focus to Re-check (never BODY).
+// 6. Folder controls: unfocused display shortens home to ~/... with white-space: pre
+//    preserving space runs, focusing/editing keeps the real absolute path (never rewrites
+//    to ~/ on send), ~/x and /home/<user>/x stay distinct in Recent folders <Menu>,
+//    Browse opens RemoteDirPickerDialog and returns focus, Choose a worktree opens
+//    WorktreePickerDialog and returns focus.
+// 7. Geometry matrix: 390 / 820 / 1440 x zh-CN / en x light / dark x 5 / 4 / 3 agents:
 //    equal card heights, 3+2 / 2x2 / 1-row phone grid, every text scrollWidth <= clientWidth
-//    (excluding dir box, separately checked for tail visibility & non-overlap), zero horizontal
-//    overflow, touch hit targets >= 44px on coarse pointer viewports.
+//    (excluding dir box, separately checked via Range.getClientRects that trailing '/terminal'
+//    is visible inside the box and left of .new-agent-dir-recent and .new-agent-dir-browse),
+//    zero horizontal overflow, touch hit targets >= 44px on coarse pointer viewports.
 // Optional: pass `--shots-dir=<dir>` to capture screenshots into `.brief/shots`.
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -98,6 +106,7 @@ function readBody(req) {
 const LONG_DIR_PATH = '/home/ihainan/shared/projects/corral-monorepo-workspace/packages/web/src/components/terminal'
 const CUR_CONVO_DIR = '/home/ihainan/shared/projects/corral-work'
 const BETA_DIR = '/srv/beta-service'
+const LOST_SESS_DIR = '/srv/lost-session-dir'
 
 function createMockServerState() {
   const nowMs = Date.now()
@@ -106,13 +115,39 @@ function createMockServerState() {
   let lang = 'zh-CN'
   let theme = 'light'
   let agentCount = 5 // 5 | 4 | 3
-  let preflightMode = 'ok' // 'ok' | 'missing_dir' | 'missing_agent' | 'no_mux'
-  let launchInfoDelayMs = 0
-  let modelsDelayMs = 0
-  let startDelayMs = 0
+  let preflightMode = 'ok' // 'ok' | 'missing_dir' | 'missing_agent' | 'all_missing' | 'no_mux'
+  let lostSessMode = 'none' // 'none' | 'active' | 'lost'
   let host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH]
   let seq = 1
   const requests = []
+
+  // Deterministic server-side hold/release gates (no timing races!)
+  const gates = {
+    launchInfo: { held: false, arrivals: 0, waiters: [] },
+    models: { held: false, arrivals: 0, waiters: [] },
+    startAgent: { held: false, arrivals: 0, waiters: [] },
+  }
+  const passGate = (name, run) => {
+    const g = gates[name]
+    g.arrivals++
+    if (!g.held) {
+      run()
+      return
+    }
+    g.waiters.push(run)
+  }
+  const releaseGate = (name, keepHeld = false) => {
+    const g = gates[name]
+    g.held = keepHeld
+    const list = g.waiters.splice(0, g.waiters.length)
+    for (const fn of list) fn()
+  }
+  const resetAllGates = () => {
+    for (const k of Object.keys(gates)) {
+      releaseGate(k, false)
+      gates[k].arrivals = 0
+    }
+  }
 
   const agentsMapForCount = (count) => {
     if (count === 3) {
@@ -164,137 +199,184 @@ function createMockServerState() {
     ]
   }
 
-  const makeSessions = () => [
-    {
-      id: 'sess-a1',
-      host_id: 1,
-      host_name: '101',
-      state: 'running',
-      persistence: 'herdr',
-      mux_session: 'main',
-      display_name: 'Main',
-      created_at: nowSec - 1800,
-      viewers: 1,
-      cols: 120,
-      rows: 40,
-      title: '101',
-      meta: {
-        t: 'herdr',
-        session: 'main',
-        version: '0.9.5',
-        waiting: 0,
-        workspaces: [
-          {
-            id: 'ws-a1',
-            label: 'corral-api',
-            number: 1,
-            status: 'active',
-            focused: true,
-            agents: [
-              {
-                pane_id: 'w1:p1',
-                agent: 'claude',
-                status: 'idle',
-                title: 'API Cleanup',
-                since: nowMs - 60_000,
-                cwd: host1RecentDirs[1] ?? '/home/ihainan/shared/projects/corral-api',
-                session: 'c-a1',
-              },
-            ],
-          },
-        ],
+  const makeSessions = () => {
+    const list = [
+      {
+        id: 'sess-a1',
+        host_id: 1,
+        host_name: '101',
+        state: 'running',
+        persistence: 'herdr',
+        mux_session: 'main',
+        display_name: 'Main',
+        created_at: nowSec - 1800,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: '101',
+        meta: {
+          t: 'herdr',
+          session: 'main',
+          version: '0.9.5',
+          waiting: 0,
+          workspaces: [
+            {
+              id: 'ws-a1',
+              label: 'corral-api',
+              number: 1,
+              status: 'active',
+              focused: true,
+              agents: [
+                {
+                  pane_id: 'w1:p1',
+                  agent: 'claude',
+                  status: 'idle',
+                  title: 'API Cleanup',
+                  since: nowMs - 60_000,
+                  cwd: host1RecentDirs[1] ?? '/home/ihainan/shared/projects/corral-api',
+                  session: 'c-a1',
+                },
+              ],
+            },
+          ],
+        },
       },
-    },
-    {
-      id: 'sess-a2',
-      host_id: 1,
-      host_name: '101',
-      state: 'running',
-      persistence: 'herdr',
-      mux_session: 'work',
-      display_name: 'Work',
-      created_at: nowSec - 900,
-      viewers: 1,
-      cols: 120,
-      rows: 40,
-      title: '101',
-      meta: {
-        t: 'herdr',
-        session: 'work',
-        version: '0.9.5',
-        waiting: 0,
-        workspaces: [
-          {
-            id: 'ws-a2',
-            label: 'corral-work',
-            number: 1,
-            status: 'active',
-            focused: true,
-            agents: [
-              {
-                pane_id: 'w2:p1',
-                agent: 'claude',
-                status: 'idle',
-                title: 'Dialog Redesign',
-                since: nowMs - 20_000,
-                cwd: host1RecentDirs[0] ?? CUR_CONVO_DIR,
-                session: 'c-a2',
-              },
-            ],
-          },
-        ],
+      {
+        id: 'sess-a2',
+        host_id: 1,
+        host_name: '101',
+        state: 'running',
+        persistence: 'herdr',
+        mux_session: 'work',
+        display_name: 'Work',
+        created_at: nowSec - 900,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: '101',
+        meta: {
+          t: 'herdr',
+          session: 'work',
+          version: '0.9.5',
+          waiting: 0,
+          workspaces: [
+            {
+              id: 'ws-a2',
+              label: 'corral-work',
+              number: 1,
+              status: 'active',
+              focused: true,
+              agents: [
+                {
+                  pane_id: 'w2:p1',
+                  agent: 'claude',
+                  status: 'idle',
+                  title: 'Dialog Redesign',
+                  since: nowMs - 20_000,
+                  cwd: host1RecentDirs[0] ?? CUR_CONVO_DIR,
+                  session: 'c-a2',
+                },
+              ],
+            },
+          ],
+        },
       },
-    },
-    {
-      id: 'sess-b',
-      host_id: 2,
-      host_name: 'beta-host',
-      state: 'running',
-      persistence: 'herdr',
-      mux_session: 'beta',
-      display_name: 'Beta',
-      created_at: nowSec - 600,
-      viewers: 1,
-      cols: 120,
-      rows: 40,
-      title: 'beta-host',
-      meta: {
-        t: 'herdr',
-        session: 'beta',
-        version: '0.9.5',
-        waiting: 0,
-        workspaces: [
-          {
-            id: 'ws-b1',
-            label: 'beta-service',
-            number: 1,
-            status: 'active',
-            focused: true,
-            agents: [
-              {
-                pane_id: 'w3:p1',
-                agent: 'codex',
-                status: 'idle',
-                title: 'Beta Worker',
-                since: nowMs - 40_000,
-                cwd: BETA_DIR,
-                session: 'c-b1',
-              },
-            ],
-          },
-        ],
+      {
+        id: 'sess-b',
+        host_id: 2,
+        host_name: 'beta-host',
+        state: 'running',
+        persistence: 'herdr',
+        mux_session: 'beta',
+        display_name: 'Beta',
+        created_at: nowSec - 600,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: 'beta-host',
+        meta: {
+          t: 'herdr',
+          session: 'beta',
+          version: '0.9.5',
+          waiting: 0,
+          workspaces: [
+            {
+              id: 'ws-b1',
+              label: 'beta-service',
+              number: 1,
+              status: 'active',
+              focused: true,
+              agents: [
+                {
+                  pane_id: 'w3:p1',
+                  agent: 'codex',
+                  status: 'idle',
+                  title: 'Beta Worker',
+                  since: nowMs - 40_000,
+                  cwd: BETA_DIR,
+                  session: 'c-b1',
+                },
+              ],
+            },
+          ],
+        },
       },
-    },
-  ]
+    ]
+    if (lostSessMode === 'active' || lostSessMode === 'lost') {
+      list.push({
+        id: 'sess-lost',
+        host_id: 1,
+        host_name: '101',
+        state: 'running',
+        persistence: 'herdr',
+        mux_session: 'lost-mux',
+        display_name: 'Lost',
+        created_at: nowSec - 300,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: '101',
+        meta: {
+          t: 'herdr',
+          session: 'lost-mux',
+          version: '0.9.5',
+          lost: lostSessMode === 'lost',
+          waiting: 0,
+          workspaces: [
+            {
+              id: 'ws-lost',
+              label: 'lost-proj',
+              number: 1,
+              status: 'active',
+              focused: true,
+              agents: [
+                {
+                  pane_id: 'w9:p1',
+                  agent: 'claude',
+                  status: 'idle',
+                  title: 'Lost Session Convo',
+                  since: nowMs - 10_000,
+                  cwd: LOST_SESS_DIR,
+                  session: 'c-lost',
+                },
+              ],
+            },
+          ],
+        },
+      })
+    }
+    return list
+  }
 
   const makeConversation = (sid, pane) => {
     const isB = sid === 'sess-b'
-    const cwd = isB ? BETA_DIR : sid === 'sess-a1' ? '/home/ihainan/shared/projects/corral-api' : CUR_CONVO_DIR
+    const isLost = sid === 'sess-lost'
+    const cwd = isLost ? LOST_SESS_DIR : isB ? BETA_DIR : sid === 'sess-a1' ? '/home/ihainan/shared/projects/corral-api' : CUR_CONVO_DIR
     return {
       available: true,
       bind: { pane: pane || 'w2:p1', pid: 4100, start: 100, session: `c-${sid}`, agent: isB ? 'codex' : 'claude' },
       agent_status: 'idle',
-      title: isB ? 'Beta Worker' : 'Dialog Redesign',
+      title: isLost ? 'Lost Session Convo' : isB ? 'Beta Worker' : 'Dialog Redesign',
       gen: seq,
       rev: seq,
       older: false,
@@ -331,21 +413,40 @@ function createMockServerState() {
         if (body.theme !== undefined) theme = body.theme
         if (body.agentCount !== undefined) agentCount = body.agentCount
         if (body.preflightMode !== undefined) preflightMode = body.preflightMode
-        if (body.launchInfoDelayMs !== undefined) launchInfoDelayMs = body.launchInfoDelayMs
-        if (body.modelsDelayMs !== undefined) modelsDelayMs = body.modelsDelayMs
-        if (body.startDelayMs !== undefined) startDelayMs = body.startDelayMs
+        if (body.lostSessMode !== undefined) lostSessMode = body.lostSessMode
         if (body.host1RecentDirs !== undefined) host1RecentDirs = body.host1RecentDirs
+        if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
         seq++
         sendJson(res, { ok: true, seq })
       })
       return
     }
+    if (p === '/api/_test/gate' && req.method === 'POST') {
+      void readBody(req).then((raw) => {
+        const body = JSON.parse(raw || '{}')
+        const g = gates[body.name]
+        if (!g) return sendJson(res, { error: 'unknown gate' }, 400)
+        if (body.resetArrivals) g.arrivals = 0
+        if (body.hold === true) g.held = true
+        else if (body.hold === false) releaseGate(body.name, false)
+        else if (body.release) releaseGate(body.name, g.held)
+        sendJson(res, { ok: true, held: g.held, arrivals: g.arrivals, pending: g.waiters.length })
+      })
+      return
+    }
+    if (p === '/api/_test/gate' && req.method === 'GET') {
+      const out = {}
+      for (const [k, g] of Object.entries(gates)) {
+        out[k] = { held: g.held, arrivals: g.arrivals, pending: g.waiters.length }
+      }
+      return sendJson(res, out)
+    }
     if (p === '/api/_test/requests' && req.method === 'GET') {
       return sendJson(res, requests)
     }
 
-    const me = { id: 1, username: 'tester', role: 'admin', must_change_password: false }
+    const me = { id: 1, username: 'tester', display_name: 'Tester', role: 'admin', must_change_password: false }
     if (p === '/api/bootstrap') {
       return sendJson(res, {
         version: '0.2.0-test',
@@ -361,6 +462,9 @@ function createMockServerState() {
     if (p === '/api/me') return sendJson(res, me)
     if (p === '/api/me/settings') {
       return sendJson(res, { seq, prefs: { lang, theme, onboardingDismissed: true } })
+    }
+    if (p === '/api/me/webhooks' || p === '/api/me/tokens' || p === '/api/credentials' || p === '/api/shared') {
+      return sendJson(res, [])
     }
     if (p === '/api/hosts') return sendJson(res, makeHosts())
     if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, makeSessions())
@@ -378,7 +482,9 @@ function createMockServerState() {
       if (rest === 'screen') return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
 
       if (rest === 'agent-launch-info') {
-        const respond = () => {
+        const dirParam = url.searchParams.get('dir') || ''
+        requests.push({ kind: 'launch-info', sid, dir: dirParam })
+        passGate('launchInfo', () => {
           const aMap = agentsMapForCount(agentCount)
           const preflight = {
             dir_ok: true,
@@ -408,15 +514,13 @@ function createMockServerState() {
             },
             preflight,
           })
-        }
-        if (launchInfoDelayMs > 0) setTimeout(respond, launchInfoDelayMs)
-        else respond()
+        })
         return
       }
 
       if (rest === 'agent-models') {
         const kind = url.searchParams.get('kind') || 'claude'
-        const respond = () => {
+        passGate('models', () => {
           const catalog = {
             claude: [
               { value: 'sonnet', label: 'Sonnet 4.6', desc: 'Balanced' },
@@ -436,9 +540,7 @@ function createMockServerState() {
             source: 'detected',
             can_refresh: true,
           })
-        }
-        if (modelsDelayMs > 0) setTimeout(respond, modelsDelayMs)
-        else respond()
+        })
         return
       }
 
@@ -504,9 +606,10 @@ function createMockServerState() {
         void readBody(req).then((raw) => {
           const body = JSON.parse(raw || '{}')
           requests.push({ kind: 'start-agent', sid, body })
-          const reply = () => sendJson(res, { pane: `w9:p${requests.length}`, prompt_sent: false })
-          if (startDelayMs > 0) setTimeout(reply, startDelayMs)
-          else reply()
+          const idx = requests.length
+          passGate('startAgent', () => {
+            sendJson(res, { pane: `w9:p${idx}`, prompt_sent: false })
+          })
         })
         return
       }
@@ -514,7 +617,6 @@ function createMockServerState() {
 
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
     if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
-    if (p === '/api/shared' || p === '/api/me/tokens' || p === '/api/credentials') return sendJson(res, [])
     return sendJson(res, {})
   }
 
@@ -538,6 +640,19 @@ mkdirSync(cacheBase, { recursive: true })
 const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 if (shotsDirArg) mkdirSync(shotsDirArg, { recursive: true })
 
+// Cache static bundle files in memory and raise Node's default 5s keepAliveTimeout
+// so Chrome's pooled HTTP/1.1 sockets never race a keep-alive FIN mid-navigation
+// (which previously caused occasional blank-body module load timeouts).
+const staticCache = new Map()
+const readStaticCached = (filePath) => {
+  let buf = staticCache.get(filePath)
+  if (!buf) {
+    buf = readFileSync(filePath)
+    staticCache.set(filePath, buf)
+  }
+  return buf
+}
+
 const { handler: apiHandler } = createMockServerState()
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -545,9 +660,15 @@ const server = http.createServer((req, res) => {
   let filePath = join(serveDir, url.pathname === '/' ? 'index.html' : url.pathname)
   if (!existsSync(filePath) || extname(filePath) === '') filePath = join(serveDir, 'index.html')
   const ext = extname(filePath)
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' })
-  res.end(readFileSync(filePath))
+  const isHashedAsset = url.pathname.startsWith('/assets/')
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-store',
+  })
+  res.end(readStaticCached(filePath))
 })
+server.keepAliveTimeout = 120_000
+server.headersTimeout = 125_000
 await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const baseUrl = `http://127.0.0.1:${server.address().port}`
 
@@ -702,6 +823,21 @@ try {
     assert.equal(res.ok, true)
   }
 
+  const setGate = async (payload) => {
+    const res = await fetch(`${baseUrl}/api/_test/gate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(res.ok, true)
+    return res.json()
+  }
+
+  const getGates = async () => {
+    const res = await fetch(`${baseUrl}/api/_test/gate`)
+    return res.json()
+  }
+
   const getRequests = async () => {
     const res = await fetch(`${baseUrl}/api/_test/requests`)
     return res.json()
@@ -755,22 +891,22 @@ try {
     mobile = false,
     agentCount = 5,
     preflightMode = 'ok',
-    launchInfoDelayMs = 0,
-    modelsDelayMs = 0,
-    startDelayMs = 0,
+    lostSessMode = 'none',
     host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
     route = '/agents?s=sess-a2&pane=w2%3Ap1',
     seedStorage = null,
+    resetGates = true,
   } = {}) => {
+    pageTrouble.length = 0
+    openRequests.clear()
     await setState({
       lang,
       theme,
       agentCount,
       preflightMode,
-      launchInfoDelayMs,
-      modelsDelayMs,
-      startDelayMs,
+      lostSessMode,
       host1RecentDirs,
+      resetGates,
       clearRequests: true,
     })
     await setViewport(width, height, mobile, theme)
@@ -783,9 +919,10 @@ try {
       } catch {}
     })()`)
     const sep = route.includes('?') ? '&' : '?'
-    await cdp('Page.navigate', { url: `${baseUrl}${route}${sep}_r=${++navSeq}` })
+    const nav = await cdp('Page.navigate', { url: `${baseUrl}${route}${sep}_r=${++navSeq}` })
+    if (nav?.errorText) throw new Error(`Page.navigate failed for ${route}: ${nav.errorText}`)
     await waitFor(
-      `!window.__outgoing && Boolean(document.querySelector('.convo-side, .agents-list, .composer, .term-bar, .hosts-page'))`,
+      `!window.__outgoing && Boolean(document.querySelector('.convo-side, .agents-list, .composer, .term-bar, .hosts-page, main, .term-root'))`,
       `route ${route} loaded (${width}x${height} ${lang} ${theme})`,
     )
     if (route.startsWith('/agents')) {
@@ -795,10 +932,10 @@ try {
           `agents list + button ready (${width}x${height})`,
         )
       }
-      if (route.includes('s=sess-a2')) {
+      if (route.includes('s=sess-a2') || route.includes('s=sess-lost')) {
         await waitFor(
           `Boolean(document.querySelector('.composer') || document.querySelector('.term-bar'))`,
-          `active conversation sess-a2 loaded`,
+          `active conversation loaded`,
         )
       }
     }
@@ -812,8 +949,8 @@ try {
 
   const waitForDialogOpen = async (ctx) => {
     await waitFor(
-      `Boolean(document.querySelector('.new-agent-dialog')) && Boolean(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]'))`,
-      `${ctx}: NewAgentDialog open with checked radio`,
+      `(() => { const d = document.querySelector('.new-agent-dialog'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
+      `${ctx}: NewAgentDialog open with checked radio focused`,
     )
     await assertNoQuickNew(ctx)
   }
@@ -907,7 +1044,7 @@ try {
   assert.equal(pathAfterAltN, '/agents', 'Alt+N outside /agents must navigate to /agents')
 
   // =========================================================================
-  // 2. Smart defaults + Open -> Enter launches once (rapid double-Enter dedup)
+  // 2. Smart defaults + Gated Open -> double-Enter dedup (no timing races!)
   // =========================================================================
   await openAgentsPage({
     lang: 'en',
@@ -915,11 +1052,11 @@ try {
     width: 1440,
     height: 900,
     mobile: false,
-    startDelayMs: 180,
     seedStorage: {
       'corral.u.1.newAgentKindByHost': JSON.stringify({ '1': 'codex' }),
     },
   })
+  await setGate({ name: 'startAgent', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('open -> Enter launch')
   await waitFor(
@@ -928,7 +1065,8 @@ try {
   )
   const preLaunch = await evalJson(`({
     sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
-    dirVal: document.getElementById('new-agent-dir-input')?.value || '',
+    dirInputVal: document.getElementById('new-agent-dir-input')?.value || '',
+    dirDisplayText: document.querySelector('.new-agent-dir-display-text')?.textContent || '',
     dirTitle: document.getElementById('new-agent-dir-input')?.title || '',
     activeRole: document.activeElement?.getAttribute('role'),
     activeLabel: document.activeElement?.textContent?.trim(),
@@ -940,17 +1078,25 @@ try {
     })(),
   })`)
   assert.ok(preLaunch.sessionText.includes('Work'), `default session must match current conversation sess-a2 (${JSON.stringify(preLaunch)})`)
-  assert.equal(preLaunch.dirVal, '~/shared/projects/corral-work', `home path must display as ~/... (${JSON.stringify(preLaunch)})`)
+  assert.equal(preLaunch.dirInputVal, CUR_CONVO_DIR, `real input must keep full absolute path (${JSON.stringify(preLaunch)})`)
+  assert.equal(preLaunch.dirDisplayText, '~/shared/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirTitle, CUR_CONVO_DIR, 'dir title must contain full path')
   assert.equal(preLaunch.activeRole, 'radio', `initial focus must be on selected agent radio card (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.activeLabel, 'Codex', `last-used agent on host 1 (Codex) must be focused (${JSON.stringify(preLaunch)})`)
   assert.deepEqual(preLaunch.cardOrder, ['Claude Code', 'Codex', 'Devin', 'OpenCode', 'Antigravity'], 'canonical agent order must match spec')
   assert.equal(preLaunch.startKbdVisible, true, 'desktop fine pointer Start button must show ↵ indicator')
 
-  // Rapid double-Enter: backend must receive strictly 1 launch request with exact session, dir, and agent
+  // Press Enter while startAgent gate is HELD, wait until request reaches server, then press Enter again!
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitForFn(async () => (await getGates()).startAgent.arrivals === 1, 'first Enter reached gated start-agent endpoint')
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'Start button shows busy while start-agent is in flight',
+  )
+  // Second Enter while in flight MUST NOT send a second request
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'dialog closed after Enter launch')
+  await setGate({ name: 'startAgent', hold: false })
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'dialog closed after gated Enter launch')
   const startReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(startReqs.length, 1, `rapid double-Enter must send strictly 1 launch request, got ${startReqs.length}`)
   assert.equal(startReqs[0].sid, 'sess-a2')
@@ -958,23 +1104,95 @@ try {
   assert.equal(startReqs[0].body.kind, 'codex')
 
   // =========================================================================
-  // 3. Keyboard rules: digits 1-5, Folder Enter, Session/Model Enter, Textarea
-  //    Enter vs Ctrl+Enter, IME composing Enter, Preflight error Enter
+  // 3. Round 2 Item 1: lost/closed session in view must NOT leak its folder
   // =========================================================================
-  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false })
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    lostSessMode: 'active',
+    route: '/agents?s=sess-lost&pane=w9%3Ap1',
+  })
+  // Now mark sess-lost as lost on the server and wait for the app's session poll to see it
+  await setState({ lostSessMode: 'lost', clearRequests: true })
+  await waitForFn(async () => {
+    await evalJson(`window.dispatchEvent(new Event('focus'))`)
+    const opened = await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)
+    if (!opened) {
+      await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+      await waitForDialogOpen('Item 1 poll')
+    }
+    const sessTxt = await evalJson(`document.getElementById('new-agent-session-select')?.textContent || ''`)
+    if (sessTxt.includes('Main') || sessTxt.includes('Work')) {
+      return true
+    }
+    await closeDialogViaEsc('Item 1 retry before lost poll landed')
+    return false
+  }, 'sess-lost marked lost and NewAgentDialog chose another ready session (Main/Work)')
+  const lostDirVal = await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`)
+  assert.notEqual(lostDirVal, LOST_SESS_DIR, `closed/lost session dir (${LOST_SESS_DIR}) must NOT be prefilled into another session`)
+  await closeDialogViaEsc('Item 1 lost session')
+
+  // =========================================================================
+  // 4. Round 2 Item 9: With no conversation in view, last-used folder on host
+  //    goes before the first running agent's folder
+  // =========================================================================
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    route: '/agents',
+    seedStorage: {
+      'corral.u.1.newAgentDirsByHost': JSON.stringify({ '1': ['/srv/host1-last-used'] }),
+      'corral.u.1.newAgentLastSession': 'sess-a2',
+    },
+  })
+  // Close any auto-opened conversation tab so genuinely NO conversation is in view
+  await waitFor(`Boolean(document.querySelector('.term-tab-x') || !document.querySelector('.composer'))`, 'agents tabs ready')
+  await evalJson(`(() => {
+    for (const btn of [...document.querySelectorAll('.term-tab-x')]) btn.click();
+  })()`)
+  await waitFor(`!document.querySelector('.composer')`, 'no conversation in view')
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 9 no convo default dir')
+  const noConvoDir = await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`)
+  assert.equal(noConvoDir, '/srv/host1-last-used', `with no convo in view, host last-used dir must beat running agent dir (${noConvoDir})`)
+  await closeDialogViaEsc('Item 9 no convo default dir')
+
+  // =========================================================================
+  // 5. Keyboard rules + Round 2 Items 2 & 3 (Ctrl+Enter inside popups & Resume tab)
+  // =========================================================================
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    seedStorage: {
+      'corral.u.1.newAgentDirsByHost': JSON.stringify({
+        '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', '~/shared/projects/corral-api'],
+      }),
+    },
+  })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('keyboard rules')
-  await waitFor(`!document.querySelector('button[type="submit"]').disabled`, 'submit enabled after preflight')
+  await waitFor(
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet') && !document.querySelector('button[type="submit"]').disabled`,
+    'preflight & models settled for keyboard rules',
+  )
 
-  // 3a. Digits 1-5 in card group select corresponding card only (no launch!)
-  const expectedByDigit = [
+  // 5a. Digits 1-5 in card group select corresponding card only (no launch!)
+  for (const [d, name] of [
     ['2', 'Codex'],
     ['3', 'Devin'],
     ['4', 'OpenCode'],
     ['5', 'Antigravity'],
     ['1', 'Claude Code'],
-  ]
-  for (const [d, name] of expectedByDigit) {
+  ]) {
     await dispatchKey({ key: d, code: `Digit${d}`, keyCode: 48 + Number(d), text: d })
     await waitFor(
       `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim() === ${JSON.stringify(name)}`,
@@ -983,43 +1201,113 @@ try {
   }
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'digit keys 1-5 must never launch')
 
-  // 3b. Session trigger Enter opens listbox without launching
+  // 5b. Item 2: Session ListboxSelect open -> Enter & Ctrl+Enter act in listbox only, NEVER submit!
   await evalJson(`document.getElementById('new-agent-session-select').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-session-select'`, 'session select focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`Boolean(document.querySelector('.listbox-select-pop'))`, 'Enter on Session opens listbox')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter on Session must not launch')
-  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Session listbox closed')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter inside open listbox!
+  await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed listbox')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in open Session listbox must NEVER submit')
 
-  // 3c. Model trigger Enter opens menu without launching
+  // 5c. Item 2: Model <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
   await evalJson(`document.getElementById('new-agent-model-select').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-model-select'`, 'model select focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`Boolean(document.querySelector('[role="menu"]'))`, 'Enter on Model opens menu')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter on Model must not launch')
-  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('[role="menu"]')`, 'Model menu closed')
+  await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'Enter on Model opens menu')
+  await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
+  await waitFor(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'model menuitem focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in portaled Model menu!
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Model menu must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model menu must NEVER submit')
+  if (await evalJson(`Boolean(document.querySelector('[role="menu"]'))`)) {
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('[role="menu"]')`, 'Model menu closed')
+  }
 
-  // 3d. Folder input: typing '2' edits text without switching card; IME composing Enter does NOT submit
+  // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
+  //     AND Item 7: ~/shared/projects/corral-api and /home/ihainan/shared/projects/corral-api stay separate!
+  await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
+  await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'recent dirs menu opened')
+  const recentLabels = await evalJson(
+    `[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim())`,
+  )
+  assert.ok(
+    recentLabels.includes('/home/ihainan/shared/projects/corral-api') && recentLabels.includes('~/shared/projects/corral-api'),
+    `Item 7: ~/x and /home/<user>/x must NOT be merged in recent menu (${JSON.stringify(recentLabels)})`,
+  )
+  await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
+  await waitFor(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'recent dir menuitem focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in portaled Recent menu!
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Recent folders menu must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Recent folders menu must NEVER submit')
+  if (await evalJson(`Boolean(document.querySelector('[role="menu"]'))`)) {
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('[role="menu"]')`, 'Recent dirs menu closed')
+  }
+
+  // 5e. Item 3: On Resume tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
+  await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+  await waitFor(`document.querySelectorAll('.new-agent-olds [role="option"]').length >= 1`, 'Resume tab loaded')
+  await evalJson(`document.querySelector('.new-agent-olds [role="option"]').click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'Resume option selected')
+  await evalJson(`document.querySelector('.new-agent-chip').focus()`)
+  await waitFor(`document.activeElement?.classList?.contains('new-agent-chip')`, 'Resume filter chip focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume filter chip!
+  await evalJson(`document.querySelector('.dialog-actions > button[type="button"]').focus()`)
+  await waitFor(`document.activeElement?.type === 'button'`, 'Resume Cancel focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume Cancel!
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on Resume tab must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on Resume tab must NEVER submit')
+  // Switch back to New tab
+  await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
+  await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'back on New tab')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'preflight ready back on New tab')
+
+  // 5f. Item 7 & Item 10: Focusing folder shows REAL absolute path, appending '/sub' sends full absolute path
+  //     (never rewritten to ~/), and unfocused display keeps runs of spaces (white-space: pre).
   await evalJson(`document.getElementById('new-agent-dir-input').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-dir-input'`, 'dir input focused')
-  await dispatchKey({ key: '2', code: 'Digit2', keyCode: 50, text: '2' })
-  await waitFor(`document.getElementById('new-agent-dir-input').value.endsWith('2')`, 'typing 2 edits dir input')
-  const checkedAfterDirDigit = await evalJson(
-    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`,
-  )
-  assert.equal(checkedAfterDirDigit, 'Claude Code', 'digit typed inside dir input must not switch agent card')
-  // Restore valid dir
+  const focusedVal = await evalJson(`document.getElementById('new-agent-dir-input').value`)
+  assert.equal(focusedVal, CUR_CONVO_DIR, `Item 7: focused folder input must hold real absolute path, got ${focusedVal}`)
+  // Item 10: verify space runs preserved while unfocused
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-dir-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, '/home/ihainan/my   spaced   dir');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.blur();
+  })()`)
+  await waitFor(`document.querySelector('.new-agent-dir-display-text')?.textContent === '~/my   spaced   dir'`, 'unfocused dir shows spaced path')
+  const dirWhiteSpace = await evalJson(`getComputedStyle(document.querySelector('.new-agent-dir-display-text')).whiteSpace`)
+  assert.equal(dirWhiteSpace, 'pre', 'Item 10: unfocused dir display must use white-space: pre to preserve space runs')
+  // Focus again, set CUR_CONVO_DIR, type '/sub' -> verify '/home/ihainan/shared/projects/corral-work/sub' is sent!
+  await evalJson(`(() => {
+    const inp = document.getElementById('new-agent-dir-input');
+    inp.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     setter.call(inp, ${JSON.stringify(CUR_CONVO_DIR)});
     inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.setSelectionRange(inp.value.length, inp.value.length);
   })()`)
-  await waitFor(`!document.querySelector('button[type="submit"]').disabled`, 'submit ready before IME test')
+  for (const [ch, code, kc] of [['/', 'Slash', 191], ['s', 'KeyS', 83], ['u', 'KeyU', 85], ['b', 'KeyB', 66]]) {
+    await dispatchKey({ key: ch, code, keyCode: kc, text: ch })
+  }
+  await waitFor(
+    `document.getElementById('new-agent-dir-input').value === ${JSON.stringify(CUR_CONVO_DIR + '/sub')}`,
+    'typing /sub appended to real absolute path',
+  )
+  const checkedAfterDirDigit = await evalJson(
+    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`,
+  )
+  assert.equal(checkedAfterDirDigit, 'Claude Code', 'typing inside dir input must not switch agent card')
+  await waitFor(
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet') && !document.querySelector('button[type="submit"]').disabled`,
+    'preflight settled for /sub path',
+  )
 
-  // Dispatch IME-composing Enter (keyCode 229 / isComposing: true) on both dir input and agent card -> must NOT submit
+  // IME composing Enter (keyCode 229 / isComposing: true) on dir input & agent card -> must NOT submit
   const imePrevented = await evalJson(`(() => {
     const ev1 = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true });
     document.getElementById('new-agent-dir-input').dispatchEvent(ev1);
@@ -1033,14 +1321,16 @@ try {
   assert.equal(imePrevented.radioDefaultPrevented, true, 'IME composing Enter on agent card must be prevented')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'IME composing Enter must never launch')
 
-  // 3e. Folder input native Enter submits the form cleanly
+  // Folder input native Enter submits the form with exact absolute path (Item 7: never ~/...)
   await evalJson(`document.getElementById('new-agent-dir-input').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-dir-input'`, 'dir input focused for Enter')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Enter in dir input submits form')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Enter in dir input launches once')
+  const subReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
+  assert.equal(subReqs.length, 1, 'Enter in dir input launches once')
+  assert.equal(subReqs[0].body.dir, CUR_CONVO_DIR + '/sub', `Item 7: must send real absolute path ${CUR_CONVO_DIR}/sub, got ${subReqs[0].body.dir}`)
 
-  // 3f. Textarea (More options -> Initial message): Enter inserts newline; Ctrl+Enter submits from anywhere
+  // 5g. Textarea (More options -> Initial message): Enter inserts newline; Ctrl+Enter submits on New tab
   await setState({ clearRequests: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('More options textarea Ctrl+Enter')
@@ -1055,23 +1345,104 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
   await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Ctrl+Enter in textarea submits form')
-  const ctrlEnterReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
-  assert.equal(ctrlEnterReqs.length, 1, 'Ctrl+Enter must submit once')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once')
 
-  // 3g. Preflight failure (missing dir): blocks Enter, disables Submit, shows reason under Folder field
+  // =========================================================================
+  // 6. Round 2 Item 4: Starting while preflight is pending (deterministic gate!)
+  // =========================================================================
+  // 6a. Pending preflight fails (missing_dir) -> Start shows busy, waits, then stops with field error
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'missing_dir' })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  await waitForDialogOpen('preflight missing_dir')
+  await waitForDialogOpen('Item 4a pending preflight fails')
+  // Press Enter immediately (even before 180ms debounce fires!)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('button[type="submit"]').disabled`,
-    'preflight missing_dir error visible and submit disabled',
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'Item 4a: Start button enters busy state while waiting for preflight',
   )
+  await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4a: preflight request sent immediately')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: must not start before preflight returns')
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]').disabled`,
+    'Item 4a: stopped with folder preflight error once gate released',
+  )
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: confirmed preflight error must prevent launch')
+  // Pressing Enter / Ctrl+Enter now stays blocked
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open on preflight failure')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'preflight failure must block Enter & Ctrl+Enter')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'preflight failure continues blocking Enter & Ctrl+Enter')
 
-  // 3h. Preflight removes focused missing agent -> focus recovers to next agent card (never drops to body)
+  // 6b. Pending preflight succeeds (ok) -> waits, double-Enter sends only 1 launch after release
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'ok' })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 4b pending preflight ok')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'Item 4b: Start button shows busy while waiting',
+  )
+  await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4b: preflight reached server')
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4b: dialog launched & closed once preflight returned ok')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4b: strictly 1 start sent')
+
+  // 6c. Escape during preflight wait closes dialog and sends NOTHING when gate releases
+  await setState({ clearRequests: true, resetGates: true })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 4c Escape during preflight wait')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'Item 4c: busy during preflight wait',
+  )
+  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4c: Escape closed dialog during wait')
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitForFn(async () => (await getGates()).launchInfo.pending === 0, 'Item 4c: gate drained')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4c: Escape during wait must send nothing')
+
+  // 6d. Changing a field (switching agent card) during wait cancels pending start
+  await setState({ clearRequests: true, resetGates: true })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 4d field edit cancels wait')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'Item 4d: busy during wait',
+  )
+  // Switch agent card -> cancels pending start!
+  await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[1].click()`)
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    'Item 4d: changing agent cleared waiting busy state',
+  )
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitFor(
+    `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('gpt-5.3-codex')`,
+    'Item 4d: launchInfo landed after cancel',
+  )
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4d: field edit during wait must cancel pending start')
+  await closeDialogViaEsc('Item 4d')
+
+  // 6e. Preflight hangs > 2.5s -> falls through and starts anyway
+  await setState({ clearRequests: true, resetGates: true })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 4e preflight 2.5s timeout')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4e: started after 2.5s preflight timeout', 8_000)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4e: 2.5s preflight timeout must start anyway')
+  await setGate({ name: 'launchInfo', hold: false })
+
+  // =========================================================================
+  // 7. Preflight focus recovery: missing_agent -> Codex; all_missing -> Re-check (Item 8)
+  // =========================================================================
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'missing_agent' })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('preflight missing_agent focus recovery')
@@ -1084,7 +1455,7 @@ try {
     'focus recovers to Codex radio card instead of dropping to body',
   )
 
-  // 3i. Preflight failure (no_mux backend unavailable & all_missing agents): blocks Enter & disables submit
+  // Preflight failure (no_mux backend unavailable)
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'no_mux' })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('preflight no_mux')
@@ -1095,18 +1466,138 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'no_mux must block Enter')
 
+  // Item 8: all_missing via gated preflight -> cards disappear, focus MUST land on Re-check button
+  // inside .new-agent-none-box (NEVER BODY), and Ctrl+Enter pressed there sends 0 launch requests!
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'all_missing' })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 8 all_missing before gate release')
+  assert.equal(await evalJson(`document.activeElement?.getAttribute('role')`), 'radio', 'Claude card initially focused before preflight')
+  await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
     `Boolean(document.querySelector('.new-agent-none-box')) && document.querySelector('button[type="submit"]').disabled`,
-    'preflight all_missing shows noneInstalled box and disables submit',
+    'Item 8: all_missing renders none-installed box and disables submit',
   )
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-none-box')?.contains(document.activeElement)) && document.activeElement?.tagName === 'BUTTON'`,
+    'Item 8: focus landed on a control inside .new-agent-none-box (never BODY)',
+  )
+  const focusedNoneBtn = await evalJson(`({
+    tag: document.activeElement?.tagName,
+    text: document.activeElement?.textContent?.trim(),
+    inNoneBox: Boolean(document.querySelector('.new-agent-none-box')?.contains(document.activeElement)),
+  })`)
+  assert.equal(focusedNoneBtn.inNoneBox, true, `Item 8: focus must be inside .new-agent-none-box (${JSON.stringify(focusedNoneBtn)})`)
+  assert.ok(/re-?check/i.test(focusedNoneBtn.text || ''), `Item 8: focus should land on Re-check button (${JSON.stringify(focusedNoneBtn)})`)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter where focus actually is!
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'all_missing must block Ctrl+Enter')
 
   // =========================================================================
-  // 4. Recent folders dropdown, Browse & Worktree pickers (focus return),
-  //    hidden chevron when no recent dirs, and zero model-field height jump
+  // 8. Round 2 Item 5: Real /settings/account with unsaved edits -> Stay drops ask
+  // =========================================================================
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/settings/account' })
+  await waitFor(`Boolean(document.getElementById('s-display'))`, 'Settings account form loaded')
+  // Dirty the display name input on the real Settings page
+  await evalJson(`(() => {
+    const inp = document.getElementById('s-display');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'Tester Unsaved');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.blur();
+  })()`)
+  await waitFor(
+    `Boolean(document.querySelector('[data-setting-item="displayName"] button'))`,
+    'Settings Save button appeared (dirty state committed)',
+  )
+  // Press Alt+N -> Settings nav guard intercepts navigation and opens unsaved-changes Confirm dialog!
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitFor(`Boolean(document.querySelector('.dialog .dialog-actions')) && location.pathname.startsWith('/settings')`, 'Item 5: leave guard confirm appeared on Alt+N')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), false, 'Item 5: NewAgentDialog must not open while leave guard is pending')
+  // Click Cancel (Stay on Settings)
+  await evalJson(`document.querySelector('.dialog .dialog-actions button:first-child').click()`)
+  await waitFor(`!document.querySelector('.dialog')`, 'Item 5: leave guard dismissed (stayed)')
+  // Revert display name, wait until dirty state clears, then navigate to /agents -> refused ask MUST have been dropped!
+  await evalJson(`(() => {
+    const inp = document.getElementById('s-display');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'Tester');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.blur();
+  })()`)
+  await waitFor(
+    `!document.querySelector('[data-setting-item="displayName"] button')`,
+    'Settings dirty state cleared after reverting display name',
+  )
+  await evalJson(`document.querySelector('a[href="/agents"], .wb-rail a[href="/agents"]').click()`)
+  await waitFor(`location.pathname === '/agents' && Boolean(document.querySelector('.list-new-btn'))`, 'Item 5: navigated to /agents after staying')
+  assert.equal(
+    await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`),
+    false,
+    'Item 5: refused Alt+N ask from dirty Settings must be dropped and NOT open when later visiting /agents',
+  )
+
+  // =========================================================================
+  // 9. Round 2 Item 6: Real terminal page /t/sess-b (Host B) -> Alt+N and
+  //    palette plain "New agent" open Host B & sess-b (NOT Host A's last convo)
+  // =========================================================================
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/agents?s=sess-a2&pane=w2%3Ap1' })
+  // Navigate in-app via rail/link to real terminal page /t/sess-b (beta-host)
+  await evalJson(`(() => {
+    window.history.pushState(null, '', '/t/sess-b');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  })()`)
+  await waitFor(`location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-root'))`, 'Item 6: real terminal page /t/sess-b mounted')
+  // Wait until terminal page has fetched /api/sessions (knownSession('sess-b') ready)
+  await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'Item 6: terminal bar ready on /t/sess-b')
+  // Move focus out of .xterm canvas onto the terminal bar (since default keysFirst is 'terminal')
+  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await waitFor(`!document.activeElement?.closest('.xterm')`, 'Item 6a: focus on terminal bar outside .xterm')
+  // 9a. Alt+N from /t/sess-b
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('Item 6a: Alt+N from /t/sess-b')
+  const termAltNState = await evalJson(`({
+    path: location.pathname,
+    sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
+    dirVal: document.getElementById('new-agent-dir-input')?.value || '',
+  })`)
+  assert.equal(termAltNState.path, '/agents', 'Item 6a: Alt+N from /t/sess-b navigates to /agents')
+  assert.ok(termAltNState.sessionText.includes('beta-host') && termAltNState.sessionText.includes('Beta'), `Item 6a: must select beta-host Beta (${JSON.stringify(termAltNState)})`)
+  assert.equal(termAltNState.dirVal, BETA_DIR, `Item 6a: must use beta-host dir, NOT Host 1 convo dir (${JSON.stringify(termAltNState)})`)
+  await closeDialogViaEsc('Item 6a')
+
+  // 9b. Palette plain "New agent" from /t/sess-b
+  await evalJson(`(() => {
+    window.history.pushState(null, '', '/t/sess-b');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  })()`)
+  await waitFor(`location.pathname === '/t/sess-b'`, 'Item 6b: back on /t/sess-b')
+  await dispatchKey({ key: 'K', code: 'KeyK', keyCode: 75, modifiers: 2 | 8 })
+  await waitFor(`Boolean(document.querySelector('.palette [role="combobox"]'))`, 'Item 6b: palette opened on /t/sess-b')
+  await evalJson(`(() => {
+    const inp = document.querySelector('.palette [role="combobox"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'New agent');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await waitFor(
+    `[...document.querySelectorAll('.palette [role="option"]')].some((el) => el.textContent.trim().startsWith('New agent') && !el.textContent.includes(' on '))`,
+    'Item 6b: palette shows plain New agent option',
+  )
+  await evalJson(`(() => {
+    const opt = [...document.querySelectorAll('.palette [role="option"]')].find((el) => el.textContent.trim().startsWith('New agent') && !el.textContent.includes(' on '));
+    opt.click();
+  })()`)
+  await waitForDialogOpen('Item 6b: palette plain New agent from /t/sess-b')
+  const termPaletteState = await evalJson(`({
+    sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
+    dirVal: document.getElementById('new-agent-dir-input')?.value || '',
+  })`)
+  assert.ok(termPaletteState.sessionText.includes('beta-host') && termPaletteState.sessionText.includes('Beta'), `Item 6b: palette plain New agent from /t/sess-b must select beta-host Beta (${JSON.stringify(termPaletteState)})`)
+  assert.equal(termPaletteState.dirVal, BETA_DIR, `Item 6b: must use beta-host dir, NOT Host 1 convo dir (${JSON.stringify(termPaletteState)})`)
+  await closeDialogViaEsc('Item 6b')
+
+  // =========================================================================
+  // 10. Gated model height stability (zero race!) + Recent dirs / Browse / Worktree pickers
   // =========================================================================
   await openAgentsPage({
     lang: 'en',
@@ -1114,16 +1605,24 @@ try {
     width: 1440,
     height: 900,
     mobile: false,
-    launchInfoDelayMs: 220,
-    modelsDelayMs: 220,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
         '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
       }),
     },
   })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await setGate({ name: 'models', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  await waitForDialogOpen('loading height stability & pickers')
+  await waitForDialogOpen('gated loading height stability & pickers')
+  // Wait deterministically until BOTH requests actually arrived at server while held!
+  await waitForFn(
+    async () => {
+      const g = await getGates()
+      return g.launchInfo.arrivals >= 1 && g.models.arrivals >= 1
+    },
+    'both launchInfo and models requests held at server gate',
+  )
   const modelRectWhileLoading = await evalJson(`(() => {
     const m = document.querySelector('.new-agent-model');
     const t = document.getElementById('new-agent-model-select');
@@ -1132,9 +1631,11 @@ try {
       triggerH: Math.round(t.getBoundingClientRect().height),
     };
   })()`)
+  await setGate({ name: 'launchInfo', hold: false })
+  await setGate({ name: 'models', hold: false })
   await waitFor(
     `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('sonnet')`,
-    'model info finished loading',
+    'model info finished loading after gate release',
   )
   const modelRectAfterLoading = await evalJson(`(() => {
     const m = document.querySelector('.new-agent-model');
@@ -1155,7 +1656,7 @@ try {
     `model trigger height must not jump while loading (${JSON.stringify(modelRectWhileLoading)} vs ${JSON.stringify(modelRectAfterLoading)})`,
   )
 
-  // 4a. Recent folders <Menu> dropdown selects a dir
+  // 10a. Recent folders <Menu> dropdown selects a dir
   await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
   await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'recent dirs menu opened')
   await evalJson(`(() => {
@@ -1165,11 +1666,11 @@ try {
     target.click();
   })()`)
   await waitFor(
-    `document.getElementById('new-agent-dir-input')?.title === '/home/ihainan/shared/projects/corral-api'`,
+    `document.getElementById('new-agent-dir-input')?.value === '/home/ihainan/shared/projects/corral-api'`,
     'recent dir menu updated folder value',
   )
 
-  // 4b. Folder browse button opens RemoteDirPickerDialog; closing returns focus to browse button
+  // 10b. Folder browse button opens RemoteDirPickerDialog; closing returns focus to browse button
   await evalJson(`document.querySelector('.new-agent-dir-browse').click()`)
   await waitFor(`Boolean(document.querySelector('.dir-picker-dialog'))`, 'RemoteDirPickerDialog opened')
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
@@ -1179,7 +1680,7 @@ try {
     'focus returned to folder browse button after closing dir picker',
   )
 
-  // 4c. Worktree link button opens WorktreePickerDialog; closing returns focus to worktree button
+  // 10c. Worktree link button opens WorktreePickerDialog; closing returns focus to worktree button
   await evalJson(`document.querySelector('.new-agent-label-link').click()`)
   await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
@@ -1189,7 +1690,7 @@ try {
     'focus returned to worktree button after closing worktree picker',
   )
 
-  // 4d. When a host has NO recent dirs (sessions have no cwd and storage empty), chevron is hidden
+  // 10d. When a host has NO recent dirs (sessions have no cwd and storage empty), chevron is hidden
   await openAgentsPage({
     lang: 'en',
     theme: 'light',
@@ -1204,7 +1705,7 @@ try {
   assert.equal(hasRecentChevron, false, 'recent dirs chevron must be hidden when no recent dirs exist')
 
   // =========================================================================
-  // 5. Geometry matrix: 390 / 820 / 1440 x zh-CN / en x light / dark x 5 / 4 / 3
+  // 11. Geometry matrix: 390 / 820 / 1440 x zh-CN / en x light / dark x 5 / 4 / 3
   // =========================================================================
   const checkDialogGeometry = async ({ width, lang, theme, agentCount, mobile }) => {
     const tag = `${width} ${lang} ${theme} agents=${agentCount}`
@@ -1228,15 +1729,15 @@ try {
 
       // Check every visible text-bearing element inside the dialog for truncation (excluding dir box)
       const dirBox = dlg.querySelector('.new-agent-dir-box');
+      if (!dirBox) throw new Error('missing .new-agent-dir-box');
       const textOverflows = [];
       for (const el of dlg.querySelectorAll('label, span, button, p, h1, h2, h3, strong, em')) {
-        if (dirBox && dirBox.contains(el)) continue;
+        if (dirBox.contains(el)) continue;
         if (el.closest('.sr-only') || el.classList.contains('sr-only')) continue;
         const cs = getComputedStyle(el);
         if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
         const r = el.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) continue;
-        // Check leaf/inline text elements (avoid containers with nested children that wrap or flex)
         const hasDirectText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 0);
         if (!hasDirectText) continue;
         if (el.scrollWidth > el.clientWidth + 1) {
@@ -1249,36 +1750,74 @@ try {
         }
       }
 
-      // Check dir box: unfocused display text stays strictly left of inline buttons, tail visible
+      // Item 11: explicitly find BOTH .new-agent-dir-recent and .new-agent-dir-browse (empty selector must fail!)
       const dirField = dlg.querySelector('.new-agent-dir-field');
+      const dirDisplayWrap = dlg.querySelector('.new-agent-dir-display');
       const dirDisplay = dlg.querySelector('.new-agent-dir-display-text');
-      const dirBtns = [...dlg.querySelectorAll('.new-agent-dir-icon')];
+      const dirRecentBtn = dlg.querySelector('.new-agent-dir-recent');
+      const dirBrowseBtn = dlg.querySelector('.new-agent-dir-browse');
+      if (!dirField || !dirDisplayWrap || !dirDisplay) throw new Error('missing dir display elements');
+      if (!dirRecentBtn) throw new Error('missing .new-agent-dir-recent');
+      if (!dirBrowseBtn) throw new Error('missing .new-agent-dir-browse');
+
       const dirFieldRect = dirField.getBoundingClientRect();
-      const firstBtnLeft = dirBtns.length ? Math.min(...dirBtns.map((b) => b.getBoundingClientRect().left)) : dirBox.getBoundingClientRect().right;
-      const dirOverlap = dirFieldRect.right > firstBtnLeft + 1;
-      const dirDirection = dirDisplay ? getComputedStyle(dirDisplay).direction : '';
-      const dirEllipsis = dirDisplay ? getComputedStyle(dirDisplay).textOverflow : '';
-      const dirTailVisible = dirDisplay
-        ? dirDisplay.textContent.trim().endsWith('/terminal') && dirDirection === 'rtl' && dirEllipsis === 'ellipsis'
-        : false;
+      const recentRect = dirRecentBtn.getBoundingClientRect();
+      const browseRect = dirBrowseBtn.getBoundingClientRect();
+      const firstBtnLeft = Math.min(recentRect.left, browseRect.left);
+      const dirOverlap = dirFieldRect.right > firstBtnLeft + 1 || recentRect.right > browseRect.left + 1;
+
+      // Verify via Range.getClientRects() that the trailing '/terminal' segment of the long path
+      // is genuinely visible inside .new-agent-dir-display and strictly left of the inline buttons!
+      const bdi = dirDisplay.querySelector('bdi') || dirDisplay;
+      const textNode = bdi.firstChild;
+      if (!textNode || textNode.nodeType !== 3) throw new Error('missing text node in dir display');
+      const rawText = textNode.textContent || '';
+      const tailStr = '/terminal';
+      const tailIdx = rawText.lastIndexOf(tailStr);
+      if (tailIdx < 0) throw new Error('tail /terminal missing from dir display: ' + rawText);
+      const range = document.createRange();
+      range.setStart(textNode, tailIdx);
+      range.setEnd(textNode, tailIdx + tailStr.length);
+      const tailRects = [...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+      const dispRect = dirDisplayWrap.getBoundingClientRect();
+      const tailVisibleInBox =
+        tailRects.length > 0 &&
+        tailRects.every(
+          (r) =>
+            r.left >= dispRect.left - 1 &&
+            r.right <= Math.min(dispRect.right, firstBtnLeft) + 1 &&
+            r.top >= dispRect.top - 1 &&
+            r.bottom <= dispRect.bottom + 1,
+        );
 
       // Check touch targets (>= 44px effective hit height including ::after expander)
+      // Fail immediately if any expected selector finds nothing!
+      const requiredSelectors = [
+        '.seg [role="tab"]',
+        '#new-agent-session-select',
+        '.new-agent-dir-box',
+        '.new-agent-label-link',
+        '.new-agent-dir-recent',
+        '.new-agent-dir-browse',
+        '.new-agent-kinds [role="radio"]',
+        '#new-agent-model-select',
+        '.new-agent-model-refresh',
+        '.new-agent-more-toggle',
+        '.dialog-actions > button',
+      ];
+      const interactive = [];
+      for (const sel of requiredSelectors) {
+        const found = [...dlg.querySelectorAll(sel)];
+        if (found.length === 0) throw new Error('expected selector matched nothing: ' + sel);
+        interactive.push(...found);
+      }
       const touchIssues = [];
-      const interactive = [
-        ...dlg.querySelectorAll('.seg [role="tab"]'),
-        dlg.querySelector('#new-agent-session-select'),
-        dlg.querySelector('.new-agent-dir-box'),
-        dlg.querySelector('.new-agent-label-link'),
-        ...dlg.querySelectorAll('.new-agent-dir-icon'),
-        ...cards,
-        dlg.querySelector('#new-agent-model-select'),
-        dlg.querySelector('.new-agent-model-refresh'),
-        dlg.querySelector('.new-agent-more-toggle'),
-        ...dlg.querySelectorAll('.dialog-actions > button'),
-      ].filter(Boolean);
       for (const el of interactive) {
         const r = el.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) continue;
+        if (r.width === 0 && r.height === 0) {
+          touchIssues.push({ cls: el.className, id: el.id, h: 0, effH: 0 });
+          continue;
+        }
         const afterCs = getComputedStyle(el, '::after');
         let effH = r.height;
         if (afterCs && afterCs.content && afterCs.content !== 'none') {
@@ -1304,8 +1843,10 @@ try {
         rowCounts,
         textOverflows,
         dirOverlap,
-        dirTailVisible,
-        dirDisplayText: dirDisplay?.textContent?.trim() || '',
+        tailVisibleInBox,
+        tailRects: tailRects.map((r) => ({ l: Math.round(r.left), r: Math.round(r.right) })),
+        dispBounds: { l: Math.round(dispRect.left), r: Math.round(dispRect.right), firstBtnL: Math.round(firstBtnLeft) },
+        dirDisplayText: rawText,
         touchIssues,
         activeTag,
         activeRole,
@@ -1330,9 +1871,13 @@ try {
     // No text truncation anywhere except dir box
     assert.deepEqual(m.textOverflows, [], `[${tag}] unexpected text overflow: ${JSON.stringify(m.textOverflows)}`)
 
-    // Dir box tail visible & no overlap with inline buttons
-    assert.equal(m.dirOverlap, false, `[${tag}] dir input field overlaps inline buttons`)
-    assert.equal(m.dirTailVisible, true, `[${tag}] long dir must keep tail visible with start-ellipsis (${m.dirDisplayText})`)
+    // Dir box tail genuinely visible within box (Range.getClientRects) & no overlap with inline buttons
+    assert.equal(m.dirOverlap, false, `[${tag}] dir input field overlaps .new-agent-dir-recent / .new-agent-dir-browse`)
+    assert.equal(
+      m.tailVisibleInBox,
+      true,
+      `[${tag}] trailing '/terminal' must be visibly rendered inside dir box (rects=${JSON.stringify(m.tailRects)} bounds=${JSON.stringify(m.dispBounds)})`,
+    )
 
     // No horizontal overflow
     assert.equal(m.docOverflow, false, `[${tag}] document horizontal overflow`)
@@ -1363,7 +1908,6 @@ try {
             height: vp.height,
             mobile: vp.mobile,
             agentCount,
-            // Seed current convo dir with LONG_DIR_PATH to verify start-ellipsis & non-overlap everywhere
             host1RecentDirs: [LONG_DIR_PATH, CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api'],
           })
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
@@ -1379,12 +1923,11 @@ try {
   }
 
   // =========================================================================
-  // 6. Optional screenshot capture (.brief/shots) when --shots-dir is passed
+  // 12. Optional screenshot capture (.brief/shots) when --shots-dir is passed
   // =========================================================================
   if (shotsDirArg) {
     const captureSet = async (lang, theme, widths) => {
       for (const vp of widths) {
-        // 6a. New dialog + More options expanded + Resume tab
         await openAgentsPage({
           lang,
           theme,
@@ -1402,17 +1945,14 @@ try {
         )
         await shot(`${lang}-${theme}-${vp.width}-new`)
 
-        // Expand More options
         await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
         await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input'))`, `shot more ${vp.width}`)
         await shot(`${lang}-${theme}-${vp.width}-more`)
 
-        // Switch to Resume tab
         await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
         await waitFor(`document.querySelectorAll('.new-agent-olds [role="option"]').length >= 1`, `shot resume ${vp.width}`)
         await shot(`${lang}-${theme}-${vp.width}-resume`)
 
-        // 6b. Preflight error
         await openAgentsPage({
           lang,
           theme,
@@ -1432,11 +1972,8 @@ try {
       }
     }
 
-    // Full light zh-CN set across 390 / 820 / 1440
     await captureSet('zh-CN', 'light', viewports)
-    // Dark en across 390 & 1440
     await captureSet('en', 'dark', [viewports[0], viewports[2]])
-    // Extra comparison shots matching .brief/mock/ (d-en-light, d-zh-dark, p-en-light)
     for (const extra of [
       { lang: 'en', theme: 'light', vp: viewports[2], name: 'en-light-1440-new' },
       { lang: 'en', theme: 'light', vp: viewports[0], name: 'en-light-390-new' },
@@ -1468,9 +2005,7 @@ try {
       ws.close()
     } catch {}
   }
-  try {
-    proc.kill('SIGKILL')
-  } catch {}
+  endBrowser()
   server.close()
   removeTempDir(chromeUserDataDir)
 }

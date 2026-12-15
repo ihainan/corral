@@ -451,14 +451,21 @@ await test('P3 (recheck window): Submit stays disabled for missing Claude after 
   const submitBtn2 = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
   assert.equal(submitBtn2.props.disabled, false, 'Submit enabled after user selects installed Codex')
   const form2 = findEl(dlg.getTree(), (n) => n.type === 'form')
-  await form2.props.onSubmit({ preventDefault: () => {} })
+  const submitP = form2.props.onSubmit({ preventDefault: () => {} })
   await flush()
-  assert.equal(agentCalls.length, 1)
-  assert.equal(agentCalls[0].body.kind, 'codex')
+  dlg.render()
+  // While the refreshed preflight is still in flight, start waits (showing busy) before sending POST.
+  const waitingBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
+  assert.equal(waitingBtn.props['aria-busy'], true, 'Submit button must show busy while waiting for refreshed preflight')
+  assert.equal(agentCalls.length, 0, 'must wait for refreshed preflight before sending POST')
   resolveRefreshPreflight?.({
     preflight: { dir_ok: true, backend_ok: true, agents: { claude: 'missing', codex: 'installed' }, checked_at: nowSec + 11 },
     models: {},
   })
+  await submitP
+  await flush()
+  assert.equal(agentCalls.length, 1)
+  assert.equal(agentCalls[0].body.kind, 'codex')
   dlg.unmount()
 })
 

@@ -20,9 +20,9 @@ const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.
 const uiSrc = readFileSync(fileURLToPath(new URL('../src/components/ui.tsx', import.meta.url)), 'utf8')
 
 const failures = []
-function check(name, fn) {
+async function check(name, fn) {
   try {
-    fn()
+    await fn()
     console.log(`PASS: ${name}`)
   } catch (err) {
     failures.push(`${name}: ${err?.message || err}`)
@@ -31,7 +31,7 @@ function check(name, fn) {
 }
 
 // Finding #2 (FE): stale host caps marking codex missing + preflightFailed=true must NOT block launch
-check('Finding #2 (FE): stale host missing + preflightFailed does not block launch', () => {
+await check('Finding #2 (FE): stale host missing + preflightFailed does not block launch', () => {
   const staleAt = Math.floor(Date.now() / 1000) - 600 // 10 minutes ago (>5m TTL)
   const merged = naPolicy.mergePreflightAgents(
     { claude: 'installed', codex: 'missing' },
@@ -44,7 +44,7 @@ check('Finding #2 (FE): stale host missing + preflightFailed does not block laun
 })
 
 // Finding #6: NewAgentDialog must honor confirmed preflight failures (missing agent, missing dir, unavailable backend)
-check('Finding #6: NewAgentDialog honors live preflight failures and blocks submit', () => {
+await check('Finding #6: NewAgentDialog honors live preflight failures and blocks submit', () => {
   assert.equal(typeof naPolicy.mergePreflightAgents, 'function', 'mergePreflightAgents helper must exist')
   const merged = naPolicy.mergePreflightAgents(
     { claude: 'installed', codex: 'installed' },
@@ -62,7 +62,7 @@ check('Finding #6: NewAgentDialog honors live preflight failures and blocks subm
 })
 
 // Finding #9: auto-created tmux with in_session: true returning non-empty pane must reconcile with listAgents entry
-check('Finding #9: findArrivingEntry matches auto-created tmux in_session pane', () => {
+await check('Finding #9: findArrivingEntry matches auto-created tmux in_session pane', () => {
   const sess = { id: 's-new-tmux', host_id: 2, persistence: 'tmux', mux_session: 'corral-1', tmux_session_id: '$1', tmux_socket: '' }
   const realEntry = {
     s: sess,
@@ -87,20 +87,86 @@ check('Finding #9: findArrivingEntry matches auto-created tmux in_session pane',
   )
 })
 
-// Finding #10: logout / auth change clears pending new-agent request
-check('Finding #10: logout clears pending new-agent ask', () => {
-  assert.match(appSrc, /clearNewAgentAsk\(\)/, 'app.tsx must clear pending new-agent ask on logout / auth change')
+// Finding #10: behavioral check — an ask queued before sign-out is cleared by real signOut()
+await check('Finding #10: sign-out clears pending new-agent ask so dialog does not open afterwards', async () => {
+  // Compile askNewAgent / takeNewAgentAsk / clearNewAgentAsk from real newAgent.tsx (module-level handoff block)
+  const handoffStart = newAgentSrc.indexOf("export const NEW_AGENT = 'corral:new-agent'")
+  const handoffEnd = newAgentSrc.indexOf('export interface NewSubagentParent')
+  assert.ok(handoffStart > 0 && handoffEnd > handoffStart, 'expected newAgent handoff block')
+  const handoffOut = ts.transpileModule(
+    'type StartableAgentKind = string\n' + newAgentSrc.slice(handoffStart, handoffEnd),
+    { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const origWindow = globalThis.window
+  const dispatched = []
+  globalThis.window = { dispatchEvent: (ev) => dispatched.push(ev.type) }
+  const handoff = await import(`data:text/javascript;base64,${Buffer.from(handoffOut).toString('base64')}`)
+
+  // Compile real signOut + signOutOnce from app.tsx with stubbed collaborators
+  const signOutStart = appSrc.indexOf('let signingOut:')
+  const signOutEnd = appSrc.indexOf('// A user may be looking at a host', signOutStart)
+  const fallbackEnd = signOutEnd > signOutStart ? signOutEnd : appSrc.indexOf('\nfunction ', signOutStart)
+  assert.ok(signOutStart > 0 && fallbackEnd > signOutStart, 'expected signOut block in app.tsx')
+  const signOutCode =
+    `const { api, ApiError, allowLeave, clearAllToasts, clearNewAgentAsk, clearPlainHintMemory, clearUserStorage, disablePush, forgetColours, forgetConversations, forgetCorraldCache, forgetSessions, freezePrefs, navigate, readLastStoredUserId, resetPrefsSession, sendPendingPrefs, setStorageUser, storageUser, t } = globalThis.__r4SignOut;\n` +
+    appSrc.slice(signOutStart, fallbackEnd)
+  const signOutOut = ts.transpileModule(signOutCode, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  let meVal = { id: 1, username: 'alice' }
+  let navigatedTo = ''
+  globalThis.__r4SignOut = {
+    api: async () => ({}),
+    ApiError: class extends Error {},
+    allowLeave: () => {},
+    clearAllToasts: () => {},
+    clearNewAgentAsk: handoff.clearNewAgentAsk,
+    clearPlainHintMemory: () => {},
+    clearUserStorage: () => true,
+    disablePush: async () => {},
+    forgetColours: () => {},
+    forgetConversations: () => {},
+    forgetCorraldCache: () => {},
+    forgetSessions: () => {},
+    freezePrefs: () => {},
+    navigate: (to) => { navigatedTo = to },
+    readLastStoredUserId: () => 1,
+    resetPrefsSession: () => {},
+    sendPendingPrefs: async () => {},
+    setStorageUser: () => {},
+    storageUser: () => 1,
+    t: (k) => k,
+  }
+  const { signOut } = await import(`data:text/javascript;base64,${Buffer.from(signOutOut).toString('base64')}`)
+
+  try {
+    // Queue a pending ask before signing out.
+    handoff.askNewAgent({ hostId: 1, hostName: '101', dir: '/srv/app' })
+    // Sign out via real app.tsx signOut().
+    await signOut((m) => { meVal = m }, () => {})
+    assert.equal(meVal, null, 'signOut must clear signed-in user')
+    assert.equal(navigatedTo, '/login', 'signOut must navigate to /login')
+    // After sign-out, AgentsChat mounting must NOT see the stale ask.
+    assert.equal(
+      handoff.takeNewAgentAsk(),
+      null,
+      'pending new-agent ask made before sign-out must be cleared and never open dialog afterwards',
+    )
+  } finally {
+    globalThis.window = origWindow
+    delete globalThis.__r4SignOut
+  }
 })
 
 // Finding #11: Tab / Shift+Tab must not be trapped (use initialFocus, not pinFocus)
-check('Finding #11: Dialog supports initialFocus without pinning Tab and NewAgentDialog uses it', () => {
+await check('Finding #11: Dialog supports initialFocus without pinning Tab and NewAgentDialog uses it', () => {
   assert.match(uiSrc, /initialFocus\?:\s*string/, 'Dialog / useFocusTrap must support initialFocus prop without trapping Tab')
   assert.match(newAgentSrc, /initialFocus='\.new-agent-kinds \[role="radio"\]\[aria-checked="true"\]'/, 'NewAgentDialog must use initialFocus on checked agent card')
   assert.doesNotMatch(newAgentSrc, /pinFocus=/, 'NewAgentDialog must not pin Tab forever')
 })
 
 // Finding #12: switching dir in NewAgentDialog clears old launchInfo immediately before fetch
-check('Finding #12: NewAgentDialog clears launchInfo immediately on dir/session change', () => {
+await check('Finding #12: NewAgentDialog clears launchInfo immediately on dir/session change', () => {
   assert.match(
     newAgentSrc,
     /useEffect\(\(\) => \{\s*const seq = \+\+launchInfoSeq\.current[\s\S]{0,160}setLaunchInfo\(null\)/,

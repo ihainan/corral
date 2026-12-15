@@ -670,6 +670,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
         if (!guard.acceptFetch(seq)) return
+        noteSessions(list)
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)

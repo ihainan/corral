@@ -4575,7 +4575,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre;
   direction: rtl;
   text-align: left;
 }

@@ -27,10 +27,10 @@ import {
 import { api, type Host } from './api'
 import { useSession } from './app'
 import { getLang, setLang, t, type I18nKey } from './i18n'
-import { navigate, usePath } from './router'
+import { match, navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
-import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
 import { buildAgentAddress } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
@@ -38,7 +38,7 @@ import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
-import { NEW_AGENT_KEY } from './terminal/newAgentPolicy'
+import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/Settings'
 import { readFront, readTabs } from './pages/agentTabs'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -324,8 +324,14 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const nextLangLabel = nextLang === 'en' ? 'English' : '中文'
 
       const openNewAgent = (host?: { id: number; name: string }) => {
-        askNewAgent(host ? { hostId: host.id, hostName: host.name } : undefined)
-        if (path !== '/agents') navigate('/agents')
+        const termMatch = !host ? match('/t/:id', path) : null
+        const termSess = termMatch ? (sessions?.find((x) => x.id === termMatch.id) ?? knownSession(termMatch.id)) : null
+        const ask = host ? { hostId: host.id, hostName: host.name } : buildTerminalNewAgentAsk(termSess)
+        if (path === '/agents') {
+          askNewAgent(ask)
+        } else {
+          navigate('/agents', false, null, false, () => askNewAgent(ask))
+        }
       }
 
       const muxHosts: { id: number; name: string }[] = []

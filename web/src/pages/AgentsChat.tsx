@@ -3608,7 +3608,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           sessions={sessions}
           parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
-          currentDir={currentConvoDir}
+          currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}

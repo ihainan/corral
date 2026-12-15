@@ -201,9 +201,9 @@ export function computeHostDirs(
   store: KeyValueStore,
   parentDir?: string,
 ): string[] {
-  const seen = collectSessionAgentDirs(sess)
   const recent = readRecentDirsForHost(store, sess?.host_id)
-  return [...new Set([...(parentDir ? [parentDir] : []), ...seen, ...recent])].slice(0, 12)
+  const seen = collectSessionAgentDirs(sess)
+  return [...new Set([...(parentDir ? [parentDir] : []), ...recent, ...seen])].slice(0, 12)
 }
 
 export function computeHostDefaultDir(
@@ -863,13 +863,8 @@ export function newAgentShortcutLabel(mac: boolean): string {
   return mac ? '⌥N' : 'Alt+N'
 }
 
-export function newAgentAriaKeyshortcuts(): string {
-  return 'Alt+N'
-}
-
 export const NEW_AGENT_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
 export const NEW_AGENT_KEY = newAgentShortcutLabel(NEW_AGENT_IS_MAC)
-export const NEW_AGENT_ARIA_KEY = newAgentAriaKeyshortcuts()
 
 // Decides whether a keydown event opens the New Agent dialog.
 // - Default everywhere (Chrome/Edge/Firefox/Safari normal tabs): Alt+N (⌥N on macOS).
@@ -1057,18 +1052,33 @@ export function formatDisplayDir(dir: string, username?: string | null): string 
   return raw
 }
 
-// Deduplicates recent/session directory candidates by their normalized display
-// path so `/home/alice/api` and `~/api` do not appear twice in the recent menu.
-export function dedupeHostDirs(dirs: readonly string[], username?: string | null): string[] {
+// Deduplicates recent/session directory candidates strictly by their normalized
+// literal path (never merging `~/x` with `/home/<user>/x`, since `/home/<user>`
+// is only a display guess and the host's real $HOME may differ).
+export function dedupeHostDirs(dirs: readonly string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const d of dirs) {
     const clean = d.trim()
     if (!clean) continue
-    const key = normalizeLaunchDir(formatDisplayDir(clean, username))
+    const key = normalizeLaunchDir(clean)
     if (seen.has(key)) continue
     seen.add(key)
     out.push(clean)
   }
   return out
+}
+
+// Builds a NewAgentDialog ask targeting the active terminal session when
+// Alt+N or the palette's plain "New agent" is invoked from a terminal page.
+export function buildTerminalNewAgentAsk(
+  sess: { id: string; host_id: number; host_name?: string; persistence?: string } | null | undefined,
+): { hostId?: number; hostName?: string; sessionId?: string; lockHost: false; skipCurrentDir: true } | undefined {
+  if (!sess) return undefined
+  const isMux = sess.persistence === 'herdr' || sess.persistence === 'tmux'
+  const hostId = sess.host_id > 0 ? sess.host_id : undefined
+  const hostName = sess.host_name || undefined
+  const sessionId = isMux ? sess.id : undefined
+  if (!hostId && !sessionId) return undefined
+  return { hostId, hostName, sessionId, lockHost: false, skipCurrentDir: true }
 }

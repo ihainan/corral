@@ -105,9 +105,11 @@ const agentOrder = await loadTS('../src/terminal/agentOrder.ts')
 
   const sess10 = { id: 's10', host_id: 10, persistence: 'herdr', meta: { t: 'herdr', workspaces: [] } }
   const sess20 = { id: 's20', host_id: 20, persistence: 'tmux', meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%1', cwd: '/work/tmux-proj' }] }] } }
+  const sess25 = { id: 's25', host_id: 25, persistence: 'tmux', meta: { t: 'tmux', workspaces: [{ agents: [{ pane_id: '%2', cwd: '/work/tmux-only' }] }] } }
   const sess30 = { id: 's30', host_id: 30, persistence: 'herdr', meta: { t: 'herdr', workspaces: [] } }
   assert.equal(policy.computeHostDefaultDir(sess10, store), '/srv/host10-app')
-  assert.equal(policy.computeHostDefaultDir(sess20, store), '/work/tmux-proj')
+  assert.equal(policy.computeHostDefaultDir(sess20, store), '/srv/host20-app', 'last-used folder on host must take priority over running agent folder')
+  assert.equal(policy.computeHostDefaultDir(sess25, store), '/work/tmux-only', 'falls back to running agent folder when host has no recent folders')
   assert.equal(policy.computeHostDefaultDir(sess30, store), '~/')
 
   // C08 fallback: legacy corral.newAgentDirs is used when a host has no entry yet in corral.newAgentDirsByHost.

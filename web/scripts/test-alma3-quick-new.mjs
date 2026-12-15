@@ -135,10 +135,37 @@ const policy = await loadTs('../src/terminal/newAgentPolicy.ts')
   assert.equal(policy.formatDisplayDir('/home/alice/projects/web', undefined), '/home/alice/projects/web')
   assert.equal(policy.formatDisplayDir('/srv/corral', 'alice'), '/srv/corral')
 
+  // dedupeHostDirs must NOT merge ~/api with /home/alice/api (real $HOME is unknown),
+  // only exact normalized duplicates like trailing slashes.
   assert.deepEqual(
-    policy.dedupeHostDirs(['/home/alice/api', '~/api/', '/srv/work'], 'alice'),
-    ['/home/alice/api', '/srv/work'],
+    policy.dedupeHostDirs(['/home/alice/api', '/home/alice/api/', '~/api', '~/api/', '/srv/work']),
+    ['/home/alice/api', '~/api', '/srv/work'],
   )
+  // Item 9: last-used folder on host goes before running agent's folder.
+  {
+    const mem = new Map()
+    const store = { get: (k) => mem.get(k) ?? null, set: (k, v) => mem.set(k, v) }
+    policy.writeRecentDirForHost(store, 7, '/srv/last-used')
+    const sess = {
+      id: 's7',
+      host_id: 7,
+      persistence: 'herdr',
+      meta: { t: 'herdr', workspaces: [{ agents: [{ pane_id: 'w1:p1', cwd: '/srv/running-first' }] }] },
+    }
+    assert.deepEqual(policy.computeHostDirs(sess, store), ['/srv/last-used', '/srv/running-first'])
+    assert.equal(policy.computeHostDefaultDir(sess, store), '/srv/last-used')
+  }
+  // Item 6: buildTerminalNewAgentAsk targets terminal's host & mux session without leaking convo dir.
+  assert.deepEqual(
+    policy.buildTerminalNewAgentAsk({ id: 'sess-b', host_id: 2, host_name: 'beta', persistence: 'herdr' }),
+    { hostId: 2, hostName: 'beta', sessionId: 'sess-b', lockHost: false, skipCurrentDir: true },
+  )
+  assert.deepEqual(
+    policy.buildTerminalNewAgentAsk({ id: 'plain-b', host_id: 2, host_name: 'beta', persistence: 'none' }),
+    { hostId: 2, hostName: 'beta', sessionId: undefined, lockHost: false, skipCurrentDir: true },
+  )
+  // Item 12: dead symbols removed
+  assert.equal('NEW_AGENT_ARIA_KEY' in policy, false, 'unused NEW_AGENT_ARIA_KEY must be removed')
 }
 
 // 3. Canonical agent order & preflight agent merge
@@ -187,6 +214,7 @@ const policy = await loadTs('../src/terminal/newAgentPolicy.ts')
   assert.match(newAgentSrc, /currentDir/)
   assert.match(newAgentSrc, /initialFocus='\.new-agent-kinds \[role="radio"\]\[aria-checked="true"\]'/)
   assert.doesNotMatch(newAgentSrc, /<datalist\b/)
+  assert.doesNotMatch(newAgentSrc, /\bdirInputRef\b/)
 
   const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
   assert.doesNotMatch(appCss, /\.quick-new\b/)
