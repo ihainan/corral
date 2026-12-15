@@ -4,7 +4,7 @@ import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Chevron
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
-import { resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
+import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
@@ -7087,53 +7087,58 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               stopLabel: t('convo.stop'),
               showEscHint: !isTouch && stopPlacement.escStops,
             })
-            const fmtTip = (key: I18nKey, shortcut?: string) =>
-              t(key) + (shortcut ? t('convo.sendTip.keyWrap', { key: shortcut }) : '')
+            const showStop = stopPlacement.inComposer
+            const showPrimary = !showStop && tipPlan.showPrimary
+            const secondaryMenuItems: (MenuItem | null)[] = showPrimary
+              ? [
+                  tipPlan.alt
+                    ? {
+                        label: t(tipPlan.alt.labelKey),
+                        icon:
+                          tipPlan.alt.kind === 'queueAfter' ? (
+                            <ListPlus size={16} aria-hidden="true" />
+                          ) : (
+                            <CornerRightUp size={16} aria-hidden="true" />
+                          ),
+                        keys: tipPlan.alt.shortcut ? [tipPlan.alt.shortcut] : undefined,
+                        onSelect: () => send(true),
+                      }
+                    : null,
+                  stopPlacement.inHeaderMenu
+                    ? {
+                        label: t('convo.stop'),
+                        icon: <CircleStop size={16} aria-hidden="true" />,
+                        disabled: stopAttrs.disabled,
+                        title: stopNote,
+                        hint: stopNote,
+                        onSelect: () => press('stop'),
+                      }
+                    : null,
+                ]
+              : []
             return (
-              <>
-                {tipPlan.alt && (
-                  <ComposerActionBtn
-                    className={'composer-send is-alt' + (tipPlan.alt.showTextOnWide || tipPlan.alt.showTextOnNarrow ? ' is-labeled' : '')}
-                    ariaLabel={t(tipPlan.alt.labelKey)}
-                    tip={fmtTip(tipPlan.alt.tipKey, tipPlan.alt.shortcut)}
-                    onClick={() => send(true)}
-                  >
-                    {tipPlan.alt.kind === 'queueAfter' ? (
-                      <ListPlus size={15} strokeWidth={2} aria-hidden="true" />
-                    ) : (
-                      <CornerRightUp size={15} strokeWidth={2} aria-hidden="true" />
-                    )}
-                    <span className="composer-send-label composer-send-label-full">{t(tipPlan.alt.labelKey)}</span>
-                    <span className="composer-send-label composer-send-label-short" aria-hidden="true">{t(tipPlan.alt.shortLabelKey)}</span>
-                  </ComposerActionBtn>
-                )}
-                {stopPlacement.inComposer && (
-                  <button
-                    type="button"
-                    className="composer-send is-stop"
-                    disabled={stopAttrs.disabled}
-                    onClick={() => press('stop')}
-                    aria-label={stopAttrs.ariaLabel}
-                    title={stopAttrs.title}
-                  >
-                    <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-                  </button>
-                )}
-                {tipPlan.showPrimary && (
-                  <ComposerActionBtn
-                    className={'composer-send' + (tipPlan.primaryShowLabel ? ' is-labeled' : '')}
-                    ariaLabel={t(tipPlan.primaryLabelKey)}
-                    tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
-                    disabled={sending || !!blocked || (!draft.trim() && !up)}
-                    onClick={() => send()}
-                  >
-                    <ArrowUp size={tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
-                    {tipPlan.primaryShowLabel && (
+              <ComposerActionBtn
+                className={showStop ? 'composer-send is-stop' : 'composer-send' + (showPrimary && tipPlan.primaryShowLabel ? ' is-labeled' : '')}
+                ariaLabel={showStop ? stopAttrs.ariaLabel : showPrimary ? t(tipPlan.primaryLabelKey) : t('term.send')}
+                tip={showStop ? stopAttrs.title : showPrimary ? formatComposerSendTip(tipPlan, t) : ''}
+                disabled={showStop ? stopAttrs.disabled : !showPrimary || sending || !!blocked || (!draft.trim() && !up)}
+                guardMode={showStop ? 'stop' : 'send'}
+                guardScope={cur.key}
+                menuLabel={t('convo.sendMenu')}
+                menuItems={secondaryMenuItems}
+                onClick={showStop ? () => press('stop') : () => send()}
+              >
+                {showStop ? (
+                  <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                ) : (
+                  <>
+                    <ArrowUp size={showPrimary && tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
+                    {showPrimary && tipPlan.primaryShowLabel && (
                       <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
                     )}
-                  </ComposerActionBtn>
+                  </>
                 )}
-              </>
+              </ComposerActionBtn>
             )
           })()}
         </div>
@@ -7577,6 +7582,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         ]
       : []),
     { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal },
+    stopPlacement.inHeaderMenu
+      ? {
+          label: t('convo.stop'),
+          icon: <CircleStop size={16} />,
+          disabled: interruptDisabled,
+          title: stopNote,
+          hint: stopNote,
+          keys: !isTouch && stopPlacement.escStops ? ['Esc'] : undefined,
+          onSelect: () => press('stop'),
+        }
+      : null,
     // (Toggle zoom in the CLI: in the session card's, not here as well — doc item 38.)
     canCliSwap
       ? {

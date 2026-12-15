@@ -2087,3 +2087,131 @@ func TestOpTablePruneDeterministicTieBreak(t *testing.T) {
 		}
 	}
 }
+
+func TestHandoffRollbackKeepsNewConnections(t *testing.T) {
+	// A failed handoff disconnects the clients it had, so that they resync to
+	// the rotated epoch. Clients that connect while accepting is paused, or as
+	// soon as they read the failure, are new: they must be served, not closed
+	// together with the old ones.
+	home := t.TempDir()
+	layout, err := ResolveLayout(PathOptions{Home: home, MachineID: "555500005555"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureLibDir(); err != nil {
+		t.Fatal(err)
+	}
+	if layout.SocketUsesTmpDir {
+		t.Cleanup(func() { _ = os.RemoveAll(layout.SocketDir) })
+	}
+	// (A new version that never becomes ready.)
+	v2Dir := filepath.Join(layout.LibDir, "corrald-0.2.0-200")
+	if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v2Bin := filepath.Join(v2Dir, "corrald")
+	if err := os.WriteFile(v2Bin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v2SHA, err := FileSHA256(v2Bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{})
+	srv, err := NewServer(ServerConfig{
+		Layout:       layout,
+		Build:        proto.BuildInfo{Version: "0.1.0", Release: 100},
+		ReadyTimeout: time.Second,
+		OnReady:      func() { close(ready) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	<-ready
+	defer func() { cancel(); <-done }()
+
+	old := dialRPC(t, layout.SocketPath)
+	defer old.close()
+	var health proto.HealthResult
+	if resp, _ := old.call(t, proto.MethodDaemonHealth, nil); resp.Error != nil {
+		t.Fatalf("health before handoff: %+v", resp.Error)
+	}
+
+	handoffErr := make(chan error, 1)
+	go func() {
+		handoffErr <- callLocalRPC(layout.SocketPath, proto.MethodDaemonHandoff, proto.HandoffParams{
+			Path: v2Bin, SHA256: v2SHA, Release: 200,
+		}, nil, 20*time.Second)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		srv.acceptMu.Lock()
+		paused := srv.acceptPaused && !srv.acceptInCall
+		srv.acceptMu.Unlock()
+		if paused {
+			break
+		}
+		select {
+		case err := <-handoffErr:
+			t.Fatalf("handoff ended before accepting was paused: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("accepting was never paused")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	const clients = 32
+	results := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		go func() {
+			results <- callLocalRPC(layout.SocketPath, proto.MethodDaemonHealth, nil, new(proto.HealthResult), 20*time.Second)
+		}()
+	}
+
+	// Hold the rollback right after it resumes accepting (it needs stateMu
+	// next) until every waiting client is connected: closing the old clients
+	// after that point would take the new ones too.
+	srv.stateMu.Lock()
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		srv.connMu.Lock()
+		n := len(srv.conns)
+		srv.connMu.Unlock()
+		if n >= clients {
+			break
+		}
+		if time.Now().After(deadline) {
+			srv.stateMu.Unlock()
+			t.Fatalf("%d of %d waiting clients connected after the rollback", n, clients)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	srv.stateMu.Unlock()
+
+	var rpcErr *proto.RPCError
+	if err := <-handoffErr; !errors.As(err, &rpcErr) || rpcErr.Code != proto.ErrHandoffFailed {
+		t.Fatalf("handoff to a version that never gets ready: %v, want handoff_failed", err)
+	}
+	if err := callLocalRPC(layout.SocketPath, proto.MethodDaemonHealth, nil, &health, 5*time.Second); err != nil {
+		t.Errorf("health right after the failure reply: %v", err)
+	}
+	for i := 0; i < clients; i++ {
+		if err := <-results; err != nil {
+			t.Errorf("client that connected while accepting was paused: %v", err)
+		}
+	}
+	_ = old.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := old.conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("client from before the handoff: read = %v, want EOF", err)
+	}
+}

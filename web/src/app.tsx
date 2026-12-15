@@ -8,7 +8,8 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
 import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
-import { api, ApiError, bumpAuthGen, errorText, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
@@ -122,7 +123,8 @@ export function App() {
     return () => window.removeEventListener('storage', onStorage)
   }, [])
   useEffect(() => installLeaveGuard(() => getPrefs().confirmLeave), [])
-  const [error, setError] = useState(false)
+  const [bootError, setBootError] = useState<BootErrorState | null>(null)
+  const bootRetryRef = useRef<(() => void) | null>(null)
   const path = usePath()
   const tabs = useTabsMode()
   const bootUser = useRef('') // (who the start-up answer was for: not asked again for them)
@@ -141,8 +143,67 @@ export function App() {
     setMFARequiredHandler(() => {
       patchMe({ mfa_required: true })
     })
-    api<Bootstrap>('GET', '/api/bootstrap', undefined, { timeoutMs: 20000 })
-      .then((b) => {
+    const cfg = (
+      globalThis as {
+        __corralBootRetry?: {
+          timeoutMs?: number
+          revealErrorMs?: number
+          staleInFlightMs?: number
+          baseMs?: number
+          maxMs?: number
+          jitter?: number
+          maxRetryAfterMs?: number
+          onBootSuccess?: () => void
+        }
+      }
+    ).__corralBootRetry
+    const runner = createBootRetryRunner<Bootstrap>({
+      fetchBootstrap: async (signal) => {
+        const sentGen = authGen()
+        const b = await api<Bootstrap>('GET', '/api/bootstrap', undefined, {
+          timeoutMs: cfg?.timeoutMs ?? BOOT_TIMEOUT_MS,
+          signal,
+          noEarlyRetry: true,
+        })
+        if (authGen() !== sentGen) throw new ApiError(0, 'aborted', '')
+        if (!b || typeof b !== 'object') throw new ApiError(0, 'network', t('error.network'))
+        return b
+      },
+      isHidden: () => document.hidden,
+      revealErrorMs: cfg?.revealErrorMs,
+      staleInFlightMs: cfg?.staleInFlightMs,
+      baseMs: cfg?.baseMs,
+      maxMs: cfg?.maxMs,
+      jitter: cfg?.jitter,
+      maxRetryAfterMs: cfg?.maxRetryAfterMs,
+      onFailure: () => {
+        clearEarly()
+      },
+      onAbortStale: () => {
+        clearEarly()
+      },
+      onErrorStateChange: (state) => {
+        setBootError(state)
+      },
+      onUnauthorized: () => {
+        clearEarly()
+        setBootError(null)
+        if (!booted.current) {
+          booted.current = true
+          setBoot({
+            version: '',
+            setup_needed: false,
+            default_language: '',
+            forwarding: false,
+            code: false,
+            upload_max_bytes: 0,
+            recording: false,
+            user: null,
+          })
+        }
+      },
+      onSuccess: (b) => {
+        if (booted.current) return
         applyDefaultLanguage(b.default_language)
         setExitedAgentsEnabled(!!b.exited_agents)
         loadedVersion.current = b.version
@@ -161,6 +222,7 @@ export function App() {
           clearQuickNewMemory()
           setStorageUser(null)
         }
+        setBootError(null)
         setBoot(b)
         setMe(b.user)
         alertsFor(b.user?.id ?? null) // (also signed out while no page was open)
@@ -174,8 +236,26 @@ export function App() {
         }
         bootUser.current = b.user ? `${b.user.id} ${!!b.user.must_change_password} ${!!b.user.mfa_required}` : ''
         if (b.user && !b.user.must_change_password && !b.user.mfa_required) syncPrefsFromServer(b.user.id, getLang())
-      })
-      .catch(() => setError(true))
+        cfg?.onBootSuccess?.()
+      },
+    })
+    const onVis = () => runner.onVisibilityChange()
+    const onOnline = () => runner.onOnline()
+    const onPageShow = (e: PageTransitionEvent) => runner.onPageShow(e.persisted)
+    const offAuth = onAuthChange(() => runner.cancel())
+    bootRetryRef.current = () => runner.retryNow()
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('pageshow', onPageShow)
+    runner.start()
+    return () => {
+      runner.cancel()
+      bootRetryRef.current = null
+      offAuth()
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('pageshow', onPageShow)
+    }
   }, [])
 
   // What was kept of one account's sessions and conversations (to switch
@@ -224,13 +304,24 @@ export function App() {
       .catch(() => {})
   }, [me?.id, me?.must_change_password, me?.mfa_required]) // (also once a required password change or two-step setup is done)
 
-  if (error) {
+  if (!boot && bootError) {
+    const title = bootError.retrying ? t('boot.unreachableTitle') : t('boot.failedTitle')
+    const note = bootError.retrying ? t('boot.retryingNote') : errorText(bootError.error)
     return (
       <div className="auth-wrap">
-        <div className="auth">
-          <p className="lead">{t('error.network')}</p>
-          <button className="btn" onClick={() => reloadPage()}>{t('common.retry')}</button>
-        </div>
+        <main className="auth">
+          <div className="auth-brand">
+            <div className="brand">
+              <BrandMark />
+              {t('app.name')}
+            </div>
+          </div>
+          <div className="form">
+            <h1>{title}</h1>
+            <p className="lead" role="status" aria-live="polite">{note}</p>
+            <button type="button" className="btn btn-block" onClick={() => bootRetryRef.current?.()}>{t('common.retry')}</button>
+          </div>
+        </main>
       </div>
     )
   }

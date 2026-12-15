@@ -586,23 +586,24 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(r.showBadge, true, 'header badge must remain shown for mixed work')
     assert.equal(r.suppressBgStatus, true, 'header bg text suppressed because badge is shown')
 
-    // Even when the command is also in convoRunning (so RunningWork displays both),
-    // mixed work still keeps the header badge visible per rule ("只要有子智能体以外的项目，胶囊照常显示").
+    // When the command IS in convoRunning (so RunningWork displays both),
+    // both live items are covered by the running strip so the header badge hides.
     const rLogCmd = evalHeaderAndStrip({
       herdrTasks,
-      convoRunning: [{ id: 'cmd-1', kind: 'cmd', what: 'Run tests', cmd: 'pnpm test' }],
+      convoRunning: [{ id: 'cmd-1', kind: 'cmd', what: 'Run tests', cmd: 'pnpm test', ts: new Date(1700000200000).toISOString() }],
       barPrimary: 'bg',
     })
-    assert.equal(rLogCmd.covered, false, 'mixed log cmd + subagent must NOT hide header badge')
-    assert.equal(rLogCmd.showBadge, true, 'header badge stays visible for mixed log cmd + subagent')
+    assert.equal(rLogCmd.covered, true, 'mixed log cmd + subagent both in strip must be marked covered')
+    assert.equal(rLogCmd.showBadge, false, 'header badge must hide when both subagent and log cmd are in strip')
+    assert.equal(rLogCmd.suppressBgStatus, true, 'header bg text must stay suppressed while strip covers both')
   }
 
-  // (c) Commands only -> covered=false, badge shown
+  // (c) Commands only: host-only (absent from strip) keeps badge; log-tracked (in strip) hides badge
   {
     const herdrTasks = rowTasks([], { n: 1, list: [{ task: 'cmd-only', title: 'npm run watch', since: 1700000200000 }] })
     const rHost = evalHeaderAndStrip({ herdrTasks, barPrimary: 'bg' })
     assert.equal(rHost.bgSummary.count, 1)
-    assert.equal(rHost.covered, false, 'host cmd-only must NOT be covered')
+    assert.equal(rHost.covered, false, 'host cmd-only (not in strip) must NOT be covered')
     assert.equal(rHost.showBadge, true, 'header badge stays visible for host cmd-only')
 
     const rLog = evalHeaderAndStrip({
@@ -611,8 +612,9 @@ for (const state of ['working', 'blocked', 'idle']) {
     })
     assert.equal(rLog.bgSummary.count, 1)
     assert.equal(rLog.showRunning, true)
-    assert.equal(rLog.covered, false, 'log cmd-only must NOT hide header badge')
-    assert.equal(rLog.showBadge, true, 'header badge stays visible for log cmd-only')
+    assert.equal(rLog.covered, true, 'log cmd-only already in visible strip must be covered')
+    assert.equal(rLog.showBadge, false, 'header badge must hide when sole log cmd is in visible strip')
+    assert.equal(rLog.suppressBgStatus, true, 'header bg text must stay suppressed while strip shows the cmd')
   }
 
   // (d) Subagents + ended inspectable items -> covered=false, badge shown
@@ -776,10 +778,10 @@ for (const state of ['working', 'blocked', 'idle']) {
     )
     assert.equal(
       isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: mixedStaleBg, runningItems: mixedRunning }),
-      false,
-      `${cli}: mixed promoted CLI + plain cmd must NOT hide header badge`,
+      true,
+      `${cli}: mixed promoted CLI + plain cmd both in runningItems must hide header badge`,
     )
-    // Even if plain cmd is host-only (not in runningItems), mixed work MUST keep badge visible
+    // If plain cmd is host-only (not in runningItems), mixed work MUST keep badge visible
     assert.equal(
       isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: mixedStaleBg, runningItems }),
       false,
@@ -1027,7 +1029,7 @@ for (const state of ['working', 'blocked', 'idle']) {
       assert.equal(rHost.badge.endedCount, 3)
       assert.equal(rHost.bgSummary.count, 2, `${cli}: bgSummary still preserves full live count (2) for sidebar/SessionCard/sheet`)
 
-      // Log-tracked plain cmd alongside promoted CLI -> plain cmd still stays uncovered (1), CLI still covered (not double-counted)
+      // Log-tracked plain cmd alongside promoted CLI -> BOTH are in runningItems, so only ended badge remains!
       const rLog = evalRound2({
         herdrTasks: herdrMixed,
         convoRunning: [
@@ -1036,8 +1038,11 @@ for (const state of ['working', 'blocked', 'idle']) {
         ],
         endedCmds: ended3,
       })
-      assert.equal(rLog.badge.mode, 'live', `${cli}: mixed promoted CLI + log plain cmd keeps live badge visible`)
-      assert.equal(rLog.badge.count, 1, `${cli}: mixed badge counts only uncovered plain cmd (1), not covered CLI`)
+      assert.equal(rLog.badge.mode, 'ended', `${cli}: mixed promoted CLI + log plain cmd both in strip -> only ended badge remains`)
+      assert.equal(rLog.badge.count, 3, `${cli}: ended badge counts ended cmds (3), not covered live items`)
+      assert.equal(rLog.badge.uncoveredLiveCount, 0)
+      assert.equal(rLog.badge.allLiveCoveredByStrip, true)
+      assert.equal(rLog.suppressBgStatus, true, `${cli}: header bg status suppressed when strip covers all live items`)
       assert.equal(rLog.badge.endedCount, 3)
     }
 
@@ -1102,6 +1107,226 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(rStop.badge.mode, 'none', 'hasStopNote hides ended badge')
     const rNoConvo = evalRound2({ endedCmds: ended3, hasConvo: false, barPrimary: 'idle', hasBg: false })
     assert.equal(rNoConvo.badge.mode, 'none', 'hasConvo=false hides ended badge')
+  }
+}
+
+// 11. Single-surface display matrix (each live background item appears in EXACTLY ONE
+//     surface across: running strip, header live badge, and header fallback status text):
+//     subagent only / cmd only / both / promoted cmd / synthetic host ID / overflow / ended / strip hidden
+{
+  const nowMs = Date.now()
+  const startedMs = nowMs - 120_000
+  const startedIso = new Date(startedMs).toISOString()
+  const ended2 = [
+    { id: 'end-1', what: 'Build', cmd: 'pnpm build', ts: new Date(startedMs - 60_000).toISOString(), ended_at: new Date(startedMs - 30_000).toISOString(), status: 'done', code: 0 },
+    { id: 'end-2', what: 'Lint', cmd: 'make lint', ts: new Date(startedMs - 25_000).toISOString(), ended_at: new Date(startedMs - 10_000).toISOString(), status: 'done', code: 0 },
+  ]
+
+  function evalMatrix({
+    bgSummary,
+    runningItems,
+    termShown = false,
+    convoStatus = 'ready',
+    hasConvo = true,
+    hasStopNote = false,
+    failing = false,
+    barPrimary = 'bg',
+    hasBg = true,
+  }) {
+    const showRunning = shouldShowRunningStrip({ termShown, convoStatus, runningCount: runningItems.length })
+    const badge = resolveHeaderBgBadge({
+      runningStripShown: showRunning,
+      bgSummary,
+      runningItems,
+      hasStopNote,
+      hasConvo,
+      convoStatus,
+    })
+    const showLiveBadge = badge.mode === 'live'
+    const suppressStatus = shouldSuppressHeaderBgStatus({
+      bgBadgeShown: showLiveBadge,
+      coveredByRunningStrip: badge.allLiveCoveredByStrip,
+      barPrimary,
+      failing,
+      hasStopNote,
+    })
+    const showBgNote = shouldShowHeaderBgNote({
+      bgBadgeShown: showLiveBadge,
+      coveredByRunningStrip: badge.allLiveCoveredByStrip,
+      barPrimary: 'done',
+      hasBg,
+    })
+    const statusTextShown = !suppressStatus && barPrimary === 'bg' && !failing && !hasStopNote
+    const stripCount = showRunning ? runningItems.length : 0
+    const badgeLiveCount = showLiveBadge ? badge.count : 0
+    return { showRunning, badge, showLiveBadge, suppressStatus, showBgNote, statusTextShown, stripCount, badgeLiveCount }
+  }
+
+  function assertExactlyOnce(label, res, totalLive) {
+    // Strip items + header live badge count + fallback status text (which stands in for all live when neither strip nor badge shows)
+    // must cover every live item exactly once without duplication or total disappearance.
+    const fallbackCovered = res.statusTextShown ? totalLive : 0
+    assert.equal(
+      res.stripCount + res.badgeLiveCount + fallbackCovered,
+      totalLive,
+      `${label}: expected each live item to surface once (strip=${res.stripCount}, badge=${res.badgeLiveCount}, statusFallback=${fallbackCovered}, total=${totalLive})`,
+    )
+  }
+
+  // (1) Subagent only
+  {
+    const live = [{ kind: 'agent', id: 'sub-1', name: 'Explore', since: startedMs, live: true }]
+    const runningItems = [{ id: 'sub-1', kind: 'agent', what: 'Explore', ts: startedIso }]
+    const r = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems })
+    assert.equal(r.badge.mode, 'none')
+    assert.equal(r.suppressStatus, true)
+    assert.equal(r.showBgNote, false)
+    assertExactlyOnce('subagent-only', r, 1)
+  }
+
+  // (2) Command only (in strip -> badge hidden, status suppressed; host-only -> badge shows 1)
+  {
+    const live = [{ kind: 'cmd', id: 'cmd-1', name: 'Watch tests', cmd: 'pnpm test --watch', since: startedMs, live: true }]
+    const runningItems = [{ id: 'cmd-1', kind: 'cmd', what: 'Watch tests', cmd: 'pnpm test --watch', ts: startedIso }]
+    const rInStrip = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems })
+    assert.equal(rInStrip.badge.mode, 'none', 'cmd-only in visible strip must hide header badge')
+    assert.equal(rInStrip.badge.allLiveCoveredByStrip, true)
+    assert.equal(rInStrip.suppressStatus, true, 'cmd-only in visible strip must not fall back to header bg status text')
+    assert.equal(rInStrip.showBgNote, false, 'cmd-only in visible strip must not show done barBgNote')
+    assertExactlyOnce('cmd-only-in-strip', rInStrip, 1)
+
+    const rHostOnly = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems: [] })
+    assert.equal(rHostOnly.badge.mode, 'live', 'host-only cmd absent from strip must show header live badge')
+    assert.equal(rHostOnly.badge.count, 1)
+    assert.equal(rHostOnly.suppressStatus, true)
+    assertExactlyOnce('cmd-only-host-only', rHostOnly, 1)
+  }
+
+  // (3) Both subagent and command (both in strip -> badge hidden; host-only cmd -> badge=1)
+  {
+    const live = [
+      { kind: 'agent', id: 'sub-1', name: 'Audit PR', since: startedMs, live: true },
+      { kind: 'cmd', id: 'cmd-1', name: 'Run server', cmd: 'npm run dev', since: startedMs + 1000, live: true },
+    ]
+    const runningBoth = [
+      { id: 'sub-1', kind: 'agent', what: 'Audit PR', ts: startedIso },
+      { id: 'cmd-1', kind: 'cmd', what: 'Run server', cmd: 'npm run dev', ts: new Date(startedMs + 1000).toISOString() },
+    ]
+    const rBoth = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems: runningBoth })
+    assert.equal(rBoth.badge.mode, 'none', 'subagent + cmd both in strip must hide header badge')
+    assert.equal(rBoth.badge.allLiveCoveredByStrip, true)
+    assert.equal(rBoth.suppressStatus, true)
+    assert.equal(rBoth.showBgNote, false)
+    assertExactlyOnce('both-in-strip', rBoth, 2)
+
+    const rMixedHost = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems: [runningBoth[0]] })
+    assert.equal(rMixedHost.badge.mode, 'live')
+    assert.equal(rMixedHost.badge.count, 1)
+    assert.equal(rMixedHost.suppressStatus, true)
+    assertExactlyOnce('subagent-in-strip-cmd-host-only', rMixedHost, 2)
+  }
+
+  // (4) Promoted command (stale cmd id in bgSummary matched by promoted agent's task id in runningItems)
+  {
+    const live = [{ kind: 'cmd', id: 'b-codex-1', name: 'Codex review', cmd: 'codex exec review', since: startedMs, live: true }]
+    const runningItems = [{ id: '22222222-3333-4444-8555-666666666602', kind: 'agent', agent: 'codex', task: 'b-codex-1', what: 'Codex review', cmd: 'codex exec review', ts: startedIso }]
+    const r = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems })
+    assert.equal(r.badge.mode, 'none')
+    assert.equal(r.suppressStatus, true)
+    assertExactlyOnce('promoted-cmd', r, 1)
+  }
+
+  // (5) Synthetic host IDs (env-N, codex-N, monitor-N, agy-N) matching real log task ID via sameBgCmd
+  for (const synthId of ['env-4242', 'codex-9101', 'monitor-77', 'agy-888']) {
+    const live = [{ kind: 'cmd', id: synthId, name: 'Sleep watcher', cmd: 'sleep 120', since: startedMs, fromHost: true, live: true }]
+    const runningItems = [{ id: 'toolu_real_1', kind: 'cmd', what: 'Sleep watcher', cmd: 'sleep 120', ts: new Date(startedMs + 1500).toISOString() }]
+    const r = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems })
+    assert.equal(r.badge.mode, 'none', `${synthId}: synthetic host cmd matching real log cmd via sameBgCmd must hide badge`)
+    assert.equal(r.badge.allLiveCoveredByStrip, true)
+    assert.equal(r.suppressStatus, true)
+    assertExactlyOnce(`synthetic-${synthId}`, r, 1)
+  }
+  // Synthetic host ID with truncated (>= 80 rune) command must NOT falsely match (fails closed)
+  {
+    const longCmd = 'python3 scripts/run_long_task.py --config=/srv/corral/very-long-config-path-name-here --verbose'
+    assert.ok(longCmd.length >= 80)
+    const live = [{ kind: 'cmd', id: 'env-5555', name: 'Long task', cmd: longCmd.slice(0, 80), since: startedMs, fromHost: true, live: true }]
+    const runningItems = [{ id: 'toolu_real_long', kind: 'cmd', what: 'Long task', cmd: longCmd, ts: startedIso }]
+    assert.equal(countUncoveredLiveBgItems({ runningStripShown: true, bgSummary: { live, overflowCount: 0 }, runningItems }), 1)
+  }
+  // Synthetic host ID with start time > 5s apart must NOT match (different execution)
+  {
+    const live = [{ kind: 'cmd', id: 'env-6666', name: 'Sleep', cmd: 'sleep 120', since: startedMs + 10_000, fromHost: true, live: true }]
+    const runningItems = [{ id: 'toolu_real_old', kind: 'cmd', what: 'Sleep', cmd: 'sleep 120', ts: startedIso }]
+    assert.equal(countUncoveredLiveBgItems({ runningStripShown: true, bgSummary: { live, overflowCount: 0 }, runningItems }), 1)
+  }
+  // Two distinct real-ID cmds with identical text within 5s where only 1 is in strip: 2nd must remain uncovered!
+  {
+    const live = [
+      { kind: 'cmd', id: 'b-real-1', name: 'Sleep 1', cmd: 'sleep 60', since: startedMs, live: true },
+      { kind: 'cmd', id: 'b-real-2', name: 'Sleep 2', cmd: 'sleep 60', since: startedMs + 1000, live: true },
+    ]
+    const runningItems = [{ id: 'b-real-1', kind: 'cmd', what: 'Sleep 1', cmd: 'sleep 60', ts: startedIso }]
+    const r = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems })
+    assert.equal(r.badge.mode, 'live', 'second distinct real-ID cmd absent from strip must remain uncovered')
+    assert.equal(r.badge.count, 1)
+    assertExactlyOnce('two-real-ids-one-in-strip', r, 2)
+  }
+
+  // (6) With overflow
+  {
+    const live = [{ kind: 'cmd', id: 'cmd-1', name: 'Watch', cmd: 'pnpm watch', since: startedMs, live: true }]
+    const runningItems = [{ id: 'cmd-1', kind: 'cmd', what: 'Watch', cmd: 'pnpm watch', ts: startedIso }]
+    const r = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 2 }, runningItems })
+    assert.equal(r.badge.mode, 'live')
+    assert.equal(r.badge.count, 2, 'badge counts only uncovered overflow')
+    assert.equal(r.suppressStatus, true)
+    assertExactlyOnce('with-overflow', r, 3)
+  }
+
+  // (7) With ended items (cmd only covered by strip + ended -> mode='ended', count=2, status suppressed)
+  {
+    const live = [{ kind: 'cmd', id: 'cmd-1', name: 'Watch', cmd: 'pnpm watch', since: startedMs, live: true }]
+    const runningItems = [{ id: 'cmd-1', kind: 'cmd', what: 'Watch', cmd: 'pnpm watch', ts: startedIso }]
+    const r = evalMatrix({ bgSummary: { live, ended: ended2, overflowCount: 0 }, runningItems })
+    assert.equal(r.badge.mode, 'ended', 'cmd covered by strip + ended -> ended badge')
+    assert.equal(r.badge.count, 2)
+    assert.equal(r.badge.allLiveCoveredByStrip, true)
+    assert.equal(r.suppressStatus, true)
+    assert.equal(r.showBgNote, false)
+    assertExactlyOnce('cmd-covered-with-ended', r, 1)
+  }
+
+  // (8) Strip not visible (terminal view / convoStatus=none / convoStatus=loading)
+  {
+    const live = [
+      { kind: 'agent', id: 'sub-1', name: 'Explore', since: startedMs, live: true },
+      { kind: 'cmd', id: 'cmd-1', name: 'Watch', cmd: 'pnpm watch', since: startedMs, live: true },
+    ]
+    const runningItems = [
+      { id: 'sub-1', kind: 'agent', what: 'Explore', ts: startedIso },
+      { id: 'cmd-1', kind: 'cmd', what: 'Watch', cmd: 'pnpm watch', ts: startedIso },
+    ]
+    const rTerm = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems, termShown: true })
+    assert.equal(rTerm.showRunning, false)
+    assert.equal(rTerm.badge.mode, 'live')
+    assert.equal(rTerm.badge.count, 2)
+    assert.equal(rTerm.suppressStatus, true)
+    assertExactlyOnce('strip-hidden-terminal', rTerm, 2)
+
+    const rNone = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems, convoStatus: 'none' })
+    assert.equal(rNone.showRunning, false)
+    assert.equal(rNone.badge.mode, 'live')
+    assert.equal(rNone.badge.count, 2)
+    assert.equal(rNone.suppressStatus, true)
+    assertExactlyOnce('strip-hidden-none', rNone, 2)
+
+    const rLoading = evalMatrix({ bgSummary: { live, ended: [], overflowCount: 0 }, runningItems, convoStatus: 'loading' })
+    assert.equal(rLoading.showRunning, false)
+    assert.equal(rLoading.badge.mode, 'none')
+    assert.equal(rLoading.statusTextShown, true, 'when neither strip nor badge is visible, header status text must appear')
+    assert.equal(rLoading.showBgNote, true)
+    assertExactlyOnce('strip-hidden-loading', rLoading, 2)
   }
 }
 

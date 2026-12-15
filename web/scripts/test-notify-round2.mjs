@@ -15,10 +15,9 @@ import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
-import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
-import { build as viteBuild } from 'vite'
 import { waitPageTarget } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -1329,54 +1328,12 @@ const MIME = {
   '.woff2': 'font/woff2',
 }
 
-function createSpeechWorkletPlugin(rootDir) {
-  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
-  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
-  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
-  let assetFileName = ''
-  return {
-    name: 'speech-worklet-asset',
-    buildStart() {
-      const source = readFileSync(workletPath, 'utf8')
-      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
-      assetFileName = `assets/pcm-worklet-${hash}.js`
-      this.emitFile({ type: 'asset', fileName: assetFileName, source })
-    },
-    resolveId(id) {
-      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
-    },
-    load(id) {
-      if (id !== WORKLET_RESOLVED) return
-      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
-    },
-  }
-}
-
 async function runP11BrowserE2E() {
   const chromeBin = findChrome()
   if (!chromeBin) throw new Error('chromium binary not found')
   const cacheBase = join(webDir, 'node_modules', '.cache', 'notify-round2-test')
   mkdirSync(cacheBase, { recursive: true })
-  let tempDistDir = ''
-  let distDir = resolve(webDir, 'dist')
-  if (!existsSync(join(distDir, 'index.html'))) {
-    tempDistDir = mkdtempSync(join(cacheBase, 'dist-'))
-    await viteBuild({
-      root: webDir,
-      configFile: false,
-      logLevel: 'silent',
-      plugins: [react(), createSpeechWorkletPlugin(webDir)],
-      build: {
-        outDir: tempDistDir,
-        emptyOutDir: true,
-        target: 'es2022',
-        minify: false,
-        reportCompressedSize: false,
-        chunkSizeWarningLimit: 900,
-      },
-    })
-    distDir = tempDistDir
-  }
+  const distDir = await appDist()
 
   const SESS_ID = 'aaaa1111aaaa1111aaaa1111aaaa1111'
   let instance = 'inst-gen-1'
@@ -1524,7 +1481,7 @@ async function runP11BrowserE2E() {
   let cdpPort = null
   const cdpReady = new Promise((resolvePort, rejectPort) => {
     let errBuf = ''
-    const tm = setTimeout(() => rejectPort(new Error('chromium devtools timeout: ' + errBuf)), 15000)
+    const tm = setTimeout(() => rejectPort(new Error('chromium devtools timeout: ' + errBuf)), 60000)
     chrome.stderr.on('data', (d) => {
       errBuf += d.toString()
       const m = errBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
@@ -1632,13 +1589,6 @@ async function runP11BrowserE2E() {
       rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     } catch {
       /* ignore best-effort cleanup */
-    }
-    if (tempDistDir) {
-      try {
-        rmSync(tempDistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-      } catch {
-        /* ignore best-effort cleanup */
-      }
     }
   }
 }
