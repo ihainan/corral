@@ -790,7 +790,7 @@ async function runBrowserTests(bin) {
       await setViewportAndOpen(1440, 900, 'light', lang, '/settings/sysconf/features')
       const expectLabel =
         lang === 'zh-CN'
-          ? '对话视图无法识别或回答被拒时通知管理员'
+          ? '对话页无法识别或回答被拒时通知管理员'
           : 'Notify administrators on terminal fallbacks or answer refusals'
       await waitFor(
         `(document.querySelector('main.page')?.textContent || '').includes(${JSON.stringify(expectLabel)})`,

@@ -847,7 +847,7 @@ const appCssSource = readFileSync(
 {
   const { classifyInPageAlert, formatCardText, formatStatusLabel, shouldAutoDismissKind } = logicMod
   assert.equal(
-    classifyInPageAlert({ title: 'Terminal fallback (claude)', title_zh: '对话视图退回终端（claude）', kind: 'diagnostic' }),
+    classifyInPageAlert({ title: 'Terminal fallback (claude)', title_zh: '对话页退回终端（claude）', kind: 'diagnostic' }),
     'diagnostic',
     'diagnostic kind must classify distinctly (not needs/failed)',
   )
@@ -855,7 +855,7 @@ const appCssSource = readFileSync(
   assert.equal(formatStatusLabel('diagnostic', 'en'), 'Diagnostic')
   assert.equal(shouldAutoDismissKind('diagnostic'), false, 'diagnostic alerts must persist until opened or dismissed')
 
-  const zhCard = formatCardText('对话视图退回终端（claude）', '回答确认页底部出现无法识别的内容 · 累计 1 次', 'diagnostic', 'zh-CN', '', { agent: 'claude' })
+  const zhCard = formatCardText('对话页退回终端（claude）', '回答确认页底部出现无法识别的内容 · 累计 1 次', 'diagnostic', 'zh-CN', '', { agent: 'claude' })
   assert.equal(zhCard.status, '诊断提醒')
   assert.ok(!zhCard.statusMetaLine.includes('出错停止'), `diagnostic card must not say 出错停止: ${zhCard.statusMetaLine}`)
 

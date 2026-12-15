@@ -1214,7 +1214,7 @@ func buildScreenFallbackAdminNote(items []screenFallbackAlert, now time.Time) no
 		}
 		return notify.Note{
 			Title:    fmt.Sprintf("Terminal fallback (%s)", it.agent),
-			TitleZh:  fmt.Sprintf("对话视图退回终端（%s）", it.agent),
+			TitleZh:  fmt.Sprintf("对话页退回终端（%s）", it.agent),
 			Body:     fmt.Sprintf("%s · %d %s (%s)", descEn, it.hitCount, hitWord, it.rule),
 			BodyZh:   fmt.Sprintf("%s · 累计 %d 次（%s）", descZh, it.hitCount, it.rule),
 			Agent:    it.agent,
@@ -1247,7 +1247,7 @@ func buildScreenFallbackAdminNote(items []screenFallbackAlert, now time.Time) no
 	}
 	return notify.Note{
 		Title:    fmt.Sprintf("Terminal fallbacks (%d patterns)", len(items)),
-		TitleZh:  fmt.Sprintf("对话视图退回终端（%d 种形状）", len(items)),
+		TitleZh:  fmt.Sprintf("对话页退回终端（%d 种形状）", len(items)),
 		Body:     bodyEn,
 		BodyZh:   bodyZh,
 		URL:      "/admin/audit?tab=fallbacks",
