@@ -431,9 +431,27 @@ func TestNormalizeSpinnerTitle(t *testing.T) {
 			t.Errorf("normalizeSpinnerTitle(%q) = %q, want %q", f+" Fix auth", got, want)
 		}
 	}
-	// Multi-rune leading spinner collapses to one canonical rune.
-	if got := normalizeSpinnerTitle("⠂⠐ Fix auth"); got != want {
-		t.Errorf("multi-rune spinner: got %q, want %q", got, want)
+	// Only a single leading spinner rune followed by whitespace or end-of-string is normalized.
+	if got := normalizeSpinnerTitle("* 项目"); got != string(canonicalSpinnerRune)+" 项目" {
+		t.Errorf("single spinner + space: got %q", got)
+	}
+	if got := normalizeSpinnerTitle("** 项目"); got != "** 项目" {
+		t.Errorf("double asterisk must NOT collapse: got %q, want %q", got, "** 项目")
+	}
+	if normalizeSpinnerTitle("* 项目") == normalizeSpinnerTitle("** 项目") {
+		t.Errorf("* 项目 and ** 项目 must remain distinct so renaming notifies")
+	}
+	if got := normalizeSpinnerTitle("*foo"); got != "*foo" {
+		t.Errorf("spinner glued to word must NOT normalize: got %q, want %q", got, "*foo")
+	}
+	if got := normalizeSpinnerTitle("⠂⠐ Fix auth"); got != "⠂⠐ Fix auth" {
+		t.Errorf("consecutive spinners without space must NOT collapse: got %q", got)
+	}
+	if got := normalizeSpinnerTitle("⠂"); got != string(canonicalSpinnerRune) {
+		t.Errorf("spinner at end of string: got %q, want %q", got, string(canonicalSpinnerRune))
+	}
+	if normalizeSpinnerTitle("○ 项目") != normalizeSpinnerTitle("● 项目") {
+		t.Errorf("○ 项目 and ● 项目 must stay equivalent animation frames")
 	}
 	// Leading whitespace before spinner is preserved while frame is normalized.
 	if got := normalizeSpinnerTitle("  ⠐ Fix auth"); got != "  "+want {

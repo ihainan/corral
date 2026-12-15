@@ -39,10 +39,11 @@ func isCodexSpinnerRune(r rune) bool {
 // prefix disappearance still notifies immediately.
 const canonicalSpinnerRune = '⠋'
 
-// normalizeSpinnerTitle collapses any leading run of spinner animation runes
-// (preserving leading whitespace before them and all text/whitespace after) to
-// canonicalSpinnerRune so pure frame ticks compare equal without hiding prefix
-// appearance/disappearance or non-spinner text changes.
+// normalizeSpinnerTitle replaces a single leading spinner animation rune
+// (after optional leading whitespace) with canonicalSpinnerRune only when it
+// is followed by whitespace or the end of the string. Consecutive symbol
+// prefixes such as "** 项目" or glued words like "*foo" are left untouched so
+// real renames still trigger notifications.
 func normalizeSpinnerTitle(s string) string {
 	if s == "" {
 		return ""
@@ -63,12 +64,11 @@ func normalizeSpinnerTitle(s string) string {
 		return s
 	}
 	j := i + sz
-	for j < len(s) {
-		r2, sz2 := utf8.DecodeRuneInString(s[j:])
-		if !isCodexSpinnerRune(r2) {
-			break
+	if j < len(s) {
+		next, _ := utf8.DecodeRuneInString(s[j:])
+		if !unicode.IsSpace(next) {
+			return s
 		}
-		j += sz2
 	}
 	return s[:i] + string(canonicalSpinnerRune) + s[j:]
 }
