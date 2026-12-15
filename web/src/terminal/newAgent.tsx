@@ -1410,6 +1410,9 @@ export function NewAgentDialog({
     const gen = ++historyGenRef.current
     const reqSid = sessId
     const reqSig = historyFilterSig
+    // Busy from here, not from the delayed request: "load earlier" pressed in between
+    // would fetch a page that the new list then overwrites.
+    setPoolBusy(true)
     let started = false
     const runFetch = async () => {
       if (started || gen !== historyGenRef.current) return
@@ -1417,7 +1420,6 @@ export function NewAgentDialog({
       listAbortRef.current?.abort()
       const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
       listAbortRef.current = ctl
-      setPoolBusy(true)
       setPoolError(null)
       setError('')
       try {
