@@ -518,7 +518,8 @@ async function runUnitRepros() {
       loadRef: { current: () => {} },
       authGen: () => 1,
       readAt: () => 1000,
-      noteSessions: () => {},
+      sessionsUpdateSeq: () => 0,
+      noteSessions: () => true, // (the list is accepted: no newer one was shown)
       isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
       inPlace: (x) => x,
       markRead: () => {},
@@ -901,7 +902,8 @@ async function runUnitRepros() {
       navigate: () => {},
       authGen: () => 1,
       readAt: () => 1000,
-      noteSessions: () => {},
+      sessionsUpdateSeq: () => 0,
+      noteSessions: () => true, // (the list is accepted: no newer one was shown)
       isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
       inPlace: (x) => x,
       markRead: () => {},
