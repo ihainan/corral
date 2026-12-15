@@ -774,27 +774,16 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 .composer-send svg { flex-shrink: 0; }
 .composer-send:hover { background: var(--accent-hover); }
 .composer-send.is-stop, .composer-send.is-stop:hover { background: var(--term-fg); color: var(--term-bg); }
-.composer-send.is-alt { background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
-.composer-send.is-alt:hover { background: color-mix(in srgb, var(--accent) 22%, var(--term-bg)); }
 .composer-send.is-labeled {
   width: auto; min-width: 36px; height: 32px; padding: 0 10px; border-radius: 999px;
   display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex-shrink: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
 }
-.composer-send.is-alt.is-labeled {
-  gap: 6px;
-}
 .composer-send-label { white-space: nowrap; }
-.composer-send-label-short { display: none; white-space: nowrap; }
 @media (max-width: 899.98px) {
   .composer-send.is-labeled { padding: 0 8px; gap: 4px; }
-  .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
-  .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
 .composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; flex-shrink: 0; }
-.composer-tip-wrap + .composer-tip-wrap,
-.composer-send + .composer-tip-wrap,
-.composer-tip-wrap + .composer-send { margin-left: 6px; }
 .composer-tip {
   position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 30; pointer-events: none;
   width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 6px 10px;
@@ -808,29 +797,20 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 }
 /* Nothing to send, or not now: a grey circle, not the accent's */
 .composer-send:disabled, .composer-send:disabled:hover { background: var(--term-line); color: var(--term-fg-3); cursor: default; }
-.composer-send + .composer-send { margin-left: 6px; }
 /* (A touch screen: 44 to touch, the circle 38 inside it, drawn by its shadow) */
 @media (pointer: coarse) {
   .composer-tools { height: 48px; }
   .composer-send { width: 44px; min-width: 44px; height: 44px; margin: 0 -2px 0 0; background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--accent); }
   .composer-send:hover { background: none; }
   .composer-send.is-stop, .composer-send.is-stop:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-fg); }
-  .composer-send.is-alt, .composer-send.is-alt:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
   .composer-send.is-labeled, .composer-send.is-labeled:hover {
     position: relative; width: auto; min-width: 36px; height: 36px; padding: 0 10px; margin: 0; border-radius: 999px;
     display: inline-flex; align-items: center; justify-content: center;
     box-shadow: none; background: var(--accent);
   }
-  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
-    background: color-mix(in srgb, var(--accent) 14%, var(--term-bg));
-  }
   .composer-send.is-labeled::after { content: ''; position: absolute; inset: -4px 0; }
   .composer-send:disabled, .composer-send:disabled:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-line); }
   .composer-send.is-labeled:disabled, .composer-send.is-labeled:disabled:hover { box-shadow: none; background: var(--term-line); }
-  .composer-send + .composer-send,
-  .composer-tip-wrap + .composer-tip-wrap,
-  .composer-send + .composer-tip-wrap,
-  .composer-tip-wrap + .composer-send { margin-left: 2px; }
 }
 @media (pointer: coarse) and (max-width: 899.98px) {
   .composer-send.is-labeled, .composer-send.is-labeled:hover { padding: 0 8px; }
@@ -1776,8 +1756,6 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .convo-runs.has-ctx .convo-runs-via { display: none; }
   .convo-runs-row.is-narrow-via { display: flex; }
   .composer-send.is-labeled { padding: 0 8px; gap: 4px; }
-  .composer-send.is-alt.is-labeled .composer-send-label-full { display: none; }
-  .composer-send.is-alt.is-labeled .composer-send-label-short { display: inline; }
 }
 @container convo-dock (max-width: 470px) {
   .convo-runs.has-ctx .convo-runs-branch { display: none; }
@@ -1791,13 +1769,6 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .composer-tools-full { display: none; }
   .composer-send { width: 36px; min-width: 36px; height: 36px; }
   .composer-send.is-labeled { width: auto; min-width: 36px; height: 36px; }
-}
-@container convo-dock (max-width: 360px) {
-  .composer-send.is-alt.is-labeled .composer-send-label,
-  .composer-send.is-alt.is-labeled .composer-send-label-full,
-  .composer-send.is-alt.is-labeled .composer-send-label-short { display: none; }
-  .composer-send.is-alt.is-labeled { width: 36px; min-width: 36px; height: 36px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
-  .composer-send.is-alt.is-labeled::after { content: none; }
 }
 @container convo-dock (max-width: 280px) {
   .composer-send.is-labeled .composer-send-label { display: none; }
@@ -5354,23 +5325,14 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
 @media (pointer: coarse) {
   .convo-dock .composer-send, .convo-dock .composer-send:hover { width: 44px; min-width: 44px; height: 44px; padding: 3px; box-shadow: none; background: var(--accent); background-clip: content-box; }
   .convo-dock .composer-send.is-stop, .convo-dock .composer-send.is-stop:hover { box-shadow: none; background: var(--term-fg); background-clip: content-box; }
-  .convo-dock .composer-send.is-alt, .convo-dock .composer-send.is-alt:hover { box-shadow: none; background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); background-clip: content-box; color: var(--term-accent-text); }
   .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover { width: auto; min-width: 36px; height: 36px; padding: 0 10px; background-clip: border-box; }
-  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 10px; background-clip: border-box; }
   .convo-dock .composer-send:disabled, .convo-dock .composer-send:disabled:hover { box-shadow: none; background: var(--term-line); background-clip: content-box; }
   .convo-dock .composer-send.is-labeled:disabled, .convo-dock .composer-send.is-labeled:disabled:hover { box-shadow: none; background: var(--term-line); background-clip: border-box; }
 }
 @media (pointer: coarse) and (max-width: 899.98px) {
-  .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover,
-  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 8px; }
+  .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover { padding: 0 8px; }
 }
 @media (pointer: coarse) {
-  @container convo-dock (max-width: 360px) {
-    .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover {
-      width: 44px; min-width: 44px; height: 44px; padding: 3px; margin: 0 -2px 0 0; border-radius: 50%;
-      display: grid; place-items: center; gap: 0; background-clip: content-box;
-    }
-  }
   @container convo-dock (max-width: 280px) {
     .convo-dock .composer-send.is-labeled, .convo-dock .composer-send.is-labeled:hover {
       width: 44px; min-width: 44px; height: 44px; padding: 3px; margin: 0 -2px 0 0; border-radius: 50%;

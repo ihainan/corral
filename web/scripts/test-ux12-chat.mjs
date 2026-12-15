@@ -162,13 +162,14 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   assert.equal(claude.primaryLabelKey, 'convo.sendQueue')
   assert.equal(claude.primaryShowLabel, true)
   assert.equal(claude.primaryTipKey, 'convo.sendTip.queue')
-  assert.equal(claude.alt?.showTextOnNarrow, true)
+  assert.equal(claude.alt?.kind, 'sendNow')
+  assert.equal(claude.alt?.labelKey, 'convo.claudeSendNow')
 
   const codex = resolveComposerSendTips({ agent: 'codex', working: true, hasDraft: true, canShowAlt: true, showShortcut: false, sendKey: 'Enter', sendNowKey: 'Ctrl+Enter' })
   assert.equal(codex.primaryLabelKey, 'convo.sendSteer')
   assert.equal(codex.primaryShowLabel, true)
   assert.equal(codex.alt?.kind, 'queueAfter')
-  assert.equal(codex.alt?.showTextOnNarrow, true)
+  assert.equal(codex.alt?.labelKey, 'convo.queueAfter')
 
   assert.ok(i18nSrc.includes("'convo.sendTip.queue': '排队：等这一步结束后送达'"))
   assert.ok(i18nSrc.includes("'convo.sendTip.queue': 'Queue: deliver once this step finishes'"))

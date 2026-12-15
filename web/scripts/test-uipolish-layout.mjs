@@ -737,13 +737,15 @@ function createMockApiHandler() {
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
     if (p === '/api/hosts') {
-      servedHostsGen = hostsGen
+      const gen = hostsGen
+      res.once('finish', () => { servedHostsGen = Math.max(servedHostsGen, gen) }) // (the page has it, not just asked for it)
       return sendJson(res, hosts)
     }
     if (p === '/api/hosts/1') return sendJson(res, hosts[0])
     if (p === '/api/shared') return sendJson(res, [])
     if (p === '/api/sessions' && req.method === 'GET') {
-      servedSessionsGen = sessionsGen
+      const gen = sessionsGen
+      res.once('finish', () => { servedSessionsGen = Math.max(servedSessionsGen, gen) })
       return sendJson(res, sessions)
     }
     if (p === '/api/sessions' && req.method === 'POST') {
@@ -2154,6 +2156,18 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               cls: d.className,
               title: (d.querySelector('h1, h2, .dlg-title, .dialog-title')?.textContent || d.getAttribute('aria-label') || '').trim().slice(0, 120),
             })),
+            newAgentDialog: (() => {
+              const d = document.querySelector('.new-agent-dialog');
+              if (!d) return null;
+              const submit = d.querySelector('button[type="submit"]');
+              return {
+                submit: submit ? { disabled: submit.disabled, text: submit.textContent.trim() } : null,
+                session: (d.querySelector('#new-agent-session-select')?.textContent || '').trim().slice(0, 80),
+                name: d.querySelector('#new-agent-new-session-name')?.value ?? null,
+                dir: d.querySelector('#new-agent-dir-input')?.value ?? null,
+                errors: [...d.querySelectorAll('[role="alert"], .new-agent-err, .field-error, #new-agent-new-session-err')].map((e) => e.textContent.trim().slice(0, 160)),
+              };
+            })(),
             filesDialogHtml: (document.querySelector('.files-dialog')?.outerHTML || '').slice(0, 3000),
             html: document.body.innerHTML.slice(0, 500),
           };
@@ -3202,12 +3216,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             expanded: document.getElementById('new-agent-session-select')?.getAttribute('aria-expanded'),
             dirScrollCount: window.__naDirScrollCount,
             dirScrollLeft: document.getElementById('new-agent-dir-input')?.scrollLeft,
-            optCount: document.querySelectorAll('.listbox-select-opt').length,
           })`)
           assert.ok(afterRealClick.dirScrollCount >= 1, `[listboxscroll E2E] directory input blur must fire scroll event (${JSON.stringify(afterRealClick)})`)
           assert.equal(afterRealClick.popOpen, true, `[listboxscroll E2E] session dropdown must stay open >= 500ms after real mouse click (${JSON.stringify(afterRealClick)})`)
           assert.equal(afterRealClick.expanded, 'true', '[listboxscroll E2E] trigger aria-expanded stays true')
-          assert.ok(afterRealClick.optCount >= 8, `[listboxscroll E2E] dropdown shows 6 existing + 2 new options (got ${afterRealClick.optCount})`)
+          // (The "new session" choices come with the host list, which may arrive after the dropdown opened.)
+          await waitFor(`document.querySelectorAll('.listbox-select-opt').length >= 8`, '[listboxscroll E2E] dropdown shows 6 existing + 2 new options')
 
           // Background unrelated container scroll (sidebar list) must NOT close the open dropdown
           await evalJson(`(() => {
@@ -3339,7 +3353,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await setLiveHosts([hostTmuxOnly])
           await setLiveSessions([])
           await triggerSessionsRefresh()
-          await new Promise((r) => setTimeout(r, 80))
           await openFullNewAgentDialog('hostsess E2E tmux-only')
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: empty tmux-only host opens directly into form')
           await evalJson(`document.getElementById('new-agent-session-select').click()`)
@@ -3359,6 +3372,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setInput('new-agent-new-session-name', 'gpu-run');
             setInput('new-agent-dir-input', '/srv/train');
           })()`)
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid tmux name enables submit')
           await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
           await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: tmux create+launch closed dialog')
           const tmuxOps = await getSessionOps()
@@ -3373,7 +3387,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await setLiveHosts([hostBoth])
           await setLiveSessions([])
           await triggerSessionsRefresh()
-          await new Promise((r) => setTimeout(r, 80))
           await openFullNewAgentDialog('hostsess E2E failure')
           await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: failure test dialog ready')
           await evalJson(`(() => {
@@ -3386,6 +3399,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setInput('new-agent-new-session-name', 'taken-name');
             setInput('new-agent-dir-input', '/srv/preserve-me');
           })()`)
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: failure test enables submit')
           await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
           await waitFor(`Boolean(document.querySelector('.new-agent-dialog .new-agent-err'))`, 'hostsess E2E: create failure error displayed')
           const preserved = await evalJson(`({
