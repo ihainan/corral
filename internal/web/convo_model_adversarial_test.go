@@ -316,15 +316,27 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
 	longSliceScr := rule + "\n❯ " + strings.Repeat("abcdefghij", 21) + "\n" + rule + "\n  ⏵⏵ auto mode on\n"
 	questionScr := "Do you want to run ls?\n❯ 1. Yes\n  2. No"
+	tornScr := "\n\n" + rule + "\n"
 
 	for _, mode := range []string{"herdr", "tmux"} {
 		for _, tc := range []struct {
 			name            string
 			gate            string // default "free"
 			msg             string // default "/compact"
+			initOwner       string // default "none"
+			initScreen      string // default paletteScr
 			initState       string // default "idle" (use "<empty>" for "")
-			frontFailAt     int    // the poll at which the instance check fails once (0 = never)
-			statusAt        int    // poll at which waiting() transiently reports a non-empty status
+			preFlipAtRead   int    // 1-based pre-Escape owner() call at which preOwner/preScreen take effect (0 = none)
+			preFlipAt       int    // 1-based pre-Escape sleep at which preOwner/preScreen/preState take effect (0 = none)
+			preOwner        string
+			preScreen       string
+			preState        string
+			preWhy          string
+			preFrontFailAt  int // 1-based pre-Escape sleep at which front() fails (returns 1)
+			prePaneMovedAt  int // 1-based pre-Escape sleep at which front() returns 22 (tmux only)
+			tmuxOnly        bool
+			frontFailAt     int // the poll at which the instance check fails once (0 = never)
+			statusAt        int // poll at which waiting() transiently reports a non-empty status
 			statusAtState   string
 			statusAtWhy     string
 			emptyStateAt    int // poll at which waiting() returns empty status (0 = never)
@@ -344,8 +356,9 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 			wantExit        int
 			wantEscapes     int
 			wantSleeps      int
+			wantPreReads    int // when > 0, assert exact owner() reads before Escape (or before owned())
 		}{
-			{name: "closes_at_poll_12", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12},
+			{name: "closes_at_poll_12", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12, wantPreReads: 1},
 			{name: "greyed_arg_hint_succeeds", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: hintMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
 			{name: "angle_bracket_arg_hint_succeeds", msg: "/model", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: angleHintMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
 			{name: "user_appended_text_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: appendedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
@@ -368,11 +381,25 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 			{name: "taken_retry_box_cleared_sets_gtaken_0", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/compact", secondOwner: "main", secondScreen: emptyMainScr, wantGTaken: "gtaken=1\n", wantExit: 0, wantEscapes: 1, wantSleeps: 1},
 			{name: "taken_retry_box_same_as_b1_mismatch_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/clear something else", secondOwner: "main", secondScreen: modifiedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
 			{name: "taken_retry_box_unreadable_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/compact", secondOwner: "main", secondScreen: paletteScr, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
+			{name: "pre_escape_torn_frame_then_palette_succeeds", initScreen: tornScr, preFlipAtRead: 2, preOwner: "none", preScreen: paletteScr, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 2, wantPreReads: 2},
+			{name: "pre_escape_torn_5_frames_6th_palette_succeeds", initScreen: tornScr, preFlipAt: 5, preOwner: "none", preScreen: paletteScr, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 6, wantPreReads: 6},
+			{name: "pre_escape_torn_then_main_no_escape_succeeds", initScreen: tornScr, preFlipAt: 2, preOwner: "main", preScreen: compactMainScr, wantExit: 0, wantEscapes: 0, wantSleeps: 2, wantPreReads: 3},
+			{name: "pre_escape_torn_then_subagent_refuses_16_no_escape", initScreen: tornScr, preFlipAt: 2, preOwner: "subagent", preScreen: "", wantExit: 16, wantEscapes: 0, wantSleeps: 2, wantPreReads: 3},
+			{name: "pre_escape_torn_then_question_refuses_5_no_escape", initScreen: tornScr, preFlipAt: 2, preState: "waiting", preWhy: "permission prompt", wantExit: 5, wantEscapes: 0, wantSleeps: 2},
+			{name: "pre_escape_torn_idle_gate_busy_refuses_5_no_escape", gate: "idle", initScreen: tornScr, preFlipAt: 1, preState: "busy", wantExit: 5, wantEscapes: 0, wantSleeps: 1},
+			{name: "pre_escape_torn_front_lost_refuses_16_no_escape", initScreen: tornScr, preFrontFailAt: 2, wantExit: 16, wantEscapes: 0, wantSleeps: 2},
+			{name: "pre_escape_torn_pane_moved_exits_22_no_escape", initScreen: tornScr, prePaneMovedAt: 2, tmuxOnly: true, wantExit: 22, wantEscapes: 0, wantSleeps: 2},
+			{name: "pre_escape_6_torn_frames_refuses_16_no_escape", initScreen: tornScr, wantExit: 16, wantEscapes: 0, wantSleeps: 5, wantPreReads: 6},
+			{name: "pre_escape_main_immediate_no_sleep_no_escape", initOwner: "main", initScreen: compactMainScr, wantExit: 0, wantEscapes: 0, wantSleeps: 0, wantPreReads: 1},
 		} {
+			if tc.tmuxOnly && mode != "tmux" {
+				continue
+			}
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				dir := t.TempDir()
 				keysLog := filepath.Join(dir, "keys")
 				sleepsLog := filepath.Join(dir, "sleeps")
+				preReadsLog := filepath.Join(dir, "pre_reads")
 				wantFile := filepath.Join(dir, "want")
 				msg := tc.msg
 				if msg == "" {
@@ -382,6 +409,14 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 				gateName := tc.gate
 				if gateName == "" {
 					gateName = "free"
+				}
+				initOwner := tc.initOwner
+				if initOwner == "" {
+					initOwner = "none"
+				}
+				initScreen := tc.initScreen
+				if initScreen == "" {
+					initScreen = paletteScr
 				}
 				initState := tc.initState
 				if initState == "" {
@@ -396,24 +431,39 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 					tailCall = "\ngate_enter\nsecond_call=2\nb1=$CASE_SECOND_B1\ngate_enter retry\nprintf 'gtaken=%s\\n' \"$_gtaken\"\n"
 				}
 				stubs := `
-kind=claude cx= cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0 second_call=0 b1=
+kind=claude cx= cmd1=/ p=p1 sock=sock tsock= escaped=0 pre_polls=0 polls=0 pre_reads=0 in_owned=0 second_call=0 b1=
 gate=$CASE_GATE
 f=$CASE_WANT_FILE
-front() { [ "$CASE_FRONT_FAILS_AT" = 0 ] || [ "$polls" != "$CASE_FRONT_FAILS_AT" ]; }
+front() {
+  if [ "$escaped" = 0 ]; then
+    if [ "$CASE_PRE_PANE_MOVED_AT" -gt 0 ] && [ "$pre_polls" = "$CASE_PRE_PANE_MOVED_AT" ]; then return 22; fi
+    if [ "$CASE_PRE_FRONT_FAIL_AT" -gt 0 ] && [ "$pre_polls" = "$CASE_PRE_FRONT_FAIL_AT" ]; then return 1; fi
+    return 0
+  fi
+  [ "$CASE_FRONT_FAILS_AT" = 0 ] || [ "$polls" != "$CASE_FRONT_FAILS_AT" ]
+}
 check_tmux_pane() { return 0; }
 date() { echo $((1000 + polls * CASE_DATE_STEP)); }
 waiting() {
-  if [ "$escaped" -gt 0 ] && [ "$CASE_STATUS_AT" -gt 0 ] && [ "$polls" = "$CASE_STATUS_AT" ]; then
+  if [ "$escaped" = 0 ]; then
+    if [ "$CASE_PRE_FLIP_AT" -gt 0 ] && [ "$pre_polls" -ge "$CASE_PRE_FLIP_AT" ] && [ -n "$CASE_PRE_STATE" ]; then
+      st=$CASE_PRE_STATE wf=$CASE_PRE_WHY
+    else
+      st=$CASE_INIT_STATE wf=
+    fi
+    return 0
+  fi
+  if [ "$CASE_STATUS_AT" -gt 0 ] && [ "$polls" = "$CASE_STATUS_AT" ]; then
     st=$CASE_STATUS_AT_STATE wf=$CASE_STATUS_AT_WHY; return 0
   fi
-  if [ "$escaped" -gt 0 ] && [ "$CASE_EMPTY_STATE_AT" -gt 0 ]; then
+  if [ "$CASE_EMPTY_STATE_AT" -gt 0 ]; then
     if [ "$CASE_EMPTY_STATE_KEEP" = true ] && [ "$polls" -ge "$CASE_EMPTY_STATE_AT" ]; then
       st= wf=; return 0
     elif [ "$polls" = "$CASE_EMPTY_STATE_AT" ]; then
       st= wf=; return 0
     fi
   fi
-  if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
+  if [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
     st=$CASE_NEXT_STATE wf=$CASE_NEXT_WHY
   else
     st=$CASE_INIT_STATE wf=
@@ -428,14 +478,31 @@ owner() {
     o=$CASE_SECOND_OWNER os=$CASE_SECOND_SCREEN
     return 0
   fi
-  if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
+  if [ "$escaped" = 0 ]; then
+    pre_reads=$((pre_reads + 1))
+    if [ "$in_owned" = 0 ]; then
+      printf '1\n' >>"$CASE_PRE_READS"
+    fi
+    if [ "$CASE_PRE_FLIP_AT_READ" -gt 0 ] && [ "$pre_reads" -ge "$CASE_PRE_FLIP_AT_READ" ]; then
+      o=$CASE_PRE_OWNER os=$CASE_PRE_SCREEN
+    elif [ "$CASE_PRE_FLIP_AT" -gt 0 ] && [ "$pre_polls" -ge "$CASE_PRE_FLIP_AT" ] && [ -n "$CASE_PRE_OWNER" ]; then
+      o=$CASE_PRE_OWNER os=$CASE_PRE_SCREEN
+    else
+      o=$CASE_INIT_OWNER os=$CASE_INIT_SCREEN
+    fi
+    return 0
+  fi
+  if [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
     o=$CASE_NEXT_OWNER os=$CASE_NEXT_SCREEN
   else
     o=none os=$CASE_INIT_SCREEN
   fi
 }
-owned() { owner 1; [ "$o" = main ] || exit 16; }
-sleep() { polls=$((polls + 1)); printf '%s\n' "$1" >>"$CASE_SLEEPS"; }
+owned() { in_owned=1; owner 1; in_owned=0; [ "$o" = main ] || exit 16; }
+sleep() {
+  if [ "$escaped" = 0 ]; then pre_polls=$((pre_polls + 1)); else polls=$((polls + 1)); fi
+  printf '%s\n' "$1" >>"$CASE_SLEEPS"
+}
 herdr() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 `
@@ -444,8 +511,17 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 					"mode="+mode,
 					"CASE_GATE="+gateName,
 					"CASE_WANT_FILE="+wantFile,
+					"CASE_INIT_OWNER="+initOwner,
 					"CASE_INIT_STATE="+initState,
-					"CASE_INIT_SCREEN="+paletteScr,
+					"CASE_INIT_SCREEN="+initScreen,
+					"CASE_PRE_FLIP_AT_READ="+strconv.Itoa(tc.preFlipAtRead),
+					"CASE_PRE_FLIP_AT="+strconv.Itoa(tc.preFlipAt),
+					"CASE_PRE_OWNER="+tc.preOwner,
+					"CASE_PRE_SCREEN="+tc.preScreen,
+					"CASE_PRE_STATE="+tc.preState,
+					"CASE_PRE_WHY="+tc.preWhy,
+					"CASE_PRE_FRONT_FAIL_AT="+strconv.Itoa(tc.preFrontFailAt),
+					"CASE_PRE_PANE_MOVED_AT="+strconv.Itoa(tc.prePaneMovedAt),
 					"CASE_FLIP_AT="+strconv.Itoa(tc.flipAt),
 					"CASE_FRONT_FAILS_AT="+strconv.Itoa(tc.frontFailAt),
 					"CASE_STATUS_AT="+strconv.Itoa(tc.statusAt),
@@ -463,6 +539,7 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 					"CASE_SECOND_SCREEN="+tc.secondScreen,
 					"CASE_LOG="+keysLog,
 					"CASE_SLEEPS="+sleepsLog,
+					"CASE_PRE_READS="+preReadsLog,
 				)
 				out, err := c.CombinedOutput()
 				code := 0
@@ -475,12 +552,17 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 				}
 				keysBytes, _ := os.ReadFile(keysLog)
 				sleepsBytes, _ := os.ReadFile(sleepsLog)
+				preReadsBytes, _ := os.ReadFile(preReadsLog)
 				gotEscapes := strings.Count(string(keysBytes), "\n")
 				gotSleeps := strings.Count(string(sleepsBytes), "\n")
+				gotPreReads := strings.Count(string(preReadsBytes), "\n")
 				if code != tc.wantExit || gotEscapes != tc.wantEscapes || gotSleeps != tc.wantSleeps {
-					t.Fatalf("got (exit=%d escapes=%d sleeps=%d out=%q keys=%q), want (exit=%d escapes=%d sleeps=%d)",
-						code, gotEscapes, gotSleeps, string(out), string(keysBytes),
+					t.Fatalf("got (exit=%d escapes=%d sleeps=%d preReads=%d out=%q keys=%q), want (exit=%d escapes=%d sleeps=%d)",
+						code, gotEscapes, gotSleeps, gotPreReads, string(out), string(keysBytes),
 						tc.wantExit, tc.wantEscapes, tc.wantSleeps)
+				}
+				if tc.wantPreReads > 0 && gotPreReads != tc.wantPreReads {
+					t.Fatalf("pre-Escape owner reads = %d, want %d", gotPreReads, tc.wantPreReads)
 				}
 				if tc.wantGTaken != "" && string(out) != tc.wantGTaken {
 					t.Fatalf("stdout = %q, want %q", string(out), tc.wantGTaken)

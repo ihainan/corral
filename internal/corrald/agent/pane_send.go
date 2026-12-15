@@ -1355,31 +1355,52 @@ func (r *gatedRun) pasted() {
 
 func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	if r.kind == "claude" && !r.pg.cx && (r.pg.gate == "free" || r.pg.gate == "idle") && r.cmd1 == '/' && !r.paletteEscaped {
-		if !r.front() {
+		// Re-read up to gatedPaletteOdd frames (50 ms apart) when the screen
+		// looks unrecognized (oVal=="none" and not yet a palette), so a redraw
+		// right after paste does not skip Escape and fall into exit 16.
+		hadStatus := false
+		isPalette := false
+		for pre := 0; pre < gatedPaletteOdd; pre++ {
+			if pre > 0 && !r.sleep(gatedPaletteStep) {
+				return 6, false
+			}
+			if !r.front() {
+				if r.paneMoved {
+					return exitTmuxPaneMoved, false
+				}
+				return 16, false
+			}
+			r.waiting()
 			if r.paneMoved {
 				return exitTmuxPaneMoved, false
 			}
-			return 16, false
-		}
-		r.waiting()
-		if r.paneMoved {
-			return exitTmuxPaneMoved, false
-		}
-		if r.pg.gate == "idle" {
-			if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
-				return 5, false
+			if r.pg.gate == "idle" {
+				if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
+					return 5, false
+				}
+			} else if r.st == "title-unread" || r.st == "waiting" {
+				if !(r.st == "waiting" && r.wf == "dialog open") {
+					return 5, false
+				}
 			}
-		} else if r.st == "title-unread" || r.st == "waiting" {
-			if !(r.st == "waiting" && r.wf == "dialog open") {
-				return 5, false
+			if r.st != "" {
+				hadStatus = true
+			} else if hadStatus {
+				continue
+			}
+			r.owner(true)
+			if r.paneMoved {
+				return exitTmuxPaneMoved, false
+			}
+			if r.oVal != "none" {
+				break
+			}
+			if r.osStr != "" && claudePalette(r.osStr) {
+				isPalette = true
+				break
 			}
 		}
-		hadStatus := r.st != ""
-		r.owner(true)
-		if r.paneMoved {
-			return exitTmuxPaneMoved, false
-		}
-		if r.oVal == "none" && r.osStr != "" && claudePalette(r.osStr) {
+		if isPalette {
 			if r.p.Mode == "tmux" {
 				if _, ok := r.verifyTmuxOwnership(); !ok {
 					return exitTmuxPaneMoved, false
