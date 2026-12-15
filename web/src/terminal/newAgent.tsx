@@ -32,7 +32,6 @@ import {
   decideHistoryEnterAction,
   dedupeHostDirs,
   formatDisplayDir,
-  formatHistoryProjectParts,
   formatShortDir,
   historyRowKey,
   isAgentModelCacheStale,
@@ -53,6 +52,7 @@ import {
   readLastKindForHost,
   reconcileUncertainNewAgent,
   resolveEffortState,
+  resolveHistorySearchRow,
   resolveHistorySelection,
   resolveHostAgentKinds,
   resolveNewAgentDraft,
@@ -194,17 +194,6 @@ const SUB_PLACEMENT = 'corral.subagentPlacement'
 const lastPlacement = (): Placement => (local.get(SUB_PLACEMENT) === 'workspace' ? 'workspace' : 'split')
 
 const herdrOf = (s: SessionInfo) => (isReadyHerdrMeta(s) && s.meta?.t === 'herdr' ? s.meta : null)
-
-function centerHitSnippet(text: string, query: string): string {
-  const segs = splitHighlightSegments(text, query)
-  const hitIdx = segs.findIndex((s) => s.hit)
-  if (hitIdx < 0) return text
-  let beforeLen = 0
-  for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
-  const maxLead = 10
-  if (beforeLen <= maxLead) return text
-  return '…' + text.slice(beforeLen - maxLead).replace(/^\s+/, '')
-}
 
 function historyLocale(): string {
   if (typeof document !== 'undefined') {
@@ -3610,8 +3599,17 @@ export function NewAgentDialog({
     const selected = resolvedPickedKey === rowKey && !(isNarrow && historyView === 'list')
     const rawTitle = o.title === '(first message too long)' ? '' : (o.title || '')
     const title = rawTitle || o.first || (o.long_first ? t('newAgent.history.longFirstTitle') : o.id.slice(0, 8))
-    const lastText = o.last && o.last !== title ? o.last : o.first && o.first !== title ? o.first : ''
-    const projParts = formatHistoryProjectParts(o)
+    const rowMatch = resolveHistorySearchRow({
+      title,
+      first: o.first,
+      last: o.last,
+      dir: o.dir,
+      repo: o.repo,
+      worktree: o.worktree,
+      id: o.id,
+      snippet: o.snippet,
+      query: isSearchMode ? searchQ : '',
+    })
     const exactTip = formatHistoryFullTooltipTime(o.modified)
     return (
       <button
@@ -3651,14 +3649,21 @@ export function NewAgentDialog({
               </span>
             </span>
           </span>
-          {(o.snippet || lastText) && (
+          {rowMatch.secondLineText && (
             <span className="hist-row-t2">
               {o.snippet ? (
-                renderHighlighted(centerHitSnippet(o.snippet, searchQ), searchQ)
+                renderHighlighted(rowMatch.secondLineText, searchQ)
+              ) : isSearchMode ? (
+                <>
+                  {rowMatch.secondLineIsFirst && (
+                    <span className="hist-row-k hist-row-k-first">{t('newAgent.history.firstPrefix')}</span>
+                  )}
+                  {renderHighlighted(rowMatch.secondLineText, searchQ)}
+                </>
               ) : (
                 <>
-                  {!isSearchMode && <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>}
-                  {isSearchMode ? renderHighlighted(lastText, searchQ) : lastText}
+                  <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>
+                  {rowMatch.secondLineText}
                 </>
               )}
             </span>
@@ -3666,14 +3671,30 @@ export function NewAgentDialog({
           <span className="hist-row-t3" title={o.dir}>
             <Folder size={12} aria-hidden="true" />
             <span className="hist-row-proj">
-              <span className="hist-row-repo">{projParts.repoName}</span>
-              {projParts.worktreeName && (
+              {isSearchMode && rowMatch.dirPathSnippet ? (
+                <span className="hist-row-repo">{renderHighlighted(rowMatch.dirPathSnippet, searchQ)}</span>
+              ) : (
                 <>
-                  <span className="hist-row-sep" aria-hidden="true">/</span>
-                  <span className="hist-row-wt">{projParts.worktreeName}</span>
+                  <span className="hist-row-repo">
+                    {isSearchMode ? renderHighlighted(rowMatch.repoText, searchQ) : rowMatch.repoText}
+                  </span>
+                  {rowMatch.worktreeText && (
+                    <>
+                      <span className="hist-row-sep" aria-hidden="true">/</span>
+                      <span className="hist-row-wt">
+                        {isSearchMode ? renderHighlighted(rowMatch.worktreeText, searchQ) : rowMatch.worktreeText}
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </span>
+            {isSearchMode && rowMatch.matchedIdText && (
+              <span className="hist-row-id" title={o.id}>
+                <span className="hist-row-sep" aria-hidden="true">·</span>
+                <span className="hist-row-id-txt">{renderHighlighted(rowMatch.matchedIdText, searchQ)}</span>
+              </span>
+            )}
           </span>
         </span>
       </button>

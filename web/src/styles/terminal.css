@@ -5289,6 +5289,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   color: var(--fg-3);
   margin-right: 6px;
 }
+.hist-row-k-first {
+  margin-right: 0;
+}
 .hist-row-t3 {
   display: flex;
   align-items: center;
@@ -5300,11 +5303,27 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .hist-row-t3 > svg { flex: none; }
 .hist-row-proj {
+  flex: 1 1 auto;
   display: flex;
   align-items: baseline;
   gap: 4px;
   min-width: 0;
   overflow: hidden;
+}
+.hist-row-id {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+}
+.hist-row-id-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .hist-row-sep {
   flex: none;

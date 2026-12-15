@@ -452,9 +452,11 @@ function createMockServer() {
           if (since > 0) pool = pool.filter((x) => x.modified >= since)
           if (until > 0) pool = pool.filter((x) => x.modified <= until)
           if (q) {
-            pool = pool.filter((x) =>
-              `${x.title || ''} ${x.first || ''} ${x.last || ''} ${x.dir} ${x.id}`.toLowerCase().includes(q),
-            )
+            const toks = q.split(/\s+/).filter(Boolean)
+            pool = pool.filter((x) => {
+              const hay = `${x.title || ''} ${x.first || ''} ${x.last || ''} ${x.dir} ${x.repo || ''} ${x.worktree || ''} ${x.id}`.toLowerCase()
+              return toks.every((tok) => hay.includes(tok))
+            })
           }
 
           const hasMore = !cursor && !kindParam && !project && since === 0 && until === 0
@@ -1096,6 +1098,47 @@ try {
   }
   await checkMarkVisible('1440px')
 
+  // Task A: search result row explains why it matched (first message, multi-token, title-all, dir, ID)
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, 'first-message hit shown and highlighted')
+  const firstHitRow = await evalJson(`({
+    t2: document.querySelector('.hist-row .hist-row-t2')?.textContent || '',
+    prefix: document.querySelector('.hist-row .hist-row-k-first')?.textContent || '',
+    mark: document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent || '',
+  })`)
+  assert.equal(firstHitRow.prefix, '开头：', `first-message hit must show 开头： prefix, got ${JSON.stringify(firstHitRow)}`)
+  assert.equal(firstHitRow.mark, 'sdk-cli')
+  await checkMarkVisible('1440px-first-hit')
+
+  // Multi-token split across title and first message -> both highlighted
+  await setInputValue('.hist-search input', '双栏 sdk-cli')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-tt .hist-mark') && document.querySelector('.hist-row .hist-row-t2 .hist-mark')`, 'multi-token split highlights both title and first message')
+  const multiHitRow = await evalJson(`({
+    ttMark: document.querySelector('.hist-row .hist-row-tt .hist-mark')?.textContent || '',
+    t2Mark: document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent || '',
+    prefix: document.querySelector('.hist-row .hist-row-k-first')?.textContent || '',
+  })`)
+  assert.equal(multiHitRow.ttMark, '双栏')
+  assert.equal(multiHitRow.t2Mark, 'sdk-cli')
+  assert.equal(multiHitRow.prefix, '开头：')
+
+  // Title contains all tokens -> keep showing last message without 开头： prefix
+  await setInputValue('.hist-search input', '双栏 检索')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && !document.querySelector('.hist-row .hist-row-k-first') && document.querySelector('.hist-row .hist-row-t2')?.textContent?.includes('watchdog')`, 'title-all keeps last message')
+
+  // Dir parent segment hit -> dir row highlights matched directory segment
+  await setInputValue('.hist-search input', 'corral-wt')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'corral-wt'`, 'dir parent hit highlighted in dir row')
+
+  // Conversation ID hit -> dir row highlights matched ID
+  await setInputValue('.hist-search input', 'live-001')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'live-001'`, 'conversation ID hit highlighted in dir row')
+
+  // Restore PRAGMA query for subsequent body hit assertions
+  await setInputValue('.hist-search input', 'PRAGMA')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'PRAGMA body hits restored')
+
   // Verify search progress footer says "已查 … 还有更早的" + "继续查找"
   const searchState = await evalJson(`({
     progress: document.querySelector('.hist-foot-info')?.textContent?.trim(),
@@ -1457,7 +1500,12 @@ try {
   await checkGeometry('390-zh-light-list', { width: 390, mobile: true, inPreview: false })
   await shot('390-zh-light-list')
 
-  // Check E19 at 390px: body hit <mark> inside .hist-row-t2 is completely visible without right-edge clipping
+  // Check E19 & Task A at 390px: first-message hit & body hit <mark> inside .hist-row-t2 stay completely visible
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, '390 zh first-message hit rendered')
+  assert.equal(await evalJson(`document.querySelector('.hist-row .hist-row-k-first')?.textContent || ''`), '开头：')
+  await checkMarkVisible('390px-zh-first-hit')
+
   await setInputValue('.hist-search input', 'PRAGMA')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, '390 body hits rendered')
@@ -1489,6 +1537,10 @@ try {
   await openHistory({ lang: 'en', theme: 'light', width: 390, height: 844, mobile: true })
   await checkGeometry('390-en-light-list', { width: 390, mobile: true, inPreview: false })
   await shot('390-en-light-list')
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, '390 en first-message hit rendered')
+  assert.equal(await evalJson(`document.querySelector('.hist-row .hist-row-k-first')?.textContent || ''`), 'First: ')
+  await checkMarkVisible('390px-en-first-hit')
 
   await openHistory({ lang: 'en', theme: 'dark', width: 390, height: 844, mobile: true })
   await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
