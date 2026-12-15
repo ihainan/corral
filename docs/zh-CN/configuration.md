@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:3f93454d22f0 -->
+<!-- i18n-source: docs/configuration.md sha256:c8cacc13afb5 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -206,7 +206,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。按需开启后，在 `herdr` 与 `tmux` 后端下按服务端 HMAC 派生的不透明实例 ID（结合用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识）追踪已退出的智能体（Claude Code、Codex、Devin、OpenCode、Antigravity），并在 SQLite（`0054_exited_agents.sql`）中持久化。正常退出（退出码 `0`，或空闲/已完成窗格在无退出信息下关闭）离开「等你处理」并在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止，或工作中/待采集启动在无退出信息下消失记为 `exit_unknown`）留在「等你处理」并带**出错**标签直至查看，查看后仍在普通列表标为**已退出**并显示原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条（已读/正常 24 小时过期，未读异常 7 天过期）。默认 `tmux`（`remain-on-exit=off`、`tmux >= 3.2` 且无预置全局/会话 `remain-on-exit` 或 `pane-died` 钩子）下挂载一次性窗格级 `pane-died` 钩子，将退出码/信号写入 `~/.cache/corral/exits/` 后仅在 `#{pane_dead}` 且仍为原 `#{pane_pid}` 时关闭窗格。**开启后的已知限制**：精确采集需 `tmux >= 3.2`，且在活跃窗格 `respawn-pane` 时序、数据库写失败重试与长时运行 pending 过期、网关重启后的 `herdr` 恢复及进程信息缺失、以及个别前端历史实例选择时序上仍有边界限制。保持 `off` 时与关闭前基线行为一致（不装钩子、不请求 `/api/exited-agents`、不显示新界面、不启动后台清理、不写 `exited_agents`/`exited_pending_launches` 表）；此前已挂载到运行中窗格的钩子在退出时仍会执行一次，写入一个小退出文件并关闭窗格，数据库迁移 `0054_exited_agents.sql` 不会回滚。 | 否 |
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。按需开启后，在 `herdr` 与 `tmux` 后端下按服务端 HMAC 派生的不透明实例 ID（结合用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识）追踪已退出的智能体（Claude Code、Codex、Devin、OpenCode、Antigravity），并在 SQLite（`0054_exited_agents.sql`）中持久化。正常退出（退出码 `0`，或空闲/已完成窗格在无退出信息下关闭）离开「等你处理」并在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止，或工作中/待采集启动在无退出信息下消失记为 `exit_unknown`）留在「等你处理」并带**出错**标签直至查看，查看后仍在普通列表标为**已退出**并显示原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条（已读/正常 24 小时过期，未读异常 7 天过期）。默认 `tmux`（`remain-on-exit=off`、`tmux >= 3.2` 且无预置全局/会话 `remain-on-exit` 或 `pane-died` 钩子）下挂载一次性窗格级 `pane-died` 钩子，将退出码/信号写入 `~/.cache/corral/exits/` 后仅在 `#{pane_dead}` 且仍为原 `#{pane_pid}` 时关闭窗格。**开启后的已知限制**：精确采集需 `tmux >= 3.2`，且在活跃窗格 `respawn-pane` 时序、数据库写失败重试与长时运行 pending 过期、网关重启后的 `herdr` 恢复及进程信息缺失、以及个别前端历史实例选择时序上仍有边界限制。保持 `off` 时与关闭前基线行为一致（不装钩子、不请求 `/api/exited-agents`、不显示新界面、不启动后台清理、不写 `exited_agents`/`exited_pending_launches` 表）；此前已挂载到运行中窗格的钩子在退出时仍会执行一次，写入一个小退出文件并关闭窗格。注意：即使 `CORRAL_EXITED_AGENTS=off`，启动时仍会自动执行 SQLite 迁移 `0054_exited_agents.sql`；升级到本版本后，如需回滚到更早版本，必须先恢复升级前的数据库备份。 | 否 |
 
 ## `corralctl` 命令行
 

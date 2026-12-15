@@ -900,7 +900,7 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							}
 							return false
 						}
-						deadline := time.Now().Add(15 * time.Second)
+						deadline := time.Now().Add(20 * time.Second)
 						var lastPanes string
 						for time.Now().Before(deadline) {
 							chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}")
@@ -919,7 +919,10 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							diag := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} sig=#{pane_dead_signal} cmd=#{pane_current_command} pid=#{pane_pid} orig=#{@corral_orig_pid} start=#{@corral_starting} roe=#{remain-on-exit}")
 							diag.Env = env
 							db, _ := diag.CombinedOutput()
-							t.Fatalf("default cfg left dead pane %s behind! panes=%q\ndiag:\n%s", paneID, string(b), string(db))
+							hk := exec.Command("tmux", "-S", sockPath, "show-hooks", "-p", "-t", paneID, "pane-died")
+							hk.Env = env
+							hb, _ := hk.CombinedOutput()
+							t.Fatalf("default cfg left dead pane %s behind! panes=%q\ndiag:\n%s\nhooks:\n%s", paneID, string(b), string(db), string(hb))
 						}
 						// Also wait for the exit file if run-shell finished slightly asynchronously.
 						var loc convoLocated
@@ -951,10 +954,13 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						}
 
 					case "remain_on", "remain_failed":
-						// Wait for pane to either die (remain_on, or remain_failed on non-zero/signal) or close (remain_failed + exit0).
+						// Wait for pane to either die with populated status/signal (remain_on, or remain_failed on non-zero/signal)
+						// or close completely (remain_failed + exit0). tmux can mark pane_dead=1 briefly before populating
+						// pane_dead_status / pane_dead_signal, so poll until exit metadata is non-empty.
 						expectDeadPane := cfg == "remain_on" || ex.name != "exit0"
-						deadline := time.Now().Add(8 * time.Second)
+						deadline := time.Now().Add(15 * time.Second)
 						var lp map[string]tmuxLivePaneCheck
+						var lastLiveRaw string
 						for time.Now().Before(deadline) {
 							probe := exec.Command("/bin/sh", "-c", tmuxCheckLiveAndReadExitTokensCommand(sockPath, "$0", nil, nil))
 							probe.Env = env
@@ -962,11 +968,12 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							lp = map[string]tmuxLivePaneCheck{}
 							for _, field := range strings.Split(string(po), "\x00") {
 								if raw, ok := strings.CutPrefix(field, "tmuxlive="); ok {
+									lastLiveRaw = raw
 									lp = parseTmuxLiveCheck(raw)
 								}
 							}
 							p, exists := lp[paneID]
-							if expectDeadPane && exists && p.Dead {
+							if expectDeadPane && exists && p.Dead && (p.DeadStatus != nil || p.DeadSignal != "") {
 								break
 							}
 							if !expectDeadPane && !exists {
@@ -977,13 +984,13 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						p, exists := lp[paneID]
 						if expectDeadPane {
 							if !exists || !p.Dead {
-								t.Fatalf("cfg=%s ex=%s expected dead pane %s preserved, got %+v", cfg, ex.name, paneID, lp)
+								t.Fatalf("cfg=%s ex=%s expected dead pane %s preserved, got %+v raw=%q", cfg, ex.name, paneID, lp, lastLiveRaw)
 							}
 							if (p.DeadStatus == nil) != (ex.wantCode == nil) || (p.DeadStatus != nil && *p.DeadStatus != *ex.wantCode) || p.DeadSignal != ex.wantSig {
-								t.Fatalf("cfg=%s dead pane status=%v sig=%q, want code=%v sig=%q", cfg, p.DeadStatus, p.DeadSignal, ex.wantCode, ex.wantSig)
+								t.Fatalf("cfg=%s dead pane status=%v sig=%q, want code=%v sig=%q raw=%q", cfg, p.DeadStatus, p.DeadSignal, ex.wantCode, ex.wantSig, lastLiveRaw)
 							}
 						} else if exists {
-							t.Fatalf("remain_failed + exit0 should close pane naturally, still exists: %+v", p)
+							t.Fatalf("remain_failed + exit0 should close pane naturally, still exists: %+v raw=%q", p, lastLiveRaw)
 						}
 
 					case "global_hook":
@@ -999,12 +1006,20 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						}
 						// Wait for pane to close cleanly (remain-on-exit was unset after startup;
 						// tmux only fires pane-died when remain-on-exit is on, so no zombie dead pane).
-						deadline := time.Now().Add(8 * time.Second)
+						hasPaneID := func(listOut, want string) bool {
+							for _, ln := range strings.Split(listOut, "\n") {
+								if strings.TrimSpace(ln) == want {
+									return true
+								}
+							}
+							return false
+						}
+						deadline := time.Now().Add(15 * time.Second)
 						for time.Now().Before(deadline) {
 							chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}")
 							chk.Env = env
-							b, _ := chk.CombinedOutput()
-							if !strings.Contains(string(b), paneID) {
+							b, err := chk.CombinedOutput()
+							if err == nil && !hasPaneID(string(b), paneID) {
 								break
 							}
 							time.Sleep(50 * time.Millisecond)

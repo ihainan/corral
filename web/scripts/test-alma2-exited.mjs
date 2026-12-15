@@ -90,10 +90,61 @@ async function runFlagOffBrowserChecks(bin) {
   const sessFirst = '1111111111111111'
   const sessExited = '2222222222222222'
   const sessInst = '3333333333333333'
+  const sessTmuxA = 'aaaa1111aaaa1111'
+  const sessTmuxB = 'bbbb2222bbbb2222'
 
   let paneExitedStatus = 'done'
+  let sessionsMode = 'default'
 
-  const makeSessions = () => [
+  const makeSessions = () => {
+    if (sessionsMode === 'n2_step1') {
+      return [
+        {
+          id: sessTmuxA,
+          host_id: 1,
+          host_name: 'dev-host',
+          state: 'running',
+          persistence: 'tmux',
+          mux_session: 'dev',
+          created_at: nowSec - 300,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: 'dev',
+        },
+      ]
+    }
+    if (sessionsMode === 'n2_step2') {
+      return [
+        {
+          id: sessTmuxA,
+          host_id: 1,
+          host_name: 'dev-host',
+          state: 'running',
+          persistence: 'tmux',
+          mux_session: 'renamed',
+          created_at: nowSec - 300,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: 'renamed',
+        },
+        {
+          id: sessTmuxB,
+          host_id: 1,
+          host_name: 'dev-host',
+          state: 'running',
+          persistence: 'tmux',
+          mux_session: 'dev',
+          created_at: nowSec - 10,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: 'dev',
+        },
+      ]
+    }
+    return [
     {
       id: sessFirst,
       host_id: 1,
@@ -209,6 +260,7 @@ async function runFlagOffBrowserChecks(bin) {
       },
     },
   ]
+  }
 
   const readBody = (req) =>
     new Promise((resolveBody) => {
@@ -218,7 +270,7 @@ async function runFlagOffBrowserChecks(bin) {
     })
 
   const sendJson = (res, obj, status = 200) => {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' })
     res.end(JSON.stringify(obj))
   }
 
@@ -281,7 +333,16 @@ async function runFlagOffBrowserChecks(bin) {
         if (convoM) {
           const sid = convoM[1]
           convoRequests.push({ sid, pane: url.searchParams.get('pane') || '' })
-          const label = sid === sessExited ? 'Hello from session exited' : sid === sessInst ? 'Hello from session inst' : 'Hello from default'
+          const label =
+            sid === sessExited
+              ? 'Hello from session exited'
+              : sid === sessInst
+                ? 'Hello from session inst'
+                : sid === sessTmuxA
+                  ? 'Hello from tmux session A'
+                  : sid === sessTmuxB
+                    ? 'Hello from tmux session B'
+                    : 'Hello from default'
           return sendJson(res, {
             available: true,
             bind: { agent: 'claude', session: `sid-${sid}`, cwd: '/repo', pid: 4100, start: 100, pane: 'w1:p1', title: label },
@@ -482,8 +543,42 @@ async function runFlagOffBrowserChecks(bin) {
       `F7: Flag-OFF /unread body must strictly be {session}, got ${JSON.stringify(unreadPayloads[0].body)}`,
     )
 
+    // Round 6 N2 (P2): Restoring a saved tmux tab whose session A (originally named 'dev',
+    // saved key '1|tmux|dev') was renamed to 'renamed' while session B reused 'dev' MUST still
+    // select session A (by stable Corral session ID) when exited_agents is off, NOT session B.
+    sessionsMode = 'n2_step1'
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await send('Page.navigate', { url: 'about:blank' })
+    await new Promise((r) => setTimeout(r, 80))
+    await send('Page.navigate', { url: `${baseUrl}/` })
+    await waitFor(`document.readyState === 'complete'`, 'N2 origin load')
+    await evalJson(`localStorage.clear(); sessionStorage.clear()`)
+    convoRequests.length = 0
+    await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessTmuxA}` })
+    await waitFor(`(document.body?.innerText || '').includes('Hello from tmux session A')`, 'N2 step 1 open tmux session A (dev)')
+    await new Promise((r) => setTimeout(r, 200))
+
+    // Simulate external rename: A becomes 'renamed', new session B reuses 'dev'.
+    sessionsMode = 'n2_step2'
+    convoRequests.length = 0
+    await send('Page.navigate', { url: 'about:blank' })
+    await new Promise((r) => setTimeout(r, 80))
+    await send('Page.navigate', { url: `${baseUrl}/agents` })
+    await waitFor(
+      `(document.body?.innerText || '').includes('Hello from tmux session A') || (document.body?.innerText || '').includes('Hello from tmux session B')`,
+      'N2 step 2 restore saved tmux tab',
+    )
+    const n2State = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
+    assert.ok(
+      n2State.text.includes('Hello from tmux session A') &&
+        convoRequests.some((r) => r.sid === sessTmuxA) &&
+        !convoRequests.some((r) => r.sid === sessTmuxB),
+      `N2: restoring renamed tmux session A must select A (${sessTmuxA}), NOT B (${sessTmuxB}); href=${n2State.href} convoRequests=${JSON.stringify(convoRequests)}`,
+    )
+    sessionsMode = 'default'
+
     assert.equal(exitedRequests.length, 0, `Flag-OFF must make ZERO requests to /api/exited-agents*, got ${JSON.stringify(exitedRequests)}`)
-    console.log('alma2 exited flag-off browser checks: passed (phone-390 / tablet-820 / desktop-1440)')
+    console.log('alma2 exited flag-off browser checks: passed (phone-390 / tablet-820 / desktop-1440 + N2)')
   } finally {
     try {
       ws?.close()
@@ -687,12 +782,13 @@ async function main() {
     'AgentsChat must send round with /unread requests (#6)',
   )
 
-  // Review #23: picked resolution must match exact pick.key and pick.inst before falling back to session+pane,
-  // and URL address must carry inst for exited rows and parse both standalone exited session IDs and inst.
+  // Review #23 & Round 6 N2: when exitedAgentsOn is true, picked resolution matches exact pick.key
+  // and pick.inst before falling back to session+pane; when exitedAgentsOn is false, it restores the
+  // baseline lookup order (Corral session ID first, so renamed tmux sessions aren't hijacked by name reuse).
   assert.match(
     agentsChatSrc,
-    /const picked = pick\s*\?\s*\(pick\.key \? entries\.find\(\(e\) => e\.key === pick\.key\) : undefined\)/,
-    'AgentsChat must resolve picked by exact pick.key before session+pane (#23)',
+    /const picked = pick\s*\?\s*\(exitedAgentsOn && pick\.key \? entries\.find\(\(e\) => e\.key === pick\.key\) : undefined\)/,
+    'AgentsChat must gate pick.key-first resolution behind exitedAgentsOn (#23, N2)',
   )
   assert.match(
     agentsChatSrc,

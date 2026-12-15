@@ -777,19 +777,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // once, by one of them: picked by another, it is that entry.)
   const pickedSession = pick ? sessions?.find((x) => x.id === pick.s) : undefined
   const picked = pick
-    ? (pick.key ? entries.find((e) => e.key === pick.key) : undefined) ??
-      (pick.inst
+    ? (exitedAgentsOn && pick.key ? entries.find((e) => e.key === pick.key) : undefined) ??
+      (exitedAgentsOn && pick.inst
         ? entries.find((e) => e.row?.a.instance_id === pick.inst && (e.s.id === pick.s || e.s.standalone_exited)) ??
           entries.find((e) => e.row?.a.instance_id === pick.inst)
         : undefined) ??
-      (!pick.inst
-        ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '') && !e.row?.a.exited) ??
-          entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? ''))
+      (!(exitedAgentsOn && pick.inst)
+        ? (exitedAgentsOn
+            ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '') && !e.row?.a.exited)
+            : undefined) ?? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? ''))
         : undefined) ??
-      (!pick.inst && pickedSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
-      (!pick.inst && pickedSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(pickedSession)) : undefined) ??
-      (!pick.inst && pickedSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
-      (!pick.inst && pick.pane === undefined
+      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
+      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(pickedSession)) : undefined) ??
+      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
+      (!(exitedAgentsOn && pick.inst) && pick.pane === undefined
         ? entries.find((e) => e.s.id === pick.s && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.pane === e.s.meta.focused_pane) ??
           entries.find((e) => e.s.id === pick.s)
         : undefined) ??

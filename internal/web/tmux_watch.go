@@ -919,6 +919,9 @@ func newTmuxSessionTracker() *tmuxSessionTracker {
 }
 
 func (tr *tmuxSessionTracker) computeInstanceID(serverPID, serverStart, paneID string, procPID, procStart, panePID int64) string {
+	if !tr.exitedAgentsEnabled {
+		return ""
+	}
 	srvKey := tmuxServerIdentityKey(serverPID, serverStart)
 	procKey := tmuxProcIdentityKey(procPID, procStart, panePID, 0)
 	return exitedAgentInstanceID(tr.srv, tr.ownerID, tr.hostID, store.PersistTmux, srvKey, paneID, procKey)
@@ -2628,12 +2631,13 @@ type tmuxWatchManager struct {
 	turnBaselines    map[string]tmuxTurnBaseline
 
 	// Test hooks (nil/zero in production).
-	scanFn             func(ctx context.Context, client *ssh.Client) ([]byte, error)
-	nowFn              func() time.Time
-	beforeSeenPersist  func()
-	beforeScanApply    func() // called in scanOnce after unlocking w.mu during DB preload (N1 test hook)
-	inputNudgeThrottle time.Duration
-	nudgeDebounce      time.Duration
+	scanFn              func(ctx context.Context, client *ssh.Client) ([]byte, error)
+	nowFn               func() time.Time
+	beforeSeenPersist   func()
+	beforeUnreadPersist func()
+	beforeScanApply     func() // called in scanOnce after unlocking w.mu during DB preload (N1 test hook)
+	inputNudgeThrottle  time.Duration
+	nudgeDebounce       time.Duration
 }
 
 func (m *tmuxWatchManager) now() time.Time {
@@ -3969,7 +3973,10 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 	}
 	targetRound := st.round
 	targetSID := st.sid
-	targetInstID := st.instanceID
+	targetInstID := ""
+	if ws.tracker.exitedAgentsEnabled {
+		targetInstID = st.instanceID
+	}
 	ver := w.nextSeenVersionLocked(serverKey, paneID)
 	seenRec := store.AgentSeen{
 		Session: st.sid,
@@ -4196,7 +4203,10 @@ func (m *tmuxWatchManager) markUnreadInst(ctx context.Context, sess *term.Sessio
 		return false, nil
 	}
 	targetSID := st.sid
-	targetInstID := st.instanceID
+	targetInstID := ""
+	if ws.tracker.exitedAgentsEnabled {
+		targetInstID = st.instanceID
+	}
 	serverPID := st.serverPID
 	if serverPID == "" {
 		serverPID = ws.tracker.serverPID
@@ -4227,6 +4237,10 @@ func (m *tmuxWatchManager) markUnreadInst(ctx context.Context, sess *term.Sessio
 	}
 	ownerID, hostID := sess.OwnerID, sess.HostID
 	w.mu.Unlock()
+
+	if m.beforeUnreadPersist != nil {
+		m.beforeUnreadPersist()
+	}
 
 	if m.s != nil && m.s.store != nil && ownerID > 0 && hostID > 0 && serverPID != "" {
 		kctx, kcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -4276,7 +4290,8 @@ func (m *tmuxWatchManager) markUnreadInst(ctx context.Context, sess *term.Sessio
 		return false, nil
 	}
 	st = ws.tracker.panes[paneID]
-	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) || st.sid != targetSID || (targetInstID != "" && st.instanceID != targetInstID) {
+	instMismatch := ws.tracker.exitedAgentsEnabled && targetInstID != "" && st != nil && st.instanceID != targetInstID
+	if st == nil || (st.status != herdr.StatusIdle && st.status != herdr.StatusDone) || st.sid != targetSID || instMismatch {
 		// If the pane moved to exited during SQLite write, apply unread to that instance.
 		if ws.tracker.exitedAgentsEnabled && targetInstID != "" {
 			if exMoved := ws.tracker.exited[targetInstID]; exMoved != nil && exMoved.sid == targetSID {

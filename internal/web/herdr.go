@@ -95,9 +95,8 @@ type herdrAgent struct {
 	ThreadTitle string `json:"thread_title,omitempty"`
 	BareTitle   bool   `json:"bare_title,omitempty"`
 	// TerminalID is herdr's terminal instance id for this pane (when reported),
-	// used internally on the server for occupant-checked lineage and instance
-	// tracking — never serialized to the browser (see TestStatusMark).
-	TerminalID string `json:"-"`
+	// used for occupant-checked lineage actions.
+	TerminalID string `json:"terminal_id,omitempty"`
 	// ParentPane, ParentTermID, ParentSession, LineageSource describe a
 	// confirmed parent-child relation within the same herdr server.
 	ParentPane    string `json:"parent_pane,omitempty"`
@@ -447,7 +446,10 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 			bare = true
 		}
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
-			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p), TerminalID: p.TerminalID}
+			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
+		if trackExits {
+			ag.TerminalID = p.TerminalID
+		}
 		if trackExits && (p.Exited || p.AgentStatus == "exited") {
 			abnormal, failKind := classifyAgentExit(p.ExitCode, p.ExitSignal, p.ExitReason)
 			ag.Exited = true
@@ -3881,14 +3883,29 @@ func (s *Server) herdrJoined(ctx context.Context, sess *term.Session, pane, show
 // {"seen":false}: that round is over, and nothing changed.
 func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 	pane := r.PathValue("pane")
-	var b struct {
-		Round      int64  `json:"round"`
-		Session    string `json:"session"`
-		InstanceID string `json:"instance_id"`
-	}
-	if err := readJSON(r, &b); err != nil || b.Round <= 0 || len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) {
-		writeError(w, http.StatusBadRequest, "bad_request", "pane and round are required")
-		return
+	var round int64
+	var session, instanceID string
+	if s.exitedAgentsEnabled() {
+		var b struct {
+			Round      int64  `json:"round"`
+			Session    string `json:"session"`
+			InstanceID string `json:"instance_id"`
+		}
+		if err := readJSON(r, &b); err != nil || b.Round <= 0 || len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) {
+			writeError(w, http.StatusBadRequest, "bad_request", "pane and round are required")
+			return
+		}
+		round, session, instanceID = b.Round, b.Session, b.InstanceID
+	} else {
+		var b struct {
+			Round   int64  `json:"round"`
+			Session string `json:"session"`
+		}
+		if err := readJSON(r, &b); err != nil || b.Round <= 0 || len(b.Session) > 128 {
+			writeError(w, http.StatusBadRequest, "bad_request", "pane and round are required")
+			return
+		}
+		round, session = b.Round, b.Session
 	}
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -3899,11 +3916,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
-		reqInst := ""
-		if s.exitedAgentsEnabled() {
-			reqInst = b.InstanceID
-		}
-		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, b.Round, b.Session, reqInst)
+		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, round, session, instanceID)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
@@ -3933,7 +3946,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.exitedAgentsEnabled() {
-		matchedExit, exitMarked, matchedInstID, err := s.herdrSocks.markExitSeen(s, r.Context(), sess.ID, pane, b.InstanceID, b.Round, b.Session)
+		matchedExit, exitMarked, matchedInstID, err := s.herdrSocks.markExitSeen(s, r.Context(), sess.ID, pane, instanceID, round, session)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
@@ -3945,24 +3958,28 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]bool{"seen": exitMarked})
 			return
 		}
-		if b.InstanceID != "" {
-			if liveID := s.herdrSocks.liveInstanceID(sess.ID, pane); liveID != "" && liveID != b.InstanceID {
+		if instanceID != "" {
+			if liveID := s.herdrSocks.liveInstanceID(sess.ID, pane); liveID != "" && liveID != instanceID {
 				writeJSON(w, http.StatusOK, map[string]bool{"seen": false})
 				return
 			}
 		}
 	}
-	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, b.Round, b.Session)
+	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, round, session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
 	if marked {
-		liveInst := b.InstanceID
-		if liveInst == "" {
-			liveInst = s.herdrSocks.liveInstanceID(sess.ID, pane)
+		if s.exitedAgentsEnabled() {
+			liveInst := instanceID
+			if liveInst == "" {
+				liveInst = s.herdrSocks.liveInstanceID(sess.ID, pane)
+			}
+			s.onInstanceMarkedSeen(sess, pane, liveInst, false)
+		} else {
+			s.onPaneMarkedSeen(sess, pane)
 		}
-		s.onInstanceMarkedSeen(sess, pane, liveInst, false)
 		if wasHerdrDone {
 			go s.syncHerdrSeen(sess, socket, pane)
 		}
@@ -3975,18 +3992,36 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 // for the current user, persisted in SQLite and synced across devices.
 func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 	pane := r.PathValue("pane")
-	var b struct {
-		Session    string `json:"session"`
-		InstanceID string `json:"instance_id"`
-		Round      int64  `json:"round"`
-	}
-	if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
-		return
-	}
-	if len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) || b.Round < 0 {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid session or instance_id")
-		return
+	var session, instanceID string
+	var round int64
+	if s.exitedAgentsEnabled() {
+		var b struct {
+			Session    string `json:"session"`
+			InstanceID string `json:"instance_id"`
+			Round      int64  `json:"round"`
+		}
+		if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+			return
+		}
+		if len(b.Session) > 128 || (b.InstanceID != "" && !validExitInstanceID(b.InstanceID)) || b.Round < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid session or instance_id")
+			return
+		}
+		session, instanceID, round = b.Session, b.InstanceID, b.Round
+	} else {
+		var b struct {
+			Session string `json:"session"`
+		}
+		if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+			return
+		}
+		if len(b.Session) > 128 {
+			writeError(w, http.StatusBadRequest, "bad_request", "session is too long")
+			return
+		}
+		session = b.Session
 	}
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -3997,11 +4032,7 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
-		reqInst := ""
-		if s.exitedAgentsEnabled() {
-			reqInst = b.InstanceID
-		}
-		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, b.Session, reqInst, b.Round)
+		marked, err := s.tmuxWatch.markUnreadInst(r.Context(), sess, pane, session, instanceID, round)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
@@ -4019,7 +4050,7 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.exitedAgentsEnabled() {
-		matchedExit, exitMarked, err := s.herdrSocks.markExitUnread(s, r.Context(), sess.ID, pane, b.InstanceID, b.Round, b.Session)
+		matchedExit, exitMarked, err := s.herdrSocks.markExitUnread(s, r.Context(), sess.ID, pane, instanceID, round, session)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
@@ -4028,14 +4059,14 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]bool{"unread": exitMarked})
 			return
 		}
-		if b.InstanceID != "" {
-			if liveID := s.herdrSocks.liveInstanceID(sess.ID, pane); liveID != "" && liveID != b.InstanceID {
+		if instanceID != "" {
+			if liveID := s.herdrSocks.liveInstanceID(sess.ID, pane); liveID != "" && liveID != instanceID {
 				writeJSON(w, http.StatusOK, map[string]bool{"unread": false})
 				return
 			}
 		}
 	}
-	marked, err := rs.markUnread(pane, b.Session)
+	marked, err := rs.markUnread(pane, session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
