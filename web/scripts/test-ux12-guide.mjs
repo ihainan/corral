@@ -514,13 +514,13 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   ])
 
   i18n.setLang('zh-CN')
-  assert.match(i18n.t('picker.herdrNewHint'), /编程智能体/)
-  assert.match(i18n.t('picker.tmuxNewHint'), /编程智能体/)
-  assert.match(i18n.t('picker.shellHint'), /临时/)
+  assert.match(i18n.t('picker.herdrNewHint'), /多标签.*继续运行/)
+  assert.match(i18n.t('picker.tmuxNewHint'), /关闭浏览器后继续运行/)
+  assert.match(i18n.t('picker.shellHint'), /断线.*不显示在智能体页/)
   i18n.setLang('en')
-  assert.match(i18n.t('picker.herdrNewHint'), /coding agents/i)
-  assert.match(i18n.t('picker.tmuxNewHint'), /coding agents/i)
-  assert.match(i18n.t('picker.shellHint'), /quick/i)
+  assert.match(i18n.t('picker.herdrNewHint'), /tabs.*split.*close/i)
+  assert.match(i18n.t('picker.tmuxNewHint'), /keeps running.*close/i)
+  assert.match(i18n.t('picker.shellHint'), /disconnect.*agents/i)
 }
 
 // ----------------------------------------------------------------------------
