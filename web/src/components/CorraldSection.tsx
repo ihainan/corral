@@ -181,8 +181,10 @@ export function CorraldSection({
 
   useEffect(() => {
     prevRef.current = null
-    setStatus(null)
-    setAvailable(null)
+    // What is already known of this host stays shown while it is asked again: cleared, the card would flash.
+    const known = readCachedCorrald(hostId)
+    setStatus(known && !known.unavailable ? known.status : null)
+    setAvailable(known ? !known.unavailable : null)
     const ctl = new AbortController()
     void refresh(ctl.signal)
     return () => ctl.abort()

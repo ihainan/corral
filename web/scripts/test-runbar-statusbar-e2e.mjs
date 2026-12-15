@@ -95,6 +95,7 @@ function createMockServer() {
   let lang = 'zh-CN'
   let theme = 'light'
   let termTheme = 'ui'
+  let corraldDelayMs = 0 // (how long the component's status takes to answer)
   let corraldMode = 'healthy' // 'healthy' | 'degraded' | 'updating'
   let convoMode = 'mixed' // 'mixed' | 'unfinishedOnly' | 'liveSoloDone' | 'liveSoloThenStep2' | 'round3Gallery' | 'r4Waiting' | 'r4Interrupted' | 'r4RunningQueued' | 'r4MultiFileSearch' | 'r4StreamThink1' | 'r4StreamThink2' | 'r4StreamThinkDone' | 'r4NoIdTool' | 'r4CodexGoal'
   let agentStatus = 'working' // 'working' | 'blocked' | 'done'
@@ -586,6 +587,7 @@ function createMockServer() {
         if (body.theme !== undefined) theme = body.theme
         if (body.termTheme !== undefined) termTheme = body.termTheme
         if (body.corraldMode !== undefined) corraldMode = body.corraldMode
+        corraldDelayMs = body.corraldDelayMs ?? 0
         if (body.convoMode !== undefined) convoMode = body.convoMode
         if (body.agentStatus !== undefined) agentStatus = body.agentStatus
         if (body.bindAgent !== undefined) bindAgent = body.bindAgent
@@ -646,7 +648,7 @@ function createMockServer() {
     }
     if (p === '/api/hosts') return sendJson(res, [hostObj])
     if (p === '/api/hosts/1') return sendJson(res, hostObj)
-    if (p === '/api/hosts/1/corrald') return sendJson(res, makeCorrald())
+    if (p === '/api/hosts/1/corrald') return void setTimeout(() => sendJson(res, makeCorrald()), corraldDelayMs)
     if (p === '/api/hosts/1/install-herdr') return sendJson(res, { state: 'idle' })
     if (p === '/api/hosts/1/ask-hook') return sendJson(res, { installed: false })
     if (p === '/api/hosts/1/bell-hook') return sendJson(res, { installed: false })
@@ -815,11 +817,11 @@ try {
   }
   const openPage = async (
     urlPath,
-    { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed', agentStatus = 'working', bindAgent = 'claude', translateEnabled = false },
+    { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed', agentStatus = 'working', bindAgent = 'claude', translateEnabled = false, corraldDelayMs = 0 },
   ) => {
-    await setServerState({ lang, theme, termTheme, corraldMode, convoMode, agentStatus, bindAgent, translateEnabled, resetTranslateCalls: true })
+    await setServerState({ lang, theme, termTheme, corraldMode, convoMode, agentStatus, bindAgent, translateEnabled, corraldDelayMs, resetTranslateCalls: true })
     await setViewport(width, height, mobile)
-    // Navigate to about:blank first so localStorage + SPA state reset cleanly.
+    // localStorage can only be set from a page of the app itself.
     const curHref = await evalJson('location.href')
     if (!String(curHref).startsWith(baseUrl)) {
       await send('Page.navigate', { url: `${baseUrl}/agents` })
@@ -835,6 +837,10 @@ try {
     const sep = urlPath.includes('?') ? '&' : '?'
     const [pathAndQ, hash = ''] = urlPath.split('#')
     const bustUrl = `${baseUrl}${pathAndQ}${sep}_r=${Date.now()}${hash ? '#' + hash : ''}`
+    // Through a blank page: straight from a page that is still busy, Chromium now and then drops the new page's own
+    // script and style loads right after it opens (ERR_ABORTED), and the page stays blank.
+    await send('Page.navigate', { url: 'about:blank' })
+    await waitFor('location.href === "about:blank" && document.readyState === "complete"', 'about:blank')
     await send('Page.navigate', { url: bustUrl })
     await waitFor('!window.__outgoing && document.readyState === "complete"', `load ${urlPath}`)
     await waitViewportReady(evalJson, width, height, { mobile })
@@ -1068,14 +1074,25 @@ try {
       lang,
       theme,
       corraldMode: 'degraded',
+      corraldDelayMs: 200, // slower than a render, as on any real network: the card is shown from the cache first
       convoMode: 'mixed',
     })
     await waitFor('Boolean(document.querySelector(".wb-status-corrald"))', 'corrald status bar button')
+    await evalJson(`(() => {
+      const seen = (window.__corraldShown = []);
+      new MutationObserver(() => {
+        const on = !!document.getElementById('corrald');
+        if (on !== (seen.at(-1) ?? false)) seen.push(on);
+      }).observe(document, { childList: true, subtree: true });
+    })()`)
     await evalJson('document.querySelector(".wb-status-corrald").click()')
     await waitFor(
       'location.pathname === "/hosts/1/edit" && document.getElementById("corrald") && document.activeElement?.id === "corrald"',
       `host edit #corrald focus (${lang}/${theme})`,
     )
+    // Shown from what is already known, the card stays: it must not go away while it is asked again (it flashed).
+    await new Promise((r) => setTimeout(r, 500))
+    assert.deepEqual(await evalJson('window.__corraldShown'), [true], `#corrald card must appear once and stay (${lang}/${theme})`)
     const landed = await evalJson(`(() => {
       const el = document.getElementById('corrald');
       const r = el.getBoundingClientRect();
