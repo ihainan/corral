@@ -299,8 +299,10 @@ export function TerminalTabs({ current }: { current: string }) {
         kept = readKept(b.user.id)
       }
       // (Which to open again: by host, kind and name, as another device or
-      // tab may have opened them again already.)
-      const missing = kept ? kept.tabs.filter((k) => !keptOpen(k, running)) : []
+      // tab may have opened them again already. Exclude tabs the user already
+      // explicitly closed locally so a close before the first post-deploy poll
+      // is never undone.)
+      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !keptOpen(k, running)) : []
       const user = b.user.id
       // (A list of the run before, or of one not known: asked for again, so it is not kept as this run's.)
       if (b.instance !== inst) {
@@ -311,6 +313,7 @@ export function TerminalTabs({ current }: { current: string }) {
         let failed = 0
         for (const k of missing) {
           if (authGen() !== signedIn) return
+          if (endedAt.current.has(k.id)) continue
           try {
             const r = await api<SessionInfo | { choices?: unknown }>('POST', '/api/sessions', { host_id: k.host_id, ...estimateSize(), open: k.open })
             if (!('id' in r)) failed++

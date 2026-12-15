@@ -1,7 +1,7 @@
 package web
 
 // Session recordings: when the deployment turns recording on, each session's
-// output is written to DataDir/recordings/<session id>.cast.gz (see package
+// output is written to DataDir/recordings/<recording id>.cast.gz (see package
 // record) and listed in the database. Owners see their own recordings,
 // admins everyone's; only admins delete them. Watching or downloading one is
 // audited.

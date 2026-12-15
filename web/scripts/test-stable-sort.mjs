@@ -48,7 +48,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
     "import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'",
     'const agentsNextPollDelay = () => 3000; const allVisibleHostsCovered = () => false; const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })',
   ],
-  ["import { agentKey } from './sessionName'", `import { agentKey } from '${sessionNameUrl}'`],
+  ["from './sessionName'", `from '${sessionNameUrl}'`],
   ["from './sideState'", `from '${sideStateUrl}'`],
   ["from './tmuxRow'", `from '${tmuxRowUrl}'`],
 ])

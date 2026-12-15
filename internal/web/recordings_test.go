@@ -43,6 +43,9 @@ func waitFinished(t *testing.T, h *harness, id string) {
 		if r, err := h.store.RecordingByID(t.Context(), id); err == nil && r.EndedAt != 0 {
 			return
 		}
+		if r, err := h.store.LatestRecordingBySession(t.Context(), id); err == nil && r.EndedAt != 0 {
+			return
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("recording never finished")
 		}
@@ -391,10 +394,10 @@ func TestRecordingSurvivesGatewayRestoreWithPreservedSessionID(t *testing.T) {
 	}
 
 	// Recording #2 must start cleanly without recording.failed, and finish when closed.
-	recs := waitRecCount(2, false)
+	waitRecCount(2, false)
 	time.Sleep(150 * time.Millisecond)
 	mustStatus(t, admin.do("DELETE", "/api/sessions/"+origID, nil), 200, "close restored session")
-	recs = waitRecCount(2, true)
+	recs := waitRecCount(2, true)
 
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 recording segments across restart, got %d: %+v", len(recs), recs)

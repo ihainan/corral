@@ -15,7 +15,9 @@ import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
+import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
+import { build as viteBuild } from 'vite'
 import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -399,8 +401,8 @@ async function runUnitRepros() {
       window: globalThis.window,
       document: globalThis.document,
       location: globalThis.location,
-      navigator: globalThis.navigator,
     }
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
     globalThis.WebSocket = FakeWS
     const timers = []
     globalThis.window = {
@@ -420,7 +422,7 @@ async function runUnitRepros() {
       removeEventListener() {},
     }
     globalThis.location = { protocol: 'http:', host: '127.0.0.1' }
-    globalThis.navigator = { onLine: true }
+    Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true })
     try {
       const { TermConnection } = await import(connUrl)
       const resets = []
@@ -472,6 +474,8 @@ async function runUnitRepros() {
       conn.dispose()
     } finally {
       Object.assign(globalThis, prevGlobals)
+      if (prevNavigatorDesc) Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc)
+      else delete globalThis.navigator
     }
   })
 
@@ -847,6 +851,368 @@ async function runUnitRepros() {
     assert.equal(term.options.cursorInactiveStyle, 'outline', 'P3-11: cursorInactiveStyle must be restored when ended becomes false')
     assert.equal(calls.focus, 1, 'P3-11: desktop terminal must refocus when reopened in place while active')
   })
+
+  // --- Review3 #1 (P2, #2 residual): single and batch close BEFORE first post-deploy poll ---
+  await check('Review3 #1 (P2): TerminalTabs single and batch close before first post-deploy poll must NOT reopen closed tabs', async () => {
+    const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+    const tabsAst = ts.createSourceFile('TerminalTabs.tsx', tabsSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const compFn = tabsAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'TerminalTabs')
+    assert.ok(compFn && compFn.body)
+    const findVarInit = (stmts, name) => {
+      for (const st of stmts) {
+        if (!ts.isVariableStatement(st)) continue
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer) return d.initializer.getText(tabsAst)
+        }
+      }
+      return null
+    }
+    const loadInit = findVarInit(compFn.body.statements, 'load')
+    const keepTabsInit = findVarInit(compFn.body.statements, 'keepTabs')
+    const endTabInit = findVarInit(compFn.body.statements, 'endTab')
+    const applyBatchClosedInit = findVarInit(compFn.body.statements, 'applyBatchClosed')
+    assert.ok(loadInit && keepTabsInit && endTabInit && applyBatchClosedInit, 'expected load, keepTabs, endTab, applyBatchClosed in TerminalTabs.tsx')
+    const js = transpile(
+      `const load = ${loadInit}\nconst keepTabs = ${keepTabsInit}\nconst endTab = ${endTabInit}\nconst applyBatchClosed = ${applyBatchClosedInit}`,
+    )
+
+    const S1 = { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work1' }
+    const S2 = { id: 'bbbb2222bbbb2222bbbb2222bbbb2222', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work2' }
+    const S3 = { id: 'cccc3333cccc3333cccc3333cccc3333', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work3' }
+    let serverInst = 'inst-1'
+    let serverList = [S1, S2, S3]
+    let keptStore = null
+    const postCalls = []
+
+    const env = {
+      useCallback: (fn) => fn,
+      loading: { current: 'no' },
+      instanceRef: { current: null },
+      userRef: { current: undefined },
+      userGen: { current: -1 },
+      reopening: { current: false },
+      endedAt: { current: new Map() },
+      loadRef: { current: () => {} },
+      tabsRef: { current: [S1, S2, S3] },
+      currentRef: { current: S1.id },
+      nextRouteAfterClosingTab: () => null,
+      nextRouteAfterBatchClose: () => null,
+      navigate: () => {},
+      authGen: () => 1,
+      readAt: () => 1000,
+      noteSessions: () => {},
+      isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      inPlace: (x) => x,
+      markRead: () => {},
+      setSessions: () => {},
+      setInitialError: () => {},
+      setListAt: () => {},
+      errorText: (e) => String(e),
+      readKept: () => keptStore,
+      writeKept: (v) => {
+        keptStore = v
+      },
+      keptOpen: (k, running) => running.some((s) => s.host_id === k.host_id && s.mux_session === k.open.name),
+      choiceOf: (s) => ({ kind: s.persistence, name: s.mux_session }),
+      estimateSize: () => ({ cols: 80, rows: 24 }),
+      KEPT_FRESH: 3600_000,
+      toast: () => {},
+      t: (k) => k,
+      probeBootstrap: async () => ({ instance: serverInst, user: { id: 1 } }),
+      api: async (method, path, body, opts) => {
+        if (method === 'GET' && path === '/api/sessions') {
+          opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Instance': serverInst }) })
+          return serverList
+        }
+        if (method === 'POST' && path === '/api/sessions') {
+          postCalls.push(body)
+          return S1
+        }
+        return {}
+      },
+    }
+    const { load, endTab, applyBatchClosed } = new Function('env', `with (env) {\n${js}\nreturn { load, endTab, applyBatchClosed }\n}`)(env)
+    env.loadRef.current = () => load()
+    const settle = () => new Promise((r) => setTimeout(r, 80))
+
+    // Initial poll on inst-1 records S1, S2, S3 in keptStore.
+    load()
+    await settle()
+    assert.equal(keptStore?.instance, 'inst-1')
+    assert.equal(keptStore?.tabs?.length, 3)
+
+    // Gateway deploys to inst-2 preserving all 3 IDs. BEFORE any poll on inst-2 finishes,
+    // user manually closes S1 (single close).
+    serverInst = 'inst-2'
+    serverList = [S2, S3]
+    endTab(S1.id)
+    await settle()
+    assert.equal(postCalls.length, 0, `Review3 #1 single close before first post-deploy poll must NOT reopen S1, got POST: ${JSON.stringify(postCalls)}`)
+    assert.equal(keptStore?.instance, 'inst-2')
+    assert.equal(keptStore?.tabs?.length, 2)
+
+    // Gateway deploys again to inst-3 preserving S2, S3. BEFORE any poll on inst-3 finishes,
+    // user batch-closes S3 keeping S2.
+    serverInst = 'inst-3'
+    serverList = [S2]
+    applyBatchClosed(S2, [S3])
+    await settle()
+    assert.equal(postCalls.length, 0, `Review3 #1 batch close before first post-deploy poll must NOT reopen S3, got POST: ${JSON.stringify(postCalls)}`)
+    assert.equal(keptStore?.instance, 'inst-3')
+    assert.equal(keptStore?.tabs?.length, 1)
+  })
+
+  // --- Review3 #2 (P2, #7 residual): tmux_pid link must NOT match candidate whose server_pid has not arrived ---
+  await check('Review3 #2 (P2): tmux_pid deep link rejects unverified candidate without server_pid and reports pending wait state', async () => {
+    const prefsStub = toDataUrl(`export const setChromeColor = () => {}\n`)
+    const chatSendUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/chatSend.ts')).replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`),
+    )
+    const { tmuxKey } = await import(chatSendUrl)
+
+    const sock = '/tmp/tmux-1000/custom'
+    const sNoMeta = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: sock,
+      // First summary has NOT arrived yet (no meta / server_pid).
+    }
+    const stable = { host: 5, mux: 'tmux', muxSession: 'dev', tmuxSock: sock, tmuxPid: '1001', tmuxSid: '$0' }
+    const pick = { s: '11111111111111111111111111111111', explicit: true, stable }
+    const entriesNoMeta = [{ key: tmuxKey(sNoMeta), s: sNoMeta }]
+
+    assert.equal(sn.tmuxServerMatches(sNoMeta, sock, '1001'), false, 'Review3 #2: tmuxServerMatches must return false when wantPid is set and candidate has no server_pid yet')
+    assert.equal(sn.sessionMatchesStableIdentity(sNoMeta, stable), false, 'Review3 #2: sessionMatchesStableIdentity must not match unverified tmux session')
+    assert.equal(sn.resolveAgentDeepLink(entriesNoMeta, [sNoMeta], pick, { tmuxKey }), undefined, 'Review3 #2: resolveAgentDeepLink must not prematurely select unverified tmux server')
+    assert.equal(typeof sn.hasPendingTmuxServerIdentity, 'function', 'Review3 #2: hasPendingTmuxServerIdentity helper must be exported')
+    assert.equal(sn.hasPendingTmuxServerIdentity([sNoMeta], stable, false), true, 'Review3 #2: UI must wait while candidate tmux session has not reported server_pid')
+
+    // Once summary arrives with a DIFFERENT server_pid (2002), still must not match and stop waiting (session_gone).
+    const sWrongPid = { ...sNoMeta, meta: { t: 'tmux', session_id: '$0', server_pid: '2002', socket_path: sock, workspaces: [] } }
+    assert.equal(sn.resolveAgentDeepLink([{ key: tmuxKey(sWrongPid), s: sWrongPid }], [sWrongPid], pick, { tmuxKey }), undefined)
+    assert.equal(sn.hasPendingTmuxServerIdentity([sWrongPid], stable, false), false, 'Review3 #2: once server_pid arrives and differs, stop waiting so session_gone is shown')
+
+    // Once summary arrives with the MATCHING server_pid (1001), resolve cleanly.
+    const sRightPid = { ...sNoMeta, meta: { t: 'tmux', session_id: '$0', server_pid: '1001', socket_path: sock, workspaces: [] } }
+    const hit = sn.resolveAgentDeepLink([{ key: tmuxKey(sRightPid), s: sRightPid }], [sRightPid], pick, { tmuxKey })
+    assert.equal(hit?.s.id, sRightPid.id, 'Review3 #2: must match once matching server_pid arrives')
+  })
+
+  // --- Review3 #3 (P3): tmux rename migrates server-scoped tmuxKey tabs/pins and stays compatible with legacy keys ---
+  await check('Review3 #3 (P3): sessionRenamePolicy migrates server-scoped tmuxKey workspace tabs/pins and legacy host|tmux|name keys', async () => {
+    const prefsStub = toDataUrl(`export const setChromeColor = () => {}\n`)
+    const chatSendUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/chatSend.ts')).replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`),
+    )
+    const renamePolicyUrl = toDataUrl(transpile(readSrc('../src/terminal/sessionRenamePolicy.ts')))
+    const tabPolicyUrl = toDataUrl(transpile(readSrc('../src/terminal/agentTabPolicy.ts')))
+    const { tmuxKey } = await import(chatSendUrl)
+    const rp = await import(renamePolicyUrl)
+    const tp = await import(tabPolicyUrl)
+
+    const s1 = {
+      id: '11111111111111111111111111111111',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '1001', socket_path: '/tmp/tmux-1000/default', workspaces: [] },
+    }
+    const s2 = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: 'alt',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '2002', socket_path: '/tmp/tmux-1000/alt', workspaces: [] },
+    }
+    const key1 = tmuxKey(s1)
+    const key2 = tmuxKey(s2)
+    assert.equal(
+      rp.tmuxEntryKey(5, 'dev', { tmuxSocket: 'alt', tmuxSocketPath: '/tmp/tmux-1000/alt', tmuxServerPid: '2002' }),
+      key2,
+      'Review3 #3: tmuxEntryKey with server identity must match tmuxKey(s)',
+    )
+    assert.equal(typeof rp.tmuxRenameMigrationKeys, 'function', 'Review3 #3: tmuxRenameMigrationKeys must be exported')
+    assert.equal(typeof rp.migratePinnedKeys, 'function', 'Review3 #3: migratePinnedKeys must be exported')
+    assert.equal(typeof rp.upgradeLegacyTmuxKeys, 'function', 'Review3 #3: upgradeLegacyTmuxKeys must be exported')
+
+    // Workspace with pinned tabs for both tmux servers (same session name "dev").
+    const ws = {
+      groups: [
+        {
+          id: 'g1',
+          front: 't2',
+          tabs: [
+            { id: 't1', key: key1, s: s1.id, kind: 'pinned' },
+            { id: 't2', key: key2, s: s2.id, kind: 'pinned' },
+          ],
+        },
+      ],
+      focusedGroupId: 'g1',
+    }
+    const { oldKeys, newKey } = rp.tmuxRenameMigrationKeys({
+      host_id: 5,
+      tmuxSocket: 'alt',
+      tmuxSocketPath: '/tmp/tmux-1000/alt',
+      tmuxServerPid: '2002',
+      oldMuxSession: 'dev',
+      newMuxSession: 'ops',
+    })
+    assert.equal(newKey, '5|tmux|/tmp/tmux-1000/alt#2002|ops')
+
+    // Migrate workspace across oldKeys: s2's tab must migrate, s1's tab must remain untouched.
+    let curWs = ws
+    let wsChanged = false
+    for (const ok of oldKeys) {
+      const m = tp.migrateWorkspaceKey(curWs, ok, newKey)
+      if (m.changed) {
+        curWs = m.state
+        wsChanged = true
+      }
+    }
+    assert.equal(wsChanged, true, 'Review3 #3: renaming server-scoped tmux session must migrate workspace tab')
+    assert.equal(curWs.groups[0].tabs[0].key, key1, 'other tmux server tab must not be modified')
+    assert.equal(curWs.groups[0].tabs[1].key, newKey, 'renamed tmux server tab must move to new server-scoped key')
+
+    // Migrate pinnedAgents: s2 moves, s1 untouched.
+    const pinMig = rp.migratePinnedKeys([key1, key2], oldKeys, newKey)
+    assert.equal(pinMig.changed, true)
+    assert.deepEqual(pinMig.pins, [key1, newKey])
+
+    // Legacy compatibility: pre-upgrade persisted `5|tmux|dev` migrates on rename and upgrades unambiguously.
+    const legacyPinMig = rp.migratePinnedKeys(['5|tmux|dev'], oldKeys, newKey)
+    assert.equal(legacyPinMig.changed, true)
+    assert.deepEqual(legacyPinMig.pins, [newKey])
+    const upgradedUnique = rp.upgradeLegacyTmuxKeys(['5|tmux|dev'], [s1])
+    assert.equal(upgradedUnique.changed, true)
+    assert.deepEqual(upgradedUnique.keys, [key1])
+    const upgradedAmbig = rp.upgradeLegacyTmuxKeys(['5|tmux|dev'], [s1, s2])
+    assert.equal(upgradedAmbig.changed, false, 'legacy pin must not guess when two tmux servers have the same name')
+    assert.deepEqual(upgradedAmbig.keys, ['5|tmux|dev'])
+  })
+
+  // --- Review3 #4 (P3): resolveAlertAgentTitle uses resolveAgentDeepLink & never lets exited row beat live moved pane ---
+  await check('Review3 #4 (P3): resolveAlertAgentTitle prefers live moved tmux pane over historical exited row on original session', async () => {
+    const reactStub = toDataUrl(`export const useEffect = () => {}; export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}]\n`)
+    const apiStub = toDataUrl(`export const api = async () => []\n`)
+    const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs', notifyNeeds: true }); export const usePrefs = getPrefs\n`)
+    const pushStub = toDataUrl(`export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`)
+    const pushLogicStub = toDataUrl(`export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })\n`)
+    const askScreenStub = toDataUrl(`export const readAskScreen = () => null\n`)
+    const menuStub = toDataUrl(`export const asksQuestion = () => false; export const choices = () => []; export const codexAsk = () => null; export const devinAsk = () => null; export const promptBlock = () => null; export const question = () => ''\n`)
+    const sideStateUrl = toDataUrl(transpile(readSrc('../src/terminal/sideState.ts')))
+    const tmuxRowUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/tmuxRow.ts'))
+        .replace(/from\s+['"]\.\/askScreen['"]/, `from '${askScreenStub}'`)
+        .replace(/from\s+['"]\.\/menu['"]/, `from '${menuStub}'`),
+    )
+    const agentsUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/agents.ts'))
+        .replace(/from\s+['"]react['"]/, `from '${reactStub}'`)
+        .replace(/from\s+['"]\.\.\/api['"]/, `from '${apiStub}'`)
+        .replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`)
+        .replace(/from\s+['"]\.\/pushEvents['"]/, `from '${pushStub}'`)
+        .replace(/from\s+['"]\.\/pushEventsLogic['"]/, `from '${pushLogicStub}'`)
+        .replace(/from\s+['"]\.\/sessionName['"]/, `from '${sessionNameUrl}'`)
+        .replace(/from\s+['"]\.\/sideState['"]/, `from '${sideStateUrl}'`)
+        .replace(/from\s+['"]\.\/tmuxRow['"]/, `from '${tmuxRowUrl}'`),
+    )
+    const ag = await import(agentsUrl)
+    ag.setExitedAgentsEnabled(true)
+
+    const sDev = {
+      id: '11111111111111111111111111111111',
+      host_id: 5,
+      host_name: 'box',
+      state: 'running',
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '',
+      meta: {
+        t: 'tmux',
+        session_id: '$0',
+        server_pid: '1001',
+        socket_path: '/tmp/tmux-1000/default',
+        workspaces: [
+          {
+            id: '@1',
+            name: 'win1',
+            agents: [
+              { pane_id: '%1', agent: 'claude', status: 'idle', title: 'Old Historical Task', exited: true, instance_id: 'inst-old' },
+            ],
+          },
+        ],
+      },
+    }
+    const sOps = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      host_name: 'box',
+      state: 'running',
+      persistence: 'tmux',
+      mux_session: 'ops',
+      tmux_session_id: '$1',
+      tmux_socket: '',
+      meta: {
+        t: 'tmux',
+        session_id: '$1',
+        server_pid: '1001',
+        socket_path: '/tmp/tmux-1000/default',
+        workspaces: [
+          {
+            id: '@2',
+            name: 'win2',
+            agents: [
+              { pane_id: '%1', agent: 'claude', status: 'working', title: 'Live Moved Agent', exited: false, instance_id: 'inst-live' },
+            ],
+          },
+        ],
+      },
+    }
+    ag.noteSessions([sDev, sOps])
+
+    // Valid original s=sDev.id: must prefer live moved pane on sOps, NOT historical exited row on sDev.
+    const titleValidId = ag.resolveAlertAgentTitle(
+      `/agents?s=${sDev.id}&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Fdefault&tmux_pid=1001&tmux_sid=%240`,
+    )
+    assert.equal(titleValidId, 'Live Moved Agent', `Review3 #4 (valid ID): got ${titleValidId}, want Live Moved Agent`)
+
+    // Stale s=deadbeef...: must ALSO prefer live moved pane on sOps, NOT historical exited row on sDev.
+    const titleStaleId = ag.resolveAlertAgentTitle(
+      `/agents?s=deadbeefdeadbeefdeadbeefdeadbeef&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Fdefault&tmux_pid=1001&tmux_sid=%240`,
+    )
+    assert.equal(titleStaleId, 'Live Moved Agent', `Review3 #4 (stale ID): got ${titleStaleId}, want Live Moved Agent`)
+
+    // Unverified tmux_pid (candidate has no server_pid yet): must return undefined (fail closed).
+    const sUnverified = {
+      id: '33333333333333333333333333333333',
+      host_id: 6,
+      host_name: 'box2',
+      state: 'running',
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '/tmp/tmux-1000/custom',
+      meta: {
+        t: 'tmux',
+        session_id: '$0',
+        socket_path: '/tmp/tmux-1000/custom',
+        workspaces: [{ id: '@1', name: 'win', agents: [{ pane_id: '%1', agent: 'claude', status: 'working', title: 'Unverified Server' }] }],
+      },
+    }
+    ag.noteSessions([sUnverified])
+    const titleUnverified = ag.resolveAlertAgentTitle(
+      `/agents?s=deadbeefdeadbeefdeadbeefdeadbeef&pane=%251&host=6&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Fcustom&tmux_pid=1001&tmux_sid=%240`,
+    )
+    assert.equal(titleUnverified, undefined, 'Review3 #4 + #2: resolveAlertAgentTitle must fail closed when tmux_pid is unverified')
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -958,13 +1324,54 @@ const MIME = {
   '.woff2': 'font/woff2',
 }
 
-async function runP11BrowserE2E() {
-  const distDir = resolve(webDir, 'dist')
-  if (!existsSync(join(distDir, 'index.html'))) {
-    throw new Error('web/dist/index.html missing; run pnpm --dir web run build first')
+function createSpeechWorkletPlugin(rootDir) {
+  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
+  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
+  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
+  let assetFileName = ''
+  return {
+    name: 'speech-worklet-asset',
+    buildStart() {
+      const source = readFileSync(workletPath, 'utf8')
+      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+      assetFileName = `assets/pcm-worklet-${hash}.js`
+      this.emitFile({ type: 'asset', fileName: assetFileName, source })
+    },
+    resolveId(id) {
+      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
+    },
+    load(id) {
+      if (id !== WORKLET_RESOLVED) return
+      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
+    },
   }
+}
+
+async function runP11BrowserE2E() {
   const chromeBin = findChrome()
   if (!chromeBin) throw new Error('chromium binary not found')
+  const cacheBase = join(webDir, 'node_modules', '.cache', 'notify-round2-test')
+  mkdirSync(cacheBase, { recursive: true })
+  let tempDistDir = ''
+  let distDir = resolve(webDir, 'dist')
+  if (!existsSync(join(distDir, 'index.html'))) {
+    tempDistDir = mkdtempSync(join(cacheBase, 'dist-'))
+    await viteBuild({
+      root: webDir,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [react(), createSpeechWorkletPlugin(webDir)],
+      build: {
+        outDir: tempDistDir,
+        emptyOutDir: true,
+        target: 'es2022',
+        minify: false,
+        reportCompressedSize: false,
+        chunkSizeWarningLimit: 900,
+      },
+    })
+    distDir = tempDistDir
+  }
 
   const SESS_ID = 'aaaa1111aaaa1111aaaa1111aaaa1111'
   let instance = 'inst-gen-1'
@@ -1091,8 +1498,6 @@ async function runP11BrowserE2E() {
   const port = server.address().port
   const baseUrl = `http://127.0.0.1:${port}`
 
-  const cacheBase = join(webDir, 'node_modules', '.cache', 'notify-round2-test')
-  mkdirSync(cacheBase, { recursive: true })
   const userDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
   const chrome = spawn(
     chromeBin,
@@ -1222,6 +1627,13 @@ async function runP11BrowserE2E() {
       rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     } catch {
       /* ignore best-effort cleanup */
+    }
+    if (tempDistDir) {
+      try {
+        rmSync(tempDistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      } catch {
+        /* ignore best-effort cleanup */
+      }
     }
   }
 }

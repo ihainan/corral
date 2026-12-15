@@ -118,7 +118,7 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, buildAgentAddress, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, resolveAgentDeepLink, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
+import { agentKey, buildAgentAddress, hasPendingTmuxServerIdentity, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, resolveAgentDeepLink, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
@@ -183,7 +183,7 @@ import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, sho
 import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
+import { isEarlierTmuxKeyForSession, migratePinnedKeys, SESSION_RENAMED_EVENT, tmuxRenameMigrationKeys, upgradeLegacyTmuxKeys, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { AgentIcon, agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
 import { keyboardIsUp } from '../keyboard'
@@ -900,7 +900,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const summaryMissing = (x: SessionInfo) =>
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
-  const unsure = !!pickedSession && summaryMissing(pickedSession)
+  const pendingTmuxPid = !picked && !!pick && hasPendingTmuxServerIdentity(sessions ?? [], pick, !!pick.pane)
+  const unsure = (!!pickedSession && summaryMissing(pickedSession)) || pendingTmuxPid
   const kept =
     !picked &&
     pick &&
@@ -1331,25 +1332,48 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
   }, [active])
   // When a tmux session is renamed, migrate open agent tabs across all groups,
-  // current pick, and pinned agent keys so associations stay intact.
+  // current pick, and pinned agent keys so associations stay intact (handling
+  // both current server-scoped tmuxKey and legacy host|tmux|name keys).
   const onSessionRenamedRef = useRef<(d: SessionRenamedPayload) => void>(() => {})
   onSessionRenamedRef.current = (d) => {
     if (d.persistence === 'tmux' && d.oldMuxSession && d.newMuxSession && d.oldMuxSession !== d.newMuxSession) {
-      const oldKey = tmuxEntryKey(d.host_id, d.oldMuxSession)
-      const newKey = tmuxEntryKey(d.host_id, d.newMuxSession)
-      const migrated = migrateWorkspaceKey(workspaceRef.current, oldKey, newKey)
-      if (migrated.changed) putWorkspace(migrated.state)
-      if (pickKey.current?.key === oldKey) pickKey.current = { ...pickKey.current, key: newKey }
-      setPick((p) => (p && p.key === oldKey ? { ...p, key: newKey } : p))
-      if (shownKey.current === oldKey) shownKey.current = newKey
+      const live = sessions?.find((x) => x.id === d.id)
+      const liveMeta = live?.meta?.t === 'tmux' ? live.meta : undefined
+      const { oldKeys, newKey } = tmuxRenameMigrationKeys({
+        host_id: d.host_id,
+        tmuxSocket: d.tmuxSocket ?? live?.tmux_socket,
+        tmuxSocketPath: d.tmuxSocketPath || liveMeta?.socket_path,
+        tmuxServerPid: d.tmuxServerPid || liveMeta?.server_pid,
+        oldMuxSession: d.oldMuxSession,
+        newMuxSession: d.newMuxSession,
+      })
+      const oldSet = new Set(oldKeys)
+      let nextWs = workspaceRef.current
+      let wsChanged = false
+      for (const oldKey of oldKeys) {
+        const migrated = migrateWorkspaceKey(nextWs, oldKey, newKey)
+        if (migrated.changed) {
+          nextWs = migrated.state
+          wsChanged = true
+        }
+      }
+      if (wsChanged) putWorkspace(nextWs)
+      if (pickKey.current?.key && oldSet.has(pickKey.current.key)) {
+        pickKey.current = { ...pickKey.current, key: newKey, muxSession: d.newMuxSession }
+      }
+      setPick((p) => (p && p.key && oldSet.has(p.key) ? { ...p, key: newKey, muxSession: d.newMuxSession } : p))
+      if (shownKey.current && oldSet.has(shownKey.current)) shownKey.current = newKey
       try {
         const last = JSON.parse(local.get(LAST) ?? 'null')
-        if (last && last.key === oldKey) local.set(LAST, JSON.stringify({ ...last, key: newKey }))
+        if (last && typeof last.key === 'string' && oldSet.has(last.key)) {
+          local.set(LAST, JSON.stringify({ ...last, key: newKey, muxSession: d.newMuxSession }))
+        }
       } catch {
         /* ignore */
       }
-      if (prefs.pinnedAgents.includes(oldKey)) {
-        setPrefs({ pinnedAgents: prefs.pinnedAgents.map((k) => (k === oldKey ? newKey : k)) })
+      const pinMig = migratePinnedKeys(prefs.pinnedAgents, oldKeys, newKey)
+      if (pinMig.changed) {
+        setPrefs({ pinnedAgents: pinMig.pins })
       }
     }
     readSessionsNow()
@@ -1362,6 +1386,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(SESSION_RENAMED_EVENT, onRenamed)
     return () => window.removeEventListener(SESSION_RENAMED_EVENT, onRenamed)
   }, [])
+  // Upgrade persisted legacy `host|tmux|name` pins and pre-summary tmux tab keys
+  // once tmux server identity arrives so pins and pinned tabs stay matched.
+  useEffect(() => {
+    if (!sessions?.length) return
+    const upPins = upgradeLegacyTmuxKeys(prefs.pinnedAgents, sessions)
+    if (upPins.changed) setPrefs({ pinnedAgents: upPins.keys })
+    const byId = new Map(sessions.map((s) => [s.id, s]))
+    let nextWs = workspaceRef.current
+    let wsChanged = false
+    for (const tab of flattenWorkspaceTabs(nextWs)) {
+      if (tab.pane) continue
+      const s = byId.get(tab.s)
+      if (!s || !isEarlierTmuxKeyForSession(tab.key, s)) continue
+      const nextKey = tmuxKey(s)
+      const mig = migrateWorkspaceKey(nextWs, tab.key, nextKey)
+      if (mig.changed) {
+        nextWs = mig.state
+        wsChanged = true
+      }
+      if (shownKey.current === tab.key) shownKey.current = nextKey
+      if (pickKey.current?.key === tab.key) pickKey.current = { ...pickKey.current, key: nextKey }
+    }
+    if (wsChanged) putWorkspace(nextWs)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, prefs.pinnedAgents])
   const moveTab = (groupId: string, id: string, to: number) => {
     const res = moveTabInWorkspace(workspaceRef.current, id, groupId, to)
     if (res.changed) putWorkspace(res.state)

@@ -188,9 +188,139 @@ export function renameOrderEntries(
   return { order: next, changed }
 }
 
+export type TmuxServerKeyOpts = {
+  tmuxSocket?: string
+  tmuxSocketPath?: string
+  tmuxServerPid?: string
+}
+
 // Compute the canonical tmux entry key (matching chatSend.ts tmuxKey).
-export function tmuxEntryKey(hostId: number, muxSession: string): string {
-  return `${hostId}|tmux|${muxSession}`
+// When tmux server identity is known, scopes by socket_path/tmux_socket and
+// server_pid so two servers with the same session name on one host stay distinct.
+export function tmuxEntryKey(hostId: number, muxSession: string, server?: TmuxServerKeyOpts): string {
+  const spid = server?.tmuxServerPid ?? ''
+  const sock = server?.tmuxSocketPath || server?.tmuxSocket || ''
+  const srv = sock && spid ? `${sock}#${spid}` : spid || sock
+  return srv ? `${hostId}|tmux|${srv}|${muxSession}` : `${hostId}|tmux|${muxSession}`
+}
+
+// Compute the target new key and all old key forms (current server-scoped key,
+// partial socket/pid keys, and legacy `host|tmux|name`) to migrate tabs, picks,
+// and pinned records when a tmux session is renamed.
+export function tmuxRenameMigrationKeys(
+  d: Pick<SessionRenamedPayload, 'host_id' | 'tmuxSocket' | 'tmuxSocketPath' | 'tmuxServerPid' | 'oldMuxSession' | 'newMuxSession'>,
+): { oldKeys: string[]; newKey: string } {
+  const newKey = tmuxEntryKey(d.host_id, d.newMuxSession, d)
+  const seen = new Set<string>()
+  const oldKeys: string[] = []
+  const add = (k: string) => {
+    if (k && k !== newKey && !seen.has(k)) {
+      seen.add(k)
+      oldKeys.push(k)
+    }
+  }
+  add(tmuxEntryKey(d.host_id, d.oldMuxSession, d))
+  if (d.tmuxSocketPath) add(tmuxEntryKey(d.host_id, d.oldMuxSession, { tmuxSocketPath: d.tmuxSocketPath }))
+  if (d.tmuxSocket) add(tmuxEntryKey(d.host_id, d.oldMuxSession, { tmuxSocket: d.tmuxSocket }))
+  if (d.tmuxServerPid) add(tmuxEntryKey(d.host_id, d.oldMuxSession, { tmuxServerPid: d.tmuxServerPid }))
+  add(tmuxEntryKey(d.host_id, d.oldMuxSession))
+  return { oldKeys, newKey }
+}
+
+// Migrate pinned agent keys across any matching oldKey -> newKey, preserving order
+// and deduplicating if newKey was already present.
+export function migratePinnedKeys(
+  pins: readonly string[],
+  oldKeys: readonly string[],
+  newKey: string,
+): { pins: string[]; changed: boolean } {
+  if (!newKey || !oldKeys.length) return { pins: [...pins], changed: false }
+  const oldSet = new Set(oldKeys)
+  let changed = false
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const k of pins) {
+    const mapped = oldSet.has(k) ? newKey : k
+    if (mapped !== k) changed = true
+    if (!seen.has(mapped)) {
+      seen.add(mapped)
+      out.push(mapped)
+    } else {
+      changed = true
+    }
+  }
+  return { pins: out, changed }
+}
+
+export type TmuxKeySessionLike = {
+  id?: string
+  host_id: number
+  persistence?: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
+  tmux_socket?: string
+  meta?: { t?: string; socket_path?: string; server_pid?: string }
+}
+
+function canonicalTmuxKeyOf(s: TmuxKeySessionLike): string {
+  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+  return tmuxEntryKey(s.host_id, s.mux_session ?? '', {
+    tmuxSocket: s.tmux_socket,
+    tmuxSocketPath: meta?.socket_path,
+    tmuxServerPid: meta?.server_pid,
+  })
+}
+
+// True when `key` is an earlier/less-specific key (e.g. legacy `host|tmux|name`
+// or pre-summary `host|tmux|sock|name`) for the same tmux session `s`.
+export function isEarlierTmuxKeyForSession(key: string, s: TmuxKeySessionLike): boolean {
+  if (s.persistence !== 'tmux') return false
+  const name = s.mux_session ?? ''
+  const canon = canonicalTmuxKeyOf(s)
+  if (!key || key === canon) return false
+  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+  if (key === tmuxEntryKey(s.host_id, name)) return true
+  if (s.tmux_socket && key === tmuxEntryKey(s.host_id, name, { tmuxSocket: s.tmux_socket })) return true
+  if (meta?.socket_path && key === tmuxEntryKey(s.host_id, name, { tmuxSocketPath: meta.socket_path })) return true
+  if (meta?.server_pid && key === tmuxEntryKey(s.host_id, name, { tmuxServerPid: meta.server_pid })) return true
+  return false
+}
+
+// Upgrade persisted legacy 3-part tmux keys (`host|tmux|name`) to the current
+// server-scoped tmuxKey format when there is a single unambiguous matching
+// tmux server on that host; leaves keys unchanged when multiple servers collide.
+export function upgradeLegacyTmuxKeys(
+  keys: readonly string[],
+  sessions: readonly TmuxKeySessionLike[],
+): { keys: string[]; changed: boolean } {
+  let changed = false
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const k of keys) {
+    let next = k
+    const parts = k.split('|')
+    if (parts.length === 3 && /^\d+$/.test(parts[0]) && parts[1] === 'tmux' && parts[2]) {
+      const hostId = Number(parts[0])
+      const name = parts[2]
+      const targets = new Set<string>()
+      for (const s of sessions) {
+        if (s.persistence === 'tmux' && s.host_id === hostId && (s.mux_session ?? '') === name) {
+          const canon = canonicalTmuxKeyOf(s)
+          if (canon !== k) targets.add(canon)
+        }
+      }
+      if (targets.size === 1) {
+        next = [...targets][0]
+        changed = true
+      }
+    }
+    if (!seen.has(next)) {
+      seen.add(next)
+      out.push(next)
+    } else {
+      changed = true
+    }
+  }
+  return { keys: out, changed }
 }
 
 // Event dispatched after a successful session rename so open views
@@ -202,6 +332,8 @@ export type SessionRenamedPayload = {
   host_id: number
   persistence?: 'none' | 'tmux' | 'herdr'
   tmuxSocket?: string
+  tmuxSocketPath?: string
+  tmuxServerPid?: string
   tmuxSessionId?: string
   oldMuxSession: string
   newMuxSession: string

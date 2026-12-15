@@ -4,7 +4,7 @@ import type { ExitedAgentItem } from '../api'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
-import { agentKey } from './sessionName'
+import { agentKey, parseStableSessionIdentity, resolveAgentDeepLink } from './sessionName'
 import { createHerdrGenTracker, herdrSummaryFingerprint, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
 import { fallbackAgentTitle, herdrRowTitle, isDefaultShellTitle, tmuxRowTitle } from './tmuxRow'
 
@@ -677,89 +677,34 @@ export function unifiedAgentTitle(
 export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
 
 // Resolve the unified display title for an /agents?s=...&pane=... alert URL
-// when the corresponding agent is in the latest session snapshot. Falls back
-// to stable session identity (host, mux, mux_session, and tmux server identity)
-// when s does not match, failing closed on ambiguity.
+// using the exact same resolveAgentDeepLink rules as clicking the alert (so
+// live agents and live moved tmux panes take priority over historical exited
+// rows, and unverified tmux server PIDs / ambiguous targets fail closed).
 export function resolveAlertAgentTitle(url?: string): string | undefined {
   if (!url || !lastList) return undefined
   try {
     const u = new URL(url, 'https://corral.local')
     if (u.pathname !== '/agents') return undefined
     const sid = u.searchParams.get('s')
-    const pane = u.searchParams.get('pane')
+    const pane = u.searchParams.get('pane') || undefined
+    const inst = u.searchParams.get('inst') || undefined
     if (!sid) return undefined
     const { rows } = listAgents(lastList)
-    const direct = rows.find((r) => r.s.id === sid && (!pane || r.a.pane_id === pane))
-    if (direct) return rowTitle(direct)
-    const rawHost = u.searchParams.get('host')?.trim() ?? ''
-    const mux = u.searchParams.get('mux')?.trim() ?? ''
-    const hostId = /^\d+$/.test(rawHost) ? Number(rawHost) : NaN
-    if (Number.isSafeInteger(hostId) && hostId > 0 && (mux === 'herdr' || mux === 'tmux')) {
-      const norm = (name?: string | null) => {
-        if (mux === 'herdr') {
-          const t = (name ?? '').trim()
-          return t === '' || t === 'default' ? 'default' : t
-        }
-        return name ?? ''
-      }
-      const wantMux = norm(u.searchParams.get('mux_session'))
-      const wantSock = u.searchParams.get('tmux_sock') || ''
-      const wantPid = u.searchParams.get('tmux_pid') || ''
-      const wantSid = u.searchParams.get('tmux_sid') || ''
-      const tmuxSrvMatch = (s: SessionInfo) => {
-        if (!wantSock && !wantPid) return true
-        const meta = s.meta?.t === 'tmux' ? s.meta : undefined
-        const sPid = meta?.server_pid || ''
-        const sSockPath = meta?.socket_path || ''
-        const sSockCfg = s.tmux_socket || ''
-        if (wantPid) {
-          if (sPid) {
-            if (sPid !== wantPid) return false
-          } else if (!wantSock) {
-            return false
-          }
-        }
-        if (wantSock) {
-          if (wantSock.startsWith('/')) {
-            if (sSockPath) return sSockPath === wantSock
-            return sSockCfg === wantSock
-          }
-          if (sSockCfg) return sSockCfg === wantSock
-          if (sSockPath) return sSockPath === wantSock || sSockPath.endsWith('/' + wantSock)
-          return false
-        }
-        return true
-      }
-      if (mux !== 'tmux' || wantMux) {
-        const matches = rows.filter((r) => {
-          if (r.s.host_id !== hostId || r.s.persistence !== mux) return false
-          if (pane && r.a.pane_id !== pane) return false
-          if (mux === 'tmux') {
-            if (!tmuxSrvMatch(r.s)) return false
-            const sSid = r.s.tmux_session_id || (r.s.meta?.t === 'tmux' ? r.s.meta.session_id : '') || ''
-            if (wantSid && sSid) return sSid === wantSid
-          }
-          return norm(r.s.mux_session) === wantMux
-        })
-        const unique = new Map<string, AgentRow>()
-        for (const r of matches) {
-          if (!unique.has(r.key)) unique.set(r.key, r)
-        }
-        if (unique.size === 1) return rowTitle([...unique.values()][0])
-        if (unique.size > 1) return undefined
-        // Same-server moved-pane fallback for tmux when server identity is present.
-        if (mux === 'tmux' && pane && (wantSock || wantPid)) {
-          const moved = new Map<string, AgentRow>()
-          for (const r of rows) {
-            if (r.s.host_id === hostId && r.s.persistence === 'tmux' && r.a.pane_id === pane && tmuxSrvMatch(r.s)) {
-              if (!moved.has(r.key)) moved.set(r.key, r)
-            }
-          }
-          if (moved.size === 1) return rowTitle([...moved.values()][0])
-        }
-      }
+    if (exitedAgentsEnabledFlag && inst) {
+      const hitInst =
+        rows.find((r) => r.a.instance_id === inst && (r.s.id === sid || r.s.standalone_exited)) ??
+        rows.find((r) => r.a.instance_id === inst)
+      if (hitInst) return rowTitle(hitInst)
     }
-    return undefined
+    const entries = rows.map((r) => ({ key: r.key, s: r.s, pane: r.a.pane_id, row: r }))
+    const stable = parseStableSessionIdentity(u.searchParams)
+    const hit = resolveAgentDeepLink(
+      entries,
+      lastList,
+      { s: sid, pane, ...(inst ? { inst } : {}), ...(stable ? { stable } : {}) },
+      { exitedAgentsOn: exitedAgentsEnabledFlag || rows.some((r) => !!r.a.exited) },
+    )
+    return hit ? rowTitle(hit.row) : undefined
   } catch {
     return undefined
   }

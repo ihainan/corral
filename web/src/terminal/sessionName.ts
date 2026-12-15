@@ -182,11 +182,7 @@ export function tmuxServerMatches(
   if (!wantSock && !wantPid) return true
   const { sockPath, sockCfg, pid } = tmuxIdentityOf(s)
   if (wantPid) {
-    if (pid) {
-      if (pid !== wantPid) return false
-    } else if (!wantSock) {
-      return false
-    }
+    if (!pid || pid !== wantPid) return false
   }
   if (wantSock) {
     if (wantSock.startsWith('/')) {
@@ -213,6 +209,42 @@ export function sessionsShareTmuxServer(
   if (ia.pid && ib.pid) return true
   if (ia.sockPath && ib.sockPath) return true
   return false
+}
+
+// True when a deep link specifies a tmux server_pid and at least one candidate
+// tmux session on the same host (whose known socket does not conflict) has not
+// yet reported a verifiable server_pid, so the UI waits rather than prematurely
+// selecting an unverified server or flashing session_gone.
+export function hasPendingTmuxServerIdentity(
+  sessions: readonly Partial<TmuxIdentitySession>[],
+  stable: Partial<StableSessionIdentity> | undefined,
+  hasPane?: boolean,
+): boolean {
+  if (!stable || stable.mux !== 'tmux' || !stable.host || !stable.tmuxPid) return false
+  return sessions.some((s) => {
+    if (s.host_id !== stable.host || s.persistence !== 'tmux') return false
+    const ti = tmuxIdentityOf(s)
+    if (ti.pid) return false
+    if (stable.tmuxSock) {
+      if (ti.sockPath) {
+        if (!tmuxServerMatches(s, stable.tmuxSock, undefined)) return false
+      } else if (ti.sockCfg) {
+        if (stable.tmuxSock.startsWith('/')) {
+          if (ti.sockCfg.startsWith('/')) {
+            if (ti.sockCfg !== stable.tmuxSock) return false
+          } else if (!stable.tmuxSock.endsWith('/' + ti.sockCfg)) {
+            return false
+          }
+        } else if (ti.sockCfg !== stable.tmuxSock) {
+          return false
+        }
+      }
+    }
+    if (hasPane) return true
+    if (stable.tmuxSid && ti.sid) return ti.sid === stable.tmuxSid
+    const want = normalizeMuxSessionName('tmux', stable.muxSession)
+    return !!want && normalizeMuxSessionName('tmux', s.mux_session) === want
+  })
 }
 
 export function agentAddressParams(opts: {
