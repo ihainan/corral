@@ -632,7 +632,7 @@ async function runBrowserTests(bin) {
   let ws = null
   try {
     const wsUrl = await new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new Error('Chromium CDP timeout: ' + stderr)), 30000)
+      const timer = setTimeout(() => rej(new Error('Chromium CDP timeout: ' + stderr)), 60000)
       proc.stderr.on('data', (c) => {
         stderr += c.toString()
         const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)

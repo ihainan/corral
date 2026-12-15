@@ -1481,7 +1481,7 @@ async function runP11BrowserE2E() {
   let cdpPort = null
   const cdpReady = new Promise((resolvePort, rejectPort) => {
     let errBuf = ''
-    const tm = setTimeout(() => rejectPort(new Error('chromium devtools timeout: ' + errBuf)), 15000)
+    const tm = setTimeout(() => rejectPort(new Error('chromium devtools timeout: ' + errBuf)), 60000)
     chrome.stderr.on('data', (d) => {
       errBuf += d.toString()
       const m = errBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)

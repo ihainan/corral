@@ -357,7 +357,7 @@ async function runFlagOffBrowserChecks(bin) {
     )
     let stderr = ''
     const wsUrl = await new Promise((resolveWs, rejectWs) => {
-      const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timeout: ${stderr}`)), 30000)
+      const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timeout: ${stderr}`)), 60000)
       proc.stderr.on('data', (d) => {
         stderr = (stderr + d.toString()).slice(-4096)
         const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)

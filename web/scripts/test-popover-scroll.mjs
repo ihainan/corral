@@ -417,7 +417,7 @@ createRoot(document.getElementById('root')!).render(<App />)
     let debugPort = 0
     await new Promise((resolvePort, rejectPort) => {
       let buf = ''
-      const timer = setTimeout(() => rejectPort(new Error('Chromium startup timeout')), 15000)
+      const timer = setTimeout(() => rejectPort(new Error('Chromium startup timeout')), 60000)
       chrome.stderr.on('data', (chunk) => {
         buf += chunk.toString()
         const m = buf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)

@@ -372,7 +372,7 @@ let ws = null
 try {
   let chromeStderr = ''
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 30_000)
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 60000)
     proc.stderr.on('data', (chunk) => {
       chromeStderr = (chromeStderr + chunk.toString()).slice(-4096)
       const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chromeStderr)
