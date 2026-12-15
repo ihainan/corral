@@ -3058,9 +3058,16 @@ func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
 	if st := s.convos.peek(key); st != nil {
 		st.mu.Lock()
 		oldLog = revokeConvoStateLocked(st)
+		// Forget leaf-locked log caches under st.mu so a concurrent caller
+		// racing on revokeTmuxPaneState cannot return before revocation finishes.
+		if oldLog != "" {
+			images.forget(sess.ID, oldLog)
+			s.subScans.forget(sess.ID, oldLog)
+		}
 		st.mu.Unlock()
 	}
 	s.revokeDerivedPaneCaches(sess, key, pane, oldLog)
+	s.convoScans.invalidate(sess)
 	s.looks.forget(sess.ID, pane)
 	if sess.CurrentPersistence() == "tmux" && pane != "" {
 		legacyKey := sess.ID + "\x00"
@@ -3105,7 +3112,7 @@ func (s *Server) verifyTmuxPaneAccessMode(ctx context.Context, sess *term.Sessio
 		return nil
 	}
 	if useCache {
-		if _, _, _, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheHit {
+		if _, _, _, state := s.tmuxWatch.recentPaneWait(ctx, sess, pane, tmuxRecentSnapTTL, true); state == tmuxCacheHit {
 			return nil
 		} else if state == tmuxCacheForbidden {
 			s.revokeTmuxPaneState(sess, pane)
@@ -3136,12 +3143,12 @@ func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane
 	chk := parseConvoLocate(string(chkRes.Out))
 	if chk.paneOther {
 		s.revokeTmuxPaneState(sess, pane)
-		s.nudgeTmuxWatch(sess)
+		s.invalidateTmuxWatch(sess)
 		return chk, errPaneForbidden
 	}
 	if chk.paneMissing {
 		s.revokeTmuxPaneState(sess, pane)
-		s.nudgeTmuxWatch(sess)
+		s.invalidateTmuxWatch(sess)
 		return chk, errPaneMissing
 	}
 	if !allowUnverified && chk.tmuxActive != pane && chk.paneTTY == "" {
@@ -3427,7 +3434,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	liveStrictPaneOK := false
 	liveStrictPaneFailed := false
 	if sess.CurrentPersistence() == "tmux" && pane != "" {
-		_, _, _, cacheState := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL)
+		_, _, _, cacheState := s.tmuxWatch.recentPaneWait(r.Context(), sess, pane, tmuxRecentSnapTTL, true)
 		hasCached := false
 		if prev := s.convos.peek(key); prev != nil {
 			prev.mu.Lock()
@@ -3999,10 +4006,92 @@ func (s *Server) logConvoReadWarn(sess *term.Session, pane, agent, stage string,
 // mode and tmux session in it). Keys are not pressed by one: sending
 // scans again, on its own.
 type convoScans struct {
-	mu   sync.Mutex
-	m    map[string]*convoScan
-	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
-	now  func() time.Time      // optional clock override for tests
+	mu            sync.Mutex
+	m             map[string]*convoScan
+	last          map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
+	invalidatedAt map[string]time.Time  // key prefix ("host:<hk>\x00" or "<sessID>\x00") -> latest invalidation timestamp
+	now           func() time.Time      // optional clock override for tests
+}
+
+func scanDataAt(e *convoScan) time.Time {
+	if e == nil {
+		return time.Time{}
+	}
+	if !e.began.IsZero() {
+		return e.began
+	}
+	return e.at
+}
+
+func convoScanPrefixes(sess *term.Session) (hostPrefix, sessPrefix string) {
+	if sess == nil {
+		return "", ""
+	}
+	sessPrefix = sess.ID + "\x00"
+	if hk := convoClaimHostKey(sess); hk != "" {
+		hostPrefix = "host:" + hk + "\x00"
+	}
+	return hostPrefix, sessPrefix
+}
+
+func (c *convoScans) invalidatedAtLocked(key, sessKey string) time.Time {
+	var best time.Time
+	for _, k := range []string{key, sessKey} {
+		if k == "" {
+			continue
+		}
+		if idx := strings.IndexByte(k, 0); idx > 0 {
+			if t := c.invalidatedAt[k[:idx+1]]; t.After(best) {
+				best = t
+			}
+		}
+	}
+	return best
+}
+
+// invalidate marks cached host/session scans begun at or before now as stale so
+// pre-invalidation snapshots (including in-flight scans or seeds) cannot be
+// served as fresh after a pane move or state revocation.
+func (c *convoScans) invalidate(sess *term.Session) {
+	if c == nil || sess == nil {
+		return
+	}
+	hostPrefix, sessPrefix := convoScanPrefixes(sess)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+	if c.invalidatedAt == nil {
+		c.invalidatedAt = map[string]time.Time{}
+	}
+	for _, pfx := range []string{hostPrefix, sessPrefix} {
+		if pfx == "" {
+			continue
+		}
+		if cur := c.invalidatedAt[pfx]; !now.After(cur) && !cur.IsZero() {
+			now = cur.Add(time.Nanosecond)
+		}
+		c.invalidatedAt[pfx] = now
+		for k, e := range c.m {
+			if !strings.HasPrefix(k, pfx) {
+				continue
+			}
+			select {
+			case <-e.done:
+				if !scanDataAt(e).After(now) {
+					delete(c.m, k)
+				}
+			default:
+			}
+		}
+		for k, e := range c.last {
+			if strings.HasPrefix(k, pfx) && !scanDataAt(e).After(now) {
+				delete(c.last, k)
+			}
+		}
+	}
 }
 
 type convoScan struct {
@@ -4043,12 +4132,16 @@ func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began 
 	if c == nil || sess == nil || len(out) == 0 {
 		return
 	}
-	key, _ := convoScanKey(sess, cmd)
+	key, sessKey := convoScanKey(sess, cmd)
 	cp := append([]byte(nil), out...)
 	done := make(chan struct{})
 	close(done)
 	e := &convoScan{done: done, out: cp, at: at, began: began}
 	c.mu.Lock()
+	if invAt := c.invalidatedAtLocked(key, sessKey); !invAt.IsZero() && !scanDataAt(e).After(invAt) {
+		c.mu.Unlock()
+		return
+	}
 	if c.m == nil {
 		c.m = map[string]*convoScan{}
 	}
@@ -4075,7 +4168,7 @@ func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began 
 // lastSince gives the latest successful scan of cmd on sess's host begun
 // after after, if one finished within convoScanKept. It never starts a scan.
 func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool) {
-	key, _ := convoScanKey(sess, cmd)
+	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -4083,7 +4176,11 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 		now = c.now()
 	}
 	e := c.last[key]
-	if e == nil || now.Sub(e.at) > convoScanKept || !e.began.After(after) {
+	minAfter := after
+	if invAt := c.invalidatedAtLocked(key, sessKey); invAt.After(minAfter) {
+		minAfter = invAt
+	}
+	if e == nil || now.Sub(scanDataAt(e)) > convoScanKept || !e.began.After(minAfter) {
 		return nil, time.Time{}, time.Time{}, false
 	}
 	return e.out, e.at, e.began, true
@@ -4112,18 +4209,22 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 		c.last = map[string]*convoScan{}
 	}
 	for k, e := range c.last {
-		if now.Sub(e.at) > convoScanKept {
+		if now.Sub(scanDataAt(e)) > convoScanKept {
 			delete(c.last, k)
 		}
 	}
 	for k, e := range c.m {
 		select {
 		case <-e.done:
-			if now.Sub(e.at) > convoScanShared {
+			if now.Sub(scanDataAt(e)) > convoScanShared {
 				delete(c.m, k)
 			}
 		default:
 		}
+	}
+	minAfter := after
+	if invAt := c.invalidatedAtLocked(key, sessKey); invAt.After(minAfter) {
+		minAfter = invAt
 	}
 	e, ok := c.m[key]
 	if !ok && key != sessKey {
@@ -4139,7 +4240,7 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 		default:
 			wasInFlight = true
 		}
-		if !e.began.After(after) {
+		if !minAfter.IsZero() && !e.began.After(minAfter) {
 			ok = false // (begun before what it must tell of: made again)
 		}
 	}
@@ -4152,8 +4253,8 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 		// (Made beside: the one who asked first, gone, does not wait on it
 		// either; it is there for the next.)
 		began := now
-		if !after.IsZero() && !began.After(after) {
-			began = after.Add(time.Nanosecond)
+		if !minAfter.IsZero() && !began.After(minAfter) {
+			began = minAfter.Add(time.Nanosecond)
 		}
 		e = &convoScan{done: make(chan struct{}), began: began}
 		c.m[key] = e
@@ -4179,8 +4280,13 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 			}
 			if e.err == nil {
 				c.mu.Lock()
-				if prev := c.last[key]; prev == nil || e.began.After(prev.began) {
-					c.last[key] = e
+				invAt := c.invalidatedAtLocked(key, sessKey)
+				if invAt.IsZero() || e.began.After(invAt) {
+					if prev := c.last[key]; prev == nil || e.began.After(prev.began) {
+						c.last[key] = e
+					}
+				} else if c.m[key] == e {
+					delete(c.m, key)
 				}
 				c.mu.Unlock()
 			}
@@ -4380,7 +4486,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		ocOnly = true
 	}
 	if !cooldownShared && !fastHit && sess.CurrentPersistence() == "tmux" && pane != "" && !hasScanAfter && after.IsZero() {
-		if rp, rl, rat, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheForbidden {
+		if rp, rl, rat, state := s.tmuxWatch.recentPaneWait(ctx, sess, pane, tmuxRecentSnapTTL, true); state == tmuxCacheForbidden {
 			oldLog := revokeConvoStateLocked(st)
 			s.revokeDerivedPaneCaches(sess, convoStateKey(sess, pane), pane, oldLog)
 			return errPaneForbidden

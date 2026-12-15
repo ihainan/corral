@@ -207,7 +207,8 @@ async function runUnitRepros() {
       'InPageAlerts should dedupe alerts targeting the exact same tmux server + session + pane',
     )
 
-    const apiStub = toDataUrl(`export const api = async () => []\n`)
+    const apiStub = toDataUrl(`export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {}\n`)
+    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isInFlight: () => false })\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs' }); export const usePrefs = getPrefs\n`)
     const pushStub = toDataUrl(
       `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`,
@@ -227,6 +228,7 @@ async function runUnitRepros() {
       transpile(readSrc('../src/terminal/agents.ts'))
         .replace(/from\s+['"]react['"]/, `from '${toDataUrl('export const useEffect = () => {}; export const useState = (x) => [typeof x === "function" ? x() : x, () => {}]\n')}'`)
         .replace(/from\s+['"]\.\.\/api['"]/, `from '${apiStub}'`)
+        .replace(/from\s+['"]\.\.\/loadRetry['"]/, `from '${loadRetryStub}'`)
         .replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`)
         .replace(/from\s+['"]\.\/pushEvents['"]/, `from '${pushStub}'`)
         .replace(/from\s+['"]\.\/pushEventsLogic['"]/, `from '${pushLogicStub}'`)
@@ -1099,7 +1101,8 @@ async function runUnitRepros() {
   // --- Review3 #4 (P3): resolveAlertAgentTitle uses resolveAgentDeepLink & never lets exited row beat live moved pane ---
   await check('Review3 #4 (P3): resolveAlertAgentTitle prefers live moved tmux pane over historical exited row on original session', async () => {
     const reactStub = toDataUrl(`export const useEffect = () => {}; export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}]\n`)
-    const apiStub = toDataUrl(`export const api = async () => []\n`)
+    const apiStub = toDataUrl(`export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {}\n`)
+    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isInFlight: () => false })\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs', notifyNeeds: true }); export const usePrefs = getPrefs\n`)
     const pushStub = toDataUrl(`export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`)
     const pushLogicStub = toDataUrl(`export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })\n`)
@@ -1115,6 +1118,7 @@ async function runUnitRepros() {
       transpile(readSrc('../src/terminal/agents.ts'))
         .replace(/from\s+['"]react['"]/, `from '${reactStub}'`)
         .replace(/from\s+['"]\.\.\/api['"]/, `from '${apiStub}'`)
+        .replace(/from\s+['"]\.\.\/loadRetry['"]/, `from '${loadRetryStub}'`)
         .replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`)
         .replace(/from\s+['"]\.\/pushEvents['"]/, `from '${pushStub}'`)
         .replace(/from\s+['"]\.\/pushEventsLogic['"]/, `from '${pushLogicStub}'`)

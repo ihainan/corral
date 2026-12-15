@@ -22,7 +22,8 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { api, authGen, isActiveSessionState, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
+import { api, authGen, isActiveSessionState, onAuthChange, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { joinClause, joinLabel, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
@@ -111,35 +112,63 @@ export function HostsPage() {
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
   const alive = useRef(true)
+  const hostsRef = useRef<Host[] | null>(null)
+  hostsRef.current = hosts
+  const sessLoadedRef = useRef(false)
+  const sharedLoadedRef = useRef(false)
+  const hostsCtlRef = useRef<LoadRetryController | null>(null)
+  const sessionsCtlRef = useRef<LoadRetryController | null>(null)
+  const sharedCtlRef = useRef<LoadRetryController | null>(null)
   const sessionsRefresher = useRef<SerializedRefresher | null>(null)
+
   const runRefreshSessionsOnce = useCallback(() => {
     const gen = authGen()
     const ours = () => alive.current && gen === authGen()
-    const pShared = api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000 })
-      .then((l) => {
-        if (!ours()) return
-        setShared(l)
-        setSharedFailed(false)
-      })
-      .catch(() => {
-        if (!ours()) return
-        setSharedFailed(true)
-      })
-    // (Told to the navigation too: its count of agents waiting is this list's.)
-    const pSessions = api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 })
-      .then((x) => {
-        if (!ours()) return
-        setSessions(x)
-        setSessLoaded(true)
-        setSessFailed(false)
-        noteSessions(x)
-      })
-      .catch(() => {
-        if (!ours()) return
-        setSessFailed(true)
-        noteSessions(null)
-      })
-    return Promise.allSettled([pShared, pSessions]).then(() => undefined)
+    const tasks: Promise<unknown>[] = []
+    // While initial load is still in automatic backoff retry, let its controller drive recovery.
+    if (sharedLoadedRef.current || !sharedCtlRef.current?.isAutoRetrying()) {
+      if (sharedCtlRef.current && !sharedLoadedRef.current) {
+        sharedCtlRef.current.trigger()
+      } else {
+        tasks.push(
+          api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000 })
+            .then((l) => {
+              if (!ours()) return
+              sharedLoadedRef.current = true
+              setShared(l)
+              setSharedFailed(false)
+            })
+            .catch(() => {
+              if (!ours()) return
+              setSharedFailed(true)
+            }),
+        )
+      }
+    }
+    if (sessLoadedRef.current || !sessionsCtlRef.current?.isAutoRetrying()) {
+      if (sessionsCtlRef.current && !sessLoadedRef.current) {
+        sessionsCtlRef.current.trigger()
+      } else {
+        // (Told to the navigation too: its count of agents waiting is this list's.)
+        tasks.push(
+          api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 })
+            .then((x) => {
+              if (!ours()) return
+              sessLoadedRef.current = true
+              setSessions(x)
+              setSessLoaded(true)
+              setSessFailed(false)
+              noteSessions(x)
+            })
+            .catch(() => {
+              if (!ours()) return
+              setSessFailed(true)
+              noteSessions(null)
+            }),
+        )
+      }
+    }
+    return Promise.allSettled(tasks).then(() => undefined)
   }, [])
   useEffect(() => {
     alive.current = true
@@ -158,24 +187,18 @@ export function HostsPage() {
     return sessionsRefresher.current.trigger()
   }, [runRefreshSessionsOnce])
   const load = useCallback(() => {
-    const gen = authGen()
-    const hintSeq = installHintSyncSeq()
-    api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 })
-      .then((h) => {
-        if (!alive.current || gen !== authGen()) return
-        const synced = h.map((item) => ({
-          ...item,
-          install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
-        }))
-        setHosts(synced)
-        setFailed(false)
-        noteVisibleHosts(synced.map((x) => x.id))
-      })
-      .catch(() => {
-        if (!alive.current || gen !== authGen()) return
-        setFailed(true)
-      })
-    void refreshSessions()
+    hostsCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+    if (!sessLoadedRef.current) sessionsCtlRef.current?.retryNow()
+    if (!sharedLoadedRef.current) sharedCtlRef.current?.retryNow()
+    if (sessLoadedRef.current || sharedLoadedRef.current) void refreshSessions()
+  }, [refreshSessions])
+  const retryHosts = useCallback(() => {
+    hostsCtlRef.current?.retryNow()
+  }, [])
+  const retrySessions = useCallback(() => {
+    if (!sessLoadedRef.current) sessionsCtlRef.current?.retryNow()
+    if (!sharedLoadedRef.current) sharedCtlRef.current?.retryNow()
+    if (sessLoadedRef.current || sharedLoadedRef.current) void refreshSessions()
   }, [refreshSessions])
   const markHostMuted = useCallback(
     (hostId: number) => {
@@ -186,8 +209,76 @@ export function HostsPage() {
   )
 
   useEffect(() => {
-    load()
-    const onVisible = () => document.visibilityState === 'visible' && load()
+    let hintSeq = installHintSyncSeq()
+    const hostsCtl = createLoadRetryController<Host[]>({
+      load: (signal) => {
+        hintSeq = installHintSyncSeq()
+        return api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal })
+      },
+      hasData: () => hostsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (h) => {
+        const synced = h.map((item) => ({
+          ...item,
+          install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
+        }))
+        hostsRef.current = synced
+        setHosts(synced)
+        setFailed(false)
+        noteVisibleHosts(synced.map((x) => x.id))
+      },
+      onError: () => {
+        setFailed(true)
+      },
+    })
+    const sessionsCtl = createLoadRetryController<SessionInfo[]>({
+      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal }),
+      hasData: () => sessLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (x) => {
+        sessLoadedRef.current = true
+        setSessions(x)
+        setSessLoaded(true)
+        setSessFailed(false)
+        noteSessions(x)
+      },
+      onError: () => {
+        setSessFailed(true)
+        noteSessions(null)
+      },
+    })
+    const sharedCtl = createLoadRetryController<SharedSession[]>({
+      load: (signal) => api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal }),
+      hasData: () => sharedLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        sharedLoadedRef.current = true
+        setShared(l)
+        setSharedFailed(false)
+      },
+      onError: () => {
+        setSharedFailed(true)
+      },
+    })
+    hostsCtlRef.current = hostsCtl
+    sessionsCtlRef.current = sessionsCtl
+    sharedCtlRef.current = sharedCtl
+    const unbindHosts = bindLoadRetryBrowserEvents(hostsCtl, onAuthChange)
+    const unbindSessions = bindLoadRetryBrowserEvents(sessionsCtl, onAuthChange)
+    const unbindShared = bindLoadRetryBrowserEvents(sharedCtl, onAuthChange)
+
+    hostsCtl.trigger()
+    sessionsCtl.trigger()
+    sharedCtl.trigger()
+
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      if (hostsRef.current !== null) hostsCtl.trigger()
+      if (sessLoadedRef.current || sharedLoadedRef.current) void refreshSessions()
+    }
     document.addEventListener('visibilitychange', onVisible)
     const timer = setInterval(() => document.visibilityState === 'visible' && refreshSessions(), 10000)
     const coalescer = createAgentsHintCoalescer({
@@ -200,8 +291,14 @@ export function HostsPage() {
       clearInterval(timer)
       offAgents()
       coalescer.cancel()
+      unbindHosts()
+      unbindSessions()
+      unbindShared()
+      if (hostsCtlRef.current === hostsCtl) hostsCtlRef.current = null
+      if (sessionsCtlRef.current === sessionsCtl) sessionsCtlRef.current = null
+      if (sharedCtlRef.current === sharedCtl) sharedCtlRef.current = null
     }
-  }, [load, refreshSessions])
+  }, [refreshSessions])
 
   useEffect(() => {
     if (!hosts?.length) return
@@ -551,7 +648,7 @@ export function HostsPage() {
           {shownShared.length > 0 && <span className="hosts-sec-count">{shownShared.length}</span>}
         </h2>
       </div>
-      {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={() => void refreshSessions()} />}
+      {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={retrySessions} />}
       {shownShared.length > 0 && (
         <ul className="hosts-group">
           {shownShared.map((s) => (
@@ -621,7 +718,7 @@ export function HostsPage() {
         <div className="hosts-wrap">
           {sessFailed && (
             <div className="hosts-stale-bar">
-              <button type="button" className="link-btn quiet-note" onClick={refreshSessions}>
+              <button type="button" className="link-btn quiet-note" onClick={retrySessions}>
                 {t('hosts.sessionsStale')}
               </button>
             </div>
@@ -652,7 +749,7 @@ export function HostsPage() {
             </div>
           )}
 
-          {failed && <LoadError onRetry={load} text={t('hosts.loadFailed')} />}
+          {failed && <LoadError onRetry={retryHosts} text={t('hosts.loadFailed')} />}
           {hosts === null && !failed && <p className="loading">{t('common.loading')}</p>}
 
           {noSearchMatch && (

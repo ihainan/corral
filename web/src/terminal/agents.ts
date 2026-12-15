@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'
+import { api, authGen, onAuthChange, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'
 import type { ExitedAgentItem } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
@@ -1071,9 +1072,10 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       // Load visible hosts so the push channel watches all visible hosts while
       // the agents view is open, and polling only slows to 60s when every
       // visible host is covered.
+      const gen = authGen()
       api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 })
         .then((hs) => {
-          if (stopped) return
+          if (stopped || gen !== authGen()) return
           noteVisibleHosts(hs.map((h) => h.id))
         })
         .catch(() => {})
@@ -1091,25 +1093,26 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       scheduledMs = null
       if (asking) return
       asking = true
+      const gen = authGen()
       // (One that never comes back, as after a network change, is given up: the next goes.)
       let at = 0
       refreshExitedAgents()
       api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) })
         .then((l) => {
-          if (stopped) return
+          if (stopped || gen !== authGen()) return
           noteSessions(l, at)
           setSessions(lastList ? [...lastList] : lastList)
           setFailed(false)
           syncWatch()
         })
         .catch(() => {
-          if (stopped) return
+          if (stopped || gen !== authGen()) return
           setFailed(true)
           noteSessions(null)
         })
         .finally(() => {
           asking = false
-          if (stopped) return
+          if (stopped || gen !== authGen()) return
           if (again) {
             again = false
             load()
@@ -1118,17 +1121,67 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
           if (!timer) schedule(nextDelay())
         })
     }
+    let initialAt = 0
+    const initialCtl = createLoadRetryController<SessionInfo[]>({
+      load: (signal) => {
+        initialAt = 0
+        refreshExitedAgents()
+        return api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal, onResponse: (r) => (initialAt = readAt(r)) })
+      },
+      hasData: () => lastList !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        if (stopped) return
+        noteSessions(l, initialAt)
+        setSessions(lastList ? [...lastList] : lastList)
+        setFailed(false)
+        syncWatch()
+        if (!timer) schedule(nextDelay())
+      },
+      onError: () => {
+        if (stopped) return
+        setFailed(true)
+        noteSessions(null)
+      },
+    })
+    const initialHostsCtl = createLoadRetryController<Host[]>({
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal }),
+      hasData: () => visibleHostIds !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (hs) => {
+        if (stopped) return
+        noteVisibleHosts(hs.map((h) => h.id))
+      },
+      onError: () => {},
+    })
+    const unbindInitial = bindLoadRetryBrowserEvents(initialCtl, onAuthChange)
+    const unbindInitialHosts = bindLoadRetryBrowserEvents(initialHostsCtl, onAuthChange)
+    const offAuth = onAuthChange(() => {
+      stopped = true
+      clearTimeout(timer)
+      timer = undefined
+      scheduledMs = null
+      coalescer.cancel()
+    })
     const onVisible = () => {
-      if (!document.hidden && !asking) {
+      if (stopped || document.hidden) return
+      if (visibleHostIds !== null) refreshVisibleHosts()
+      if (lastList !== null && !asking) {
         clearTimeout(timer)
         timer = undefined
         scheduledMs = null
-        refreshVisibleHosts()
         load()
       }
     }
     // (A change just asked for: read again at once, to see it said.)
     const now = () => {
+      if (stopped) return
+      if (lastList === null) {
+        initialCtl.retryNow()
+        return
+      }
       if (asking) {
         again = true
         return
@@ -1142,6 +1195,10 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       isHidden: () => document.hidden,
       onFlush: () => {
         if (stopped || document.hidden) return
+        if (lastList === null) {
+          if (!initialCtl.isAutoRetrying()) initialCtl.trigger()
+          return
+        }
         if (asking) {
           again = true
           return
@@ -1158,12 +1215,17 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
     readNow.add(now)
     document.addEventListener('visibilitychange', onVisible)
     syncWatch()
-    refreshVisibleHosts()
-    load()
+    if (visibleHostIds === null) initialHostsCtl.trigger()
+    else refreshVisibleHosts()
+    if (lastList === null) initialCtl.trigger()
+    else load()
     return () => {
       stopped = true
       clearTimeout(timer)
       coalescer.cancel()
+      offAuth()
+      unbindInitial()
+      unbindInitialHosts()
       offAgents()
       offState()
       visibleHostListeners.delete(onHostsOrState)

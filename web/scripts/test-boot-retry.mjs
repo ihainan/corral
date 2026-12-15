@@ -716,15 +716,25 @@ async function runBrowserTests() {
     sessionsFailCount: 0,
     hostsFailCount: 0,
     sharedFailCount: 0,
+    postBootSessionsFailCount: 0,
+    postBootHostsFailCount: 0,
+    postBootSharedFailCount: 0,
+    hostsHandler: null,
+    sessionsHandler: null,
+    sharedHandler: null,
   }
   const stats = {
     bootstrapReqs: 0,
     bootstrapTimestamps: [],
     bootstrapInFlight: 0,
     bootstrapMaxInFlight: 0,
+    bootstrapSucceeded: false,
     sessionsReqs: 0,
     hostsReqs: 0,
     sharedReqs: 0,
+    postBootSessionsReqs: 0,
+    postBootHostsReqs: 0,
+    postBootSharedReqs: 0,
     openHolders: [],
   }
   const resetStats = () => {
@@ -740,9 +750,13 @@ async function runBrowserTests() {
     stats.bootstrapTimestamps = []
     stats.bootstrapInFlight = 0
     stats.bootstrapMaxInFlight = 0
+    stats.bootstrapSucceeded = false
     stats.sessionsReqs = 0
     stats.hostsReqs = 0
     stats.sharedReqs = 0
+    stats.postBootSessionsReqs = 0
+    stats.postBootHostsReqs = 0
+    stats.postBootSharedReqs = 0
   }
 
   let leftUrl = '' // the page openScenario() last navigated away from
@@ -773,19 +787,34 @@ async function runBrowserTests() {
         }
         res.on('close', done)
         res.on('finish', done)
+        const origEnd = res.end.bind(res)
+        res.end = (...args) => {
+          if (res.statusCode >= 200 && res.statusCode < 300) stats.bootstrapSucceeded = true
+          return origEnd(...args)
+        }
         return scenario.bootstrapHandler(req, res, stats.bootstrapReqs)
       }
       if (p.startsWith('/api/')) {
         if (p === '/api/sessions') {
           stats.sessionsReqs++
-          if (stats.sessionsReqs <= scenario.sessionsFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootSessionsReqs++
+          if (scenario.sessionsHandler) return scenario.sessionsHandler(req, res, stats)
+          if (stats.sessionsReqs <= (scenario.sessionsFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootSessionsReqs <= (scenario.postBootSessionsFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [])
         }
         if (p === '/api/hosts') {
           stats.hostsReqs++
-          if (stats.hostsReqs <= scenario.hostsFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootHostsReqs++
+          if (scenario.hostsHandler) return scenario.hostsHandler(req, res, stats)
+          if (stats.hostsReqs <= (scenario.hostsFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootHostsReqs <= (scenario.postBootHostsFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [
@@ -811,7 +840,12 @@ async function runBrowserTests() {
         }
         if (p === '/api/shared') {
           stats.sharedReqs++
-          if (stats.sharedReqs <= scenario.sharedFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootSharedReqs++
+          if (scenario.sharedHandler) return scenario.sharedHandler(req, res, stats)
+          if (stats.sharedReqs <= (scenario.sharedFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootSharedReqs <= (scenario.postBootSharedFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [])
@@ -1102,6 +1136,118 @@ async function runBrowserTests() {
       assert.equal(hasInlineError, false, 'S4 HostsPage must not stay stuck in error state after early requests failed')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S4 (4 consecutive failures + askEarly siblings -> clean recovery): ok')
+    })
+
+    // -----------------------------------------------------------------------
+    // Scenario 4b: Forced post-bootstrap 503 on first /api/hosts, /api/sessions,
+    //              and /api/shared -> silent retry recovers with zero error bar
+    //              ever shown and bounded request counts.
+    // -----------------------------------------------------------------------
+    await runScenario(async () => {
+      const dest = '/?q=prod-post503#hosts-s4b'
+      scenario = {
+        bootstrapHandler: (req, res, n) => {
+          if (n === 1) return sendJson(res, { error: 'restarting' }, 503)
+          sendJson(res, bootPayload())
+        },
+        postBootHostsFailCount: 1,
+        postBootSessionsFailCount: 1,
+        postBootSharedFailCount: 1,
+      }
+      const observeErrorsInit = `
+        window.__corralLoadRetry = { silentDelaysMs: [120, 240, 480], maxDelayMs: 1200 };
+        window.__everSawErrorBar = false;
+        const checkErr = () => {
+          if (document.querySelector('.inline-error, .hosts-stale-bar')) {
+            window.__everSawErrorBar = true;
+          }
+        };
+        const obs = new MutationObserver(checkErr);
+        window.addEventListener('DOMContentLoaded', () => {
+          checkErr();
+          obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+        });
+      `
+      await openScenario(dest, { baseMs: 100, maxMs: 300, revealErrorMs: 3000 }, observeErrorsInit)
+      await waitFor(`document.body.innerText.includes('prod-box-01')`, 'S4b HostsPage rendered host after post-bootstrap 503', 8000)
+      // Wait briefly to confirm sessions/shared also settled cleanly without storms
+      await waitCondition(
+        () => stats.postBootHostsReqs >= 2 && stats.postBootSessionsReqs >= 2 && stats.postBootSharedReqs >= 2,
+        'S4b all three post-bootstrap endpoints retried and succeeded',
+        5000,
+      )
+      const everSawErrorBar = await evalJS(`window.__everSawErrorBar || !!document.querySelector('.inline-error, .hosts-stale-bar')`)
+      assert.equal(everSawErrorBar, false, 'S4b single post-bootstrap 503 must recover silently without showing any error bar')
+      assert.ok(stats.postBootHostsReqs >= 2 && stats.postBootHostsReqs <= 4, `S4b hosts reqs bounded (got ${stats.postBootHostsReqs})`)
+      assert.ok(stats.postBootSessionsReqs >= 2 && stats.postBootSessionsReqs <= 4, `S4b sessions reqs bounded (got ${stats.postBootSessionsReqs})`)
+      assert.ok(stats.postBootSharedReqs >= 2 && stats.postBootSharedReqs <= 4, `S4b shared reqs bounded (got ${stats.postBootSharedReqs})`)
+      await assertNoReloadAndSingleBoot(dest)
+      console.log(`S4b (forced post-bootstrap 503 -> silent recovery, reqs=${stats.postBootHostsReqs}/${stats.postBootSessionsReqs}/${stats.postBootSharedReqs}): ok`)
+    })
+
+    // -----------------------------------------------------------------------
+    // Scenario 4c: Continuous N failures on /api/hosts -> error bar appears
+    //              after silent retries, then service recovers -> error bar
+    //              disappears automatically without clicking Retry; bounded reqs.
+    // -----------------------------------------------------------------------
+    await runScenario(async () => {
+      const dest = '/?q=prod-recover#hosts-s4c'
+      let allowHosts = false
+      scenario = {
+        bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+        hostsHandler: (_req, res) => {
+          if (!allowHosts) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          return sendJson(res, [
+            {
+              id: 1,
+              name: 'prod-box-01',
+              address: '10.0.0.11',
+              port: 22,
+              username: 'alice',
+              auth: 'key',
+              credential_id: 1,
+              jump_host_id: null,
+              persistence: 'herdr',
+              tmux_session: '',
+              herdr_session: '',
+              created_at: 1700000000,
+              updated_at: 1700000000,
+              last_connected_at: 0,
+              version: 1,
+              host_key_trusted: true,
+            },
+          ])
+        },
+      }
+      const cfgInit = `
+        window.__corralLoadRetry = { silentDelaysMs: [80, 150, 250], maxDelayMs: 600 };
+      `
+      await openScenario(dest, { baseMs: 100, maxMs: 300, revealErrorMs: 3000 }, cfgInit)
+      // Wait for error bar to appear after silent retries exhaust (1 initial + 3 silent = 4 failures)
+      await waitFor(`!!document.querySelector('.inline-error')`, 'S4c error bar shown after silent retries exhausted', 8000)
+      assert.ok(
+        stats.postBootHostsReqs >= 4,
+        `S4c must complete 3 silent retries before showing error (postBootHostsReqs=${stats.postBootHostsReqs})`,
+      )
+      const reqsAtReveal = stats.postBootHostsReqs
+      // Wait for at least one post-reveal automatic retry while still failing
+      await waitCondition(() => stats.postBootHostsReqs > reqsAtReveal, 'S4c keeps auto-retrying after error is shown', 5000)
+      // Now let the server recover — DO NOT click Retry!
+      allowHosts = true
+      await waitFor(
+        `document.body.innerText.includes('prod-box-01') && !document.querySelector('.inline-error')`,
+        'S4c error bar disappears automatically after recovery without clicking',
+        8000,
+      )
+      await new Promise((r) => setTimeout(r, 300))
+      assert.ok(
+        stats.postBootHostsReqs >= 5 && stats.postBootHostsReqs <= 12,
+        `S4c hosts requests must stay bounded (no retry storm), got ${stats.postBootHostsReqs}`,
+      )
+      await assertNoReloadAndSingleBoot(dest)
+      console.log(`S4c (continuous 503 -> error shown -> auto-recovered without click, reqs=${stats.postBootHostsReqs}): ok`)
     })
 
     // -----------------------------------------------------------------------

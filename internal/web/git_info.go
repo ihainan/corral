@@ -352,9 +352,10 @@ func (c *gitCalls) do(ctx context.Context, key string, ttl time.Duration, f func
 	go func() {
 		wctx, cancel := context.WithTimeout(context.Background(), gitWork)
 		defer cancel()
+		began := time.Now()
 		b, err := f(wctx)
 		c.mu.Lock()
-		e.b, e.err, e.at = b, err, time.Now()
+		e.b, e.err, e.at = b, err, began
 		if c.m[key] == e {
 			if err != nil {
 				delete(c.m, key)

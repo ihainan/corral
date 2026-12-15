@@ -2526,16 +2526,22 @@ type tmuxHostWatcher struct {
 	mgr *tmuxWatchManager
 	key tmuxHostKey
 
-	mu            sync.Mutex
-	sessions      map[string]*tmuxWatchedSession // sess.ID → state
-	cancel        context.CancelFunc
-	nudgeCh       chan struct{}
-	failCount     int
-	firstFailAt   time.Time
-	lastSnapAt    time.Time
-	lastSnapBegan time.Time
-	lastPanes     []tmuxPaneRecord
-	lastLocated   convoLocated
+	mu             sync.Mutex
+	sessions       map[string]*tmuxWatchedSession // sess.ID → state
+	cancel         context.CancelFunc
+	nudgeCh        chan struct{}
+	rescanCh       chan struct{} // immediate (non-debounced) rescan signal after invalidation
+	rescanDone     chan struct{} // non-nil while invalidated; closed when post-invalidation rescan settles
+	running        bool
+	failCount      int
+	firstFailAt    time.Time
+	lastSnapAt     time.Time // scan start timestamp (began) of lastPanes/lastLocated; zero when invalid
+	lastSnapBegan  time.Time
+	invalidated    bool      // true until a scan begun at/after invalidatedGen & invalidatedAt completes
+	invalidatedAt  time.Time // timestamp of most recent invalidation notification
+	invalidatedGen uint64    // monotonic counter incremented on each invalidation
+	lastPanes      []tmuxPaneRecord
+	lastLocated    convoLocated
 	// Shared physical-pane round counter so multiple Corral sessions attached
 	// to the same tmux session assign identical round numbers to a transition.
 	physRoundSeq   int64
@@ -2852,6 +2858,7 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 			sessions: map[string]*tmuxWatchedSession{},
 			cancel:   cancel,
 			nudgeCh:  make(chan struct{}, 1),
+			rescanCh: make(chan struct{}, 1),
 		}
 		m.hosts[key] = w
 		startLoop = true
@@ -3124,6 +3131,62 @@ func (w *tmuxHostWatcher) nudge() {
 	select {
 	case w.nudgeCh <- struct{}{}:
 	default:
+	}
+}
+
+// invalidate marks any cached snapshot on this host watcher invalid and
+// schedules an immediate non-debounced rescan. Any in-flight scan that began
+// before this invalidation cannot clear the invalidation mark or publish its
+// stale snapshot into recentPane / convoScans.
+func (w *tmuxHostWatcher) invalidate() {
+	if w == nil {
+		return
+	}
+	now := time.Now()
+	if w.mgr != nil {
+		now = w.mgr.now()
+	}
+	w.mu.Lock()
+	if now.After(w.invalidatedAt) {
+		w.invalidatedAt = now
+	}
+	w.invalidatedGen++
+	w.invalidated = true
+	w.lastSnapAt = time.Time{}
+	w.lastSnapBegan = time.Time{}
+	if w.rescanDone == nil {
+		w.rescanDone = make(chan struct{})
+	}
+	rescanCh := w.rescanCh
+	w.mu.Unlock()
+	if rescanCh != nil {
+		select {
+		case rescanCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (w *tmuxHostWatcher) isStaleLocked(began time.Time, beganGen uint64) bool {
+	return w.invalidatedGen > beganGen || (!w.invalidatedAt.IsZero() && began.Before(w.invalidatedAt))
+}
+
+func (w *tmuxHostWatcher) closeRescanDoneLocked() {
+	if w.rescanDone != nil {
+		close(w.rescanDone)
+		w.rescanDone = nil
+	}
+}
+
+func (m *tmuxWatchManager) invalidate(sessID string) {
+	if m == nil || sessID == "" {
+		return
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w != nil {
+		w.invalidate()
 	}
 }
 
@@ -4393,10 +4456,18 @@ const (
 )
 
 // recentPane returns a cached pane record and immutable located snapshot if the
-// host watcher scanned within maxAge and confirms paneID belongs to sess's
-// bound tmux server identity and session_id. If paneID exists in another tmux
-// session on the same server in the fresh snapshot, it returns tmuxCacheForbidden.
+// host watcher scanned within maxAge (measured from scan start time) and
+// confirms paneID belongs to sess's bound tmux server identity and session_id.
+// If paneID exists in another tmux session on the same server in the fresh
+// snapshot, it returns tmuxCacheForbidden.
 func (m *tmuxWatchManager) recentPane(sess *term.Session, paneID string, maxAge time.Duration) (tmuxPaneRecord, convoLocated, time.Time, tmuxPaneCacheState) {
+	return m.recentPaneWait(context.Background(), sess, paneID, maxAge, false)
+}
+
+// recentPaneWait behaves like recentPane, except when the host watcher is
+// invalidated and actively running a post-invalidation rescan it waits on the
+// shared rescan channel so concurrent readers share that single rescan.
+func (m *tmuxWatchManager) recentPaneWait(ctx context.Context, sess *term.Session, paneID string, maxAge time.Duration, waitRescan bool) (tmuxPaneRecord, convoLocated, time.Time, tmuxPaneCacheState) {
 	if m == nil || sess == nil || paneID == "" {
 		return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
 	}
@@ -4407,13 +4478,26 @@ func (m *tmuxWatchManager) recentPane(sess *term.Session, paneID string, maxAge 
 		return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
 	}
 	w.mu.Lock()
+	if waitRescan && w.invalidated && w.running && w.rescanDone != nil && ctx != nil {
+		ch := w.rescanDone
+		w.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
+		}
+		w.mu.Lock()
+	}
 	defer w.mu.Unlock()
-	if w.lastSnapAt.IsZero() {
+	if w.invalidated || w.lastSnapAt.IsZero() {
 		return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
 	}
 	snapAt := w.lastSnapBegan
 	if snapAt.IsZero() {
 		snapAt = w.lastSnapAt
+	}
+	if !w.invalidatedAt.IsZero() && snapAt.Before(w.invalidatedAt) {
+		return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
 	}
 	if m.now().Sub(snapAt) > maxAge {
 		return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
@@ -4441,7 +4525,7 @@ func (m *tmuxWatchManager) recentPane(sess *term.Session, paneID string, maxAge 
 			if p.SessionID != boundID {
 				return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheForbidden
 			}
-			return p, w.lastLocated, w.lastSnapAt, tmuxCacheHit
+			return p, w.lastLocated, snapAt, tmuxCacheHit
 		}
 	}
 	return tmuxPaneRecord{}, convoLocated{}, time.Time{}, tmuxCacheMiss
@@ -4481,14 +4565,30 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			}
 		}
 	}()
+	w.mu.Lock()
+	w.running = true
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.running = false
+		w.closeRescanDoneLocked()
+		w.mu.Unlock()
+	}()
 	if ctx.Err() != nil {
 		return
+	}
+	runScan := func() {
+		for ctx.Err() == nil {
+			if !w.scanOnce(ctx) {
+				return
+			}
+		}
 	}
 	// Run an immediate initial scan when attach already resolved session_id;
 	// if attach-time tmux probing could not resolve session_id (e.g. tmux not
 	// on aux PATH), wait one interval before polling.
 	if w.hasBoundSession() {
-		w.scanOnce(ctx)
+		runScan()
 	}
 	for {
 		interval := w.nextInterval()
@@ -4497,8 +4597,11 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-w.rescanCh:
+			timer.Stop()
+			runScan()
 		case <-timer.C:
-			w.scanOnce(ctx)
+			runScan()
 		case <-w.nudgeCh:
 			timer.Stop()
 			// Coalesce bursts of actions (e.g. send + reply) within debounce window.
@@ -4507,6 +4610,8 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			case <-ctx.Done():
 				deb.Stop()
 				return
+			case <-w.rescanCh:
+				deb.Stop()
 			case <-deb.C:
 			}
 			// Drain any extra nudge queued during debounce.
@@ -4514,7 +4619,7 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			case <-w.nudgeCh:
 			default:
 			}
-			w.scanOnce(ctx)
+			runScan()
 		}
 	}
 }
@@ -4599,16 +4704,29 @@ func (w *tmuxHostWatcher) pickClientAndSocket() (*ssh.Client, *term.Session, str
 	return pickedClient, pickedSess, sock
 }
 
-func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
+func (w *tmuxHostWatcher) scanOnce(ctx context.Context) (needImmediateRescan bool) {
 	if ctx.Err() != nil {
-		return
+		return false
+	}
+	// Drain any pending rescan signal before capturing beganGen so a fresh
+	// invalidation arriving after this point is guaranteed to set
+	// invalidatedGen > beganGen and trigger a follow-up rescan.
+	if w.rescanCh != nil {
+		select {
+		case <-w.rescanCh:
+		default:
+		}
 	}
 	client, sampleSess, sock := w.pickClientAndSocket()
 	if client == nil && (w.mgr == nil || w.mgr.scanFn == nil) {
-		return
+		w.mu.Lock()
+		w.closeRescanDoneLocked()
+		w.mu.Unlock()
+		return false
 	}
-	began := w.mgr.now()
 	w.mu.Lock()
+	began := w.mgr.now()
+	beganGen := w.invalidatedGen
 	beganInputSeqs := make(map[string]uint64, len(w.sessions))
 	for id, ws := range w.sessions {
 		if ws.sess != nil {
@@ -4616,6 +4734,18 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		}
 	}
 	w.mu.Unlock()
+	finishAbortedOrFailed := func() bool {
+		w.mu.Lock()
+		if w.invalidatedGen > beganGen {
+			w.mu.Unlock()
+			return true
+		}
+		// This scan was the post-invalidation attempt and failed: release
+		// waiting readers so they fall back cleanly instead of blocking or looping.
+		w.closeRescanDoneLocked()
+		w.mu.Unlock()
+		return false
+	}
 	exitsOn := w.mgr != nil && w.mgr.s.exitedAgentsEnabled()
 	var readTokens, deleteTokens []string
 	if exitsOn {
@@ -4685,7 +4815,10 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		if len(deleteTokens) > 0 && w.mgr != nil {
 			w.mgr.queueDeleteTokens(w.key, deleteTokens)
 		}
-		return
+		w.mu.Lock()
+		w.closeRescanDoneLocked()
+		w.mu.Unlock()
+		return false
 	}
 	now := w.mgr.now()
 	if err != nil {
@@ -4694,20 +4827,20 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		}
 		if errors.Is(err, sshx.ErrBusy) {
 			// Low-priority non-interactive backoff: yield to interactive requests.
-			return
+			return finishAbortedOrFailed()
 		}
 		w.handleFailure(now)
-		return
+		return finishAbortedOrFailed()
 	}
 	if len(out) >= tmuxWatchMaxOutput {
 		w.handleFailure(now)
-		return
+		return finishAbortedOrFailed()
 	}
 
 	located := parseConvoLocate(string(out))
 	if located.tmuxPanesErr != "" || !located.hasTmuxPanes || len(located.tmuxPanesRaw) >= tmuxListPanesMaxBytes {
 		w.handleFailure(now)
-		return
+		return finishAbortedOrFailed()
 	}
 	var panes []tmuxPaneRecord
 	if exitsOn {
@@ -4717,12 +4850,20 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 	w.mu.Lock()
 	prevNonEmpty := len(w.lastPanes) > 0
+	staleEarly := w.isStaleLocked(began, beganGen)
+	needRescanEarly := w.invalidatedGen > beganGen
 	w.mu.Unlock()
+	if staleEarly {
+		// An invalidation arrived after this scan started: discard the stale
+		// pre-invalidation snapshot without seeding convoScans or clearing
+		// invalidation, and immediately run a single follow-up rescan.
+		return needRescanEarly
+	}
 	if len(panes) == 0 && (prevNonEmpty || strings.TrimSpace(located.tmuxPanesRaw) != "") {
 		// Truncated/corrupted/empty list-panes after a non-empty snapshot must
 		// NOT be treated as a valid empty snapshot (no false gone/retractions).
 		w.handleFailure(now)
-		return
+		return finishAbortedOrFailed()
 	}
 
 	// Share the valid full-host scan with conversation locate callers on this host
@@ -4925,6 +5066,14 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 
 	w.mu.Lock()
+	// Re-check invalidation under w.mu before applying: an invalidation that
+	// arrived while DB preloads or beforeScanApply ran must still reject this
+	// pre-invalidation snapshot and trigger one immediate follow-up rescan.
+	if w.isStaleLocked(began, beganGen) {
+		needRescan := w.invalidatedGen > beganGen
+		w.mu.Unlock()
+		return needRescan
+	}
 	// Re-validate every preloaded session pointer under w.mu (N1): a session
 	// removed or replaced while w.mu was unlocked is skipped safely.
 	for _, pr := range preloaded {
@@ -4975,10 +5124,18 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 
 	w.failCount = 0
 	w.firstFailAt = time.Time{}
-	w.lastSnapAt = now
+	w.lastSnapAt = began
 	w.lastSnapBegan = began
+	w.invalidated = false
 	w.lastPanes = panes
 	w.lastLocated = located
+	// Detach rescanDone now under w.mu, and close it after gonePanes revocation
+	// finishes so waking readers observe fully revoked derived caches.
+	rescanToClose := w.rescanDone
+	w.rescanDone = nil
+	if rescanToClose != nil {
+		defer close(rescanToClose)
+	}
 	// Per-scan physical-pane round allocator so peer sessions attached to the
 	// same tmux session receive identical round numbers for the same transition.
 	scanRounds := map[string]int64{}
@@ -5490,6 +5647,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			w.mgr.s.agentWorktrees.observeDirs(w.key.ownerID, w.key.hostID, client, allCwds, w.worktreeWatcherID(), w.refreshWorktrees)
 		}
 	}
+	return false
 }
 
 func (s *Server) rebindTmuxAfterServerChange(sess *term.Session) {
@@ -5561,6 +5719,14 @@ func (s *Server) nudgeTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.nudge(sess.ID)
+}
+
+func (s *Server) invalidateTmuxWatch(sess *term.Session) {
+	if s == nil || sess == nil || sess.CurrentPersistence() != store.PersistTmux {
+		return
+	}
+	s.tmuxWatch.invalidate(sess.ID)
+	s.convoScans.invalidate(sess)
 }
 
 func (s *Server) nudgeTmuxWatchForInput(sess *term.Session) {
