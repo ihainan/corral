@@ -992,6 +992,7 @@ function mount(initialProps, apiHandler) {
             sessions: [
               { id: '11111111-1111-4111-8111-111111111111', kind: 'claude', dir: '/srv/host-a', modified: Date.now(), title: 'Kept conv' },
             ],
+            warnings: [{ kind: 'codex', code: 'timeout' }],
           }
         }
         return {}
@@ -1010,18 +1011,28 @@ function mount(initialProps, apiHandler) {
     dlg.render()
     assert.equal(findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option').props['aria-selected'], true)
 
-    // Trigger refresh that fails with ssh_channels_busy -> list & selection MUST stay intact while error banner shows!
+    // The same list read again, and failing with ssh_channels_busy: list and selection stay, with the error shown.
     failNext = true
-    const searchInputEl = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'text')
-    searchInputEl.props.onChange({ target: { value: 'Kept' } })
+    findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'newAgent.history.reloadWarn').props.onClick()
     dlg.render()
-    await new Promise((r) => setTimeout(r, 260))
+    await new Promise((r) => setTimeout(r, 30))
     await flush()
     dlg.render()
     assert.ok(textOf(dlg.getTree()).includes('newAgent.searchFailed'), 'transient failure must show error notice')
     const keptRow = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
-    assert.ok(keptRow && textOf(keptRow).includes('Kept conv'), 'transient failure must preserve existing search results')
+    assert.ok(keptRow && textOf(keptRow).includes('Kept conv'), 'transient failure must preserve the list')
     assert.equal(keptRow.props['aria-selected'], true, 'transient failure must preserve selected conversation')
+
+    // Another search that fails: what was found before is not shown as its matches.
+    const searchInputEl = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'text')
+    searchInputEl.props.onChange({ target: { value: 'conv' } })
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 260))
+    await flush()
+    dlg.render()
+    assert.ok(textOf(dlg.getTree()).includes('newAgent.searchFailed'), 'failed search must show error notice')
+    assert.ok(!textOf(dlg.getTree()).includes('Kept conv'), 'failed search must not show the previous list as its matches')
+    assert.ok(!textOf(dlg.getTree()).includes('newAgent.noMatch'), 'failed search must not say there is no match')
 
     // Click Retry and succeed -> list updates to new results!
     failNext = false
@@ -1099,6 +1110,14 @@ function mount(initialProps, apiHandler) {
     assert.ok(textOf(submitBtn).includes('newAgent.resume'), 'uncertain OpenCode match must NOT pretend to open exact pane')
     await findEl(dlg.getTree(), (n) => n.type === 'form').props.onSubmit({ preventDefault: () => {} })
     assert.equal(opened, null, 'must NOT blindly jump to uncertain OpenCode pane')
+    // (It may be the one running: asked first, so that one conversation is not run twice unknowingly.)
+    assert.equal(resumedPayload, null, 'must ask before resuming a conversation that may be running')
+    dlg.render()
+    const goOn = findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'newAgent.history.continueAnyway')
+    assert.ok(goOn, 'must offer to continue anyway')
+    goOn.props.onClick()
+    await flush()
+    assert.equal(opened, null, 'continuing must not jump to the uncertain pane either')
     assert.equal(resumedPayload?.resume, 'ses_e79a6b922ffefvqldnQZeW0t7K', 'must resume the selected conversation instead of jumping to wrong pane')
     dlg.unmount()
   }
