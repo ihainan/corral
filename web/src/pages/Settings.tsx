@@ -4010,7 +4010,8 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
   const [busy, setBusy] = useState(false)
   const dirty = display !== (me?.display_name ?? '')
   const tooLong = isDisplayNameTooLong(display)
-  useEffect(() => onDirty(dirty), [dirty, onDirty])
+  // (Before paint: the guard on leaving the page must agree with the Save button.)
+  useLayoutEffect(() => onDirty(dirty), [dirty, onDirty])
   useEffect(() => () => onDirty(false), [onDirty])
   const save = async (e: FormEvent) => {
     e.preventDefault()

@@ -120,6 +120,7 @@ function createMockServerState() {
   let host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH]
   let host1StaleClaudeUnknown = false
   let plainShellHost3 = false
+  let betaReconnecting = false
   let extraSessionOnHost1 = false
   let seq = 1
   const requests = []
@@ -394,6 +395,11 @@ function createMockServerState() {
         },
       })
     }
+    if (betaReconnecting) {
+      const b = list.find((x) => x.id === 'sess-b')
+      b.state = 'reconnecting'
+      b.meta.lost = true
+    }
     if (plainShellHost3) {
       list.push({
         id: 'sess-plain3',
@@ -485,6 +491,7 @@ function createMockServerState() {
         if (body.host1RecentDirs !== undefined) host1RecentDirs = body.host1RecentDirs
         if (body.host1StaleClaudeUnknown !== undefined) host1StaleClaudeUnknown = body.host1StaleClaudeUnknown
         if (body.plainShellHost3 !== undefined) plainShellHost3 = body.plainShellHost3
+        if (body.betaReconnecting !== undefined) betaReconnecting = body.betaReconnecting
         if (body.extraSessionOnHost1 !== undefined) extraSessionOnHost1 = body.extraSessionOnHost1
         if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
@@ -1020,6 +1027,7 @@ try {
     host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
     host1StaleClaudeUnknown = false,
     plainShellHost3 = false,
+    betaReconnecting = false,
     extraSessionOnHost1 = false,
     route = '/agents?s=sess-a2&pane=w2%3Ap1',
     seedStorage = null,
@@ -1036,6 +1044,7 @@ try {
       host1RecentDirs,
       host1StaleClaudeUnknown,
       plainShellHost3,
+      betaReconnecting,
       extraSessionOnHost1,
       resetGates,
       clearRequests: true,
@@ -1935,6 +1944,32 @@ try {
     'R3-1b: manually picking another host clears error and enables Start',
   )
   await closeDialogViaEsc('R3-1b')
+
+  // R3-1c. The terminal's host is reconnecting: say so, keep no Enter for it (it may come
+  //        back minutes later), and still let another host's session be picked.
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, betaReconnecting: true, route: '/t/sess-b' })
+  await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1c: /t/sess-b mounted')
+  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-1c: Alt+N from a reconnecting terminal')
+  await waitFor(
+    `/beta-host.*reconnecting/.test(document.querySelector('.new-agent-dialog')?.textContent || '') && Boolean(document.getElementById('new-agent-session-select'))`,
+    'R3-1c: says the host is reconnecting and keeps the session picker',
+  )
+  if (shotsDirArg) await shot('en-light-1440-reconnecting')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
+  const r3Reconn = await evalJson(`({
+    submit: document.querySelector('.new-agent-dialog button[type="submit"]').textContent,
+    disabled: document.querySelector('.new-agent-dialog button[type="submit"]').disabled,
+  })`)
+  assert.equal(r3Reconn.disabled, true, 'R3-1c: Start stays disabled while the host is away')
+  assert.ok(!/starting/i.test(r3Reconn.submit), `R3-1c: Enter must not be kept for a host that is away (${JSON.stringify(r3Reconn)})`)
+  await evalJson(`document.getElementById('new-agent-session-select').click()`)
+  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1c: other sessions offered')
+  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1c: nothing was started')
+  await closeDialogViaEsc('R3-1c')
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
   //        while waiting for preflight must NOT cancel or overwrite frozen Claude start.

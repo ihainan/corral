@@ -347,6 +347,10 @@ export function NewAgentDialog({
     !createKind &&
     (!sessionsLoaded || (terminalHostCheck?.pendingState ?? 'none') !== 'none' || (!terminalHostHasReadyMux && !hostsLoaded))
   const terminalPending = resolvingTerminalSession || waitingTerminalHost
+  // (A host that dropped its connection may take minutes to come back: another
+  // session can be picked meanwhile, and no Enter is kept for it.)
+  const terminalHostReconnecting = waitingTerminalHost && terminalHostCheck?.pendingState === 'reconnecting'
+  const canQueueTerminalStart = terminalPending && !terminalHostReconnecting
   const terminalHostUnavailable =
     isTerminalTarget &&
     !terminalUserPicked &&
@@ -503,6 +507,7 @@ export function NewAgentDialog({
   const staticSessionRef = useRef<HTMLDivElement>(null)
   const recoverSessionFocusRef = useRef(false)
   const sessionFieldHadFocusRef = useRef(false)
+  const terminalPickable = waitingTerminalHost && sessionsLoaded && hostScopedExisting.length > 0
   const showStaticSession = !parent && hostScopedExisting.length === 1 && newMuxOptions.length === 0 && !!sess
   const prevShowStaticSessionRef = useRef(showStaticSession)
   useEffect(() => {
@@ -1160,7 +1165,7 @@ export function NewAgentDialog({
   const startSessionRef = useRef<() => void>(() => {})
   useEffect(() => {
     if (!queuedTerminalStart) return
-    if (tab !== 'new' || terminalHostUnavailable || terminalSessionNotFound) {
+    if (tab !== 'new' || terminalHostUnavailable || terminalHostReconnecting || terminalSessionNotFound) {
       setQueuedTerminal(false)
       return
     }
@@ -1178,6 +1183,7 @@ export function NewAgentDialog({
     tab,
     terminalPending,
     terminalHostUnavailable,
+    terminalHostReconnecting,
     terminalSessionNotFound,
     sess,
     createKind,
@@ -2008,7 +2014,7 @@ export function NewAgentDialog({
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
       e.preventDefault()
-      if (terminalPending && !busy && !waitingPreflight) {
+      if (canQueueTerminalStart && !busy && !waitingPreflight) {
         setQueuedTerminal(true)
         return
       }
@@ -2148,7 +2154,7 @@ export function NewAgentDialog({
     if (e.nativeEvent?.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault()
-      if (terminalPending && !busy && !waitingPreflight) {
+      if (canQueueTerminalStart && !busy && !waitingPreflight) {
         setQueuedTerminal(true)
         return
       }
@@ -2605,7 +2611,7 @@ export function NewAgentDialog({
             </button>
           </div>
         )}
-        {!parent && terminalPending && (
+        {!parent && terminalPending && !terminalPickable && (
           <div className="field">
             <span>{t('newAgent.where')}</span>
             <div className="new-agent-session-static" role="status" aria-busy="true">
@@ -2613,7 +2619,7 @@ export function NewAgentDialog({
             </div>
           </div>
         )}
-        {!parent && !terminalPending && (sess || createKind || sessionGone || terminalHostUnavailable) && (
+        {!parent && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
           showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
@@ -2678,7 +2684,7 @@ export function NewAgentDialog({
                   label={sessionLabelText}
                   labelledBy="new-agent-session-label"
                   value={sess || createKind ? sid : ''}
-                  placeholder={t('newAgent.selectSession')}
+                  placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
                   disabled={busy}
                   invalid={sessionGone || terminalHostUnavailable}
                   fallbackFocus={() =>
@@ -2716,6 +2722,13 @@ export function NewAgentDialog({
                     }
                   }}
                 />
+                {terminalHostReconnecting && (
+                  <p className="hint" role="status">
+                    {t('newAgent.terminalHostReconnecting', {
+                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                    })}
+                  </p>
+                )}
                 {terminalHostUnavailable && (
                   <p className="err new-agent-field-err" role="alert">
                     {t('newAgent.hostNoSession', {
