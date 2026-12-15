@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -27,14 +28,17 @@ const (
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
-	gatedPastePause    = 300 * time.Millisecond
-	gatedKeyPause      = 300 * time.Millisecond
-	gatedPalettePause  = 300 * time.Millisecond
-	gatedScreenPause   = 700 * time.Millisecond
-	gatedPollStep      = 100 * time.Millisecond
-	gatedPastedIters   = 47
-	gatedTakenWaitIter = 30
-	gatedTakenChkIter  = 10
+	gatedPastePause     = 300 * time.Millisecond
+	gatedKeyPause       = 300 * time.Millisecond
+	gatedPaletteStep    = 50 * time.Millisecond
+	gatedPaletteIters   = 40
+	gatedPaletteTimeout = 3 * time.Second
+	gatedPaletteOdd     = 6 // unrecognized frames in a row (300 ms) before giving up: one may be a redraw in progress
+	gatedScreenPause    = 700 * time.Millisecond
+	gatedPollStep       = 100 * time.Millisecond
+	gatedPastedIters    = 47
+	gatedTakenWaitIter  = 30
+	gatedTakenChkIter   = 10
 )
 
 var (
@@ -57,6 +61,7 @@ type PaneSender struct {
 	stateRunDir        string
 	lockDirsOverridden bool
 	sleepFn            func(ctx context.Context, d time.Duration) error
+	nowFn              func() time.Time
 	lockTimeout        time.Duration
 
 	bufSeq atomic.Uint64
@@ -89,6 +94,7 @@ func NewPaneSender(loc *Locator, val *PathValidator, tmux *TmuxExecutor, herdr *
 		systemRunDir: fmt.Sprintf("/run/user/%d", uid),
 		stateRunDir:  stateRunDir,
 		sleepFn:      contextSleep,
+		nowFn:        time.Now,
 		lockTimeout:  defaultPaneLockTimeout,
 		paneLocks:    make(map[string]*paneLockSlot),
 	}
@@ -414,8 +420,10 @@ type gatedRun struct {
 	b0 string
 	b1 string
 
-	typing    bool
-	paneMoved bool
+	typing           bool
+	paneMoved        bool
+	paletteEscaped   bool
+	paletteHadStatus bool
 
 	// Semantic gate and refusal evidence state.
 	curSem             *convo.PromptSemantic
@@ -582,6 +590,45 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 
 func (r *gatedRun) sleep(d time.Duration) bool {
 	return r.ps.sleepFn(r.ctx, d) == nil
+}
+
+func (r *gatedRun) now() time.Time {
+	if r.ps != nil && r.ps.nowFn != nil {
+		return r.ps.nowFn()
+	}
+	return time.Now()
+}
+
+// paletteBoxMatches checks that the input box in r.osStr still holds the
+// command we pasted (used only after Escape dismissed a slash-command palette):
+// squeezed box text equals squeezed target text, or starts with it followed
+// immediately by '[' or '<' (Claude Code's greyed argument hints such as
+// "/compact [instructions]" or "/model <name>"), or for very long prompts that
+// scroll in the box, squeezed box text is a substring of the target text with
+// at least 200 characters.
+func (r *gatedRun) paletteBoxMatches() bool {
+	if r.ls.isKeys || len(r.p.Text) == 0 {
+		return false
+	}
+	bx, ok := claudeBoxText(r.osStr)
+	if !ok || bx == "" {
+		return false
+	}
+	boxSq := claudeBoxSqueeze(bx)
+	wantSq := claudeBoxSqueeze(string(r.p.Text))
+	if boxSq == "" || wantSq == "" {
+		return false
+	}
+	if boxSq == wantSq {
+		return true
+	}
+	if strings.HasPrefix(boxSq, wantSq) {
+		next := boxSq[len(wantSq)]
+		if next == '[' || next == '<' {
+			return true
+		}
+	}
+	return utf8.RuneCountInString(boxSq) >= 200 && strings.Contains(wantSq, boxSq)
 }
 
 func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
@@ -1306,73 +1353,167 @@ func (r *gatedRun) pasted() {
 	}
 }
 
-func (r *gatedRun) gateEnter() int {
-	if r.kind == "claude" && !r.pg.cx && r.pg.gate == "free" && r.cmd1 == '/' {
+func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
+	if r.kind == "claude" && !r.pg.cx && (r.pg.gate == "free" || r.pg.gate == "idle") && r.cmd1 == '/' && !r.paletteEscaped {
 		if !r.front() {
 			if r.paneMoved {
-				return exitTmuxPaneMoved
+				return exitTmuxPaneMoved, false
 			}
-			return 16
+			return 16, false
 		}
 		r.waiting()
 		if r.paneMoved {
-			return exitTmuxPaneMoved
+			return exitTmuxPaneMoved, false
 		}
-		if r.st == "title-unread" || r.st == "waiting" {
+		if r.pg.gate == "idle" {
+			if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
+				return 5, false
+			}
+		} else if r.st == "title-unread" || r.st == "waiting" {
 			if !(r.st == "waiting" && r.wf == "dialog open") {
-				return 5
+				return 5, false
 			}
 		}
+		hadStatus := r.st != ""
 		r.owner(true)
 		if r.paneMoved {
-			return exitTmuxPaneMoved
+			return exitTmuxPaneMoved, false
 		}
 		if r.oVal == "none" && r.osStr != "" && claudePalette(r.osStr) {
 			if r.p.Mode == "tmux" {
 				if _, ok := r.verifyTmuxOwnership(); !ok {
-					return exitTmuxPaneMoved
+					return exitTmuxPaneMoved, false
 				}
 				if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {
-					return 6
+					return 6, false
 				}
 			} else {
 				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"esc"}); err != nil {
-					return 6
+					return 6, false
 				}
 			}
-			if !r.sleep(gatedPalettePause) {
-				return 6
+			r.paletteEscaped = true
+			if hadStatus {
+				r.paletteHadStatus = true
+			}
+			// Poll up to ~2s (40 × 50ms) and at most 3s wall-clock until the
+			// palette closes, focus returns to "main", and the input box still
+			// holds our command. Never resend Escape; abort at once if it has
+			// come to wait for an answer or another owner has the focus.
+			odd := 0
+			started := r.now()
+			for n := 0; n < gatedPaletteIters && r.now().Sub(started) <= gatedPaletteTimeout; n++ {
+				if !r.sleep(gatedPaletteStep) {
+					return 6, false
+				}
+				if !r.front() {
+					if r.paneMoved {
+						return exitTmuxPaneMoved, false
+					}
+					// (Its session file may be read half written; owned() below
+					// looks once more before anything is pressed.)
+					if odd++; odd >= gatedPaletteOdd {
+						return 16, false
+					}
+					continue
+				}
+				r.waiting()
+				if r.paneMoved {
+					return exitTmuxPaneMoved, false
+				}
+				if r.st != "" {
+					r.paletteHadStatus = true
+				} else if r.paletteHadStatus {
+					if odd++; odd >= gatedPaletteOdd {
+						return 16, false
+					}
+					continue
+				}
+				if r.pg.gate == "idle" {
+					if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
+						return 5, false
+					}
+				} else if r.st == "title-unread" || r.st == "waiting" {
+					if !(r.st == "waiting" && r.wf == "dialog open") {
+						return 5, false
+					}
+				}
+				r.owner(true)
+				if r.paneMoved {
+					return exitTmuxPaneMoved, false
+				}
+				if r.oVal == "main" {
+					if !r.paletteBoxMatches() {
+						if odd++; odd >= gatedPaletteOdd {
+							return 16, false
+						}
+						continue
+					}
+					odd = 0
+					if r.pg.gate == "idle" {
+						if r.st == "idle" {
+							break
+						}
+					} else if r.st != "waiting" {
+						break
+					}
+					continue
+				}
+				if r.oVal != "none" {
+					return 16, false
+				}
+				if r.osStr != "" && claudePalette(r.osStr) {
+					odd = 0
+					continue
+				}
+				if odd++; odd >= gatedPaletteOdd {
+					break
+				}
 			}
 		}
 	}
 	if r.pg.gate == "" {
-		return 0
+		return 0, false
 	}
 	r.waiting()
 	if r.paneMoved {
-		return exitTmuxPaneMoved
+		return exitTmuxPaneMoved, false
 	}
 	switch {
 	case r.pg.gate == "free" || r.pg.gate == "enter" || strings.HasPrefix(r.pg.gate, "screen:"):
 		if r.st == "waiting" || r.st == "title-unread" {
-			return 5
+			return 5, false
 		}
 	case r.pg.gate == "idle":
 		if r.st != "idle" {
-			return 5
+			return 5, false
 		}
 	case strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:") || strings.HasPrefix(r.pg.gate, "sem:"):
 		if r.st != "waiting" {
-			return 5
+			return 5, false
 		}
 		if r.pg.sem {
 			if _, exitCode, reason := r.verifySemInstance(); exitCode != 0 {
 				r.refusalReason = reason
-				return 5
+				return 5, false
 			}
 		}
 	}
-	return r.owned(true, true)
+	if r.paletteEscaped && r.paletteHadStatus && r.st == "" {
+		return 16, false
+	}
+	if code := r.owned(true, true); code != 0 {
+		return code, false
+	}
+	if r.paletteEscaped && !r.paletteBoxMatches() {
+		if retrying {
+			if bx, ok := claudeBoxText(r.osStr); ok && bx != r.b1 {
+				return 0, true
+			}
+		}
+		return 16, false
+	}
+	return 0, false
 }
 
 func (r *gatedRun) taken() int {
@@ -1414,8 +1555,10 @@ func (r *gatedRun) taken() int {
 		if k == 2 {
 			return 18
 		}
-		if code := r.gateEnter(); code != 0 {
+		if code, alreadyTaken := r.gateEnter(true); code != 0 {
 			return code
+		} else if alreadyTaken {
+			return 0
 		}
 		if r.p.Mode == "tmux" {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
@@ -1761,7 +1904,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	if r.paneMoved {
 		return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 	}
-	if code := r.gateEnter(); code != 0 {
+	if code, _ := r.gateEnter(false); code != 0 {
 		return proto.PaneSendResult{Exit: code}
 	}
 
@@ -1923,7 +2066,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	}
 
 	r.pasted()
-	if code := r.gateEnter(); code != 0 {
+	if code, _ := r.gateEnter(false); code != 0 {
 		return proto.PaneSendResult{Exit: code}
 	}
 
