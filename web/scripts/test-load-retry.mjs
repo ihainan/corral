@@ -1822,13 +1822,19 @@ for (const err of [
       await flushMicro()
       assert.equal(reqs, 1, `mode=${mode} must make exactly 1 request`)
       assert.deepEqual(seen, [{ s: null, unavail: true }])
-      // Second caller after unavailable answer makes 0 requests
-      const rel2 = corraldMod.acquireHostCorraldFirstLoad(hostId, { refreshIfCached: true })
+      // The status bar takes that answer; the host page, opened later, asks once more and never repeats it
+      const rel2 = corraldMod.acquireHostCorraldFirstLoad(hostId)
       await flushMicro()
       assert.equal(reqs, 1, `mode=${mode} cached unavailable must not trigger second request`)
-      unsub()
       rel()
       rel2()
+      const rel3 = corraldMod.acquireHostCorraldFirstLoad(hostId, { refreshIfCached: true })
+      await flushMicro()
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 2, `mode=${mode} the host page must ask again exactly once`)
+      unsub()
+      rel3()
     }
 
     // 18d. Tab hidden pauses retries; visible resumes immediately
@@ -1886,6 +1892,29 @@ for (const err of [
       assert.equal(reqs, 1, 'auth change must stop corrald first-load retries')
       assert.equal(authListeners.size, 0, 'auth change must clean up auth listener without leaking')
       assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, 'auth change must clean up visibilitychange listener')
+      rel2()
+    }
+
+    // 18f. An answer older than the cache, while another component of the same host is still mounted: ask again
+    {
+      corraldMod.forgetCorraldCache()
+      let reqs = 0
+      apiHandler = async () => {
+        reqs++
+        return { state: 'running', version: '0.2.0', installed: true }
+      }
+      const rel = corraldMod.acquireHostCorraldFirstLoad(18)
+      await flushMicro()
+      await clk.advance(31_000)
+      assert.equal(corraldMod.readCachedCorrald(18), undefined, 'the cached answer has expired')
+      const got = []
+      const unsub = corraldMod.subscribeHostCorrald(18, (s) => got.push(s))
+      const rel2 = corraldMod.acquireHostCorraldFirstLoad(18)
+      await flushMicro()
+      assert.equal(reqs, 2, 'the one mounting now must ask again')
+      assert.equal(got[0]?.state, 'running')
+      unsub()
+      rel()
       rel2()
     }
   } finally {

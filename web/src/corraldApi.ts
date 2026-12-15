@@ -247,16 +247,19 @@ const firstLoads = new Map<number, FirstLoadEntry>()
 
 // Shared ref-counted first-load retry per host using loadRetry.ts so
 // CorraldStatusBarItem and CorraldSection never double requests for the same host.
+// refreshIfCached (the host page) asks once more even when an answer is known, "unavailable" too: the
+// administrator may have turned the component on since.
 export function acquireHostCorraldFirstLoad(
   hostId: number,
   opts?: { refreshIfCached?: boolean },
 ): () => void {
   const cached = readCachedCorrald(hostId)
-  if (cached?.unavailable) return () => {}
+  if (cached?.unavailable && !opts?.refreshIfCached) return () => {}
   let entry = firstLoads.get(hostId)
   if (entry) {
     entry.refs++
-    if (opts?.refreshIfCached && entry.answered && !entry.ctl.isInFlight()) {
+    // (An answer older than the cache is gone for the one that mounts now: ask again.)
+    if ((opts?.refreshIfCached || !cached) && entry.answered && !entry.ctl.isInFlight()) {
       entry.ctl.trigger()
     }
   } else {
