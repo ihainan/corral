@@ -101,6 +101,12 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		}
 	}
 	if agent == "claude" {
+		if s.corraldNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_outdated"] = true
+		}
+		if s.corraldSemanticNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_sem_outdated"] = true
+		}
 		if sem, ok := convo.ParseClaudePromptSemanticWithJoined(string(shown), joined); ok {
 			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
 			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
@@ -351,7 +357,7 @@ func replyPress(mode string, keys []string) []string {
 	if mode == "herdr" {
 		return keys
 	}
-	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right"}
+	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "ctrl+e": "C-e", "ctrl+u": "C-u"}
 	out := make([]string, len(keys))
 	for i, k := range keys {
 		if t, ok := tmux[k]; ok {
@@ -388,8 +394,14 @@ func validReplyKeys(keys []string) bool {
 			hasDigit = true
 		}
 	}
-	// Digit keys must be sent alone so they always pass single-digit menu
-	// option verification (never combined with arrows or Enter like ["down","2"]).
+	// Own-answer draft clear sequences (optional leading ctrl+e followed by 1+
+	// ctrl+u, up to 9 keys) may not mix with other keys; standalone ctrl+e is
+	// rejected because it has a different meaning in permission popups.
+	if convo.KeysHaveOwnDraftClear(keys) {
+		return convo.IsValidOwnDraftClearKeys(keys)
+	}
+	// Digit keys must be sent alone so they cannot be combined with navigation
+	// or Enter in one request.
 	if hasDigit {
 		return len(keys) == 1
 	}

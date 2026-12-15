@@ -401,6 +401,7 @@ func TestConvoGateCountdownOnHostTmuxAndHerdr(t *testing.T) {
 	dir := t.TempDir()
 	typed := filepath.Join(dir, "typed")
 	screenFile := filepath.Join(dir, "screen.txt")
+	afterKey := filepath.Join(dir, "after-key.txt") // (when there: what the screen shows once a key came)
 
 	// Start a fake foreground agent inside a PTY and make sure BOTH helper and
 	// forked child are reaped cleanly on cleanup.
@@ -471,12 +472,13 @@ case $cmd in
     exit 0 ;;
   send-keys)
     printf '%%s\n' "$*" >> %q
+    if [ -f %q ]; then cat %q > %q; fi
     exit 0 ;;
   delete-buffer)
     exit 0 ;;
 esac
 exit 0
-`, ptyPath, pid, screenFile, typed)
+`, ptyPath, pid, screenFile, typed, afterKey, afterKey, screenFile)
 	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(fakeTmux), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +490,8 @@ if [ "$1 $2" = "pane read" ]; then
   exit 0
 fi
 printf '%%s\n' "$*" >> %q
-`, screenFile, typed)
+if [ -f %q ]; then cat %q > %q; fi
+`, screenFile, typed, afterKey, afterKey, screenFile)
 	if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(fakeHerdr), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -620,6 +623,38 @@ printf '%%s\n' "$*" >> %q
 			t.Fatalf("mode=%s idle: rc=%d out=%q, want exit 9 and empty", mode, rc, out)
 		}
 		setState("waiting", "permission prompt")
+	}
+
+	// Clearing a question's draft over plain SSH: Ctrl+E, then Ctrl+U only where the
+	// words are still the ones seen — run here as the host runs it, in a real sh.
+	draft := makeClaudeAskDraftScreen(true, "keep the old name")
+	_, digDraft, _ := screenOf([]byte(draft))
+	setState("waiting", "input needed")
+	for _, c := range []struct{ name, before, after, gate string }{
+		{"question", draft, strings.Replace(draft, "keep the old name", "keep the old names", 1), "reply:" + digDraft},
+		{"countdown", scr149, strings.Replace(scr149, "stat *", "stats *", 1), cdGate},
+	} {
+		for _, mode := range []string{"tmux", "herdr"} {
+			_ = os.Remove(afterKey)
+			setScreen(c.before)
+			if rc, out := runMode(mode, c.gate, []string{"C-e", "C-u"}); rc != 0 || !strings.Contains(out, "C-e") || !strings.Contains(out, "C-u") {
+				t.Fatalf("%s mode=%s unchanged: rc=%d out=%q, want both keys", c.name, mode, rc, out)
+			}
+			if err := os.WriteFile(afterKey, []byte(c.after), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setScreen(c.before)
+			if rc, out := runMode(mode, c.gate, []string{"C-e", "C-u"}); rc != 10 || !strings.Contains(out, "C-e") || strings.Contains(out, "C-u") {
+				t.Fatalf("%s mode=%s words changed after Ctrl+E: rc=%d out=%q, want exit 10 and no Ctrl+U", c.name, mode, rc, out)
+			}
+			_ = os.Remove(afterKey)
+			setScreen(c.before)
+			for _, keys := range [][]string{{"C-e"}, {"C-u", "C-u"}, {"C-u", "Enter"}} {
+				if rc, out := runMode(mode, c.gate, keys); rc != 21 || out != "" {
+					t.Fatalf("%s mode=%s keys %v: rc=%d out=%q, want exit 21 and nothing sent", c.name, mode, keys, rc, out)
+				}
+			}
+		}
 	}
 }
 

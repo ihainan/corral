@@ -38,7 +38,7 @@ var (
 	decorBoxBotTitledRe       = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
 	decorStripBarRe           = regexp.MustCompile(`^[ \t\x{00a0}]*│[ \t\x{00a0}]?`)
 	decorScrollHintRe         = regexp.MustCompile(`(?i)^[↑↓][ \t\x{00a0}]+[0-9]+[ \t\x{00a0}]+more[ \t\x{00a0}]+lines?$`)
-	decorVimPlanHintRe        = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] \S.*)?$`)
+	decorVimPlanHintRe        = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$`)
 	decorAskHintSegRe         = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel)$`)
 	decorAskNavCueRe          = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions`)
 	decorHintSplitRe          = regexp.MustCompile(`\s*[·•]\s*`)
@@ -158,6 +158,9 @@ func IsAskKeyHintLine(l string) bool {
 	if s == "" || strings.Contains(s, "❯") {
 		return false
 	}
+	if strings.HasPrefix(s, "·") || strings.HasSuffix(s, "·") || strings.HasPrefix(s, "•") || strings.HasSuffix(s, "•") {
+		return false
+	}
 	if decorVimPlanHintRe.MatchString(s) {
 		return true
 	}
@@ -174,6 +177,83 @@ func IsAskKeyHintLine(l string) bool {
 		count++
 	}
 	return count > 0
+}
+
+// MatchWrappedAskKeyHint joins trimmed lines from a wrapped key-hint block
+// (trying space, tight, and mixed seam joins up to 6 lines) and returns the
+// matched key-hint string when it forms a valid Claude Code key-hint line.
+func MatchWrappedAskKeyHint(parts []string) (string, bool) {
+	if len(parts) == 0 {
+		return "", false
+	}
+	if len(parts) == 1 {
+		if IsAskKeyHintLine(parts[0]) {
+			return parts[0], true
+		}
+		return "", false
+	}
+	if sp := strings.Join(parts, " "); IsAskKeyHintLine(sp) {
+		return sp, true
+	}
+	if tight := strings.Join(parts, ""); IsAskKeyHintLine(tight) {
+		return tight, true
+	}
+	seams := len(parts) - 1
+	if seams <= 5 {
+		combos := 1 << seams
+		for mask := 1; mask < combos-1; mask++ {
+			var b strings.Builder
+			b.WriteString(parts[0])
+			for i := 0; i < seams; i++ {
+				if (mask>>i)&1 != 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(parts[i+1])
+			}
+			if cand := b.String(); IsAskKeyHintLine(cand) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isWrappedHintPartCandidate(l string) bool {
+	t := strings.TrimSpace(l)
+	if t == "" || strings.Contains(l, "❯") || decorNumberedOptChkRe.MatchString(l) {
+		return false
+	}
+	if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsStatusFooterLine(l) {
+		return false
+	}
+	return true
+}
+
+// JoinWrappedAskKeyHint matches the longest contiguous wrapped Ask/Review/Plan
+// key-hint block ending at index end (up to 6 lines), returning its start index
+// and joined text.
+func JoinWrappedAskKeyHint(lines []string, end int) (start int, joined string, ok bool) {
+	if end < 0 || end >= len(lines) || !isWrappedHintPartCandidate(lines[end]) {
+		return 0, "", false
+	}
+	lo := end
+	minLo := end - 5
+	if minLo < 0 {
+		minLo = 0
+	}
+	for lo > minLo && isWrappedHintPartCandidate(lines[lo-1]) {
+		lo--
+	}
+	for s := lo; s <= end; s++ {
+		parts := make([]string, 0, end-s+1)
+		for i := s; i <= end; i++ {
+			parts = append(parts, strings.TrimSpace(lines[i]))
+		}
+		if matched, matchedOK := MatchWrappedAskKeyHint(parts); matchedOK {
+			return s, matched, true
+		}
+	}
+	return 0, "", false
 }
 
 // HasAskNavHint reports whether s contains a navigation/selection hint segment
@@ -505,8 +585,8 @@ func IsDecorativeLine(l string) bool {
 }
 
 // IsDecorativeTail checks whether all lines in rest are decorative or known
-// status-bar rows, allowing a single wrapped key-hint line split across up to
-// 3 lines while strictly rejecting any other non-decorative text.
+// status-bar rows, joining contiguous wrapped key-hint lines of any length
+// while strictly rejecting any other non-decorative text.
 func IsDecorativeTail(rest []string, maxLines int) bool {
 	if maxLines <= 0 {
 		maxLines = 12
@@ -514,27 +594,35 @@ func IsDecorativeTail(rest []string, maxLines int) bool {
 	if len(rest) > maxLines {
 		return false
 	}
-	var rem []string
-	for _, l := range rest {
-		if IsDecorativeLine(l) || IsStatusFooterLine(l) {
+	isNonHintChrome := func(l string) bool {
+		return IsBlankLine(l) || IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsStatusFooterLine(l)
+	}
+	for i := 0; i < len(rest); {
+		if isNonHintChrome(rest[i]) {
+			i++
 			continue
 		}
-		rem = append(rem, l)
-	}
-	if len(rem) == 0 {
-		return true
-	}
-	if len(rem) <= 3 {
-		parts := make([]string, len(rem))
-		for i, r := range rem {
-			if strings.Contains(r, "❯") || decorNumberedOptChkRe.MatchString(r) {
+		var block []string
+		for i < len(rest) && !isNonHintChrome(rest[i]) {
+			if strings.Contains(rest[i], "❯") || decorNumberedOptChkRe.MatchString(rest[i]) {
 				return false
 			}
-			parts[i] = strings.TrimSpace(r)
+			block = append(block, strings.TrimSpace(rest[i]))
+			i++
 		}
-		if IsAskKeyHintLine(strings.Join(parts, " ")) || IsAskKeyHintLine(strings.Join(parts, "")) {
-			return true
+		if _, ok := MatchWrappedAskKeyHint(block); ok {
+			continue
+		}
+		allSingle := true
+		for _, b := range block {
+			if !IsAskKeyHintLine(b) {
+				allSingle = false
+				break
+			}
+		}
+		if !allSingle {
+			return false
 		}
 	}
-	return false
+	return true
 }

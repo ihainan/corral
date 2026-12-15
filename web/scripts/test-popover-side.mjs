@@ -295,7 +295,7 @@ function createMockServer() {
         workspaces: [
           {
             id: 'ws-1',
-            label: 'corral-work',
+            label: 'sample-app',
             number: 1,
             status: 'active',
             focused: true,

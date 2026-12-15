@@ -24,6 +24,8 @@ func TestReplyOK(t *testing.T) {
 	}{
 		{[]string{"1"}, "", ""},
 		{[]string{"down", "enter"}, "", ""},
+		{[]string{"ctrl+u"}, "", ""},
+		{[]string{"ctrl+e", "ctrl+u"}, "", ""},
 		{nil, "用 pnpm", "用 pnpm"},
 		{nil, "use\x1b pnpm\x7f\u009b", "use pnpm"},
 	}
@@ -46,6 +48,14 @@ func TestReplyOK(t *testing.T) {
 		{d, []string{"1"}, "and text", "bad_request"},                  // both
 		{d, nil, "", "bad_request"},                                    // neither
 		{d, []string{"C-c"}, "", "bad_request"},                        // not a key an answer presses
+		{d, []string{"ctrl+u", "enter"}, "", "bad_request"},            // ctrl+u must not mix with other keys
+		{d, []string{"ctrl+e"}, "", "bad_request"},                     // standalone ctrl+e rejected (has other meaning in permission popups)
+		{d, []string{"ctrl+u", "ctrl+e"}, "", "bad_request"},           // ctrl+e must be first
+		{d, []string{"ctrl+u", "ctrl+u"}, "", "bad_request"},           // at most one ctrl+u per request
+		{d, []string{"ctrl+e", "ctrl+u", "ctrl+u"}, "", "bad_request"}, // at most one ctrl+u per request
+		{d, []string{"ctrl+e", "ctrl+e", "ctrl+u"}, "", "bad_request"}, // at most one ctrl+e
+		{d, []string{"ctrl+e", "ctrl+u", "enter"}, "", "bad_request"},  // cannot mix with enter
+		{d, []string{"down", "ctrl+u"}, "", "bad_request"},             // cannot mix with navigation
 		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},      // too many
 		{d, nil, "line\nbreak", "text_invalid"},                        // multi-line
 		{d, nil, "line\u2028break", "text_invalid"},                    // U+2028 -> \n -> multi-line
@@ -68,10 +78,10 @@ func TestReplyOK(t *testing.T) {
 }
 
 func TestReplyPress(t *testing.T) {
-	if got := strings.Join(replyPress("tmux", []string{"2", "esc", "down", "enter"}), " "); got != "2 Escape Down Enter" {
+	if got := strings.Join(replyPress("tmux", []string{"2", "esc", "down", "enter", "ctrl+e", "ctrl+u"}), " "); got != "2 Escape Down Enter C-e C-u" {
 		t.Fatalf("tmux: %s", got)
 	}
-	if got := strings.Join(replyPress("herdr", []string{"2", "esc"}), " "); got != "2 esc" {
+	if got := strings.Join(replyPress("herdr", []string{"2", "esc", "ctrl+e", "ctrl+u"}), " "); got != "2 esc ctrl+e ctrl+u" {
 		t.Fatalf("herdr: %s", got)
 	}
 }
