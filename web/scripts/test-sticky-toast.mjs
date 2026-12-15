@@ -374,7 +374,7 @@ try {
   // 2b. Item 5: Actionable notice is NEVER evicted/unmounted by subsequent short plain toasts.
   let noticeRan = 0
   toast.notice({
-    title: '辅助进程已更新到 0.2.0',
+    title: '辅助进程已更新',
     body: '1 台主机',
     action: { label: '更新内容', run: () => noticeRan++ },
   })
