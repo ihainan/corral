@@ -377,9 +377,13 @@ type agyModelCacheEntry struct {
 }
 
 type agyModelFlightCall struct {
-	done   chan struct{}
-	groups []agyModelGroup
-	err    error
+	done       chan struct{}
+	fresh      bool
+	groups     []agyModelGroup
+	cachedAt   time.Time
+	updated    bool
+	recheckErr error
+	err        error
 }
 
 type storedAgyVariant struct {
@@ -555,8 +559,19 @@ func agySameModelIDs(a, b []agyModelGroup) bool {
 	return true
 }
 
-func execAgyModels(sess *term.Session) ([]agyModelGroup, error) {
-	mctx, cancel := context.WithTimeout(context.Background(), agyModelsFetchTimeout)
+func agyModelsFreshTotalCap() time.Duration {
+	extra := agyModelsFetchTimeout / 2
+	if extra > 5*time.Second {
+		extra = 5 * time.Second
+	}
+	return agyModelsFetchTimeout + extra
+}
+
+func execAgyModelsWithTimeout(sess *term.Session, timeout time.Duration) ([]agyModelGroup, error) {
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	mctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	res, err := sshx.Exec(mctx, sess.Client(), agyModelsCommand, 128<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	out := res.Out
@@ -571,6 +586,10 @@ func execAgyModels(sess *term.Session) ([]agyModelGroup, error) {
 		return nil, errAgyModelsParseFailed
 	}
 	return groups, nil
+}
+
+func execAgyModels(sess *term.Session) ([]agyModelGroup, error) {
+	return execAgyModelsWithTimeout(sess, agyModelsFetchTimeout)
 }
 
 // agyLastCachedEntry returns the last cached Antigravity model list for hostID
@@ -668,27 +687,34 @@ func (s *Server) startAgyModelsRecheck(hostID int64, sess *term.Session, prev ag
 	}()
 }
 
-func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, error) {
+func (s *Server) fetchAgyModelsMeta(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, time.Time, bool, error, error) {
 	key := sess.HostID
 	if !fresh {
-		if groups, _, ok := s.agyCachedModels(ctx, key); ok {
-			return groups, nil
+		if groups, at, ok := s.agyCachedModels(ctx, key); ok {
+			return groups, at, false, nil, nil
 		}
 	}
 	// Singleflight per host so warm-up and concurrent UI opens share one `agy models` call.
-	agyModelsCacheMu.Lock()
-	if call, ok := agyModelsFlight[key]; ok {
-		agyModelsCacheMu.Unlock()
-		select {
-		case <-call.done:
-			return call.groups, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	var call *agyModelFlightCall
+	for {
+		agyModelsCacheMu.Lock()
+		if cur, ok := agyModelsFlight[key]; ok {
+			agyModelsCacheMu.Unlock()
+			select {
+			case <-cur.done:
+				if !fresh || cur.fresh {
+					return cur.groups, cur.cachedAt, cur.updated, cur.recheckErr, cur.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, time.Time{}, false, nil, ctx.Err()
+			}
 		}
+		call = &agyModelFlightCall{done: make(chan struct{}), fresh: fresh}
+		agyModelsFlight[key] = call
+		agyModelsCacheMu.Unlock()
+		break
 	}
-	call := &agyModelFlightCall{done: make(chan struct{})}
-	agyModelsFlight[key] = call
-	agyModelsCacheMu.Unlock()
 
 	go func() {
 		defer func() {
@@ -699,26 +725,57 @@ func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh b
 			agyModelsCacheMu.Unlock()
 			close(call.done)
 		}()
-		groups, err := execAgyModels(sess)
+		started := time.Now()
+		groups, err := execAgyModelsWithTimeout(sess, agyModelsFetchTimeout)
 		if err != nil {
 			call.err = err
 			return
 		}
 		if prev, hasPrev := s.agyLastCachedEntry(context.Background(), key); hasPrev && agyIsStrictSubset(groups, prev.groups) {
+			if !fresh {
+				call.groups = prev.groups
+				call.cachedAt = prev.at
+				call.updated = false
+				s.startAgyModelsRecheck(key, sess, prev, groups)
+				return
+			}
+			rem := agyModelsFreshTotalCap() - time.Since(started)
+			if rem > agyModelsFetchTimeout {
+				rem = agyModelsFetchTimeout
+			}
+			second, err2 := execAgyModelsWithTimeout(sess, rem)
+			if err2 == nil && (!agyIsStrictSubset(second, prev.groups) || agySameModelIDs(second, groups)) {
+				now := time.Now()
+				s.storeAgyModels(key, second, now)
+				call.groups = second
+				call.cachedAt = now
+				call.updated = true
+				return
+			}
 			call.groups = prev.groups
-			s.startAgyModelsRecheck(key, sess, prev, groups)
+			call.cachedAt = prev.at
+			call.updated = false
+			call.recheckErr = err2
 			return
 		}
-		s.storeAgyModels(key, groups, time.Now())
+		now := time.Now()
+		s.storeAgyModels(key, groups, now)
 		call.groups = groups
+		call.cachedAt = now
+		call.updated = true
 	}()
 
 	select {
 	case <-call.done:
-		return call.groups, call.err
+		return call.groups, call.cachedAt, call.updated, call.recheckErr, call.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, time.Time{}, false, nil, ctx.Err()
 	}
+}
+
+func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, error) {
+	groups, _, _, _, err := s.fetchAgyModelsMeta(ctx, sess, fresh)
+	return groups, err
 }
 
 // keptAgyModels serves cached Antigravity models immediately without any SSH

@@ -1843,94 +1843,149 @@ func TestAPIAgentModelsAgyStrictSubsetGuard(t *testing.T) {
 	if got := len(r.json()["models"].([]any)); got != 13 {
 		t.Fatalf("cold fetch models = %d, want 13", got)
 	}
+	if r.json()["refreshed"] != true {
+		t.Fatalf("cold fetch refreshed = %v, want true", r.json()["refreshed"])
+	}
 	if execSeen.Load() != 1 {
 		t.Fatalf("cold fetch execSeen = %d, want 1", execSeen.Load())
 	}
 
-	// 2. Refresh gets strict subset (10/13); background recheck gets full 13.
-	// UI must receive cached 13 immediately without waiting for the recheck.
-	recheckStarted := make(chan struct{}, 1)
-	recheckGate := make(chan struct{})
-	before := execSeen.Load()
-	queueHandlers(
-		sshExecReply(sub10A, 0),
-		func(ch ssh.Channel) {
-			recheckStarted <- struct{}{}
-			<-recheckGate
-			sshExecReply(full13, 0)(ch)
-		},
-	)
-	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
-	mustStatus(t, r, http.StatusOK, "subset then full")
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("UI should immediately get cached 13 while rechecking, got %d", got)
-	}
-	select {
-	case <-recheckStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected background recheck to start after strict subset")
-	}
-	close(recheckGate)
-	waitRecheck()
-	if got := execSeen.Load() - before; got != 2 {
-		t.Fatalf("subset+recheck exec count = %d, want 2", got)
-	}
-	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy", nil)
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("cache after full recheck = %d, want 13", got)
+	// Pin an older cached_at (20h ago) to verify honest cached_at / stale reporting.
+	oldAt := time.Now().Add(-20 * time.Hour).Truncate(time.Second)
+	setCachedAt := func(at time.Time) {
+		agyModelsCacheMu.Lock()
+		ent := agyModelsCache[sess.HostID]
+		ent.at = at
+		agyModelsCache[sess.HostID] = ent
+		agyModelsCacheMu.Unlock()
+		if raw, merr := marshalAgyGroups(ent.groups); merr == nil {
+			_ = h.srv.store.PutModelList(context.Background(), agyModelStoreKey(sess.HostID), at.Unix(), raw)
+		}
 	}
 
-	// 3. Refresh gets strict subset A (missing 11-13); recheck gets different subset B (missing 1-3).
-	// Cache must keep full 13 because the two fetches did not miss the same models.
+	// 2. Explicit refresh (fresh=true): subset A then full 13 -> synchronous recheck returns full 13 and marks refreshed.
+	setCachedAt(oldAt)
+	before := execSeen.Load()
+	queueHandlers(sshExecReply(sub10A, 0), sshExecReply(full13, 0))
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "subset then full")
+	body := r.json()
+	if got := len(body["models"].([]any)); got != 13 {
+		t.Fatalf("explicit refresh subset+full models = %d, want 13", got)
+	}
+	if body["refreshed"] != true {
+		t.Fatalf("explicit refresh subset+full refreshed = %v, want true", body["refreshed"])
+	}
+	if got := int64(body["cached_at"].(float64)); got <= oldAt.Unix() {
+		t.Fatalf("explicit refresh subset+full cached_at = %d, want > %d", got, oldAt.Unix())
+	}
+	if got := execSeen.Load() - before; got != 2 {
+		t.Fatalf("explicit refresh subset+full exec count = %d, want 2", got)
+	}
+
+	// 3. Explicit refresh: subset A then different subset B -> returns original cached 13 with original cached_at (NOT refreshed).
+	setCachedAt(oldAt)
+	before = execSeen.Load()
 	queueHandlers(sshExecReply(sub10A, 0), sshExecReply(sub10B, 0))
 	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
 	mustStatus(t, r, http.StatusOK, "different subsets")
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("UI should get cached 13, got %d", got)
+	body = r.json()
+	if got := len(body["models"].([]any)); got != 13 {
+		t.Fatalf("different subsets models = %d, want 13", got)
 	}
-	waitRecheck()
-	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy", nil)
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("cache after differing subsets = %d, want 13", got)
+	if body["refreshed"] != false {
+		t.Fatalf("different subsets refreshed = %v, want false", body["refreshed"])
+	}
+	if got := int64(body["cached_at"].(float64)); got != oldAt.Unix() {
+		t.Fatalf("different subsets cached_at = %d, want original %d", got, oldAt.Unix())
+	}
+	if body["stale"] != true {
+		t.Fatalf("different subsets stale = %v, want true", body["stale"])
+	}
+	if got := execSeen.Load() - before; got != 2 {
+		t.Fatalf("different subsets exec count = %d, want 2", got)
 	}
 
-	// 4. Refresh gets strict subset A (missing 11-13); recheck fails.
-	// Cache must keep full 13.
+	// 4. Explicit refresh: subset A then failure -> returns original cached 13 with original cached_at (NOT refreshed).
+	setCachedAt(oldAt)
+	before = execSeen.Load()
 	queueHandlers(sshExecReply(sub10A, 0), sshExecReply("", 1))
 	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
 	mustStatus(t, r, http.StatusOK, "subset then failure")
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("UI should get cached 13, got %d", got)
+	body = r.json()
+	if got := len(body["models"].([]any)); got != 13 {
+		t.Fatalf("subset+fail models = %d, want 13", got)
 	}
-	waitRecheck()
-	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy", nil)
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("cache after failed recheck = %d, want 13", got)
+	if body["refreshed"] != false {
+		t.Fatalf("subset+fail refreshed = %v, want false", body["refreshed"])
+	}
+	if got := int64(body["cached_at"].(float64)); got != oldAt.Unix() {
+		t.Fatalf("subset+fail cached_at = %d, want original %d", got, oldAt.Unix())
+	}
+	if body["stale"] != true {
+		t.Fatalf("subset+fail stale = %v, want true", body["stale"])
+	}
+	if got := execSeen.Load() - before; got != 2 {
+		t.Fatalf("subset+fail exec count = %d, want 2", got)
 	}
 
-	// 5. Refresh gets strict subset A (missing 11-13); recheck gets the EXACT same subset A.
-	// UI still gets cached 13 immediately; after recheck confirms same missing set, cache adopts 10.
-	recheckStarted2 := make(chan struct{}, 1)
-	recheckGate2 := make(chan struct{})
+	// 5. Explicit refresh: total duration cap prevents slow second fetch from doubling timeout.
+	origTimeout := agyModelsFetchTimeout
+	agyModelsFetchTimeout = 160 * time.Millisecond
+	t.Cleanup(func() { agyModelsFetchTimeout = origTimeout })
+	setCachedAt(oldAt)
+	hangRelease := make(chan struct{})
+	t.Cleanup(func() { close(hangRelease) })
 	queueHandlers(
-		sshExecReply(sub10A, 0),
 		func(ch ssh.Channel) {
-			recheckStarted2 <- struct{}{}
-			<-recheckGate2
+			time.Sleep(80 * time.Millisecond)
 			sshExecReply(sub10A, 0)(ch)
 		},
+		func(ch ssh.Channel) {
+			select {
+			case <-hangRelease:
+			case <-time.After(2 * time.Second):
+			}
+			ch.Close()
+		},
 	)
+	capStart := time.Now()
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+	capElapsed := time.Since(capStart)
+	agyModelsFetchTimeout = origTimeout
+	mustStatus(t, r, http.StatusOK, "subset then slow timeout")
+	body = r.json()
+	if got := len(body["models"].([]any)); got != 13 {
+		t.Fatalf("timeout recheck models = %d, want 13", got)
+	}
+	if body["refreshed"] != false {
+		t.Fatalf("timeout recheck refreshed = %v, want false", body["refreshed"])
+	}
+	if got := int64(body["cached_at"].(float64)); got != oldAt.Unix() {
+		t.Fatalf("timeout recheck cached_at = %d, want original %d", got, oldAt.Unix())
+	}
+	if capElapsed > 600*time.Millisecond {
+		t.Fatalf("explicit refresh exceeded total duration cap: took %v", capElapsed)
+	}
+
+	// 6. Explicit refresh: subset A twice -> synchronously adopts, caches, and returns shorter 10-model list.
+	setCachedAt(oldAt)
+	before = execSeen.Load()
+	queueHandlers(sshExecReply(sub10A, 0), sshExecReply(sub10A, 0))
 	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
 	mustStatus(t, r, http.StatusOK, "confirmed same subset")
-	if got := len(r.json()["models"].([]any)); got != 13 {
-		t.Fatalf("UI should get cached 13 before recheck completes, got %d", got)
+	body = r.json()
+	if got := len(body["models"].([]any)); got != 10 {
+		t.Fatalf("explicit refresh confirmed subset models = %d, want 10 synchronously", got)
 	}
-	<-recheckStarted2
-	close(recheckGate2)
-	waitRecheck()
-	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy", nil)
-	if got := len(r.json()["models"].([]any)); got != 10 {
-		t.Fatalf("cache after two identical subsets = %d, want 10", got)
+	if body["refreshed"] != true {
+		t.Fatalf("explicit refresh confirmed subset refreshed = %v, want true", body["refreshed"])
+	}
+	if got := int64(body["cached_at"].(float64)); got <= oldAt.Unix() {
+		t.Fatalf("explicit refresh confirmed subset cached_at = %d, want > %d", got, oldAt.Unix())
+	}
+	if got := execSeen.Load() - before; got != 2 {
+		t.Fatalf("explicit refresh confirmed subset exec count = %d, want 2", got)
 	}
 	// Verify SQLite also persisted the confirmed 10-model list.
 	agyModelsCacheMu.Lock()
@@ -1941,7 +1996,42 @@ func TestAPIAgentModelsAgyStrictSubsetGuard(t *testing.T) {
 		t.Fatalf("SQLite cache after confirmed subset = %d, want 10", got)
 	}
 
-	// 6. Seed 13 again, then refresh returns 11 with a NEW model (not a strict subset).
+	// 7. Non-explicit refresh (fresh=false, e.g. expired cache lookup): keeps background recheck
+	// so UI returns cached 13 immediately without waiting for the second fetch.
+	queueHandlers(sshExecReply(full13, 0))
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "re-seed 13 for non-fresh test")
+	setCachedAt(oldAt) // expire TTL so fetchAgyModels(fresh=false) triggers a fetch
+	recheckStarted := make(chan struct{}, 1)
+	recheckGate := make(chan struct{})
+	queueHandlers(
+		sshExecReply(sub10A, 0),
+		func(ch ssh.Channel) {
+			recheckStarted <- struct{}{}
+			<-recheckGate
+			sshExecReply(sub10A, 0)(ch)
+		},
+	)
+	groups, err := h.srv.fetchAgyModels(context.Background(), sess, false)
+	if err != nil {
+		t.Fatalf("non-fresh fetchAgyModels error: %v", err)
+	}
+	if got := len(groups); got != 13 {
+		t.Fatalf("non-fresh fetch should return cached 13 immediately, got %d", got)
+	}
+	select {
+	case <-recheckStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background recheck to start for non-fresh strict subset")
+	}
+	close(recheckGate)
+	waitRecheck()
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy", nil)
+	if got := len(r.json()["models"].([]any)); got != 10 {
+		t.Fatalf("cache after non-fresh background recheck = %d, want 10", got)
+	}
+
+	// 8. Seed 13 again, then refresh returns 11 with a NEW model (not a strict subset).
 	// Must adopt immediately in 1 exec without recheck.
 	queueHandlers(sshExecReply(full13, 0))
 	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)

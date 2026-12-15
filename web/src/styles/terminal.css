@@ -5238,6 +5238,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   min-width: 0;
 }
 .hist-row-tt {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -5329,6 +5330,14 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   flex: none;
   color: var(--fg-3);
 }
+.hist-row-dir-hit {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .hist-row-repo {
   flex: 0 1 auto;
   min-width: 0;
@@ -5342,6 +5351,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.hist-row-proj.is-dual .hist-row-wt {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
 }
 .hist-mark {
   background: color-mix(in srgb, var(--warn) 26%, transparent);
@@ -5620,6 +5634,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .hist-pv-a .md-fallback {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hist-pv-a .md-link-hit {
+  color: var(--fg-3);
+  font-size: var(--fs-note);
   overflow-wrap: anywhere;
 }
 .hist-pv-u.is-hit,

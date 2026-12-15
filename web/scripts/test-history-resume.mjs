@@ -254,6 +254,89 @@ assert.equal(
   const bodyRow = policy.resolveHistorySearchRow({ ...base, snippet: bodySnippet, query: 'PRAGMA' })
   assert.equal(bodyRow.secondLineIsFirst, false)
   assert.equal(bodyRow.secondLineText, policy.centerHitSnippet(bodySnippet, 'PRAGMA'))
+
+  // 9l. Item 4: Line 2 prioritizes explaining tokens MISSING from title before total hit count
+  const missingFirst = policy.resolveHistorySearchRow({
+    ...base,
+    title: '支付 API',
+    first: '支付 api 方案',
+    last: '排查超时',
+    query: '支付 API 超时',
+  })
+  assert.equal(missingFirst.secondLineIsFirst, false, 'last covers missing token 超时 while first only repeats title tokens')
+  assert.ok(missingFirst.secondLineText.includes('超时'), `expected 超时 in secondLineText, got "${missingFirst.secondLineText}"`)
+
+  const missingInFirst = policy.resolveHistorySearchRow({
+    ...base,
+    title: '支付 API',
+    first: '排查超时',
+    last: '支付 api 方案',
+    query: '支付 API 超时',
+  })
+  assert.equal(missingInFirst.secondLineIsFirst, true, 'first covers missing token 超时 while last only repeats title tokens')
+  assert.ok(missingInFirst.secondLineText.includes('超时'))
+
+  // 9m. Item 5: Long title centers around the matched token while near-start match stays unchanged
+  const longTitle = '这是一段很长很长的前置标题内容用来模拟长标题末尾出现关键诊断词 WAL_CHECKPOINT 的场景'
+  const longTitleHit = policy.resolveHistorySearchRow({ ...base, title: longTitle, query: 'WAL_CHECKPOINT' })
+  assert.ok(longTitleHit.titleText.startsWith('…'), `long title hit should start with ellipsis, got "${longTitleHit.titleText}"`)
+  assert.ok(longTitleHit.titleText.includes('WAL_CHECKPOINT'))
+  assert.ok(longTitleHit.titleText.indexOf('WAL_CHECKPOINT') <= 14, `title hit should be near start, got "${longTitleHit.titleText}"`)
+  const nearTitleHit = policy.resolveHistorySearchRow({ ...base, title: '支付 API 改造方案', query: 'API' })
+  assert.equal(nearTitleHit.titleText, '支付 API 改造方案', 'near-start title hit stays unchanged')
+  assert.equal(idle.titleText, base.title, 'non-search mode keeps original title')
+
+  // 9n. Item 6: Simultaneous parent-dir and repo/worktree hits keep BOTH visible and highlighted
+  const dualRepo = policy.resolveHistorySearchRow({
+    ...base,
+    dir: '/home/dev/projects/worktrees/wt-pay',
+    repo: '/home/dev/repos/payments',
+    worktree: 'wt-pay',
+    query: 'worktrees payments',
+  })
+  assert.ok(dualRepo.dirPathSnippet.includes('worktrees'), `expected worktrees in dirPathSnippet, got "${dualRepo.dirPathSnippet}"`)
+  assert.equal(dualRepo.dirShowProj, true, 'must keep repo/worktree visible alongside parent dir match')
+  assert.ok(dualRepo.repoText.includes('payments'), `expected payments in repoText, got "${dualRepo.repoText}"`)
+
+  const dualWt = policy.resolveHistorySearchRow({
+    ...base,
+    dir: '/home/dev/workspace/src/my-very-long-monorepo-name',
+    repo: '/home/dev/workspace/src/my-very-long-monorepo-name',
+    worktree: 'fix-auth',
+    query: 'fix /src',
+  })
+  assert.ok(dualWt.dirPathSnippet.includes('/src'), `expected /src in dirPathSnippet, got "${dualWt.dirPathSnippet}"`)
+  assert.equal(dualWt.dirShowProj, true, 'must keep worktree visible alongside parent /src match')
+  assert.ok(dualWt.worktreeText.includes('fix'), `expected fix in worktreeText, got "${dualWt.worktreeText}"`)
+
+  // Parent-only hit does not need dual projection
+  assert.equal(dirParentHit.dirShowProj, false)
+}
+
+// 10. isInteractiveEnterTarget excludes links, buttons, summaries, form controls, and ARIA interactive elements
+{
+  const makeEl = (matched) => ({
+    closest(sel) {
+      for (const m of matched) {
+        if (sel.includes(m)) return { tag: m }
+      }
+      return null
+    },
+  })
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['a[href]'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['button'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['summary'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['[role="button"]'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['[role="link"]'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['[role="tab"]'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['input'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['textarea'])), true)
+  assert.equal(policy.isInteractiveEnterTarget(makeEl(['select'])), true)
+  // Text node inside an <a> should check parentElement
+  assert.equal(policy.isInteractiveEnterTarget({ parentElement: makeEl(['a[href]']) }), true)
+  // Plain non-interactive element returns false
+  assert.equal(policy.isInteractiveEnterTarget(makeEl([])), false)
+  assert.equal(policy.isInteractiveEnterTarget(null), false)
 }
 
 console.log('history resume policy tests: ok')

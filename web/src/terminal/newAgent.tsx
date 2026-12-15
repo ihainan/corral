@@ -38,6 +38,7 @@ import {
   historyRowKey,
   isAgentModelCacheStale,
   isBadFolderFormatError,
+  isInteractiveEnterTarget,
   isReadyHerdrMeta,
   isUncertainNewAgentError,
   isValidAgentDir,
@@ -2754,34 +2755,31 @@ export function NewAgentDialog({
     const target = e.target instanceof Node ? e.target : null
     if (form && target && !form.contains(target)) return
     if (tab === 'resume' && !hasOpenFormPopup()) {
-      const tag = target instanceof HTMLElement ? target.tagName : ''
-      const inTextarea = tag === 'TEXTAREA'
-      const inInput = tag === 'INPUT'
-      const isRowBtn = target instanceof HTMLButtonElement && target.classList.contains('hist-row')
-      if (!inTextarea && !inInput && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const targetEl = target instanceof Element ? target : target?.parentElement ?? null
+      const inTextControl = Boolean(
+        targetEl?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'),
+      )
+      const rowBtn = targetEl?.closest?.('button.hist-row') as HTMLButtonElement | null
+      if (!inTextControl && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         if (!isNarrow || historyView === 'list') {
           e.preventDefault()
-          moveHistorySelection(e.key === 'ArrowDown' ? 1 : -1, isRowBtn)
+          moveHistorySelection(e.key === 'ArrowDown' ? 1 : -1, !!rowBtn)
           return
         }
       }
-      if (
-        e.key === 'Enter' &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        !e.shiftKey &&
-        !inTextarea &&
-        !inInput &&
-        (!(target instanceof HTMLButtonElement) || isRowBtn)
-      ) {
-        const focusedKey = isRowBtn ? target.getAttribute('data-row-key') : null
-        const targetItem =
-          (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
-        if (targetItem && !submitDisabled) {
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        if (rowBtn || !isInteractiveEnterTarget(targetEl)) {
+          const focusedKey = rowBtn ? rowBtn.getAttribute('data-row-key') : null
+          const targetItem =
+            (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
+          if (targetItem && !submitDisabled) {
+            e.preventDefault()
+            if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
+            else void startSession(targetItem)
+            return
+          }
+        } else if (targetEl?.closest?.('input')) {
           e.preventDefault()
-          if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
-          else void startSession(targetItem)
           return
         }
       }
@@ -2790,6 +2788,8 @@ export function NewAgentDialog({
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
+      const targetEl = target instanceof Element ? target : target?.parentElement ?? null
+      if (targetEl?.closest?.('a[href], area[href], summary, [role="link"], [role="button"], [role="tab"]')) return
       e.preventDefault()
       if (!submitDisabled) void startSession()
     }
@@ -3637,8 +3637,17 @@ export function NewAgentDialog({
         </span>
         <span className="hist-row-bd">
           <span className="hist-row-t1">
-            <span className="hist-row-tt">
-              {isSearchMode ? renderHighlighted(title, searchQ) : title}
+            <span className="hist-row-tt" title={title}>
+              {isSearchMode && rowMatch.titleText !== title ? (
+                <>
+                  <span aria-hidden="true">{renderHighlighted(rowMatch.titleText, searchQ)}</span>
+                  <span className="sr-only">{title}</span>
+                </>
+              ) : isSearchMode ? (
+                renderHighlighted(rowMatch.titleText, searchQ)
+              ) : (
+                title
+              )}
             </span>
             <span className="hist-row-meta">
               {open && (
@@ -3672,17 +3681,25 @@ export function NewAgentDialog({
           )}
           <span className="hist-row-t3" title={o.dir}>
             <Folder size={12} aria-hidden="true" />
-            <span className="hist-row-proj">
-              {isSearchMode && rowMatch.dirPathSnippet ? (
+            <span className={'hist-row-proj' + (isSearchMode && rowMatch.dirPathSnippet && rowMatch.dirShowProj ? ' is-dual' : '')}>
+              {isSearchMode && rowMatch.dirPathSnippet && !rowMatch.dirShowProj ? (
                 <span className="hist-row-repo">{renderHighlighted(rowMatch.dirPathSnippet, searchQ)}</span>
               ) : (
                 <>
-                  <span className="hist-row-repo">
-                    {isSearchMode ? renderHighlighted(rowMatch.repoText, searchQ) : rowMatch.repoText}
-                  </span>
+                  {isSearchMode && rowMatch.dirPathSnippet && (
+                    <>
+                      <span className="hist-row-dir-hit">{renderHighlighted(rowMatch.dirPathSnippet, searchQ)}</span>
+                      <span className="hist-row-sep" aria-hidden="true">·</span>
+                    </>
+                  )}
+                  {rowMatch.repoText && (
+                    <span className="hist-row-repo">
+                      {isSearchMode ? renderHighlighted(rowMatch.repoText, searchQ) : rowMatch.repoText}
+                    </span>
+                  )}
                   {rowMatch.worktreeText && (
                     <>
-                      <span className="hist-row-sep" aria-hidden="true">/</span>
+                      {rowMatch.repoText && <span className="hist-row-sep" aria-hidden="true">/</span>}
                       <span className="hist-row-wt">
                         {isSearchMode ? renderHighlighted(rowMatch.worktreeText, searchQ) : rowMatch.worktreeText}
                       </span>
@@ -3790,7 +3807,10 @@ export function NewAgentDialog({
     const tailMsgs = pv?.tail ?? []
     const pvThemeCls = isDark() ? 'dark' : 'light'
     const pvHighlight = isSearchMode ? (text: string) => renderHighlighted(text, searchQ) : undefined
-    const renderPreviewMsg = (m: { role: 'user' | 'assistant'; text: string; is_hit?: boolean }, key: string) => {
+    const renderPreviewMsg = (
+      m: { role: 'user' | 'assistant'; text: string; is_hit?: boolean; truncated?: boolean },
+      key: string,
+    ) => {
       const hitCls = m.is_hit ? ' is-hit' : ''
       if (m.role === 'assistant') {
         return (
@@ -3798,6 +3818,8 @@ export function NewAgentDialog({
             <SafeMarkdown
               text={m.text}
               highlight={pvHighlight}
+              highlightQuery={isSearchMode ? searchQ : undefined}
+              truncated={!!m.truncated}
               onCopyCode={(c) => void copyText(c)}
               copyLabel={t('common.copy')}
             />

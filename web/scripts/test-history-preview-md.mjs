@@ -157,4 +157,131 @@ assert.ok(fallbackHtml.includes('md-fallback'), `expected md-fallback class, got
 assert.ok(fallbackHtml.includes('**broken**'), 'fallback must preserve raw plain text')
 assert.ok(fallbackHtml.includes('<mark class="hist-mark">PRAGMA</mark>'), 'fallback must preserve search highlight')
 
+// 4. Truncated preview message hides copy button on unclosed trailing code fence,
+//    while preserving copy button on earlier complete code blocks and leaving
+//    non-truncated (streaming conversation) rendering unchanged.
+{
+  const twoBlocks = [
+    '先运行完整命令：',
+    '',
+    '```bash',
+    'echo complete',
+    '```',
+    '',
+    '再运行被截断的命令：',
+    '',
+    '```bash',
+    'echo partial_line_cut_off…',
+  ].join('\n')
+
+  const truncHtml = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: twoBlocks,
+      truncated: true,
+      onCopyCode: () => {},
+      copyLabel: 'Copy',
+    }),
+  )
+  const copyBtnsTrunc = truncHtml.match(/class="md-code-copy"/g) || []
+  assert.equal(
+    copyBtnsTrunc.length,
+    1,
+    `truncated message with 1 closed + 1 unclosed fence must render exactly 1 copy button, got ${copyBtnsTrunc.length} in ${truncHtml}`,
+  )
+  assert.ok(truncHtml.includes('echo complete') && truncHtml.includes('echo partial_line_cut_off'), 'both code blocks still render')
+
+  // Non-truncated message ending with ellipsis (e.g. streaming view or normal short text) keeps copy buttons on both
+  const nonTruncHtml = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: twoBlocks,
+      onCopyCode: () => {},
+      copyLabel: 'Copy',
+    }),
+  )
+  const copyBtnsNormal = nonTruncHtml.match(/class="md-code-copy"/g) || []
+  assert.equal(
+    copyBtnsNormal.length,
+    2,
+    `non-truncated message must keep copy buttons on all code blocks (streaming view unchanged), got ${copyBtnsNormal.length}`,
+  )
+}
+
+// 5. Item 7: Highlight match inside Markdown link target (http & file links) shows and highlights
+//    the target address right after the link text ONLY when a query token matches target and not label.
+{
+  const mdLinks = [
+    '文档：[官方文档](https://docs.example/sqlite/wal-mode)',
+    '文件：[handler.go](/home/dev/repos/payments/handler.go)',
+    '相对：[config.ts](src/billing/config.ts#L12)',
+    '文件协议：[notes.md](file:///home/dev/docs/ledger.md#L5)',
+    '图片：![架构图](https://img.example/assets/topology.png)',
+    '无命中链接：[首页](https://other.example/home)',
+    '危险：[bad](javascript:alert("wal-mode"))',
+  ].join('\n')
+
+  // 5a. Token only in http URL target -> URL shown after label and highlighted
+  const httpTargetHit = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: mdLinks,
+      highlight: makeHighlight('wal-mode'),
+      highlightQuery: 'wal-mode',
+    }),
+  )
+  assert.ok(
+    httpTargetHit.includes('class="md-link-hit"') &&
+      httpTargetHit.includes('<mark class="hist-mark">wal-mode</mark>') &&
+      httpTargetHit.includes('https://docs.example/sqlite/'),
+    `expected matched http link target to be shown and highlighted, got ${httpTargetHit}`,
+  )
+  // Unmatched link target must NOT be shown
+  assert.ok(!httpTargetHit.includes('(https://other.example/home)'), 'unmatched link must not display its target')
+  // Unsafe javascript: link must remain non-clickable
+  assert.ok(!httpTargetHit.includes('href="javascript:'), 'javascript: link must stay rejected')
+
+  // 5b. Multi-token: one token in label, another token ONLY in URL target -> target shown and highlighted
+  const multiTargetHit = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: '[docs guide](https://example.com/sqlite-tuning)',
+      highlight: makeHighlight('docs sqlite-tuning'),
+      highlightQuery: 'docs sqlite-tuning',
+    }),
+  )
+  assert.ok(
+    multiTargetHit.includes('class="md-link-hit"') &&
+      multiTargetHit.includes('<mark class="hist-mark">sqlite-tuning</mark>'),
+    `multi-token target-only match must show and highlight URL target, got ${multiTargetHit}`,
+  )
+
+  // 5c. Token already in link label -> do NOT show target
+  const labelHitOnly = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: '[sqlite 文档](https://docs.example/sqlite)',
+      highlight: makeHighlight('sqlite'),
+      highlightQuery: 'sqlite',
+    }),
+  )
+  assert.ok(
+    !labelHitOnly.includes('class="md-link-hit"'),
+    `when match is already in link label, target should not be appended, got ${labelHitOnly}`,
+  )
+
+  // 5d. File link targets (absolute, relative, file://) and image link target
+  const fileTargetHit = renderToStaticMarkup(
+    React.createElement(SafeMarkdown, {
+      text: mdLinks,
+      highlight: makeHighlight('payments billing ledger topology'),
+      highlightQuery: 'payments billing ledger topology',
+    }),
+  )
+  assert.ok(fileTargetHit.includes('<mark class="hist-mark">payments</mark>'), `abs file link target should show and highlight: ${fileTargetHit}`)
+  assert.ok(fileTargetHit.includes('<mark class="hist-mark">billing</mark>'), `rel file link target should show and highlight: ${fileTargetHit}`)
+  assert.ok(fileTargetHit.includes('<mark class="hist-mark">ledger</mark>'), `file:// link target should show and highlight: ${fileTargetHit}`)
+  assert.ok(fileTargetHit.includes('<mark class="hist-mark">topology</mark>'), `image link target should show and highlight: ${fileTargetHit}`)
+  assert.ok(!fileTargetHit.includes('<img'), 'image link must still never render <img>')
+
+  // 5e. Without highlight (conversation view): NEVER displays link targets
+  const noHl = renderToStaticMarkup(React.createElement(Markdown, { text: mdLinks }))
+  assert.ok(!noHl.includes('class="md-link-hit"'), 'conversation view without highlight must never show md-link-hit')
+}
+
 console.log('history preview markdown tests: ok')

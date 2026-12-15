@@ -1473,6 +1473,7 @@ export interface HistorySessionItem {
   title?: string
   first?: string
   last?: string
+  snippet?: string
   auto?: boolean
   long_first?: boolean
 }
@@ -1493,6 +1494,7 @@ export interface HistoryPreviewMessage {
   role: 'user' | 'assistant'
   text: string
   is_hit?: boolean
+  truncated?: boolean
 }
 
 export interface HistoryPreviewData {
@@ -1629,7 +1631,7 @@ function visualWidthUnits(ch: string): number {
 // Centers a single-line snippet around the first matched query token (preferring
 // tokens from preferQuery when provided) so the match stays visible before
 // single-line ellipsis even on 390px viewports.
-export function centerHitSnippet(text: string, query: string, preferQuery?: string): string {
+export function centerHitSnippet(text: string, query: string, preferQuery?: string, maxLeadUnits = 12): string {
   if (!text || !query.trim()) return text
   let segs = preferQuery?.trim() ? splitHighlightSegments(text, preferQuery) : []
   let hitIdx = segs.findIndex((s) => s.hit)
@@ -1642,7 +1644,6 @@ export function centerHitSnippet(text: string, query: string, preferQuery?: stri
   for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
   const before = text.slice(0, beforeLen)
   const chars = Array.from(before)
-  const maxLeadUnits = 12
   let totalUnits = 0
   for (const ch of chars) totalUnits += visualWidthUnits(ch)
   if (totalUnits <= maxLeadUnits) return text
@@ -1681,24 +1682,27 @@ function countMatchedTokens(text: string, tokens: readonly string[]): number {
 }
 
 export interface HistorySearchRowMatch {
+  titleText: string
   secondLineText: string
   secondLineIsFirst: boolean
   dirPathSnippet: string
+  dirShowProj: boolean
   repoText: string
   worktreeText: string
   matchedIdText: string
 }
 
-// Decides what to display on line 2 and the directory line of a History row:
-// - Outside search mode: keeps the default last-message preview and repo/worktree label.
+// Decides what to display on line 1, line 2, and the directory line of a History row:
+// - Outside search mode: keeps the default title, last-message preview, and repo/worktree label.
 // - In search mode:
-//   - Body hits reuse centerHitSnippet on the server snippet.
+//   - Centers long titles around the matched token (leaving near-start matches unchanged).
+//   - Body/server snippets reuse centerHitSnippet.
 //   - Title hits keep the last message when title already matches every token.
-//   - Otherwise picks whichever of (last, first) matches more tokens (tie-breaking
-//     by tokens missing from the title, then last), centered around the hit; marks
-//     secondLineIsFirst when showing the opening message.
-//   - Surfaces centered parent path or conversation ID in the dir row when those
-//     fields explain a match.
+//   - Otherwise picks between (last, first) by: (1) count of matched tokens missing from title,
+//     (2) total matched token count, (3) prefer last on tie; centered around the hit and marked
+//     with secondLineIsFirst when showing the opening message.
+//   - Surfaces centered parent path and/or repo/worktree (keeping both when both match) or
+//     conversation ID in the dir row when those fields explain a match.
 export function resolveHistorySearchRow(opts: {
   title: string
   first?: string
@@ -1722,25 +1726,30 @@ export function resolveHistorySearchRow(opts: {
   if (tokens.length === 0) {
     const fallback = lastCand || firstCand
     return {
+      titleText: opts.title,
       secondLineText: opts.snippet || fallback,
       secondLineIsFirst: false,
       dirPathSnippet: '',
+      dirShowProj: false,
       repoText: projParts.repoName,
       worktreeText: projParts.worktreeName,
       matchedIdText: '',
     }
   }
 
+  const titleText = centerHitSnippet(opts.title, opts.query)
+
   let secondLineText = ''
   let secondLineIsFirst = false
   let chosenSourceText = ''
 
+  const titleLowerForLine = (opts.title || '').toLowerCase()
+  const missingInTitle = tokens.filter((tok) => !titleLowerForLine.includes(tok))
+
   if (opts.snippet) {
-    secondLineText = centerHitSnippet(opts.snippet, opts.query)
+    secondLineText = centerHitSnippet(opts.snippet, opts.query, missingInTitle.join(' ') || opts.query)
     chosenSourceText = opts.snippet
   } else {
-    const titleLower = (opts.title || '').toLowerCase()
-    const missingInTitle = tokens.filter((tok) => !titleLower.includes(tok))
     if (missingInTitle.length === 0) {
       if (lastCand) {
         chosenSourceText = lastCand
@@ -1757,12 +1766,14 @@ export function resolveHistorySearchRow(opts: {
       const lastNewHits = countMatchedTokens(lastCand, missingInTitle)
       const firstNewHits = countMatchedTokens(firstCand, missingInTitle)
       let pickFirst = false
-      if (firstHits > lastHits) {
+      if (firstNewHits > lastNewHits) {
+        pickFirst = true
+      } else if (lastNewHits > firstNewHits) {
+        pickFirst = false
+      } else if (firstHits > lastHits) {
         pickFirst = true
       } else if (lastHits > firstHits) {
         pickFirst = false
-      } else if (firstHits > 0 && firstNewHits > lastNewHits) {
-        pickFirst = true
       } else {
         pickFirst = !lastCand && !!firstCand
       }
@@ -1780,8 +1791,10 @@ export function resolveHistorySearchRow(opts: {
     }
   }
 
-  const repoText = centerHitSnippet(projParts.repoName, opts.query)
-  const worktreeText = projParts.worktreeName ? centerHitSnippet(projParts.worktreeName, opts.query) : ''
+  const repoHasHit = countMatchedTokens(projParts.repoName, tokens) > 0
+  const wtHasHit = countMatchedTokens(projParts.worktreeName, tokens) > 0
+  let repoText = centerHitSnippet(projParts.repoName, opts.query)
+  let worktreeText = projParts.worktreeName ? centerHitSnippet(projParts.worktreeName, opts.query) : ''
 
   const projVisibleLower = `${projParts.repoName} ${projParts.worktreeName}`.toLowerCase()
   const dirLower = (opts.dir || '').toLowerCase()
@@ -1790,9 +1803,35 @@ export function resolveHistorySearchRow(opts: {
     (tok) => !projVisibleLower.includes(tok) && (dirLower.includes(tok) || repoLower.includes(tok)),
   )
   let dirPathSnippet = ''
+  let dirShowProj = false
   if (dirOnlyTokens.length > 0) {
     const sourcePath = dirOnlyTokens.some((tok) => dirLower.includes(tok)) ? opts.dir : opts.repo || opts.dir
-    dirPathSnippet = centerHitSnippet(sourcePath, opts.query, dirOnlyTokens.join(' '))
+    dirShowProj = repoHasHit || wtHasHit
+    if (dirShowProj) {
+      const cleanSrc = sourcePath.replace(/\/+$/, '')
+      const slashIdx = cleanSrc.lastIndexOf('/')
+      const parentPath = slashIdx > 0 ? cleanSrc.slice(0, slashIdx) : ''
+      const parentWithSlash = parentPath ? `${parentPath}/` : ''
+      let dirBase = sourcePath
+      if (parentPath && dirOnlyTokens.every((tok) => parentPath.toLowerCase().includes(tok))) {
+        dirBase = parentPath
+      } else if (parentWithSlash && dirOnlyTokens.every((tok) => parentWithSlash.toLowerCase().includes(tok))) {
+        dirBase = parentWithSlash
+      }
+      dirPathSnippet = centerHitSnippet(dirBase, opts.query, dirOnlyTokens.join(' '), 6)
+      if (repoHasHit && !wtHasHit) {
+        repoText = centerHitSnippet(projParts.repoName, opts.query, undefined, 6)
+        worktreeText = ''
+      } else if (!repoHasHit && wtHasHit) {
+        repoText = ''
+        worktreeText = centerHitSnippet(projParts.worktreeName, opts.query, undefined, 6)
+      } else {
+        repoText = centerHitSnippet(projParts.repoName, opts.query, undefined, 6)
+        worktreeText = projParts.worktreeName ? centerHitSnippet(projParts.worktreeName, opts.query, undefined, 6) : ''
+      }
+    } else {
+      dirPathSnippet = centerHitSnippet(sourcePath, opts.query, dirOnlyTokens.join(' '))
+    }
   }
 
   const titleLower = (opts.title || '').toLowerCase()
@@ -1811,9 +1850,11 @@ export function resolveHistorySearchRow(opts: {
   const matchedIdText = idOnlyTokens.length > 0 ? centerHitSnippet(opts.id, opts.query, idOnlyTokens.join(' ')) : ''
 
   return {
+    titleText,
     secondLineText,
     secondLineIsFirst,
     dirPathSnippet,
+    dirShowProj,
     repoText,
     worktreeText,
     matchedIdText,
@@ -1853,5 +1894,44 @@ export function decideHistoryEnterAction(opts: {
   if (!opts.hasSelected) return 'none'
   if (opts.narrowListMode) return 'open_preview'
   return 'submit'
+}
+
+// Elements that handle Enter natively (links, buttons, disclosure summaries,
+// form controls, editable regions, and ARIA interactive widgets). Form-level
+// Enter shortcuts must not hijack focus on these elements.
+export const INTERACTIVE_ENTER_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button',
+  'summary',
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitemradio"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="radio"]',
+  '[role="combobox"]',
+  '[role="option"]',
+].join(', ')
+
+export function isInteractiveEnterTarget(
+  target: { parentElement?: Element | null; closest?: (sel: string) => Element | null } | null | undefined,
+): boolean {
+  if (!target) return false
+  const el =
+    typeof target.closest === 'function'
+      ? target
+      : target.parentElement && typeof target.parentElement.closest === 'function'
+        ? target.parentElement
+        : null
+  if (!el || typeof el.closest !== 'function') return false
+  return Boolean(el.closest(INTERACTIVE_ENTER_SELECTOR))
 }
 

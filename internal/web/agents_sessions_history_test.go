@@ -865,3 +865,262 @@ func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestAgentPreviewTruncatedFlag(t *testing.T) {
+	// 1. Go-side parseAgentPreviewResult sets Truncated only when clipping actually occurred,
+	//    never merely because a short message ends with an ellipsis.
+	raw := []byte(fmt.Sprintf(
+		`{"found":true,"id":"11111111-1111-1111-1111-111111111111","kind":"claude","dir":"/tmp","dir_exists":true,"tail":[{"role":"assistant","text":"short ending with ellipsis…"},{"role":"assistant","text":%s}]}`,
+		jsonQuote(strings.Repeat("x", 850)),
+	))
+	parsed, code, err := parseAgentPreviewResult(raw)
+	if err != nil || code != "" {
+		t.Fatalf("parseAgentPreviewResult failed: code=%q err=%v", code, err)
+	}
+	if len(parsed.Tail) != 2 {
+		t.Fatalf("tail len = %d, want 2", len(parsed.Tail))
+	}
+	if parsed.Tail[0].Truncated {
+		t.Fatalf("short message ending with ellipsis must NOT be marked truncated")
+	}
+	if !parsed.Tail[1].Truncated {
+		t.Fatalf("850-rune message clipped by Go must be marked truncated")
+	}
+
+	// 2. End-to-end Python preview script sets truncated=true on >800-rune messages and omits it otherwise.
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	clDir := filepath.Join(home, ".claude", "projects", "-work")
+	if err := os.MkdirAll(clDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sid := "22222222-2222-2222-2222-222222222222"
+	longReply := "First block:\n```bash\necho ok\n```\n\nSecond block:\n```bash\n" + strings.Repeat("echo line\n", 100) + "```"
+	lines := []string{
+		fmt.Sprintf(`{"type":"user","cwd":%s,"message":{"role":"user","content":"Question one"}}`, jsonQuote(projDir)),
+		`{"type":"assistant","message":{"role":"assistant","content":"Short reply ending with ellipsis…"}}`,
+		fmt.Sprintf(`{"type":"user","cwd":%s,"message":{"role":"user","content":"Question two"}}`, jsonQuote(projDir)),
+		fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","content":%s}}`, jsonQuote(longReply)),
+	}
+	if err := os.WriteFile(filepath.Join(clDir, sid+".jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pv := runPyPreview(t, home, agentSessionsPreviewParams{Kind: "claude", ID: sid, Dir: projDir})
+	if !pv.Found || len(pv.Tail) < 4 {
+		t.Fatalf("unexpected preview: found=%v tail=%d", pv.Found, len(pv.Tail))
+	}
+	if pv.Tail[1].Truncated {
+		t.Fatalf("short assistant message ending with ellipsis must NOT be truncated: %+v", pv.Tail[1])
+	}
+	if !pv.Tail[3].Truncated {
+		t.Fatalf("long assistant message (>800 runes) must have truncated=true: %+v", pv.Tail[3])
+	}
+	if strings.HasSuffix(pv.Tail[3].Text, "……") {
+		t.Fatalf("truncated message must not get double ellipsis: %q", pv.Tail[3].Text)
+	}
+}
+
+func TestAgentListSnippetPast200Chars(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pad := strings.Repeat("background context padding text ", 10) // > 300 chars
+	nowSec := time.Now().Unix()
+	nowMS := nowSec * 1000
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Codex SQLite: one thread hits in first_user_message past 200 chars, one hits in preview past 200 chars,
+	//    and one hits within first 200 chars (should NOT emit snippet).
+	cxDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(cxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cxDB, err := sql.Open("sqlite", filepath.Join(cxDir, "state_5.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cxDB.Exec(`CREATE TABLE threads (
+		id TEXT PRIMARY KEY,
+		cwd TEXT,
+		name TEXT,
+		title TEXT,
+		first_user_message TEXT,
+		preview TEXT,
+		source TEXT,
+		updated_at INTEGER,
+		archived INTEGER DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cxFirstID := "11111111-1111-1111-1111-111111111101"
+	cxLastID := "11111111-1111-1111-1111-111111111102"
+	cxShortID := "11111111-1111-1111-1111-111111111103"
+	_, err = cxDB.Exec(
+		`INSERT INTO threads(id, cwd, name, title, first_user_message, preview, source, updated_at, archived) VALUES
+		(?, ?, 'Codex First Long', '', ?, 'short preview', 'cli', ?, 0),
+		(?, ?, 'Codex Last Long', '', 'short opening', ?, 'cli', ?, 0),
+		(?, ?, 'Codex Short Hit', '', 'early cxneedle_short in first 200', 'short preview', 'cli', ?, 0)`,
+		cxFirstID, projDir, pad+"cxneedle_first_tail after 300 chars", nowSec,
+		cxLastID, projDir, pad+"cxneedle_last_tail after 300 chars", nowSec-1,
+		cxShortID, projDir, nowSec-2,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cxDB.Close()
+
+	// 2. Antigravity SQLite: preview has keyword past 200 chars.
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyDB, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = agyDB.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		preview TEXT,
+		last_modified_time TEXT,
+		workspace_uris TEXT,
+		parent_conversation_id TEXT DEFAULT '',
+		nesting_depth INTEGER DEFAULT 0,
+		killed INTEGER DEFAULT 0,
+		app_data_dir TEXT DEFAULT 'antigravity-cli'
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyID := "22222222-2222-2222-2222-222222222201"
+	_, err = agyDB.Exec(
+		`INSERT INTO conversation_summaries(conversation_id, title, preview, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?)`,
+		agyID, "Agy Long Preview", pad+"agyneedle_tail after 300 chars", nowISO, fmt.Sprintf(`[%s]`, jsonQuote(projDir)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyDB.Close()
+
+	// 3. Devin SQLite: prompt_history last prompt has keyword past 200 chars.
+	dvDir := filepath.Join(home, ".local", "share", "devin", "cli")
+	if err := os.MkdirAll(dvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dvDB, err := sql.Open("sqlite", filepath.Join(dvDir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dvDB.Exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, title TEXT, last_activity_at INTEGER, hidden INTEGER DEFAULT 0);
+		CREATE TABLE prompt_history (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, content TEXT, is_shell INTEGER DEFAULT 0);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dvID := "devin-long-001"
+	_, err = dvDB.Exec(`INSERT INTO sessions(id, working_directory, title, last_activity_at) VALUES (?, ?, ?, ?)`, dvID, projDir, "Devin Long Prompt", nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dvDB.Exec(`INSERT INTO prompt_history(session_id, content, is_shell) VALUES (?, ?, 0), (?, ?, 0)`,
+		dvID, "first short prompt",
+		dvID, pad+"dvneedle_last_tail after 300 chars",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dvDB.Close()
+
+	// 4. OpenCode SQLite: user message has keyword past 200 chars.
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ocDB, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ocDB.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);
+		CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ocID := "ses_longmsg0001"
+	_, err = ocDB.Exec(`INSERT INTO session_v2(id, directory, title, time_updated) VALUES (?, ?, ?, ?)`, ocID, projDir, "OpenCode Long Msg", nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ocData, _ := json.Marshal(map[string]string{"text": pad + "ocneedle_tail after 300 chars"})
+	_, err = ocDB.Exec(`INSERT INTO session_message(id, session_id, type, seq, time_created, data) VALUES ('m1', ?, 'user', 1, ?, ?)`, ocID, nowMS, string(ocData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ocDB.Close()
+
+	// 5. Claude JSONL: opening user message has keyword past 200 chars.
+	clDir := filepath.Join(home, ".claude", "projects", "-repo")
+	if err := os.MkdirAll(clDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	clID := "33333333-3333-3333-3333-333333333301"
+	clLine := fmt.Sprintf(`{"type":"user","cwd":%s,"message":{"role":"user","content":%s}}`, jsonQuote(projDir), jsonQuote(pad+"clneedle_tail after 300 chars"))
+	if err := os.WriteFile(filepath.Join(clDir, clID+".jsonl"), []byte(clLine+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	checkHit := func(kind, q, wantID string) agentOldSession {
+		t.Helper()
+		out := runPyList(t, home, agentSessionsListParams{Query: q, Kinds: []string{kind}, Limit: 20, UseCache: false}, nil)
+		sessions, code, _, perr := parseAgentSessionsResult(out)
+		if perr != nil || code != "" {
+			t.Fatalf("%s query %q failed: code=%q err=%v", kind, q, code, perr)
+		}
+		if len(sessions) != 1 || sessions[0].ID != wantID {
+			t.Fatalf("%s query %q sessions = %+v, want id %s", kind, q, sessions, wantID)
+		}
+		return sessions[0]
+	}
+
+	s1 := checkHit("codex", "cxneedle_first_tail", cxFirstID)
+	if !strings.Contains(s1.Snippet, "cxneedle_first_tail") {
+		t.Fatalf("codex first >200 hit missing snippet: %+v", s1)
+	}
+	if len([]rune(s1.Snippet)) > 200 {
+		t.Fatalf("codex first snippet > 200 runes: %d", len([]rune(s1.Snippet)))
+	}
+
+	s2 := checkHit("codex", "cxneedle_last_tail", cxLastID)
+	if !strings.Contains(s2.Snippet, "cxneedle_last_tail") {
+		t.Fatalf("codex last >200 hit missing snippet: %+v", s2)
+	}
+
+	s3 := checkHit("codex", "cxneedle_short", cxShortID)
+	if s3.Snippet != "" {
+		t.Fatalf("codex hit already visible in first 200 chars should not emit snippet: %+v", s3)
+	}
+
+	s4 := checkHit("agy", "agyneedle_tail", agyID)
+	if !strings.Contains(s4.Snippet, "agyneedle_tail") {
+		t.Fatalf("agy >200 hit missing snippet: %+v", s4)
+	}
+
+	s5 := checkHit("devin", "dvneedle_last_tail", dvID)
+	if !strings.Contains(s5.Snippet, "dvneedle_last_tail") {
+		t.Fatalf("devin >200 hit missing snippet: %+v", s5)
+	}
+
+	s6 := checkHit("opencode", "ocneedle_tail", ocID)
+	if !strings.Contains(s6.Snippet, "ocneedle_tail") {
+		t.Fatalf("opencode >200 hit missing snippet: %+v", s6)
+	}
+
+	s7 := checkHit("claude", "clneedle_tail", clID)
+	if !strings.Contains(s7.Snippet, "clneedle_tail") {
+		t.Fatalf("claude >200 hit missing snippet: %+v", s7)
+	}
+}

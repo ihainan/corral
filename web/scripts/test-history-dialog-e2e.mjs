@@ -617,6 +617,20 @@ function createMockServer() {
                   '参考 [设计文档](https://docs.example/history) 与 ![预览截图](https://img.example/remote-should-not-load.png) [坏链接](javascript:alert(1))',
                 ].join('\n'),
               },
+              {
+                role: 'assistant',
+                truncated: true,
+                text: [
+                  '截断消息中的代码块检查：',
+                  '',
+                  '```bash',
+                  'echo complete_cmd',
+                  '```',
+                  '',
+                  '```bash',
+                  'echo truncated_tail_without_closing_fence…',
+                ].join('\n'),
+              },
               { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
             ],
             hit_context: hitLoc
@@ -1183,6 +1197,41 @@ try {
   await setInputValue('.hist-search input', 'corral-wt')
   await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'corral-wt'`, 'dir parent hit highlighted in dir row')
 
+  // Round 3 Item 1: Enter on a link inside preview must NOT launch a session
+  await setState({ clearRequests: true })
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a a[href="https://docs.example/history"]'))`, 'preview link rendered')
+  await evalJson(`(() => {
+    const a = document.querySelector('.hist-pv-a a[href="https://docs.example/history"]');
+    a.addEventListener('click', (ev) => ev.preventDefault(), { once: true });
+    a.focus();
+  })()`)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Enter on preview link must keep dialog open (Item 1)')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter on preview link must NEVER launch session (Item 1)')
+
+  // Round 3 Item 3: Truncated assistant message hides copy button on unclosed trailing code fence
+  const truncCopyInfo = await evalJson(`(() => {
+    const boxes = [...document.querySelectorAll('.hist-pv-a')].filter((el) => el.textContent.includes('truncated_tail_without_closing_fence'));
+    if (boxes.length !== 1) return { ok: false, count: boxes.length };
+    const codeBlocks = [...boxes[0].querySelectorAll('.md-code')];
+    return {
+      ok: true,
+      blocks: codeBlocks.length,
+      firstHasCopy: Boolean(codeBlocks[0]?.querySelector('.md-code-copy')),
+      secondHasCopy: Boolean(codeBlocks[1]?.querySelector('.md-code-copy')),
+    };
+  })()`)
+  assert.equal(truncCopyInfo.ok, true, `truncated message box missing: ${JSON.stringify(truncCopyInfo)}`)
+  assert.equal(truncCopyInfo.blocks, 2)
+  assert.equal(truncCopyInfo.firstHasCopy, true, 'earlier closed code block must keep copy button (Item 3)')
+  assert.equal(truncCopyInfo.secondHasCopy, false, 'unclosed trailing code block in truncated message must hide copy button (Item 3)')
+
+  // Round 3 Item 7: Match in Markdown link URL target shows and highlights .md-link-hit in preview
+  await setInputValue('.hist-search input', 'history')
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a .md-link-hit .hist-mark'))`, 'Item 7: matched link target highlighted in preview')
+  const linkHitText = await evalJson(`document.querySelector('.hist-pv-a .md-link-hit .hist-mark')?.textContent || ''`)
+  assert.equal(linkHitText.toLowerCase(), 'history', `expected history highlight in .md-link-hit, got ${linkHitText}`)
+
   // Conversation ID hit -> dir row highlights matched ID
   await setInputValue('.hist-search input', 'live-001')
   await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'live-001'`, 'conversation ID hit highlighted in dir row')
@@ -1564,6 +1613,43 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, '390 body hits rendered')
   await checkMarkVisible('390px')
+  // Round 3 Item 5 at 390px: long title hit centered and visible, full title in tooltip & sr-only
+  const title390 = await evalJson(`(() => {
+    const tt = [...document.querySelectorAll('.hist-row .hist-row-tt')].find((el) => el.querySelector('.hist-mark'));
+    if (!tt) return { ok: false, reason: 'no highlighted title' };
+    const tr = tt.getBoundingClientRect();
+    const mr = tt.querySelector('.hist-mark').getBoundingClientRect();
+    const fullTitle = tt.getAttribute('title') || '';
+    const srText = tt.querySelector('.sr-only')?.textContent || '';
+    return {
+      ok: mr.width > 0 && mr.left >= tr.left - 1 && mr.right <= tr.right + 1,
+      fullTitle,
+      srText,
+      mr: [Math.round(mr.left), Math.round(mr.right)],
+      tr: [Math.round(tr.left), Math.round(tr.right)],
+    };
+  })()`)
+  assert.equal(title390.ok, true, `390px long title hit must be visible (Item 5): ${JSON.stringify(title390)}`)
+  assert.ok(title390.fullTitle.includes('PRAGMA'), `390px title tooltip must contain full title: ${JSON.stringify(title390)}`)
+  assert.equal(title390.srText, title390.fullTitle, `390px cropped title must preserve full title in sr-only: ${JSON.stringify(title390)}`)
+
+  // Round 3 Item 6 at 390px: simultaneous parent-dir + repo hit keeps BOTH marks visible inside .hist-row-t3
+  await setInputValue('.hist-search input', 'corral-wt monorepo')
+  await waitFor(`document.querySelectorAll('.hist-row .hist-row-t3 .hist-mark').length >= 2`, '390 dual dir+repo marks rendered')
+  const dualDir390 = await evalJson(`(() => {
+    const t3 = document.querySelector('.hist-row .hist-row-t3');
+    if (!t3) return { ok: false, reason: 'missing t3' };
+    const pr = t3.getBoundingClientRect();
+    const marks = [...t3.querySelectorAll('.hist-mark')];
+    const texts = marks.map((m) => m.textContent);
+    const clipped = marks.filter((m) => {
+      const r = m.getBoundingClientRect();
+      return r.width <= 0 || r.left < pr.left - 1 || r.right > pr.right + 1;
+    }).map((m) => m.textContent);
+    return { ok: marks.length >= 2 && clipped.length === 0, texts, clipped };
+  })()`)
+  assert.equal(dualDir390.ok, true, `390px dual parent+repo dir hit must keep both marks visible (Item 6): ${JSON.stringify(dualDir390)}`)
+
   await shot('390-zh-light-search')
   await setInputValue('.hist-search input', '')
   await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, '390 list restored')
