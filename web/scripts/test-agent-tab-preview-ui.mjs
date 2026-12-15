@@ -676,6 +676,10 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     },
     setGaveUp: () => {},
     setScreen: () => {},
+    entriesRef: { current: [] },
+    sessions: [],
+    sessionStablePickFields: () => ({}),
+    runInternalNav: (fn) => fn(),
     navigate: (url) => {
       navTo = url
     },

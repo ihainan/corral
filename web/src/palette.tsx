@@ -31,6 +31,7 @@ import { navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { buildAgentAddress } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
@@ -296,7 +297,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
               statusTone: st.tone,
               go: go(() => {
                 noteRecentAgent(r.key)
-                navigate('/agents?' + new URLSearchParams({ s: r.s.id, pane: r.a.pane_id }))
+                navigate(buildAgentAddress({ s: r.s.id, pane: r.a.pane_id, session: r.s }))
               }),
             }
           })
@@ -339,12 +340,11 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
       const curLink = (() => {
         if (currentRow) {
-          return location.origin + '/agents?' + new URLSearchParams({ s: currentRow.s.id, pane: currentRow.a.pane_id })
+          return location.origin + buildAgentAddress({ s: currentRow.s.id, pane: currentRow.a.pane_id, session: currentRow.s })
         }
         if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
-          const p = new URLSearchParams({ s: activeTab.s })
-          if (activeTab.pane) p.set('pane', activeTab.pane)
-          return location.origin + '/agents?' + p
+          const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
+          return location.origin + buildAgentAddress({ s: activeTab.s, pane: activeTab.pane, session: tabSess })
         }
         if (path.startsWith('/t/')) return location.origin + location.pathname + location.search
         return ''

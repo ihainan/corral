@@ -653,6 +653,12 @@ type waitAlert struct {
 	user               int64
 	session            string
 	pane               string
+	hostID             int64
+	mux                string
+	muxSession         string
+	tmuxSock           string
+	tmuxPID            string
+	tmuxSID            string
 	agent              string
 	digest             string            // of the screen the alert was made from
 	keys               map[string]bool   // the choices its buttons press
@@ -1187,7 +1193,7 @@ func (s *Server) onInstanceMarkedSeen(sess *term.Session, pane, agentInstanceID 
 	if al == nil || (s.notifier == nil && getSendAlertHook() == nil) {
 		return
 	}
-	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+	s.sendHandledReplacement(al, agentAddressForSession(sess, pane))
 }
 
 func (s *Server) currentPaneInstanceID(sess *term.Session, pane string) string {
@@ -1849,7 +1855,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
 				note := notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					URL: agentAddress(sess.ID, tr.Pane.ID), Tag: tag, Replace: true, Quiet: true, Kind: "handled",
+					URL: agentAddressForSession(sess, tr.Pane.ID), Tag: tag, Replace: true, Quiet: true, Kind: "handled",
 				}
 				s.replaceAlert(al.user, al, note, false)
 			}
@@ -1949,7 +1955,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		x, ok := rs.current(tr.Pane.ID)
 		return !ok || x.n != round
 	}
-	addr := agentAddress(sess.ID, tr.Pane.ID)
+	addr := agentAddressForSession(sess, tr.Pane.ID)
 	// Waiting no more: the alert on the devices is replaced, also while the
 	// session is looked at (that is often where it was answered).
 	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
@@ -2136,11 +2142,19 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				if !sent && upgraded {
 					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 				} else if sent && upgraded && doneCountN > 0 {
+					muxKind, muxName := sess.MuxSnapshot()
+					tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
 					s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
 						tag:             tag,
 						user:            sess.OwnerID,
 						session:         sess.ID,
 						pane:            tr.Pane.ID,
+						hostID:          sess.HostID,
+						mux:             muxKind,
+						muxSession:      muxName,
+						tmuxSock:        tmuxSock,
+						tmuxPID:         tmuxPID,
+						tmuxSID:         tmuxSID,
 						subagent:        note.Subagent,
 						agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
 						taskEn:          who.taskEn,
@@ -2396,11 +2410,19 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true); out == notify.SendDropped {
 				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 			} else if doneCountN > 0 {
+				muxKind, muxName := sess.MuxSnapshot()
+				tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
 				s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
 					tag:             tag,
 					user:            sess.OwnerID,
 					session:         sess.ID,
 					pane:            tr.Pane.ID,
+					hostID:          sess.HostID,
+					mux:             muxKind,
+					muxSession:      muxName,
+					tmuxSock:        tmuxSock,
+					tmuxPID:         tmuxPID,
+					tmuxSID:         tmuxSID,
 					subagent:        isSub,
 					agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
 					taskEn:          who.taskEn,
@@ -2816,10 +2838,77 @@ func (s *Server) endSessionAlerts(sess *term.Session) {
 	}
 }
 
-// agentAddress: where an alert about a herdr agent opens (the agents page,
-// at it).
+// tmuxAlertIdentity returns the tmux server/session identity fields used to
+// disambiguate same-name tmux sessions on different sockets/servers in deep links.
+func tmuxAlertIdentity(sess *term.Session) (sock, pid, sid string) {
+	if sess == nil || sess.CurrentPersistence() != store.PersistTmux {
+		return "", "", ""
+	}
+	pid, sockPath := sess.CurrentTmuxServerIdentity()
+	sock = sockPath
+	if sock == "" {
+		sock = sess.CurrentTmuxSocket()
+	}
+	sid = sess.CurrentTmuxSessionID()
+	return sock, pid, sid
+}
+
+// agentAddress: where an alert about an agent opens (the agents page,
+// at it). Prefer agentAddressForSession when a live session is available so
+// the link also carries stable session identity (host, mux, mux_session, and
+// for tmux: tmux_sock, tmux_pid, tmux_sid).
 func agentAddress(session, pane string) string {
-	return "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
+	return agentAddressWithIdentity(session, pane, 0, "", "", "", "", "")
+}
+
+func agentAddressForSession(sess *term.Session, pane string) string {
+	if sess == nil {
+		return "/agents"
+	}
+	mux, muxSession := sess.MuxSnapshot()
+	tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
+	return agentAddressWithIdentity(sess.ID, pane, sess.HostID, mux, muxSession, tmuxSock, tmuxPID, tmuxSID)
+}
+
+func agentAddressForAlert(al *waitAlert) string {
+	if al == nil || al.session == "" {
+		return "/agents"
+	}
+	return agentAddressWithIdentity(al.session, al.pane, al.hostID, al.mux, al.muxSession, al.tmuxSock, al.tmuxPID, al.tmuxSID)
+}
+
+func agentAddressWithIdentity(session, pane string, hostID int64, mux, muxSession, tmuxSock, tmuxPID, tmuxSID string) string {
+	out := "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
+	if hostID > 0 && (mux == store.PersistHerdr || mux == store.PersistTmux) {
+		var name string
+		if mux == store.PersistHerdr {
+			name = strings.TrimSpace(muxSession)
+			if name == "" {
+				name = "default"
+			}
+		} else {
+			// Tmux session names may validly contain leading/trailing or only spaces: never trim.
+			name = muxSession
+		}
+		if mux == store.PersistHerdr || name != "" {
+			out += "&host=" + strconv.FormatInt(hostID, 10) + "&mux=" + url.QueryEscape(mux)
+			if name != "" {
+				out += "&mux_session=" + url.QueryEscape(name)
+			}
+			if mux == store.PersistTmux {
+				if tmuxSock != "" {
+					out += "&tmux_sock=" + url.QueryEscape(tmuxSock)
+				}
+				if tmuxPID != "" {
+					out += "&tmux_pid=" + url.QueryEscape(tmuxPID)
+				}
+				if tmuxSID != "" {
+					out += "&tmux_sid=" + url.QueryEscape(tmuxSID)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // alertWaiting sends an actionable wait notification after reading the pane's
@@ -3006,12 +3095,20 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			stateSeq = hp.StateSeq
 		}
 	}
+	muxKind, muxName := sess.MuxSnapshot()
+	tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
 	al := &waitAlert{
 		tag:        tag,
 		wait:       wait,
 		user:       sess.OwnerID,
 		session:    sess.ID,
 		pane:       tr.Pane.ID,
+		hostID:     sess.HostID,
+		mux:        muxKind,
+		muxSession: muxName,
+		tmuxSock:   tmuxSock,
+		tmuxPID:    tmuxPID,
+		tmuxSID:    tmuxSID,
 		agent:      tr.Pane.Agent,
 		taskEn:     who.taskEn,
 		taskZh:     who.taskZh,
@@ -3103,7 +3200,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		DetailZh:    inPageDetailLine(rawZh),
 		SummaryKind: notify.SummaryNeeds,
 		Subagent:    isSub,
-		URL:         agentAddress(sess.ID, tr.Pane.ID),
+		URL:         agentAddressForSession(sess, tr.Pane.ID),
 		Tag:         tag,
 		Distinct:    true, // (another wait than the last alert of this pane)
 		Quiet:       false,

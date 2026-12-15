@@ -403,3 +403,61 @@ func TestStartNewRecorderConcurrentInfo(t *testing.T) {
 		t.Fatal("expected Recording=true")
 	}
 }
+
+func TestStartPreservesRequestedSessionIDAndRejectsConflict(t *testing.T) {
+	m, _, dial := startEnv(t)
+	wantID := newID()
+
+	res1, err := m.Reserve(1)
+	if err != nil {
+		t.Fatalf("Reserve 1: %v", err)
+	}
+	s1, err := m.Start(context.Background(), res1, 1, 9, "h", dial(), StartOptions{
+		SessionID:   wantID,
+		Persistence: "none",
+	})
+	if err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	defer s1.Close("test")
+	if s1.ID != wantID {
+		t.Fatalf("Start 1 ID = %q, want %q", s1.ID, wantID)
+	}
+
+	// Conflicting SessionID must NOT reuse or overwrite the existing session.
+	res2, err := m.Reserve(1)
+	if err != nil {
+		t.Fatalf("Reserve 2: %v", err)
+	}
+	s2, err := m.Start(context.Background(), res2, 1, 9, "h", dial(), StartOptions{
+		SessionID:   wantID,
+		Persistence: "none",
+	})
+	if err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	defer s2.Close("test")
+	if s2.ID == wantID || !isValidSessionID(s2.ID) {
+		t.Fatalf("Start 2 conflict ID = %q, want fresh 32-hex ID != %q", s2.ID, wantID)
+	}
+	if got, err := m.Get(1, wantID); err != nil || got != s1 {
+		t.Fatalf("existing session %q disturbed: got=%v err=%v", wantID, got, err)
+	}
+
+	// Malformed/non-random SessionID must be rejected in favor of a fresh random ID.
+	res3, err := m.Reserve(1)
+	if err != nil {
+		t.Fatalf("Reserve 3: %v", err)
+	}
+	s3, err := m.Start(context.Background(), res3, 1, 9, "h", dial(), StartOptions{
+		SessionID:   "predictable-id",
+		Persistence: "none",
+	})
+	if err != nil {
+		t.Fatalf("Start 3: %v", err)
+	}
+	defer s3.Close("test")
+	if s3.ID == "predictable-id" || !isValidSessionID(s3.ID) {
+		t.Fatalf("Start 3 invalid ID = %q, want fresh 32-hex ID", s3.ID)
+	}
+}

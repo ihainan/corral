@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:afcee5756d48 -->
+<!-- i18n-source: CHANGELOG.md sha256:26df269c739e -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -72,6 +72,11 @@
 
 ### 修复
 
+- 修复网关重启或部署后点击通知（或打开智能体深链接）「无反应」并静默落回上次打开智能体的问题：
+  - **重启恢复与浏览器抢先重连均保留原会话编号且录屏不冲突**：`term.Manager.Start` 现支持在启动恢复（同时检查 `Running` 与 `Reconnecting` 活跃会话以避免与 SSH 重连并发产生重复终端）及浏览器抢先重连（`openTmux` 含仅传 `session_id` 请求及 `openHerdr`，均同时校验 `restoreFresh` 与 `DetachTimeout`）阶段沿用 `store.OpenTab` 中已持久化的 32 位十六进制随机 `SessionID`，使恢复后的 `herdr` 与 `tmux` 会话编号保持不变（通知链接、`/t/<id>` 终端链接、通知撤回/替换 tag 以及持久化审批回执均可跨重启继续有效）。通过 `0055_open_tabs_identity.sql` 在 `open_tabs` 原子持久化远端实例身份（`remote_id` 与 `remote_server`，对未记录身份的升级前旧记录安全失败），当远端同名会话被销毁重建（`tmux` 的 `#{session_id}` 变化或服务 PID 重启，或 `herdr` 目录/套接字变化）或发生编号冲突时分配新的随机编号；同时每段会话录屏改用独立随机 ID 并单独记录所属 `session_id`（`0056_recordings_session_id.sql`），避免复用原会话编号后触发录屏主键或 `.cast.gz` 文件冲突而丢失后续录屏。注意：`0055_open_tabs_identity.sql` 与 `0056_recordings_session_id.sql` 迁移会在启动时新增列，升级后若需回滚到更早版本，须先恢复升级前的数据库备份。
+  - **终端原地重连、缓冲区代号与标签实例同步**：已打开的终端视图（`Terminal.tsx` + `TermConnection.reopen()`）在正常重启后会话编号不变时现支持自动与手动原地重连（前台与后台标签均生效，并恢复光标闪烁、非活动光标样式及桌面端焦点）；每个 `term.Session` 每次启动生成独立缓冲区代号（`epoch`），异常重启后强制完整重放并丢弃旧代次排队输入，避免旧字节偏移续播或把旧输入发送到新画面；`GET /api/sessions` 返回 `X-Corral-Instance` 响应头，使 `TerminalTabs` 在部署后即使所有会话编号未变也能立即刷新 `kept.instance`，防止部署后首次手动关闭的终端被误当成重启丢失而自动重开。
+  - **所有智能体深链接附带完整无歧义稳定身份**：智能体通知链接（`agentAddressForSession` / `agentAddressForAlert`）、审批回执撤回链接、Peer 消息跳转链接（`tmux` Peer 现携带准确发送者窗格 ID，且 `Conversation.tsx` → `AgentsChat.tsx` 普通点击与中键点击均透传完整 `href`）、标签页/命令面板复制链接、状态栏跳转与终端「打开对话」链接统一附带 `&host=<id>&mux=<herdr|tmux>&mux_session=<name>`（对合法的 `tmux` 会话名保留原始前后/纯空白及最多 256 字节）以及 `tmux` 服务身份（`tmux_sock`、`tmux_pid`、`tmux_sid`）；空 `tmux` 会话键（`tmuxKey`）亦按 `tmux` 服务身份区分，且连续地址导航比对涵盖全部 `tmux` 身份字段。回退找回与通知去重均要求唯一匹配（存在同名歧义时安全失败至 `session_gone`，绝不按列表顺序猜测），并在 `tmux` 窗格移至同一服务的其他会话时仅在当前登录用户自己的会话内精确找回（优先匹配移动后的活跃窗格而非原会话上的历史退出记录）。
+  - **目标不存在时明确提示并防跨窗口覆盖**：当显式携带 `/agents?s=…` 的深链接（无论是直接打开 URL 还是经由 Service Worker `notificationclick` → `open` 消息触发）确实找不到对应会话时，页面现明确展示「这个智能体所在的会话已不存在。」及**返回列表**按钮（同时取消无关标签页的选中高亮，且在显式深链接生效期间不被其他浏览器窗口的 `storage` 标签同步覆盖），不再静默打开别的智能体；未携带 `s` 正常进入 `/agents` 时仍保持恢复上次打开或手机端列表的既有行为。
 - 被升级为 CLI 子智能体（Antigravity、Codex、Claude Code、Devin、OpenCode）的后台命令不再在对话顶栏后台胶囊与输入框上方运行条之间重复显示，也不再在顶栏状态后缀、侧边栏行计数与子项、会话卡片、手机后台面板、详情面板步进器及命令面板中被重复计数：`resolveHeaderBgBadge`、`countUncoveredLiveBgItems`、`isBgBadgeCoveredByRunningStrip`、`reconcileBgSummaryWithRunning`、`summarizeBgTasks`、`splitRowTasks`、`countBgWork` 与 `buildWorkItems` 现统一按同一套已升级任务标识规则比对（原命令 task ID 与升级后的子智能体 ID 任一匹配均视为同一项）。对话顶栏胶囊现仅反映运行条尚未覆盖的后台项：运行中数字仅计未被运行条覆盖的部分（运行条隐藏时全部计入，且不将已结束项计入运行中数字）；当运行中项已全部由运行条覆盖且仅剩已结束待查看项时，胶囊切换为无运行圆点的中性样式「已结束 N」（点击仍打开现有后台列表）；两者均无时不显示胶囊。
 - 下拉菜单、右键菜单与对话图片悬停预览（`ListboxSelect`、`Menu`/`MenuLayer` 弹出层及对话 `PicChip` 悬停卡片）不再被无关元素的滚动事件立即关闭——例如在「新智能体」对话框中聚焦含长路径的目录输入框后点击「在哪个会话里」下拉框时输入框失焦复位 `scrollLeft`，或后台侧栏列表与对话区自动滚动：捕获阶段滚动关闭现仅在文档滚动元素或触发器的严格祖先发生滚动时触发，弹出层自身内部滚动及与触发器无祖先关系的滚动容器不再误关菜单。
 - 运行状态条的计时前不再多出一个孤立的「·」。

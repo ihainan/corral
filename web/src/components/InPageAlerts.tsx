@@ -4,6 +4,7 @@ import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
 import { resolveAlertAgentTitle } from '../terminal/agents'
+import { parseStableSessionIdentity, sameStableSessionIdentity } from '../terminal/sessionName'
 import { onPushAlertDismiss, onPushInPageAlert } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
@@ -69,7 +70,15 @@ export function isSameAlertTarget(currentHref: string, targetUrl: string): boole
       const ts = tgt.searchParams.get('s')
       const tp = tgt.searchParams.get('pane')
       if (!ts) return false
-      return cur.searchParams.get('s') === ts && (tp ? cur.searchParams.get('pane') === tp : true)
+      const paneMatches = tp ? cur.searchParams.get('pane') === tp : true
+      if (cur.searchParams.get('s') === ts && paneMatches) return true
+      const curStable = parseStableSessionIdentity(cur.searchParams)
+      const tgtStable = parseStableSessionIdentity(tgt.searchParams)
+      // For tmux, never deduplicate across different Corral session IDs unless
+      // both URLs carry matching tmux server identity (tmux_sock / tmux_pid).
+      if (tgtStable?.mux === 'tmux' && !(tgtStable.tmuxSock || tgtStable.tmuxPid)) return false
+      if (sameStableSessionIdentity(curStable, tgtStable) && paneMatches) return true
+      return false
     }
     return /^\/t\/[0-9a-f]+$/.test(tgt.pathname)
   } catch {

@@ -790,16 +790,42 @@ async function main() {
     /const picked = pick\s*\?\s*\(exitedAgentsOn && pick\.key \? entries\.find\(\(e\) => e\.key === pick\.key\) : undefined\)/,
     'AgentsChat must gate pick.key-first resolution behind exitedAgentsOn (#23, N2)',
   )
-  assert.match(
-    agentsChatSrc,
-    /if \(inst\) q\.set\('inst', inst\)/,
-    'AgentsChat chatAddress must include inst query param for exited rows (#23)',
-  )
-  assert.match(
-    agentsChatSrc,
-    /exited:\[0-9\]\+:/,
-    'AgentsChat readPick must accept standalone exited session IDs across refresh (#23)',
-  )
+  const i18nStubUrl = 'data:text/javascript;base64,' + Buffer.from('export const t = (k) => k\n').toString('base64')
+  const sessionNameMod = await import(transpile('../src/terminal/sessionName.ts', { '../i18n': i18nStubUrl }))
+  const agentsChatAst = ts.createSourceFile('AgentsChat.tsx', agentsChatSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+  const topDecl = (name) => {
+    for (const st of agentsChatAst.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name?.text === name) return st.getText(agentsChatAst)
+      if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.name.text === name) return `const ${name} = ${d.initializer.getText(agentsChatAst)}`
+        }
+      }
+    }
+    throw new Error(`missing top-level declaration ${name} in AgentsChat.tsx`)
+  }
+  const urlHelpersJs = ts.transpileModule(
+    [topDecl('instFromKey'), topDecl('entryInst'), topDecl('chatAddress'), topDecl('readPick')].join('\n'),
+    { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const makeUrlHelpers = (search) =>
+    new Function('env', `with (env) {\n${urlHelpersJs}\nreturn { instFromKey, entryInst, chatAddress, readPick }\n}`)({
+      ...sessionNameMod,
+      isExitedAgentsEnabled: () => true,
+      location: { search },
+      LAST: 'corral.last',
+      local: { get: () => null },
+    })
+  const { chatAddress: realChatAddress, readPick: realReadPick } = makeUrlHelpers('?s=exited%3A1%3Ainst_abc&inst=inst_abc')
+  const exitedUrl = realChatAddress({ s: 'exited:1:inst_abc', key: 'exited-inst|1|inst_abc' }, true)
+  assert.equal(new URL(exitedUrl, 'https://corral.local').searchParams.get('inst'), 'inst_abc', 'AgentsChat chatAddress must include inst query param for exited rows (#23)')
+  const exitedUrlOff = realChatAddress({ s: 'exited:1:inst_abc', key: 'exited-inst|1|inst_abc' }, false)
+  assert.equal(new URL(exitedUrlOff, 'https://corral.local').searchParams.get('inst'), null, 'AgentsChat chatAddress must omit inst when exitedAgentsOn is false (#23)')
+  const parsedExitedPick = realReadPick('last', true)
+  assert.equal(parsedExitedPick?.s, 'exited:1:inst_abc', 'AgentsChat readPick must accept standalone exited session IDs across refresh (#23)')
+  assert.equal(parsedExitedPick?.inst, 'inst_abc', 'AgentsChat readPick must preserve inst for exited rows when enabled (#23)')
+  const parsedExitedPickOff = realReadPick('last', false)
+  assert.equal(parsedExitedPickOff?.inst, undefined, 'AgentsChat readPick must strip inst when exited_agents is disabled (#23)')
   assert.match(
     agentsChatSrc,
     /const isExitedRow = isStandaloneExited \|\| \(exitedAgentsOn && !!cur\.row\?\.a\.exited\)/,

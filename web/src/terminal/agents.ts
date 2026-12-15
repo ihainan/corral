@@ -4,7 +4,7 @@ import type { ExitedAgentItem } from '../api'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
-import { agentKey } from './sessionName'
+import { agentKey, parseStableSessionIdentity, resolveAgentDeepLink } from './sessionName'
 import { createHerdrGenTracker, herdrSummaryFingerprint, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
 import { fallbackAgentTitle, herdrRowTitle, isDefaultShellTitle, tmuxRowTitle } from './tmuxRow'
 
@@ -677,18 +677,34 @@ export function unifiedAgentTitle(
 export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
 
 // Resolve the unified display title for an /agents?s=...&pane=... alert URL
-// when the corresponding agent is in the latest session snapshot.
+// using the exact same resolveAgentDeepLink rules as clicking the alert (so
+// live agents and live moved tmux panes take priority over historical exited
+// rows, and unverified tmux server PIDs / ambiguous targets fail closed).
 export function resolveAlertAgentTitle(url?: string): string | undefined {
   if (!url || !lastList) return undefined
   try {
     const u = new URL(url, 'https://corral.local')
     if (u.pathname !== '/agents') return undefined
     const sid = u.searchParams.get('s')
-    const pane = u.searchParams.get('pane')
+    const pane = u.searchParams.get('pane') || undefined
+    const inst = u.searchParams.get('inst') || undefined
     if (!sid) return undefined
     const { rows } = listAgents(lastList)
-    const hit = rows.find((r) => r.s.id === sid && (!pane || r.a.pane_id === pane))
-    return hit ? rowTitle(hit) : undefined
+    if (exitedAgentsEnabledFlag && inst) {
+      const hitInst =
+        rows.find((r) => r.a.instance_id === inst && (r.s.id === sid || r.s.standalone_exited)) ??
+        rows.find((r) => r.a.instance_id === inst)
+      if (hitInst) return rowTitle(hitInst)
+    }
+    const entries = rows.map((r) => ({ key: r.key, s: r.s, pane: r.a.pane_id, row: r }))
+    const stable = parseStableSessionIdentity(u.searchParams)
+    const hit = resolveAgentDeepLink(
+      entries,
+      lastList,
+      { s: sid, pane, ...(inst ? { inst } : {}), ...(stable ? { stable } : {}) },
+      { exitedAgentsOn: exitedAgentsEnabledFlag || rows.some((r) => !!r.a.exited) },
+    )
+    return hit ? rowTitle(hit.row) : undefined
   } catch {
     return undefined
   }
