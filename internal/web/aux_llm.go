@@ -659,7 +659,7 @@ func formatAuxErrorForUser(err error) string {
 	return "upstream request failed"
 }
 
-var reAuxAPIKey = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
+var reAuxAPIKey = regexp.MustCompile(`\bsk-[A-Za-z0-9_*-]{8,}`)
 
 func redactAuxDetail(raw, secretToRedact string) string {
 	detail := strings.TrimSpace(raw)

@@ -26,6 +26,8 @@ const (
 	CodeTooLong       = "speech_too_long"
 	CodeQuotaExceeded = "speech_quota_exceeded"
 	CodeBusy          = "speech_busy"
+	CodeProviderAuth  = "speech_provider_auth"
+	CodeProviderQuota = "speech_provider_quota"
 	CodeUpstreamError = "speech_upstream_error"
 	CodeTimeout       = "speech_timeout"
 
@@ -437,8 +439,15 @@ func doUpstreamRequest(client *http.Client, req *http.Request) ([]byte, *CallErr
 		if len(detail) > 512 {
 			detail = detail[:512]
 		}
+		code := CodeUpstreamError
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			code = CodeProviderAuth
+		case http.StatusPaymentRequired:
+			code = CodeProviderQuota
+		}
 		return nil, &CallError{
-			Code:           CodeUpstreamError,
+			Code:           code,
 			HTTPStatus:     http.StatusBadGateway,
 			UpstreamStatus: resp.StatusCode,
 			Kind:           "upstream_status",
