@@ -64,8 +64,8 @@ const agentsUrl = toDataUrl(
         'const api = () => Promise.resolve([]); const authGen = () => 1; const onAuthChange = () => () => {}',
       )
       .replace(
-        "import { bindLoadRetryBrowserEvents, createLoadRetryController, isRetryableBootError } from '../loadRetry'",
-        'const bindLoadRetryBrowserEvents = () => () => {}; const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); const isRetryableBootError = () => false',
+        /import\s+\{[^}]*\}\s+from\s+['"]\.\.\/loadRetry['"]/,
+        'const bindLoadRetryBrowserEvents = () => () => {}; const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, nextPollDelay: (ms) => ms, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); const isRetryableBootError = () => false',
       )
       .replace("import { getPrefs, usePrefs } from '../prefs'", 'const getPrefs = () => ({ notifySubagents: "needs" }); const usePrefs = getPrefs')
       .replace(

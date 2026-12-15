@@ -8,6 +8,7 @@ import {
   BOOT_RETRY_JITTER,
   extractRetryAfterMs,
   isBootAbortError,
+  isBootUnauthorizedError,
   isRetryableBootError,
 } from './bootRetry'
 
@@ -53,14 +54,17 @@ export interface LoadRetryControllerOptions<T> extends LoadRetryTimingOptions {
   clearTimer?: (id: ReturnType<typeof setTimeout>) => void
 }
 
+export type LoadTriggerSource = 'poll' | 'push' | 'resume' | 'manual'
+
 export interface LoadRetryController {
-  trigger: (opts?: { force?: boolean; queueIfInFlight?: boolean }) => void
+  trigger: (opts?: { force?: boolean; queueIfInFlight?: boolean; source?: LoadTriggerSource }) => void
   retryNow: () => void
   onVisibilityChange: () => void
   onOnline: () => void
   markLoaded: () => void
   reset: () => void
   cancel: () => void
+  nextPollDelay: (baseMs: number) => number
   isAutoRetrying: () => boolean
   isFatalStopped: () => boolean
   isInFlight: () => boolean
@@ -85,9 +89,11 @@ export function computeLoadRetryDelayMs(attempt: number, err?: unknown, opts: Lo
   const maxMs = opts.maxDelayMs ?? LOAD_RETRY_MAX_MS
   const jitter = opts.jitter ?? LOAD_RETRY_JITTER
   const random = opts.random ?? Math.random
-  const step = Math.max(0, Math.floor(attempt))
+  const step = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : Infinity
   let rawBase: number
-  if (step < silentDelays.length) {
+  if (!Number.isFinite(step)) {
+    rawBase = maxMs
+  } else if (step < silentDelays.length) {
     rawBase = silentDelays[step]
   } else {
     const lastSilent = silentDelays.length > 0 ? silentDelays[silentDelays.length - 1] : 500
@@ -113,11 +119,15 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let disposed = false
   let inFlight = false
   let queued = false
+  let queuedForce = false
   let seq = 0
   let attempt = 0
   let autoRetrying = false
   let errorRevealed = false
-  let fatalStopped = false
+  let fatalStopped = false // true only on 401 unauthorized
+  let failStreak = 0
+  let pollUntil = 0
+  let pushUntil = 0
   let startGen = opts.getAuthGen ? opts.getAuthGen() : 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let activeCtl: AbortController | null = null
@@ -140,15 +150,96 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     inFlight = false
   }
 
+  const clearFailureState = () => {
+    fatalStopped = false
+    failStreak = 0
+    pollUntil = 0
+    pushUntil = 0
+  }
+
   const cancel = () => {
     if (disposed) return
     disposed = true
     autoRetrying = false
-    fatalStopped = false
     queued = false
+    queuedForce = false
+    clearFailureState()
     seq++
     clearRetryTimer()
     abortActive()
+  }
+
+  const handleFailure = (err: unknown, hadQueued: boolean, hadQueuedForce: boolean) => {
+    if (isBootUnauthorizedError(err)) {
+      autoRetrying = false
+      fatalStopped = true
+      errorRevealed = true
+      clearRetryTimer()
+      opts.onError({ error: err, initial: !opts.hasData(), retrying: false })
+      opts.onSettled?.()
+      return
+    }
+    failStreak++
+    const t = now()
+    const retryable = isRetryableBootError(err)
+    const ra = extractRetryAfterMs(err, t, maxRetryAfterMs) ?? 0
+    if (!retryable) {
+      pollUntil = t + maxDelayMs
+      pushUntil = t + maxDelayMs
+    } else {
+      pollUntil = ra > 0 ? t + ra : 0
+      pushUntil = Math.max(ra > 0 ? t + ra : 0, failStreak >= 2 ? t + maxDelayMs : 0)
+    }
+    if (opts.hasData()) {
+      autoRetrying = false
+      attempt = 0
+      errorRevealed = false
+      clearRetryTimer()
+      opts.onError({ error: err, initial: false, retrying: false })
+      opts.onSettled?.()
+      if (hadQueued && !disposed && (hadQueuedForce || now() >= pushUntil)) {
+        runAttempt()
+      }
+      return
+    }
+    if (hadQueued && hadQueuedForce && !disposed) {
+      clearRetryTimer()
+      opts.onSettled?.()
+      runAttempt()
+      return
+    }
+    autoRetrying = true
+    const delayOpts: LoadRetryDelayOptions = {
+      nowMs: t,
+      random,
+      silentDelaysMs,
+      maxDelayMs,
+      jitter,
+      maxRetryAfterMs,
+    }
+    const delay = retryable
+      ? computeLoadRetryDelayMs(attempt, err, delayOpts)
+      : computeLoadRetryDelayMs(Infinity, undefined, delayOpts)
+    const shouldReveal = !retryable || errorRevealed || attempt >= silentDelaysMs.length
+    attempt = retryable ? attempt + 1 : Math.max(attempt, silentDelaysMs.length)
+    if (shouldReveal) {
+      errorRevealed = true
+      opts.onError({ error: err, initial: true, retrying: true })
+    }
+    opts.onSettled?.()
+    if (!disposed && !opts.isHidden() && !opts.hasData()) {
+      retryTimer = setTimer(() => {
+        retryTimer = null
+        if (disposed || opts.isHidden()) return
+        if (opts.hasData()) {
+          autoRetrying = false
+          attempt = 0
+          errorRevealed = false
+          return
+        }
+        runAttempt()
+      }, delay)
+    }
   }
 
   const runAttempt = () => {
@@ -175,29 +266,33 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
           cancel()
           return
         }
+        const prevFailStreak = failStreak
+        const prevAttempt = attempt
+        const prevErrorRevealed = errorRevealed
         inFlight = false
         activeCtl = null
         autoRetrying = false
-        fatalStopped = false
         attempt = 0
         errorRevealed = false
+        clearFailureState()
         clearRetryTimer()
         try {
           opts.onSuccess(data)
         } catch (err) {
-          const initial = !opts.hasData()
-          if (initial) {
-            fatalStopped = true
-            errorRevealed = true
-          }
+          failStreak = prevFailStreak
+          attempt = prevAttempt
+          errorRevealed = prevErrorRevealed
+          const hadQueued = queued
+          const hadQueuedForce = queuedForce
           queued = false
-          opts.onError({ error: err, initial, retrying: false })
-          opts.onSettled?.()
+          queuedForce = false
+          handleFailure(err, hadQueued, hadQueuedForce)
           return
         }
         opts.onSettled?.()
         if (queued && !disposed) {
           queued = false
+          queuedForce = false
           runAttempt()
         }
       },
@@ -214,70 +309,27 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         activeCtl = null
         if (isBootAbortError(err)) return
         const hadQueued = queued
+        const hadQueuedForce = queuedForce
         queued = false
-        if (opts.hasData()) {
-          // Already have content: preserve existing content and report refresh error immediately.
-          autoRetrying = false
-          attempt = 0
-          errorRevealed = false
-          if (!isRetryableBootError(err)) {
-            fatalStopped = true
-          }
-          clearRetryTimer()
-          opts.onError({ error: err, initial: false, retrying: false })
-          opts.onSettled?.()
-          if (hadQueued && !disposed && !fatalStopped) {
-            runAttempt()
-          }
-          return
-        }
-        if (!isRetryableBootError(err)) {
-          // 401/403/404/400/500 etc.: surface immediately and stop auto-polling until user action or auth change.
-          autoRetrying = false
-          fatalStopped = true
-          clearRetryTimer()
-          errorRevealed = true
-          opts.onError({ error: err, initial: true, retrying: false })
-          opts.onSettled?.()
-          return
-        }
-        if (hadQueued && !disposed) {
-          clearRetryTimer()
-          opts.onSettled?.()
-          runAttempt()
-          return
-        }
-        autoRetrying = true
-        const delay = computeLoadRetryDelayMs(attempt, err, {
-          nowMs: now(),
-          random,
-          silentDelaysMs,
-          maxDelayMs,
-          jitter,
-          maxRetryAfterMs,
-        })
-        const shouldReveal = errorRevealed || attempt >= silentDelaysMs.length
-        attempt++
-        if (shouldReveal) {
-          errorRevealed = true
-          opts.onError({ error: err, initial: true, retrying: true })
-        }
-        opts.onSettled?.()
-        if (!disposed && !opts.isHidden() && !opts.hasData()) {
-          retryTimer = setTimer(() => {
-            retryTimer = null
-            if (disposed || opts.isHidden()) return
-            if (opts.hasData()) {
-              autoRetrying = false
-              attempt = 0
-              errorRevealed = false
-              return
-            }
-            runAttempt()
-          }, delay)
-        }
+        queuedForce = false
+        handleFailure(err, hadQueued, hadQueuedForce)
       },
     )
+  }
+
+  const resumeIfNeeded = () => {
+    if (opts.hasData()) {
+      autoRetrying = false
+      attempt = 0
+      errorRevealed = false
+      clearRetryTimer()
+      return
+    }
+    if (fatalStopped) return
+    if (autoRetrying && !inFlight) {
+      clearRetryTimer()
+      runAttempt()
+    }
   }
 
   return {
@@ -287,12 +339,21 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
-      if (fatalStopped && !triggerOpts?.force) return
-      if (triggerOpts?.force) fatalStopped = false
-      // Do not let periodic polls cut short an active initial backoff schedule.
-      if (!opts.hasData() && autoRetrying && !triggerOpts?.force) return
+      const source = triggerOpts?.source
+      const force = !!triggerOpts?.force || source === 'manual'
+      if (fatalStopped && !force) return
+      if (force) clearFailureState()
+      // Do not let periodic polls or pushes cut short an active initial backoff schedule.
+      if (!opts.hasData() && autoRetrying && !force) return
+      if (opts.hasData() && !force) {
+        if (source === 'poll' && now() < pollUntil) return
+        if (source === 'push' && now() < pushUntil) return
+      }
       if (inFlight) {
-        if (triggerOpts?.queueIfInFlight) queued = true
+        if (triggerOpts?.queueIfInFlight) {
+          queued = true
+          if (force) queuedForce = true
+        }
         return
       }
       clearRetryTimer()
@@ -304,7 +365,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
-      fatalStopped = false
+      clearFailureState()
       clearRetryTimer()
       if (!opts.hasData() && errorRevealed) {
         // Keep the error visible if this manual retry also fails, while restarting post-reveal backoff.
@@ -322,18 +383,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         clearRetryTimer()
         return
       }
-      if (opts.hasData()) {
-        autoRetrying = false
-        attempt = 0
-        errorRevealed = false
-        clearRetryTimer()
-        return
-      }
-      if (fatalStopped) return
-      if (autoRetrying && !inFlight) {
-        clearRetryTimer()
-        runAttempt()
-      }
+      resumeIfNeeded()
     },
     onOnline() {
       if (disposed || opts.isHidden()) return
@@ -341,27 +391,17 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
-      if (opts.hasData()) {
-        autoRetrying = false
-        attempt = 0
-        errorRevealed = false
-        clearRetryTimer()
-        return
-      }
-      if (fatalStopped) return
-      if (autoRetrying && !inFlight) {
-        clearRetryTimer()
-        runAttempt()
-      }
+      resumeIfNeeded()
     },
     markLoaded() {
       if (disposed) return
       seq++
       queued = false
+      queuedForce = false
       attempt = 0
       autoRetrying = false
       errorRevealed = false
-      fatalStopped = false
+      clearFailureState()
       clearRetryTimer()
       abortActive()
     },
@@ -369,15 +409,17 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       if (disposed) return
       seq++
       queued = false
+      queuedForce = false
       attempt = 0
       autoRetrying = false
       errorRevealed = false
-      fatalStopped = false
+      clearFailureState()
       if (opts.getAuthGen) startGen = opts.getAuthGen()
       clearRetryTimer()
       abortActive()
     },
     cancel,
+    nextPollDelay: (baseMs) => Math.max(baseMs, Math.max(0, pollUntil - now())),
     isAutoRetrying: () => autoRetrying,
     isFatalStopped: () => fatalStopped,
     isInFlight: () => inFlight,

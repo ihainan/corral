@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, authGen, onAuthChange, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'
 import type { ExitedAgentItem } from '../api'
-import { bindLoadRetryBrowserEvents, createLoadRetryController, isRetryableBootError } from '../loadRetry'
+import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
@@ -837,19 +837,8 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
   useEffect(() => {
     if (!poll) return
     let stopped = false
-    let asking = false
-    let again = false
-    let fatalPoll = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let scheduledMs: number | null = null
-    let reqCtl: AbortController | null = null
-    const abortReq = () => {
-      if (reqCtl) {
-        const c = reqCtl
-        reqCtl = null
-        c.abort()
-      }
-    }
     const watchSrc = Symbol('waiting-count')
     let unwatch = () => {}
     const syncWatch = () => {
@@ -869,16 +858,53 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
           isHostCovered: isPushHostCovered,
         }),
       })
-    const schedule = (ms: number) => {
-      if (stopped || fatalPoll) return
+    const clearPoll = () => {
       clearTimeout(timer)
+      timer = undefined
+      scheduledMs = null
+    }
+    const schedule = (ms: number) => {
+      if (stopped || sessionsCtl.isFatalStopped()) return
+      clearPoll()
       scheduledMs = ms
       timer = setTimeout(() => {
         timer = undefined
         scheduledMs = null
-        load()
+        sessionsCtl.trigger({ source: 'poll' })
       }, ms)
     }
+    let at = 0
+    const sessionsCtl = createLoadRetryController<SessionInfo[]>({
+      load: (signal) => {
+        at = 0
+        refreshExitedAgents()
+        return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+          onResponse: (r) => (at = readAt(r)),
+        })
+      },
+      hasData: () => lastList !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onStart: clearPoll,
+      onSuccess: (l) => {
+        if (stopped) return
+        if (!Array.isArray(l)) throw new Error('invalid sessions payload')
+        noteSessions(l, at)
+        syncWatch()
+        schedule(sessionsCtl.nextPollDelay(nextDelay()))
+      },
+      onError: () => {
+        if (stopped) return
+        noteSessions(null)
+        if (lastList !== null && !sessionsCtl.isFatalStopped()) {
+          schedule(sessionsCtl.nextPollDelay(nextDelay()))
+        }
+      },
+    })
+    const unbindCtl = bindLoadRetryBrowserEvents(sessionsCtl, onAuthChange)
     const refreshVisibleHosts = () => {
       const gen = authGen()
       api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, noEarlyRetry: true })
@@ -890,107 +916,50 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
     }
     const onHostsOrState = () => {
       syncWatch()
-      if (stopped || fatalPoll || document.hidden || asking || timer === undefined) return
-      const want = nextDelay()
+      if (stopped || sessionsCtl.isFatalStopped() || document.hidden || sessionsCtl.isInFlight() || timer === undefined) return
+      const want = sessionsCtl.nextPollDelay(nextDelay())
       if (scheduledMs !== null && want !== scheduledMs) schedule(want)
     }
-    const load = () => {
-      clearTimeout(timer)
-      timer = undefined
-      scheduledMs = null
-      if (asking || stopped || fatalPoll) return
-      asking = true
-      const gen = authGen()
-      abortReq()
-      const ctl = new AbortController()
-      reqCtl = ctl
-      let at = 0
-      refreshExitedAgents()
-      api<SessionInfo[]>('GET', '/api/sessions', undefined, {
-        timeoutMs: 15000,
-        signal: ctl.signal,
-        noEarlyRetry: true,
-        onResponse: (r) => (at = readAt(r)),
-      })
-        .then((l) => {
-          if (stopped || gen !== authGen() || ctl.signal.aborted) return
-          if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-          noteSessions(l, at)
-          syncWatch()
-        })
-        .catch((err) => {
-          if (stopped || gen !== authGen() || ctl.signal.aborted) return
-          if (!isRetryableBootError(err)) fatalPoll = true
-          noteSessions(null)
-        })
-        .finally(() => {
-          if (reqCtl === ctl) reqCtl = null
-          asking = false
-          if (stopped || gen !== authGen()) return
-          if (fatalPoll) {
-            again = false
-            return
-          }
-          if (again) {
-            again = false
-            load()
-            return
-          }
-          if (!timer) schedule(nextDelay())
-        })
-    }
-    const onVisible = () => {
-      if (!document.hidden && !asking && !fatalPoll) {
-        clearTimeout(timer)
-        timer = undefined
-        scheduledMs = null
-        refreshVisibleHosts()
-        load()
-      }
+    const onResume = () => {
+      if (stopped || document.hidden) return
+      refreshVisibleHosts()
+      if (lastList !== null) sessionsCtl.trigger({ source: 'resume' })
     }
     const coalescer = createAgentsHintCoalescer({
       isHidden: () => document.hidden,
       onFlush: () => {
-        if (stopped || fatalPoll || document.hidden) return
-        if (asking) {
-          again = true
-          return
-        }
-        clearTimeout(timer)
-        timer = undefined
-        scheduledMs = null
-        load()
+        if (stopped || document.hidden) return
+        sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
       },
     })
     const onPushTrigger = () => coalescer.trigger()
     const offAuth = onAuthChange(() => {
       stopped = true
-      clearTimeout(timer)
-      timer = undefined
-      scheduledMs = null
+      clearPoll()
       coalescer.cancel()
-      abortReq()
     })
     const offAgents = onPushAgents(onPushTrigger)
     const offState = onPushStateChange(onHostsOrState)
     pushRead.add(onPushTrigger)
     visibleHostListeners.add(onHostsOrState)
-    document.addEventListener('visibilitychange', onVisible)
+    document.addEventListener('visibilitychange', onResume)
+    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
     syncWatch()
     refreshVisibleHosts()
-    load()
+    sessionsCtl.trigger()
     return () => {
       stopped = true
-      clearTimeout(timer)
+      clearPoll()
       coalescer.cancel()
-      abortReq()
       offAuth()
+      unbindCtl()
       offAgents()
       offState()
       pushRead.delete(onPushTrigger)
       visibleHostListeners.delete(onHostsOrState)
       unwatch()
-      document.removeEventListener('visibilitychange', onVisible)
+      document.removeEventListener('visibilitychange', onResume)
+      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
     }
   }, [poll])
   return v
@@ -1112,17 +1081,6 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let scheduledMs: number | null = null
-    let asking = false
-    let again = false
-    let fatalPoll = false
-    let pollCtl: AbortController | null = null
-    const abortPoll = () => {
-      if (pollCtl) {
-        const c = pollCtl
-        pollCtl = null
-        c.abort()
-      }
-    }
     const watchSrc = Symbol('running-sessions')
     let unwatch = () => {}
     const syncWatch = () => {
@@ -1142,112 +1100,53 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
           isHostCovered: isPushHostCovered,
         }),
       })
-    const schedule = (ms: number) => {
-      if (stopped || fatalPoll) return
+    const clearPoll = () => {
       clearTimeout(timer)
+      timer = undefined
+      scheduledMs = null
+    }
+    const schedule = (ms: number) => {
+      if (stopped || sessionsCtl.isFatalStopped()) return
+      clearPoll()
       scheduledMs = ms
       timer = setTimeout(() => {
         timer = undefined
         scheduledMs = null
-        load()
+        sessionsCtl.trigger({ source: 'poll' })
       }, ms)
     }
-    const refreshVisibleHosts = () => {
-      // Load visible hosts so the push channel watches all visible hosts while
-      // the agents view is open, and polling only slows to 60s when every
-      // visible host is covered.
-      const gen = authGen()
-      api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, noEarlyRetry: true })
-        .then((hs) => {
-          if (stopped || gen !== authGen() || !Array.isArray(hs)) return
-          noteVisibleHosts(hs.map((h) => h.id))
-        })
-        .catch(() => {})
-    }
-    const onHostsOrState = () => {
-      syncWatch()
-      if (stopped || fatalPoll || document.hidden || asking || timer === undefined) return
-      const want = nextDelay()
-      if (scheduledMs !== null && want !== scheduledMs) schedule(want)
-    }
-    // (Behind another tab, now and then still: what waits is told in the title.)
-    const load = () => {
-      clearTimeout(timer)
-      timer = undefined
-      scheduledMs = null
-      if (asking || stopped || fatalPoll) return
-      asking = true
-      const gen = authGen()
-      abortPoll()
-      const ctl = new AbortController()
-      pollCtl = ctl
-      // (One that never comes back, as after a network change, is given up: the next goes.)
-      let at = 0
-      refreshExitedAgents()
-      api<SessionInfo[]>('GET', '/api/sessions', undefined, {
-        timeoutMs: 15000,
-        signal: ctl.signal,
-        noEarlyRetry: true,
-        onResponse: (r) => (at = readAt(r)),
-      })
-        .then((l) => {
-          if (stopped || gen !== authGen() || ctl.signal.aborted) return
-          if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-          noteSessions(l, at)
-          setSessions(lastList ? [...lastList] : lastList)
-          setFailed(false)
-          syncWatch()
-        })
-        .catch((err) => {
-          if (stopped || gen !== authGen() || ctl.signal.aborted) return
-          if (!isRetryableBootError(err)) fatalPoll = true
-          setFailed(true)
-          noteSessions(null)
-        })
-        .finally(() => {
-          if (pollCtl === ctl) pollCtl = null
-          asking = false
-          if (stopped || gen !== authGen()) return
-          if (fatalPoll) {
-            again = false
-            return
-          }
-          if (again) {
-            again = false
-            load()
-            return
-          }
-          if (!timer) schedule(nextDelay())
-        })
-    }
-    let initialAt = 0
-    const initialCtl = createLoadRetryController<SessionInfo[]>({
+    let at = 0
+    const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
-        initialAt = 0
+        at = 0
         refreshExitedAgents()
         return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
           timeoutMs: 15000,
           signal,
           noEarlyRetry: true,
-          onResponse: (r) => (initialAt = readAt(r)),
+          onResponse: (r) => (at = readAt(r)),
         })
       },
       hasData: () => lastList !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
+      onStart: clearPoll,
       onSuccess: (l) => {
         if (stopped) return
         if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-        noteSessions(l, initialAt)
+        noteSessions(l, at)
         setSessions(lastList ? [...lastList] : lastList)
         setFailed(false)
         syncWatch()
-        if (!timer) schedule(nextDelay())
+        if (!timer) schedule(sessionsCtl.nextPollDelay(nextDelay()))
       },
       onError: () => {
         if (stopped) return
         setFailed(true)
         noteSessions(null)
+        if (lastList !== null && !sessionsCtl.isFatalStopped()) {
+          schedule(sessionsCtl.nextPollDelay(nextDelay()))
+        }
       },
     })
     const initialHostsCtl = createLoadRetryController<Host[]>({
@@ -1262,72 +1161,65 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       },
       onError: () => {},
     })
-    const unbindInitial = bindLoadRetryBrowserEvents(initialCtl, onAuthChange)
-    const unbindInitialHosts = bindLoadRetryBrowserEvents(initialHostsCtl, onAuthChange)
+    const unbindSessions = bindLoadRetryBrowserEvents(sessionsCtl, onAuthChange)
+    const unbindHosts = bindLoadRetryBrowserEvents(initialHostsCtl, onAuthChange)
+    const refreshVisibleHosts = () => {
+      // Load visible hosts so the push channel watches all visible hosts while
+      // the agents view is open, and polling only slows to 60s when every
+      // visible host is covered.
+      const gen = authGen()
+      api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, noEarlyRetry: true })
+        .then((hs) => {
+          if (stopped || gen !== authGen() || !Array.isArray(hs)) return
+          noteVisibleHosts(hs.map((h) => h.id))
+        })
+        .catch(() => {})
+    }
+    const onHostsOrState = () => {
+      syncWatch()
+      if (stopped || sessionsCtl.isFatalStopped() || document.hidden || sessionsCtl.isInFlight() || timer === undefined) return
+      const want = sessionsCtl.nextPollDelay(nextDelay())
+      if (scheduledMs !== null && want !== scheduledMs) schedule(want)
+    }
     // When another component (e.g. TerminalTabs / Hosts) populates lastList while
-    // we were still retrying the initial load, settle initialCtl cleanly, clear
+    // we were still retrying the initial load, settle sessionsCtl cleanly, clear
     // the error banner, and transition into normal polling.
     const onExternalSessions = () => {
       if (stopped || lastList === null) return
-      if (initialCtl.isAutoRetrying() || initialCtl.isInFlight() || initialCtl.isFatalStopped()) {
-        initialCtl.markLoaded()
+      if (sessionsCtl.isAutoRetrying() || sessionsCtl.isInFlight()) {
+        sessionsCtl.markLoaded()
       }
       if (!listFailed) setFailed(false)
       syncWatch()
-      if (!asking && !timer && !fatalPoll) schedule(nextDelay())
+      if (!timer && !sessionsCtl.isInFlight() && !sessionsCtl.isFatalStopped()) {
+        schedule(sessionsCtl.nextPollDelay(nextDelay()))
+      }
     }
     const offAuth = onAuthChange(() => {
       stopped = true
-      clearTimeout(timer)
-      timer = undefined
-      scheduledMs = null
+      clearPoll()
       coalescer.cancel()
-      abortPoll()
     })
-    const onVisible = () => {
+    const onResume = () => {
       if (stopped || document.hidden) return
       if (visibleHostIds !== null) refreshVisibleHosts()
-      if (lastList !== null && !asking && !fatalPoll) {
-        clearTimeout(timer)
-        timer = undefined
-        scheduledMs = null
-        load()
-      }
+      if (lastList !== null) sessionsCtl.trigger({ source: 'resume' })
     }
     // (A change just asked for or user clicked Retry: read again at once.)
     const now = () => {
       if (stopped) return
-      fatalPoll = false
+      clearPoll()
       if (lastList === null) {
-        initialCtl.retryNow()
+        sessionsCtl.retryNow()
         return
       }
-      if (asking) {
-        again = true
-        return
-      }
-      clearTimeout(timer)
-      timer = undefined
-      scheduledMs = null
-      load()
+      sessionsCtl.trigger({ force: true, queueIfInFlight: true })
     }
     const coalescer = createAgentsHintCoalescer({
       isHidden: () => document.hidden,
       onFlush: () => {
         if (stopped || document.hidden) return
-        if (lastList === null) {
-          if (!initialCtl.isAutoRetrying() && !initialCtl.isFatalStopped()) initialCtl.trigger()
-          return
-        }
-        if (fatalPoll) return
-        if (asking) {
-          again = true
-          return
-        }
-        clearTimeout(timer)
-        timer = undefined
-        scheduledMs = null
-        load()
+        sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
       },
     })
     const onPushTrigger = () => coalescer.trigger()
@@ -1337,20 +1229,19 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
     listeners.add(onExternalSessions)
     visibleHostListeners.add(onHostsOrState)
     readNow.add(now)
-    document.addEventListener('visibilitychange', onVisible)
+    document.addEventListener('visibilitychange', onResume)
+    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
     syncWatch()
     if (visibleHostIds === null) initialHostsCtl.trigger()
     else refreshVisibleHosts()
-    if (lastList === null) initialCtl.trigger()
-    else load()
+    sessionsCtl.trigger()
     return () => {
       stopped = true
-      clearTimeout(timer)
+      clearPoll()
       coalescer.cancel()
-      abortPoll()
       offAuth()
-      unbindInitial()
-      unbindInitialHosts()
+      unbindSessions()
+      unbindHosts()
       offAgents()
       offState()
       pushRead.delete(onPushTrigger)
@@ -1358,7 +1249,8 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       visibleHostListeners.delete(onHostsOrState)
       unwatch()
       readNow.delete(now)
-      document.removeEventListener('visibilitychange', onVisible)
+      document.removeEventListener('visibilitychange', onResume)
+      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
     }
   }, [on, every])
   return { sessions, failed }

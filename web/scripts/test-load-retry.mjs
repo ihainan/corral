@@ -207,20 +207,16 @@ function makeClock() {
   assert.equal(clk.timers.size, 0, 'no dangling timers after recovery')
 }
 
-// 3. Non-retryable errors (401/403/404/500) show immediately with zero auto-retries
-for (const err of [
-  { status: 401, code: 'unauthorized' },
-  { status: 403, code: 'forbidden' },
-  { status: 404, code: 'not_found' },
-  { status: 500, code: 'internal' },
-]) {
+// 3. Initial load: 401 stops immediately with zero auto-retries; 500/403/404 show immediately and auto-retry every 30s (with jitter)
+{
+  // 3a. 401 unauthorized stops all automatic requests
   const clk = makeClock()
   let reqs = 0
   const errors = []
   const ctl = m.createLoadRetryController({
     load: () => {
       reqs++
-      return Promise.reject(err)
+      return Promise.reject({ status: 401, code: 'unauthorized' })
     },
     hasData: () => false,
     isHidden: () => false,
@@ -234,10 +230,59 @@ for (const err of [
   await Promise.resolve()
   await Promise.resolve()
   assert.equal(reqs, 1)
-  assert.equal(errors.length, 1, `status ${err.status} must show immediately`)
-  assert.equal(errors[0].retrying, false, `status ${err.status} must not auto-retry`)
-  await clk.advance(60000)
-  assert.equal(reqs, 1, `status ${err.status} must never auto-retry`)
+  assert.equal(errors.length, 1, '401 must show immediately')
+  assert.equal(errors[0].retrying, false, '401 must not auto-retry')
+  assert.equal(ctl.isFatalStopped(), true, '401 must mark controller fatalStopped')
+  ctl.trigger()
+  ctl.onVisibilityChange()
+  ctl.onOnline()
+  await clk.advance(120000)
+  assert.equal(reqs, 1, '401 must never send another automatic request')
+}
+for (const err of [
+  { status: 403, code: 'forbidden' },
+  { status: 404, code: 'not_found' },
+  { status: 500, code: 'internal' },
+]) {
+  const clk = makeClock()
+  let reqs = 0
+  let shouldFail = true
+  let hasData = false
+  const errors = []
+  const ctl = m.createLoadRetryController({
+    load: () => {
+      reqs++
+      if (shouldFail) return Promise.reject(err)
+      return Promise.resolve(['recovered'])
+    },
+    hasData: () => hasData,
+    isHidden: () => false,
+    onSuccess: () => {
+      hasData = true
+    },
+    onError: (info) => errors.push(info),
+    now: clk.now,
+    random: () => 0.5,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+  ctl.trigger()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1)
+  assert.equal(errors.length, 1, `status ${err.status} must show error immediately`)
+  assert.equal(errors[0].initial, true)
+  assert.equal(errors[0].retrying, true, `status ${err.status} must keep slow 30s auto-retry`)
+  assert.equal(ctl.isFatalStopped(), false, `status ${err.status} must NOT set fatalStopped`)
+  // Must wait 30s (not high-frequency 0.5s/1.5s/4s)
+  await clk.advance(29999)
+  assert.equal(reqs, 1, `status ${err.status} must not retry before 30s`)
+  shouldFail = false
+  await clk.advance(1)
+  assert.equal(reqs, 2, `status ${err.status} must auto-retry at 30s`)
+  assert.equal(hasData, true, `status ${err.status} must recover automatically at 30s`)
+  assert.equal(ctl.isAutoRetrying(), false)
+  assert.equal(clk.timers.size, 0)
 }
 
 // 4. Hidden tab pauses retries; returning to visible immediately retries once
@@ -401,25 +446,29 @@ for (const err of [
   ctl.cancel()
 }
 
-// 8. Exception thrown in onSuccess (e.g. parseCast corrupt data / malformed 200) is caught as non-retryable format error
+// 8. Exception thrown in onSuccess (e.g. corrupt cast / malformed 200) shows immediately and slow-retries every 30s until valid
 {
   const clk = makeClock()
   let reqs = 0
   let settled = 0
+  let hasData = false
+  let corrupt = true
   const errors = []
   const ctl = m.createLoadRetryController({
     load: () => {
       reqs++
-      return Promise.resolve('not-valid-cast')
+      return Promise.resolve(corrupt ? 'not-valid-cast' : 'valid-cast')
     },
-    hasData: () => false,
+    hasData: () => hasData,
     isHidden: () => false,
-    onSuccess: () => {
-      throw new SyntaxError('corrupt cast header')
+    onSuccess: (payload) => {
+      if (payload === 'not-valid-cast') throw new SyntaxError('corrupt cast header')
+      hasData = true
     },
     onError: (info) => errors.push(info),
     onSettled: () => settled++,
     now: clk.now,
+    random: () => 0.5,
     setTimer: clk.setTimer,
     clearTimer: clk.clearTimer,
   })
@@ -427,23 +476,29 @@ for (const err of [
   await Promise.resolve()
   await Promise.resolve()
   assert.equal(reqs, 1)
-  assert.equal(errors.length, 1, 'exception inside onSuccess must be reported to onError')
-  assert.equal(errors[0].retrying, false, 'format/parse error in onSuccess must not auto-retry')
+  assert.equal(errors.length, 1, 'exception inside onSuccess must be reported to onError immediately')
+  assert.equal(errors[0].retrying, true, 'format/parse error in onSuccess must schedule slow 30s retry')
+  assert.equal(ctl.isFatalStopped(), false, 'format/parse error must not permanently fatal-stop')
   assert.equal(settled, 1, 'onSettled must still run when onSuccess throws')
-  await clk.advance(60000)
-  assert.equal(reqs, 1, 'format error must never trigger infinite retries')
+  await clk.advance(29999)
+  assert.equal(reqs, 1, 'format error must wait 30s before retrying (no rapid retries)')
+  corrupt = false
+  await clk.advance(1)
+  assert.equal(reqs, 2, 'format error must retry at 30s and recover')
+  assert.equal(hasData, true)
+  ctl.cancel()
 }
 
-// 9. Non-retryable 403/404 stops periodic trigger() polling until manual retryNow() or force
+// 9. Only 401 marks fatalStopped and stops auto-triggers; 500/403/404 recover on visibility, online, 30s timer, or manual retryNow()
 {
   const clk = makeClock()
   let reqs = 0
-  let failMode = 403
+  let failMode = 401
   let hasData = false
   const ctl = m.createLoadRetryController({
     load: () => {
       reqs++
-      if (failMode) return Promise.reject({ status: failMode, code: 'forbidden' })
+      if (failMode) return Promise.reject({ status: failMode, code: failMode === 401 ? 'unauthorized' : 'forbidden' })
       return Promise.resolve(['ok'])
     },
     hasData: () => hasData,
@@ -453,6 +508,7 @@ for (const err of [
     },
     onError: () => {},
     now: clk.now,
+    random: () => 0.5,
     setTimer: clk.setTimer,
     clearTimer: clk.clearTimer,
   })
@@ -461,20 +517,27 @@ for (const err of [
   await Promise.resolve()
   assert.equal(reqs, 1)
   assert.equal(typeof ctl.isFatalStopped, 'function', 'controller must expose isFatalStopped()')
-  assert.equal(ctl.isFatalStopped(), true, '403 must mark controller fatalStopped')
-  // Periodic poll / push hint / visibility change must NOT re-fire after 403
+  assert.equal(ctl.isFatalStopped(), true, '401 must mark controller fatalStopped')
+  // Periodic poll / push hint / visibility / online must NOT re-fire after 401
   ctl.trigger()
   ctl.onVisibilityChange()
   ctl.onOnline()
-  assert.equal(reqs, 1, 'periodic trigger() must stay stopped after 403/404')
-  // Manual user retry clears fatal stop and succeeds once recovered
-  failMode = 0
+  await clk.advance(120000)
+  assert.equal(reqs, 1, 'auto triggers must stay stopped after 401')
+  // Manual user retryNow() always fires immediately
+  failMode = 500
   ctl.retryNow()
   await Promise.resolve()
   await Promise.resolve()
-  assert.equal(reqs, 2, 'manual retryNow() must resume after 403/404')
+  assert.equal(reqs, 2, 'manual retryNow() must fire immediately')
+  assert.equal(ctl.isFatalStopped(), false, '500 must NOT mark controller fatalStopped')
+  // Returning to visible or online immediately retries after 500
+  failMode = 0
+  ctl.onOnline()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 3, 'onOnline() must immediately retry after initial 500')
   assert.equal(hasData, true)
-  assert.equal(ctl.isFatalStopped(), false)
 }
 
 // 10. Queued refresh (queueIfInFlight: true) still runs once when the preceding in-flight attempt fails
@@ -709,6 +772,471 @@ for (const err of [
   assert.ok(recsSrc.includes("t('rec.refreshFailed')"), 'Recordings.tsx must display stale notice when refresh fails with existing list')
   assert.ok(!recsSrc.includes('{!failed && flat.length > 0'), 'Recordings.tsx desktop table must stay visible when refresh fails with existing list')
   assert.ok(hostEditSrc.includes('mergeHostKeys('), 'HostEdit.tsx must merge late /api/credentials response with locally added keys')
+  assert.ok(!agentsSrc.includes('fatalPoll'), 'agents.ts must remove fatalPoll completely')
+  assert.ok(!hostsSrc.includes('sessFatalRef') && !hostsSrc.includes('sharedFatalRef'), 'Hosts.tsx must remove sessFatalRef and sharedFatalRef completely')
+}
+
+// 15. Real agents.ts hooks (useRunningSessions & useWaitingCount): 500 & non-array recovery after 30s, push storm cap, manual retry, 401 stop
+{
+  const clk = makeClock()
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const origDateNow = Date.now
+  const origDoc = globalThis.document
+  const origWin = globalThis.window
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const pushAgentListeners = new Set()
+  const authListeners = new Set()
+  let fakeGen = 1
+  let apiHandler = async () => []
+  const makeSession = (id, status = 'blocked') => ({
+    id,
+    host_id: 1,
+    host_name: 'box',
+    state: 'running',
+    persistence: 'herdr',
+    herdr_session: id,
+    meta: {
+      t: 'herdr',
+      session: id,
+      workspaces: [{ id: 'w1', label: 'w1', agents: [{ pane_id: 'p-' + id, agent: 'claude', status, title: id, cwd: '/w', round: 1 }] }],
+    },
+  })
+
+  globalThis.setTimeout = clk.setTimer
+  globalThis.clearTimeout = clk.clearTimer
+  Date.now = clk.now
+  globalThis.document = {
+    hidden: false,
+    visibilityState: 'visible',
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+  }
+
+  try {
+    const fakeReactUrl = toDataUrl(`
+      const hooks = [];
+      let idx = 0;
+      let cleanups = [];
+      let pendingEffects = [];
+      export function __beginRender() { idx = 0; pendingEffects = []; }
+      export function __flushEffects() {
+        for (const fn of pendingEffects) {
+          const c = fn();
+          if (typeof c === 'function') cleanups.push(c);
+        }
+        pendingEffects = [];
+      }
+      export function __unmount() {
+        for (const c of cleanups) c();
+        cleanups = [];
+        hooks.length = 0;
+      }
+      export function __getStates() { return hooks.slice(); }
+      export function useState(init) {
+        const i = idx++;
+        if (!(i in hooks)) hooks[i] = typeof init === 'function' ? init() : init;
+        const set = (next) => {
+          hooks[i] = typeof next === 'function' ? next(hooks[i]) : next;
+        };
+        return [hooks[i], set];
+      }
+      export function useEffect(fn) {
+        pendingEffects.push(fn);
+      }
+    `)
+    const fakeApiUrl = toDataUrl(`
+      export const api = (...args) => globalThis.__testR4Api(...args);
+      export const authGen = () => globalThis.__testR4Gen();
+      export const onAuthChange = (fn) => { globalThis.__testR4Auth.add(fn); return () => globalThis.__testR4Auth.delete(fn); };
+      export class ApiError extends Error {
+        constructor(status, code, message, extra, retryAfter) {
+          super(message || code);
+          this.status = status; this.code = code; this.extra = extra; this.retryAfter = retryAfter;
+        }
+      }
+    `)
+    globalThis.__testR4Api = (method, path, body, opts) => apiHandler(method, path, body, opts)
+    globalThis.__testR4Gen = () => fakeGen
+    globalThis.__testR4Auth = authListeners
+    globalThis.__testR4PushAgents = pushAgentListeners
+
+    const i18nUrl = toDataUrl('export const t = (k) => k; export const formatList = (a) => a.join(", "); export const hasKey = () => true;')
+    const sessionNameUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/sessionName.ts')).replace(/from\s+['"]\.\.\/i18n['"]/, `from '${i18nUrl}'`),
+    )
+    const sideStateUrl = toDataUrl(transpile(readSrc('../src/terminal/sideState.ts')))
+    const screenDecorUrl = toDataUrl(transpile(readSrc('../src/terminal/screenDecor.ts')))
+    const wrapWidthUrl = toDataUrl(transpile(readSrc('../src/terminal/wrapWidth.ts')))
+    const askScreenUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/askScreen.ts'))
+        .replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`)
+        .replace(/from\s+['"]\.\/wrapWidth['"]/, `from '${wrapWidthUrl}'`),
+    )
+    const menuUrl = toDataUrl(transpile(readSrc('../src/terminal/menu.ts')).replace(/from\s+['"]\.\/screenDecor['"]/, `from '${screenDecorUrl}'`))
+    const tmuxRowUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/tmuxRow.ts'))
+        .replace(/from\s+['"]\.\/askScreen['"]/, `from '${askScreenUrl}'`)
+        .replace(/from\s+['"]\.\/menu['"]/, `from '${menuUrl}'`),
+    )
+    const pushEventsLogicUrl = toDataUrl(transpile(readSrc('../src/terminal/pushEventsLogic.ts')))
+    const pushEventsStubUrl = toDataUrl(`
+      export const isPushConnected = () => false;
+      export const isPushHostCovered = () => false;
+      export const onPushAgents = (fn) => { globalThis.__testR4PushAgents.add(fn); return () => globalThis.__testR4PushAgents.delete(fn); };
+      export const onPushStateChange = () => () => {};
+      export const watchPushHosts = () => () => {};
+    `)
+    const agentsSrc = readSrc('../src/terminal/agents.ts')
+      .replace("import { useEffect, useState } from 'react'", `import { useEffect, useState } from '${fakeReactUrl}'`)
+      .replace(/from\s+['"]\.\.\/api['"]/g, `from '${fakeApiUrl}'`)
+      .replace(/from\s+['"]\.\.\/loadRetry['"]/g, `from '${loadRetryUrl}'`)
+      .replace(/from\s+['"]\.\.\/bootRetry['"]/g, `from '${bootRetryUrl}'`)
+      .replace("import { getPrefs, usePrefs } from '../prefs'", 'const getPrefs = () => ({ notifySubagents: "needs" }); const usePrefs = getPrefs')
+      .replace(/from\s+['"]\.\/pushEvents['"]/, `from '${pushEventsStubUrl}'`)
+      .replace(/from\s+['"]\.\/pushEventsLogic['"]/, `from '${pushEventsLogicUrl}'`)
+      .replace(/from\s+['"]\.\/sessionName['"]/, `from '${sessionNameUrl}'`)
+      .replace(/from\s+['"]\.\/sideState['"]/, `from '${sideStateUrl}'`)
+      .replace(/from\s+['"]\.\/tmuxRow['"]/, `from '${tmuxRowUrl}'`)
+    const reactMod = await import(fakeReactUrl)
+    const agentsMod = await import(toDataUrl(transpile(agentsSrc)))
+    const flushMicro = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    // 15a. useRunningSessions: existing data -> 500 -> waits 30s -> recovers & back to 3s; non-array 200 -> waits 30s -> recovers; push storm capped; manual retry immediate; 401 stops
+    {
+      let sessReqs = 0
+      let mode = 'ok1'
+      apiHandler = async (_m, path) => {
+        if (path === '/api/hosts') return [{ id: 1 }]
+        if (path === '/api/sessions') {
+          sessReqs++
+          if (mode === 'ok1') return [makeSession('s1', 'blocked')]
+          if (mode === '500') throw { status: 500, code: 'internal' }
+          if (mode === 'bad_body') return { not: 'an-array' }
+          if (mode === '401') throw { status: 401, code: 'unauthorized' }
+          return [makeSession('s1', 'blocked'), makeSession('s2', 'blocked')]
+        }
+        return []
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useRunningSessions(true, 3000)
+      reactMod.__flushEffects()
+      await flushMicro()
+      assert.equal(sessReqs, 1)
+      assert.equal(reactMod.__getStates()[0].length, 1, 'initial sessions loaded')
+      assert.equal(reactMod.__getStates()[1], false, 'initial failed=false')
+
+      // Trigger 500 on next 3s periodic poll
+      mode = '500'
+      await clk.advance(3000)
+      await flushMicro()
+      assert.equal(sessReqs, 2)
+      assert.equal(reactMod.__getStates()[1], true, '500 marks stale/failed=true')
+      assert.equal(reactMod.__getStates()[0].length, 1, 'existing sessions preserved on 500')
+
+      // Must NOT poll at 3s..29.999s (30s floor after 500)
+      await clk.advance(29999)
+      await flushMicro()
+      assert.equal(sessReqs, 2, 'must wait 30s after 500 before next periodic poll')
+
+      // At 30s -> recovers!
+      mode = 'ok2'
+      await clk.advance(1)
+      await flushMicro()
+      assert.equal(sessReqs, 3, 'must poll again at 30s after 500')
+      assert.equal(reactMod.__getStates()[1], false, 'stale banner clears after recovery')
+      assert.equal(reactMod.__getStates()[0].length, 2, 'updated sessions applied after recovery')
+
+      // After recovery, back to original 3s interval
+      await clk.advance(3000)
+      await flushMicro()
+      assert.equal(sessReqs, 4, 'interval must return to 3s after recovery')
+
+      // Non-array 200 payload -> marks failed, waits 30s, then recovers
+      mode = 'bad_body'
+      await clk.advance(3000)
+      await flushMicro()
+      assert.equal(sessReqs, 5)
+      assert.equal(reactMod.__getStates()[1], true, 'non-array payload marks failed=true')
+      await clk.advance(29999)
+      await flushMicro()
+      assert.equal(sessReqs, 5, 'non-array payload must enforce 30s floor')
+      mode = 'ok1'
+      await clk.advance(1)
+      await flushMicro()
+      assert.equal(sessReqs, 6, 'non-array payload must recover at 30s')
+      assert.equal(reactMod.__getStates()[1], false, 'failed clears after non-array recovery')
+
+      // Push storm (10/sec for 60s) during continuous 500s -> request count bounded by 30s floor
+      mode = '500'
+      await clk.advance(3000)
+      await flushMicro()
+      const beforeStorm = sessReqs
+      for (let i = 0; i < 600; i++) {
+        for (const fn of pushAgentListeners) fn(1)
+        await clk.advance(100)
+        await flushMicro()
+      }
+      const stormReqs = sessReqs - beforeStorm
+      assert.ok(stormReqs >= 1 && stormReqs <= 3, `60s push storm during 500s must be bounded by 30s floor, got ${stormReqs} reqs`)
+
+      // Manual retry (readSessionsNow) fires immediately even during 30s backoff!
+      const beforeManual = sessReqs
+      mode = 'ok2'
+      agentsMod.readSessionsNow()
+      await flushMicro()
+      assert.equal(sessReqs, beforeManual + 1, 'manual retry must fire immediately during 500 backoff')
+      assert.equal(reactMod.__getStates()[1], false, 'manual retry clears failed state')
+
+      // 401 stops all automatic requests (timers + push + visibility + online)
+      mode = '401'
+      await clk.advance(3000)
+      await flushMicro()
+      const at401 = sessReqs
+      for (const fn of pushAgentListeners) fn(1)
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+      for (const fn of winListeners.get('online') ?? []) fn()
+      await clk.advance(120000)
+      await flushMicro()
+      assert.equal(sessReqs, at401, '401 must stop all automatic requests in useRunningSessions')
+
+      reactMod.__unmount()
+    }
+
+    // 15b. useWaitingCount: existing data -> 500 -> recovers at 30s (count updated, stale cleared); non-array 200 -> recovers; 401 -> stops
+    {
+      let sessReqs = 0
+      let mode = 'one'
+      apiHandler = async (_m, path) => {
+        if (path === '/api/hosts') return [{ id: 1 }]
+        if (path === '/api/sessions') {
+          sessReqs++
+          if (mode === 'one') return [makeSession('s1', 'blocked')]
+          if (mode === 'two') return [makeSession('s1', 'blocked'), makeSession('s2', 'blocked')]
+          if (mode === '500') throw { status: 500, code: 'internal' }
+          if (mode === 'bad_body') return { invalid: true }
+          if (mode === '401') throw { status: 401, code: 'unauthorized' }
+        }
+        return []
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useWaitingCount(true)
+      reactMod.__flushEffects()
+      await flushMicro()
+      assert.equal(sessReqs, 1)
+      assert.deepEqual(reactMod.__getStates()[0], { n: 1, working: 0, stale: false })
+
+      // 500 on 15s poll -> stale=true, waits 30s, then recovers with n=2, stale=false
+      mode = '500'
+      await clk.advance(15000)
+      await flushMicro()
+      assert.equal(sessReqs, 2)
+      assert.deepEqual(reactMod.__getStates()[0], { n: 1, working: 0, stale: true })
+      await clk.advance(29999)
+      await flushMicro()
+      assert.equal(sessReqs, 2, 'useWaitingCount must enforce 30s floor after 500')
+      mode = 'two'
+      await clk.advance(1)
+      await flushMicro()
+      assert.equal(sessReqs, 3)
+      assert.deepEqual(reactMod.__getStates()[0], { n: 2, working: 0, stale: false }, 'useWaitingCount must recover and update count after 500')
+
+      // Non-array 200 body -> stale=true, waits 30s, then recovers with n=1
+      mode = 'bad_body'
+      await clk.advance(15000)
+      await flushMicro()
+      assert.equal(sessReqs, 4)
+      assert.deepEqual(reactMod.__getStates()[0], { n: 2, working: 0, stale: true })
+      await clk.advance(29999)
+      await flushMicro()
+      assert.equal(sessReqs, 4)
+      mode = 'one'
+      await clk.advance(1)
+      await flushMicro()
+      assert.equal(sessReqs, 5)
+      assert.deepEqual(reactMod.__getStates()[0], { n: 1, working: 0, stale: false }, 'useWaitingCount must recover after non-array payload')
+
+      // 401 stops all automatic requests in useWaitingCount
+      mode = '401'
+      await clk.advance(15000)
+      await flushMicro()
+      const at401 = sessReqs
+      for (const fn of pushAgentListeners) fn(1)
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+      for (const fn of winListeners.get('online') ?? []) fn()
+      await clk.advance(120000)
+      await flushMicro()
+      assert.equal(sessReqs, at401, '401 must stop all automatic requests in useWaitingCount')
+
+      reactMod.__unmount()
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    Date.now = origDateNow
+    globalThis.document = origDoc
+    globalThis.window = origWin
+  }
+}
+
+// 16. Hosts page sessions & shared 10s periodic polling + push storm + manual retry + 401 via createLoadRetryController
+{
+  const clk = makeClock()
+  let sessLoaded = false
+  let sharedLoaded = false
+  let sessFailed = false
+  let sharedFailed = false
+  let sessCount = 0
+  let sharedCount = 0
+  let sessReqs = 0
+  let sharedReqs = 0
+  let sessMode = 'ok1'
+  let sharedMode = 'ok1'
+
+  const sessionsCtl = m.createLoadRetryController({
+    load: () => {
+      sessReqs++
+      if (sessMode === '500') return Promise.reject({ status: 500, code: 'internal' })
+      if (sessMode === '401') return Promise.reject({ status: 401, code: 'unauthorized' })
+      if (sessMode === 'bad_body') return Promise.resolve({ bad: true })
+      return Promise.resolve(sessMode === 'ok1' ? ['s1'] : ['s1', 's2'])
+    },
+    hasData: () => sessLoaded,
+    isHidden: () => false,
+    onSuccess: (x) => {
+      if (!Array.isArray(x)) throw new Error('invalid sessions payload')
+      sessLoaded = true
+      sessFailed = false
+      sessCount = x.length
+    },
+    onError: () => {
+      sessFailed = true
+    },
+    now: clk.now,
+    random: () => 0.5,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+  const sharedCtl = m.createLoadRetryController({
+    load: () => {
+      sharedReqs++
+      if (sharedMode === '500') return Promise.reject({ status: 500, code: 'internal' })
+      if (sharedMode === '401') return Promise.reject({ status: 401, code: 'unauthorized' })
+      if (sharedMode === 'bad_body') return Promise.resolve('corrupt')
+      return Promise.resolve(sharedMode === 'ok1' ? ['sh1'] : ['sh1', 'sh2'])
+    },
+    hasData: () => sharedLoaded,
+    isHidden: () => false,
+    onSuccess: (x) => {
+      if (!Array.isArray(x)) throw new Error('invalid shared payload')
+      sharedLoaded = true
+      sharedFailed = false
+      sharedCount = x.length
+    },
+    onError: () => {
+      sharedFailed = true
+    },
+    now: clk.now,
+    random: () => 0.5,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+  const tick10s = async () => {
+    await clk.advance(10000)
+    sessionsCtl.trigger({ source: 'poll' })
+    sharedCtl.trigger({ source: 'poll' })
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+  }
+
+  // Initial load succeeds
+  sessionsCtl.trigger()
+  sharedCtl.trigger()
+  for (let i = 0; i < 4; i++) await Promise.resolve()
+  assert.equal(sessCount, 1)
+  assert.equal(sharedCount, 1)
+
+  // One 500 on sessions + one non-array body on shared -> both mark failed, skip +10s/+20s ticks, recover at +30s
+  sessMode = '500'
+  sharedMode = 'bad_body'
+  await tick10s()
+  assert.equal(sessFailed, true)
+  assert.equal(sharedFailed, true)
+  assert.equal(sessReqs, 2)
+  assert.equal(sharedReqs, 2)
+
+  await tick10s() // +10s: skipped
+  assert.equal(sessReqs, 2, 'sessions poll must respect 30s floor after 500')
+  assert.equal(sharedReqs, 2, 'shared poll must respect 30s floor after non-array payload')
+  await tick10s() // +20s: skipped
+  assert.equal(sessReqs, 2)
+  assert.equal(sharedReqs, 2)
+
+  sessMode = 'ok2'
+  sharedMode = 'ok2'
+  await tick10s() // +30s: recovers!
+  assert.equal(sessReqs, 3, 'sessions must recover at +30s')
+  assert.equal(sharedReqs, 3, 'shared must recover at +30s')
+  assert.equal(sessFailed, false)
+  assert.equal(sharedFailed, false)
+  assert.equal(sessCount, 2)
+  assert.equal(sharedCount, 2)
+
+  // Back to 10s interval after recovery
+  await tick10s()
+  assert.equal(sessReqs, 4, 'sessions returns to 10s interval after recovery')
+  assert.equal(sharedReqs, 4, 'shared returns to 10s interval after recovery')
+
+  // Push storm (10/sec for 60s) during continuous 500s -> capped by 30s floor
+  sessMode = '500'
+  await tick10s()
+  const beforeStorm = sessReqs
+  for (let i = 0; i < 600; i++) {
+    await clk.advance(100)
+    sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  const stormReqs = sessReqs - beforeStorm
+  assert.ok(stormReqs >= 1 && stormReqs <= 3, `Hosts sessions push storm must be capped by 30s floor, got ${stormReqs}`)
+
+  // Manual Retry fires immediately during 500 backoff
+  const beforeRetry = sessReqs
+  sessMode = 'ok1'
+  sessionsCtl.retryNow()
+  for (let i = 0; i < 4; i++) await Promise.resolve()
+  assert.equal(sessReqs, beforeRetry + 1, 'Hosts manual retryNow must fire immediately')
+  assert.equal(sessFailed, false)
+
+  // 401 stops automatic polls/pushes/resumes
+  sessMode = '401'
+  await tick10s()
+  const at401 = sessReqs
+  sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
+  sessionsCtl.trigger({ source: 'resume' })
+  for (let i = 0; i < 4; i++) await tick10s()
+  assert.equal(sessReqs, at401, '401 must stop automatic requests for Hosts sessions')
+
+  sessionsCtl.cancel()
+  sharedCtl.cancel()
 }
 
 console.log('load-retry unit tests: all passed')
