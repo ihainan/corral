@@ -51,7 +51,7 @@ func TestRound6_N1_SummaryIncludesTerminalIDAndBlocksStaleLineage(t *testing.T) 
 	for tmuxSess.Client() == nil && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
 		return []byte(strings.Join([]string{
@@ -203,7 +203,7 @@ func TestRound6_N3_SeenAndUnreadRejectUnknownFieldsWhenOff(t *testing.T) {
 	}
 
 	var nowUnix atomic.Int64
-	nowUnix.Store(time.Date(2026, 12, 15, 11, 5, 0, 0, time.UTC).Unix())
+	nowUnix.Store(exitedTestNow().Unix())
 	h.srv.tmuxWatch.nowFn = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
 	var scanStep atomic.Int32
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
@@ -322,7 +322,7 @@ func TestRound6_N4_TmuxMarkUnreadDuringProcessSwapMatchesBaselineWhenOff(t *test
 			}
 
 			var nowUnix atomic.Int64
-			nowUnix.Store(time.Date(2026, 12, 15, 11, 10, 0, 0, time.UTC).Unix())
+			nowUnix.Store(exitedTestNow().Unix())
 			h.srv.tmuxWatch.nowFn = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
 
 			var swapped atomic.Bool

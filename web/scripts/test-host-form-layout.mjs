@@ -5,7 +5,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -285,6 +285,7 @@ const proc = spawn(
     '--disable-gpu',
     '--no-sandbox',
     `--user-data-dir=${chromeUserDataDir}`,
+    ...testBrowserFlags,
     '--remote-debugging-port=0',
     'about:blank',
   ],

@@ -565,7 +565,7 @@ func TestRepro5_MovedPaneDoesNotGenerateFakeExit(t *testing.T) {
 	})
 
 	t.Run("tmux_pane_moved_between_sessions", func(t *testing.T) {
-		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		now := exitedTestNow()
 		tr := newTmuxSessionTracker()
 		tr.exitedAgentsEnabled = true
 
@@ -607,7 +607,7 @@ func TestRepro5_MovedPaneDoesNotGenerateFakeExit(t *testing.T) {
 // Known Issue #6: exit records must have a bounded cap (<=50, evicting oldest seen first)
 // and TTL expiration (24h seen, 7d unseen abnormal), and unsampled orphan events stay bounded.
 func TestRepro6_ExitRecordsBoundedCapAndExpiry(t *testing.T) {
-	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	prevNow := exitedNowFn
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })
@@ -660,7 +660,7 @@ func TestRepro6_ExitRecordsBoundedCapAndExpiry(t *testing.T) {
 
 // Known Issue #7: mark as unread must work on exited records (both tmux and herdr).
 func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	prevNow := exitedNowFn
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })
@@ -739,7 +739,7 @@ func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
 // Known Issue #8: tmux pane removed while /seen SQLite write is in flight must not lose seen state.
 func TestRepro8_TmuxPaneRemovedDuringSeenWriteStillMarksSeen(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 	sess := &term.Session{ID: "sess-repro8", OwnerID: 1, HostID: 1, Persistence: store.PersistTmux, TmuxSession: "dev"}
@@ -801,7 +801,7 @@ func TestRepro8_TmuxPaneRemovedDuringSeenWriteStillMarksSeen(t *testing.T) {
 // Requirement #8: Server restart recovery via SQLite + /api/exited-agents endpoints +
 // all 5 agents (claude, codex, devin, opencode, agy) including unknown exit reason while active.
 func TestExitedAgentsRestartRecoveryAnd5Agents(t *testing.T) {
-	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	prevNow := exitedNowFn
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })

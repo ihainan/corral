@@ -9,9 +9,10 @@ import {
   type CorraldStatus,
 } from '../corraldApi'
 import { corraldStatusBarModel, corraldStatusBarTextKeys, detectCorraldTransition, shouldPollCorrald } from '../corraldLogic'
-import { t } from '../i18n'
+import { formatList, t } from '../i18n'
 import { navigate } from '../router'
 import { StatusItem } from '../workbench'
+import { formatCapName } from './CorraldDialogs'
 import { useToast } from './ui'
 
 // Deduplicates one-time lost/error notices across re-renders per session.
@@ -121,17 +122,26 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
   const model = corraldStatusBarModel(status)
   if (!model) return null
 
-  const { labelKey, titleKey, version } = corraldStatusBarTextKeys(model)
+  const { labelKey, titleKey, version, degradedCaps: caps } = corraldStatusBarTextKeys(model)
   const label = t(labelKey)
-  const title = version ? t(titleKey, { version }) : t(titleKey)
+  const capsText = caps.length > 0 ? formatList(caps.map(formatCapName)) : ''
+  const title =
+    titleKey === 'corrald.statusBarTitleSlower'
+      ? t(titleKey, { caps: capsText, version })
+      : titleKey === 'corrald.statusBarTitleSlowerNoVer'
+        ? t(titleKey, { caps: capsText })
+        : titleKey === 'corrald.statusBarTitleUpdating'
+          ? t(titleKey, { version })
+          : t(titleKey)
 
   return (
     <StatusItem
-      onClick={() => navigate(`/hosts/${hostId}/edit`)}
+      className="wb-status-corrald"
+      onClick={() => navigate(`/hosts/${hostId}/edit?tab=tools#corrald`)}
       title={title}
-      tone={model.degraded ? 'warn' : undefined}
+      ariaLabel={title}
     >
-      {label}
+      <span className="wb-status-label">{label}</span>
     </StatusItem>
   )
 }

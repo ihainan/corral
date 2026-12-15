@@ -21,17 +21,23 @@ async function main() {
     './storage': 'data:text/javascript,export const local = { get: () => null, set: () => {}, del: () => {} }',
   })
   const i18n = await import(i18nUrl)
+  const activeStepUrl = loadTs('../src/terminal/activeStep.ts')
   const rewindUrl = loadTs('../src/terminal/rewindFiles.ts')
   const shellCardUrl = loadTs('../src/terminal/shellCard.ts')
   const stepFormatUrl = loadTs('../src/terminal/stepFormat.ts')
   const convoItemsUrl = loadTs('../src/terminal/convoItems.ts', {
     '../i18n': i18nUrl,
+    './activeStep': activeStepUrl,
     './rewindFiles': rewindUrl,
     './shellCard': shellCardUrl,
+  })
+  const workGroupUrl = loadTs('../src/terminal/workGroup.ts', {
+    './activeStep': activeStepUrl,
   })
   const convoSearchUrl = loadTs('../src/terminal/convoSearch.ts', {
     './convoItems': convoItemsUrl,
     './shellCard': shellCardUrl,
+    './workGroup': workGroupUrl,
   })
   const convoFoldsUrl = loadTs('../src/terminal/convoFolds.ts', {
     '../i18n': i18nUrl,

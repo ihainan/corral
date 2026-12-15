@@ -2331,6 +2331,9 @@ time.sleep(60)`, paneID, sockPath))
 	nextAfterEscWF := ""
 	nextAfterEnter := ""
 	retryAfterEnterScreen := ""
+	pasteSeen := false
+	readsAfterPaste := 0
+	nextAfterPasteTornScreen := ""
 	enterSeen := false
 	readsAfterEnter := 0
 	runGen := 0
@@ -2409,6 +2412,14 @@ time.sleep(60)`, paneID, sockPath))
 				var resp map[string]any
 				switch req.Method {
 				case "pane.read":
+					if pasteSeen && nextAfterPasteTornScreen != "" {
+						readsAfterPaste++
+						// Read 1 is pasted(), read 2 is gate_enter frame 1 (torn); read 3 flips to full palette.
+						if readsAfterPaste == 3 {
+							screen = nextAfterPasteTornScreen
+							nextAfterPasteTornScreen = ""
+						}
+					}
 					if enterSeen && retryAfterEnterScreen != "" {
 						readsAfterEnter++
 						if readsAfterEnter >= 12 {
@@ -2417,6 +2428,8 @@ time.sleep(60)`, paneID, sockPath))
 					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
 				case "pane.send_text":
+					pasteSeen = true
+					readsAfterPaste = 0
 					if nextAfterPaste != "" {
 						screen = nextAfterPaste
 						nextAfterPaste = ""
@@ -2580,6 +2593,9 @@ if sub == "read":
 			nextAfterPasteStatus = ""
 			nextAfterPasteWF = ""
 			retryAfterEnterScreen = ""
+			pasteSeen = false
+			readsAfterPaste = 0
+			nextAfterPasteTornScreen = ""
 			enterSeen = false
 			readsAfterEnter = 0
 			mu.Unlock()
@@ -2609,6 +2625,9 @@ if sub == "read":
 			nextAfterPasteStatus = ""
 			nextAfterPasteWF = ""
 			retryAfterEnterScreen = ""
+			pasteSeen = false
+			readsAfterPaste = 0
+			nextAfterPasteTornScreen = ""
 			enterSeen = false
 			readsAfterEnter = 0
 			mu.Unlock()
@@ -2659,6 +2678,20 @@ if sub == "read":
 	pasteRPC := recordedHerdrRPC{Method: "pane.send_text", Params: map[string]any{"pane_id": paneID, "text": "\x1b[200~/compact\x1b[201~"}}
 	escRPC := recordedHerdrRPC{Method: "pane.send_keys", Params: map[string]any{"pane_id": paneID, "keys": []any{"esc"}}}
 	enterRPC := recordedHerdrRPC{Method: "pane.send_keys", Params: map[string]any{"pane_id": paneID, "keys": []any{"enter"}}}
+
+	runCase("torn_frame_before_palette_succeeds", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = "\n\n────────────────────────────────────────────────────────\n"
+		nextAfterPasteTornScreen = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
 
 	runCase("delay_0ms_succeeds", func() {
 		setSess("idle", "")

@@ -1933,6 +1933,7 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 	subagentScreen := rule + "\n❯ Message @worker…\n" + rule + "\n  ◯ main\n  ● worker  doing work\n"
 	listScreen := rule + "\n❯ \n" + rule + "\n  ❯ ● main\n  ↑/↓ to select · Enter to switch\n"
 	afterEnterScreen := "● Compacted\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	tornScreen := "\n\n" + rule + "\n"
 
 	writeSess := func(t *testing.T, home string, pid, start int64, status, wf string) {
 		t.Helper()
@@ -1948,8 +1949,18 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 		gate              string // default "free"
 		msg               string // default "/compact"
 		initStatus        string // default "idle" (use "<empty>" for explicit "")
+		pasteScreen       string // default paletteScreen
 		pasteStatus       string
 		pasteWF           string
+		preTornReads      int // when > 0, first N gateEnter screen reads stay pasteScreen, next read flips to preNextScreen
+		preScreenAt       int // 1-based pre-Escape sleep when screen transitions to preNextScreen (0 = none)
+		preNextScreen     string
+		preStatusAt       int // 1-based pre-Escape sleep when session status transitions (0 = none)
+		preNextStatus     string
+		preNextWF         string
+		preMovePaneAt     int // 1-based pre-Escape sleep when tmux pane moves away (tmux only)
+		preFrontFailAt    int // 1-based pre-Escape sleep when front() fails
+		tmuxOnly          bool
 		screenAfterPolls  int // 1-based palette poll number when screen transitions (0 = never)
 		nextScreen        string
 		thenAfterPolls    int // a second transition, after nextScreen (0 = none)
@@ -1965,6 +1976,8 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 		wantExit          int
 		wantEscapes       int
 		wantEnters        int
+		wantPreSleeps     int
+		wantPreReads      int // when > 0, assert exact herdr pane.read count between pasted() and Escape/exit
 		wantPaletteSleeps int
 	}{
 		{
@@ -1974,6 +1987,7 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantExit:          0,
 			wantEscapes:       1,
 			wantEnters:        1,
+			wantPreReads:      1,
 			wantPaletteSleeps: 1,
 		},
 		{
@@ -2277,6 +2291,120 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantEnters:        1,
 			wantPaletteSleeps: 1,
 		},
+		{
+			name:              "pre_escape_torn_frame_then_palette_succeeds",
+			pasteScreen:       tornScreen,
+			preTornReads:      1,
+			preNextScreen:     paletteScreen,
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPreSleeps:     1,
+			wantPreReads:      2,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "pre_escape_torn_5_frames_6th_palette_succeeds",
+			pasteScreen:       tornScreen,
+			preScreenAt:       gatedPaletteOdd - 1,
+			preNextScreen:     paletteScreen,
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPreSleeps:     gatedPaletteOdd - 1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "pre_escape_torn_then_main_no_escape_succeeds",
+			pasteScreen:       tornScreen,
+			preScreenAt:       2,
+			preNextScreen:     mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       0,
+			wantEnters:        1,
+			wantPreSleeps:     2,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_torn_then_subagent_refuses_16_no_escape",
+			pasteScreen:       tornScreen,
+			preScreenAt:       2,
+			preNextScreen:     subagentScreen,
+			wantExit:          16,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     2,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_torn_then_question_refuses_5_no_escape",
+			pasteScreen:       tornScreen,
+			preStatusAt:       2,
+			preNextStatus:     "waiting",
+			preNextWF:         "permission prompt",
+			wantExit:          5,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     2,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_torn_idle_gate_busy_refuses_5_no_escape",
+			gate:              "idle",
+			pasteScreen:       tornScreen,
+			preStatusAt:       1,
+			preNextStatus:     "busy",
+			wantExit:          5,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     1,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_torn_front_lost_refuses_16_no_escape",
+			pasteScreen:       tornScreen,
+			preFrontFailAt:    2,
+			wantExit:          16,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     2,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_torn_pane_moved_exits_22_no_escape",
+			pasteScreen:       tornScreen,
+			preMovePaneAt:     2,
+			tmuxOnly:          true,
+			wantExit:          exitTmuxPaneMoved,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     2,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_6_torn_frames_refuses_16_no_escape",
+			pasteScreen:       tornScreen,
+			wantExit:          16,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPreSleeps:     gatedPaletteOdd - 1,
+			wantPreReads:      gatedPaletteOdd + 1, // 6 in pre-Escape loop + 1 in owned()
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "pre_escape_main_immediate_no_sleep_no_escape",
+			pasteScreen:       mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       0,
+			wantEnters:        1,
+			wantPreSleeps:     0,
+			wantPreReads:      2, // 1 in pre-Escape check + 1 in owned()
+			wantPaletteSleeps: 0,
+		},
 	}
 
 	for _, tc := range cases {
@@ -2294,121 +2422,152 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 		} else if initStatus == "<empty>" {
 			initStatus = ""
 		}
+		pasteScr := tc.pasteScreen
+		if pasteScr == "" {
+			pasteScr = paletteScreen
+		}
 
-		t.Run("herdr/"+tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			uid := uint32(os.Geteuid())
-			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
-			writeSess(t, home, pid, start, initStatus, "")
-			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
-			if err != nil {
-				t.Fatal(err)
-			}
-			val := NewPathValidator(home, uid, procRoot)
+		if !tc.tmuxOnly {
+			t.Run("herdr/"+tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				uid := uint32(os.Geteuid())
+				procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+				writeSess(t, home, pid, start, initStatus, "")
+				loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+				if err != nil {
+					t.Fatal(err)
+				}
+				val := NewPathValidator(home, uid, procRoot)
 
-			var mu sync.Mutex
-			curScreen := idleSuggestionScreen
-			escapes := 0
-			enters := 0
-			readsAfterEnter := 0
-			paletteSleeps := 0
-			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+				var mu sync.Mutex
+				curScreen := idleSuggestionScreen
+				pastedDone := false
+				postPasteReads := 0
+				escapes := 0
+				enters := 0
+				readsAfterEnter := 0
+				preSleeps := 0
+				paletteSleeps := 0
+				fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-			sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
-				mu.Lock()
-				defer mu.Unlock()
-				switch method {
-				case "pane.read":
-					if enters > 0 && tc.retryScreen != "" {
-						readsAfterEnter++
-						if readsAfterEnter >= 12 {
-							curScreen = tc.retryScreen
-						}
-					}
-					return map[string]any{"read": map[string]any{"text": curScreen}}, nil
-				case "pane.send_text":
-					curScreen = paletteScreen
-					if tc.pasteStatus != "" {
-						writeSess(t, home, pid, start, tc.pasteStatus, tc.pasteWF)
-					}
-					return map[string]any{"ok": true}, nil
-				case "pane.send_keys":
-					keys, _ := params["keys"].([]any)
-					for _, k := range keys {
-						switch fmt.Sprint(k) {
-						case "esc":
-							escapes++
-						case "enter":
-							enters++
-							if tc.retryScreen == "" {
-								curScreen = afterEnterScreen
+				sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch method {
+					case "pane.read":
+						if pastedDone && escapes == 0 && enters == 0 {
+							postPasteReads++
+							// Read 1 is pasted(); reads 2..1+preTornReads stay torn; next read flips to preNextScreen.
+							if tc.preTornReads > 0 && postPasteReads == 1+tc.preTornReads+1 {
+								curScreen = tc.preNextScreen
 							}
 						}
+						if enters > 0 && tc.retryScreen != "" {
+							readsAfterEnter++
+							if readsAfterEnter >= 12 {
+								curScreen = tc.retryScreen
+							}
+						}
+						return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+					case "pane.send_text":
+						pastedDone = true
+						curScreen = pasteScr
+						if tc.pasteStatus != "" {
+							writeSess(t, home, pid, start, tc.pasteStatus, tc.pasteWF)
+						}
+						return map[string]any{"ok": true}, nil
+					case "pane.send_keys":
+						keys, _ := params["keys"].([]any)
+						for _, k := range keys {
+							switch fmt.Sprint(k) {
+							case "esc":
+								escapes++
+							case "enter":
+								enters++
+								if tc.retryScreen == "" {
+									curScreen = afterEnterScreen
+								}
+							}
+						}
+						return map[string]any{"ok": true}, nil
 					}
 					return map[string]any{"ok": true}, nil
+				})
+				val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+				ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+				ps.SetRuntimeDirForTest(t.TempDir())
+				ps.nowFn = func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return fakeNow
 				}
-				return map[string]any{"ok": true}, nil
-			})
-			val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
-			ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
-			ps.SetRuntimeDirForTest(t.TempDir())
-			ps.nowFn = func() time.Time {
-				mu.Lock()
-				defer mu.Unlock()
-				return fakeNow
-			}
-			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
-				mu.Lock()
-				defer mu.Unlock()
-				if escapes > 0 && d == gatedPaletteStep {
-					paletteSleeps++
-					if tc.clockStepPerPoll > 0 {
-						fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+				ps.sleepFn = func(ctx context.Context, d time.Duration) error {
+					mu.Lock()
+					defer mu.Unlock()
+					if escapes == 0 && d == gatedPaletteStep {
+						preSleeps++
+						if tc.preFrontFailAt > 0 && preSleeps == tc.preFrontFailAt {
+							_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":1,"sessionId":"00000000-0000-4000-8000-000000000000","status":"idle"}`), 0o600)
+						}
+						if tc.preStatusAt > 0 && preSleeps == tc.preStatusAt {
+							writeSess(t, home, pid, start, tc.preNextStatus, tc.preNextWF)
+						}
+						if tc.preScreenAt > 0 && preSleeps == tc.preScreenAt {
+							curScreen = tc.preNextScreen
+						}
+					} else if escapes > 0 && d == gatedPaletteStep {
+						paletteSleeps++
+						if tc.clockStepPerPoll > 0 {
+							fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+						}
+						if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
+							_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
+						} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
+							writeSess(t, home, pid, start, initStatus, "")
+						}
+						if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
+							writeSess(t, home, pid, start, "", "")
+						} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
+							writeSess(t, home, pid, start, initStatus, "")
+						}
+						if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
+							writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
+						}
+						if tc.screenAfterPolls > 0 && paletteSleeps == tc.screenAfterPolls {
+							curScreen = tc.nextScreen
+						}
+						if tc.thenAfterPolls > 0 && paletteSleeps == tc.thenAfterPolls {
+							curScreen = tc.thenScreen
+						}
 					}
-					if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
-						_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
-					} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
-						writeSess(t, home, pid, start, initStatus, "")
-					}
-					if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
-						writeSess(t, home, pid, start, "", "")
-					} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
-						writeSess(t, home, pid, start, initStatus, "")
-					}
-					if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
-						writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
-					}
-					if tc.screenAfterPolls > 0 && paletteSleeps == tc.screenAfterPolls {
-						curScreen = tc.nextScreen
-					}
-					if tc.thenAfterPolls > 0 && paletteSleeps == tc.thenAfterPolls {
-						curScreen = tc.thenScreen
-					}
+					return nil
 				}
-				return nil
-			}
 
-			res := ps.Send(context.Background(), proto.PaneSendParams{
-				OpID:    proto.NewOpID(time.Now()),
-				Mode:    "herdr",
-				Pane:    "w1:p1",
-				Socket:  sock,
-				PID:     pid,
-				Start:   start,
-				SID:     sid,
-				LenSpec: strconv.Itoa(len(msg)),
-				Text:    []byte(msg),
-				Gate:    gate,
+				res := ps.Send(context.Background(), proto.PaneSendParams{
+					OpID:    proto.NewOpID(time.Now()),
+					Mode:    "herdr",
+					Pane:    "w1:p1",
+					Socket:  sock,
+					PID:     pid,
+					Start:   start,
+					SID:     sid,
+					LenSpec: strconv.Itoa(len(msg)),
+					Text:    []byte(msg),
+					Gate:    gate,
+				})
+				mu.Lock()
+				gotEsc, gotEnt, gotPreSleeps, gotSleeps, gotPreReads := escapes, enters, preSleeps, paletteSleeps, postPasteReads-1
+				mu.Unlock()
+				if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || gotPreSleeps != tc.wantPreSleeps || gotSleeps != tc.wantPaletteSleeps {
+					t.Fatalf("got (exit=%d esc=%d enter=%d preSleeps=%d paletteSleeps=%d), want (exit=%d esc=%d enter=%d preSleeps=%d paletteSleeps=%d)",
+						res.Exit, gotEsc, gotEnt, gotPreSleeps, gotSleeps,
+						tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPreSleeps, tc.wantPaletteSleeps)
+				}
+				if tc.wantPreReads > 0 && gotPreReads != tc.wantPreReads {
+					t.Fatalf("pre-Escape/owned pane.read count = %d, want %d", gotPreReads, tc.wantPreReads)
+				}
 			})
-			mu.Lock()
-			gotEsc, gotEnt, gotSleeps := escapes, enters, paletteSleeps
-			mu.Unlock()
-			if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || gotSleeps != tc.wantPaletteSleeps {
-				t.Fatalf("got (exit=%d esc=%d enter=%d paletteSleeps=%d), want (exit=%d esc=%d enter=%d paletteSleeps=%d)",
-					res.Exit, gotEsc, gotEnt, gotSleeps,
-					tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPaletteSleeps)
-			}
-		})
+		}
 
 		t.Run("tmux/"+tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -2438,12 +2597,19 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			afterFile := filepath.Join(stateDir, "after.txt")
 			retryFile := filepath.Join(stateDir, "retry.txt")
 			enterCountFile := filepath.Join(stateDir, "enter_reads")
+			pasteDoneFile := filepath.Join(stateDir, "paste_done")
+			preCountFile := filepath.Join(stateDir, "pre_reads")
+			preNextFile := filepath.Join(stateDir, "pre_next.txt")
+			movedFile := filepath.Join(stateDir, "pane_moved")
 			keysLog := filepath.Join(stateDir, "keys.log")
 			_ = os.WriteFile(screenFile, []byte(idleSuggestionScreen), 0o600)
-			_ = os.WriteFile(paletteFile, []byte(paletteScreen), 0o600)
+			_ = os.WriteFile(paletteFile, []byte(pasteScr), 0o600)
 			_ = os.WriteFile(afterFile, []byte(afterEnterScreen), 0o600)
 			if tc.retryScreen != "" {
 				_ = os.WriteFile(retryFile, []byte(tc.retryScreen), 0o600)
+			}
+			if tc.preTornReads > 0 && tc.preNextScreen != "" {
+				_ = os.WriteFile(preNextFile, []byte(tc.preNextScreen), 0o600)
 			}
 
 			fakeTmux := filepath.Join(binDir, "tmux")
@@ -2470,11 +2636,29 @@ func main() {
 		if strings.Contains(all, "pane_tty") {
 			fmt.Println(%q)
 		} else if strings.Contains(all, "session_id") {
-			fmt.Println("504 $0 %%1")
+			if _, err := os.Stat(%q); err == nil {
+				fmt.Println("504 $9 %%1")
+			} else {
+				fmt.Println("504 $0 %%1")
+			}
 		} else if strings.Contains(all, "session_name") {
 			fmt.Println("s1")
 		}
 	case "capture-pane":
+		if %d > 0 {
+			if _, err := os.Stat(%q); err == nil {
+				if raw, rerr := os.ReadFile(%q); rerr != nil || !strings.Contains(string(raw), "Escape\n") {
+					cntBytes, _ := os.ReadFile(%q)
+					cnt, _ := strconv.Atoi(strings.TrimSpace(string(cntBytes)))
+					cnt++
+					_ = os.WriteFile(%q, []byte(strconv.Itoa(cnt)), 0o600)
+					if cnt == 1+%d+1 {
+						b, _ := os.ReadFile(%q)
+						_ = os.WriteFile(%q, b, 0o600)
+					}
+				}
+			}
+		}
 		if _, err := os.Stat(%q); err == nil {
 			if raw, rerr := os.ReadFile(%q); rerr == nil && strings.Contains(string(raw), "Enter\n") {
 				cntBytes, _ := os.ReadFile(%q)
@@ -2494,6 +2678,7 @@ func main() {
 	case "paste-buffer":
 		b, _ := os.ReadFile(%q)
 		_ = os.WriteFile(%q, b, 0o600)
+		_ = os.WriteFile(%q, []byte("1"), 0o600)
 	case "send-keys":
 		key := args[len(args)-1]
 		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -2509,7 +2694,7 @@ func main() {
 		}
 	}
 }
-`, fakeTTY, retryFile, keysLog, enterCountFile, enterCountFile, retryFile, screenFile, screenFile, paletteFile, screenFile, keysLog, retryFile, afterFile, screenFile)
+`, fakeTTY, movedFile, tc.preTornReads, pasteDoneFile, keysLog, preCountFile, preCountFile, tc.preTornReads, preNextFile, screenFile, retryFile, keysLog, enterCountFile, enterCountFile, retryFile, screenFile, screenFile, paletteFile, screenFile, pasteDoneFile, keysLog, retryFile, afterFile, screenFile)
 			if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2524,6 +2709,7 @@ func main() {
 			ps.SetRuntimeDirForTest(t.TempDir())
 			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 			ps.nowFn = func() time.Time { return fakeNow }
+			preSleeps := 0
 			paletteSleeps := 0
 			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
 				if d == gatedPastePause && tc.pasteStatus != "" {
@@ -2554,6 +2740,20 @@ func main() {
 						if tc.thenAfterPolls > 0 && paletteSleeps == tc.thenAfterPolls {
 							_ = os.WriteFile(screenFile, []byte(tc.thenScreen), 0o600)
 						}
+					} else {
+						preSleeps++
+						if tc.preMovePaneAt > 0 && preSleeps == tc.preMovePaneAt {
+							_ = os.WriteFile(movedFile, []byte("1"), 0o600)
+						}
+						if tc.preFrontFailAt > 0 && preSleeps == tc.preFrontFailAt {
+							_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":1,"sessionId":"00000000-0000-4000-8000-000000000000","status":"idle"}`), 0o600)
+						}
+						if tc.preStatusAt > 0 && preSleeps == tc.preStatusAt {
+							writeSess(t, home, pid, start, tc.preNextStatus, tc.preNextWF)
+						}
+						if tc.preScreenAt > 0 && preSleeps == tc.preScreenAt {
+							_ = os.WriteFile(screenFile, []byte(tc.preNextScreen), 0o600)
+						}
 					}
 				}
 				return nil
@@ -2576,10 +2776,10 @@ func main() {
 			rawKeys, _ := os.ReadFile(keysLog)
 			gotEsc := strings.Count(string(rawKeys), "Escape\n")
 			gotEnt := strings.Count(string(rawKeys), "Enter\n")
-			if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || paletteSleeps != tc.wantPaletteSleeps {
-				t.Fatalf("got (exit=%d esc=%d enter=%d paletteSleeps=%d keys=%q), want (exit=%d esc=%d enter=%d paletteSleeps=%d)",
-					res.Exit, gotEsc, gotEnt, paletteSleeps, string(rawKeys),
-					tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPaletteSleeps)
+			if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || preSleeps != tc.wantPreSleeps || paletteSleeps != tc.wantPaletteSleeps {
+				t.Fatalf("got (exit=%d esc=%d enter=%d preSleeps=%d paletteSleeps=%d keys=%q), want (exit=%d esc=%d enter=%d preSleeps=%d paletteSleeps=%d)",
+					res.Exit, gotEsc, gotEnt, preSleeps, paletteSleeps, string(rawKeys),
+					tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPreSleeps, tc.wantPaletteSleeps)
 			}
 		})
 	}

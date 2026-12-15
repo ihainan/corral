@@ -2523,8 +2523,9 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 }
 
 type tmuxHostWatcher struct {
-	mgr *tmuxWatchManager
-	key tmuxHostKey
+	scanMu sync.Mutex // held for a whole scan: what a scan stores it also publishes before the next begins
+	mgr    *tmuxWatchManager
+	key    tmuxHostKey
 
 	mu            sync.Mutex
 	sessions      map[string]*tmuxWatchedSession // sess.ID → state
@@ -4600,6 +4601,8 @@ func (w *tmuxHostWatcher) pickClientAndSocket() (*ssh.Client, *term.Session, str
 }
 
 func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
+	w.scanMu.Lock()
+	defer w.scanMu.Unlock()
 	if ctx.Err() != nil {
 		return
 	}
