@@ -148,6 +148,7 @@ export function App() {
         __corralBootRetry?: {
           timeoutMs?: number
           revealErrorMs?: number
+          staleInFlightMs?: number
           baseMs?: number
           maxMs?: number
           jitter?: number
@@ -170,11 +171,15 @@ export function App() {
       },
       isHidden: () => document.hidden,
       revealErrorMs: cfg?.revealErrorMs,
+      staleInFlightMs: cfg?.staleInFlightMs,
       baseMs: cfg?.baseMs,
       maxMs: cfg?.maxMs,
       jitter: cfg?.jitter,
       maxRetryAfterMs: cfg?.maxRetryAfterMs,
       onFailure: () => {
+        clearEarly()
+      },
+      onAbortStale: () => {
         clearEarly()
       },
       onErrorStateChange: (state) => {

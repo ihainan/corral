@@ -33,6 +33,7 @@ async function runUnitTests() {
   // Constants sanity
   assert.equal(m.BOOT_TIMEOUT_MS, 20000)
   assert.equal(m.BOOT_ERROR_REVEAL_MS, 3000)
+  assert.equal(m.BOOT_STALE_INFLIGHT_MS, 3000)
   assert.equal(m.BOOT_RETRY_BASE_MS, 500)
   assert.ok(m.BOOT_RETRY_MAX_MS >= 10000 && m.BOOT_RETRY_MAX_MS <= 15000, 'max backoff must be in 10–15s')
   assert.ok(m.BOOT_RETRY_AFTER_MAX_MS > m.BOOT_RETRY_MAX_MS && m.BOOT_RETRY_AFTER_MAX_MS <= 120000)
@@ -264,6 +265,244 @@ async function runUnitTests() {
     await Promise.resolve()
     await Promise.resolve()
     assert.equal(successCount, 0, 'late response after cancel must not take effect')
+  }
+
+  // Stale in-flight abort on resume/online/pageshow/manual retry (Round 2):
+  // - Backgrounding alone never aborts in-flight request.
+  // - < staleInFlightMs (e.g. 1s): returning to foreground coalesces, does not abort/resend.
+  // - >= staleInFlightMs (e.g. 4s): returning to foreground aborts first request and sends fresh one.
+  // - Simultaneous events right after abort/resend coalesce to a single new request.
+  // - Late resolve/reject from aborted request is ignored and does not count as a failure.
+  // - Slow request with no trigger events never reveals error screen.
+  {
+    let clock = 0
+    let nextTid = 1
+    const timers = new Map()
+    const setTimer = (fn, ms) => {
+      const id = nextTid++
+      timers.set(id, { at: clock + ms, fn, ms })
+      return id
+    }
+    const clearTimer = (id) => {
+      timers.delete(id)
+    }
+    let hidden = false
+    const calls = []
+    let successCount = 0
+    let failureCount = 0
+    let abortStaleCount = 0
+    const errorStates = []
+
+    const runner = m.createBootRetryRunner({
+      fetchBootstrap: (signal) => {
+        const rec = { idx: calls.length + 1, signal, resolve: null, reject: null }
+        calls.push(rec)
+        return new Promise((res, rej) => {
+          rec.resolve = res
+          rec.reject = rej
+        })
+      },
+      isHidden: () => hidden,
+      setTimer,
+      clearTimer,
+      now: () => clock,
+      random: () => 0.5,
+      onAbortStale: () => {
+        abortStaleCount++
+      },
+      onFailure: () => {
+        failureCount++
+      },
+      onSuccess: () => {
+        successCount++
+      },
+      onErrorStateChange: (s) => {
+        errorStates.push({ at: clock, state: s })
+      },
+      onUnauthorized: () => {
+        throw new Error('unexpected unauthorized')
+      },
+    })
+
+    runner.start()
+    assert.equal(calls.length, 1)
+
+    // Going to background must NOT abort in-flight request
+    clock = 500
+    hidden = true
+    runner.onVisibilityChange()
+    assert.equal(calls[0].signal.aborted, false, 'backgrounding alone must not abort in-flight request')
+    assert.equal(calls.length, 1)
+
+    // Return to foreground at 1s (< 3s): coalesce, do NOT abort or re-send
+    clock = 1000
+    hidden = false
+    runner.onVisibilityChange()
+    runner.onOnline()
+    runner.onPageShow(true)
+    runner.retryNow()
+    assert.equal(calls[0].signal.aborted, false, 'in-flight < 3s must not be aborted')
+    assert.equal(calls.length, 1, 'in-flight < 3s must coalesce into existing request')
+
+    // Go to background again at 1.5s, return at 4s (>= 3s): MUST abort and re-send once
+    clock = 1500
+    hidden = true
+    runner.onVisibilityChange()
+    assert.equal(calls[0].signal.aborted, false, 'backgrounding must still not abort')
+
+    clock = 4000
+    hidden = false
+    runner.onVisibilityChange()
+    // Multiple simultaneous events right at t=4000ms must coalesce into the single replacement request
+    runner.onOnline()
+    runner.onPageShow(true)
+    runner.retryNow()
+
+    assert.equal(calls[0].signal.aborted, true, 'first request hanging >= 3s must be aborted on foreground resume')
+    assert.equal(abortStaleCount, 1, 'onAbortStale called once for stale abort')
+    assert.equal(calls.length, 2, 'consecutive triggers must only send one replacement request')
+    assert.equal(calls[1].signal.aborted, false, 'replacement request must stay active')
+    assert.equal(failureCount, 0, 'aborted stale request must not count as failure')
+    assert.equal(errorStates.length, 0, 'aborted stale request must not reveal error UI')
+
+    // Late rejection / resolution of aborted request #1 must be completely ignored
+    calls[0].reject({ status: 503, code: 'restarting' })
+    calls[0].resolve({ version: 'stale', user: null, setup_needed: false })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(successCount, 0, 'late success from aborted request must be ignored')
+    assert.equal(failureCount, 0, 'late error from aborted request must be ignored')
+    assert.equal(errorStates.length, 0, 'late error from aborted request must not mutate error state')
+
+    // If replacement request #2 actually fails with 503, backoff must start at attempt 0 (500ms, not 1000ms)
+    calls[1].reject({ status: 503, code: 'restarting' })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(failureCount, 1)
+    const scheduledDelays = [...timers.values()].map((t) => t.ms)
+    assert.ok(scheduledDelays.includes(500), `expected first failure backoff 500ms (attempt 0), got ${JSON.stringify(scheduledDelays)}`)
+  }
+
+  // Verify online, pageshow(true), and retryNow also abort a >=3s hanging first request,
+  // while slow request with no trigger events never reveals error UI.
+  for (const trigger of ['online', 'pageshow', 'manual']) {
+    let clock = 0
+    const calls = []
+    let successCount = 0
+    const errorStates = []
+    const runner = m.createBootRetryRunner({
+      fetchBootstrap: (signal) => {
+        const rec = { signal, resolve: null }
+        calls.push(rec)
+        return new Promise((res) => {
+          rec.resolve = res
+        })
+      },
+      isHidden: () => false,
+      now: () => clock,
+      onSuccess: () => {
+        successCount++
+      },
+      onErrorStateChange: (s) => errorStates.push(s),
+    })
+    runner.start()
+    clock = 3500
+    if (trigger === 'online') runner.onOnline()
+    else if (trigger === 'pageshow') runner.onPageShow(true)
+    else runner.retryNow()
+    assert.equal(calls.length, 2, `${trigger} must abort stale first request and resend`)
+    assert.equal(calls[0].signal.aborted, true, `${trigger} must abort old signal`)
+    calls[1].resolve({ version: 'v1', user: null, setup_needed: false })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(successCount, 1)
+    assert.equal(errorStates.length, 0)
+  }
+
+  // Slow first request with NO trigger events stays silent (no error screen) and succeeds
+  {
+    let clock = 0
+    let resolveFirst = null
+    let successCount = 0
+    const errorStates = []
+    const runner = m.createBootRetryRunner({
+      fetchBootstrap: () =>
+        new Promise((res) => {
+          resolveFirst = res
+        }),
+      isHidden: () => false,
+      now: () => clock,
+      onSuccess: () => {
+        successCount++
+      },
+      onErrorStateChange: (s) => errorStates.push(s),
+    })
+    runner.start()
+    clock = 10000
+    assert.equal(errorStates.length, 0, 'slow request without events must not reveal error UI')
+    resolveFirst({ version: 'v1', user: null, setup_needed: false })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(successCount, 1)
+    assert.equal(errorStates.length, 0)
+  }
+
+  // askEarly integration check: aborting first api() call aborts the underlying early fetch
+  // and the next api() call issues a brand-new fetch rather than reusing the hung early one.
+  {
+    const prevFetch = globalThis.fetch
+    const prevLS = globalThis.localStorage
+    const prevDoc = globalThis.document
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    try {
+      globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+      globalThis.document = { documentElement: { lang: 'en' } }
+      Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, configurable: true, writable: true })
+      const fetchCalls = []
+      globalThis.fetch = (url, init) => {
+        const entry = { url, signal: init?.signal, resolve: null, reject: null }
+        fetchCalls.push(entry)
+        return new Promise((res, rej) => {
+          entry.resolve = res
+          entry.reject = rej
+          init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')), { once: true })
+        })
+      }
+      const i18nUrl = toDataUrl(transpile(readSrc('../src/i18n.ts')))
+      const apiUrl = toDataUrl(
+        transpile(readSrc('../src/api.ts')).replace(/from\s+['"]\.\/i18n['"]/, `from '${i18nUrl}'`),
+      )
+      const apiMod = await import(apiUrl)
+      apiMod.askEarly(['/api/bootstrap', '/api/sessions'])
+      assert.equal(fetchCalls.length, 2)
+      const earlyBoot = fetchCalls[0]
+      const earlySess = fetchCalls[1]
+
+      const ctl1 = new AbortController()
+      const p1 = apiMod.api('GET', '/api/bootstrap', undefined, { signal: ctl1.signal, noEarlyRetry: true })
+      p1.catch(() => {})
+      assert.equal(fetchCalls.length, 2, 'first api() takes early /api/bootstrap without issuing duplicate fetch')
+
+      apiMod.clearEarly()
+      ctl1.abort()
+      assert.equal(earlyBoot.signal.aborted, true, 'aborting first bootstrap api() must abort early bootstrap fetch')
+      assert.equal(earlySess.signal.aborted, true, 'clearEarly must abort sibling early fetches')
+      await assert.rejects(() => p1, (e) => e && e.status === 0 && e.code === 'aborted')
+
+      const ctl2 = new AbortController()
+      const p2 = apiMod.api('GET', '/api/bootstrap', undefined, { signal: ctl2.signal, noEarlyRetry: true })
+      assert.equal(fetchCalls.length, 3, 'second bootstrap api() must issue a brand-new fetch')
+      assert.equal(fetchCalls[2].url, '/api/bootstrap')
+      assert.equal(fetchCalls[2].signal.aborted, false)
+      fetchCalls[2].resolve(new Response(JSON.stringify({ version: 'v2', user: null, setup_needed: false }), { status: 200 }))
+      const out = await p2
+      assert.equal(out.version, 'v2')
+    } finally {
+      globalThis.fetch = prevFetch
+      globalThis.localStorage = prevLS
+      globalThis.document = prevDoc
+      if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav)
+    }
   }
 
   console.log('boot-retry unit tests: ok')
@@ -1094,6 +1333,67 @@ async function runBrowserTests() {
       await waitFor(`!!document.querySelector('.auth h1') && !document.querySelector('.shell')`, 'S12b RequireTwoStepPage rendered after retry')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S12 (must_change_password & mfa_required flows unchanged): ok')
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 13: First request (askEarly) hangs with default 20s timeout;
+    //              returning to foreground after staleInFlightMs aborts it
+    //              and enters the page within 2s (without waiting 20s)
+    // -----------------------------------------------------------------------
+    {
+      const dest = '/keys?case=stale-hang#resume'
+      let firstReqClosed = false
+      scenario = {
+        bootstrapHandler: (req, res, n) => {
+          if (n === 1) {
+            req.on('close', () => {
+              firstReqClosed = true
+            })
+            stats.openHolders.push(() => res.destroy())
+            return // never responds
+          }
+          sendJson(res, bootPayload())
+        },
+        sessionsFailCount: 0,
+        hostsFailCount: 0,
+        sharedFailCount: 0,
+      }
+      const visHook = `
+        window.__fakeHidden = false;
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__fakeHidden });
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.__fakeHidden ? 'hidden' : 'visible') });
+      `
+      // Keep default 20s timeoutMs! Only override staleInFlightMs so test runs quickly.
+      await openScenario(dest, { staleInFlightMs: 300, revealErrorMs: 3000 }, visHook)
+      await waitCondition(() => stats.bootstrapReqs === 1, 'S13 first hanging request received')
+
+      // Backgrounding must NOT abort request #1
+      await evalJS(`window.__fakeHidden = true; document.dispatchEvent(new Event('visibilitychange'))`)
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(firstReqClosed, false, 'S13 backgrounding alone must not abort in-flight request')
+      assert.equal(stats.bootstrapReqs, 1)
+
+      // Returning before staleInFlightMs (< 300ms) must NOT abort or re-send
+      await evalJS(`window.__fakeHidden = false; document.dispatchEvent(new Event('visibilitychange'))`)
+      await new Promise((r) => setTimeout(r, 50))
+      assert.equal(stats.bootstrapReqs, 1, 'S13 resume before stale threshold must coalesce')
+
+      // Wait past staleInFlightMs (total > 350ms), still no error screen shown
+      await evalJS(`window.__fakeHidden = true; document.dispatchEvent(new Event('visibilitychange'))`)
+      await new Promise((r) => setTimeout(r, 260))
+      assert.equal(await evalJS(`!!document.querySelector('[role="status"]')`), false, 'S13 hanging first request must not show error screen')
+      const tokenBefore = await evalJS(`window.__bootPageToken`)
+
+      // Return to foreground -> must abort hung askEarly request and enter page within 2s!
+      const triggeredAt = Date.now()
+      await evalJS(`window.__fakeHidden = false; document.dispatchEvent(new Event('visibilitychange'))`)
+      await waitFor(`document.querySelector('.shell') !== null`, 'S13 enter app quickly after foreground resume', 2000)
+      const elapsedMs = Date.now() - triggeredAt
+      assert.ok(elapsedMs < 2000, `S13 must recover within 2s (took ${elapsedMs}ms)`)
+      await waitCondition(() => firstReqClosed, 'S13 hung askEarly request must be aborted on server', 2000)
+      assert.equal(stats.bootstrapReqs, 2, 'S13 must issue exactly one fresh replacement request')
+      await assertNoReloadAndSingleBoot(dest, tokenBefore)
+      console.log(`S13 (hung askEarly aborted on foreground resume in ${elapsedMs}ms): ok`)
     }
 
     // -----------------------------------------------------------------------

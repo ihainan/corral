@@ -5,6 +5,7 @@
 
 export const BOOT_TIMEOUT_MS = 20_000
 export const BOOT_ERROR_REVEAL_MS = 3_000
+export const BOOT_STALE_INFLIGHT_MS = 3_000
 export const BOOT_RETRY_BASE_MS = 500
 export const BOOT_RETRY_MAX_MS = 12_000
 export const BOOT_RETRY_JITTER = 0.15
@@ -124,7 +125,9 @@ export interface BootRetryRunnerOptions<T> {
   onErrorStateChange: (state: BootErrorState | null) => void
   onUnauthorized?: (err: unknown) => void
   onFailure?: (err: unknown) => void
+  onAbortStale?: () => void
   revealErrorMs?: number
+  staleInFlightMs?: number
   baseMs?: number
   maxMs?: number
   jitter?: number
@@ -146,6 +149,7 @@ export interface BootRetryRunner {
 
 export function createBootRetryRunner<T>(opts: BootRetryRunnerOptions<T>): BootRetryRunner {
   const revealErrorMs = opts.revealErrorMs ?? BOOT_ERROR_REVEAL_MS
+  const staleInFlightMs = opts.staleInFlightMs ?? BOOT_STALE_INFLIGHT_MS
   const now = opts.now ?? Date.now
   const random = opts.random ?? Math.random
   const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
@@ -158,6 +162,7 @@ export function createBootRetryRunner<T>(opts: BootRetryRunnerOptions<T>): BootR
   let attempt = 0
   let autoRetrying = false
   let startedAt = 0
+  let attemptStartedAt = 0
   let lastErrorState: BootErrorState | null = null
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let revealTimer: ReturnType<typeof setTimeout> | null = null
@@ -196,6 +201,7 @@ export function createBootRetryRunner<T>(opts: BootRetryRunnerOptions<T>): BootR
     if (disposed || done || inFlight) return
     clearRetryTimer()
     inFlight = true
+    attemptStartedAt = now()
     const mySeq = ++seq
     const ctl = new AbortController()
     activeCtl = ctl
@@ -269,8 +275,23 @@ export function createBootRetryRunner<T>(opts: BootRetryRunnerOptions<T>): BootR
   }
 
   const triggerImmediate = (manual: boolean) => {
-    if (disposed || done || inFlight) return
-    if (!manual && (!autoRetrying || opts.isHidden())) return
+    if (disposed || done) return
+    if (!manual && opts.isHidden()) return
+    if (inFlight) {
+      if (now() - attemptStartedAt < staleInFlightMs) return
+      // Request has been hanging past staleInFlightMs: abort it without
+      // counting it as a failure and immediately issue a fresh attempt.
+      seq++
+      const oldCtl = activeCtl
+      activeCtl = null
+      inFlight = false
+      opts.onAbortStale?.()
+      oldCtl?.abort()
+      attempt = 0
+      runAttempt()
+      return
+    }
+    if (!manual && !autoRetrying) return
     attempt = 0
     runAttempt()
   }

@@ -708,7 +708,10 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
     try {
       const asked = method === 'GET' && body === undefined ? takeEarly(path) : undefined
       // (Its time out and its cancelling are this request's, as if asked now.)
-      if (asked) ctl.signal.addEventListener('abort', () => asked.ctl.abort())
+      if (asked) {
+        if (ctl.signal.aborted) asked.ctl.abort()
+        else ctl.signal.addEventListener('abort', () => asked.ctl.abort(), { once: true })
+      }
       const fresh = () =>
         fetch(path, {
           method,
