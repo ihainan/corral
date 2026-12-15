@@ -1284,7 +1284,7 @@ window.__measureDirInput = function() {
   document.documentElement.classList.add('term-mode');
   document.body.innerHTML =
     '<div class="dialog new-agent-dialog" style="width:100%;max-width:520px;padding:16px;">' +
-      '<div class="field"><label>Session</label><select class="select"><option>host-a · herdr</option></select></div>' +
+      '<div class="field"><label>Session</label><select class="select"><option>dev-host · herdr</option></select></div>' +
       '<div class="field"><label>Directory</label>' +
         '<div class="new-agent-dir-box">' +
           '<div class="new-agent-dir-field">' +
@@ -1315,8 +1315,8 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
 
   const rows = [
     { host: 'Home Services', name: isZh ? '默认会话' : 'Default session', mux: 'herdr', selected: false },
-    { host: 'host-a', name: 'Demo Services', mux: 'herdr', selected: true },
-    { host: 'host-a', name: 'corral-dev-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
+    { host: 'dev-host', name: 'Demo Services', mux: 'herdr', selected: true },
+    { host: 'dev-host', name: 'corral-dev-3-very-long-production-workspace-cluster-session-name-0123456789', mux: 'herdr', selected: false, isLong: true },
     { host: 'gpu-node-alpha', name: 'training-pipeline-multi-gpu-tmux-session-long-identifier-9876543210', mux: 'tmux', selected: false, isLong: true },
   ];
   const optRowHtml = (r) =>
@@ -1344,7 +1344,7 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
         '<div class="convo-list-group is-tree">' +
           '<button type="button" class="convo-list-head is-tree">' +
             HERDR_G +
-            '<span class="convo-list-gname mux-name">host-a · Demo Services · herdr</span>' +
+            '<span class="convo-list-gname mux-name">dev-host · Demo Services · herdr</span>' +
             '<span class="convo-list-gcount">1</span>' +
           '</button>' +
           '<div class="convo-list-tree">' +
@@ -1738,7 +1738,7 @@ window.__measureMediumAndLight = function() {
       '<button class="btn preset-chip">+ Slack</button>' +
     '</div>' +
     '<table class="desk-table desk-audit"><thead><tr><th class="desk-col-time">Time</th><th class="desk-col-user">User</th><th class="desk-col-act">Act</th><th class="desk-col-target">Target</th><th>Detail</th><th class="desk-col-ip">IP</th></tr></thead>' +
-      '<tbody><tr><td>12:20</td><td>dev</td><td>Sign in</td><td>host-a</td><td>ok</td><td class="desk-col-ip tnum" id="audit-ip">198.51.100.10</td></tr></tbody></table>' +
+      '<tbody><tr><td>12:20</td><td>dev</td><td>Sign in</td><td>dev-host</td><td>ok</td><td class="desk-col-ip tnum" id="audit-ip">198.51.100.10</td></tr></tbody></table>' +
     '<table class="desk-table desk-users"><thead><tr><th class="desk-col-user">User</th><th class="desk-col-role">Role</th><th class="desk-col-state">State</th><th class="desk-col-signIn">Sign-in</th><th class="desk-col-sessions">Sessions</th><th class="desk-col-active">Active</th><th class="desk-col-created">Created</th><th class="desk-col-menu"></th></tr></thead>' +
       '<tbody><tr><td>dev</td><td class="desk-col-role" id="user-role">Administrator</td><td>Enabled</td><td>Password</td><td>4</td><td>now</td><td>10-18</td><td></td></tr></tbody></table>';
 
@@ -3042,7 +3042,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         {
           const hostBoth = {
             id: 101,
-            name: 'host-a',
+            name: 'dev-host',
             address: '10.0.0.10',
             port: 22,
             username: 'dev',
@@ -3072,10 +3072,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               agents: { claude: 'installed', codex: 'installed', opencode: 'missing', agy: 'missing', devin: 'missing' },
             },
           }
-          const hDef = mkLiveSess('sh-def', 101, 'host-a', 'herdr', 'default')
-          const hNum = mkLiveSess('sh-num', 101, 'host-a', 'herdr', '3')
-          const hRaw = mkLiveSess('sh-raw', 101, 'host-a', 'herdr', 'corral-dev-3')
-          const hNamed = mkLiveSess('sh-named', 101, 'host-a', 'herdr', 'demo', 'Demo Services')
+          const hDef = mkLiveSess('sh-def', 101, 'dev-host', 'herdr', 'default')
+          const hNum = mkLiveSess('sh-num', 101, 'dev-host', 'herdr', '3')
+          const hRaw = mkLiveSess('sh-raw', 101, 'dev-host', 'herdr', 'corral-dev-3')
+          const hNamed = mkLiveSess('sh-named', 101, 'dev-host', 'herdr', 'demo', 'Demo Services')
           const tWork = mkLiveSess('st-work', 102, 'gpu-tmux', 'tmux', 'work')
           const tDef = mkLiveSess('st-def', 102, 'gpu-tmux', 'tmux', 'default')
 
