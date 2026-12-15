@@ -2615,6 +2615,20 @@ button.gch-ut:hover { background: var(--term-hover); }
   border-color: color-mix(in srgb, var(--term-accent-text) 46%, var(--term-line));
 }
 .convo-bar-bg:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
+.convo-bar-bg.is-ended {
+  border-color: var(--term-line);
+  background: var(--term-hover);
+  color: var(--term-fg-2);
+}
+.convo-bar-bg.is-ended:hover {
+  background: color-mix(in srgb, var(--term-fg) 10%, transparent);
+  color: var(--term-fg);
+}
+.convo-bar-bg.is-ended[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--term-fg) 14%, transparent);
+  border-color: var(--term-fg-3);
+  color: var(--term-fg);
+}
 .convo-bar-bg-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--term-accent-text); }
 @media (pointer: coarse), (any-pointer: coarse) {
   .convo-bar-bg::after { content: ''; position: absolute; inset: -12px -4px; min-width: 44px; min-height: 44px; }
