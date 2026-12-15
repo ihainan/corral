@@ -48,6 +48,7 @@ type AgentLaunchInfo struct {
 	Models             map[string]AgentModelPreview `json:"models,omitempty"`
 	Preflight          AgentPreflightResult         `json:"preflight"`
 	InferredFromConfig bool                         `json:"inferred_from_config"`
+	ClaudeEnvUnknown   bool                         `json:"claude_env_unknown,omitempty"`
 }
 
 type agentLaunchCacheKey struct {
@@ -619,9 +620,71 @@ tsock=$4
 hsock=$5
 chk_agents=$6
 py_src=$7
-` + agentExtraPathSh + `
+shbase=${SHELL:-/bin/sh}
+shbase=${shbase##*/}
+lenv_b="__CORRAL_LENV_B_9e4a__"
+lenv_e="__CORRAL_LENV_E_9e4a__"
+lenv_out=
+lenv_ok=0
+lpath=
+cenv_m=
+cenv_ef=
+case "$shbase" in
+  bash|zsh|sh|dash|ksh|ash|fish)
+    if command -v timeout >/dev/null 2>&1; then
+      lenv_out=$(timeout 2 "${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_LENV_B_9e4a__; env; echo __CORRAL_LENV_E_9e4a__' </dev/null 2>/dev/null || true)
+    else
+      lenv_out=$("${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_LENV_B_9e4a__; env; echo __CORRAL_LENV_E_9e4a__' </dev/null 2>/dev/null || true)
+    fi
+    ;;
+esac
+if [ -n "$lenv_out" ]; then
+  lenv_in=0
+  while IFS= read -r lenv_ln; do
+    if [ "$lenv_ln" = "$lenv_b" ]; then
+      lenv_in=1
+      lpath=
+      cenv_m=
+      cenv_ef=
+    elif [ "$lenv_ln" = "$lenv_e" ]; then
+      if [ "$lenv_in" = 1 ]; then
+        lenv_ok=1
+        break
+      fi
+    elif [ "$lenv_in" = 1 ]; then
+      case "$lenv_ln" in
+        PATH=*) lpath=${lenv_ln#PATH=} ;;
+        ANTHROPIC_MODEL=*) cenv_m=${lenv_ln#ANTHROPIC_MODEL=} ;;
+        CLAUDE_CODE_EFFORT_LEVEL=*) cenv_ef=${lenv_ln#CLAUDE_CODE_EFFORT_LEVEL=} ;;
+      esac
+    fi
+  done <<EOF_LENV
+$lenv_out
+EOF_LENV
+fi
+if [ "$lenv_ok" = 1 ] && [ -n "$lpath" ]; then
+  PATH="` + sshx.CommonUserPath + `:$lpath:$PATH"
+else
+  PATH="` + sshx.CommonUserPath + `:$PATH"
+fi
+` + agentSupplementPathBody + `
 export PATH
 say() { printf '\n%s %s=%s\n' "$N" "$1" "$2"; }
+if [ "$lenv_ok" = 1 ]; then
+  if [ -n "$cenv_m" ]; then
+    export ANTHROPIC_MODEL="$cenv_m"
+  else
+    unset ANTHROPIC_MODEL
+  fi
+  if [ -n "$cenv_ef" ]; then
+    export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"
+  else
+    unset CLAUDE_CODE_EFFORT_LEVEL
+  fi
+else
+  unset ANTHROPIC_MODEL CLAUDE_CODE_EFFORT_LEVEL
+  say claude_env_unknown 1
+fi
 d=$raw_dir
 case "$d" in
   "~") d=$HOME ;;
@@ -681,38 +744,6 @@ case "$backend" in
     ;;
 esac
 if command -v python3 >/dev/null 2>&1; then
-  cenv_b="__CORRAL_CENV_B_9e4a__"
-  cenv_e="__CORRAL_CENV_E_9e4a__"
-  cenv_out=
-  case "$shbase" in
-    bash|zsh|sh|dash|ksh|ash)
-      cenv_out=$("${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_CENV_B_9e4a__; printf "M=%s\nE=%s\n" "${ANTHROPIC_MODEL-}" "${CLAUDE_CODE_EFFORT_LEVEL-}"; echo __CORRAL_CENV_E_9e4a__' </dev/null 2>/dev/null || true)
-      ;;
-    fish)
-      cenv_out=$("${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_CENV_B_9e4a__; printf "M=%s\nE=%s\n" "$ANTHROPIC_MODEL" "$CLAUDE_CODE_EFFORT_LEVEL"; echo __CORRAL_CENV_E_9e4a__' </dev/null 2>/dev/null || true)
-      ;;
-  esac
-  if [ -n "$cenv_out" ]; then
-    cenv_in=0
-    cenv_m=
-    cenv_ef=
-    while IFS= read -r cenv_ln; do
-      if [ "$cenv_ln" = "$cenv_b" ]; then
-        cenv_in=1
-      elif [ "$cenv_ln" = "$cenv_e" ]; then
-        if [ "$cenv_in" = 1 ]; then break; fi
-      elif [ "$cenv_in" = 1 ]; then
-        case "$cenv_ln" in
-          M=*) cenv_m=${cenv_ln#M=} ;;
-          E=*) cenv_ef=${cenv_ln#E=} ;;
-        esac
-      fi
-    done <<EOF_CENV
-$cenv_out
-EOF_CENV
-    [ -n "$cenv_m" ] && export ANTHROPIC_MODEL="$cenv_m"
-    [ -n "$cenv_ef" ] && export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"
-  fi
   python3 -I -c "$py_src" "$N" "$d" 2>/dev/null || true
 fi
 say done 1
@@ -773,6 +804,7 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 
 	info := AgentLaunchInfo{
 		InferredFromConfig: true,
+		ClaudeEnvUnknown:   strings.TrimSpace(kv["claude_env_unknown"]) == "1",
 		Preflight: AgentPreflightResult{
 			Backend:   backend,
 			CheckedAt: checkedAt,

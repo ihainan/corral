@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
+import { api, ApiError, authGen, errorText, type Host, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
 import { formatShortDate, t, type I18nKey } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
@@ -168,9 +168,11 @@ export function NewAgentDialog({
   currentSessionId,
   initialHostId,
   initialHostName,
+  initialSessionId,
   initialDir,
   initialKind,
   lockHost,
+  initialLaunchInfo,
   onDone,
   onOpen,
   onSessionCreated,
@@ -183,9 +185,11 @@ export function NewAgentDialog({
   currentSessionId?: string
   initialHostId?: number
   initialHostName?: string
+  initialSessionId?: string
   initialDir?: string
   initialKind?: StartableAgentKind
   lockHost?: boolean
+  initialLaunchInfo?: AgentLaunchInfoResponse | null
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onSessionCreated?: (s: SessionInfo) => void
@@ -245,17 +249,10 @@ export function NewAgentDialog({
       herdrs,
       parentSessionId: parent?.sessionId,
       initialHostId,
+      initialSessionId,
       currentSessionId,
       lastUsedSessionId: readLastSession(),
     })
-    if (lockHost === false && res.hostMissing && herdrs.length > 0) {
-      return resolveInitialAgentSession({
-        herdrs,
-        parentSessionId: parent?.sessionId,
-        currentSessionId,
-        lastUsedSessionId: readLastSession(),
-      }).sid
-    }
     return res.sid
   })
   const [newHostId, setNewHostId] = useState<number>(() => initialHostId ?? 0)
@@ -295,31 +292,61 @@ export function NewAgentDialog({
   )
   const hostScopedExisting = useMemo(() => {
     if (parent) return herdrs
-    if (hostLock && !herdrs.some((s) => s.host_id === hostLock)) return []
+    if (hostLock) return herdrs.filter((s) => s.host_id === hostLock)
     return herdrs
   }, [parent, hostLock, herdrs])
   const requestedHostHasSessions = !parent && !!hostLock && herdrs.some((s) => s.host_id === hostLock)
   const requestedHostMissing = !parent && !!hostLock && !requestedHostHasSessions
   const canCreateForLockedHost = requestedHostMissing && (hostLockCheck?.pendingState ?? 'none') === 'none' && newMuxOptions.length > 0
+  const canCreateForUnlockedInitialHost =
+    !parent &&
+    !hostLock &&
+    !!initialHostId &&
+    !sess &&
+    !createKind &&
+    selectedNewHost?.id === initialHostId &&
+    newMuxOptions.length > 0
   const canCreateWithoutSessions = !parent && !hostLock && herdrs.length === 0 && sessionPendingState === 'none' && newMuxOptions.length > 0
 
   // Auto-select the recommended new-session option when the target host (or all
   // hosts) currently have no running sessions, and keep createKind compatible if
-  // the user switches target hosts.
+  // the user switches target hosts. If an unlocked initial host has neither
+  // running sessions nor mux capability, fall back cleanly to an existing session.
   useEffect(() => {
     if (parent) return
-    if (canCreateForLockedHost || canCreateWithoutSessions) {
+    if (canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) {
       if (!isNewSessionChoice(sid)) {
         const nextChoice = newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE
         setSid(nextChoice)
         if (selectedNewHost && newHostId !== selectedNewHost.id) setNewHostId(selectedNewHost.id)
       }
+    } else if (!hostLock && hostsLoaded && !sid && herdrs.length > 0) {
+      const fb = resolveInitialAgentSession({
+        herdrs,
+        currentSessionId,
+        lastUsedSessionId: readLastSession(),
+      }).sid
+      if (fb) setSid(fb)
     }
     if (createKind && newMuxOptions.length > 0 && !newMuxOptions.some((o) => o.kind === createKind)) {
       setSid(newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE)
       setNewSessionNameErr('')
     }
-  }, [parent, canCreateForLockedHost, canCreateWithoutSessions, sid, createKind, newMuxOptions, selectedNewHost, newHostId])
+  }, [
+    parent,
+    hostLock,
+    hostsLoaded,
+    herdrs,
+    currentSessionId,
+    canCreateForLockedHost,
+    canCreateForUnlockedInitialHost,
+    canCreateWithoutSessions,
+    sid,
+    createKind,
+    newMuxOptions,
+    selectedNewHost,
+    newHostId,
+  ])
 
   const formRef = useRef<HTMLFormElement>(null)
   const staticSessionRef = useRef<HTMLDivElement>(null)
@@ -357,8 +384,14 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
-  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
+  const initialSeededLaunchInfo =
+    initialLaunchInfo && (!initialSessionId || initialSessionId === sid) ? initialLaunchInfo : null
+  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(() => initialSeededLaunchInfo)
   const launchInfoSeq = useRef(0)
+  const seededLaunchKeyRef = useRef<string | null>(
+    initialSeededLaunchInfo ? `${sid}\u0000${initialDir?.trim() || '~/'}` : null,
+  )
+  const [launchInfoRefreshTick, setLaunchInfoRefreshTick] = useState(0)
   const effectiveHostAgents = useMemo(
     () =>
       mergePreflightAgents(
@@ -379,20 +412,28 @@ export function NewAgentDialog({
   const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
   const recheckHostAgents = async () => {
     if (!activeHostId || recheckingAgents) return
+    const startAuthGen = authGen()
     setRecheckingAgents(true)
     setRecheckErr('')
     try {
       const r = await api<{ ok: boolean; host?: Host }>('POST', `/api/hosts/${activeHostId}/probe`, undefined, { timeoutMs: 60000 })
+      if (!mountedRef.current || authGen() !== startAuthGen) return
       if (r.host) {
         setAvailHosts((prev) => prev.map((h) => (h.id === r.host!.id ? r.host! : h)))
       } else {
         const fresh = await api<Host>('GET', `/api/hosts/${activeHostId}`)
+        if (!mountedRef.current || authGen() !== startAuthGen) return
         setAvailHosts((prev) => prev.map((h) => (h.id === fresh.id ? fresh : h)))
       }
+      // Clear stale preflight and force a fresh /agent-launch-info lookup so
+      // previously cached missing CLI entries do not override the fresh probe.
+      setLaunchInfo(null)
+      setLaunchInfoRefreshTick((n) => n + 1)
     } catch (e) {
+      if (!mountedRef.current || authGen() !== startAuthGen) return
       setRecheckErr(errorText(e))
     } finally {
-      setRecheckingAgents(false)
+      if (mountedRef.current && authGen() === startAuthGen) setRecheckingAgents(false)
     }
   }
   const copyGuideCmd = async (kindKey: string, cmd: string) => {
@@ -410,9 +451,14 @@ export function NewAgentDialog({
   const dirs = useMemo(() => computeHostDirs(dirHostRef, local, parent?.dir), [dirHostRef, parent?.dir])
 
   const [tab, setTab] = useState<TabMode>('new')
-  const [defaultDir, setDefaultDir] = useState(() => initialDir?.trim() || computeHostDefaultDir(dirHostRef, local, parent?.dir))
+  const initialDirMatchesHost = !initialHostId || activeHostId === initialHostId || activeHostId === 0
+  const [defaultDir, setDefaultDir] = useState(
+    () => (initialDirMatchesHost ? initialDir?.trim() : '') || computeHostDefaultDir(dirHostRef, local, parent?.dir),
+  )
   const [dir, setDir] = useState(() => defaultDir)
-  const lastDirHostId = useRef<number | null>(activeHostId > 0 ? activeHostId : null)
+  const lastDirHostId = useRef<number | null>(
+    activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
+  )
   useEffect(() => {
     if (parent) return
     const hostId = activeHostId > 0 ? activeHostId : null
@@ -441,18 +487,24 @@ export function NewAgentDialog({
   const [kind, setKind] = useState<Kind>(
     () => initialKind ?? pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
   )
-  const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || -1) : null)
+  const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || initialHostId || -1) : null)
+  const sessId = sess?.id ?? hostHelperSess?.id ?? ''
+  const sessHostId = sess?.host_id ?? activeHostId
+  const preflightPending = !!sessId && tab === 'new' && launchInfo === null
   useEffect(() => {
     const hostId = activeHostId
     if (visibleKinds.length === 0) return
-    const manualHere = (manualKindHost.current === hostId || manualKindHost.current === -1) && visibleKinds.includes(kind)
-    if (manualHere) {
+    const isManualForHost = manualKindHost.current === hostId || manualKindHost.current === -1
+    if (isManualForHost && visibleKinds.includes(kind)) {
       if (manualKindHost.current === -1 && hostId > 0) manualKindHost.current = hostId
       return
     }
+    // Preserve an explicit user selection while live preflight is still in flight
+    // so stale cached host capabilities never overwrite a newly installed CLI.
+    if (isManualForHost && preflightPending) return
     const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
     if (next && next !== kind) setKind(next)
-  }, [activeHostId, visibleKinds, unknownKinds, kind])
+  }, [activeHostId, visibleKinds, unknownKinds, kind, preflightPending])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
@@ -478,33 +530,42 @@ export function NewAgentDialog({
       mountedRef.current = false
     }
   }, [])
-  const sessId = sess?.id ?? hostHelperSess?.id ?? ''
-  const sessHostId = sess?.host_id ?? activeHostId
   useEffect(() => {
     const seq = ++launchInfoSeq.current
-    setLaunchInfo(null)
-    if (!sessId || tab !== 'new') {
-      return
-    }
     const checkDir = dir.trim() || '~/'
-    if (!isValidAgentDir(checkDir)) {
+    const curKey = `${sessId}\u0000${checkDir}`
+    const keepSeeded = seededLaunchKeyRef.current === curKey && launchInfoRefreshTick === 0
+    if (keepSeeded) {
+      seededLaunchKeyRef.current = null
+    } else {
+      setLaunchInfo(null)
+    }
+    if (!sessId || tab !== 'new') {
+      if (keepSeeded) setLaunchInfo(null)
       return
     }
+    if (!isValidAgentDir(checkDir)) {
+      if (keepSeeded) setLaunchInfo(null)
+      return
+    }
+    const startAuthGen = authGen()
     let alive = true
+    const forceRefresh = launchInfoRefreshTick > 0
     const timer = setTimeout(() => {
-      const qs = new URLSearchParams({ dir: checkDir }).toString()
-      void api<AgentLaunchInfoResponse>('GET', `/api/sessions/${sessId}/agent-launch-info?${qs}`, undefined, {
+      const params = new URLSearchParams({ dir: checkDir })
+      if (forceRefresh) params.set('refresh', '1')
+      void api<AgentLaunchInfoResponse>('GET', `/api/sessions/${sessId}/agent-launch-info?${params.toString()}`, undefined, {
         timeoutMs: 4000,
       })
         .then((res) => {
-          if (alive && mountedRef.current && seq === launchInfoSeq.current) {
+          if (alive && mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
             setLaunchInfo(res)
           }
         })
         .catch(() => {
           // Never block dialog or launch when config/preflight lookup fails;
           // mark preflight_failed so stale cached missing caps (>5m) don't block.
-          if (alive && mountedRef.current && seq === launchInfoSeq.current) {
+          if (alive && mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
             setLaunchInfo({
               preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
               inferred_from_config: true,
@@ -516,7 +577,7 @@ export function NewAgentDialog({
       alive = false
       clearTimeout(timer)
     }
-  }, [sessId, dir, tab])
+  }, [sessId, dir, tab, launchInfoRefreshTick])
   const formatInferredModel = (k: Kind): string => {
     const m = launchInfo?.models?.[k]
     if (!m) return ''
@@ -534,6 +595,7 @@ export function NewAgentDialog({
     if (pre.dir_error === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
     if (pre.dir_error === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
     if (pre.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
+    if (pre.dir_error === 'bad_format') return t('worktree.err.badFolder')
     return ''
   })()
   const preflightBackendWarn = (() => {
@@ -1105,8 +1167,11 @@ export function NewAgentDialog({
     useKind: Kind,
     useResume: string,
     useFork: boolean,
-    opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean; startAuthGen?: number },
   ) => {
+    const isStale = () =>
+      !mountedRef.current || (opts?.startAuthGen !== undefined && authGen() !== opts.startAuthGen)
+    if (isStale()) return
     setUncertainRec(null)
     setDupConfirmRec(null)
     if (r.worktree_path) {
@@ -1136,7 +1201,7 @@ export function NewAgentDialog({
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
-        onDone(targetSess, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
         return
       }
       let opened: SessionInfo
@@ -1153,12 +1218,14 @@ export function NewAgentDialog({
           },
         })
       } catch (e) {
+        if (isStale()) return
         setError(t('newAgent.tmuxNotOpened', { name: r.tmux, why: errorText(e) }))
         setBusy(false)
         setCheckingUncertain(false)
         submittingRef.current = false
         return
       }
+      if (isStale()) return
       submittingRef.current = false
       onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
       return
@@ -1168,7 +1235,10 @@ export function NewAgentDialog({
   }
 
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
-    if (!sess || busy || !rec.key) return
+    const originSess = allSessions.find((s) => s.id === rec.sessionId) ?? sess
+    if (!originSess || busy || !rec.key) return
+    const startAuthGen = authGen()
+    const isStale = () => !mountedRef.current || authGen() !== startAuthGen
     setBusy(true)
     setCheckingUncertain(true)
     setError('')
@@ -1176,7 +1246,7 @@ export function NewAgentDialog({
       const reconciled = await reconcileUncertainNewAgent({
         maxAttempts: 2,
         delayMs: 800,
-        isAlive: () => mountedRef.current,
+        isAlive: () => !isStale(),
         check: () =>
           api<NewAgentCheckResult>(
             'POST',
@@ -1185,9 +1255,13 @@ export function NewAgentDialog({
             { timeoutMs: 12000 },
           ),
       })
-      if (!mountedRef.current) return
+      if (isStale()) return
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, sess, rec.dir, rec.kind, '', false, { fromCheck: true, fromDupCheck: fromDup })
+        await finishLaunch(reconciled.result, originSess, rec.dir, rec.kind, '', false, {
+          fromCheck: true,
+          fromDupCheck: fromDup,
+          startAuthGen,
+        })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -1214,7 +1288,7 @@ export function NewAgentDialog({
         setError(t('newAgent.unknown') + (rec.workspace ? ' ' + t('newAgent.which', { w: rec.workspace }) : ''))
       }
     } finally {
-      if (mountedRef.current) {
+      if (!isStale()) {
         setCheckingUncertain(false)
         setBusy(false)
       }
@@ -1261,6 +1335,8 @@ export function NewAgentDialog({
       keyFor.sig = ''
     }
 
+    const startAuthGen = authGen()
+    const isStale = () => !mountedRef.current || authGen() !== startAuthGen
     submittingRef.current = true
     setDupConfirmRec(null)
     setUncertainRec(null)
@@ -1279,7 +1355,7 @@ export function NewAgentDialog({
           name: newSessionName || undefined,
           listedSocket: createKind === 'tmux_new' ? (selectedNewHost.tmux_socket ?? '') : undefined,
         })
-        if (!mountedRef.current) return
+        if (isStale()) return
         const expectedPersistence = createKind === 'herdr_new' ? 'herdr' : 'tmux'
         if (created.persistence !== expectedPersistence) {
           void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
@@ -1299,7 +1375,7 @@ export function NewAgentDialog({
         setSid(created.id)
         onSessionCreated?.(created)
       } catch (err) {
-        if (!mountedRef.current) return
+        if (isStale()) return
         if (err instanceof ApiError) {
           if (err.code === 'session_name_taken' || err.code === 'invalid_session_name') {
             setNewSessionNameErr(err.human)
@@ -1319,7 +1395,7 @@ export function NewAgentDialog({
         submittingRef.current = false
         return
       } finally {
-        if (mountedRef.current) setCreatingSession(false)
+        if (!isStale()) setCreatingSession(false)
       }
     }
 
@@ -1348,8 +1424,10 @@ export function NewAgentDialog({
     const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
     try {
       const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
-      await finishLaunch(r, targetSess, useDir, useKind, useResume, useFork)
+      if (isStale()) return
+      await finishLaunch(r, targetSess, useDir, useKind, useResume, useFork, { startAuthGen })
     } catch (err) {
+      if (isStale()) return
       if (err instanceof ApiError && err.code === 'recent_uncertain') {
         keyFor.sig = ''
         const prevKey = typeof err.extra.key === 'string' ? err.extra.key : ''
@@ -1388,7 +1466,7 @@ export function NewAgentDialog({
       const reconciled = await reconcileUncertainNewAgent({
         maxAttempts: 4,
         delayMs: 1200,
-        isAlive: () => mountedRef.current,
+        isAlive: () => !isStale(),
         check: () =>
           api<NewAgentCheckResult>(
             'POST',
@@ -1397,11 +1475,11 @@ export function NewAgentDialog({
             { timeoutMs: 12000 },
           ),
       })
-      if (!mountedRef.current) return
+      if (isStale()) return
       setCheckingUncertain(false)
 
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, targetSess, useDir, useKind, useResume, useFork, { fromCheck: true })
+        await finishLaunch(reconciled.result, targetSess, useDir, useKind, useResume, useFork, { fromCheck: true, startAuthGen })
         return
       }
       if (reconciled.outcome === 'gone') {

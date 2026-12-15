@@ -335,7 +335,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
-    'const api = (...a) => globalThis.__uxApi(...a), ApiError = globalThis.__uxApiError, errorText = (e) => e?.message || String(e);\n',
+    'const api = (...a) => globalThis.__uxApi(...a), ApiError = globalThis.__uxApiError, authGen = () => 0, errorText = (e) => e?.message || String(e);\n',
   )
   .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')

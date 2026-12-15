@@ -228,6 +228,7 @@ export interface QuickNewSessionLike {
   id: string
   host_id: number
   host_name: string
+  state?: string
   persistence?: string
   meta?: { t?: string; lost?: boolean } | null
 }
@@ -255,17 +256,20 @@ export function buildQuickNewTargets(opts: {
     if (s.host_id > 0 && !hostNameById.has(s.host_id)) hostNameById.set(s.host_id, s.host_name)
   }
   const isAgentCapableSession = (s: QuickNewSessionLike): boolean =>
-    (s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost) || s.persistence === 'tmux'
+    (!s.state || s.state === 'running') &&
+    ((s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost) || s.persistence === 'tmux')
   const bestSessionForHost = (hostId: number, preferSid?: string): string | undefined => {
     if (preferSid) {
       const exact = opts.sessions.find((s) => s.id === preferSid && s.host_id === hostId)
       if (exact && isAgentCapableSession(exact)) return exact.id
     }
     const herdr = opts.sessions.find(
-      (s) => s.host_id === hostId && s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost,
+      (s) => s.host_id === hostId && (!s.state || s.state === 'running') && s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost,
     )
     if (herdr) return herdr.id
-    const tmux = opts.sessions.find((s) => s.host_id === hostId && s.persistence === 'tmux')
+    const tmux = opts.sessions.find(
+      (s) => s.host_id === hostId && (!s.state || s.state === 'running') && s.persistence === 'tmux',
+    )
     if (tmux) return tmux.id
     return undefined
   }
@@ -394,7 +398,10 @@ export function buildQuickNewItems(opts: {
   nowSec?: number
   models?: Partial<Record<string, QuickNewModelInfo>> | null
 }): QuickNewItemRow[] {
-  const hostCapsUsable = !opts.preflightFailed || isHostAgentCapsFresh(opts.hostCapsCheckedAt, opts.nowSec)
+  const hostCapsUsable =
+    opts.hostCapsCheckedAt !== undefined
+      ? isHostAgentCapsFresh(opts.hostCapsCheckedAt, opts.nowSec)
+      : !opts.preflightFailed
   const merged = (kind: StartableAgentKind): 'installed' | 'missing' | 'broken' | 'unknown' | undefined => {
     const pre = opts.preflightAgents?.[kind]
     if (pre === 'installed' || pre === 'missing' || pre === 'broken') return pre
@@ -485,21 +492,35 @@ export interface QuickNewPreflightLike {
   backend_ok: boolean
   backend_error?: string
   preflight_failed?: boolean
+  checked_at?: number
 }
 
 // Merges live preflight agent availability onto cached host capabilities for
 // the full NewAgentDialog:
-// - Live non-failed preflight results override stale host caps (e.g. a newly
-//   uninstalled CLI becomes 'missing' immediately).
-// - When preflight fails and host caps are stale (>5m), cached 'missing'/'broken'
-//   entries are cleared so an expired cache never blocks launch.
+// - If a newer host probe (e.g. clicking Recheck) has a strictly newer
+//   checked_at than the cached preflight, the newer probe wins.
+// - Otherwise live non-failed preflight results override older host caps.
+// - When no live preflight covers an agent and host caps are stale (>5m),
+//   cached 'missing'/'broken' entries are cleared so an expired cache never
+//   blocks launch.
 export function mergePreflightAgents(
   hostAgents?: AgentCapMap,
   preflight?: QuickNewPreflightLike | null,
   hostCapsCheckedAt?: number | null,
   nowSec = Math.floor(Date.now() / 1000),
 ): AgentCapMap | undefined {
-  if (preflight && !preflight.preflight_failed && preflight.agents && Object.keys(preflight.agents).length > 0) {
+  const probeNewerThanPreflight =
+    typeof hostCapsCheckedAt === 'number' &&
+    hostCapsCheckedAt > 0 &&
+    typeof preflight?.checked_at === 'number' &&
+    hostCapsCheckedAt > preflight.checked_at
+  if (
+    !probeNewerThanPreflight &&
+    preflight &&
+    !preflight.preflight_failed &&
+    preflight.agents &&
+    Object.keys(preflight.agents).length > 0
+  ) {
     const out: AgentCapMap = { ...(hostAgents ?? {}) }
     for (const [k, v] of Object.entries(preflight.agents)) {
       if (v === 'installed' || v === 'missing' || v === 'broken' || v === 'unknown') {
@@ -508,7 +529,11 @@ export function mergePreflightAgents(
     }
     return out
   }
-  if (preflight?.preflight_failed && hostAgents && !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)) {
+  const staleCaps =
+    hostCapsCheckedAt !== undefined
+      ? !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)
+      : !!preflight?.preflight_failed
+  if (staleCaps && hostAgents) {
     const out: AgentCapMap = {}
     for (const [k, v] of Object.entries(hostAgents)) {
       out[k] = v === 'missing' || v === 'broken' ? 'unknown' : v

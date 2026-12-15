@@ -744,6 +744,8 @@ export interface NewAgentCheckResult {
   tmux?: string
   tmux_session_id?: string
   tmux_socket?: string
+  in_session?: boolean
+  terminal?: boolean
   prompt_sent?: boolean
   prompt?: string
   rewound?: boolean

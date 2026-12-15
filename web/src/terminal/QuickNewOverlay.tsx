@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { api, ApiError, errorText, onAuthChange, type Host, type SessionInfo } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Host, type SessionInfo } from '../api'
 import { createMuxSession, estimateSize } from '../connect'
 import { t, type I18nKey } from '../i18n'
 import { navigate, usePath } from '../router'
@@ -119,9 +119,11 @@ export function takeQuickNewStarted(): QuickNewStartedPayload | null {
 export interface QuickNewFullDialogOpts {
   hostId?: number
   hostName?: string
+  sessionId?: string
   dir?: string
   kind?: StartableAgentKind
   lockHost?: boolean
+  launchInfo?: AgentLaunchInfoResponse | null
 }
 
 let pendingFullOpts: QuickNewFullDialogOpts | null = null
@@ -257,6 +259,7 @@ export function QuickNewOverlay({
   const [kbdNav, setKbdNav] = useState(() => !coarse || keysInUse())
   const { sessions } = useRunningSessions(true, 10000)
   const [hosts, setHosts] = useState<Host[] | null>(null)
+  const hostsPromiseRef = useRef<Promise<Host[]> | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const mountedRef = useRef(true)
   const submittingRef = useRef(false)
@@ -271,13 +274,16 @@ export function QuickNewOverlay({
 
   useEffect(() => {
     let alive = true
-    void api<Host[]>('GET', '/api/hosts')
+    const p = api<Host[]>('GET', '/api/hosts')
       .then((list) => {
         if (alive) setHosts(list)
+        return list
       })
       .catch(() => {
         if (alive) setHosts([])
+        return [] as Host[]
       })
+    hostsPromiseRef.current = p
     return () => {
       alive = false
     }
@@ -313,13 +319,15 @@ export function QuickNewOverlay({
   )
   const activeSession = useMemo(() => {
     if (!activeTarget || !sessions) return null
+    const isRunningCapable = (s: SessionInfo) =>
+      s.state === 'running' && (isReadyHerdrMeta(s) || s.persistence === 'tmux')
     if (activeTarget.sessionId) {
       const exact = sessions.find((s) => s.id === activeTarget.sessionId)
-      if (exact && (isReadyHerdrMeta(exact) || exact.persistence === 'tmux')) return exact
+      if (exact && isRunningCapable(exact)) return exact
     }
     return (
-      sessions.find((s) => s.host_id === activeTarget.hostId && isReadyHerdrMeta(s)) ??
-      sessions.find((s) => s.host_id === activeTarget.hostId && s.persistence === 'tmux') ??
+      sessions.find((s) => s.host_id === activeTarget.hostId && s.state === 'running' && isReadyHerdrMeta(s)) ??
+      sessions.find((s) => s.host_id === activeTarget.hostId && s.state === 'running' && s.persistence === 'tmux') ??
       null
     )
   }, [activeTarget, sessions])
@@ -388,6 +396,9 @@ export function QuickNewOverlay({
       setBackendDirBlocked(false)
       setUncertainRec(null)
       pendingTmuxAttachRef.current = null
+      if (createdMuxRef.current && createdMuxRef.current.hostId !== activeTarget?.hostId) {
+        createdMuxRef.current = null
+      }
       setSelectedId(pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)))
       return
     }
@@ -403,10 +414,13 @@ export function QuickNewOverlay({
   const [copiedKind, setCopiedKind] = useState<string | null>(null)
   const [busyItem, setBusyItem] = useState<QuickNewItemId | null>(null)
   const [checkingUncertain, setCheckingUncertain] = useState(false)
-  const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
+  const [uncertainRec, setUncertainRec] = useState<
+    (UncertainNewAgentRef & { session: SessionInfo; hostName: string; targetKey: string }) | null
+  >(null)
   const [error, setError] = useState('')
   const [backendDirBlocked, setBackendDirBlocked] = useState(false)
   const launchKeyRef = useRef({ sig: '', key: '' })
+  const createdMuxRef = useRef<{ hostId: number; sess: SessionInfo; createdNewTmux: boolean } | null>(null)
   const pendingTmuxAttachRef = useRef<{
     sig: string
     r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; terminal?: boolean }
@@ -455,14 +469,22 @@ export function QuickNewOverlay({
     if (busyItem) return
     const selectedAgent = selectedId !== 'terminal' ? selectedId : undefined
     const opts: QuickNewFullDialogOpts = {
-      ...(activeTarget ? { hostId: activeTarget.hostId, hostName: activeTarget.hostName, dir: activeTarget.dir } : {}),
+      ...(activeTarget
+        ? {
+            hostId: activeTarget.hostId,
+            hostName: activeTarget.hostName,
+            sessionId: activeSession?.id ?? activeTarget.sessionId,
+            dir: activeTarget.dir,
+          }
+        : {}),
       ...(selectedAgent ? { kind: selectedAgent } : {}),
       lockHost: !!preferredHostId,
+      launchInfo,
     }
     onClose()
     requestFullNewAgentDialog(opts)
     if (path !== '/agents') navigate('/agents')
-  }, [busyItem, selectedId, activeTarget, preferredHostId, onClose, path])
+  }, [busyItem, selectedId, activeTarget, activeSession?.id, preferredHostId, launchInfo, onClose, path])
 
   const finishAgentLaunch = useCallback(
     async (
@@ -471,7 +493,10 @@ export function QuickNewOverlay({
       dir: string,
       itemId: QuickNewItemId,
       hostName: string,
+      startAuthGen: number,
     ) => {
+      const isStale = () => !mountedRef.current || authGen() !== startAuthGen
+      if (isStale()) return
       const recordSuccess = () => {
         recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName, dir })
         writeRecentDirForHost(local, targetSess.host_id, dir)
@@ -491,8 +516,10 @@ export function QuickNewOverlay({
               ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
             },
           })
+          if (isStale()) return
           recordSuccess()
           pendingTmuxAttachRef.current = null
+          createdMuxRef.current = null
           submittingRef.current = false
           onClose()
           navigate('/t/' + opened.id)
@@ -500,6 +527,7 @@ export function QuickNewOverlay({
         }
         recordSuccess()
         pendingTmuxAttachRef.current = null
+        createdMuxRef.current = null
         submittingRef.current = false
         onClose()
         navigate('/t/' + targetSess.id)
@@ -517,8 +545,10 @@ export function QuickNewOverlay({
             ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
           },
         })
+        if (isStale()) return
         recordSuccess()
         pendingTmuxAttachRef.current = null
+        createdMuxRef.current = null
         submittingRef.current = false
         onClose()
         dispatchQuickNewStarted({ s: opened, pane: '', first: '', meta: { kind: itemId, dir } })
@@ -527,6 +557,7 @@ export function QuickNewOverlay({
       }
       recordSuccess()
       pendingTmuxAttachRef.current = null
+      createdMuxRef.current = null
       submittingRef.current = false
       onClose()
       dispatchQuickNewStarted({ s: targetSess, pane: r.pane ?? '', first: '', meta: { kind: itemId, dir } })
@@ -560,6 +591,8 @@ export function QuickNewOverlay({
         return
       }
 
+      const startAuthGen = authGen()
+      const isStale = () => !mountedRef.current || authGen() !== startAuthGen
       submittingRef.current = true
       setBusyItem(item.id)
       setError('')
@@ -569,19 +602,39 @@ export function QuickNewOverlay({
         const attachSig = `${activeTarget.key}\n${item.id}`
         if (pendingTmuxAttachRef.current && pendingTmuxAttachRef.current.sig === attachSig) {
           const pending = pendingTmuxAttachRef.current
-          await finishAgentLaunch(pending.r, pending.targetSess, pending.dir, pending.itemId, pending.hostName)
+          await finishAgentLaunch(
+            pending.r,
+            pending.targetSess,
+            pending.dir,
+            pending.itemId,
+            pending.hostName,
+            startAuthGen,
+          )
           return
         }
 
         let targetSess = activeSession
         let createdNewTmux = false
+        if (!targetSess && createdMuxRef.current && createdMuxRef.current.hostId === activeTarget.hostId) {
+          targetSess = createdMuxRef.current.sess
+          createdNewTmux = createdMuxRef.current.createdNewTmux
+        }
+
+        // Wait for in-flight /api/hosts before deciding mux vs plain shell so a
+        // slow hosts response never causes Terminal to drop the target directory.
+        let resolvedHost = activeHost
+        if (!targetSess && hosts === null && hostsPromiseRef.current) {
+          const list = await hostsPromiseRef.current
+          if (isStale()) return
+          resolvedHost = list.find((h) => h.id === activeTarget.hostId) ?? null
+        }
 
         // Terminal when no mux session is running on the target host:
         // create a mux session first when herdr/tmux is available so the chosen
         // working directory is respected; otherwise fall back to a plain SSH
         // shell and record '~/' rather than an ignored non-home directory.
         if (item.id === 'terminal' && !targetSess) {
-          const muxOpts = activeHost ? resolveHostNewMuxOptions(activeHost, sessions ?? []) : []
+          const muxOpts = resolvedHost ? resolveHostNewMuxOptions(resolvedHost, sessions ?? []) : []
           const plan = resolveTerminalNoMuxPlan({ dir: activeTarget.dir, hasMuxOption: muxOpts.length > 0 })
           if (plan.mode === 'plain_shell') {
             const opened = await api<SessionInfo>('POST', '/api/sessions', {
@@ -590,7 +643,7 @@ export function QuickNewOverlay({
               verify_first_use: true,
               open: { kind: 'shell' },
             })
-            if (!mountedRef.current) return
+            if (isStale()) return
             recordQuickNewTarget(local, {
               hostId: activeTarget.hostId,
               hostName: activeTarget.hostName,
@@ -605,13 +658,13 @@ export function QuickNewOverlay({
 
         // Agent (or terminal on a mux-capable host) with no running mux session: create herdr/tmux session first.
         if (!targetSess) {
-          if (!activeHost) {
+          if (!resolvedHost) {
             setError(t('quickNew.noMuxHint'))
             setBusyItem(null)
             submittingRef.current = false
             return
           }
-          const muxOpts = resolveHostNewMuxOptions(activeHost, sessions ?? [])
+          const muxOpts = resolveHostNewMuxOptions(resolvedHost, sessions ?? [])
           if (muxOpts.length === 0) {
             setError(t('quickNew.noMuxHint'))
             setBusyItem(null)
@@ -620,17 +673,17 @@ export function QuickNewOverlay({
           }
           const pick = muxOpts[0]
           const created = await createMuxSession({
-            hostId: activeHost.id,
+            hostId: resolvedHost.id,
             kind: pick.kind,
-            listedSocket: pick.kind === 'tmux_new' ? (activeHost.tmux_socket ?? '') : undefined,
+            listedSocket: pick.kind === 'tmux_new' ? (resolvedHost.tmux_socket ?? '') : undefined,
           })
-          if (!mountedRef.current) return
+          if (isStale()) return
           const expected = pick.kind === 'herdr_new' ? 'herdr' : 'tmux'
           if (created.persistence !== expected) {
             void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
             setError(
               t(expected === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
-                name: activeHost.name,
+                name: resolvedHost.name,
               }),
             )
             setBusyItem(null)
@@ -639,6 +692,7 @@ export function QuickNewOverlay({
           }
           targetSess = created
           createdNewTmux = expected === 'tmux'
+          createdMuxRef.current = { hostId: resolvedHost.id, sess: created, createdNewTmux }
         }
 
         const body = {
@@ -666,9 +720,9 @@ export function QuickNewOverlay({
             in_session?: boolean
             terminal?: boolean
           }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
-          if (!mountedRef.current) return
+          if (isStale()) return
         } catch (err) {
-          if (!mountedRef.current) return
+          if (isStale()) return
           const errCode = err instanceof ApiError ? err.code : undefined
           const uncertain = isUncertainNewAgentError(errCode)
           if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
@@ -702,7 +756,7 @@ export function QuickNewOverlay({
             const reconciled = await reconcileUncertainNewAgent({
               maxAttempts: 4,
               delayMs: 1200,
-              isAlive: () => mountedRef.current,
+              isAlive: () => !isStale(),
               check: () =>
                 api<NewAgentCheckResult>(
                   'POST',
@@ -711,7 +765,7 @@ export function QuickNewOverlay({
                   { timeoutMs: 12000 },
                 ),
             })
-            if (!mountedRef.current) return
+            if (isStale()) return
             setCheckingUncertain(false)
             if (reconciled.outcome === 'found') {
               createdResp = reconciled.result
@@ -732,6 +786,9 @@ export function QuickNewOverlay({
             } else {
               setUncertainRec({
                 sessionId: targetSess.id,
+                session: targetSess,
+                hostName: activeTarget.hostName,
+                targetKey: activeTarget.key,
                 dir: activeTarget.dir,
                 kind: item.id,
                 key: reqKey,
@@ -763,53 +820,57 @@ export function QuickNewOverlay({
               hostName: activeTarget.hostName,
             }
           }
-          await finishAgentLaunch(createdResp, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
+          await finishAgentLaunch(createdResp, targetSess, activeTarget.dir, item.id, activeTarget.hostName, startAuthGen)
         }
       } catch (err) {
-        if (!mountedRef.current) return
+        if (isStale()) return
         setError(errorText(err))
         setBusyItem(null)
         submittingRef.current = false
       }
     },
-    [busyItem, activeTarget, launchInfo?.preflight, backendDirBlocked, activeSession, activeHost, sessions, finishAgentLaunch, onClose],
+    [busyItem, activeTarget, launchInfo?.preflight, backendDirBlocked, activeSession, activeHost, hosts, sessions, finishAgentLaunch, onClose],
   )
 
   const recheckUncertain = async () => {
-    if (!uncertainRec || !activeSession || !activeTarget || busyItem) return
+    if (!uncertainRec || busyItem) return
+    const startAuthGen = authGen()
+    const isStale = () => !mountedRef.current || authGen() !== startAuthGen
+    const rec = uncertainRec
+    const recSess = rec.session
     submittingRef.current = true
-    setBusyItem(uncertainRec.kind)
+    setBusyItem(rec.kind)
     setCheckingUncertain(true)
     setError('')
     try {
       const res = await reconcileUncertainNewAgent({
         maxAttempts: 2,
         delayMs: 800,
-        isAlive: () => mountedRef.current,
+        isAlive: () => !isStale(),
         check: () =>
           api<NewAgentCheckResult>(
             'POST',
-            `/api/sessions/${uncertainRec.sessionId}/agents/check`,
-            { key: uncertainRec.key },
+            `/api/sessions/${rec.sessionId}/agents/check`,
+            { key: rec.key },
             { timeoutMs: 12000 },
           ),
       })
-      if (!mountedRef.current) return
+      if (isStale()) return
       if (res.outcome === 'found') {
-        if (res.result.tmux) {
+        if (res.result.tmux && !res.result.in_session) {
           pendingTmuxAttachRef.current = {
-            sig: `${activeTarget.key}\n${uncertainRec.kind}`,
+            sig: `${rec.targetKey}\n${rec.kind}`,
             r: res.result,
-            targetSess: activeSession,
-            dir: uncertainRec.dir,
-            itemId: uncertainRec.kind,
-            hostName: activeTarget.hostName,
+            targetSess: recSess,
+            dir: rec.dir,
+            itemId: rec.kind,
+            hostName: rec.hostName,
           }
         }
         try {
-          await finishAgentLaunch(res.result, activeSession, uncertainRec.dir, uncertainRec.kind, activeTarget.hostName)
+          await finishAgentLaunch(res.result, recSess, rec.dir, rec.kind, rec.hostName, startAuthGen)
         } catch (attachErr) {
-          if (mountedRef.current) setError(errorText(attachErr))
+          if (!isStale()) setError(errorText(attachErr))
         }
         return
       }
@@ -825,7 +886,7 @@ export function QuickNewOverlay({
         setError(t('newAgent.unknown'))
       }
     } finally {
-      if (mountedRef.current) {
+      if (!isStale()) {
         setCheckingUncertain(false)
         setBusyItem(null)
         submittingRef.current = false

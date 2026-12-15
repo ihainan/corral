@@ -154,8 +154,8 @@ check('Finding #11: Dialog supports initialFocus without pinning Tab and QuickNe
 check('Finding #12: NewAgentDialog clears launchInfo immediately on dir/session change', () => {
   assert.match(
     newAgentSrc,
-    /useEffect\(\(\) => \{\s*const seq = \+\+launchInfoSeq\.current\s*setLaunchInfo\(null\)/,
-    'must clear stale launchInfo unconditionally at the start of the effect before debounce/fetch',
+    /useEffect\(\(\) => \{\s*const seq = \+\+launchInfoSeq\.current[\s\S]{0,300}setLaunchInfo\(null\)/,
+    'must clear stale launchInfo at the start of the effect before debounce/fetch on dir/session change',
   )
 })
 

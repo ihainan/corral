@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -1068,4 +1069,334 @@ exec /bin/sh -c "$1"
 	if got.Model != "claude-sonnet-4-6" || got.Effort != "max" || got.Source != "env" {
 		t.Fatalf("expected login-shell Claude env override (claude-sonnet-4-6 / max / env), got %+v\nout=%s", got, string(out))
 	}
+}
+
+func TestReview6P3_5SingleLoginShellAndSlowProfileFallback(t *testing.T) {
+	t.Run("merges PATH and Claude env into one login shell so 1.6s profile finishes within 3s", func(t *testing.T) {
+		home := t.TempDir()
+		fakeBin := t.TempDir()
+		loginExtraBin := t.TempDir()
+		projDir := filepath.Join(home, "proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"medium"}`)
+		if err := os.WriteFile(filepath.Join(loginExtraBin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		countFile := filepath.Join(home, "shell_calls.log")
+		fakeBash := filepath.Join(fakeBin, "bash")
+		fakeBashScript := "#!/bin/sh\n" +
+			"echo call >> " + countFile + "\n" +
+			"sleep 1.2\n" +
+			"export PATH=\"" + loginExtraBin + ":$PATH\"\n" +
+			"export ANTHROPIC_MODEL=\"claude-sonnet-4-6\"\n" +
+			"export CLAUDE_CODE_EFFORT_LEVEL=\"high\"\n" +
+			"shift\n" +
+			"exec /bin/sh -c \"$1\"\n"
+		if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const nonce = "p35single123"
+		cmdStr := agentLaunchInfoCommand(projDir, "herdr", "", "", true, nonce)
+		ctx, cancel := context.WithTimeout(t.Context(), 2300*time.Millisecond)
+		defer cancel()
+		c := exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"SHELL=" + fakeBash,
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("merged single login shell should finish within 2.3s (1.2s profile), got err=%v\nout=%s", err, string(out))
+		}
+		rawCalls, _ := os.ReadFile(countFile)
+		calls := len(strings.Fields(string(rawCalls)))
+		if calls != 1 {
+			t.Fatalf("expected exactly 1 login shell invocation, got %d", calls)
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000300)
+		if !ok {
+			t.Fatalf("parse failed: out=%s", string(out))
+		}
+		if !info.Preflight.DirOK || info.Preflight.Agents["claude"] != store.CapInstalled {
+			t.Fatalf("expected dir ok and claude installed via login PATH, got %+v", info.Preflight)
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-sonnet-4-6" || got.Effort != "high" || got.Source != "env" {
+			t.Fatalf("expected login-shell Claude env override, got %+v", got)
+		}
+	})
+
+	t.Run("timed-out login shell preserves dir/CLI/backend checks and marks Claude env unknown", func(t *testing.T) {
+		home := t.TempDir()
+		fakeBin := t.TempDir()
+		projDir := filepath.Join(home, "proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"medium"}`)
+		fakeBash := filepath.Join(fakeBin, "bash")
+		// Simulate a hung/very slow login profile (5s) that exceeds login shell timeout.
+		fakeBashScript := "#!/bin/sh\nsleep 5\nshift\nexec /bin/sh -c \"$1\"\n"
+		if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const nonce = "p35slow12345"
+		cmdStr := agentLaunchInfoCommand(projDir, "herdr", "", "", true, nonce)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		c := exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"SHELL=" + fakeBash,
+			// Parent env has stale value; on login-shell timeout it must NOT be treated as authoritative.
+			"ANTHROPIC_MODEL=stale-parent-model",
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("command should complete within 3s even with 5s hung login shell, got err=%v\nout=%s", err, string(out))
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000301)
+		if !ok || info.Preflight.PreflightFailed || !info.Preflight.DirOK {
+			t.Fatalf("expected completed dir/CLI/backend checks preserved on login-shell timeout, got ok=%v info=%+v\nout=%s", ok, info, string(out))
+		}
+		if !info.ClaudeEnvUnknown || !strings.Contains(string(out), nonce+" claude_env_unknown=1") {
+			t.Fatalf("expected ClaudeEnvUnknown=true when login shell timed out, info=%+v out=%s", info, string(out))
+		}
+		if info.Models["claude"].Model == "stale-parent-model" {
+			t.Fatalf("must not leak stale parent ANTHROPIC_MODEL when login shell timed out: %+v", info.Models["claude"])
+		}
+	})
+}
+
+func TestReview6P3_6LoginShellExportedAndUnsetSemantics(t *testing.T) {
+	t.Run("unexported shell variable in login profile is ignored", func(t *testing.T) {
+		home := t.TempDir()
+		fakeBin := t.TempDir()
+		projDir := filepath.Join(home, "proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"medium"}`)
+		fakeBash := filepath.Join(fakeBin, "bash")
+		// Sets ANTHROPIC_MODEL WITHOUT export — child processes like `claude` never see it.
+		fakeBashScript := `#!/bin/sh
+shift
+exec /bin/sh -c 'ANTHROPIC_MODEL="unexported-only"; CLAUDE_CODE_EFFORT_LEVEL="max"; '"$1"
+`
+		if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const nonce = "p36unexp1234"
+		cmdStr := agentLaunchInfoCommand(projDir, "herdr", "", "", false, nonce)
+		c := exec.Command("/bin/sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin", "SHELL=" + fakeBash}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cmd failed: %v\nout=%s", err, string(out))
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000302)
+		if !ok {
+			t.Fatalf("parse failed: %s", string(out))
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-opus-5-5" || got.Effort != "medium" || got.Source != "config" {
+			t.Fatalf("unexported shell vars must NOT override config (want claude-opus-5-5/medium/config), got %+v\nout=%s", got, string(out))
+		}
+	})
+
+	t.Run("login profile unset clears inherited ANTHROPIC_MODEL and CLAUDE_CODE_EFFORT_LEVEL", func(t *testing.T) {
+		home := t.TempDir()
+		fakeBin := t.TempDir()
+		projDir := filepath.Join(home, "proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"medium"}`)
+		fakeBash := filepath.Join(fakeBin, "bash")
+		// Login profile explicitly unsets inherited variables.
+		fakeBashScript := `#!/bin/sh
+unset ANTHROPIC_MODEL
+unset CLAUDE_CODE_EFFORT_LEVEL
+shift
+exec /bin/sh -c "$1"
+`
+		if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const nonce = "p36unset1234"
+		cmdStr := agentLaunchInfoCommand(projDir, "herdr", "", "", false, nonce)
+		c := exec.Command("/bin/sh", "-c", cmdStr)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"SHELL=" + fakeBash,
+			"ANTHROPIC_MODEL=inherited-stale-model",
+			"CLAUDE_CODE_EFFORT_LEVEL=max",
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cmd failed: %v\nout=%s", err, string(out))
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000303)
+		if !ok {
+			t.Fatalf("parse failed: %s", string(out))
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-opus-5-5" || got.Effort != "medium" || got.Source != "config" {
+			t.Fatalf("login profile unset must clear inherited env (want claude-opus-5-5/medium/config), got %+v\nout=%s", got, string(out))
+		}
+	})
+}
+
+func TestReview6P3_7TmuxInSessionClosedPaneReplayAndCheck(t *testing.T) {
+	// Part A: Execute the generated pane-resolution shell script against a stub
+	// tmux binary to verify live pane -> exit 0, dead/missing pane -> exit 11.
+	t.Run("pane resolve script checks exact pane_id and pane_dead", func(t *testing.T) {
+		binDir := t.TempDir()
+		fakeTmux := filepath.Join(binDir, "tmux")
+		script := `#!/bin/sh
+[ "$1" = -u ] && shift
+case "$1" in -S|-L) shift 2 ;; esac
+case "$1" in
+  list-panes)
+    printf '%s\n' "$FAKE_TMUX_PANES"
+    exit 0
+    ;;
+  display-message)
+    case "$*" in
+      *socket_path*) echo "999 /tmp/tmux-1000/default" ;;
+      *session_name*) echo "main" ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(fakeTmux, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeShell := filepath.Join(binDir, "fakeshell")
+		if err := os.WriteFile(fakeShell, []byte("#!/bin/sh\n[ \"$1\" = -lc ] && exec /bin/sh -c \"$2\"\nexec /bin/sh \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resolveCmd := tmuxResolvePaneInSessionCommandWithSocket("%5", "$1", "main", "")
+		runProbe := func(panes string) (string, int) {
+			c := exec.Command("/bin/sh", "-c", resolveCmd)
+			c.Env = []string{
+				"PATH=" + binDir + ":/usr/bin:/bin",
+				"HOME=" + binDir,
+				"SHELL=" + fakeShell,
+				"FAKE_TMUX_PANES=" + panes,
+			}
+			out, err := c.CombinedOutput()
+			code := 0
+			if err != nil {
+				if ee, ok := err.(*exec.ExitError); ok {
+					code = ee.ExitCode()
+				} else {
+					code = -1
+				}
+			}
+			return strings.TrimSpace(string(out)), code
+		}
+		if out, code := runProbe("%1\t$1\t0\tmain\n%5\t$1\t0\tmain"); code != 0 || !strings.HasPrefix(out, "$1 999 /tmp/tmux-1000/default") {
+			t.Fatalf("live pane %%5: code=%d out=%q", code, out)
+		}
+		// Other pane %1 still alive in $1, but %5 closed -> exit 11 missing.
+		if out, code := runProbe("%1\t$1\t0\tmain"); code != 11 || out != "missing" {
+			t.Fatalf("closed pane %%5 with live session $1: want exit 11 missing, got code=%d out=%q", code, out)
+		}
+		// Pane %5 marked pane_dead=1 -> exit 11 missing.
+		if out, code := runProbe("%1\t$1\t0\tmain\n%5\t$1\t1\tmain"); code != 11 || out != "missing" {
+			t.Fatalf("dead pane %%5: want exit 11 missing, got code=%d out=%q", code, out)
+		}
+	})
+
+	// Part B: Full HTTP /api/sessions/{id}/agents (in_session=true) + /agents/check + replay.
+	h := newHarness(t)
+	adm := h.admin()
+	projDir := t.TempDir()
+
+	paneAlive := true
+	srv := h.sshServer(projDir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "tcmd new-window") {
+			return sshExecReply("session $1\npane %5 4321\nstarted\n", 0)
+		}
+		// Pane-level check verifies %5 specifically.
+		if strings.Contains(cmd, "list-panes -a -F") && strings.Contains(cmd, "'%5'") {
+			if paneAlive {
+				return sshExecReply("$1 999 /tmp/tmux-1000/default\nmain\n", 0)
+			}
+			return sshExecReply("missing\n", 11)
+		}
+		// Session-only check (if called without pane check) always sees session $1 alive.
+		if strings.Contains(cmd, "cur_id=$(tcmd display-message") {
+			return sshExecReply("$1 999 /tmp/tmux-1000/default\nmain\n", 0)
+		}
+		return nil
+	})
+
+	hostResp := adm.do("POST", "/api/hosts", map[string]any{
+		"name": "tmux-pane-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux",
+	})
+	mustStatus(t, hostResp, http.StatusCreated, "create tmux host")
+	sessResp := adm.do("POST", "/api/sessions", map[string]any{
+		"host_id": int64(hostResp.json()["id"].(float64)),
+	})
+	mustStatus(t, sessResp, http.StatusCreated, "open tmux session")
+	sessID := sessResp.json()["id"].(string)
+	rMe := adm.do("GET", "/api/me", nil)
+	mustStatus(t, rMe, http.StatusOK, "me")
+	ownerID := int64(rMe.json()["id"].(float64))
+	ts, err := h.srv.terms.Get(ownerID, sessID)
+	if err != nil {
+		t.Fatalf("terms.Get: %v", err)
+	}
+	ts.SetTmuxIdentity("$1", "999", "/tmp/tmux-1000/default")
+
+	const idemKey = "tmux-in-sess-term-pane-0001"
+	r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":        projDir,
+		"kind":       "terminal",
+		"in_session": true,
+		"key":        idemKey,
+	})
+	mustStatus(t, r1, http.StatusOK, "initial in_session tmux terminal launch")
+	if r1.json()["pane"] != "%5" || r1.json()["in_session"] != true {
+		t.Fatalf("unexpected initial launch response: %+v", r1.json())
+	}
+
+	// While pane %5 is alive, /agents/check reports found.
+	rc1 := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{"key": idemKey})
+	mustStatus(t, rc1, http.StatusOK, "check while pane alive")
+	if rc1.json()["status"] != "found" {
+		t.Fatalf("expected status=found while pane alive, got %+v", rc1.json())
+	}
+
+	// Now pane %5 closes while tmux session $1 and its other windows stay alive!
+	paneAlive = false
+	rc2 := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{"key": idemKey})
+	mustStatus(t, rc2, http.StatusOK, "check after pane closed")
+	if rc2.json()["status"] != "gone" {
+		t.Fatalf("expected status=gone when in_session pane %%5 closed even though session $1 lives, got %+v", rc2.json())
+	}
+
+	// Replay with same key must return 410 gone, not 200 with dead pane %5.
+	r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":        projDir,
+		"kind":       "terminal",
+		"in_session": true,
+		"key":        idemKey,
+	})
+	mustStatus(t, r2, http.StatusGone, "replay after in_session pane closed must return 410 gone")
 }
