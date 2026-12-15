@@ -43,9 +43,11 @@ const {
   filterRunningSessions,
   filterSharedSessions,
   formatHostSubtitle,
+  formatNewSessionHostMenuHint,
   newSessionChoiceForHost,
   sessionHasAgents,
   shouldLockHorizontalSwipe,
+  shouldShowEmptyRunningSection,
   shouldShowHostsSearch,
   shouldShowHostsSort,
   sortRunningSessions,
@@ -431,6 +433,116 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.deepEqual(sortRunningSessions(permA, waitingIn).map((s) => s.id), wantOrder)
   assert.deepEqual(sortRunningSessions(permB, waitingIn).map((s) => s.id), wantOrder)
   assert.match(hostsSrc, /sortRunningSessions\(/)
+
+  // Empty running section visibility rules
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 2,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 1,
+      hostCount: 2,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 0,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: null,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 2,
+      sessionsLoaded: false,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 2,
+      sessionsLoaded: true,
+      sessionsFailed: true,
+      hasSearch: false,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 2,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: true,
+      onboardingVisible: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowEmptyRunningSection({
+      runningCount: 0,
+      hostCount: 2,
+      sessionsLoaded: true,
+      sessionsFailed: false,
+      hasSearch: false,
+      onboardingVisible: true,
+    }),
+    false,
+  )
+
+  // Duplicate host disambiguation in the new-session host menu
+  const dupHosts = [
+    { id: 1, name: 'unique', username: 'u', address: '10.0.0.1', port: 22, last_connected_at: 0 },
+    { id: 2, name: 'prod', username: 'root', address: '10.0.0.2', port: 22, last_connected_at: 100 },
+    { id: 3, name: 'prod', username: 'root', address: '10.0.0.3', port: 2222, last_connected_at: 0 },
+    { id: 4, name: 'dup', username: 'ops', address: '10.0.0.4', port: 22, last_connected_at: 100 },
+    { id: 5, name: 'dup', username: 'ops', address: '10.0.0.4', port: 22, last_connected_at: 0 },
+  ]
+  const hintOpts = {
+    viaLabel: (n) => `via ${n}`,
+    relTime: () => '1m ago',
+    lastConnectedLabel: (w) => `last ${w}`,
+    neverConnectedLabel: 'never',
+  }
+  assert.equal(formatNewSessionHostMenuHint(dupHosts[0], dupHosts, hintOpts), undefined)
+  assert.equal(formatNewSessionHostMenuHint(dupHosts[1], dupHosts, hintOpts), 'root@10.0.0.2')
+  assert.equal(formatNewSessionHostMenuHint(dupHosts[2], dupHosts, hintOpts), 'root@10.0.0.3:2222')
+  assert.equal(formatNewSessionHostMenuHint(dupHosts[3], dupHosts, hintOpts), 'ops@10.0.0.4 · last 1m ago')
+  assert.equal(formatNewSessionHostMenuHint(dupHosts[4], dupHosts, hintOpts), 'ops@10.0.0.4 · never')
 }
 
 console.log('hosts-home: all tests passed')

@@ -64,11 +64,13 @@ import {
   filterRunningSessions,
   filterSharedSessions,
   formatHostSubtitle,
+  formatNewSessionHostMenuHint,
   hostDisambiguationText,
   newSessionChoiceForHost,
   newSessionLabelKey,
   pickSessionForHostFiles,
   shouldLockHorizontalSwipe,
+  shouldShowEmptyRunningSection,
   shouldShowHostsSearch,
   shouldShowHostsSort,
   sortRunningSessions,
@@ -93,6 +95,7 @@ export function HostsPage() {
   const [hosts, setHosts] = useState<Host[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [sessLoaded, setSessLoaded] = useState(false)
   const [shared, setShared] = useState<SharedSession[]>([]) // others' sessions this user may watch
   const [sharedFailed, setSharedFailed] = useState(false)
   const [sessFailed, setSessFailed] = useState(false)
@@ -127,6 +130,7 @@ export function HostsPage() {
       .then((x) => {
         if (!ours()) return
         setSessions(x)
+        setSessLoaded(true)
         setSessFailed(false)
         noteSessions(x)
       })
@@ -248,9 +252,9 @@ export function HostsPage() {
     navigate(openFiles ? `/t/${s.id}?files=1` : '/t/' + s.id)
   })
   const connect = useCallback(
-    (h: Host, choice?: OpenChoice) => {
+    (h: Host, choice?: OpenChoice, returnFocus?: () => HTMLElement | null) => {
       pendingFilesHostId.current = null
-      rawConnect(h, choice)
+      rawConnect(h, choice, returnFocus)
     },
     [rawConnect],
   )
@@ -294,6 +298,8 @@ export function HostsPage() {
   }, [boot.code, hosts, refreshCode])
 
   const pageEl = useRef<HTMLElement>(null)
+  const newSessionBtnRef = useRef<HTMLButtonElement>(null)
+  const getNewSessionBtn = useCallback(() => newSessionBtnRef.current, [])
 
   const resolveReturnFocus = useCallback((primary?: () => HTMLElement | null) => {
     return () => {
@@ -362,6 +368,7 @@ export function HostsPage() {
   const findable = shouldShowHostsSearch(hosts?.length ?? 0, running.length, q, shared.length)
   const shownRunning = filterRunningSessions(running, (s) => sessionWhich(s, running), q)
   const shownShared = filterSharedSessions(shared, q)
+  const orderedHosts = useMemo(() => filterHostsList(hosts ?? [], '', order), [hosts, order])
   const shownHosts = filterHostsList(hosts ?? [], q, order)
   const hasSearch = q.trim() !== ''
   const noSearchMatch =
@@ -525,6 +532,16 @@ export function HostsPage() {
     }
   }
 
+  const showEmptyRunning = shouldShowEmptyRunningSection({
+    runningCount: shownRunning.length,
+    hostCount: hosts ? hosts.length : null,
+    sessionsLoaded: sessLoaded,
+    sessionsFailed: sessFailed,
+    hasSearch,
+    onboardingVisible: onboardingModel.visible,
+  })
+  const showRunningSection = shownRunning.length > 0 || showEmptyRunning
+
   const showSharedSection = shownShared.length > 0 || sharedFailed
   const sharedSection = (
     <section className="hosts-section" aria-labelledby="hosts-shared-title" data-flip="shared">
@@ -647,31 +664,82 @@ export function HostsPage() {
             </p>
           )}
 
-          {shownRunning.length > 0 && (
+          {showRunningSection && (
             <section className="hosts-section" aria-labelledby="hosts-live-title">
               <div className="hosts-sec-head" data-flip="live" data-flip-in="">
                 <h2 id="hosts-live-title">
                   {t('hosts.sessions')}
-                  <span className="hosts-sec-count">{shownRunning.length}</span>
+                  {shownRunning.length > 0 && <span className="hosts-sec-count">{shownRunning.length}</span>}
                 </h2>
-              </div>
-              <ul className="hosts-group">
-                {shownRunning.map((s) => (
-                  <SessionRow
-                    key={s.id}
-                    s={s}
-                    all={running}
-                    stale={sessFailed}
-                    coarse={coarse}
-                    showMoreBtn={showMoreBtn}
-                    swipeOpen={openSwipeId === s.id}
-                    swipeDragging={draggingSwipeId === s.id}
-                    onSwipeDrag={handleSwipeDrag}
-                    onSwipeOpen={handleSwipeOpen}
-                    onClose={(label, returnFocus) => closeSession(s, label, returnFocus)}
+                {orderedHosts.length === 1 && (
+                  <button
+                    ref={newSessionBtnRef}
+                    type="button"
+                    className="hosts-new-btn"
+                    onClick={() => connect(orderedHosts[0], undefined, getNewSessionBtn)}
+                  >
+                    <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('hosts.newSession')}</span>
+                  </button>
+                )}
+                {orderedHosts.length > 1 && (
+                  <Menu
+                    label={t('hosts.newSession')}
+                    heading={t('hosts.newSession')}
+                    items={() =>
+                      orderedHosts.map((h) => ({
+                        label: h.name,
+                        labelClassName: 'hosts-new-menu-label',
+                        icon: <Server size={16} />,
+                        hint: formatNewSessionHostMenuHint(h, orderedHosts, {
+                          viaLabel: (name) => t('host.via', { name }),
+                          relTime,
+                          lastConnectedLabel: (when) => t('hosts.lastConnected', { when }),
+                          neverConnectedLabel: t('hosts.neverConnected'),
+                        }),
+                        onSelect: () => {
+                          newSessionBtnRef.current?.focus()
+                          connect(h, undefined, getNewSessionBtn)
+                        },
+                      }))
+                    }
+                    button={(open, toggle) => (
+                      <button
+                        ref={newSessionBtnRef}
+                        type="button"
+                        className="hosts-new-btn"
+                        aria-expanded={open}
+                        aria-haspopup="menu"
+                        onClick={toggle}
+                      >
+                        <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                        <span>{t('hosts.newSession')}</span>
+                      </button>
+                    )}
                   />
-                ))}
-              </ul>
+                )}
+              </div>
+              {shownRunning.length > 0 ? (
+                <ul className="hosts-group">
+                  {shownRunning.map((s) => (
+                    <SessionRow
+                      key={s.id}
+                      s={s}
+                      all={running}
+                      stale={sessFailed}
+                      coarse={coarse}
+                      showMoreBtn={showMoreBtn}
+                      swipeOpen={openSwipeId === s.id}
+                      swipeDragging={draggingSwipeId === s.id}
+                      onSwipeDrag={handleSwipeDrag}
+                      onSwipeOpen={handleSwipeOpen}
+                      onClose={(label, returnFocus) => closeSession(s, label, returnFocus)}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <p className="hosts-live-empty">{t('hosts.sessionsEmpty')}</p>
+              )}
             </section>
           )}
 
