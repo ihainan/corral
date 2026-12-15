@@ -66,7 +66,7 @@ type OpenResult = OpenAttemptResult
 // (password prompt, first-use/changed host key) with dialogs.
 export function useConnect(onOpen: (s: SessionInfo) => void): {
   // With a choice, it is opened; without, the host is asked what it has.
-  connect: (h: Host, choice?: OpenChoice) => void
+  connect: (h: Host, choice?: OpenChoice, returnFocus?: () => HTMLElement | null) => void
   cancel: () => void // drops an attempt under way and its dialogs
   busyHost: number | null
   dialogs: ReactNode
@@ -80,6 +80,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
   const attempt = useRef(0)
   const inflight = useRef(false)
   const busyInfo = useRef<{ id: number; name: string } | null>(null)
+  const returnFocusRef = useRef<(() => HTMLElement | null) | undefined>(undefined)
   // Leaving the page counts as cancelling; do not abort the POST /api/sessions
   // request so a late response carrying a newly opened session ID still triggers
   // the DELETE cleanup below instead of stranding a running session.
@@ -91,6 +92,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
     attempt.current++
     inflight.current = false
     busyInfo.current = null
+    returnFocusRef.current = undefined
     setPending(null)
     setBusyHost(null)
   }
@@ -102,6 +104,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
     choice?: OpenChoice,
     token?: string,
     keepCorraldOpt?: boolean,
+    returnFocus?: () => HTMLElement | null,
   ): Promise<OpenResult> => {
     if (inflight.current) {
       if (busyInfo.current && busyInfo.current.id !== h.id) {
@@ -109,7 +112,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           label: t('connect.switchTo', { next: h.name }),
           run: () => {
             cancel()
-            void open(h, password, accept, choice, token, keepCorraldOpt)
+            void open(h, password, accept, choice, token, keepCorraldOpt, returnFocus)
           },
         })
       }
@@ -117,6 +120,11 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
     }
     inflight.current = true
     busyInfo.current = { id: h.id, name: h.name }
+    if (token === undefined && returnFocus !== undefined) {
+      returnFocusRef.current = returnFocus
+    } else if (token === undefined && password === undefined && accept === undefined) {
+      returnFocusRef.current = returnFocus
+    }
     const startAuthGen = authGen()
     const mine = ++attempt.current
     const hintSeq = installHintSyncSeq()
@@ -366,13 +374,19 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           )
         }}
         onOpenHerdr={() => void open(p.host, undefined, undefined, { kind: 'herdr_new' })}
+        returnFocus={returnFocusRef.current}
         onClose={cancel}
         onPick={(choice) => void open(p.host, undefined, undefined, choice, p.found.pending || undefined)}
       />
     )
   }
 
-  return { connect: (h, choice) => void open(h, undefined, undefined, choice), cancel, busyHost, dialogs }
+  return {
+    connect: (h, choice, returnFocus) => void open(h, undefined, undefined, choice, undefined, undefined, returnFocus),
+    cancel,
+    busyHost,
+    dialogs,
+  }
 }
 
 function PasswordDialog(props: {

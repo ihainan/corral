@@ -51,6 +51,40 @@ export function shouldShowHostsSort(hostCount: number, isPhone: boolean): boolea
   return !isPhone || hostCount >= HOSTS_SEARCH_THRESHOLD
 }
 
+export function shouldShowEmptyRunningSection(opts: {
+  runningCount: number
+  hostCount: number | null
+  sessionsLoaded: boolean
+  sessionsFailed: boolean
+  hasSearch: boolean
+  onboardingVisible: boolean
+}): boolean {
+  if (opts.runningCount > 0) return false
+  if (opts.hostCount === null || opts.hostCount <= 0) return false
+  if (!opts.sessionsLoaded || opts.sessionsFailed) return false
+  if (opts.hasSearch || opts.onboardingVisible) return false
+  return true
+}
+
+export function formatNewSessionHostMenuHint(
+  h: Host,
+  allHosts: Host[],
+  opts: {
+    viaLabel: (name: string) => string
+    relTime: (ts: number) => string
+    lastConnectedLabel: (when: string) => string
+    neverConnectedLabel: string
+  },
+): string | undefined {
+  if (!hasDuplicateHostName(h.name, h.address, allHosts, h.id)) return undefined
+  const disambig = hostDisambiguationText(h, allHosts, {
+    relTime: opts.relTime,
+    lastConnectedLabel: opts.lastConnectedLabel,
+    neverConnectedLabel: opts.neverConnectedLabel,
+  })
+  return formatHostSubtitle(h, allHosts, opts.viaLabel, disambig)
+}
+
 export function shouldLockHorizontalSwipe(opts: {
   dx: number
   dy: number
