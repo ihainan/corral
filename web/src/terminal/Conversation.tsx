@@ -68,7 +68,7 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
+import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
 import { selectActiveStep, waitKindOfTool } from './activeStep'
 import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, type VisibleStepEntry } from './workGroup'
 import { resolveWorkRunningState } from './workState'
@@ -3869,7 +3869,7 @@ function RunningStatusBar({
         waitingToolName,
         thinkingLabel: t('convo.live.thinking'),
         workingLabel: t('convo.workingNow'),
-        toolDisplayName: (name, tool) => (tool?.stdin ? stdinSaid(tool.stdin).verb : toolVerbLabel(name)),
+        toolDisplayName: (name, tool) => (tool?.stdin ? stdinSaid(tool.stdin).verb : toolRunningVerbLabel(name)),
         thoughtTitleOf: thoughtTitle,
         partTimeOf: (p) => partTime.get(p),
       }),
@@ -5303,7 +5303,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     const slash = raw.lastIndexOf('/')
     return slash > 0 && slash < raw.length - 1 ? raw.slice(slash + 1) : raw
   })()
-  const toSaid = [toShortModel, toEffort ? (model?.efforts ? t(EFFORT_WORDS[toEffort] ?? 'convo.effort') : effortName(toEffort)) : ''].filter(Boolean).join(' · ')
+  const toSaid = [toShortModel, toEffort ? (model?.efforts ? t(Object.hasOwn(EFFORT_WORDS, toEffort) ? EFFORT_WORDS[toEffort] : 'convo.effort') : effortName(toEffort)) : ''].filter(Boolean).join(' · ')
   // Taken: the model and the effort in one switch (Claude Code's picker takes both
   // with one "s", a Codex's with its model, agy's via /model <id> or /effort <level>);
   // the effort alone, with the model it is on; the model alone, as before.
@@ -5632,7 +5632,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
               // (The chosen one says how hard it will think, beside its name — as Antigravity's rows: doc UI item 24.)
               // (A Codex's, none chosen yet: the one it is on, by the word its log says. Review b8-4.)
               const rowEffort = model.efforts ? stage.effort ?? (now ? CODEX_EFFORTS.find((k) => effortWord(k) === nowEffort) : undefined) : toEffort
-              const level = chosen && rowEffort && (merged || model.efforts) ? (model.efforts ? t(EFFORT_WORDS[rowEffort] ?? 'convo.effort') : effortName(rowEffort)) : ''
+              const level = chosen && rowEffort && (merged || model.efforts) ? (model.efforts ? t(Object.hasOwn(EFFORT_WORDS, rowEffort) ? EFFORT_WORDS[rowEffort] : 'convo.effort') : effortName(rowEffort)) : ''
               // (Chosen, not taken: the button under the list takes it — the focus goes there.)
               const pick = (effort?: string) => {
                 setStage((st) => ({ model: o.label, effort: effort ?? (model.efforts || hasPerModelEfforts ? undefined : st.effort) }))
@@ -5662,7 +5662,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
                     <div className="convo-models-efforts" role="group" aria-label={t('convo.effort')}>
                       {model.efforts.map((e) => (
                         <button key={e} type="button" role="menuitemradio" aria-checked={chosen && (stage.effort ? stage.effort === e : now && meta.effort?.toLowerCase() === effortWord(e))} className={'convo-models-effort' + ((chosen && (stage.effort ? stage.effort === e : now && meta.effort?.toLowerCase() === effortWord(e))) ? ' is-current' : '')} onClick={() => pick(e)}>
-                          {t(EFFORT_WORDS[e] ?? 'convo.effort')}
+                          {t(Object.hasOwn(EFFORT_WORDS, e) ? EFFORT_WORDS[e] : 'convo.effort')}
                         </button>
                       ))}
                     </div>
@@ -6356,7 +6356,7 @@ export const failedWhy = (kind: string) => {
   }
   if (kind === 'exit_unknown') return t('convo.failed.exit_unknown')
   if (kind === 'crash') return t('convo.failed.crash')
-  return t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
+  return t(Object.hasOwn(FAILED_KINDS, kind) ? FAILED_KINDS[kind] : 'convo.failed.unknown')
 }
 
 // The branch's commits its upstream has not, and it has not of its upstream
@@ -9207,7 +9207,7 @@ function EventNote({ ev, idle, sum }: { ev: ConvoEvent; idle?: boolean; sum?: Co
   }
   // A model set (or kept) with /model, here or in the terminal: one line (convoItems commandsOnce).
   if (ev.kind === 'said') {
-    const Ic = SAID_ICONS[ev.ic ?? ''] ?? Info
+    const Ic = ev.ic && Object.hasOwn(SAID_ICONS, ev.ic) ? SAID_ICONS[ev.ic] : Info
     return (
       <div className={'convo-event is-limit is-said' + (ev.level === 'warning' ? ' is-warn' : '')}>
         <Ic size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />

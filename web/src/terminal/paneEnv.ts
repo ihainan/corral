@@ -164,8 +164,9 @@ export function isPaneEnvRevealCurrent(
   token: PaneEnvRevealToken,
 ): boolean {
   if (state.epoch !== token.epoch) return false
-  if (state.revealing[name] !== token.seq) return false
-  if ((state.hiddenSeq[name] ?? 0) >= token.seq) return false
+  if (!Object.hasOwn(state.revealing, name) || state.revealing[name] !== token.seq) return false
+  const hiddenSeq = Object.hasOwn(state.hiddenSeq, name) ? state.hiddenSeq[name] : 0
+  if (hiddenSeq >= token.seq) return false
   return true
 }
 

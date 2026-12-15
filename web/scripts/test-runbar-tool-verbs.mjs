@@ -59,159 +59,229 @@ async function runUnitTests() {
   assert.equal(typeof convoItems.TOOL_VERB_MAP, 'object', 'convoItems must export shared TOOL_VERB_MAP')
   assert.equal(typeof convoItems.VERB_SAID, 'object', 'convoItems must export shared VERB_SAID')
   assert.equal(typeof convoItems.toolVerbLabel, 'function', 'convoItems must export shared toolVerbLabel')
+  assert.equal(typeof convoItems.toolRunningVerbLabel, 'function', '#15: convoItems must export toolRunningVerbLabel')
 
-  // Verify Conversation.tsx wires RunningStatusBar AND ToolRow through the shared toolVerbLabel.
+  // Every Verb in VERB_SAID must define a dedicated progressive i18n key (`ing`) in both languages.
+  for (const lang of ['zh-CN', 'en']) {
+    i18n.setLang(lang)
+    for (const [verb, entry] of Object.entries(convoItems.VERB_SAID)) {
+      assert.ok(entry.ing, `#15: VERB_SAID.${verb} must define an ing i18n key`)
+      const val = i18n.t(entry.ing)
+      assert.notEqual(val, entry.ing, `#15: missing ${lang} translation for ${entry.ing}`)
+      assert.ok(!val.includes('{s}'), `#15: ${entry.ing} must be a standalone short verb without {s}, got ${val}`)
+    }
+  }
+
+  // Verify Conversation.tsx wires RunningStatusBar through toolRunningVerbLabel and ToolRow through toolVerbLabel.
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   assert.match(
     convoSrc,
-    /RunningStatusBar[\s\S]*?toolDisplayName:\s*\(name,\s*tool\)\s*=>[\s\S]*?toolVerbLabel\(name\)/,
-    'RunningStatusBar must use shared toolVerbLabel instead of raw toolName',
+    /RunningStatusBar[\s\S]*?toolDisplayName:\s*\(name,\s*tool\)\s*=>[\s\S]*?toolRunningVerbLabel\(name\)/,
+    '#15: RunningStatusBar must use progressive toolRunningVerbLabel while preserving stdinSaid',
   )
   assert.match(
     convoSrc,
     /convo-step-verb['"]\}>\{tool\.stdin \? stdinSaid\(tool\.stdin\)\.verb : toolVerbLabel\(tool\.name\)\}/,
-    'ToolRow must use the same shared toolVerbLabel',
+    'ToolRow must keep completed toolVerbLabel',
   )
 
-  // Exhaustive matrix across Claude Code, Codex, Devin, OpenCode, and Antigravity.
+  // #16: Object.prototype property names must NOT crash or misresolve verbOf / toolVerbLabel / toolRunningVerbLabel.
+  for (const protoName of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(convoItems.verbOf(protoName), null, `#16: verbOf(${protoName}) must be null`)
+    for (const lang of ['zh-CN', 'en']) {
+      i18n.setLang(lang)
+      assert.equal(convoItems.toolVerbLabel(protoName), protoName, `#16: toolVerbLabel(${protoName})`)
+      assert.equal(convoItems.toolRunningVerbLabel(protoName), protoName, `#16: toolRunningVerbLabel(${protoName})`)
+    }
+  }
+
+  // #16: Verify other audited terminal/ plain-object lookups reject Object.prototype keys safely.
+  {
+    const sendTextUrl = loadTs('../src/terminal/sendText.ts')
+    const multiUrl = loadTs('../src/terminal/composerMultiline.ts', { './sendText': sendTextUrl })
+    const multi = await import(multiUrl)
+    assert.equal(multi.normalizeKnownAgent('constructor'), null, '#16: normalizeKnownAgent(constructor) must be null')
+    assert.equal(multi.normalizeKnownAgent('toString'), null, '#16: normalizeKnownAgent(toString) must be null')
+
+    const paneEnvUrl = loadTs('../src/terminal/paneEnv.ts')
+    const paneEnv = await import(paneEnvUrl)
+    assert.equal(paneEnv.isEnvRevealed({ name: 'toString', value: 'x', sensitive: true }, {}), false, '#16: paneEnv.isEnvRevealed(toString)')
+    const st = paneEnv.createPaneEnvRevealState()
+    assert.equal(paneEnv.isPaneEnvRevealCurrent(st, 'constructor', { epoch: 0, seq: 1 }), false, '#16: paneEnv.isPaneEnvRevealCurrent(constructor)')
+
+    const structPermStub = 'data:text/javascript,export const classifyPermSubmitError=()=>"error";export const getQuestionDraft=()=>({});export const permDeadlineMs=()=>0;'
+    const codexPermUrl = loadTs('../src/terminal/codexPermLogic.ts', { './structuredPermLogic': structPermStub })
+    const codexPerm = await import(codexPermUrl)
+    const cmdView = codexPerm.parseCodexCommandRequest({
+      agent_kind: 'codex',
+      request_id: 'r1',
+      tool_name: 'codex.command',
+      tool_input: { command: 'ls', available_decisions: ['constructor', 'toString', '__proto__'] },
+    })
+    assert.equal(cmdView?.fallbackOnly, true, '#16: parseCodexCommandRequest must ignore prototype property names in available_decisions')
+
+    const screenDecorUrl = loadTs('../src/terminal/screenDecor.ts')
+    const noticeDlgUrl = loadTs('../src/terminal/noticeDialog.ts', { './screenDecor': screenDecorUrl })
+    const noticeDlg = await import(noticeDlgUrl)
+    assert.equal(noticeDlg.readNoticeDialog(['constructor']), null, '#16: readNoticeDialog([constructor]) must be null')
+
+    const newAgentPolUrl = loadTs('../src/terminal/newAgentPolicy.ts', {
+      '../i18n': i18nUrl,
+      '../storage': storageStub,
+      './agents': 'data:text/javascript,export const AGENT_ORDER=[];',
+      './hostSessionPicker': 'data:text/javascript,export const buildHostOpenOptions=()=>[];',
+    })
+    const newAgentPol = await import(newAgentPolUrl)
+    assert.equal(newAgentPol.openCodeGroupInfo('constructor/my-model')?.title, 'constructor', '#16: openCodeGroupInfo(constructor/...) must not return Object.prototype.constructor')
+  }
+
+  // #17: Task-reading and command-output-reading tools have dedicated done & progressive labels while category() is unchanged.
+  assert.equal(convoItems.category('BashOutput'), 'cmd', '#17: category(BashOutput) must remain cmd')
+  assert.equal(convoItems.category('TaskList'), 'other', '#17: category(TaskList) must remain other')
+  assert.equal(convoItems.category('TodoRead'), 'other', '#17: category(TodoRead) must remain other')
+
+  // Exhaustive matrix across Claude Code, Codex, Devin, OpenCode, and Antigravity:
+  // [toolName, doneZh, doneEn, ingZh, ingEn]
   const EXPECTED = [
     // Claude Code
-    ['Bash', '运行', 'Ran'],
-    ['BashOutput', '运行', 'Ran'],
-    ['Read', '读取', 'Read'],
-    ['LS', '读取', 'Read'],
-    ['Edit', '修改', 'Edited'],
-    ['MultiEdit', '修改', 'Edited'],
-    ['NotebookEdit', '修改', 'Edited'],
-    ['Write', '写入', 'Wrote'],
-    ['Grep', '搜索', 'Searched'],
-    ['Glob', '搜索', 'Searched'],
-    ['WebSearch', '搜索', 'Searched'],
-    ['ToolSearch', '搜索', 'Searched'],
-    ['WebFetch', '打开', 'Fetched'],
-    ['Agent', '子智能体', 'Subagent'],
-    ['Task', '子智能体', 'Subagent'],
-    ['TaskCreate', '任务', 'Task'],
-    ['TaskUpdate', '任务', 'Task'],
-    ['TaskList', '任务', 'Task'],
-    ['TaskGet', '任务', 'Task'],
-    ['TodoWrite', '任务', 'Task'],
-    ['TodoRead', '任务', 'Task'],
-    ['AskUserQuestion', '提问', 'Asked'],
-    ['ExitPlanMode', '提出计划', 'Proposed a plan'],
-    ['Monitor', '等待', 'Waited for'],
-    ['Sleep', '等待', 'Waited for'],
-    ['TaskStop', '停止', 'Stopped'],
-    ['KillShell', '停止', 'Stopped'],
-    ['Artifact', '页面', 'Artifact'],
-    ['ArtifactData', '页面', 'Artifact'],
-    ['SendMessage', '发消息', 'Sent to'],
-    ['Skill', '技能', 'Skill'],
-    ['ListAgents', '智能体列表', 'Agents'],
-    ['CronCreate', '定时', 'Scheduled'],
-    ['CronDelete', '定时', 'Scheduled'],
-    ['CronList', '定时', 'Scheduled'],
-    ['ScheduleWakeup', '定时', 'Scheduled'],
-    ['advisor', '问顾问', 'Asked the advisor'],
+    ['Bash', '运行', 'Ran', '正在运行', 'Running'],
+    ['BashOutput', '查看输出', 'Checked output', '正在查看输出', 'Checking output'],
+    ['Read', '读取', 'Read', '正在读取', 'Reading'],
+    ['LS', '读取', 'Read', '正在读取', 'Reading'],
+    ['Edit', '修改', 'Edited', '正在修改', 'Editing'],
+    ['MultiEdit', '修改', 'Edited', '正在修改', 'Editing'],
+    ['NotebookEdit', '修改', 'Edited', '正在修改', 'Editing'],
+    ['Write', '写入', 'Wrote', '正在写入', 'Writing'],
+    ['Grep', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['Glob', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['WebSearch', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['ToolSearch', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['WebFetch', '打开', 'Fetched', '正在打开', 'Fetching'],
+    ['Agent', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
+    ['Task', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
+    ['TaskCreate', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['TaskUpdate', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['TaskList', '查看任务', 'Checked tasks', '正在查看任务', 'Checking tasks'],
+    ['TaskGet', '查看任务', 'Checked tasks', '正在查看任务', 'Checking tasks'],
+    ['TodoWrite', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['TodoRead', '查看任务', 'Checked tasks', '正在查看任务', 'Checking tasks'],
+    ['AskUserQuestion', '提问', 'Asked', '正在提问', 'Asking'],
+    ['ExitPlanMode', '提出计划', 'Proposed a plan', '正在制定计划', 'Planning'],
+    ['Monitor', '等待', 'Waited for', '正在等待', 'Waiting'],
+    ['Sleep', '等待', 'Waited for', '正在等待', 'Waiting'],
+    ['TaskStop', '停止', 'Stopped', '正在停止', 'Stopping'],
+    ['KillShell', '停止', 'Stopped', '正在停止', 'Stopping'],
+    ['Artifact', '页面', 'Artifact', '正在处理页面', 'Editing artifact'],
+    ['ArtifactData', '页面', 'Artifact', '正在处理页面', 'Editing artifact'],
+    ['SendMessage', '发消息', 'Sent to', '正在发消息', 'Sending'],
+    ['Skill', '技能', 'Skill', '正在运行技能', 'Running skill'],
+    ['ListAgents', '智能体列表', 'Agents', '正在列出智能体', 'Listing agents'],
+    ['CronCreate', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
+    ['CronDelete', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
+    ['CronList', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
+    ['ScheduleWakeup', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
+    ['advisor', '问顾问', 'Asked the advisor', '正在问顾问', 'Asking advisor'],
 
     // Codex
-    ['exec_command', '运行', 'Ran'],
-    ['shell_command', '运行', 'Ran'],
-    ['shell', '运行', 'Ran'],
-    ['local_shell', '运行', 'Ran'],
-    ['container.exec', '运行', 'Ran'],
-    ['write_stdin', '运行', 'Ran'],
-    ['apply_patch', '修改', 'Edited'],
-    ['patch', '修改', 'Edited'],
-    ['view_image', '读取', 'Read'],
-    ['web__run', '搜索', 'Searched'],
-    ['web_run', '搜索', 'Searched'],
-    ['update_plan', '任务', 'Task'],
-    ['request_user_input', '提问', 'Asked'],
-    ['request_user_input_async', '提问', 'Asked'],
-    ['create_goal', '目标', 'Goal'],
-    ['update_goal', '目标', 'Goal'],
-    ['get_goal', '目标', 'Goal'],
-    ['sleep', '等待', 'Waited for'],
-    ['wait', '等待', 'Waited for'],
-    ['wait_agent', '等待', 'Waited for'],
-    ['spawn_agent', '子智能体', 'Subagent'],
-    ['send_message', '发消息', 'Sent to'],
-    ['send_input', '发消息', 'Sent to'],
-    ['list_agents', '智能体列表', 'Agents'],
-    ['close_agent', '停止', 'Stopped'],
+    ['exec_command', '运行', 'Ran', '正在运行', 'Running'],
+    ['shell_command', '运行', 'Ran', '正在运行', 'Running'],
+    ['shell', '运行', 'Ran', '正在运行', 'Running'],
+    ['local_shell', '运行', 'Ran', '正在运行', 'Running'],
+    ['container.exec', '运行', 'Ran', '正在运行', 'Running'],
+    ['write_stdin', '运行', 'Ran', '正在运行', 'Running'],
+    ['apply_patch', '修改', 'Edited', '正在修改', 'Editing'],
+    ['patch', '修改', 'Edited', '正在修改', 'Editing'],
+    ['view_image', '读取', 'Read', '正在读取', 'Reading'],
+    ['web__run', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['web_run', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['update_plan', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['request_user_input', '提问', 'Asked', '正在提问', 'Asking'],
+    ['request_user_input_async', '提问', 'Asked', '正在提问', 'Asking'],
+    ['create_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
+    ['update_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
+    ['get_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
+    ['sleep', '等待', 'Waited for', '正在等待', 'Waiting'],
+    ['wait', '等待', 'Waited for', '正在等待', 'Waiting'],
+    ['wait_agent', '等待', 'Waited for', '正在等待', 'Waiting'],
+    ['spawn_agent', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
+    ['send_message', '发消息', 'Sent to', '正在发消息', 'Sending'],
+    ['send_input', '发消息', 'Sent to', '正在发消息', 'Sending'],
+    ['list_agents', '智能体列表', 'Agents', '正在列出智能体', 'Listing agents'],
+    ['close_agent', '停止', 'Stopped', '正在停止', 'Stopping'],
 
     // Devin
-    ['exec', '运行', 'Ran'],
-    ['read', '读取', 'Read'],
-    ['edit', '修改', 'Edited'],
-    ['write', '写入', 'Wrote'],
-    ['grep', '搜索', 'Searched'],
-    ['find_file_by_name', '搜索', 'Searched'],
-    ['web_search', '搜索', 'Searched'],
-    ['todo_write', '任务', 'Task'],
-    ['get_output', '运行', 'Ran'],
-    ['kill_shell', '停止', 'Stopped'],
+    ['exec', '运行', 'Ran', '正在运行', 'Running'],
+    ['read', '读取', 'Read', '正在读取', 'Reading'],
+    ['edit', '修改', 'Edited', '正在修改', 'Editing'],
+    ['write', '写入', 'Wrote', '正在写入', 'Writing'],
+    ['grep', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['find_file_by_name', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['web_search', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['todo_write', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['get_output', '查看输出', 'Checked output', '正在查看输出', 'Checking output'],
+    ['kill_shell', '停止', 'Stopped', '正在停止', 'Stopping'],
 
     // OpenCode
-    ['bash', '运行', 'Ran'],
-    ['multiedit', '修改', 'Edited'],
-    ['glob', '搜索', 'Searched'],
-    ['list', '读取', 'Read'],
-    ['webfetch', '打开', 'Fetched'],
-    ['websearch', '搜索', 'Searched'],
-    ['codesearch', '搜索', 'Searched'],
-    ['task', '子智能体', 'Subagent'],
-    ['todowrite', '任务', 'Task'],
-    ['todoread', '任务', 'Task'],
-    ['skill', '技能', 'Skill'],
-    ['question', '提问', 'Asked'],
-    ['subagent', '子智能体', 'Subagent'],
+    ['bash', '运行', 'Ran', '正在运行', 'Running'],
+    ['multiedit', '修改', 'Edited', '正在修改', 'Editing'],
+    ['glob', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['list', '读取', 'Read', '正在读取', 'Reading'],
+    ['webfetch', '打开', 'Fetched', '正在打开', 'Fetching'],
+    ['websearch', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['codesearch', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['task', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
+    ['todowrite', '任务', 'Task', '正在更新任务', 'Updating tasks'],
+    ['todoread', '查看任务', 'Checked tasks', '正在查看任务', 'Checking tasks'],
+    ['skill', '技能', 'Skill', '正在运行技能', 'Running skill'],
+    ['question', '提问', 'Asked', '正在提问', 'Asking'],
+    ['subagent', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
 
     // Antigravity
-    ['run_command', '运行', 'Ran'],
-    ['read_file', '读取', 'Read'],
-    ['write_file', '写入', 'Wrote'],
-    ['edit_file', '修改', 'Edited'],
-    ['replace_file_content', '修改', 'Edited'],
-    ['multi_replace_file_content', '修改', 'Edited'],
-    ['grep_search', '搜索', 'Searched'],
-    ['find_by_name', '搜索', 'Searched'],
-    ['list_dir', '读取', 'Read'],
-    ['search_web', '搜索', 'Searched'],
-    ['read_url_content', '打开', 'Fetched'],
-    ['web_fetch', '打开', 'Fetched'],
-    ['ask_question', '提问', 'Asked'],
-    ['invoke_subagent', '子智能体', 'Subagent'],
-    ['schedule', '定时', 'Scheduled'],
+    ['run_command', '运行', 'Ran', '正在运行', 'Running'],
+    ['read_file', '读取', 'Read', '正在读取', 'Reading'],
+    ['write_file', '写入', 'Wrote', '正在写入', 'Writing'],
+    ['edit_file', '修改', 'Edited', '正在修改', 'Editing'],
+    ['replace_file_content', '修改', 'Edited', '正在修改', 'Editing'],
+    ['multi_replace_file_content', '修改', 'Edited', '正在修改', 'Editing'],
+    ['grep_search', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['find_by_name', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['list_dir', '读取', 'Read', '正在读取', 'Reading'],
+    ['search_web', '搜索', 'Searched', '正在搜索', 'Searching'],
+    ['read_url_content', '打开', 'Fetched', '正在打开', 'Fetching'],
+    ['web_fetch', '打开', 'Fetched', '正在打开', 'Fetching'],
+    ['ask_question', '提问', 'Asked', '正在提问', 'Asking'],
+    ['invoke_subagent', '子智能体', 'Subagent', '子智能体运行中', 'Running subagent'],
+    ['schedule', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
 
     // MCP
-    ['mcp__playwright__browser_click', '浏览器', 'Browser'],
-    ['mcp__notion__get_page', '文档', 'Document'],
-    ['mcp__github__list_issues', '工具', 'Called'],
+    ['mcp__playwright__browser_click', '浏览器', 'Browser', '正在操作浏览器', 'Using browser'],
+    ['mcp__notion__get_page', '文档', 'Document', '正在处理文档', 'Updating doc'],
+    ['mcp__github__list_issues', '工具', 'Called', '正在调用工具', 'Calling tool'],
 
     // Unknown -> raw tool name unchanged
-    ['CustomBuildTool', 'CustomBuildTool', 'CustomBuildTool'],
-    ['my_unknown_tool', 'my_unknown_tool', 'my_unknown_tool'],
+    ['CustomBuildTool', 'CustomBuildTool', 'CustomBuildTool', 'CustomBuildTool', 'CustomBuildTool'],
+    ['my_unknown_tool', 'my_unknown_tool', 'my_unknown_tool', 'my_unknown_tool', 'my_unknown_tool'],
   ]
 
-  for (const [lang, col] of [['zh-CN', 1], ['en', 2]]) {
+  for (const [lang, doneCol, ingCol] of [['zh-CN', 1, 3], ['en', 2, 4]]) {
     i18n.setLang(lang)
     for (const row of EXPECTED) {
       const name = row[0]
-      const want = row[col]
-      assert.equal(convoItems.toolVerbLabel(name), want, `${lang}: toolVerbLabel(${name})`)
+      const wantDone = row[doneCol]
+      const wantIng = row[ingCol]
+      assert.equal(convoItems.toolVerbLabel(name), wantDone, `${lang}: toolVerbLabel(${name})`)
+      assert.equal(convoItems.toolRunningVerbLabel(name), wantIng, `${lang}: toolRunningVerbLabel(${name})`)
 
       const part = { kind: 'tool', tool: { id: 't1', name, detail: '/repo/a/b/c/file.ts', done: false } }
       const bar = runningBar.resolveRunningBarInfo({
         list: [{ kind: 'work', key: 'w1', steps: [part], live: true, moving: true, busy: part }],
         thinkingLabel: 'Thinking',
         workingLabel: 'Working',
-        toolDisplayName: convoItems.toolVerbLabel,
+        toolDisplayName: convoItems.toolRunningVerbLabel,
         thoughtTitleOf: (s) => s,
         partTimeOf: () => undefined,
       })
-      assert.equal(bar.toolLabel, want, `${lang}: runbar toolLabel for ${name} must match group verb`)
+      assert.equal(bar.toolLabel, wantIng, `${lang}: runbar toolLabel for ${name} must use progressive verb`)
     }
   }
 
@@ -222,11 +292,11 @@ async function runUnitTests() {
     list: [{ kind: 'work', key: 'w1', steps: [agyEdit], live: true, moving: true, busy: agyEdit }],
     thinkingLabel: '思考中',
     workingLabel: '工作中',
-    toolDisplayName: convoItems.toolVerbLabel,
+    toolDisplayName: convoItems.toolRunningVerbLabel,
     thoughtTitleOf: (s) => s,
     partTimeOf: () => undefined,
   })
-  assert.equal(agyEditInfo.toolLabel, '修改')
+  assert.equal(agyEditInfo.toolLabel, '正在修改')
   assert.equal(agyEditInfo.desc, '…/internal/convo/agy.go')
   assert.equal(agyEditInfo.fullText, '/home/dev/project/internal/convo/agy.go')
 
@@ -235,11 +305,11 @@ async function runUnitTests() {
     list: [{ kind: 'work', key: 'w2', steps: [agyCmd], live: true, moving: true, busy: agyCmd }],
     thinkingLabel: '思考中',
     workingLabel: '工作中',
-    toolDisplayName: convoItems.toolVerbLabel,
+    toolDisplayName: convoItems.toolRunningVerbLabel,
     thoughtTitleOf: (s) => s,
     partTimeOf: () => undefined,
   })
-  assert.equal(agyCmdInfo.toolLabel, '运行')
+  assert.equal(agyCmdInfo.toolLabel, '正在运行')
   assert.equal(agyCmdInfo.desc, 'go test ./...')
   assert.equal(agyCmdInfo.fullText, 'cd /home/dev/project && go test ./...')
 
@@ -472,6 +542,37 @@ async function runBrowserTests() {
         },
       ]
     }
+    if (mode === 'longest') {
+      return [
+        { seq: 1, rev: 1, id: 'u1', role: 'user', ts: t0, parts: [{ kind: 'text', text: 'Inspect subagent' }] },
+        {
+          seq: 2,
+          rev: 1,
+          id: 'a1',
+          role: 'assistant',
+          ts: t1,
+          parts: [
+            { kind: 'tool', tool: { id: 'done1', name: 'TaskList', detail: 'sprint-backlog', done: true, result: 'ok' } },
+            { kind: 'tool', tool: { id: 'long1', name: 'Agent', detail: 'Audit every API route for rate limits', done: false, started_at: t2 } },
+          ],
+        },
+      ]
+    }
+    if (mode === 'proto') {
+      return [
+        { seq: 1, rev: 1, id: 'u1', role: 'user', ts: t0, parts: [{ kind: 'text', text: 'Run prototype tool' }] },
+        {
+          seq: 2,
+          rev: 1,
+          id: 'a1',
+          role: 'assistant',
+          ts: t1,
+          parts: [
+            { kind: 'tool', tool: { id: 'proto1', name: 'constructor', detail: 'check-schema --strict', done: false, started_at: t2 } },
+          ],
+        },
+      ]
+    }
     return [
       { seq: 1, rev: 1, id: 'u1', role: 'user', ts: t0, parts: [{ kind: 'text', text: 'Update parser' }] },
       {
@@ -644,17 +745,32 @@ async function runBrowserTests() {
 
         const bar = await waitFor(`runbar edit (${lang}@${vp.w})`, () =>
           cdp.evalJs(`(() => {
-            const tool = document.querySelector('.convo-runbar-tool')?.textContent?.trim()
-            const desc = document.querySelector('.convo-runbar-desc')?.textContent?.trim()
-            if (!tool || !desc) return null
-            return { tool, desc }
+            const textEl = document.querySelector('.convo-runbar-text')
+            const toolEl = document.querySelector('.convo-runbar-tool')
+            const descEl = document.querySelector('.convo-runbar-desc')
+            const rowEl = document.querySelector('.convo-runbar-row')
+            const tool = toolEl?.textContent?.trim()
+            const desc = descEl?.textContent?.trim()
+            if (!tool || !desc || !textEl || !descEl || !rowEl) return null
+            const textRect = textEl.getBoundingClientRect()
+            const descRect = descEl.getBoundingClientRect()
+            const rowRect = rowEl.getBoundingClientRect()
+            return {
+              tool,
+              desc,
+              visibleDescW: Math.max(0, Math.min(textRect.right, descRect.right) - descRect.left),
+              rowRight: rowRect.right,
+            }
           })()`),
         )
-        const wantEdit = lang === 'zh-CN' ? '修改' : 'Edited'
-        assert.equal(bar.tool, wantEdit, `${lang}@${vp.w}: running bar must use unified verb`)
+        const wantBarEdit = lang === 'zh-CN' ? '正在修改' : 'Editing'
+        const wantDoneEdit = lang === 'zh-CN' ? '修改' : 'Edited'
+        assert.equal(bar.tool, wantBarEdit, `${lang}@${vp.w}: running bar must use progressive verb`)
         assert.equal(bar.desc, '…/internal/convo/turn_summary.go', `${lang}@${vp.w}: path truncation unchanged`)
+        assert.ok(bar.visibleDescW >= 80, `${lang}@${vp.w}: #15 desc must remain clearly visible, got ${bar.visibleDescW}px`)
+        assert.ok(bar.rowRight <= vp.w + 1, `${lang}@${vp.w}: runbar must not overflow viewport`)
 
-        // Expand running bar detail -> detail title must ALSO use unified verb, body keeps full path.
+        // Expand running bar detail -> detail title must ALSO use progressive verb, body keeps full path.
         await cdp.evalJs(`document.querySelector('.convo-runbar-info')?.click()`)
         const detail = await waitFor(`runbar detail (${lang}@${vp.w})`, () =>
           cdp.evalJs(`(() => {
@@ -664,16 +780,61 @@ async function runBrowserTests() {
             return { title, body }
           })()`),
         )
-        assert.equal(detail.title, wantEdit, `${lang}@${vp.w}: expanded detail title must match unified verb`)
+        assert.equal(detail.title, wantBarEdit, `${lang}@${vp.w}: expanded detail title must match progressive verb`)
         assert.equal(detail.body, '/home/dev/corral/internal/convo/turn_summary.go')
 
-        // Expand step group -> ToolRow verb for Edit matches running bar verb identically.
+        // Expand step group -> completed ToolRow keeps past/completed verb ("修改" / "Edited").
         await cdp.evalJs(`document.querySelector('.convo-work-head')?.click()`)
         const stepVerb = await waitFor(`step row (${lang}@${vp.w})`, () =>
           cdp.evalJs(`document.querySelector('[data-tool="edit1"] .convo-step-verb')?.textContent?.trim() || ''`),
         )
-        assert.equal(stepVerb, bar.tool, `${lang}@${vp.w}: running bar and step group must use the exact same verb`)
+        assert.equal(stepVerb, wantDoneEdit, `${lang}@${vp.w}: completed step group row must keep completed verb`)
       }
+
+      // #15: Check longest progressive verb at 390px width does NOT squeeze out description.
+      mode = 'longest'
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+      await cdp.navigate('about:blank')
+      await cdp.navigate(`${baseUrl}/agents?s=sess-d&pane=w1%3Ap1`)
+      await waitViewportReady(cdp.evalJs, 390, 844, { mobile: true })
+      const longBar = await waitFor(`runbar longest (${lang}@390)`, () =>
+        cdp.evalJs(`(() => {
+          const textEl = document.querySelector('.convo-runbar-text')
+          const toolEl = document.querySelector('.convo-runbar-tool')
+          const descEl = document.querySelector('.convo-runbar-desc')
+          const rowEl = document.querySelector('.convo-runbar-row')
+          const tool = toolEl?.textContent?.trim()
+          const desc = descEl?.textContent?.trim()
+          if (!tool || !desc || !textEl || !descEl || !rowEl) return null
+          const textRect = textEl.getBoundingClientRect()
+          const descRect = descEl.getBoundingClientRect()
+          const rowRect = rowEl.getBoundingClientRect()
+          return {
+            tool,
+            desc,
+            visibleDescW: Math.max(0, Math.min(textRect.right, descRect.right) - descRect.left),
+            rowRight: rowRect.right,
+          }
+        })()`),
+      )
+      assert.equal(longBar.tool, lang === 'zh-CN' ? '子智能体运行中' : 'Running subagent')
+      assert.ok(longBar.visibleDescW >= 60, `${lang}@390: #15 longest label must leave >= 60px for desc, got ${longBar.visibleDescW}px`)
+      assert.ok(longBar.rowRight <= 391, `${lang}@390: runbar must not overflow 390px viewport`)
+
+      // #16: Custom tool named "constructor" renders cleanly without throwing.
+      mode = 'proto'
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+      await cdp.navigate('about:blank')
+      await cdp.navigate(`${baseUrl}/agents?s=sess-d&pane=w1%3Ap1`)
+      await waitViewportReady(cdp.evalJs, 1440, 900, { mobile: false })
+      const protoBar = await waitFor(`runbar proto (${lang})`, () =>
+        cdp.evalJs(`(() => {
+          const tool = document.querySelector('.convo-runbar-tool')?.textContent?.trim()
+          const desc = document.querySelector('.convo-runbar-desc')?.textContent?.trim()
+          return tool && desc ? tool : ''
+        })()`),
+      )
+      assert.equal(protoBar, 'constructor', `${lang}: #16 constructor custom tool must render safely as raw name`)
 
       // Unknown tool fallback check at 1440 in both languages.
       mode = 'unknown'

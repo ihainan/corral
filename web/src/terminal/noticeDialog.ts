@@ -176,7 +176,7 @@ export function readNoticeDialog(rawLines: string[]): NoticeDialog | null {
   // Path B: known tall Claude Code notice whose footer was clipped off on a short/narrow pane.
   const paras = toParagraphs(block)
   if (paras.length >= 1) {
-    const known = CLIPPED_KNOWN[paras[0]]
+    const known = Object.hasOwn(CLIPPED_KNOWN, paras[0]) ? CLIPPED_KNOWN[paras[0]] : undefined
     if (known) {
       return { title: paras[0], paragraphs: paras.slice(1), actions: known, clipped: true }
     }

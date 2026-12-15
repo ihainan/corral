@@ -236,7 +236,7 @@ export function resolvePeerSender(input: {
     return { kind: 'unknown', name: rawFrom || '?' }
   }
   const key = peerRefKey(input.peerPid, input.peerStart)
-  const info = key && input.peers ? input.peers[key] : undefined
+  const info = key && input.peers && Object.hasOwn(input.peers, key) ? input.peers[key] : undefined
   if (!info) {
     return { kind: 'unknown', name: rawFrom || '?' }
   }

@@ -473,7 +473,7 @@ export function openCodeGroupInfo(value: string): { key: string; title: string; 
   const prefix = v.slice(0, slash)
   const shortName = v.slice(slash + 1)
   const key = prefix.toLowerCase()
-  const title = OPENCODE_PROVIDER_TITLES[key] ?? prefix
+  const title = Object.hasOwn(OPENCODE_PROVIDER_TITLES, key) ? OPENCODE_PROVIDER_TITLES[key] : prefix
   return { key, title, shortName }
 }
 
