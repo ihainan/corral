@@ -2302,6 +2302,12 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 <Setting label={t('settings.general.scPalette')}>
                   <span className="sm-kbd">{isMac ? '⌘K' : 'Ctrl+Shift+K'}</span>
                 </Setting>
+                <Setting
+                  label={t('settings.general.scNewAgent')}
+                  hint={t('settings.general.scNewAgentHint', { pwaKey: isMac ? '⌘N' : 'Ctrl+N' })}
+                >
+                  <span className="sm-kbd">{isMac ? '⌥N' : 'Alt+N'}</span>
+                </Setting>
                 <Setting label={t('settings.general.scSearch')}>
                   <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
                 </Setting>

@@ -2634,6 +2634,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         }
       }
 
+      const openFullNewAgentDialog = async (label) => {
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitFor(`Boolean(document.querySelector('.dialog.quick-new .quick-new-more'))`, `${label}: Quick-New overlay opened`)
+        await evalJson(`document.querySelector('.dialog.quick-new .quick-new-more')?.click()`)
+        await waitFor(`!document.querySelector('.dialog.quick-new') && Boolean(document.querySelector('.new-agent-dialog'))`, `${label}: full NewAgentDialog opened`)
+      }
+
       try {
         await setViewport(1440, 900, false)
         await navigateLiveApp('/agents', { warmup: true })
@@ -2661,8 +2668,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
         await setLiveSessions([sBeta, sAlpha, sAlpine, sWork])
         await triggerSessionsRefresh()
-        // Open NewAgentDialog via NEW_AGENT event
-        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        // Open NewAgentDialog via Quick-New -> More options...
+        await openFullNewAgentDialog('mux live')
         await waitFor(
           `(document.getElementById('new-agent-session-select')?.textContent || '').includes('beta')`,
           'mux live: NewAgentDialog ListboxSelect mounted with beta',
@@ -2891,7 +2898,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setViewport(510, 700, false)
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await openFullNewAgentDialog('mux live R3-5 510px')
         await waitFor(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup') === 'dialog'`, 'mux live R3-5: 510px closed reports dialog')
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
         await waitFor(`Boolean(document.querySelector('.listbox-select-sheet[role="dialog"]'))`, 'mux live R3-5: 510px opened sheet dialog')
@@ -2932,7 +2939,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await setViewport(390, 700, true)
         await setLiveSessions([sAlpha, sAlpine])
         await triggerSessionsRefresh()
-        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await openFullNewAgentDialog('mux live F7 touch')
         await waitFor(`Boolean(document.getElementById('new-agent-session-select'))`, 'mux live F7 touch: dialog opened on 390x700')
         assert.equal(
           await evalJson(`document.getElementById('new-agent-session-select')?.getAttribute('aria-haspopup')`),
@@ -3152,7 +3159,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           //    unrelated sidebar scroll must not close it, then create new herdr session -> validate -> submit
           await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
           await cdp('Page.bringToFront')
-          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await openFullNewAgentDialog('hostsess E2E')
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: NewAgentDialog opened')
           const longDirPath = '/home/ihainan/shared/projects/corral-very-long-workspace-directory-name/packages/web/src/components/terminal'
           const dirScrollPrep = await evalJson(`(async () => {
@@ -3231,7 +3238,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
                   const appliedTheme = await evalJson(`document.documentElement.getAttribute('data-theme')`)
                   assert.equal(appliedTheme, theme, `[listboxscroll shot ${w} ${theme} ${lang}] document data-theme must match ${theme} (got ${appliedTheme})`)
                   await cdp('Page.bringToFront')
-                  await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+                  await openFullNewAgentDialog(`listboxscroll shot ${w} ${theme} ${lang}`)
                   await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, `listboxscroll shot ${w} ${theme} ${lang}: dialog open`)
                   await waitGeometryStable(
                     evalJson,
@@ -3333,7 +3340,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await setLiveSessions([])
           await triggerSessionsRefresh()
           await new Promise((r) => setTimeout(r, 80))
-          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await openFullNewAgentDialog('hostsess E2E tmux-only')
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: empty tmux-only host opens directly into form')
           await evalJson(`document.getElementById('new-agent-session-select').click()`)
           await waitFor(`document.querySelectorAll('.listbox-select-opt').length === 1`, 'hostsess E2E: tmux-only host shows only New tmux session')
@@ -3367,7 +3374,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await setLiveSessions([])
           await triggerSessionsRefresh()
           await new Promise((r) => setTimeout(r, 80))
-          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await openFullNewAgentDialog('hostsess E2E failure')
           await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'hostsess E2E: failure test dialog ready')
           await evalJson(`(() => {
             const setInput = (id, v) => {

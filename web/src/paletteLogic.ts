@@ -198,11 +198,18 @@ export function resolveInitialAgentSession(opts: {
   herdrs: readonly { id: string; host_id: number }[]
   parentSessionId?: string
   initialHostId?: number
+  initialSessionId?: string
   currentSessionId?: string
   lastUsedSessionId?: string
 }): { sid: string; hostMissing: boolean } {
   if (opts.parentSessionId) {
     return { sid: opts.parentSessionId, hostMissing: false }
+  }
+  if (opts.initialSessionId) {
+    const exact = opts.herdrs.find(
+      (s) => s.id === opts.initialSessionId && (!opts.initialHostId || s.host_id === opts.initialHostId),
+    )
+    if (exact) return { sid: exact.id, hostMissing: false }
   }
   if (opts.initialHostId) {
     const hit = opts.herdrs.find((s) => s.host_id === opts.initialHostId)
