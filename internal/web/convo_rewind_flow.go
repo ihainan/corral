@@ -29,6 +29,7 @@ var (
 	rewindAgoOnlyRe      = regexp.MustCompile(`^\((?:just now|\d+[smhd]\s+ago|[^()]*\bago)\)$`)
 	rewindAgoTailRe      = regexp.MustCompile(`\s+\((?:just now|\d+[smhd]\s+ago)\)$`)
 	rewindDiffLineRe     = regexp.MustCompile(`(?i)^(?:⚠\s+(?:no code restore|can't restore|cannot restore)|code changes unknown|no code changes|\d+\s+files?\s+changed(?:\s+[+-]\d+(?:,\d+)*){0,2}|more than \d+\s+files?\s+changed,\s*can't restore|[+-]\d+(?:,\d+)*(?:\s+[+-]\d+(?:,\d+)*)?|\(previous session\)|(?:[./][^\r\n]*|\S[^\r\n]*[./_-]\S*)\s+[+-]\d+(?:,\d+)*(?:\s+[+-]\d+(?:,\d+)*)?)$`)
+	rewindAnyDiffRe      = regexp.MustCompile(`^\S[^\r\n]*\s\+\d+(?:,\d+)*(?:\s+-\d+(?:,\d+)*)?$|^\S[^\r\n]*\s-\d+(?:,\d+)*$`)
 	rewindMoreLineRe     = regexp.MustCompile(`^([↑↓])\s+(\d+)\s+more$`)
 	rewindCheckingCodeRe = regexp.MustCompile(`(?i)^checking for code changes(?:…|\.\.\.)?$`)
 	rewindPrevSessionRe  = regexp.MustCompile(`(?i)\s+\(previous session\)$`)
@@ -404,6 +405,16 @@ func hasNonEmptyAfter(lines []string, idx int) bool {
 	return false
 }
 
+// rewindSecondOfTwo: line i ends a group of two lines set off by blank ones
+// (or by "↑ N more"). Claude Code draws each message so, its code status right
+// under it: there even "Makefile +1", a name no pattern tells from words, is
+// the status and not a message.
+func rewindSecondOfTwo(lines []string, i int) bool {
+	blank := func(k int) bool { return k < 0 || k >= len(lines) || strings.TrimSpace(lines[k]) == "" }
+	return i >= 1 && !blank(i-1) && blank(i+1) &&
+		(blank(i-2) || rewindMoreLineRe.MatchString(strings.TrimSpace(lines[i-2])))
+}
+
 func parseRewindPicker(screen string) (rewindPicker, bool) {
 	panel, ok := rewindPanelLines(screen)
 	if !ok {
@@ -484,7 +495,7 @@ func parseRewindPicker(screen string) (rewindPicker, bool) {
 				justSawMessage = false
 				continue
 			}
-			if rewindDiffLineRe.MatchString(t) {
+			if rewindDiffLineRe.MatchString(t) || (rewindAnyDiffRe.MatchString(t) && rewindSecondOfTwo(sub, i)) {
 				pk.skippedStatus = append(pk.skippedStatus, t)
 				justSawCursor = false
 				justSawMessage = false

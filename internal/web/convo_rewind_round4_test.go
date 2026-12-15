@@ -16,7 +16,8 @@ import (
 // TestClaudeRewindRound4DiffLineDotfilesAndPaths verifies Round 4 Item 2:
 // Dotfiles (.gitignore, .env, .github/workflows/ci.yml), paths, and filenames
 // with spaces are recognized as diff sub-lines rather than user messages, while
-// ordinary messages like "restore foo" or "-flag +2" are preserved as messages.
+// ordinary messages like "restore foo" or "-flag +2", set off by blank lines as
+// Claude Code draws them, are preserved as messages.
 func TestClaudeRewindRound4DiffLineDotfilesAndPaths(t *testing.T) {
 	for _, diffLine := range []string{
 		".gitignore +2 -1",
@@ -26,6 +27,9 @@ func TestClaudeRewindRound4DiffLineDotfilesAndPaths(t *testing.T) {
 		"src/main.go +10 -3",
 		"fish and chips.txt +2 -1",
 		"my dir/sub dir/file_1.go +1,200 -45",
+		"Makefile +1",
+		"Dockerfile +2 -1",
+		"LICENSE -3",
 	} {
 		t.Run("diff_"+diffLine, func(t *testing.T) {
 			scr := strings.Join([]string{
@@ -64,7 +68,10 @@ func TestClaudeRewindRound4DiffLineDotfilesAndPaths(t *testing.T) {
 				"  Restore the code and/or conversation to the point before…",
 				"",
 				"  ❯ first message",
+				"    No code changes",
+				"",
 				"    " + msgLine,
+				"    No code changes",
 				"",
 				"    (current)",
 				"",
