@@ -79,6 +79,8 @@ const agentsChatFile = parseTsx('../src/pages/AgentsChat.tsx')
 function loadAskCardFns(hooks) {
   const code = [
     transpileFn(askCardFile, 'useDrive'),
+    transpileFn(askCardFile, 'resolveOwnRow'),
+    transpileFn(askCardFile, 'rawRowKey'),
     transpileFn(askCardFile, 'OwnBox'),
     transpileFn(askCardFile, 'AskPanel'),
     transpileFn(askCardFile, 'ReviewPanel'),

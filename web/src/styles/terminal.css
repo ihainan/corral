@@ -2856,6 +2856,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-text .input { flex: 1; min-width: 0; }
 /* (In the terminal's colours, as the composer is, whatever the app's are) */
 .convo-ask-text .input, .convo-ask-text .btn { background: var(--term-key); color: var(--term-fg); border-color: var(--term-line); }
+.convo-ask-text .btn { height: var(--h-input); }
 .convo-ask-text .input::placeholder { color: var(--term-fg-3); }
 .convo-ask-text .input:focus { border-color: var(--term-accent-text); }
 .convo-ask-text .btn:hover:not(:disabled) { background: var(--term-hover); }
