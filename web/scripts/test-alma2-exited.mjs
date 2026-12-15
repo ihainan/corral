@@ -568,6 +568,14 @@ async function runFlagOffBrowserChecks(bin) {
       `(document.body?.innerText || '').includes('Hello from tmux session A') || (document.body?.innerText || '').includes('Hello from tmux session B')`,
       'N2 step 2 restore saved tmux tab',
     )
+    // The text can appear from the locally cached conversation before the page has
+    // requested the conversation from the gateway (seen on the loaded build server:
+    // text matched, convoRequests=[]). Wait for the request before judging which
+    // session was selected.
+    {
+      const deadline = Date.now() + 15000
+      while (convoRequests.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 80))
+    }
     const n2State = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
     assert.ok(
       n2State.text.includes('Hello from tmux session A') &&
@@ -585,16 +593,30 @@ async function runFlagOffBrowserChecks(bin) {
     } catch {
       // ignore
     }
+    // Wait for Chrome to exit before removing its profile: removing it while
+    // Chrome (or a child it left behind) still writes failed the build-server
+    // gate with ENOTEMPTY. Cleanup failures must not fail the test.
+    const exitDone = new Promise((resolveExit) => {
+      if (!proc || proc.exitCode !== null) return resolveExit()
+      proc.once('exit', resolveExit)
+      setTimeout(resolveExit, 2000)
+    })
     try {
       proc?.kill('SIGKILL')
     } catch {
       // ignore
     }
+    await exitDone
     if (appServer) {
       await new Promise((r) => appServer.close(() => r()))
     }
-    rmSync(buildOutDir, { recursive: true, force: true })
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    for (const dir of [buildOutDir, chromeUserDataDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
