@@ -10,7 +10,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { closeHttpServer, killProcessGroupSync, stopProcessGroup, testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -721,19 +721,18 @@ const proc = spawn(
     '--remote-debugging-port=0',
     'about:blank',
   ],
-  { stdio: ['ignore', 'ignore', 'pipe'] },
+  { stdio: ['ignore', 'ignore', 'pipe'], detached: true },
 )
 
 const endBrowser = () => {
-  try {
-    proc.kill('SIGKILL')
-  } catch {}
+  killProcessGroupSync(proc)
 }
 process.once('exit', endBrowser)
 for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) process.once(sig, () => process.exit(code))
 
 const pollDelay = (ms) => new Promise((r) => setTimeout(r, ms))
 let ws = null
+let closeBrowserViaCDP = null
 
 try {
   let chromeStderr = ''
@@ -799,6 +798,7 @@ try {
   await cdp('Page.enable')
   await cdp('Runtime.enable')
   await cdp('DOM.enable')
+  closeBrowserViaCDP = () => Promise.race([cdp('Browser.close').catch(() => {}), pollDelay(1000)])
 
   const evalJson = async (expr) => {
     const r = await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
@@ -1605,12 +1605,17 @@ try {
   assert.deepEqual(pageTrouble, [], `unexpected page exceptions: ${JSON.stringify(pageTrouble)}`)
   console.log('history dialog Chromium E2E & geometry matrix (390/820/1440 x zh/en x light/dark): all checks passed')
 } finally {
+  if (closeBrowserViaCDP) {
+    try {
+      await closeBrowserViaCDP()
+    } catch {}
+  }
   if (ws) {
     try {
       ws.close()
     } catch {}
   }
-  endBrowser()
-  server.close()
+  await closeHttpServer(server)
+  await stopProcessGroup(proc)
   removeTempDir(chromeUserDataDir)
 }
