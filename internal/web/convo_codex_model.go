@@ -708,6 +708,8 @@ for m in data.get("models") or []:
         "visibility": m.get("visibility") or "",
         "priority": m.get("priority", 0),
         "supported_in_api": m.get("supported_in_api"),
+        "supported_reasoning_levels": m.get("supported_reasoning_levels"),
+        "default_reasoning_level": m.get("default_reasoning_level") or "",
     })
 json.dump({
     "fetched_at": data.get("fetched_at") or "",
@@ -721,6 +723,55 @@ fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(strconv.FormatInt(pid, 10))
 }
 
+// codexReasoningLevel accepts either a string ("high") or an object
+// ({"effort":"high", ...}) inside Codex models_cache.json's
+// supported_reasoning_levels array.
+type codexReasoningLevel struct {
+	Effort string
+}
+
+func (c *codexReasoningLevel) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		c.Effort = strings.TrimSpace(s)
+		return nil
+	}
+	var obj struct {
+		Effort string `json:"effort"`
+		Level  string `json:"level"`
+	}
+	if err := json.Unmarshal(b, &obj); err != nil {
+		return err
+	}
+	if s := strings.TrimSpace(obj.Effort); s != "" {
+		c.Effort = s
+	} else {
+		c.Effort = strings.TrimSpace(obj.Level)
+	}
+	return nil
+}
+
+func sanitizeCodexEfforts(raw []codexReasoningLevel, defRaw string) ([]string, string) {
+	var efforts []string
+	seen := make(map[string]struct{}, len(raw))
+	for _, r := range raw {
+		lvl := strings.ToLower(strings.TrimSpace(r.Effort))
+		if lvl == "" || !agentEffortOK("codex", lvl) {
+			continue
+		}
+		if _, dup := seen[lvl]; dup {
+			continue
+		}
+		seen[lvl] = struct{}{}
+		efforts = append(efforts, lvl)
+	}
+	def := strings.ToLower(strings.TrimSpace(defRaw))
+	if def != "" && !agentEffortOK("codex", def) {
+		def = ""
+	}
+	return efforts, def
+}
+
 // parseCodexModelsCache extracts visible Codex picker models from
 // models_cache.json, ordered stably by ascending priority (matching Codex CLI).
 // Rejects caches that lack a fresh fetched_at timestamp or contain models with
@@ -730,12 +781,14 @@ func parseCodexModelsCache(raw []byte, now time.Time) ([]modelOpt, time.Time, bo
 		FetchedAt     string `json:"fetched_at"`
 		ClientVersion string `json:"client_version"`
 		Models        []struct {
-			Slug           string `json:"slug"`
-			DisplayName    string `json:"display_name"`
-			Description    string `json:"description"`
-			Visibility     string `json:"visibility"`
-			Priority       int    `json:"priority"`
-			SupportedInAPI *bool  `json:"supported_in_api"`
+			Slug                     string                `json:"slug"`
+			DisplayName              string                `json:"display_name"`
+			Description              string                `json:"description"`
+			Visibility               string                `json:"visibility"`
+			Priority                 int                   `json:"priority"`
+			SupportedInAPI           *bool                 `json:"supported_in_api"`
+			SupportedReasoningLevels []codexReasoningLevel `json:"supported_reasoning_levels"`
+			DefaultReasoningLevel    string                `json:"default_reasoning_level"`
 		} `json:"models"`
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil || len(doc.Models) == 0 {
@@ -778,8 +831,9 @@ func parseCodexModelsCache(raw []byte, now time.Time) ([]modelOpt, time.Time, bo
 		if label == "" {
 			continue
 		}
+		efforts, defEffort := sanitizeCodexEfforts(m.SupportedReasoningLevels, m.DefaultReasoningLevel)
 		items = append(items, item{
-			opt:      modelOpt{Label: label, Slug: slug, Desc: strings.TrimSpace(m.Description)},
+			opt:      modelOpt{Label: label, Slug: slug, Desc: strings.TrimSpace(m.Description), Efforts: efforts, DefaultEffort: defEffort},
 			priority: m.Priority,
 		})
 	}

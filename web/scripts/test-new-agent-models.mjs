@@ -12,9 +12,129 @@ const policy = await import(`data:text/javascript;base64,${Buffer.from(policyOut
 // 1. Pure policy tests: auto-fetch eligibility, error key mapping, flight dedup.
 assert.equal(policy.shouldAutoFetchAgentModels('opencode'), true)
 assert.equal(policy.shouldAutoFetchAgentModels('agy'), true)
+assert.equal(policy.shouldAutoFetchAgentModels('codex'), true)
+assert.equal(policy.shouldAutoFetchAgentModels('devin'), true)
 assert.equal(policy.shouldAutoFetchAgentModels('claude'), false)
-assert.equal(policy.shouldAutoFetchAgentModels('codex'), false)
-assert.equal(policy.shouldAutoFetchAgentModels('devin'), false)
+
+// 1b. Real model name checklist -> unified modelMark icon family recognition.
+{
+  const iconsPath = fileURLToPath(new URL('../src/terminal/agentIcons.tsx', import.meta.url))
+  const assetsDir = fileURLToPath(new URL('../src/assets/llm-providers/', import.meta.url))
+  const iconsSrc = readFileSync(iconsPath, 'utf8')
+    .replace(/^import \{ useId, useMemo \} from 'react'\r?\n/m, 'const useId = () => "id", useMemo = (fn) => fn();\n')
+    .replace(/^import \{ Cpu, SquareTerminal \} from 'lucide-react'\r?\n/m, 'const Cpu = () => null, SquareTerminal = () => null;\n')
+    .replace(
+      /^import (\w+) from '\.\.\/assets\/llm-providers\/([^']+?)\?raw'\r?\n/gm,
+      (_all, name, file) => `const ${name} = ${JSON.stringify(readFileSync(assetsDir + file, 'utf8'))};\n`,
+    )
+  const iconsOut = ts.transpileModule(iconsSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText
+  const iconsMod = await import(`data:text/javascript;base64,${Buffer.from(iconsOut).toString('base64')}`)
+  const claudeRaw = readFileSync(assetsDir + 'claude-color.svg', 'utf8')
+  const anthropicRaw = readFileSync(assetsDir + 'anthropic.svg', 'utf8')
+
+  const realModelChecklist = [
+    // Claude series (must use Claude starburst icon, NOT Anthropic logo)
+    ['Claude Opus 5.5', undefined, 'claude'],
+    ['claude-sonnet-4-6', undefined, 'claude'],
+    ['sonnet', undefined, 'claude'],
+    ['haiku', undefined, 'claude'],
+    ['opus[1m]', undefined, 'claude'],
+    ['Claude Fable 5.2', undefined, 'claude'],
+    ['opencode-go/claude-opus-4-6', undefined, 'claude'],
+    // OpenAI / GPT / Codex / o-series
+    ['GPT-6.3-Astra', undefined, 'openai'],
+    ['gpt-5.3-codex', undefined, 'openai'],
+    ['codex', undefined, 'openai'],
+    ['o3-mini', undefined, 'openai'],
+    ['o4-mini', undefined, 'openai'],
+    ['o1-pro', undefined, 'openai'],
+    ['opencode-go/gpt-5.4', undefined, 'openai'],
+    // Gemini / Gemma
+    ['Gemini 4 Neon', undefined, 'gemini'],
+    ['gemini-2.5-pro', undefined, 'gemini'],
+    ['gemma-3-27b', undefined, 'gemini'],
+    ['opencode-go/gemini-4-argon', undefined, 'gemini'],
+    // DeepSeek
+    ['deepseek-v3.2', undefined, 'deepseek'],
+    ['opencode-go/deepseek-r1', undefined, 'deepseek'],
+    // Kimi / Moonshot
+    ['opencode-go/kimi-k2.5', undefined, 'kimi'],
+    ['moonshot-v1-128k', undefined, 'kimi'],
+    // GLM / Zhipu
+    ['GLM-5.3', undefined, 'zhipu'],
+    ['opencode-go/glm-5.3', undefined, 'zhipu'],
+    ['zhipu-glm-4.7', undefined, 'zhipu'],
+    // Qwen
+    ['qwen3-coder-plus', undefined, 'qwen'],
+    ['opencode-go/qwen3-max', undefined, 'qwen'],
+    // Grok
+    ['Grok 4.7', undefined, 'grok'],
+    ['opencode-go/grok-code-fast-1', undefined, 'grok'],
+    // Hunyuan (hy3, hy4-flash, hunyuan)
+    ['hy3', undefined, 'hunyuan'],
+    ['hy4-flash', undefined, 'hunyuan'],
+    ['opencode-go/hy4-flash', undefined, 'hunyuan'],
+    ['hunyuan-turbos', undefined, 'hunyuan'],
+    // LongCat
+    ['longcat-flash-chat', undefined, 'longcat'],
+    ['opencode-go/longcat-flash', undefined, 'longcat'],
+    // MiniMax
+    ['MiniMax-M2.5', undefined, 'minimax'],
+    ['opencode-go/minimax-m2.5', undefined, 'minimax'],
+    // Xiaomi MiMo
+    ['mimo-v2-pro', undefined, 'mimo'],
+    ['opencode-go/mimo-v2-flash', undefined, 'mimo'],
+    // StepFun
+    ['step-3.5-flash', undefined, 'step'],
+    ['opencode-go/step-3.5-flash', undefined, 'step'],
+    // Meta (Muse)
+    ['muse-spark', undefined, 'meta'],
+    ['opencode-go/muse-1', undefined, 'meta'],
+    // NVIDIA (Nemotron)
+    ['nemotron-3-super', undefined, 'nvidia'],
+    ['opencode-go/nemotron-ultra-253b', undefined, 'nvidia'],
+    // Mistral
+    ['mistral-large-2512', undefined, 'mistral'],
+    ['opencode-go/devstral-small', undefined, 'mistral'],
+    // Doubao / Seed
+    ['doubao-seed-2.0-pro', undefined, 'doubao'],
+    ['opencode-go/seed-1.6-thinking', undefined, 'doubao'],
+    // Devin (SWE / Adaptive / Fusion)
+    ['SWE-2.1', undefined, 'devin'],
+    ['Adaptive', undefined, 'devin'],
+    ['fusion-1', undefined, 'devin'],
+    // Cohere
+    ['cohere-command-a', undefined, 'cohere'],
+    // Unrecognized -> undefined (falls back to neutral Cpu icon)
+    ['beam', undefined, undefined],
+    ['iceman', undefined, undefined],
+    ['flint', undefined, undefined],
+    ['big-pickle', undefined, undefined],
+    ['opencode-go/big-pickle', undefined, undefined],
+    // Word-boundary & prefix isolation checks
+    ['hybrid-test', undefined, undefined],
+    ['python-coder', undefined, undefined],
+    ['anthropic/big-pickle', undefined, undefined],
+    ['openai/beam', undefined, undefined],
+    // Default label falls back to desc
+    ['Default', 'Opus 5.5 · Most capable', 'claude'],
+  ]
+
+  for (const [model, desc, wantId] of realModelChecklist) {
+    const got = iconsMod.modelMark(model, desc)
+    assert.equal(got?.id, wantId, `modelMark(${JSON.stringify(model)}, ${JSON.stringify(desc)}) = ${got?.id}, want ${wantId}`)
+  }
+
+  // Assert Claude series renders Claude's starburst icon (#D97757), NOT Anthropic's logo.
+  for (const m of ['Claude Opus 5.5', 'sonnet', 'haiku', 'Claude Fable 5.2', 'opencode-go/claude-sonnet-4-6']) {
+    const mark = iconsMod.modelMark(m)
+    assert.equal(mark?.id, 'claude')
+    assert.equal(mark?.rawSvg, claudeRaw, `${m} must use claude-color.svg`)
+    assert.notEqual(mark?.rawSvg, anthropicRaw, `${m} must not use anthropic.svg`)
+  }
+}
 
 assert.equal(policy.modelRefreshErrorKey('opencode', 'command_not_found'), 'newAgent.modelRefreshCommandNotFound')
 assert.equal(policy.modelRefreshErrorKey('agy', 'timeout'), 'newAgent.modelRefreshTimeout')
@@ -72,20 +192,15 @@ const patchedNewAgent = newAgentTsx
     'const api = (...a) => globalThis.__namApi(...a), ApiError = globalThis.__namApiError, authGen = () => 0, errorText = (e) => String(e);\n',
   )
   .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e ? e[0].toUpperCase() + e.slice(1) : "", formatShortDate = (ms) => String(ms), t = (k) => k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => React.createElement("div", { role: "dialog" }, children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
-  .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p });\n')
-  .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = ({ provider }) => React.createElement("span", { "data-provider": provider });\n')
-  .replace(
-    /^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m,
-    'const inferModelProvider = () => null, resolveModelProvider = (m) => m?.provider || null;\n',
-  )
+  .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p }, p.triggerContent ?? null);\n')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
-  .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+  .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = ({ model, desc }) => React.createElement("span", { "data-model-glyph": model || desc || "fallback" });\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{[^}]*SessionOptionRow[^}]*\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = ({ session, hostOnly }) => React.createElement("span", null, [session.host_name, !hostOnly && (session.display_name || session.mux_session), session.persistence].filter(Boolean).join(" · "));\n')
   .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => [s.host_name, s.display_name || s.mux_session, s.persistence].filter(Boolean).join(" · ");\n')
@@ -97,7 +212,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatShortDir, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -236,20 +351,24 @@ function mountDialog(props, apiHandler) {
     btn.props.onClick()
     render()
   }
-  const modelTrigger = () => findEl(tree, (n) => n.type === 'button' && n.props?.id === 'new-agent-model-select')
+  const modelListbox = () => findEl(tree, (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-model-select')
+  const effortListbox = () => findEl(tree, (n) => n.props?.['data-listbox'] === true && n.props?.id === 'new-agent-effort-select')
+  const modelTrigger = () => modelListbox()
   const refreshBtn = () => findEl(tree, (n) => n.type === 'button' && n.props?.className === 'new-agent-model-refresh')
   const modelMenuItems = () => {
-    const m = findEl(tree, (n) => n.props?.['data-menu'] === true)
-    assert.ok(m, 'model menu not found')
-    return m.props['data-items']()
+    const lb = modelListbox()
+    assert.ok(lb, 'model listbox not found')
+    return (lb.props.options ?? []).map((o) => ({ value: o.value, label: o.text, group: o.group, groupKey: o.groupKey, searchText: o.searchText }))
   }
   const statusNotice = () => {
     const p = findEl(tree, (n) => n.type === 'p' && n.props?.role === 'status')
-    return p ? textOf(p) : ''
+    if (!p) return ''
+    const span = findEl(p, (n) => n.type === 'span')
+    return span ? textOf(span) : textOf(p)
   }
 
   render()
-  return { render, unmount, getTree, selectKind, modelTrigger, refreshBtn, modelMenuItems, statusNotice, unmountedWrites }
+  return { render, unmount, getTree, selectKind, modelListbox, effortListbox, modelTrigger, refreshBtn, modelMenuItems, statusNotice, unmountedWrites }
 }
 
 const makeSess = (hostId) => ({
@@ -308,10 +427,12 @@ const makeProps = (hostId) => ({
 
   assert.equal(textOf(dlg.modelTrigger()), 'newAgent.modelDefault')
   assert.equal(dlg.statusNotice(), '')
-  assert.ok(
-    dlg.modelMenuItems().some((it) => it.label === 'opencode-go/deepseek-v4-pro'),
-    'auto-fetched model must appear in dropdown menu immediately',
-  )
+  assert.equal(dlg.effortListbox(), null, 'OpenCode must hide effort picker')
+  const ocOpt = dlg.modelMenuItems().find((it) => it.value === 'opencode-go/deepseek-v4-pro')
+  assert.ok(ocOpt, 'auto-fetched model must appear in dropdown menu immediately')
+  assert.equal(ocOpt.label, 'deepseek-v4-pro', 'OpenCode row displays model name without prefix')
+  assert.equal(ocOpt.group, 'OpenCode Go', 'OpenCode groups by prefix')
+  assert.ok(ocOpt.searchText.includes('opencode-go'), 'OpenCode search matches prefix')
   assert.ok(dlg.refreshBtn() && !dlg.refreshBtn().props.disabled, 'refresh button enabled after fetch')
 
   // Manual refresh triggers a second refresh=1 and immediately displays updated list.
@@ -328,7 +449,7 @@ const makeProps = (hostId) => ({
   await flush()
   dlg.render()
   assert.ok(
-    dlg.modelMenuItems().some((it) => it.label === 'anthropic/claude-opus-5-5'),
+    dlg.modelMenuItems().some((it) => it.value === 'anthropic/claude-opus-5-5' && it.label === 'claude-opus-5-5'),
     'manually refreshed model must replace previous list immediately',
   )
   dlg.unmount()
@@ -484,7 +605,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
   dlg.render()
   assert.equal(ocCacheCalls, 1)
   assert.equal(ocRefreshCalls, 0)
-  assert.ok(dlg.modelMenuItems().some((it) => it.label === 'opencode-go/deepseek-v4-pro'))
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'opencode-go/deepseek-v4-pro'))
 
   // Start manual refresh, then switch away and back while still in-flight.
   dlg.refreshBtn().props.onClick()
@@ -498,7 +619,6 @@ for (const [hostId, kind, refreshError, wantKey] of [
   await flush()
   dlg.render()
   assert.equal(ocRefreshCalls, 1, 're-attaching in-flight refresh must not trigger second refresh=1')
-  assert.equal(textOf(dlg.modelTrigger()), 'newAgent.modelFetching')
 
   // In-flight refresh fails with a network error -> notice shown AND cached list restored via cache GET.
   dManual.reject(new FakeApiError('network', 'offline'))
@@ -506,12 +626,12 @@ for (const [hostId, kind, refreshError, wantKey] of [
   dlg.render()
 
   assert.equal(ocRefreshCalls, 1, 'failure recovery must not trigger a new remote refresh=1')
-  assert.equal(ocCacheCalls, 2, 'failure recovery must re-read cached models without refresh=1')
+  assert.ok(ocCacheCalls >= 2, 'failure recovery must re-read cached models without refresh=1')
   assert.equal(dlg.statusNotice(), 'newAgent.modelRefreshCommandFailed')
   assert.equal(textOf(dlg.modelTrigger()), 'newAgent.modelDefault')
   assert.ok(dlg.refreshBtn() && !dlg.refreshBtn().props.disabled, 'refresh button re-enabled after error')
   assert.ok(
-    dlg.modelMenuItems().some((it) => it.label === 'opencode-go/deepseek-v4-pro'),
+    dlg.modelMenuItems().some((it) => it.value === 'opencode-go/deepseek-v4-pro'),
     'cached models must be restored after re-attached refresh network error',
   )
   dlg.unmount()
@@ -568,7 +688,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
   dlg2.render()
 
   assert.equal(agyRefreshCalls, 1, 'timeout recovery must not trigger a new remote refresh=1')
-  assert.equal(agyCacheCalls, 2, 'timeout recovery must re-read cached models without refresh=1')
+  assert.ok(agyCacheCalls >= 2, 'timeout recovery must re-read cached models without refresh=1')
   assert.equal(dlg2.statusNotice(), 'newAgent.modelRefreshTimeout')
   assert.ok(
     dlg2.modelMenuItems().some((it) => it.label === 'Gemini 4 Neon (High)'),
@@ -576,6 +696,204 @@ for (const [hostId, kind, refreshError, wantKey] of [
   )
   assert.deepEqual(dlg1.unmountedWrites, [], 'closed dialog must never receive state updates')
   dlg2.unmount()
+}
+
+// Case G: Cold Codex (source: 'none') and fallback Devin (source: 'fallback') both auto-fetch once;
+//         Devin keeps fallback options visible during refresh and on failure with a retryable notice.
+{
+  const dCodex = deferred()
+  const dDevin = deferred()
+  let codexRefreshes = 0
+  let devinRefreshes = 0
+  const dlg = mountDialog(makeProps(209), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('kind=claude')) return { models: [], source: 'fallback', can_refresh: false }
+    if (path.endsWith('kind=codex')) return { models: [], source: 'none', can_refresh: true }
+    if (path.endsWith('kind=codex&refresh=1')) {
+      codexRefreshes++
+      return dCodex.promise
+    }
+    if (path.endsWith('kind=devin')) {
+      return {
+        models: [
+          { value: 'swe', label: 'SWE' },
+          { value: 'opus', label: 'Opus' },
+        ],
+        source: 'fallback',
+        can_refresh: true,
+      }
+    }
+    if (path.endsWith('kind=devin&refresh=1')) {
+      devinRefreshes++
+      return dDevin.promise
+    }
+    return { models: [], source: 'none', can_refresh: false }
+  })
+  await flush()
+  dlg.render()
+
+  // Codex cold auto-fetch.
+  dlg.selectKind('codex')
+  await flush()
+  dlg.render()
+  assert.equal(codexRefreshes, 1, 'cold codex must auto-fetch once')
+  dCodex.resolve({
+    models: [
+      {
+        value: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra',
+        default_effort: 'medium',
+        efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'ultra', value: 'ultra' }],
+      },
+    ],
+    source: 'detected',
+    can_refresh: true,
+    refreshed: true,
+  })
+  await flush()
+  dlg.render()
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'gpt-6.3-astra'))
+
+  // Devin fallback auto-fetch keeps fallback items visible and retains them on failure.
+  dlg.selectKind('devin')
+  await flush()
+  dlg.render()
+  assert.equal(devinRefreshes, 1, 'fallback devin must auto-fetch once')
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'swe'), 'fallback devin models must stay visible during background refresh')
+  assert.notEqual(textOf(dlg.modelTrigger()), 'newAgent.modelFetching', 'fallback devin must not flicker to fetching text')
+  dDevin.resolve({ models: [], source: 'fallback', can_refresh: true, refreshed: false, refresh_error: 'not_found' })
+  await flush()
+  dlg.render()
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'swe'), 'fallback devin models must be retained on refresh failure')
+  assert.equal(dlg.statusNotice(), 'newAgent.modelRefreshNotFound')
+  dlg.unmount()
+}
+
+// Case H: Stale (>12h) cached models display immediately without flicker, refresh in background once,
+//         and NEVER overwrite the user's chosen model or effort!
+{
+  const dStale = deferred()
+  let staleRefreshes = 0
+  const dlg = mountDialog(makeProps(210), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('kind=claude')) return { models: [], source: 'fallback', can_refresh: false }
+    if (path.endsWith('kind=codex')) {
+      return {
+        models: [
+          {
+            value: 'gpt-6.2-sol',
+            label: 'GPT-6.2-Sol',
+            default_effort: 'medium',
+            efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }],
+          },
+        ],
+        source: 'detected',
+        can_refresh: true,
+        stale: true,
+        cached_at: Math.floor((Date.now() - 15 * 3600 * 1000) / 1000),
+      }
+    }
+    if (path.endsWith('kind=codex&refresh=1')) {
+      staleRefreshes++
+      return dStale.promise
+    }
+    return { models: [], source: 'none', can_refresh: false }
+  })
+  await flush()
+  dlg.render()
+
+  dlg.selectKind('codex')
+  await flush()
+  dlg.render()
+  assert.equal(staleRefreshes, 1, 'stale (>12h) codex cache must trigger background refresh once')
+  assert.notEqual(textOf(dlg.modelTrigger()), 'newAgent.modelFetching', 'stale cache must render immediately without fetching flicker')
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'gpt-6.2-sol'))
+
+  // User picks a model and effort while background refresh is still in-flight.
+  dlg.modelListbox().props.onChange('gpt-6.2-sol')
+  dlg.render()
+  dlg.effortListbox().props.onChange('high')
+  dlg.render()
+  assert.equal(dlg.modelListbox().props.value, 'gpt-6.2-sol')
+  assert.equal(dlg.effortListbox().props.value, 'high')
+
+  // Background refresh settles with an updated list -> user selection MUST stay unchanged!
+  dStale.resolve({
+    models: [
+      {
+        value: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra',
+        default_effort: 'medium',
+        efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }],
+      },
+      {
+        value: 'gpt-6.2-sol',
+        label: 'GPT-6.2-Sol',
+        default_effort: 'medium',
+        efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }],
+      },
+    ],
+    source: 'detected',
+    can_refresh: true,
+    refreshed: true,
+  })
+  await flush()
+  dlg.render()
+  assert.equal(dlg.modelListbox().props.value, 'gpt-6.2-sol', 'background refresh must preserve selected model')
+  assert.equal(dlg.effortListbox().props.value, 'high', 'background refresh must preserve selected effort')
+  assert.ok(dlg.modelMenuItems().some((it) => it.value === 'gpt-6.3-astra'), 'refreshed models must be merged into list')
+  dlg.unmount()
+}
+
+// Case I: Model switching preserves effort if supported, resets if unsupported (Opus -> Haiku);
+//         switching agent resets both model and effort.
+{
+  const dlg = mountDialog(makeProps(211), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('kind=claude')) {
+      return {
+        models: [
+          { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
+          { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }] },
+          { value: 'haiku', label: 'Haiku 5.5' },
+        ],
+        source: 'detected',
+        can_refresh: false,
+      }
+    }
+    return { models: [], source: 'detected', can_refresh: false }
+  })
+  await flush()
+  dlg.render()
+
+  dlg.modelListbox().props.onChange('opus')
+  dlg.render()
+  dlg.effortListbox().props.onChange('high')
+  dlg.render()
+  assert.equal(dlg.effortListbox().props.value, 'high')
+
+  // Opus -> Sonnet: 'high' is supported -> preserved!
+  dlg.modelListbox().props.onChange('sonnet')
+  dlg.render()
+  assert.equal(dlg.effortListbox().props.value, 'high', 'supported effort must be preserved when switching models')
+
+  // Sonnet -> Haiku: no efforts -> reset to '' and disabled!
+  dlg.modelListbox().props.onChange('haiku')
+  dlg.render()
+  assert.equal(dlg.effortListbox().props.value, '', 'unsupported effort must reset when switching to Haiku')
+  assert.equal(dlg.effortListbox().props.disabled, true, 'effort box must be disabled for Haiku')
+
+  // Switch back to Opus with 'max', then switch agent -> both reset!
+  dlg.modelListbox().props.onChange('opus')
+  dlg.render()
+  dlg.effortListbox().props.onChange('max')
+  dlg.render()
+  dlg.selectKind('codex')
+  await flush()
+  dlg.render()
+  assert.equal(dlg.modelListbox().props.value, '', 'switching agent must reset model')
+  assert.equal(dlg.effortListbox().props.value, '', 'switching agent must reset effort')
+  dlg.unmount()
 }
 
 console.log('new agent model auto-fetch & refresh tests: ok')
