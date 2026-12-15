@@ -110,7 +110,7 @@ assert.ok(Number(/min-width:\s*(\d+)px/.exec(coarseBtn)?.[1]) >= 44, 'touch butt
 // pi in the Resume History filter chips or dead resume-readonly hints.
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 const kindFieldIdx = newAgentSrc.indexOf('const kindField =')
-const resumeIdx = newAgentSrc.indexOf('className="new-agent-resume"')
+const resumeIdx = newAgentSrc.indexOf('className="hist-body"')
 assert.ok(kindFieldIdx > 0 && resumeIdx > kindFieldIdx, 'expected kindField before resume tab in newAgent.tsx')
 assert.doesNotMatch(
   newAgentSrc.slice(kindFieldIdx, resumeIdx),
@@ -121,6 +121,11 @@ assert.doesNotMatch(
   newAgentSrc.slice(resumeIdx),
   /'all',\s*'claude',\s*'codex',\s*'devin',\s*'opencode',\s*'agy',\s*'pi'/,
   'newAgent resume filter chips must not include pi',
+)
+assert.doesNotMatch(
+  newAgentSrc,
+  /HISTORY_AGENT_KINDS[^=]*=\s*\[[^\]]*'pi'/,
+  'newAgent history agent filter must not include pi',
 )
 assert.doesNotMatch(newAgentSrc, /pickedPiReadOnly|canResumeOldSession|newAgent\.piReadOnly/)
 assert.doesNotMatch(i18nSrc, /'newAgent\.piReadOnly':/)
