@@ -106,6 +106,12 @@ assert.equal(shouldPreserveNewAgentKey({ code: 'bad_folder' }), false, 'bad_fold
 
   const t7 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: false, rewindClear: true, rewound: true, rewoundCleared: false, named: true })
   assert.deepEqual(t7, [{ key: 'fork.leftInTerminal', error: false }], 'rewound=true with rewoundCleared=false must show leftInTerminal even when clear was requested')
+  const ops = readFileSync(new URL('../src/terminal/agentOps.tsx', import.meta.url), 'utf8')
+  assert.match(
+    ops,
+    /leftInTerm = !!rw && r\.rewound_cleared === false && first\.trim\(\) === \(rewind\?\.text \?\? ''\)\.trim\(\)/,
+    'words changed in the fork dialog must be kept when the original stays in the terminal input',
+  )
 }
 
 // 2. Reconciliation: slow response (in_progress -> found) jumps straight to new pane
