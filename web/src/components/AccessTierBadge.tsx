@@ -663,7 +663,7 @@ export function HostCapabilitiesSection({
               <span className="host-cap-val">{osArchText(caps)}</span>
             </span>
             {caps?.agents && (() => {
-              const all = ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const
+              const all = ['claude', 'codex', 'devin', 'opencode', 'agy', 'pi'] as const
               const installed = all.filter((k) => caps.agents?.[k] === 'installed')
               const known = all.some((k) => caps.agents?.[k] === 'installed' || caps.agents?.[k] === 'missing')
               if (!known) return null

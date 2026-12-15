@@ -212,6 +212,10 @@ export function resolveInitialAgentSession(opts: {
     if (exact) return { sid: exact.id, hostMissing: false }
   }
   if (opts.initialHostId) {
+    if (opts.currentSessionId) {
+      const curOnHost = opts.herdrs.find((s) => s.id === opts.currentSessionId && s.host_id === opts.initialHostId)
+      if (curOnHost) return { sid: curOnHost.id, hostMissing: false }
+    }
     const hit = opts.herdrs.find((s) => s.host_id === opts.initialHostId)
     if (hit) return { sid: hit.id, hostMissing: false }
     return { sid: '', hostMissing: true }

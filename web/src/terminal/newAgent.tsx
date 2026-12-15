@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type Host, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
@@ -29,13 +29,20 @@ import {
   collectRunningOpenCodeDirs,
   computeHostDefaultDir,
   computeHostDirs,
+  dedupeHostDirs,
+  formatDisplayDir,
+  formatLaunchModel,
+  formatLaunchModelParts,
+  formatShortDir,
   isBadFolderFormatError,
   isReadyHerdrMeta,
   isUncertainNewAgentError,
   isValidAgentDir,
   isValidStartupModel,
   matchRunningAgentSession,
+  mergePreflightAgents,
   modelRefreshErrorKey,
+  normalizeLaunchDir,
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
@@ -46,6 +53,7 @@ import {
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   writeRecentDirForHost,
+  type AgentLaunchInfoResponse,
   type NewAgentCheckResult,
   type NewAgentStartMeta,
   type StartableAgentKind,
@@ -54,8 +62,6 @@ import {
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
-import { formatQuickNewModel, formatShortQuickDir, mergePreflightAgents, recordQuickNewTarget } from './quickNewPolicy'
-import type { AgentLaunchInfoResponse } from './QuickNewOverlay'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -66,7 +72,16 @@ import type { AgentLaunchInfoResponse } from './QuickNewOverlay'
 export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
 // Asked from elsewhere (the command palette), the agents' page perhaps not
 // there yet: kept until it is, and takes it as it comes.
-export type NewAgentAsk = { hostId?: number; hostName?: string; dir?: string; kind?: StartableAgentKind; full?: boolean }
+export type NewAgentAsk = {
+  hostId?: number
+  hostName?: string
+  sessionId?: string
+  terminalSessionId?: string
+  dir?: string
+  kind?: StartableAgentKind
+  lockHost?: boolean
+  skipCurrentDir?: boolean
+}
 let newAgentAsked: NewAgentAsk | null = null
 export function askNewAgent(opts?: NewAgentAsk) {
   newAgentAsked = opts ? { ...opts } : {}
@@ -76,6 +91,9 @@ export function takeNewAgentAsk(): NewAgentAsk | null {
   const v = newAgentAsked
   newAgentAsked = null
   return v
+}
+export function clearNewAgentAsk() {
+  newAgentAsked = null
 }
 
 export interface NewSubagentParent {
@@ -164,16 +182,17 @@ function matchSessionTokens(s: OldSession, q: string): boolean {
 
 export function NewAgentDialog({
   sessions,
+  sessionsLoaded = true,
   parent,
   currentSessionId,
+  currentDir,
   initialHostId,
   initialHostName,
   initialSessionId,
+  terminalSessionId,
   initialDir,
   initialKind,
   lockHost,
-  initialLaunchInfo,
-  initialDirError,
   onDone,
   onOpen,
   onSessionCreated,
@@ -182,16 +201,17 @@ export function NewAgentDialog({
   onClose,
 }: {
   sessions: SessionInfo[]
+  sessionsLoaded?: boolean
   parent?: NewSubagentParent
   currentSessionId?: string
+  currentDir?: string
   initialHostId?: number
   initialHostName?: string
   initialSessionId?: string
+  terminalSessionId?: string
   initialDir?: string
   initialKind?: StartableAgentKind
   lockHost?: boolean
-  initialLaunchInfo?: AgentLaunchInfoResponse | null
-  initialDirError?: 'not_found' | 'not_dir' | 'not_accessible' | 'bad_format'
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onSessionCreated?: (s: SessionInfo) => void
@@ -219,7 +239,14 @@ export function NewAgentDialog({
     return extra.length ? [...classifiedHerdrs, ...extra] : classifiedHerdrs
   }, [classifiedHerdrs, createdSessions, parent])
   const [availHosts, setAvailHosts] = useState<Host[]>([])
+  const availHostsRef = useRef<Host[]>([])
+  availHostsRef.current = availHosts
   const [hostsLoaded, setHostsLoaded] = useState(false)
+  const [waitingPreflight, setWaitingPreflight] = useState(false)
+  const waitingPreflightRef = useRef<number | null>(null)
+  const preflightWaitSeqRef = useRef(0)
+  const [preflightBlockedKind, setPreflightBlockedKind] = useState<Kind | null>(null)
+  const [terminalUserPicked, setTerminalUserPicked] = useState(false)
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   useEffect(() => {
@@ -246,18 +273,60 @@ export function NewAgentDialog({
     parent || lockHost === false ? undefined : initialHostId,
   )
   const hostLockCheck = !parent && hostLock ? classifyNewAgentSessions(allSessions, { hostLock }) : null
+  const matchedTerminalSess = useMemo(
+    () => (!parent && terminalSessionId ? allSessions.find((s) => s.id === terminalSessionId) ?? null : null),
+    [parent, terminalSessionId, allSessions],
+  )
+  const resolvedTerminalHostId =
+    !parent && !hostLock
+      ? initialHostId && initialHostId > 0
+        ? initialHostId
+        : matchedTerminalSess && matchedTerminalSess.host_id > 0
+          ? matchedTerminalSess.host_id
+          : undefined
+      : undefined
+  const resolvedTerminalHostName =
+    !parent && !hostLock ? initialHostName || matchedTerminalSess?.host_name || undefined : undefined
+  const resolvedTerminalSessionId =
+    !parent && !hostLock
+      ? initialSessionId ||
+        (matchedTerminalSess && (matchedTerminalSess.persistence === 'herdr' || matchedTerminalSess.persistence === 'tmux')
+          ? matchedTerminalSess.id
+          : undefined)
+      : undefined
+  const isTerminalTarget = !parent && !hostLock && (!!terminalSessionId || (lockHost === false && !!initialHostId))
+  const resolvingTerminalSession =
+    isTerminalTarget && !!terminalSessionId && !resolvedTerminalHostId && !sessionsLoaded && !terminalUserPicked
+  // (That terminal is gone: the session is the user's to pick, never another host's on its own.)
+  const terminalSessionNotFound =
+    isTerminalTarget && !!terminalSessionId && !resolvedTerminalHostId && sessionsLoaded && !terminalUserPicked
+  const terminalHostCheck =
+    isTerminalTarget && resolvedTerminalHostId
+      ? classifyNewAgentSessions(allSessions, { hostLock: resolvedTerminalHostId })
+      : null
+  const terminalHostHasReadyMux =
+    isTerminalTarget && !!resolvedTerminalHostId && herdrs.some((s) => s.host_id === resolvedTerminalHostId)
+  const terminalTargetHostObj = useMemo(
+    () => (resolvedTerminalHostId ? availHosts.find((h) => h.id === resolvedTerminalHostId) ?? null : null),
+    [resolvedTerminalHostId, availHosts],
+  )
+  const terminalTargetNewMuxOptions = useMemo(
+    () => (terminalTargetHostObj ? resolveHostNewMuxOptions(terminalTargetHostObj, allSessions) : []),
+    [terminalTargetHostObj, allSessions],
+  )
   const [sid, setSid] = useState(() => {
+    if (resolvingTerminalSession || terminalSessionNotFound) return ''
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
-      initialHostId,
-      initialSessionId,
+      initialHostId: resolvedTerminalHostId ?? initialHostId,
+      initialSessionId: resolvedTerminalSessionId ?? initialSessionId,
       currentSessionId,
       lastUsedSessionId: readLastSession(),
     })
     return res.sid
   })
-  const [newHostId, setNewHostId] = useState<number>(() => initialHostId ?? 0)
+  const [newHostId, setNewHostId] = useState<number>(() => resolvedTerminalHostId ?? initialHostId ?? 0)
   const [newSessionName, setNewSessionName] = useState('')
   const [newSessionNameErr, setNewSessionNameErr] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
@@ -265,6 +334,26 @@ export function NewAgentDialog({
 
   const createKind = parent ? null : newSessionKindOf(sid)
   const sess = createKind ? undefined : herdrs.find((s) => s.id === sid)
+  const waitingTerminalHost =
+    isTerminalTarget &&
+    !terminalUserPicked &&
+    !!resolvedTerminalHostId &&
+    !sess &&
+    !createKind &&
+    (!sessionsLoaded || (terminalHostCheck?.pendingState ?? 'none') !== 'none' || (!terminalHostHasReadyMux && !hostsLoaded))
+  const terminalPending = resolvingTerminalSession || waitingTerminalHost
+  // (A host that dropped its connection may take minutes to come back: another
+  // session can be picked meanwhile.)
+  const terminalHostReconnecting = waitingTerminalHost && terminalHostCheck?.pendingState === 'reconnecting'
+  const terminalHostUnavailable =
+    isTerminalTarget &&
+    !terminalUserPicked &&
+    !!resolvedTerminalHostId &&
+    !terminalPending &&
+    !sess &&
+    !createKind &&
+    !terminalHostHasReadyMux &&
+    terminalTargetNewMuxOptions.length === 0
   const eligibleNewHosts = useMemo(
     () => (parent ? [] : availHosts.filter((h) => resolveHostNewMuxOptions(h, allSessions).length > 0)),
     [parent, availHosts, allSessions],
@@ -281,13 +370,30 @@ export function NewAgentDialog({
       const hit = availHosts.find((h) => h.id === newHostId)
       if (hit) return hit
     }
+    if (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId) {
+      return availHosts.find((h) => h.id === resolvedTerminalHostId) ?? null
+    }
+    if (resolvingTerminalSession) return null
     return (
       eligibleNewHosts.find((h) => hostMuxAvailability(h, allSessions).herdr) ??
       eligibleNewHosts[0] ??
       availHosts[0] ??
       null
     )
-  }, [parent, hostLock, lockedHost, sess, newHostId, availHosts, eligibleNewHosts, allSessions])
+  }, [
+    parent,
+    hostLock,
+    lockedHost,
+    sess,
+    newHostId,
+    isTerminalTarget,
+    terminalUserPicked,
+    resolvedTerminalHostId,
+    resolvingTerminalSession,
+    availHosts,
+    eligibleNewHosts,
+    allSessions,
+  ])
   const newMuxOptions = useMemo(
     () => (parent || !selectedNewHost ? [] : resolveHostNewMuxOptions(selectedNewHost, allSessions)),
     [parent, selectedNewHost, allSessions],
@@ -303,26 +409,59 @@ export function NewAgentDialog({
   const canCreateForUnlockedInitialHost =
     !parent &&
     !hostLock &&
-    !!initialHostId &&
+    !terminalUserPicked &&
+    !!resolvedTerminalHostId &&
+    !terminalHostHasReadyMux &&
+    (terminalHostCheck?.pendingState ?? 'none') === 'none' &&
     !sess &&
     !createKind &&
-    selectedNewHost?.id === initialHostId &&
+    selectedNewHost?.id === resolvedTerminalHostId &&
     newMuxOptions.length > 0
-  const canCreateWithoutSessions = !parent && !hostLock && herdrs.length === 0 && sessionPendingState === 'none' && newMuxOptions.length > 0
+  const canCreateWithoutSessions =
+    !parent &&
+    !hostLock &&
+    !terminalPending &&
+    !terminalHostUnavailable &&
+    herdrs.length === 0 &&
+    sessionPendingState === 'none' &&
+    newMuxOptions.length > 0
 
-  // Auto-select the recommended new-session option when the target host (or all
-  // hosts) currently have no running sessions, and keep createKind compatible if
-  // the user switches target hosts. If an unlocked initial host has neither
-  // running sessions nor mux capability, fall back cleanly to an existing session.
+  // Resolve terminal targets once /api/sessions arrives, auto-select the
+  // recommended new-session option when the target host has no running sessions,
+  // and keep createKind compatible if the user switches target hosts. Never
+  // silently fall back to another host when a terminal target host is known.
   useEffect(() => {
-    if (parent) return
+    if (parent || waitingPreflight || waitingPreflightRef.current !== null) return
+    if (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId && !sess && !createKind) {
+      if (newHostId !== resolvedTerminalHostId) setNewHostId(resolvedTerminalHostId)
+      if (terminalHostHasReadyMux) {
+        const pickedTerm = resolveInitialAgentSession({
+          herdrs,
+          initialHostId: resolvedTerminalHostId,
+          initialSessionId: resolvedTerminalSessionId,
+        }).sid
+        if (pickedTerm) {
+          setSid(pickedTerm)
+          return
+        }
+      }
+    }
     if (canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) {
       if (!isNewSessionChoice(sid)) {
         const nextChoice = newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE
         setSid(nextChoice)
         if (selectedNewHost && newHostId !== selectedNewHost.id) setNewHostId(selectedNewHost.id)
       }
-    } else if (!hostLock && hostsLoaded && !sid && herdrs.length > 0) {
+    } else if (
+      !hostLock &&
+      !terminalPending &&
+      !terminalHostUnavailable &&
+      !terminalSessionNotFound &&
+      !(isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId) &&
+      hostsLoaded &&
+      !sid &&
+      herdrs.length > 0
+    ) {
       const fb = resolveInitialAgentSession({
         herdrs,
         currentSessionId,
@@ -336,7 +475,16 @@ export function NewAgentDialog({
     }
   }, [
     parent,
+    waitingPreflight,
     hostLock,
+    isTerminalTarget,
+    terminalUserPicked,
+    resolvedTerminalHostId,
+    resolvedTerminalSessionId,
+    terminalHostHasReadyMux,
+    terminalPending,
+    terminalHostUnavailable,
+    terminalSessionNotFound,
     hostsLoaded,
     herdrs,
     currentSessionId,
@@ -344,6 +492,7 @@ export function NewAgentDialog({
     canCreateForUnlockedInitialHost,
     canCreateWithoutSessions,
     sid,
+    sess,
     createKind,
     newMuxOptions,
     selectedNewHost,
@@ -354,6 +503,7 @@ export function NewAgentDialog({
   const staticSessionRef = useRef<HTMLDivElement>(null)
   const recoverSessionFocusRef = useRef(false)
   const sessionFieldHadFocusRef = useRef(false)
+  const terminalPickable = waitingTerminalHost && sessionsLoaded && hostScopedExisting.length > 0
   const showStaticSession = !parent && hostScopedExisting.length === 1 && newMuxOptions.length === 0 && !!sess
   const prevShowStaticSessionRef = useRef(showStaticSession)
   useEffect(() => {
@@ -378,7 +528,10 @@ export function NewAgentDialog({
     () => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : selectedNewHost),
     [availHosts, sess, selectedNewHost],
   )
-  const activeHostId = sess?.host_id ?? currentHost?.id ?? 0
+  const activeHostId =
+    sess?.host_id ??
+    currentHost?.id ??
+    (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId ? resolvedTerminalHostId : 0)
   // Any existing ready session on the same host (used for directory browse /
   // model cache / resume search when creating a new session on a host that
   // already has another session open).
@@ -386,13 +539,13 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
-  const initialSeededLaunchInfo =
-    initialLaunchInfo && (!initialSessionId || initialSessionId === sid) ? initialLaunchInfo : null
-  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(() => initialSeededLaunchInfo)
+  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
   const launchInfoSeq = useRef(0)
-  const seededLaunchKeyRef = useRef<string | null>(
-    initialSeededLaunchInfo ? `${sid}\u0000${initialDir?.trim() || '~/'}` : null,
-  )
+  const launchInfoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const launchInfoInFlightRef = useRef<{ sig: string; authGen: number; promise: Promise<AgentLaunchInfoResponse> } | null>(null)
+  const launchInfoLoadedRef = useRef<{ sig: string; data: AgentLaunchInfoResponse } | null>(null)
+  const recheckAgentsBtnRef = useRef<HTMLButtonElement>(null)
+  const noneBoxRef = useRef<HTMLDivElement>(null)
   const [launchInfoRefreshTick, setLaunchInfoRefreshTick] = useState(0)
   const effectiveHostAgents = useMemo(
     () =>
@@ -410,10 +563,13 @@ export function NewAgentDialog({
   const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
   const noneInstalled = kindsKnown && visibleKinds.length === 0
   const [recheckingAgents, setRecheckingAgents] = useState(false)
+  const recheckingAgentsRef = useRef(false)
   const [recheckErr, setRecheckErr] = useState('')
   const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
   const recheckHostAgents = async () => {
-    if (!activeHostId || recheckingAgents) return
+    if (!activeHostId || recheckingAgents || recheckingAgentsRef.current) return
+    cancelPendingStart()
+    recheckingAgentsRef.current = true
     const startAuthGen = authGen()
     setRecheckingAgents(true)
     setRecheckErr('')
@@ -435,6 +591,7 @@ export function NewAgentDialog({
       if (!mountedRef.current || authGen() !== startAuthGen) return
       setRecheckErr(errorText(e))
     } finally {
+      recheckingAgentsRef.current = false
       if (mountedRef.current && authGen() === startAuthGen) setRecheckingAgents(false)
     }
   }
@@ -444,25 +601,46 @@ export function NewAgentDialog({
       window.setTimeout(() => setCopiedGuide((cur) => (cur === kindKey ? null : cur)), 1500)
     }
   }
-  const sessionGone = !parent && !sess && !createKind && herdrs.length > 0 && !requestedHostMissing
+  const sessionGone = !parent && !sess && !createKind && herdrs.length > 0 && !requestedHostMissing && !terminalPending && !terminalHostUnavailable
   const dirHostRef = useMemo(
-    () => hostHelperSess ?? (activeHostId > 0 ? { id: '', host_id: activeHostId } : undefined),
-    [hostHelperSess, activeHostId],
+    () => hostHelperSess ?? (activeHostId > 0 ? { id: '', host_id: activeHostId } : initialHostId && initialHostId > 0 ? { id: '', host_id: initialHostId } : undefined),
+    [hostHelperSess, activeHostId, initialHostId],
   )
-  // (Folders the agents on this host work in, then the ones started on this host lately.)
-  const dirs = useMemo(() => computeHostDirs(dirHostRef, local, parent?.dir), [dirHostRef, parent?.dir])
+  // (Folders started on this host lately, then folders running agents work in.)
+  const dirs = useMemo(
+    () => dedupeHostDirs(computeHostDirs(dirHostRef, local, parent?.dir)),
+    [dirHostRef, parent?.dir],
+  )
 
   const [tab, setTab] = useState<TabMode>('new')
+  const currentSessObj = currentSessionId ? herdrs.find((s) => s.id === currentSessionId) : undefined
   const initialDirMatchesHost = !initialHostId || activeHostId === initialHostId || activeHostId === 0
+  const canUseCurrentDir =
+    !parent &&
+    !initialSessionId &&
+    !!currentDir?.trim() &&
+    !!currentSessObj &&
+    sid === currentSessObj.id &&
+    (!initialHostId || currentSessObj.host_id === initialHostId)
   const [defaultDir, setDefaultDir] = useState(
-    () => (initialDirMatchesHost ? initialDir?.trim() : '') || computeHostDefaultDir(dirHostRef, local, parent?.dir),
+    () =>
+      (initialDirMatchesHost ? initialDir?.trim() : '') ||
+      (canUseCurrentDir ? currentDir!.trim() : '') ||
+      computeHostDefaultDir(dirHostRef, local, parent?.dir),
   )
   const [dir, setDir] = useState(() => defaultDir)
+  const [dirFocused, setDirFocused] = useState(false)
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
   )
+  const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
+  const pickDir = (d: string) => {
+    cancelPendingStart()
+    dirTouchedRef.current = true
+    setDir(d)
+  }
   useEffect(() => {
-    if (parent) return
+    if (parent || waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId > 0 ? activeHostId : null
     if (hostId === null || hostId <= 0) return
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
@@ -478,34 +656,28 @@ export function NewAgentDialog({
       setPoolError(null)
       setPoolWarnings([])
       setError('')
-    } else if (lastDirHostId.current === null && dir === '~/') {
+    } else if (lastDirHostId.current === null && !dirTouchedRef.current && dir === '~/') {
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       setDir(nextDefault)
     }
     lastDirHostId.current = hostId
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeHostId, parent])
+  }, [activeHostId, parent, waitingPreflight])
   const [kind, setKind] = useState<Kind>(
     () => initialKind ?? pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
   )
   const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
   const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || initialHostId || -1) : null)
-  const [handoffDirError, setHandoffDirError] = useState<
-    { hostId: number; dir: string; error: 'not_found' | 'not_dir' | 'not_accessible' | 'bad_format' } | null
-  >(() =>
-    initialDirError && initialDirMatchesHost
-      ? { hostId: initialHostId || activeHostId || 0, dir: (initialDir?.trim() || '~/'), error: initialDirError }
-      : null,
-  )
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
   const preflightPending = !!sessId && tab === 'new' && launchInfo === null
   useEffect(() => {
+    if (waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId
     if (visibleKinds.length === 0) return
-    // A Quick-New handed-off agent choice is never overwritten by default-kind
-    // selection; only an explicit user click in this dialog can change it.
+    // An explicit initialKind passed when opening the dialog is never overwritten
+    // by default-kind selection; only an explicit user click in this dialog can change it.
     if (pinnedInitialKindRef.current) return
     const isManualForHost = manualKindHost.current === hostId || manualKindHost.current === -1
     if (isManualForHost && visibleKinds.includes(kind)) {
@@ -517,7 +689,7 @@ export function NewAgentDialog({
     if (isManualForHost && preflightPending) return
     const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
     if (next && next !== kind) setKind(next)
-  }, [activeHostId, visibleKinds, unknownKinds, kind, preflightPending])
+  }, [activeHostId, visibleKinds, unknownKinds, kind, preflightPending, waitingPreflight])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
@@ -541,82 +713,118 @@ export function NewAgentDialog({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      preflightWaitSeqRef.current++
+      waitingPreflightRef.current = null
     }
   }, [])
-  const activeHandoffDirError =
-    handoffDirError &&
-    (dir.trim() || '~/') === handoffDirError.dir &&
-    (handoffDirError.hostId === 0 || activeHostId === 0 || activeHostId === handoffDirError.hostId)
-      ? handoffDirError.error
-      : null
+  const cancelPreflightWait = () => {
+    if (waitingPreflightRef.current !== null) {
+      preflightWaitSeqRef.current++
+      waitingPreflightRef.current = null
+      setWaitingPreflight(false)
+    }
+  }
+  const cancelPendingStart = () => {
+    cancelPreflightWait()
+    setPreflightBlockedKind((prev) => (prev === null ? prev : null))
+  }
+  const launchSigFor = (targetSessId: string, checkDir: string, refreshTick: number) =>
+    `${targetSessId}\n${checkDir}\n${refreshTick}`
+  const applyLaunchInfoResult = (
+    sig: string,
+    data: AgentLaunchInfoResponse,
+    seq: number,
+    startAuthGen: number,
+  ) => {
+    if (mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
+      launchInfoLoadedRef.current = { sig, data }
+      setLaunchInfo(data)
+    }
+  }
+  const runLaunchInfoFetch = (
+    targetSessId: string,
+    checkDir: string,
+    refreshTick: number,
+    seq: number,
+    startAuthGen: number,
+  ): Promise<AgentLaunchInfoResponse> => {
+    const sig = launchSigFor(targetSessId, checkDir, refreshTick)
+    let rawPromise: Promise<AgentLaunchInfoResponse>
+    if (launchInfoInFlightRef.current?.sig === sig && launchInfoInFlightRef.current.authGen === startAuthGen) {
+      rawPromise = launchInfoInFlightRef.current.promise
+    } else {
+      const params = new URLSearchParams({ dir: checkDir })
+      if (refreshTick > 0) params.set('refresh', '1')
+      const fetched = api<AgentLaunchInfoResponse>('GET', `/api/sessions/${targetSessId}/agent-launch-info?${params.toString()}`, undefined, {
+        timeoutMs: 4000,
+      })
+        .catch((): AgentLaunchInfoResponse => ({
+          // Never block dialog or launch when config/preflight lookup fails;
+          // mark preflight_failed so stale cached missing caps (>5m) don't block.
+          preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
+          inferred_from_config: true,
+        }))
+        .finally(() => {
+          if (launchInfoInFlightRef.current?.promise === fetched) {
+            launchInfoInFlightRef.current = null
+          }
+        })
+      launchInfoInFlightRef.current = { sig, authGen: startAuthGen, promise: fetched }
+      rawPromise = fetched
+    }
+    return rawPromise.then((res) => {
+      applyLaunchInfoResult(sig, res, seq, startAuthGen)
+      return res
+    })
+  }
   useEffect(() => {
     const seq = ++launchInfoSeq.current
     const checkDir = dir.trim() || '~/'
-    const curKey = `${sessId}\u0000${checkDir}`
-    const keepSeeded = seededLaunchKeyRef.current === curKey && launchInfoRefreshTick === 0
-    if (keepSeeded) {
-      seededLaunchKeyRef.current = null
-    } else {
-      setLaunchInfo(null)
+    setLaunchInfo(null)
+    launchInfoLoadedRef.current = null
+    if (launchInfoTimerRef.current !== null) {
+      clearTimeout(launchInfoTimerRef.current)
+      launchInfoTimerRef.current = null
     }
     if (!sessId || tab !== 'new') {
-      if (keepSeeded) setLaunchInfo(null)
       return
     }
     if (!isValidAgentDir(checkDir)) {
-      if (keepSeeded) setLaunchInfo(null)
       return
     }
     const startAuthGen = authGen()
     let alive = true
-    // Force a fresh server check when rechecking or when Quick-New already saw
-    // a backend bad_folder (so a stale 60s preflight cache cannot clear it).
-    const forceRefresh = launchInfoRefreshTick > 0 || !!activeHandoffDirError
     const timer = setTimeout(() => {
-      const params = new URLSearchParams({ dir: checkDir })
-      if (forceRefresh) params.set('refresh', '1')
-      void api<AgentLaunchInfoResponse>('GET', `/api/sessions/${sessId}/agent-launch-info?${params.toString()}`, undefined, {
-        timeoutMs: 4000,
-      })
-        .then((res) => {
-          if (alive && mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
-            setLaunchInfo(res)
-            if (forceRefresh && res.preflight && !res.preflight.preflight_failed && res.preflight.dir_ok) {
-              setHandoffDirError(null)
-            }
-          }
-        })
-        .catch(() => {
-          // Never block dialog or launch when config/preflight lookup fails;
-          // mark preflight_failed so stale cached missing caps (>5m) don't block.
-          if (alive && mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
-            setLaunchInfo({
-              preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
-              inferred_from_config: true,
-            })
-          }
-        })
+      launchInfoTimerRef.current = null
+      if (!alive) return
+      void runLaunchInfoFetch(sessId, checkDir, launchInfoRefreshTick, seq, startAuthGen)
     }, 180)
+    launchInfoTimerRef.current = timer
     return () => {
       alive = false
       clearTimeout(timer)
+      if (launchInfoTimerRef.current === timer) launchInfoTimerRef.current = null
     }
-  }, [sessId, dir, tab, launchInfoRefreshTick, activeHandoffDirError])
-  const formatInferredModel = (k: Kind): string => {
-    const m = launchInfo?.models?.[k]
-    if (!m) return ''
-    return formatQuickNewModel(m.model, m.effort, (e) => {
-      const key = `convo.effort.${e}` as I18nKey
-      const tr = t(key)
-      return tr === key ? e : tr
-    })
+  }, [sessId, dir, tab, launchInfoRefreshTick])
+  const translateEffort = (e: string): string => {
+    const key = `convo.effort.${e}` as I18nKey
+    const tr = t(key)
+    return tr === key ? e : tr
   }
-  const currentInferredModel = formatInferredModel(kind)
+  const currentInferredParts = (() => {
+    const m = launchInfo?.models?.[kind]
+    if (!m) return null
+    return formatLaunchModelParts(m.model, m.effort, translateEffort)
+  })()
+  const currentInferredModel = (() => {
+    const m = launchInfo?.models?.[kind]
+    if (!m) return ''
+    return formatLaunchModel(m.model, m.effort, translateEffort)
+  })()
   const preflightDirWarn = (() => {
-    const shortD = formatShortQuickDir(dir.trim() || '~/')
+    const shortD = formatShortDir(dir.trim() || '~/')
     const pre = launchInfo?.preflight
-    const dirErr =
-      pre && !pre.preflight_failed && !pre.dir_ok ? pre.dir_error : activeHandoffDirError
+    const dirErr = pre && !pre.preflight_failed && !pre.dir_ok ? pre.dir_error : null
     if (!dirErr) return ''
     if (dirErr === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
     if (dirErr === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
@@ -628,7 +836,7 @@ export function NewAgentDialog({
     if (createKind) return ''
     const pre = launchInfo?.preflight
     if (!pre || pre.preflight_failed || pre.backend_ok) return ''
-    if (pre.backend_error === 'no_mux') return t('quickNew.noMuxHint')
+    if (pre.backend_error === 'no_mux') return t('newAgent.preflightNoMux')
     if (pre.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
     return t('newAgent.preflightHerdrUnavailable')
   })()
@@ -650,9 +858,14 @@ export function NewAgentDialog({
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
     if (prevModelTargetRef.current !== targetKey) {
+      const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
+      const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
       prevModelTargetRef.current = targetKey
-      setModelChoice('')
-      setCustomModel('')
+      // (A model chosen while the session list was loading stays.)
+      if (!loadedOnly) {
+        setModelChoice('')
+        setCustomModel('')
+      }
     }
     setCachedModels([])
     setModelSource('none')
@@ -909,6 +1122,47 @@ export function NewAgentDialog({
     }
   }, [tab])
 
+  const focusedInitialKindRef = useRef(false)
+  const showingMainForm =
+    !(requestedHostMissing && !sess && !canCreateForLockedHost) &&
+    !(
+      !herdrs.length &&
+      !canCreateWithoutSessions &&
+      !canCreateForLockedHost &&
+      !terminalPending &&
+      !(terminalHostUnavailable && eligibleNewHosts.length > 0)
+    )
+  useEffect(() => {
+    if (!showingMainForm || tab !== 'new') return
+    if (dirPickerOpen || wtPickerOpen || confirmDiscard || inlineInstallHost) return
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    const droppedToBody =
+      typeof document !== 'undefined' &&
+      (!active || active === document.body || active === document.documentElement || !active.isConnected)
+    if (focusedInitialKindRef.current && !droppedToBody) return
+    if (noneInstalled) {
+      const target =
+        (recheckAgentsBtnRef.current && !recheckAgentsBtnRef.current.disabled ? recheckAgentsBtnRef.current : null) ??
+        noneBoxRef.current?.querySelector<HTMLElement>('button:not(:disabled):not(.access-tier-copy)') ??
+        formRef.current?.querySelector<HTMLElement>('.dialog-actions button:not(:disabled)') ??
+        null
+      if (!target) return
+      focusedInitialKindRef.current = true
+      if (!formRef.current || !active || !formRef.current.contains(active)) {
+        target.focus({ preventScroll: true })
+      }
+      return
+    }
+    if (visibleKinds.length === 0) return
+    focusedInitialKindRef.current = true
+    const idx = visibleKinds.indexOf(kind)
+    const target = kindRefs.current[idx >= 0 ? idx : 0]
+    if (!target) return
+    if (!formRef.current || !active || !formRef.current.contains(active)) {
+      target.focus({ preventScroll: true })
+    }
+  }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
+
   const visibleOlds = useMemo(() => {
     if (!pool) return []
     return pool.filter((o) => {
@@ -977,6 +1231,7 @@ export function NewAgentDialog({
     (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== ''))
   )
   const close = () => {
+    cancelPendingStart()
     if (busy) return
     if (hasUnsavedInput) {
       setConfirmDiscard(true)
@@ -1033,6 +1288,7 @@ export function NewAgentDialog({
                 type="button"
                 className="btn btn-primary"
                 onClick={() => {
+                  cancelPendingStart()
                   setHostLock(undefined)
                   setSid(herdrs[0]?.id ?? '')
                   setNewSessionName('')
@@ -1057,7 +1313,13 @@ export function NewAgentDialog({
     )
   }
 
-  if (!herdrs.length && !canCreateWithoutSessions && !canCreateForLockedHost) {
+  if (
+    !herdrs.length &&
+    !canCreateWithoutSessions &&
+    !canCreateForLockedHost &&
+    !terminalPending &&
+    !(terminalHostUnavailable && eligibleNewHosts.length > 0)
+  ) {
     if (sessionPendingState !== 'none' || (!parent && !hostsLoaded)) {
       return (
         <>
@@ -1161,9 +1423,9 @@ export function NewAgentDialog({
       if (isBadFolderFormatError(useDir, err)) {
         setError(t('worktree.err.badFolder'))
       } else if (err.extra?.reason === 'not_dir') {
-        setError(t('newAgent.preflightDirNotDir', { dir: formatShortQuickDir(useDir) }))
+        setError(t('newAgent.preflightDirNotDir', { dir: formatShortDir(useDir) }))
       } else {
-        setError(useDir ? t('newAgent.preflightDirNotFound', { dir: formatShortQuickDir(useDir) }) : t('newAgent.badFolder'))
+        setError(useDir ? t('newAgent.preflightDirNotFound', { dir: formatShortDir(useDir) }) : t('newAgent.badFolder'))
       }
     } else if (err.code === 'sftp_unavailable') {
       setError(t('newAgent.sftpUnavailable'))
@@ -1200,21 +1462,23 @@ export function NewAgentDialog({
     useKind: Kind,
     useResume: string,
     useFork: boolean,
-    opts?: { fromCheck?: boolean; fromDupCheck?: boolean; startAuthGen?: number },
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean; startAuthGen?: number; label?: string; first?: string; placement?: Placement },
   ) => {
     const isStale = () =>
       !mountedRef.current || (opts?.startAuthGen !== undefined && authGen() !== opts.startAuthGen)
     if (isStale()) return
+    const launchLabel = opts?.label !== undefined ? opts.label : label.trim()
+    const launchFirst = opts?.first !== undefined ? opts.first : first
+    const launchPlacement = opts?.placement !== undefined ? opts.placement : placement
     setUncertainRec(null)
     setDupConfirmRec(null)
     if (r.worktree_path) {
       recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
     }
     writeRecentDirForHost(local, targetSess.host_id, useDir)
-    recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName: targetSess.host_name, dir: useDir })
     keepLastSession(targetSess.id)
     writeLastKindForHost(local, targetSess.host_id, useKind)
-    if (parent) local.set(SUB_PLACEMENT, placement)
+    if (parent) local.set(SUB_PLACEMENT, launchPlacement)
     // (Devin's initial prompt is delivered by the gateway via gated pane paste
     // after startup, never CLI args; if delivery did not complete, keep the
     // server-returned original prompt in the composer draft and notify the user.)
@@ -1222,7 +1486,7 @@ export function NewAgentDialog({
       kind: useKind,
       resume: useResume,
       fork: useFork,
-      dialogFirst: first,
+      dialogFirst: launchFirst,
       promptSent: r.prompt_sent,
       returnedPrompt: r.prompt,
       fromCheck: opts?.fromCheck,
@@ -1234,7 +1498,7 @@ export function NewAgentDialog({
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
-        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
         return
       }
       let opened: SessionInfo
@@ -1260,11 +1524,11 @@ export function NewAgentDialog({
       }
       if (isStale()) return
       submittingRef.current = false
-      onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+      onDone(opened, '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
       return
     }
     submittingRef.current = false
-    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
+    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
   }
 
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
@@ -1329,7 +1593,8 @@ export function NewAgentDialog({
   }
 
   const startSession = async (override?: OldSession, opts?: { confirmDuplicate?: boolean }) => {
-    if (submittingRef.current || busy) return
+    if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
+    if (terminalPending || terminalHostUnavailable) return
     if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
     if (tab === 'resume' && !target) return
@@ -1364,12 +1629,103 @@ export function NewAgentDialog({
       }
     }
 
+    // Freeze the exact launch target & options at the moment the user initiates
+    // Start so background refreshes (/api/hosts, /api/sessions, model list)
+    // cannot mutate or silently cancel the submission.
+    const snap = {
+      sess,
+      createKind,
+      selectedNewHost,
+      newSessionName,
+      preflightSessId: sessId,
+      useDir,
+      useKind,
+      useModel,
+      useLabel: label.trim(),
+      useWorktree: !useResume && inWorktree,
+      useWorktreeBranch: worktreeBranch.trim(),
+      useFirst: first,
+      usePlacement: placement,
+      useResume,
+      useFork,
+      refreshTick: launchInfoRefreshTick,
+      hostId: sess?.host_id ?? selectedNewHost?.id ?? activeHostId,
+    }
+
+    setPreflightBlockedKind(null)
+    const startAuthGen = authGen()
+    const isStale = () => !mountedRef.current || authGen() !== startAuthGen
+
+    // If preflight for the exact (session, folder) being sent has not settled
+    // yet (dialog just opened or folder debounce still ticking), wait for it up
+    // to 2.5 s while showing busy on the Start button. Escape/Cancel or any
+    // explicit user edit cancels the pending start; timeout or preflight failure
+    // falls through so the server remains authoritative.
+    if (tab === 'new' && !target && snap.preflightSessId) {
+      const expectedSig = launchSigFor(snap.preflightSessId, snap.useDir, snap.refreshTick)
+      if (launchInfoLoadedRef.current?.sig !== expectedSig) {
+        const waitToken = ++preflightWaitSeqRef.current
+        waitingPreflightRef.current = waitToken
+        setWaitingPreflight(true)
+        if (launchInfoTimerRef.current !== null) {
+          clearTimeout(launchInfoTimerRef.current)
+          launchInfoTimerRef.current = null
+        }
+        const preflightPromise = runLaunchInfoFetch(
+          snap.preflightSessId,
+          snap.useDir,
+          snap.refreshTick,
+          launchInfoSeq.current,
+          startAuthGen,
+        )
+        let timeoutId: ReturnType<typeof setTimeout> | null = null
+        const raced = await Promise.race([
+          preflightPromise.then((data) => ({ kind: 'ok' as const, data })),
+          new Promise<{ kind: 'timeout' }>((resolve) => {
+            timeoutId = setTimeout(() => resolve({ kind: 'timeout' }), 2500)
+          }),
+        ])
+        if (timeoutId !== null) clearTimeout(timeoutId)
+        if (isStale() || preflightWaitSeqRef.current !== waitToken) {
+          return
+        }
+        waitingPreflightRef.current = null
+        setWaitingPreflight(false)
+        if (raced.kind === 'ok') {
+          const pre = raced.data?.preflight
+          if (pre && !pre.preflight_failed) {
+            const dirBlocked = !pre.dir_ok
+            const backendBlocked = !snap.createKind && !pre.backend_ok
+            const latestHostCaps = availHostsRef.current.find((h) => h.id === snap.hostId)?.capabilities
+            const merged = mergePreflightAgents(
+              latestHostCaps?.agents,
+              pre,
+              latestHostCaps?.checked_at,
+            )
+            const kindBlocked =
+              merged?.[snap.useKind] === 'missing' ||
+              merged?.[snap.useKind] === 'broken' ||
+              pre.agents?.[snap.useKind] === 'missing' ||
+              pre.agents?.[snap.useKind] === 'broken'
+            if (dirBlocked || backendBlocked || kindBlocked) {
+              // Guarantee the blocking preflight result is rendered in the UI
+              // even if an older in-flight promise was reused or seq changed.
+              launchInfoLoadedRef.current = { sig: expectedSig, data: raced.data }
+              setLaunchInfo(raced.data)
+              if (!dirBlocked && !backendBlocked && kindBlocked) {
+                setPreflightBlockedKind(snap.useKind)
+              }
+              return
+            }
+          }
+        }
+      }
+    }
+
     if (opts?.confirmDuplicate) {
       keyFor.sig = ''
     }
 
-    const startAuthGen = authGen()
-    const isStale = () => !mountedRef.current || authGen() !== startAuthGen
     submittingRef.current = true
     setDupConfirmRec(null)
     setUncertainRec(null)
@@ -1377,24 +1733,24 @@ export function NewAgentDialog({
     setError('')
     setNewSessionNameErr('')
 
-    let targetSess: SessionInfo | undefined = sess
+    let targetSess: SessionInfo | undefined = snap.sess
     let launchedInNewTmux = false
-    if (!targetSess && createKind && selectedNewHost) {
+    if (!targetSess && snap.createKind && snap.selectedNewHost) {
       setCreatingSession(true)
       try {
         const created = await createMuxSession({
-          hostId: selectedNewHost.id,
-          kind: createKind,
-          name: newSessionName || undefined,
-          listedSocket: createKind === 'tmux_new' ? (selectedNewHost.tmux_socket ?? '') : undefined,
+          hostId: snap.selectedNewHost.id,
+          kind: snap.createKind,
+          name: snap.newSessionName || undefined,
+          listedSocket: snap.createKind === 'tmux_new' ? (snap.selectedNewHost.tmux_socket ?? '') : undefined,
         })
         if (isStale()) return
-        const expectedPersistence = createKind === 'herdr_new' ? 'herdr' : 'tmux'
+        const expectedPersistence = snap.createKind === 'herdr_new' ? 'herdr' : 'tmux'
         if (created.persistence !== expectedPersistence) {
           void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
           setError(
             t(expectedPersistence === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
-              name: selectedNewHost.name,
+              name: snap.selectedNewHost.name,
             }),
           )
           setCreatingSession(false)
@@ -1414,9 +1770,9 @@ export function NewAgentDialog({
             setNewSessionNameErr(err.human)
             setError(t('newAgent.createSessionFailed', { why: err.human }))
           } else if (err.code === 'password_required') {
-            setError(t('newAgent.createSessionPasswordRequired', { name: selectedNewHost.name }))
+            setError(t('newAgent.createSessionPasswordRequired', { name: snap.selectedNewHost.name }))
           } else if (err.code === 'host_key_unknown' || err.code === 'host_key_changed') {
-            setError(t('newAgent.createSessionHostKey', { name: selectedNewHost.name }))
+            setError(t('newAgent.createSessionHostKey', { name: snap.selectedNewHost.name }))
           } else {
             setError(t('newAgent.createSessionFailed', { why: err.human }))
           }
@@ -1441,16 +1797,16 @@ export function NewAgentDialog({
     const useInSession = launchedInNewTmux || (targetSess.persistence === 'tmux' && createdSessions.some((x) => x.id === targetSess!.id))
     const targetIsHerdr = targetSess.persistence === 'herdr'
     const body = {
-      dir: useDir,
-      kind: useKind,
-      label: label.trim(),
-      resume: useResume,
-      fork: useFork,
-      worktree: !useResume && inWorktree,
-      ...(!useResume && inWorktree && targetIsHerdr && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
-      ...(parent ? { parent_pane: parent.pane, placement } : {}),
-      ...(useModel ? { model: useModel } : {}),
-      ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
+      dir: snap.useDir,
+      kind: snap.useKind,
+      label: snap.useLabel,
+      resume: snap.useResume,
+      fork: snap.useFork,
+      worktree: snap.useWorktree,
+      ...(snap.useWorktree && targetIsHerdr && snap.useWorktreeBranch ? { worktree_branch: snap.useWorktreeBranch } : {}),
+      ...(parent ? { parent_pane: parent.pane, placement: snap.usePlacement } : {}),
+      ...(snap.useModel ? { model: snap.useModel } : {}),
+      ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
@@ -1458,7 +1814,12 @@ export function NewAgentDialog({
     try {
       const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       if (isStale()) return
-      await finishLaunch(r, targetSess, useDir, useKind, useResume, useFork, { startAuthGen })
+      await finishLaunch(r, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
+        startAuthGen,
+        label: snap.useLabel,
+        first: snap.useFirst,
+        placement: snap.usePlacement,
+      })
     } catch (err) {
       if (isStale()) return
       if (err instanceof ApiError && err.code === 'recent_uncertain') {
@@ -1468,8 +1829,8 @@ export function NewAgentDialog({
         const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
         setDupConfirmRec({
           sessionId: targetSess.id,
-          dir: useDir,
-          kind: useKind,
+          dir: snap.useDir,
+          kind: snap.useKind,
           key: prevKey,
           workspace: prevWorkspace || undefined,
           pane: prevPane || undefined,
@@ -1485,7 +1846,7 @@ export function NewAgentDialog({
         keyFor.sig = ''
       }
       if (!uncertain && err instanceof ApiError) {
-        applyDefiniteError(err, useDir)
+        applyDefiniteError(err, snap.useDir)
         setBusy(false)
         submittingRef.current = false
         return
@@ -1512,7 +1873,13 @@ export function NewAgentDialog({
       setCheckingUncertain(false)
 
       if (reconciled.outcome === 'found') {
-        await finishLaunch(reconciled.result, targetSess, useDir, useKind, useResume, useFork, { fromCheck: true, startAuthGen })
+        await finishLaunch(reconciled.result, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
+          fromCheck: true,
+          startAuthGen,
+          label: snap.useLabel,
+          first: snap.useFirst,
+          placement: snap.usePlacement,
+        })
         return
       }
       if (reconciled.outcome === 'gone') {
@@ -1528,7 +1895,7 @@ export function NewAgentDialog({
         if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
           keyFor.sig = ''
         }
-        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, useDir)
+        applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, snap.useDir)
         setBusy(false)
         submittingRef.current = false
         return
@@ -1539,8 +1906,8 @@ export function NewAgentDialog({
       // server's original result instead of launching a duplicate.
       setUncertainRec({
         sessionId: targetSess.id,
-        dir: useDir,
-        kind: useKind,
+        dir: snap.useDir,
+        kind: snap.useKind,
         key: reqKey,
         workspace: errWorkspace || undefined,
         pane: errPane || undefined,
@@ -1575,55 +1942,159 @@ export function NewAgentDialog({
 
   const pickedRunning = picked ? matchRunningAgentSession(picked, running, runningOpenCodeDirs) : undefined
   const pickedPiReadOnly = tab === 'resume' && !!picked && !canResumeOldSession(picked.kind, !!pickedRunning)
+  const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
+  const submitDisabled =
+    busy ||
+    waitingPreflight ||
+    terminalPending ||
+    terminalHostUnavailable ||
+    (!sess && (!createKind || !selectedNewHost)) ||
+    (!!createKind && !!effectiveNewNameErr) ||
+    !activeDir ||
+    (tab === 'new' && (noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
+    (tab === 'resume' && !picked)
 
+  const hasOpenFormPopup = (): boolean => {
+    const form = formRef.current
+    if (!form) return false
+    if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
+    if (dirPickerOpen || wtPickerOpen || confirmDiscard || !!inlineInstallHost) return true
+    return false
+  }
+
+  const onFormKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== 'Enter') return
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) {
+      e.preventDefault()
+      return
+    }
+    if (e.defaultPrevented) return
+    const form = formRef.current
+    const target = e.target instanceof Node ? e.target : null
+    // Events from portaled menus / mobile listbox sheets bubble through React's
+    // component tree even though they live outside the form in the DOM.
+    if (form && target && !form.contains(target)) return
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      if (tab !== 'new') return
+      if (hasOpenFormPopup()) return
+      e.preventDefault()
+      if (!submitDisabled && !pickedPiReadOnly) void startSession()
+    }
+  }
+
+  const displayDir = formatDisplayDir(dir, currentHost?.username)
+  const buildRecentDirMenuItems = (): MenuItem[] => {
+    const curNorm = normalizeLaunchDir(dir)
+    const displayCounts = new Map<string, number>()
+    for (const d of dirs) {
+      const shown = formatDisplayDir(d, currentHost?.username)
+      displayCounts.set(shown, (displayCounts.get(shown) ?? 0) + 1)
+    }
+    return dirs.map((d) => {
+      const shortened = formatDisplayDir(d, currentHost?.username)
+      // If two distinct paths shorten to the same display text (e.g. ~/repo and
+      // /home/alice/repo when real $HOME is unknown), show the real path so they
+      // stay distinguishable.
+      const label = (displayCounts.get(shortened) ?? 0) > 1 ? d : shortened
+      const isCurrent = normalizeLaunchDir(d) === curNorm
+      return {
+        label,
+        icon: <Folder size={15} aria-hidden="true" />,
+        trail: isCurrent ? <Check size={15} /> : undefined,
+        onSelect: () => {
+          pickDir(d)
+        },
+      }
+    })
+  }
   const dirField = (
     <div className="field">
-      <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
-      <div className="new-agent-dir-row">
-        <input
-          id="new-agent-dir-input"
-          className="input"
-          value={dir}
-          list="new-agent-dirs"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          onChange={(e) => setDir(e.target.value)}
-        />
-        <div className="new-agent-dir-btns">
-          <button
-            ref={browseDirBtn}
-            type="button"
-            className="btn new-agent-dir-browse"
-            disabled={!hostHelperSess || busy}
-            onClick={() => setDirPickerOpen(true)}
-          >
-            <Folder size={15} aria-hidden="true" />
-            <span>{t('newAgent.dirBrowse')}</span>
-          </button>
-          <button
-            ref={wtPickerBtn}
-            type="button"
-            className="btn new-agent-dir-browse"
-            disabled={!hostHelperSess || busy}
-            onClick={() => setWtPickerOpen(true)}
-          >
-            <GitFork size={15} aria-hidden="true" />
-            <span>{t('newAgent.dirWorktree')}</span>
-          </button>
-        </div>
+      <div className="new-agent-field-head">
+        <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
+        <button
+          ref={wtPickerBtn}
+          type="button"
+          className="new-agent-label-link"
+          disabled={!hostHelperSess || busy}
+          aria-label={t('worktree.picker.title')}
+          title={t('worktree.picker.title')}
+          onClick={() => {
+            cancelPendingStart()
+            setWtPickerOpen(true)
+          }}
+        >
+          <GitFork size={13} aria-hidden="true" />
+          <span>{t('newAgent.dirWorktree')}</span>
+        </button>
       </div>
-      <datalist id="new-agent-dirs">
-        {dirs.map((d) => (
-          <option key={d} value={d} />
-        ))}
-      </datalist>
+      <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
+        <div className="new-agent-dir-field">
+          <input
+            id="new-agent-dir-input"
+            className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
+            value={dir}
+            title={dir.trim() || displayDir}
+            data-touch-nofocus=""
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            disabled={busy}
+            onFocus={() => setDirFocused(true)}
+            onBlur={() => setDirFocused(false)}
+            onChange={(e) => {
+              pickDir(e.target.value)
+            }}
+          />
+          {!dirFocused && displayDir && (
+            <span className="new-agent-dir-display" aria-hidden="true">
+              <span className="new-agent-dir-display-text">
+                <bdi dir="ltr">{displayDir}</bdi>
+              </span>
+            </span>
+          )}
+        </div>
+        {dirs.length > 0 && (
+          <Menu
+            label={t('newAgent.dirRecent')}
+            heading={t('newAgent.dirRecent')}
+            items={buildRecentDirMenuItems}
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className="new-agent-dir-recent"
+                aria-label={t('newAgent.dirRecent')}
+                title={t('newAgent.dirRecent')}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                disabled={busy}
+                onClick={toggle}
+              >
+                <ChevronDown size={15} aria-hidden="true" />
+              </button>
+            )}
+          />
+        )}
+        <button
+          ref={browseDirBtn}
+          type="button"
+          className="new-agent-dir-browse"
+          aria-label={t('newAgent.dirBrowse')}
+          title={t('newAgent.dirBrowse')}
+          disabled={!hostHelperSess || busy}
+          onClick={() => {
+            cancelPendingStart()
+            setDirPickerOpen(true)
+          }}
+        >
+          <Folder size={16} aria-hidden="true" />
+        </button>
+      </div>
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
         </p>
       )}
-      {!preflightDirWarn && preflightBackendWarn && (
+      {parent && !preflightDirWarn && preflightBackendWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightBackendWarn}
         </p>
@@ -1631,12 +2102,28 @@ export function NewAgentDialog({
     </div>
   )
   const selectKind = (k: Kind) => {
+    cancelPendingStart()
     pinnedInitialKindRef.current = false
     manualKindHost.current = activeHostId || -1
     setKind(k)
   }
   const onKindKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (!visibleKinds.length) return
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault()
+      if (!submitDisabled) void startSession()
+      return
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-5]$/.test(e.key)) {
+      const digitIdx = Number(e.key) - 1
+      if (digitIdx < visibleKinds.length) {
+        e.preventDefault()
+        selectKind(visibleKinds[digitIdx])
+        kindRefs.current[digitIdx]?.focus()
+      }
+      return
+    }
     let next = -1
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % visibleKinds.length
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + visibleKinds.length) % visibleKinds.length
@@ -1652,7 +2139,7 @@ export function NewAgentDialog({
     <div className="field">
       <span>{t('newAgent.kind')}</span>
       {noneInstalled ? (
-        <div className="new-agent-none-box" role="status">
+        <div ref={noneBoxRef} className="new-agent-none-box" role="status">
           <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
           <p className="hint">{t('newAgent.installOnServerHint')}</p>
           <div className="access-tier-cmds">
@@ -1680,10 +2167,16 @@ export function NewAgentDialog({
           )}
           <div className="access-tier-acts">
             <button
+              ref={recheckAgentsBtnRef}
               type="button"
               className="btn"
-              disabled={recheckingAgents || !activeHostId}
-              onClick={() => void recheckHostAgents()}
+              disabled={!activeHostId}
+              aria-disabled={recheckingAgents || !activeHostId || undefined}
+              aria-busy={recheckingAgents || undefined}
+              onClick={() => {
+                if (recheckingAgents || !activeHostId) return
+                void recheckHostAgents()
+              }}
             >
               <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
               {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
@@ -1701,6 +2194,7 @@ export function NewAgentDialog({
             const checked = kind === k
             const unchecked = unknownKindSet.has(k)
             const tabbable = checked || (activeKindIdx < 0 && idx === 0)
+            const kindLabel = t(`newAgent.kind.${k}`)
             return (
               <button
                 key={k}
@@ -1711,25 +2205,27 @@ export function NewAgentDialog({
                 role="radio"
                 aria-checked={checked}
                 tabIndex={tabbable ? 0 : -1}
-                title={formatInferredModel(k) ? `${t(`newAgent.kind.${k}`)} · ${formatInferredModel(k)}` : t(`newAgent.kind.${k}`)}
+                title={unchecked ? `${kindLabel} · ${t('newAgent.kindUnchecked')}` : kindLabel}
                 onClick={() => selectKind(k)}
                 onKeyDown={(e) => onKindKey(e, idx)}
               >
                 <AgentGlyph program={k} size={20} />
-                <span className="new-agent-kind-name">{t(`newAgent.kind.${k}`)}</span>
-                {formatInferredModel(k) && (
-                  <span className="new-agent-kind-model">{formatInferredModel(k)}</span>
-                )}
-                {unchecked && <span className="new-agent-kind-unchecked">{t('newAgent.kindUnchecked')}</span>}
-                {checked && (
-                  <span className="new-agent-kind-check" aria-hidden="true">
-                    <Check size={12} strokeWidth={2.5} />
-                  </span>
+                <span className="new-agent-kind-name">{kindLabel}</span>
+                {unchecked && (
+                  <>
+                    <span className="new-agent-kind-unchecked" aria-hidden="true">?</span>
+                    <span className="sr-only"> ({t('newAgent.kindUnchecked')})</span>
+                  </>
                 )}
               </button>
             )
           })}
         </div>
+      )}
+      {!noneInstalled && (preflightKindMissing || preflightBlockedKind) && (
+        <p className="err new-agent-field-err" role="status">
+          {t('newAgent.kindNotInstalled', { agent: t(`newAgent.kind.${preflightKindMissing ? kind : preflightBlockedKind!}`) })}
+        </p>
       )}
     </div>
   )
@@ -1769,7 +2265,6 @@ export function NewAgentDialog({
     }
   }
 
-  const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
   const selectedModelItem = modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
   const selectedModelProvider =
     modelChoice === CUSTOM_MODEL
@@ -1779,6 +2274,7 @@ export function NewAgentDialog({
         : null
   const hasAnyModelIcon = cachedModels.some((m) => resolveModelProvider(m) !== null)
   const selectModelValue = (v: string) => {
+    cancelPendingStart()
     setModelChoice(v)
     if (v === CUSTOM_MODEL) {
       requestAnimationFrame(() => customModelInput.current?.focus())
@@ -1823,34 +2319,28 @@ export function NewAgentDialog({
     })
     return items
   }
-  const modelTriggerText =
-    fetchingModels && modelChoice === ''
-      ? t('newAgent.modelFetching')
-      : modelChoice === ''
-        ? currentInferredModel || t('newAgent.modelDefault')
-        : modelChoice === CUSTOM_MODEL
-          ? customModel.trim() || t('newAgent.modelCustom')
-          : selectedModelItem?.label || modelChoice
   const modelTriggerSub =
     selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
       ? selectedModelItem.value
       : ''
+  const modelRefreshLabel = t(
+    refreshingModels || fetchingModels
+      ? 'newAgent.modelRefreshing'
+      : modelLoadFailed
+        ? 'newAgent.modelRetry'
+        : 'newAgent.modelRefresh',
+  )
   const modelField = !noneInstalled ? (
     agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <div className="new-agent-model-head">
-          <div className="new-agent-model-title">
-            <span id="new-agent-model-label">{t('newAgent.model')}</span>
-            {modelSource !== 'none' && (
-              <span className={'new-agent-model-source' + (modelSource === 'detected' ? ' is-detected' : '')}>
-                {t(modelSource === 'detected' ? 'newAgent.modelSourceDetected' : 'newAgent.modelSourceFallback')}
-              </span>
-            )}
-          </div>
+        <div className="new-agent-field-head">
+          <span id="new-agent-model-label">{t('newAgent.model')}</span>
           {(canRefreshModels || modelLoadFailed) && (
             <button
               type="button"
               className="new-agent-model-refresh"
+              aria-label={modelRefreshLabel}
+              title={modelRefreshLabel}
               disabled={refreshingModels || fetchingModels || busy}
               onClick={() => {
                 if (modelLoadFailed) {
@@ -1861,15 +2351,6 @@ export function NewAgentDialog({
               }}
             >
               <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
-              <span>
-                {t(
-                  refreshingModels || fetchingModels
-                    ? 'newAgent.modelRefreshing'
-                    : modelLoadFailed
-                      ? 'newAgent.modelRetry'
-                      : 'newAgent.modelRefresh',
-                )}
-              </span>
             </button>
           )}
         </div>
@@ -1890,7 +2371,29 @@ export function NewAgentDialog({
             >
               <span className="new-agent-model-val">
                 {selectedModelProvider && <LlmProviderIcon provider={selectedModelProvider} size={16} />}
-                <span className="new-agent-model-val-text">{modelTriggerText}</span>
+                <span className="new-agent-model-val-text">
+                  {fetchingModels && modelChoice === '' ? (
+                    t('newAgent.modelFetching')
+                  ) : modelChoice === '' ? (
+                    currentInferredParts ? (
+                      <>
+                        {currentInferredParts.model}
+                        {currentInferredParts.effort && (
+                          <>
+                            <span className="new-agent-model-sep" aria-hidden="true"> · </span>
+                            {currentInferredParts.effort}
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      t('newAgent.modelDefault')
+                    )
+                  ) : modelChoice === CUSTOM_MODEL ? (
+                    customModel.trim() || t('newAgent.modelCustom')
+                  ) : (
+                    selectedModelItem?.label || modelChoice
+                  )}
+                </span>
                 {modelTriggerSub && <span className="new-agent-model-val-sub">{modelTriggerSub}</span>}
               </span>
               <ChevronDown size={15} className="new-agent-model-caret" aria-hidden="true" />
@@ -1911,7 +2414,10 @@ export function NewAgentDialog({
               aria-invalid={customModelInvalid || undefined}
               aria-describedby={customModelInvalid ? 'new-agent-model-error' : undefined}
               placeholder={t('newAgent.modelInputPlaceholder')}
-              onChange={(e) => setCustomModel(e.target.value)}
+              onChange={(e) => {
+                cancelPendingStart()
+                setCustomModel(e.target.value)
+              }}
             />
             {customModelInvalid && (
               <p id="new-agent-model-error" className="err new-agent-field-err" role="alert">
@@ -1920,21 +2426,9 @@ export function NewAgentDialog({
             )}
           </>
         )}
-        {refreshNotice ? (
+        {refreshNotice && (
           <p className="hint" role="status">{refreshNotice}</p>
-        ) : fetchingModels || modelLoadFailed ? null : modelChoice !== CUSTOM_MODEL && modelSource === 'fallback' ? (
-          <p className="hint">{t('newAgent.modelHintFallback')}</p>
-        ) : modelChoice !== CUSTOM_MODEL && modelSource === 'none' ? (
-          <p className="hint">
-            {t(
-              canRefreshModels
-                ? shouldAutoFetchAgentModels(kind)
-                  ? 'newAgent.modelHintNoCacheCommand'
-                  : 'newAgent.modelHintNoCacheRefresh'
-                : 'newAgent.modelHintNoCache',
-            )}
-          </p>
-        ) : null}
+        )}
       </div>
     ) : (
       <div className="field new-agent-model">
@@ -1946,14 +2440,30 @@ export function NewAgentDialog({
   const labelField = (
     <label className="field">
       <span>{t('newAgent.label')}</span>
-      <input className="input" value={label} maxLength={40} placeholder={t(parent && placement === 'split' ? 'newAgent.labelHintSplit' : 'newAgent.labelHint')} onChange={(e) => setLabel(e.target.value)} />
+      <input
+        className="input"
+        value={label}
+        maxLength={40}
+        placeholder={t(parent && placement === 'split' ? 'newAgent.labelHintSplit' : 'newAgent.labelHint')}
+        onChange={(e) => {
+          cancelPendingStart()
+          setLabel(e.target.value)
+        }}
+      />
     </label>
   )
   const worktreeField = (hintWhenChecked: boolean) =>
     canWorktree ? (
       <div className="field">
         <label className="check">
-          <input type="checkbox" checked={worktree} onChange={(e) => setWorktree(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={worktree}
+            onChange={(e) => {
+              cancelPendingStart()
+              setWorktree(e.target.checked)
+            }}
+          />
           <span>{t('newAgent.worktree')}</span>
         </label>
         {(!hintWhenChecked || worktree) && <p className="hint">{t(isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim()) ? 'newAgent.worktreeHintHerdr' : 'newAgent.worktreeHint', { agent: t(`newAgent.kind.${kind}`) })}</p>}
@@ -1968,7 +2478,10 @@ export function NewAgentDialog({
               autoCorrect="off"
               spellCheck={false}
               placeholder={t('newAgent.worktreeBranchHint')}
-              onChange={(e) => setWorktreeBranch(e.target.value)}
+              onChange={(e) => {
+                cancelPendingStart()
+                setWorktreeBranch(e.target.value)
+              }}
             />
           </label>
         )}
@@ -1983,7 +2496,10 @@ export function NewAgentDialog({
         rows={3}
         value={first}
         placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
-        onChange={(e) => setFirst(normalizeSendText(e.target.value))}
+        onChange={(e) => {
+          cancelPendingStart()
+          setFirst(normalizeSendText(e.target.value))
+        }}
       />
       {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
     </label>
@@ -2003,8 +2519,18 @@ export function NewAgentDialog({
 
   return (
     <>
-      <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" guard={hasUnsavedInput} onGuardedClose={close} icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
-      <form ref={formRef} className="new-agent" onSubmit={submit}>
+      <Dialog
+        title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
+        onClose={close}
+        busy={busy}
+        className="new-agent-dialog"
+        guard={hasUnsavedInput}
+        onGuardedClose={close}
+        initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
+        dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
+        icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
+      >
+      <form ref={formRef} className="new-agent" onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
@@ -2013,21 +2539,52 @@ export function NewAgentDialog({
         )}
         {!parent && (
           <div className="seg" role="tablist" aria-label={t('newAgent.title')}>
-            <button type="button" role="tab" aria-selected={tab === 'new'} aria-pressed={tab === 'new'} onClick={() => setTab('new')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'new'}
+              aria-pressed={tab === 'new'}
+              onClick={() => {
+                cancelPendingStart()
+                setTab('new')
+              }}
+            >
               {t('newAgent.tab.new')}
             </button>
-            <button type="button" role="tab" aria-selected={tab === 'resume'} aria-pressed={tab === 'resume'} onClick={() => setTab('resume')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'resume'}
+              aria-pressed={tab === 'resume'}
+              onClick={() => {
+                cancelPendingStart()
+                setTab('resume')
+              }}
+            >
               {t('newAgent.tab.resume')}
             </button>
           </div>
         )}
-        {!parent && (sess || createKind || sessionGone) && (
-          showStaticSession && sess && !sessionGone ? (
+        {!parent && terminalPending && !terminalPickable && (
+          <div className="field">
+            <span>{t('newAgent.where')}</span>
+            <div className="new-agent-session-static" role="status" aria-busy="true">
+              {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
+            </div>
+          </div>
+        )}
+        {!parent && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
+          showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
               <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
                 <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
               </div>
+              {preflightBackendWarn && (
+                <p className="err new-agent-field-err" role="status">
+                  {preflightBackendWarn}
+                </p>
+              )}
             </div>
           ) : (() => {
             const existingOptions: ListboxOption<string>[] = hostScopedExisting.map((s) => ({
@@ -2035,7 +2592,14 @@ export function NewAgentDialog({
               text: sessionOptionLabel(s),
               render: <SessionOptionRow session={s} />,
             }))
-            const newOptions: ListboxOption<string>[] = newMuxOptions.map((opt, idx) => {
+            const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+            const displayedNewMuxOptions =
+              newMuxOptions.length > 0
+                ? newMuxOptions
+                : fallbackNewHost
+                  ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
+                  : []
+            const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
               const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
               const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
               return {
@@ -2074,9 +2638,9 @@ export function NewAgentDialog({
                   label={sessionLabelText}
                   labelledBy="new-agent-session-label"
                   value={sess || createKind ? sid : ''}
-                  placeholder={t('newAgent.selectSession')}
+                  placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
                   disabled={busy}
-                  invalid={sessionGone}
+                  invalid={sessionGone || terminalHostUnavailable}
                   fallbackFocus={() =>
                     staticSessionRef.current ??
                     formRef.current?.querySelector<HTMLElement>(
@@ -2086,12 +2650,17 @@ export function NewAgentDialog({
                   }
                   options={sessionSelectOptions}
                   onChange={(nextId) => {
+                    cancelPendingStart()
+                    setTerminalUserPicked(true)
                     if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
                     asked.current++
                     const nextCreate = newSessionKindOf(nextId)
                     const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
-                    if (nextCreate && selectedNewHost && newHostId !== selectedNewHost.id) {
-                      setNewHostId(selectedNewHost.id)
+                    if (nextCreate) {
+                      const nextHost = newMuxOptions.length > 0 ? selectedNewHost : fallbackNewHost
+                      if (nextHost && newHostId !== nextHost.id) {
+                        setNewHostId(nextHost.id)
+                      }
                     }
                     setSid(nextId)
                     setNewSessionNameErr('')
@@ -2107,16 +2676,35 @@ export function NewAgentDialog({
                     }
                   }}
                 />
-                {sessionGone && (
+                {terminalHostReconnecting && (
+                  <p className="hint" role="status">
+                    {t('newAgent.terminalHostReconnecting', {
+                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                    })}
+                  </p>
+                )}
+                {terminalHostUnavailable && (
+                  <p className="err new-agent-field-err" role="alert">
+                    {t('newAgent.hostNoSession', {
+                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                    })}
+                  </p>
+                )}
+                {!terminalHostUnavailable && sessionGone && (
                   <p className="err new-agent-field-err" role="alert">
                     {t('newAgent.sessionGone')}
                   </p>
                 )}
+                {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
+                  <p className="err new-agent-field-err" role="status">
+                    {preflightBackendWarn}
+                  </p>
+                )}
                 {createKind && selectedNewHost && (
                   <div className="new-agent-new-session">
-                    {(canCreateForLockedHost || canCreateWithoutSessions) && (
+                    {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
                       <p className="hint">
-                        {canCreateForLockedHost
+                        {canCreateForLockedHost || canCreateForUnlockedInitialHost
                           ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
                           : t('newAgent.noSessionsCreateHint')}
                       </p>
@@ -2145,6 +2733,8 @@ export function NewAgentDialog({
                             ),
                           }))}
                           onChange={(val) => {
+                            cancelPendingStart()
+                            setTerminalUserPicked(true)
                             const nextHostId = Number(val)
                             if (nextHostId > 0) {
                               setNewHostId(nextHostId)
@@ -2170,6 +2760,7 @@ export function NewAgentDialog({
                         aria-invalid={!!effectiveNewNameErr || undefined}
                         aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
                         onChange={(e) => {
+                          cancelPendingStart()
                           setNewSessionName(e.target.value)
                           if (newSessionNameErr) setNewSessionNameErr('')
                         }}
@@ -2199,7 +2790,17 @@ export function NewAgentDialog({
             <span>{t('newAgent.placement')}</span>
             <div className="seg" role="radiogroup" aria-label={t('newAgent.placement')}>
               {(['split', 'workspace'] as const).map((p) => (
-                <button key={p} type="button" role="radio" aria-checked={placement === p} aria-pressed={placement === p} onClick={() => setPlacement(p)}>
+                <button
+                  key={p}
+                  type="button"
+                  role="radio"
+                  aria-checked={placement === p}
+                  aria-pressed={placement === p}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setPlacement(p)
+                  }}
+                >
                   {t(`newAgent.placement.${p}`)}
                 </button>
               ))}
@@ -2220,8 +2821,8 @@ export function NewAgentDialog({
             </>
           ) : (
             <>
-              {kindField}
               {dirField}
+              {kindField}
               {modelField}
               <div className="new-agent-more">
                 <div className="new-agent-more-head">
@@ -2229,9 +2830,9 @@ export function NewAgentDialog({
                     <ChevronDown size={14} className="new-agent-more-caret" aria-hidden="true" />
                     <span>{t('newAgent.more')}</span>
                   </button>
-                  {!moreOpen && moreSummary && (
-                    <span className="new-agent-more-summary" title={moreSummary}>
-                      {moreSummary}
+                  {!moreOpen && (
+                    <span className="new-agent-more-summary" title={moreSummary || t('newAgent.morePlaceholder')}>
+                      {moreSummary || t('newAgent.morePlaceholder')}
                     </span>
                   )}
                 </div>
@@ -2266,7 +2867,7 @@ export function NewAgentDialog({
             </div>
             <div className="new-agent-filters">
               <div className="new-agent-chips" role="group" aria-label={t('newAgent.kind')}>
-                {(['all', 'claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const).map((k) => (
+                {(['all', 'claude', 'codex', 'devin', 'opencode', 'agy', 'pi'] as const).map((k) => (
                   <button key={k} type="button" className={'new-agent-chip' + (kindFilter === k ? ' is-on' : '')} onClick={() => setKindFilter(k)}>
                     {k !== 'all' && <AgentGlyph program={k} />}
                     <span>{k === 'all' ? t('newAgent.filterAll') : t(`newAgent.kind.${k}`)}</span>
@@ -2448,22 +3049,15 @@ export function NewAgentDialog({
             <button
               type="submit"
               className="btn btn-primary"
-              aria-busy={busy || undefined}
-              disabled={
-                busy ||
-                (!sess && (!createKind || !selectedNewHost)) ||
-                (!!createKind && !!effectiveNewNameErr) ||
-                !activeDir ||
-                (tab === 'new' && (noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
-                (tab === 'resume' && !picked)
-              }
+              aria-busy={busy || waitingPreflight || undefined}
+              disabled={submitDisabled}
             >
               {t(
                 checkingUncertain
                   ? 'newAgent.checking'
                   : creatingSession
                     ? 'newAgent.creatingSession'
-                    : busy
+                    : busy || waitingPreflight
                       ? 'newAgent.starting'
                       : tab === 'resume' && pickedRunning && !copying
                         ? 'newAgent.openRunning'
@@ -2472,6 +3066,9 @@ export function NewAgentDialog({
                           : tab === 'resume' || activeResume
                             ? 'newAgent.resume'
                             : 'newAgent.start',
+              )}
+              {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+                <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
               )}
             </button>
           )}
@@ -2482,7 +3079,9 @@ export function NewAgentDialog({
         <RemoteDirPickerDialog
           sessionId={hostHelperSess.id}
           initialPath={dir}
-          onSelect={(pickedDir) => setDir(pickedDir)}
+          onSelect={(pickedDir) => {
+            pickDir(pickedDir)
+          }}
           onClose={() => setDirPickerOpen(false)}
           returnFocus={() => browseDirBtn.current}
         />
@@ -2493,7 +3092,9 @@ export function NewAgentDialog({
           hostId={hostHelperSess.host_id}
           initialDir={dir}
           runningAgents={hostRunningAgents}
-          onSelect={(pickedDir) => setDir(pickedDir)}
+          onSelect={(pickedDir) => {
+            pickDir(pickedDir)
+          }}
           onClose={() => setWtPickerOpen(false)}
           returnFocus={() => wtPickerBtn.current}
         />
