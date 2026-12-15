@@ -31,15 +31,13 @@ type agentBodySearchHit struct {
 }
 
 type agentBodySearchCursor struct {
-	MS         int64  `json:"ms"`
-	Kind       string `json:"k"`
-	ID         string `json:"id"`
-	Off        int64  `json:"off,omitempty"`
-	Seq        int64  `json:"seq,omitempty"`
-	ActiveKind string `json:"ak,omitempty"`
-	ActiveID   string `json:"aid,omitempty"`
-	Checked    int    `json:"chk,omitempty"`
-	Oldest     int64  `json:"old,omitempty"`
+	MS      int64  `json:"ms"`
+	Kind    string `json:"k"`
+	ID      string `json:"id"`
+	Off     int64  `json:"off,omitempty"`
+	Skip    bool   `json:"skip,omitempty"`
+	Checked int    `json:"chk,omitempty"`
+	Oldest  int64  `json:"old,omitempty"`
 }
 
 func decodeAgentBodyCursor(s string) (agentBodySearchCursor, bool) {
@@ -55,13 +53,10 @@ func decodeAgentBodyCursor(s string) (agentBodySearchCursor, bool) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return agentBodySearchCursor{}, false
 	}
-	if c.MS < 0 || c.Off < 0 || c.Seq < 0 || c.Checked < 0 || c.Oldest < 0 {
+	if c.MS < 0 || c.Off < 0 || c.Checked < 0 || c.Oldest < 0 {
 		return agentBodySearchCursor{}, false
 	}
 	if c.Kind != "" && !isSearchAgentKind(c.Kind) {
-		return agentBodySearchCursor{}, false
-	}
-	if c.ActiveKind != "" && !isSearchAgentKind(c.ActiveKind) {
 		return agentBodySearchCursor{}, false
 	}
 	return c, true
@@ -504,11 +499,12 @@ def main():
     def cmp_key(ms, k, sid):
         return (-ms, k, sid)
 
-    cur_key = cmp_key(int(cursor.get('ms') or 0), cursor.get('k') or '', cursor.get('id') or '') if cursor else None
+    cur_ms = int(cursor.get('ms') or 0) if cursor else 0
+    cur_k = (cursor.get('k') or '') if cursor else ''
+    cur_id = (cursor.get('id') or '') if cursor else ''
+    cur_key = cmp_key(cur_ms, cur_k, cur_id) if cursor else None
     cur_off = int(cursor.get('off') or 0) if cursor else 0
-    cur_seq = int(cursor.get('seq') or 0) if cursor else 0
-    cur_ak = (cursor.get('ak') or '') if cursor else ''
-    cur_aid = (cursor.get('aid') or '') if cursor else ''
+    cur_skip = bool(cursor.get('skip')) if cursor else False
 
     def time_ok(ms):
         if since_ms > 0 and ms < since_ms:
@@ -588,16 +584,10 @@ def main():
     # 2. Codex threads
     if want_kind('codex'):
         seen_cx = set()
-        checked_any_cx = False
         for home in codex_homes():
             db_path = find_codex_db(home)
-            if not checked_any_cx:
-                if not check_sqlite_db('codex', db_path):
-                    continue
-                checked_any_cx = True
-            else:
-                if sqlite3 is None or not os.path.isfile(db_path):
-                    continue
+            if not check_sqlite_db('codex', db_path):
+                continue
             # Build rollout map lazily if needed
             rollout_by_sid = {}
             sess_root = os.path.join(home, 'sessions')
@@ -838,140 +828,62 @@ def main():
         nonlocal bytes_read
         bytes_read += n
 
-    def encode_cur(ms, k, sid, off, chk, old_ms, ak='', aid='', seq=0):
+    def encode_cur(ms, k, sid, off, skip_flag, chk, old_ms):
         cobj = {'ms': ms, 'k': k, 'id': sid, 'chk': chk, 'old': old_ms}
         if off > 0:
             cobj['off'] = off
-        if seq > 0:
-            cobj['seq'] = seq
-        if ak and aid:
-            cobj['ak'] = ak
-            cobj['aid'] = aid
+        if skip_flag:
+            cobj['skip'] = True
         return base64.urlsafe_b64encode(json.dumps(cobj, separators=(',', ':')).encode('utf-8')).decode('ascii').rstrip('=')
 
-    def file_has_bytes(fpath, needle):
-        try:
-            with open(fpath, 'rb') as rf:
-                overlap = b''
-                nlen = len(needle)
-                while True:
-                    chunk = rf.read(262144)
-                    if not chunk:
-                        return False
-                    add_read(len(chunk))
-                    if needle in (overlap + chunk):
-                        return True
-                    overlap = chunk[-(nlen - 1):] if nlen > 1 else b''
-        except OSError:
-            return False
-
-    def codex_rolled_offs_for(fpath):
-        if not file_has_bytes(fpath, b'"thread_rolled_back"'):
-            return set()
-        raw_lines = []
-        try:
-            with open(fpath, 'rb') as rf:
-                off = 0
-                while True:
-                    ln = rf.readline()
-                    if not ln:
-                        break
-                    add_read(len(ln))
-                    if ln and ln[0] == 123:
-                        try:
-                            raw_lines.append((off, json.loads(ln.decode('utf-8', 'ignore'))))
-                        except Exception:
-                            pass
-                    off += len(ln)
-        except OSError:
-            return set()
-        _, rolled = codex_apply_rollbacks(raw_lines)
-        return rolled
-
-    def claude_dead_uuids_for(fpath):
-        # Fast pre-check: rewind/retraction only happens when parentUuid or retractedMessageUuids exists.
-        try:
-            sz = os.path.getsize(fpath)
-            if sz > 16 * 1024 * 1024:
-                return set()
-            objs = []
-            with open(fpath, 'rb') as rf:
-                while True:
-                    ln = rf.readline()
-                    if not ln:
-                        break
-                    add_read(len(ln))
-                    if ln and ln[0] == 123:
-                        try:
-                            objs.append(json.loads(ln.decode('utf-8', 'ignore')))
-                        except Exception:
-                            pass
-            return claude_dead_uuids(objs)
-        except OSError:
-            return set()
-
-    # Build ordered scan worklist:
-    # If cursor pins an active session (ak, aid) — e.g. mid-file or mid-SQLite or
-    # paused at off=0 — locate it directly by (kind, id) regardless of mtime changes (#11).
+    # Build ordered scan worklist from the single cursor (ms, k, id, off, skip):
+    # - When off > 0 or skip is set, resume (cur_k, cur_id) first (even if its mtime bumped)
+    #   using cur_ms as its watermark, then continue strictly after cur_key.
+    # - Otherwise scan strictly after cur_key.
     worklist = []
-    pinned_pair = None
-    if cur_ak and cur_aid:
+    resuming_pair = None
+    if cur_key is not None and (cur_off > 0 or cur_skip):
         for ms, kind, sid, meta in cands:
-            if kind == cur_ak and sid == cur_aid:
-                worklist.append((ms, kind, sid, meta, cur_off, cur_seq, True))
-                pinned_pair = (kind, sid)
+            if kind == cur_k and sid == cur_id:
+                worklist.append((ms, cur_ms, kind, sid, meta, cur_off, cur_skip, True))
+                resuming_pair = (kind, sid)
                 break
     for ms, kind, sid, meta in cands:
-        if pinned_pair is not None and (kind, sid) == pinned_pair:
+        if resuming_pair is not None and (kind, sid) == resuming_pair:
             continue
-        k_tuple = cmp_key(ms, kind, sid)
-        if cur_key is not None:
-            if k_tuple < cur_key:
-                continue
-            if k_tuple == cur_key:
-                # Legacy cursor without ak/aid: resume if cur_off > 0, else already done.
-                if not cur_ak and cur_off > 0:
-                    worklist.append((ms, kind, sid, meta, cur_off, 0, True))
-                continue
-        worklist.append((ms, kind, sid, meta, 0, 0, False))
+        if cur_key is not None and cmp_key(ms, kind, sid) <= cur_key:
+            continue
+        worklist.append((ms, ms, kind, sid, meta, 0, False, False))
 
     dv_con = None
     oc_con = None
     oc_has_p2 = False
-    last_done = (int(cursor.get('ms') or 0), cursor.get('k') or '', cursor.get('id') or '') if cursor else None
+    last_done = (cur_ms, cur_k, cur_id) if cursor else None
+    CHUNK = 262144
+    MAX_LINE = min(4 << 20, max(CHUNK, max_bytes // 2))
     try:
-        for ms, kind, sid, meta, start_off, start_seq, is_resumed in worklist:
-            # Soft deadline & byte budget apply even when 0 sessions matched (e.g. 1,500 auto files) (#15).
+        for ms, wm_ms, kind, sid, meta, start_off, start_skip, is_resumed in worklist:
             if probed_count > 0:
                 if len(hits) >= max_hits or bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
                     more = True
-                    # Pin the unstarted current item at off=0 so it is guaranteed not skipped (#6).
-                    wm = last_done if (last_done is not None and last_done[1]) else (ms, kind, sid)
-                    next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak=kind, aid=sid, seq=0)
+                    next_cur = encode_cur(last_done[0], last_done[1], last_done[2], 0, False, prev_checked + batch_checked, oldest)
                     break
 
             probed_count += 1
 
-            # Resolve Claude metadata lazily using unified parse_claude_summary() with budget callback (#13/#14/#15).
+            # Resolve Claude metadata lazily with budget callback.
             if kind == 'claude':
                 hm = parse_claude_summary(meta['path'], read_cb=add_read)
                 if hm is None:
-                    if not is_resumed:
-                        last_done = (ms, kind, sid)
+                    last_done = (wm_ms, kind, sid)
                     continue
                 cwd, title, first, last, is_auto, long_first = hm
-                if not cwd or (not title and not first and not long_first):
-                    if not is_resumed:
-                        last_done = (ms, kind, sid)
-                    continue
-                if is_auto != want_auto:
-                    if not is_resumed:
-                        last_done = (ms, kind, sid)
+                if not cwd or is_auto != want_auto:
+                    last_done = (wm_ms, kind, sid)
                     continue
                 repo, wt = resolve_repo(cwd)
                 if not dir_proj_ok(cwd, repo):
-                    if not is_resumed:
-                        last_done = (ms, kind, sid)
+                    last_done = (wm_ms, kind, sid)
                     continue
                 meta['dir'] = cwd
                 meta['repo'] = repo
@@ -991,39 +903,53 @@ def main():
                 fpath = meta['path']
                 paused = False
                 paused_off = start_off
+                paused_skip = start_skip
                 found_hit = None
-                rolled_offs = None
-                dead_uids = None
                 try:
                     cur_sz = os.path.getsize(fpath)
-                    # If file was truncated or replaced since previous batch, restart from 0 (#11).
                     if start_off > cur_sz:
                         start_off = 0
+                        start_skip = False
                     with open(fpath, 'rb') as f:
                         if start_off > 0:
                             f.seek(start_off)
                         carry = b''
                         body_off = start_off
-                        CHUNK = 262144
-                        MAX_LINE = 4 << 20
-                        lines_in_file = 0
+                        in_skip = start_skip
                         while True:
-                            rem_bytes = max_bytes - bytes_read
-                            # Guarantee at least one complete line of progress on the first item of a batch (#6).
-                            must_progress = (probed_count == 1 and lines_in_file == 0 and body_off == start_off)
-                            if not must_progress:
-                                if rem_bytes <= 0 and bytes_read > 0:
+                            made_progress = (probed_count > 1) or (body_off > start_off)
+                            over_budget = (bytes_read >= max_bytes) or ((time.monotonic() - t0) >= soft_sec)
+                            if over_budget:
+                                if made_progress:
                                     paused = True
                                     paused_off = body_off
+                                    paused_skip = in_skip
                                     break
-                                if (time.monotonic() - t0) >= soft_sec and bytes_read > 0:
+                                if carry:
+                                    # First line of the batch exhausted budget without newline: skip & advance.
+                                    skipped_long = True
+                                    body_off += len(carry)
+                                    carry = b''
                                     paused = True
                                     paused_off = body_off
+                                    paused_skip = True
                                     break
-                            read_sz = CHUNK if must_progress else min(CHUNK, max(65536, rem_bytes))
+                            rem = max_bytes - bytes_read
+                            read_sz = min(CHUNK, max(65536, rem)) if rem > 0 else CHUNK
                             raw = f.read(read_sz)
-                            eof = (len(raw) == 0)
                             add_read(len(raw))
+                            if in_skip:
+                                if not raw:
+                                    break
+                                snl = raw.find(b'\n')
+                                if snl >= 0:
+                                    in_skip = False
+                                    body_off += snl + 1
+                                    f.seek(body_off)
+                                else:
+                                    body_off += len(raw)
+                                continue
+                            eof = (len(raw) == 0)
                             buf = carry + raw
                             if not eof:
                                 nl = buf.rfind(b'\n')
@@ -1032,25 +958,10 @@ def main():
                                     carry = buf[nl + 1:]
                                 else:
                                     if len(buf) > MAX_LINE:
-                                        # Oversized single line: mark skipped_long and advance past its newline (#13).
                                         skipped_long = True
                                         body_off += len(buf)
                                         carry = b''
-                                        while True:
-                                            skip_c = f.read(65536)
-                                            if not skip_c:
-                                                eof = True
-                                                break
-                                            add_read(len(skip_c))
-                                            snl = skip_c.find(b'\n')
-                                            if snl >= 0:
-                                                body_off += snl + 1
-                                                carry = skip_c[snl + 1:]
-                                                break
-                                            body_off += len(skip_c)
-                                        lines_in_file += 1
-                                        if eof:
-                                            break
+                                        in_skip = True
                                     else:
                                         carry = buf
                                     continue
@@ -1058,7 +969,6 @@ def main():
                                 body = buf
                                 carry = b''
                             if body:
-                                lines_in_file += 1
                                 if all(rx.search(body) for rx in byte_rxs):
                                     pos = 0
                                     blen = len(body)
@@ -1084,29 +994,14 @@ def main():
                                         if not ext:
                                             continue
                                         role, text = ext
-                                        if not match_tokens_text(text, tokens):
-                                            continue
-                                        # Exclude rolled-back Codex turns & rewound/retracted Claude rows (#16).
-                                        if kind == 'codex':
-                                            if rolled_offs is None:
-                                                rolled_offs = codex_rolled_offs_for(fpath)
-                                            if line_off in rolled_offs:
-                                                continue
-                                        elif kind == 'claude':
-                                            uid = obj.get('uuid') if isinstance(obj, dict) else None
-                                            if isinstance(uid, str) and uid:
-                                                if dead_uids is None:
-                                                    dead_uids = claude_dead_uuids_for(fpath)
-                                                if uid in dead_uids:
-                                                    continue
-                                        found_hit = (role, make_snippet(text, tokens, 200), 'off:' + str(line_off))
-                                        break
+                                        if match_tokens_text(text, tokens):
+                                            found_hit = (role, make_snippet(text, tokens, 200), 'off:' + str(line_off))
+                                            break
                                 body_off += len(body)
                             if found_hit is not None or eof:
                                 break
                 except OSError:
-                    if not is_resumed:
-                        last_done = (ms, kind, sid)
+                    last_done = (wm_ms, kind, sid)
                     continue
 
                 if found_hit is not None:
@@ -1117,8 +1012,10 @@ def main():
                     })
                 elif paused:
                     more = True
-                    wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
-                    next_cur = encode_cur(wm[0], wm[1], wm[2], paused_off, prev_checked + batch_checked, oldest, ak=kind, aid=sid, seq=0)
+                    if paused_off == 0 and not paused_skip and last_done is not None:
+                        next_cur = encode_cur(last_done[0], last_done[1], last_done[2], 0, False, prev_checked + batch_checked, oldest)
+                    else:
+                        next_cur = encode_cur(wm_ms, kind, sid, paused_off, paused_skip, prev_checked + batch_checked, oldest)
                     break
 
             elif kind == 'devin':
@@ -1127,16 +1024,15 @@ def main():
                     active_con[0] = dv_con
                 try:
                     chain = devin_chain_nodes(dv_con, sid)
-                    if start_seq > len(chain):
-                        start_seq = 0
+                    if start_off > len(chain):
+                        start_off = 0
                     found_hit = None
                     paused = False
-                    paused_seq = start_seq
+                    paused_seq = start_off
                     msgs_done = 0
-                    i = start_seq
+                    i = start_off
                     while i < len(chain):
-                        must_progress = (probed_count == 1 and msgs_done == 0)
-                        if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                        if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
                             paused = True
                             paused_seq = i
                             break
@@ -1176,8 +1072,10 @@ def main():
                         })
                     elif paused:
                         more = True
-                        wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
-                        next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak='devin', aid=sid, seq=paused_seq)
+                        if paused_seq == 0 and last_done is not None:
+                            next_cur = encode_cur(last_done[0], last_done[1], last_done[2], 0, False, prev_checked + batch_checked, oldest)
+                        else:
+                            next_cur = encode_cur(wm_ms, 'devin', sid, paused_seq, False, prev_checked + batch_checked, oldest)
                         break
                 except sqlite3.Error:
                     add_warning('devin', 'db_error')
@@ -1190,22 +1088,18 @@ def main():
                 try:
                     found_hit = None
                     paused = False
-                    paused_seq = start_seq
+                    paused_seq = start_off
                     msgs_done = 0
                     is_v2 = bool(meta.get('v2'))
-                    rev_info = opencode_revert_info(oc_con, sid, is_v2)
                     if is_v2:
-                        sql = "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC LIMIT -1 OFFSET ?"
-                        for offset_j, (mid, mtype, mdata, mseq) in enumerate(oc_con.execute(sql, (sid, start_seq))):
-                            cur_idx = start_seq + offset_j
-                            must_progress = (probed_count == 1 and msgs_done == 0)
-                            if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                        sql = "SELECT id, type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC LIMIT -1 OFFSET ?"
+                        for offset_j, (mid, mtype, mdata) in enumerate(oc_con.execute(sql, (sid, start_off))):
+                            cur_idx = start_off + offset_j
+                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
                                 paused = True
                                 paused_seq = cur_idx
                                 break
                             msgs_done += 1
-                            if opencode_is_reverted(mid, mseq, rev_info):
-                                continue
                             if not isinstance(mdata, str):
                                 continue
                             add_read(len(mdata.encode('utf-8', 'ignore')))
@@ -1238,16 +1132,13 @@ def main():
                                 break
                     else:
                         sql = 'SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT -1 OFFSET ?'
-                        for offset_j, (mid, mdata) in enumerate(oc_con.execute(sql, (sid, start_seq))):
-                            cur_idx = start_seq + offset_j
-                            must_progress = (probed_count == 1 and msgs_done == 0)
-                            if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                        for offset_j, (mid, mdata) in enumerate(oc_con.execute(sql, (sid, start_off))):
+                            cur_idx = start_off + offset_j
+                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
                                 paused = True
                                 paused_seq = cur_idx
                                 break
                             msgs_done += 1
-                            if opencode_is_reverted(mid, 0, rev_info):
-                                continue
                             try:
                                 mo = json.loads(mdata) if isinstance(mdata, str) else {}
                             except Exception:
@@ -1278,13 +1169,14 @@ def main():
                         })
                     elif paused:
                         more = True
-                        wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
-                        next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak='opencode', aid=sid, seq=paused_seq)
+                        if paused_seq == 0 and last_done is not None:
+                            next_cur = encode_cur(last_done[0], last_done[1], last_done[2], 0, False, prev_checked + batch_checked, oldest)
+                        else:
+                            next_cur = encode_cur(wm_ms, 'opencode', sid, paused_seq, False, prev_checked + batch_checked, oldest)
                         break
                 except sqlite3.Error:
                     add_warning('opencode', 'db_error')
-            if not is_resumed:
-                last_done = (ms, kind, sid)
+            last_done = (wm_ms, kind, sid)
     finally:
         active_con[0] = None
         for c_obj in (dv_con, oc_con):

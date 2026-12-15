@@ -1228,9 +1228,11 @@ export function NewAgentDialog({
     }
   }, [])
 
-  // Unified generation counter for all History requests (list, pagination, auto, body, preview)
-  // plus a sub-generation counter for switching previews within the same list epoch.
+  // Unified epoch counter for switching host/session/filters/tab, plus independent
+  // request sequence counters so retrying the list never discards an in-flight body search.
   const historyGenRef = useRef(0)
+  const listReqSeqRef = useRef(0)
+  const bodyReqSeqRef = useRef(0)
   const previewGenRef = useRef(0)
   const listAbortRef = useRef<AbortController | null>(null)
   const moreAbortRef = useRef<AbortController | null>(null)
@@ -1353,6 +1355,8 @@ export function NewAgentDialog({
   // and clears transient busy flags so stale responses can never land or wedge pagination.
   const invalidateHistoryEpoch = (notifyHost = true) => {
     historyGenRef.current++
+    listReqSeqRef.current++
+    bodyReqSeqRef.current++
     previewGenRef.current++
     listAbortRef.current?.abort()
     listAbortRef.current = null
@@ -1405,17 +1409,22 @@ export function NewAgentDialog({
 
   // Load paginated historical sessions whenever the History tab is open or filters change.
   // Never clears previous `pool` while loading so typing never flashes "no match".
+  // Uses its own listReqSeqRef so retrying a failed list never cancels or discards an in-flight body search.
   useEffect(() => {
     if (tab !== 'resume' || !sessId) return
-    const gen = ++historyGenRef.current
+    const gen = historyGenRef.current
+    const listSeq = ++listReqSeqRef.current
     const reqSid = sessId
     const reqSig = historyFilterSig
+    moreAbortRef.current?.abort()
+    moreAbortRef.current = null
+    setLoadingMore(false)
     // Busy from here, not from the delayed request: "load earlier" pressed in between
     // would fetch a page that the new list then overwrites.
     setPoolBusy(true)
     let started = false
     const runFetch = async () => {
-      if (started || gen !== historyGenRef.current) return
+      if (started || gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
       started = true
       listAbortRef.current?.abort()
       const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
@@ -1430,13 +1439,13 @@ export function NewAgentDialog({
           undefined,
           ctl ? { signal: ctl.signal } : {},
         )
-        if (gen !== historyGenRef.current) return
+        if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
         setPool(r.sessions ?? [])
         setPoolSyncedSid(reqSid)
         setPoolSyncedSig(reqSig)
         setListNext(r.next ?? '')
         setListMore(!!r.more)
-        setListChecked(r.checked ?? (r.sessions?.length ?? 0))
+        setListChecked(r.checked ?? 0)
         setListOldest(r.oldest ?? 0)
         setAutoCount(r.auto_count ?? 0)
         if (Array.isArray(r.projects) && r.projects.length > 0) {
@@ -1452,7 +1461,7 @@ export function NewAgentDialog({
         }
         setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
       } catch (e) {
-        if (gen !== historyGenRef.current) return
+        if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
         if (e instanceof ApiError && e.code === 'aborted') return
         if (e instanceof ApiError && e.code === 'no_python3') {
           setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
@@ -1464,7 +1473,7 @@ export function NewAgentDialog({
           setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
         }
       } finally {
-        if (gen === historyGenRef.current) {
+        if (gen === historyGenRef.current && listSeq === listReqSeqRef.current) {
           listAbortRef.current = null
           setPoolBusy(false)
         }
@@ -1489,6 +1498,7 @@ export function NewAgentDialog({
   const loadMoreList = async () => {
     if (tab !== 'resume' || !sessId || !listMore || !listNext || loadingMore || poolBusy) return
     const gen = historyGenRef.current
+    const listSeq = listReqSeqRef.current
     const reqSid = sessId
     moreAbortRef.current?.abort()
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
@@ -1502,7 +1512,7 @@ export function NewAgentDialog({
         undefined,
         ctl ? { signal: ctl.signal } : {},
       )
-      if (gen !== historyGenRef.current) return
+      if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
       setPool((prev) => {
         const base = prev ?? []
         const seen = new Set(base.map(historyRowKey))
@@ -1514,14 +1524,13 @@ export function NewAgentDialog({
       if (typeof r.checked === 'number') setListChecked(r.checked)
       if (typeof r.oldest === 'number' && r.oldest > 0) setListOldest(r.oldest)
       if (typeof r.auto_count === 'number') setAutoCount(r.auto_count)
-      // Retain warnings while a source is still failing; clear once recovered (#17).
       setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
     } catch (e) {
-      if (gen === historyGenRef.current && !(e instanceof ApiError && e.code === 'aborted')) {
+      if (gen === historyGenRef.current && listSeq === listReqSeqRef.current && !(e instanceof ApiError && e.code === 'aborted')) {
         setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
       }
     } finally {
-      if (gen === historyGenRef.current) {
+      if (gen === historyGenRef.current && listSeq === listReqSeqRef.current) {
         moreAbortRef.current = null
         setLoadingMore(false)
       }
@@ -1569,6 +1578,7 @@ export function NewAgentDialog({
     if (tab !== 'resume' || !sessId || !q) return
     if (append && (!bodyMore || !bodyNext || bodyBusy)) return
     const gen = historyGenRef.current
+    const bodySeq = ++bodyReqSeqRef.current
     const reqSid = sessId
     const reqSig = historyFilterSig
     if (!append) {
@@ -1595,7 +1605,7 @@ export function NewAgentDialog({
         undefined,
         ctl ? { signal: ctl.signal } : {},
       )
-      if (gen !== historyGenRef.current || bodyAbortRef.current !== ctl) return
+      if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
       setBodyHits((prev) => {
         const base = append ? prev : []
         const seen = new Set(base.map(historyRowKey))
@@ -1611,7 +1621,7 @@ export function NewAgentDialog({
       setBodyStatus('done')
       if (Array.isArray(r.warnings) && r.warnings.length > 0) setPoolWarnings(r.warnings)
     } catch (e) {
-      if (gen !== historyGenRef.current || bodyAbortRef.current !== ctl) return
+      if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
       if (e instanceof ApiError && e.code === 'aborted') return
       setBodyStatus('error')
       if (e instanceof ApiError && e.code === 'busy') {
@@ -1620,7 +1630,7 @@ export function NewAgentDialog({
         setBodyError(t('newAgent.history.bodySearchFailed', { why: errorText(e) }))
       }
     } finally {
-      if (gen === historyGenRef.current && bodyAbortRef.current === ctl) {
+      if (gen === historyGenRef.current && bodySeq === bodyReqSeqRef.current && bodyAbortRef.current === ctl) {
         bodyAbortRef.current = null
         bodyActiveSessRef.current = ''
         setBodyBusy(false)
@@ -3662,18 +3672,18 @@ export function NewAgentDialog({
       ? selectedNewHost.name
       : t('newAgent.selectSession')
 
-  const activeSearchChecked = bodySearchSig === historyFilterSig && bodyChecked > 0 ? Math.max(listChecked, bodyChecked) : listChecked
+  const activeSearchChecked = bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyChecked > 0 ? Math.max(listChecked, bodyChecked) : listChecked
   const activeSearchOldest = (() => {
-    const cands = [listOldest, bodySearchSig === historyFilterSig ? bodyOldest : 0].filter((x) => x > 0)
+    const cands = [listOldest, bodySearchSig === historyFilterSig && bodyStatus === 'done' ? bodyOldest : 0].filter((x) => x > 0)
     return cands.length > 0 ? Math.min(...cands) : 0
   })()
-  const activeSearchMore = listMore || (bodySearchSig === historyFilterSig && bodyMore)
+  const activeSearchMore = listMore || (bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyMore)
 
   const handleContinueSearch = () => {
     if (listMore && listNext && !loadingMore && !poolBusy) {
       void loadMoreList()
     }
-    if (bodySearchSig === historyFilterSig && bodyMore && bodyNext && !bodyBusy) {
+    if (bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyMore && bodyNext && !bodyBusy) {
       void runBodySearch(true)
     }
   }
@@ -3832,9 +3842,11 @@ export function NewAgentDialog({
                   {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
                 </div>
               ))}
-              {!pv.first && tailMsgs.length === 0 && hitCtx.length === 0 && (
+              {pv.tail_only_tools && tailMsgs.length === 0 ? (
+                <p className="hint">{t('newAgent.history.tailOnlyTools')}</p>
+              ) : !pv.first && tailMsgs.length === 0 && hitCtx.length === 0 ? (
                 <p className="hint">{t('newAgent.history.emptyPreview')}</p>
-              )}
+              ) : null}
             </>
           ) : null}
         </div>
@@ -4392,21 +4404,35 @@ export function NewAgentDialog({
               >
                 {poolWarnings.length > 0 && (
                   <div className="new-agent-warn-box hist-warn" role="status">
-                    {poolWarnings.map((w) => (
-                      <p key={`${w.kind}:${w.code}`}>
-                        {t(w.code === 'sqlite3_missing' ? 'newAgent.searchWarnSqlite3' : 'newAgent.searchWarnDb', {
-                          agent: t(`newAgent.kind.${w.kind}` as 'newAgent.kind.codex'),
-                        })}
-                      </p>
-                    ))}
+                    <div className="hist-warn-body">
+                      {poolWarnings.map((w) => (
+                        <p key={`${w.kind}:${w.code}`}>
+                          {t(w.code === 'sqlite3_missing' ? 'newAgent.searchWarnSqlite3' : 'newAgent.searchWarnDb', {
+                            agent: t(`newAgent.kind.${w.kind}` as 'newAgent.kind.codex'),
+                          })}
+                        </p>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm hist-warn-reload"
+                      disabled={poolBusy}
+                      onClick={() => {
+                        setListNext('')
+                        setListMore(false)
+                        setPoolRetryTick((x) => x + 1)
+                      }}
+                    >
+                      {t('newAgent.history.reloadWarn')}
+                    </button>
                   </div>
                 )}
-                {poolError && visibleOlds.length > 0 && searchErrorBox}
+                {poolError && (visibleOlds.length > 0 || isSearchMode) && searchErrorBox}
                 {!sessId ? (
                   <p className="hint hist-empty">{t('newAgent.resumeNeedsSession')}</p>
                 ) : poolBusy && pool === null ? (
                   <p className="hint hist-empty">{t('common.loading')}</p>
-                ) : visibleOlds.length === 0 && dedupedBodyHits.length === 0 && poolError ? (
+                ) : !isSearchMode && visibleOlds.length === 0 && dedupedBodyHits.length === 0 && poolError ? (
                   searchErrorBox
                 ) : isSearchMode ? (
                   <>
@@ -4466,22 +4492,30 @@ export function NewAgentDialog({
                     <div className="hist-foot-info" role="status">
                       {poolBusy || loadingMore || bodyBusy ? (
                         <span>{t(bodyBusy ? 'newAgent.history.searchingBody' : 'newAgent.history.loadingMore')}</span>
-                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? null : activeSearchMore ? (
+                      ) : activeSearchMore ? (
                         <>
-                          <span>
-                            {activeSearchOldest > 0
-                              ? t('newAgent.history.checkedMore', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })
-                              : t('newAgent.history.checkedMoreNoDate', { n: activeSearchChecked })}
-                          </span>
+                          {(activeSearchChecked > 0 || activeSearchOldest > 0) && (
+                            <span>
+                              {activeSearchChecked > 0
+                                ? activeSearchOldest > 0
+                                  ? t('newAgent.history.checkedMore', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })
+                                  : t('newAgent.history.checkedMoreNoDate', { n: activeSearchChecked })
+                                : t('newAgent.history.checkedMoreDateOnly', { since: formatHistorySinceDate(activeSearchOldest) })}
+                            </span>
+                          )}
                           <button type="button" className="hist-lnk" onClick={handleContinueSearch}>
                             {t('newAgent.history.continueSearch')}
                           </button>
                         </>
-                      ) : activeSearchChecked > 0 ? (
+                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? null : activeSearchChecked > 0 ? (
                         <span>
                           {activeSearchOldest > 0
                             ? t('newAgent.history.checkedAll', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })
                             : t('newAgent.history.checkedAllNoDate', { n: activeSearchChecked })}
+                        </span>
+                      ) : activeSearchOldest > 0 ? (
+                        <span>
+                          {t('newAgent.history.checkedAllDateOnly', { since: formatHistorySinceDate(activeSearchOldest) })}
                         </span>
                       ) : null}
                     </div>

@@ -38,8 +38,34 @@ const (
 
 // forkSource finds the log of an agent session on the host, by its id: its
 // path and the folder it began in. Not followed: links (find does not).
-func claudeForkHeadLimit() int {
-	return 512 << 10
+func claudeForkHeadLimit() int { return 512 << 10 }
+func claudeForkTailLimit() int { return 64 << 10 }
+
+// readClaudeLogCwd extracts cwd from the same head+tail window used by the history list.
+func readClaudeLogCwd(head, tail []byte) string {
+	if _, cwd := readSessionHead(head); cwd != "" {
+		return cwd
+	}
+	if len(tail) > 0 {
+		if _, cwd := readSessionHead(tail); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+// pickForkSourcePath selects the first valid absolute log path returned by
+// forkFindCommand (which searches homes in the same priority order as the list).
+func pickForkSourcePath(out []byte) string {
+	if bytes.IndexByte(out, '\r') >= 0 {
+		return ""
+	}
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		if strings.HasPrefix(line, "/") {
+			return line
+		}
+	}
+	return ""
 }
 
 func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id string) (src, cwd string, err error) {
@@ -50,19 +76,14 @@ func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id st
 		return "", "", errForkNotFound
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), forkFindCommand(kind, id), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	out := res.Out
 	if err != nil {
 		return "", "", err
 	}
-	// (One a line: a path may have spaces in it — review b2-6.)
-	found := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-	if len(found) != 1 || found[0] == "" || !strings.HasPrefix(found[0], "/") || strings.ContainsAny(string(out), "\r") {
-		return "", "", errForkNotFound // (none, or two alike: not guessed between)
+	src = pickForkSourcePath(res.Out)
+	if src == "" {
+		return "", "", errForkNotFound
 	}
-	src = found[0]
 	err = s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		// (Codex's first line has its instructions in it: tens of KB;
-		// Claude's first user message can also exceed 16 KiB — match parse_claude_summary.)
 		n := claudeForkHeadLimit()
 		if kind == "codex" {
 			n = maxForkLine
@@ -72,7 +93,22 @@ func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id st
 			return err
 		}
 		if kind == "claude" {
-			_, cwd = readSessionHead(head)
+			var tail []byte
+			if _, hc := readSessionHead(head); hc == "" {
+				if fi, serr := c.Stat(src); serr == nil && fi.Size() > int64(len(head)) {
+					tOff := fi.Size() - int64(claudeForkTailLimit())
+					if tOff < int64(len(head)) {
+						tOff = int64(len(head))
+					}
+					if t, terr := c.ReadRange(src, tOff, claudeForkTailLimit()); terr == nil {
+						if nl := bytes.IndexByte(t, '\n'); nl >= 0 && tOff > int64(len(head)) {
+							t = t[nl+1:]
+						}
+						tail = t
+					}
+				}
+			}
+			cwd = readClaudeLogCwd(head, tail)
 			return nil
 		}
 		line, _, _ := bytes.Cut(head, []byte("\n"))

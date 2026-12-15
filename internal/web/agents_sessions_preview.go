@@ -26,21 +26,22 @@ type agentPreviewMessage struct {
 }
 
 type agentPreviewResponse struct {
-	ID           string                `json:"id"`
-	Kind         string                `json:"kind"`
-	Title        string                `json:"title,omitempty"`
-	Dir          string                `json:"dir,omitempty"`
-	Repo         string                `json:"repo,omitempty"`
-	Worktree     string                `json:"worktree,omitempty"`
-	DirExists    bool                  `json:"dir_exists"`
-	Modified     int64                 `json:"modified,omitempty"`
-	Turns        int                   `json:"turns,omitempty"`
-	OmittedTurns int                   `json:"omitted_turns,omitempty"`
-	HasGap       bool                  `json:"has_gap,omitempty"`
-	First        *agentPreviewMessage  `json:"first,omitempty"`
-	Tail         []agentPreviewMessage `json:"tail,omitempty"`
-	HitContext   []agentPreviewMessage `json:"hit_context,omitempty"`
-	Found        bool                  `json:"found"`
+	ID            string                `json:"id"`
+	Kind          string                `json:"kind"`
+	Title         string                `json:"title,omitempty"`
+	Dir           string                `json:"dir,omitempty"`
+	Repo          string                `json:"repo,omitempty"`
+	Worktree      string                `json:"worktree,omitempty"`
+	DirExists     bool                  `json:"dir_exists"`
+	Modified      int64                 `json:"modified,omitempty"`
+	Turns         int                   `json:"turns,omitempty"`
+	OmittedTurns  int                   `json:"omitted_turns,omitempty"`
+	HasGap        bool                  `json:"has_gap,omitempty"`
+	TailOnlyTools bool                  `json:"tail_only_tools,omitempty"`
+	First         *agentPreviewMessage  `json:"first,omitempty"`
+	Tail          []agentPreviewMessage `json:"tail,omitempty"`
+	HitContext    []agentPreviewMessage `json:"hit_context,omitempty"`
+	Found         bool                  `json:"found"`
 }
 
 type agentSessionsPreviewParams struct {
@@ -255,6 +256,7 @@ def parse_jsonl_chunk(raw_bytes, base_off, ext_fn, drop_first_partial=False, kin
         if nl < 0:
             return []
         pos = nl + 1
+    retracted = set()
     while pos < blen:
         end = raw_bytes.find(b'\n', pos)
         if end < 0:
@@ -268,16 +270,19 @@ def parse_jsonl_chunk(raw_bytes, base_off, ext_fn, drop_first_partial=False, kin
             obj = json.loads(line_b.decode('utf-8', 'ignore'))
         except Exception:
             continue
-        raw_objs.append((line_off, obj))
-    if kind_name == 'codex':
-        kept, _ = codex_apply_rollbacks(raw_objs)
-        return kept
-    dead_uids = claude_dead_uuids([o for _, o in raw_objs]) if kind_name == 'claude' else set()
+        if isinstance(obj, dict):
+            raw_objs.append((line_off, obj))
+            if kind_name == 'claude':
+                ru = obj.get('retractedMessageUuids')
+                if isinstance(ru, list):
+                    for u in ru:
+                        if isinstance(u, str) and u:
+                            retracted.add(u)
     msgs = []
     for line_off, obj in raw_objs:
-        if dead_uids:
-            uid = obj.get('uuid') if isinstance(obj, dict) else None
-            if isinstance(uid, str) and uid in dead_uids:
+        if retracted:
+            uid = obj.get('uuid')
+            if isinstance(uid, str) and uid in retracted:
                 continue
         ext = ext_fn(obj)
         if ext:
@@ -306,6 +311,7 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
     turns = 0
     omitted = 0
     has_gap = False
+    tail_only_tools = False
 
     if sz <= FULL_LIMIT:
         with open(fpath, 'rb') as f:
@@ -414,6 +420,7 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
         t_slice, _ = take_last_turns(tail_merged, 3)
         tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
         has_gap = bool(first_msg and tail_msgs)
+        tail_only_tools = bool(not tail_msgs and b'{' in tail_raw)
 
         if hit_raw and hit_off >= 0:
             hit_parsed = parse_jsonl_chunk(hit_raw, hit_base, ext_fn, hit_base > 0, kind)
@@ -445,6 +452,7 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
         'found': True, 'id': sid, 'kind': kind, 'title': title, 'dir': cwd,
         'repo': repo, 'worktree': wt, 'dir_exists': bool(cwd and os.path.isdir(cwd)),
         'modified': modified, 'turns': turns, 'omitted_turns': omitted, 'has_gap': has_gap,
+        'tail_only_tools': tail_only_tools,
         'first': first_msg, 'tail': tail_msgs, 'hit_context': hit_ctx,
     }
 
@@ -585,16 +593,21 @@ def main():
                     first_nid = nid
                     break
 
-            # Read true tail from END of chain backwards until we have 3 full user turns (or 1.5 MiB).
+            # Read true tail from END of chain backwards with hard message & byte caps
+            # regardless of whether visible text has been seen yet.
+            TAIL_MAX_MSGS = 120
+            TAIL_MAX_BYTES = 1536 << 10
             tail_rev = []
             tail_nids = set()
             tail_users = 0
             tail_bytes = 0
+            tail_scanned = 0
             scanned_all = True
             for nid in reversed(chain):
-                if tail_bytes >= (1536 << 10) and tail_rev:
+                if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
                     scanned_all = False
                     break
+                tail_scanned += 1
                 ext, blen = load_devin_node(nid)
                 tail_bytes += blen
                 if ext:
@@ -603,7 +616,6 @@ def main():
                     if ext[0] == 'user':
                         tail_users += 1
                         if tail_users >= 3 and len(chain) > len(tail_rev):
-                            # Check whether earlier messages exist before breaking
                             if first_nid is not None and first_nid not in tail_nids:
                                 scanned_all = False
                                 break
@@ -652,6 +664,7 @@ def main():
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
                 has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_nid not in tail_nids)))
+            tail_only_tools = bool(tail_scanned > 0 and not tail_msgs)
             if not title and first_msg:
                 title = clean(first_msg['text'], 120)
             repo, wt = resolve_repo(cwd) if cwd else ('', '')
@@ -659,6 +672,7 @@ def main():
                 'found': True, 'id': sid, 'kind': kind, 'title': title, 'dir': cwd,
                 'repo': repo, 'worktree': wt, 'dir_exists': bool(cwd and os.path.isdir(cwd)),
                 'modified': modified, 'turns': turns, 'omitted_turns': omitted, 'has_gap': has_gap,
+                'tail_only_tools': tail_only_tools,
                 'first': first_msg, 'tail': tail_msgs, 'hit_context': hit_ctx,
             }
         except sqlite3.Error:
@@ -752,6 +766,9 @@ def main():
             hit_ctx = []
             turns = 0
             scanned_all = True
+            tail_scanned = 0
+            TAIL_MAX_MSGS = 120
+            TAIL_MAX_BYTES = 1536 << 10
 
             if is_v2 and 'session_message' in tbls:
                 # 1. Exact non-reverted user turn count (cheap SQL query, no data payload read).
@@ -778,18 +795,19 @@ def main():
                         first_mid = str(mid)
                         break
 
-                # 3. True tail in DESC order until 3 full user turns collected (or 1.5 MiB read) (#12).
+                # 3. True tail in DESC order with hard message & byte caps regardless of text found.
                 tail_bytes = 0
                 tail_users = 0
                 for mid, mtype, mdata, mseq in con.execute(
-                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC, time_created DESC",
-                    (sid,),
+                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC, time_created DESC LIMIT ?",
+                    (sid, TAIL_MAX_MSGS + 1),
                 ):
                     if opencode_is_reverted(mid, mseq, rev_info):
                         continue
-                    if tail_bytes >= (1536 << 10) and tail_rev:
+                    if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
                         scanned_all = False
                         break
+                    tail_scanned += 1
                     tx, blen = extract_oc_v2(mid, mtype, mdata)
                     tail_bytes += blen
                     if tx:
@@ -853,12 +871,13 @@ def main():
 
                 tail_bytes = 0
                 tail_users = 0
-                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC', (sid,)):
+                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?', (sid, TAIL_MAX_MSGS + 1)):
                     if opencode_is_reverted(mid, 0, rev_info):
                         continue
-                    if tail_bytes >= (1536 << 10) and tail_rev:
+                    if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
                         scanned_all = False
                         break
+                    tail_scanned += 1
                     role, tx, blen = extract_oc_v1(mid, mdata)
                     tail_bytes += blen
                     if role and tx:
@@ -918,6 +937,7 @@ def main():
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
                 has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_mid not in tail_mids)))
+            tail_only_tools = bool(tail_scanned > 0 and not tail_msgs)
             if not title and first_msg:
                 title = clean(first_msg['text'], 120)
             repo, wt = resolve_repo(cwd) if cwd else ('', '')
@@ -925,6 +945,7 @@ def main():
                 'found': True, 'id': sid, 'kind': kind, 'title': title, 'dir': cwd,
                 'repo': repo, 'worktree': wt, 'dir_exists': bool(cwd and os.path.isdir(cwd)),
                 'modified': modified, 'turns': turns, 'omitted_turns': omitted, 'has_gap': has_gap,
+                'tail_only_tools': tail_only_tools,
                 'first': first_msg, 'tail': tail_msgs, 'hit_context': hit_ctx,
             }
         except sqlite3.Error:

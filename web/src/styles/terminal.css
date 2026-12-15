@@ -5156,7 +5156,21 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   border-right: 1px solid var(--line);
 }
 .hist-main.is-list .hist-list { border-right: 0; }
-.hist-warn { margin: 8px 8px 4px; }
+.hist-warn {
+  margin: 8px 8px 4px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hist-warn-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.hist-warn-reload {
+  flex: none;
+  white-space: nowrap;
+}
 .hist-empty {
   margin: 24px 12px;
   text-align: center;
@@ -5676,7 +5690,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
     min-height: 44px;
     justify-content: center;
   }
-  .hist-maybe-confirm-acts > .btn {
+  .hist-maybe-confirm-acts > .btn,
+  .hist-warn-reload {
     min-height: 44px;
   }
 }

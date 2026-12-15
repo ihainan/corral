@@ -48,20 +48,11 @@ type agentHistoryProject struct {
 	LastModified int64  `json:"last_modified"`
 }
 
-type agentSourceCursor struct {
-	Start bool   `json:"start,omitempty"`
-	MS    int64  `json:"ms,omitempty"`
-	Kind  string `json:"k,omitempty"`
-	ID    string `json:"id,omitempty"`
-}
-
 type agentHistoryCursor struct {
-	MS      int64                         `json:"ms"`
-	Kind    string                        `json:"k"`
-	ID      string                        `json:"id"`
-	Checked int                           `json:"chk,omitempty"`
-	Oldest  int64                         `json:"old,omitempty"`
-	Hold    map[string]*agentSourceCursor `json:"hold,omitempty"`
+	MS     int64  `json:"ms"`
+	Kind   string `json:"k"`
+	ID     string `json:"id"`
+	Oldest int64  `json:"old,omitempty"`
 }
 
 func encodeAgentHistoryCursor(c agentHistoryCursor) string {
@@ -85,43 +76,20 @@ func decodeAgentHistoryCursor(s string) (agentHistoryCursor, bool) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return agentHistoryCursor{}, false
 	}
-	if c.MS < 0 || c.Checked < 0 || c.Oldest < 0 {
+	if c.MS < 0 || c.Oldest < 0 {
 		return agentHistoryCursor{}, false
 	}
 	if c.Kind != "" && !isSearchAgentKind(c.Kind) {
 		return agentHistoryCursor{}, false
 	}
-	for k, sc := range c.Hold {
-		if !isSearchAgentKind(k) || sc == nil || sc.MS < 0 {
-			return agentHistoryCursor{}, false
-		}
-		if sc.Kind != "" && !isSearchAgentKind(sc.Kind) {
-			return agentHistoryCursor{}, false
-		}
-	}
 	return c, true
 }
 
 // afterCursor returns true when (ms, kind, id) comes strictly AFTER cursor c in
-// deterministic descending-time order: (-ms, kind, id), honoring any per-source
-// held cursor (e.g. when a SQLite source was locked on an earlier page).
+// deterministic descending-time order: (-ms, kind, id).
 func afterCursor(ms int64, kind, id string, c *agentHistoryCursor) bool {
 	if c == nil {
 		return true
-	}
-	if c.Hold != nil {
-		if sc, ok := c.Hold[kind]; ok && sc != nil {
-			if sc.Start {
-				return true
-			}
-			if ms != sc.MS {
-				return ms < sc.MS
-			}
-			if kind != sc.Kind {
-				return kind > sc.Kind
-			}
-			return id > sc.ID
-		}
 	}
 	if ms != c.MS {
 		return ms < c.MS
@@ -522,7 +490,6 @@ type rawListEnvelope struct {
 	ClaudeStopID   string                `json:"claude_stop_id"`
 	ClaudeMore     bool                  `json:"claude_more"`
 	SQLiteMore     bool                  `json:"sqlite_more"`
-	Checked        int                   `json:"checked"`
 	Oldest         int64                 `json:"oldest"`
 	SQLiteAuto     int                   `json:"sqlite_auto_count"`
 	AutoCount      int                   `json:"auto_count"`
@@ -659,9 +626,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 	wantProject := strings.TrimRight(params.Project, "/")
 
 	claudeMatchesBase := func(c claudeCachedSummary) bool {
-		if c.Title == "" && c.First == "" && !c.LongFirst {
-			return false
-		}
 		if len(dirSet) > 0 {
 			if _, ok := dirSet[strings.TrimRight(c.Dir, "/")]; !ok {
 				return false
@@ -694,7 +658,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 	}
 
 	claudeAutoCount := 0
-	var claudeEligible []claudeCachedSummary
+	var claudeOldest int64
 	var merged []agentOldSession
 
 	for _, c := range allClaude {
@@ -707,7 +671,9 @@ func (s *Server) mergeAgentSessionsListResponse(
 		if !afterCursor(c.Modified, "claude", c.ID, params.Cursor) {
 			continue
 		}
-		claudeEligible = append(claudeEligible, c)
+		if c.Modified > 0 && (claudeOldest == 0 || c.Modified < claudeOldest) {
+			claudeOldest = c.Modified
+		}
 		if c.Auto != params.Auto {
 			continue
 		}
@@ -730,16 +696,14 @@ func (s *Server) mergeAgentSessionsListResponse(
 	}
 
 	// Merge SQLite rows; if Claude stopped early at a watermark, hold back any
-	// SQLite rows strictly older than Claude's watermark so global order stays exact
-	// (except for sources recovering from a held cursor on an earlier lock).
+	// SQLite rows strictly older than Claude's watermark so global order stays exact.
 	sqliteRows := filterAgentOldSessions(env.SQLiteSessions)
 	sqliteHeldBack := false
 	for _, r := range sqliteRows {
 		if !afterCursor(r.Modified, r.Kind, r.ID, params.Cursor) {
 			continue
 		}
-		isHeldRecovery := params.Cursor != nil && params.Cursor.Hold != nil && params.Cursor.Hold[r.Kind] != nil
-		if env.ClaudeMore && !isHeldRecovery && !atOrBeforeKey(r.Modified, r.Kind, r.ID, env.ClaudeStopMS, "claude", env.ClaudeStopID) {
+		if env.ClaudeMore && !atOrBeforeKey(r.Modified, r.Kind, r.ID, env.ClaudeStopMS, "claude", env.ClaudeStopID) {
 			sqliteHeldBack = true
 			continue
 		}
@@ -779,56 +743,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 		hasMore = true
 	}
 
-	// Determine the page cutoff watermark so Checked only counts records actually
-	// consumed up to this page's cutoff (no double-counting cached rows on page 2+).
-	hasCutoff := false
-	var cutMS int64
-	var cutKind, cutID string
-	if hasMore {
-		if len(merged) == limit {
-			last := merged[len(merged)-1]
-			hasCutoff, cutMS, cutKind, cutID = true, last.Modified, last.Kind, last.ID
-		} else if env.ClaudeMore {
-			hasCutoff, cutMS, cutKind, cutID = true, env.ClaudeStopMS, "claude", env.ClaudeStopID
-		} else if len(merged) > 0 {
-			last := merged[len(merged)-1]
-			hasCutoff, cutMS, cutKind, cutID = true, last.Modified, last.Kind, last.ID
-		}
-	}
-
-	claudeChecked := 0
-	var claudeOldest int64
-	for _, c := range claudeEligible {
-		if hasCutoff && !atOrBeforeKey(c.Modified, "claude", c.ID, cutMS, cutKind, cutID) {
-			continue
-		}
-		claudeChecked++
-		if c.Modified > 0 && (claudeOldest == 0 || c.Modified < claudeOldest) {
-			claudeOldest = c.Modified
-		}
-	}
-	sqliteSkippedAfterCut := 0
-	if hasCutoff {
-		for _, r := range sqliteRows {
-			if !afterCursor(r.Modified, r.Kind, r.ID, params.Cursor) {
-				continue
-			}
-			if !atOrBeforeKey(r.Modified, r.Kind, r.ID, cutMS, cutKind, cutID) {
-				sqliteSkippedAfterCut++
-			}
-		}
-	}
-	sqliteChecked := env.Checked - sqliteSkippedAfterCut
-	if sqliteChecked < 0 {
-		sqliteChecked = 0
-	}
-
-	// Compute checked & oldest cumulatively across pages.
-	batchChecked := claudeChecked + sqliteChecked
-	totalChecked := batchChecked
-	if params.Cursor != nil {
-		totalChecked += params.Cursor.Checked
-	}
 	oldest := env.Oldest
 	if claudeOldest > 0 && (oldest == 0 || claudeOldest < oldest) {
 		oldest = claudeOldest
@@ -846,63 +760,30 @@ func (s *Server) mergeAgentSessionsListResponse(
 		oldest = env.ClaudeStopMS
 	}
 
-	// Build per-source held cursors for any source that failed on this page (e.g.
-	// locked SQLite DB) so subsequent pages recover its missed records once unlocked.
-	var nextHold map[string]*agentSourceCursor
-	if len(warnings) > 0 {
-		nextHold = make(map[string]*agentSourceCursor, len(warnings))
-		for _, w := range warnings {
-			if !isSearchAgentKind(w.Kind) {
-				continue
-			}
-			if params.Cursor != nil && params.Cursor.Hold != nil && params.Cursor.Hold[w.Kind] != nil {
-				cp := *params.Cursor.Hold[w.Kind]
-				nextHold[w.Kind] = &cp
-			} else if params.Cursor == nil {
-				nextHold[w.Kind] = &agentSourceCursor{Start: true}
-			} else {
-				nextHold[w.Kind] = &agentSourceCursor{
-					MS:   params.Cursor.MS,
-					Kind: params.Cursor.Kind,
-					ID:   params.Cursor.ID,
-				}
-			}
-		}
-		if len(nextHold) == 0 {
-			nextHold = nil
-		}
-	}
-
 	var nextCursor string
 	if hasMore {
 		if len(merged) == limit {
 			last := merged[len(merged)-1]
 			nextCursor = encodeAgentHistoryCursor(agentHistoryCursor{
-				MS:      last.Modified,
-				Kind:    last.Kind,
-				ID:      last.ID,
-				Checked: totalChecked,
-				Oldest:  oldest,
-				Hold:    nextHold,
+				MS:     last.Modified,
+				Kind:   last.Kind,
+				ID:     last.ID,
+				Oldest: oldest,
 			})
 		} else if env.ClaudeMore {
 			nextCursor = encodeAgentHistoryCursor(agentHistoryCursor{
-				MS:      env.ClaudeStopMS,
-				Kind:    "claude",
-				ID:      env.ClaudeStopID,
-				Checked: totalChecked,
-				Oldest:  oldest,
-				Hold:    nextHold,
+				MS:     env.ClaudeStopMS,
+				Kind:   "claude",
+				ID:     env.ClaudeStopID,
+				Oldest: oldest,
 			})
 		} else if len(merged) > 0 {
 			last := merged[len(merged)-1]
 			nextCursor = encodeAgentHistoryCursor(agentHistoryCursor{
-				MS:      last.Modified,
-				Kind:    last.Kind,
-				ID:      last.ID,
-				Checked: totalChecked,
-				Oldest:  oldest,
-				Hold:    nextHold,
+				MS:     last.Modified,
+				Kind:   last.Kind,
+				ID:     last.ID,
+				Oldest: oldest,
 			})
 		} else {
 			hasMore = false
@@ -931,7 +812,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 		Sessions:  merged,
 		Next:      nextCursor,
 		More:      hasMore,
-		Checked:   totalChecked,
 		Oldest:    oldest,
 		AutoCount: claudeAutoCount + env.SQLiteAuto,
 		Projects:  projects,
@@ -1021,19 +901,6 @@ def want_kind(k):
 def after_cur(ms, k, sid):
     if not cursor:
         return True
-    hold = cursor.get('hold')
-    if isinstance(hold, dict) and k in hold:
-        hc = hold.get(k)
-        if not isinstance(hc, dict) or hc.get('start'):
-            return True
-        cms = int(hc.get('ms') or 0)
-        ck = hc.get('k') or ''
-        cid = hc.get('id') or ''
-        if ms != cms:
-            return ms < cms
-        if k != ck:
-            return k > ck
-        return sid > cid
     cms = int(cursor.get('ms') or 0)
     ck = cursor.get('k') or ''
     cid = cursor.get('id') or ''
@@ -1119,7 +986,6 @@ claude_sessions = []
 claude_more = False
 claude_stop_ms = 0
 claude_stop_id = ''
-claude_checked = 0
 claude_oldest = 0
 claude_auto_count = 0
 
@@ -1190,7 +1056,7 @@ if want_kind('claude'):
         if parsed is None:
             continue
         cwd, title, first, last, is_auto, long_first = parsed
-        if not cwd or (not title and not first and not long_first):
+        if not cwd:
             continue
         repo, wt = resolve_repo(cwd)
         note_project(repo, mtime_ms)
@@ -1220,7 +1086,6 @@ if want_kind('claude'):
                 claude_auto_count += 1
             if not after_cur(mtime_ms, 'claude', sid):
                 continue
-            claude_checked += 1
             if claude_oldest == 0 or mtime_ms < claude_oldest:
                 claude_oldest = mtime_ms
             if is_auto != want_auto:
@@ -1242,7 +1107,6 @@ if want_kind('claude'):
 
 # SQLite collectors (Codex, Antigravity, Devin, OpenCode)
 sqlite_sessions = []
-sqlite_checked = 0
 sqlite_oldest = 0
 sqlite_auto_count = 0
 sqlite_more = False
@@ -1255,16 +1119,11 @@ def note_oldest(ms):
 # 2. Codex (~/.codex/state_<n>.sqlite)
 if want_kind('codex'):
     seen_cx = set()
-    checked_any_db = False
+    cx_items = []
     for home in codex_homes():
         db_path = find_codex_db(home)
-        if not checked_any_db:
-            if not check_sqlite_db('codex', db_path):
-                continue
-            checked_any_db = True
-        else:
-            if sqlite3 is None or not os.path.isfile(db_path):
-                continue
+        if not check_sqlite_db('codex', db_path):
+            continue
         con = None
         try:
             con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
@@ -1276,9 +1135,7 @@ if want_kind('codex'):
             for cname in ('name', 'title', 'first_user_message', 'preview', 'source', 'thread_source', 'updated_at', 'updated_at_ms', 'recency_at'):
                 sel_cols.append(cname if cname in cols else 'NULL')
             where_arch = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
-            rows = con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch)
-            cx_items = []
-            for r in rows:
+            for r in con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch):
                 sid = r[0]
                 if not sid or sid in seen_cx or not UUID_RE.match(str(sid)):
                     continue
@@ -1300,30 +1157,6 @@ if want_kind('codex'):
                 title = name or title_col or first
                 last = prev_col if (prev_col and prev_col != first) else ''
                 cx_items.append((ms, str(sid), d, repo, wt, title, first, last, is_auto))
-            cx_items.sort(key=lambda x: (-x[0], x[1]))
-            for ms, sid, d, repo, wt, title, first, last, is_auto in cx_items:
-                if is_auto and dir_proj_ok(d, repo) and time_ok(ms) and match_query('codex', d, repo, wt, title, first, last, sid):
-                    sqlite_auto_count += 1
-            cx_added = 0
-            for ms, sid, d, repo, wt, title, first, last, is_auto in cx_items:
-                if not after_cur(ms, 'codex', sid):
-                    continue
-                sqlite_checked += 1
-                note_oldest(ms)
-                if is_auto != want_auto:
-                    continue
-                if not dir_proj_ok(d, repo) or not time_ok(ms):
-                    continue
-                if not match_query('codex', d, repo, wt, title, first, last, sid):
-                    continue
-                if cx_added >= limit + 1:
-                    sqlite_more = True
-                    break
-                cx_added += 1
-                sqlite_sessions.append({
-                    'id': sid, 'kind': 'codex', 'dir': d, 'repo': repo, 'worktree': wt,
-                    'ms': ms, 'title': title, 'first': first, 'last': last, 'auto': is_auto,
-                })
         except sqlite3.Error:
             add_warning('codex', 'db_error')
         finally:
@@ -1332,6 +1165,27 @@ if want_kind('codex'):
                     con.close()
                 except Exception:
                     pass
+    cx_items.sort(key=lambda x: (-x[0], x[1]))
+    cx_added = 0
+    for ms, sid, d, repo, wt, title, first, last, is_auto in cx_items:
+        if is_auto and dir_proj_ok(d, repo) and time_ok(ms) and match_query('codex', d, repo, wt, title, first, last, sid):
+            sqlite_auto_count += 1
+        if not after_cur(ms, 'codex', sid):
+            continue
+        if cx_added < limit + 1:
+            note_oldest(ms)
+        if is_auto != want_auto or not dir_proj_ok(d, repo) or not time_ok(ms):
+            continue
+        if not match_query('codex', d, repo, wt, title, first, last, sid):
+            continue
+        if cx_added >= limit + 1:
+            sqlite_more = True
+            continue
+        cx_added += 1
+        sqlite_sessions.append({
+            'id': sid, 'kind': 'codex', 'dir': d, 'repo': repo, 'worktree': wt,
+            'ms': ms, 'title': title, 'first': first, 'last': last, 'auto': is_auto,
+        })
 
 # 3. Antigravity CLI (~/.gemini/antigravity-cli/conversation_summaries.db)
 if want_kind('agy'):
@@ -1378,7 +1232,6 @@ if want_kind('agy'):
             for ms, sid, d, repo, wt, title, f in agy_items:
                 if not after_cur(ms, 'agy', sid):
                     continue
-                sqlite_checked += 1
                 note_oldest(ms)
                 if want_auto:
                     continue
@@ -1441,7 +1294,6 @@ if want_kind('devin'):
             for ms, sid, d, repo, wt, title, f, l in dv_items:
                 if not after_cur(ms, 'devin', sid):
                     continue
-                sqlite_checked += 1
                 note_oldest(ms)
                 if want_auto:
                     continue
@@ -1547,7 +1399,6 @@ if want_kind('opencode'):
                 for ms, sid, d, repo, wt, t, is_v2 in oc_items:
                     if not after_cur(ms, 'opencode', sid):
                         continue
-                    sqlite_checked += 1
                     note_oldest(ms)
                     if want_auto:
                         continue
@@ -1595,7 +1446,6 @@ if use_cache:
         'claude_stop_id': claude_stop_id,
         'sqlite_sessions': sqlite_sessions,
         'sqlite_more': sqlite_more,
-        'checked': sqlite_checked,
         'oldest': sqlite_oldest,
         'sqlite_auto_count': sqlite_auto_count,
         'projects': projects_out,
@@ -1645,7 +1495,6 @@ else:
         merged = merged[:limit]
         has_more = True
     def build_noncache(cur_merged, cur_more, cur_projs):
-        tot_checked = claude_checked + sqlite_checked + (int(cursor.get('chk') or 0) if cursor else 0)
         oldest = sqlite_oldest
         if claude_oldest > 0 and (oldest == 0 or claude_oldest < oldest):
             oldest = claude_oldest
@@ -1659,9 +1508,9 @@ else:
         if cur_more:
             if len(cur_merged) > 0:
                 last_r = cur_merged[-1]
-                cobj = {'ms': last_r['ms'], 'k': last_r['kind'], 'id': last_r['id'], 'chk': tot_checked, 'old': oldest}
+                cobj = {'ms': last_r['ms'], 'k': last_r['kind'], 'id': last_r['id'], 'old': oldest}
             elif claude_more:
-                cobj = {'ms': claude_stop_ms, 'k': 'claude', 'id': claude_stop_id, 'chk': tot_checked, 'old': oldest}
+                cobj = {'ms': claude_stop_ms, 'k': 'claude', 'id': claude_stop_id, 'old': oldest}
             else:
                 cobj = None
                 cur_more = False
@@ -1671,7 +1520,6 @@ else:
             'sessions': cur_merged,
             'next': next_cur,
             'more': cur_more,
-            'checked': tot_checked,
             'oldest': oldest,
             'auto_count': claude_auto_count + sqlite_auto_count,
             'projects': cur_projs,

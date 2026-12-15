@@ -86,11 +86,14 @@ function createMockServer() {
   let warningsMode = 'none' // 'none' | 'missing_tools'
   let delayNextListMs = 0
   let delayNextBodyMs = 0
+  let failNextList = false
   let failNextBody = false
   let holdAuto = false
   let holdMore = false
+  let holdBody = false
   let holdPreviewId = ''
-  const heldResolvers = { auto: [], more: [], preview: [] }
+  let tailOnlyToolsId = ''
+  const heldResolvers = { auto: [], more: [], body: [], preview: [] }
 
   const requests = []
 
@@ -340,10 +343,13 @@ function createMockServer() {
         if (b.warningsMode !== undefined) warningsMode = b.warningsMode
         if (b.delayNextListMs !== undefined) delayNextListMs = b.delayNextListMs
         if (b.delayNextBodyMs !== undefined) delayNextBodyMs = b.delayNextBodyMs
+        if (b.failNextList !== undefined) failNextList = b.failNextList
         if (b.failNextBody !== undefined) failNextBody = b.failNextBody
         if (b.holdAuto !== undefined) holdAuto = b.holdAuto
         if (b.holdMore !== undefined) holdMore = b.holdMore
+        if (b.holdBody !== undefined) holdBody = b.holdBody
         if (b.holdPreviewId !== undefined) holdPreviewId = b.holdPreviewId
+        if (b.tailOnlyToolsId !== undefined) tailOnlyToolsId = b.tailOnlyToolsId
         if (b.release) {
           const list = heldResolvers[b.release] || []
           heldResolvers[b.release] = []
@@ -413,6 +419,11 @@ function createMockServer() {
 
         requests.push({ kind: 'list', sid, q, kindParam, project, auto, cursor, since, until })
 
+        if (!auto && !cursor && failNextList) {
+          failNextList = false
+          return sendJson(res, { error: 'host_error', message: 'simulated list failure' }, 502)
+        }
+
         const reply = () => {
           if (res.writableEnded) return
           if (auto) {
@@ -456,7 +467,6 @@ function createMockServer() {
           sendJson(res, {
             sessions: pool,
             projects: PROJECTS,
-            checked: cursor === 'page2' ? 128 : 84,
             oldest: nowMs - (cursor === 'page2' ? 14 : 5) * 86400_000,
             more: hasMore,
             next: hasMore ? 'page2' : '',
@@ -501,7 +511,10 @@ function createMockServer() {
             warnings: [],
           })
         }
-        if (delayNextBodyMs > 0) {
+        if (holdBody) {
+          holdBody = false
+          heldResolvers.body.push(replyBody)
+        } else if (delayNextBodyMs > 0) {
           const d = delayNextBodyMs
           delayNextBodyMs = 0
           setTimeout(replyBody, d)
@@ -528,6 +541,23 @@ function createMockServer() {
             return sendJson(res, { id, kind, dir_exists: false, found: false })
           }
           const dirExists = item.dir !== DELETED_DIR
+          if (tailOnlyToolsId && item.id === tailOnlyToolsId) {
+            return sendJson(res, {
+              id: item.id,
+              kind: item.kind,
+              title: item.title,
+              dir: item.dir,
+              repo: item.repo,
+              worktree: item.worktree,
+              dir_exists: dirExists,
+              modified: item.modified,
+              has_gap: true,
+              tail_only_tools: true,
+              first: { role: 'user', text: item.first || item.title },
+              tail: [],
+              found: true,
+            })
+          }
           return sendJson(res, {
             id: item.id,
             kind: item.kind,
@@ -1062,6 +1092,58 @@ try {
   })()`)
   assert.notEqual(lightMarkColors.fg, lightMarkColors.bg, 'highlight fg and bg must differ in light mode')
 
+  // Round 3 New #10: When listMore=true, stopping OR failing body search must STILL
+  // keep the summary list's Continue button available so summary pagination still works!
+  await setState({ clearRequests: true, delayNextBodyMs: 2500 })
+  await setInputValue('.hist-search input', 'PRAGMA_LISTMORE')
+  await waitFor(`document.querySelector('.hist-foot-info')?.textContent?.includes('已查到')`, 'date-only list progress rendered (II.4)')
+  await evalJson(`document.querySelector('.hist-body-cta').click()`)
+  await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'body search started for New #10')
+  await evalJson(`document.querySelector('.hist-day-body .hist-lnk').click()`)
+  await waitFor(`document.querySelector('.hist-status')?.textContent?.includes('已停止')`, 'stopped body search notice shown (#8/New #10)')
+  assert.equal(
+    await evalJson(`Boolean(document.querySelector('.hist-foot-info .hist-lnk'))`),
+    true,
+    'Round 3 New #10 failed: Continue button must remain available for listMore after stopping body search',
+  )
+  // Also verify failed body search keeps list Continue working and actually loads page 2!
+  await setState({ failNextBody: true })
+  await evalJson(`document.querySelector('.hist-body-cta').click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-status.err'))`, 'body search error rendered (New #10)')
+  assert.equal(
+    await evalJson(`Boolean(document.querySelector('.hist-foot-info .hist-lnk'))`),
+    true,
+    'Round 3 New #10 failed: Continue button must remain available for listMore after body search error',
+  )
+  await setState({ clearRequests: true })
+  await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
+  await waitFor(`!document.querySelector('.hist-foot-info .hist-lnk')`, 'summary list page 2 fetched after body search error (New #10)')
+  assert.ok((await getRequests()).some((r) => r.kind === 'list' && r.cursor === 'page2'), 'Continue after body error must request list page2')
+
+  // Round 3 New #11: List fails while body search is in-flight -> clicking list Retry must NOT
+  // discard the in-flight body search or leave bodyBusy stuck!
+  await setState({ clearRequests: true, failNextList: true, holdBody: true })
+  await setInputValue('.hist-search input', 'PRAGMA_RETRY11')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`Boolean(document.querySelector('.new-agent-search-err button'))`, 'list error retry button rendered (New #11)')
+  await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'body search still in-flight (New #11)')
+  // Retry the failed list while body search is still pending!
+  await evalJson(`document.querySelector('.new-agent-search-err button').click()`)
+  await waitFor(`!document.querySelector('.new-agent-search-err')`, 'list retry succeeded (New #11)')
+  // Now release the in-flight body search -> it MUST land and clear bodyBusy!
+  await setState({ release: 'body' })
+  await waitFor(`document.querySelector('.hist-day-body')?.textContent?.includes('2') && document.querySelectorAll('.hist-row').length >= 2`, 'in-flight body hits landed after list retry (New #11)')
+  assert.equal(
+    await evalJson(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止') || false`),
+    false,
+    'Round 3 New #11 failed: bodyBusy remained stuck after list retry',
+  )
+
+  // Restore PRAGMA query for remaining #8 / #1 checks
+  await setInputValue('.hist-search input', 'PRAGMA')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'PRAGMA body hits ready')
+
   // Finding #8: Stop in-flight body search -> shows stopped status + retry button, NEVER "没有匹配" or "已查全部"
   await setState({ clearRequests: true, delayNextBodyMs: 2500 })
   await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
@@ -1171,8 +1253,24 @@ try {
   await waitFor(`Boolean(document.querySelector('.hist-warn'))`, 'missing tools warnings banner rendered')
   const warnText = await evalJson(`document.querySelector('.hist-warn')?.textContent?.trim()`)
   assert.ok(warnText.includes('Codex') && warnText.includes('OpenCode'), `warnings must name skipped agents: ${warnText}`)
+  assert.equal(await evalJson(`Boolean(document.querySelector('.hist-warn-reload'))`), true, 'warnings banner must include Reload button (II.2)')
   await checkGeometry('1440-zh-dark-list', { width: 1440, mobile: false, inPreview: true })
   await shot('1440-zh-dark-list')
+  // Round 3 II.2: clicking Reload on warning banner restarts from page 1 and clears warnings once recovered
+  await setState({ warningsMode: 'none', clearRequests: true })
+  await evalJson(`document.querySelector('.hist-warn-reload').click()`)
+  await waitFor(`!document.querySelector('.hist-warn')`, 'warnings Reload button reloaded from page 1 (II.2)')
+  assert.ok((await getRequests()).some((r) => r.kind === 'list' && !r.cursor), 'Reload button must request page 1 without cursor')
+
+  // Round 3 Section IV: preview with tail_only_tools shows notice while keeping opening message
+  await setState({ tailOnlyToolsId: 'agy-hist-005' })
+  await evalJson(`document.querySelectorAll('.hist-row')[4].click()`)
+  await waitFor(`document.querySelector('.hist-pv-msgs')?.textContent?.includes('工具操作')`, 'tail_only_tools notice rendered in preview (IV)')
+  assert.ok(
+    await evalJson(`document.querySelector('.hist-pv-msgs')?.textContent?.includes('13 GB')`),
+    'opening message must remain visible alongside tail_only_tools notice (IV)',
+  )
+  await setState({ tailOnlyToolsId: '' })
 
   // Open Agent dropdown, verify 5 agents + icons + no pi + dark popover fg != bg
   await evalJson(`document.querySelectorAll('.hist-dd')[0].click()`)

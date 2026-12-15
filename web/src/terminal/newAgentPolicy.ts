@@ -1505,6 +1505,7 @@ export interface HistoryPreviewData {
   turns?: number
   omitted_turns?: number
   has_gap?: boolean
+  tail_only_tools?: boolean
   first?: HistoryPreviewMessage
   tail?: HistoryPreviewMessage[]
   hit_context?: HistoryPreviewMessage[]

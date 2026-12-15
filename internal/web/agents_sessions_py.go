@@ -508,7 +508,7 @@ def make_snippet(text, tokens, max_len=200):
 
 EP_BYTES_RE = re.compile(rb'"entrypoint"\s*:\s*"([^"\\]{1,64})"')
 
-def parse_claude_summary(path, read_cb=None, max_head_line=524288):
+def parse_claude_summary(path, read_cb=None, max_head=524288):
     cwd = ''
     custom_title = ''
     ai_title = ''
@@ -517,145 +517,105 @@ def parse_claude_summary(path, read_cb=None, max_head_line=524288):
     last_prompt = ''
     last_user = ''
     long_first = False
-    entrypoints = set()
+    head_eps = set()
+    all_eps = set()
+    unseen_middle = False
     def _read(f, n):
         data = f.read(n)
         if read_cb is not None and data:
             read_cb(len(data))
         return data
+    def scan_lines(raw_bytes, is_tail):
+        nonlocal cwd, custom_title, ai_title, summary_title, first, last_prompt, last_user
+        for m in EP_BYTES_RE.finditer(raw_bytes):
+            ev = m.group(1).decode('ascii', 'ignore')
+            if ev:
+                all_eps.add(ev)
+                if not is_tail:
+                    head_eps.add(ev)
+        lines = raw_bytes.decode('utf-8', 'ignore').splitlines()
+        if not is_tail:
+            lines = lines[:160]
+        for line in lines:
+            if not line or line[0] != '{':
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ep = obj.get('entrypoint')
+            if isinstance(ep, str) and ep:
+                all_eps.add(ep)
+                if not is_tail:
+                    head_eps.add(ep)
+            if not cwd and not obj.get('isSidechain') and isinstance(obj.get('cwd'), str) and obj['cwd']:
+                cwd = norm_dir(obj['cwd'])
+            typ = obj.get('type')
+            if typ == 'custom-title' and isinstance(obj.get('customTitle'), str):
+                ct = clean(obj['customTitle'], 120)
+                if ct:
+                    custom_title = ct
+            elif typ == 'ai-title' and isinstance(obj.get('aiTitle'), str):
+                at = clean(obj['aiTitle'], 120)
+                if at:
+                    ai_title = at
+            elif typ == 'summary' and isinstance(obj.get('summary'), str):
+                st_t = clean(obj['summary'], 120)
+                if st_t:
+                    summary_title = st_t
+            elif typ == 'last-prompt' and isinstance(obj.get('lastPrompt'), str):
+                lp = clean(claude_user_text(obj['lastPrompt']), 200)
+                if lp:
+                    last_prompt = lp
+            elif typ in ('user', 'attachment', 'system'):
+                ext = extract_claude_line(obj)
+                if ext and ext[0] == 'user':
+                    ut = clean(ext[1], 200)
+                    if ut:
+                        if not is_tail and not first:
+                            first = ut
+                        last_user = ut
     try:
         sz = os.path.getsize(path)
+        tail_win = 65536
         with open(path, 'rb') as f:
             head = _read(f, 32768)
-            # If the first line exceeds 32 KiB, keep reading until newline (up to max_head_line)
-            # so long first messages are parsed instead of silently hiding the conversation.
-            if sz > len(head) and b'\n' not in head:
-                while len(head) < max_head_line:
-                    more = _read(f, 32768)
-                    if not more:
-                        break
-                    head += more
-                    if b'\n' in more:
-                        break
-                if b'\n' not in head:
-                    long_first = True
-                    # Advance past the oversized first line (bounded) to see subsequent lines for cwd/title.
-                    skipped = len(head)
-                    while skipped < 2 * 1024 * 1024:
-                        more = _read(f, 65536)
-                        if not more:
-                            break
-                        skipped += len(more)
-                        nl = more.find(b'\n')
-                        if nl >= 0:
-                            head = more[nl + 1:]
-                            break
-            tail = b''
+            scan_lines(head, False)
+            # If cwd or first was not yet found (e.g. metadata line 1 + >32 KiB line 2),
+            # read sequentially up to max_head (512 KiB) so any long early line is parsed.
+            while (not cwd or not first) and len(head) < max_head and len(head) < sz:
+                more = _read(f, min(65536, max_head - len(head)))
+                if not more:
+                    break
+                head += more
+                # Re-scan complete lines accumulated in head.
+                nl = head.rfind(b'\n')
+                if nl >= 0 or len(head) >= sz or len(head) >= max_head:
+                    scan_lines(head[:nl + 1] if nl >= 0 else head, False)
             head_end = f.tell()
-            tail_win = 65536
+            tail = b''
             if sz > head_end:
                 t_off = max(head_end, sz - tail_win)
+                unseen_middle = (t_off > head_end)
                 f.seek(t_off)
                 tail = _read(f, tail_win)
                 nl = tail.find(b'\n')
                 if nl >= 0 and t_off > head_end:
                     tail = tail[nl + 1:]
-        def scan_lines(raw_bytes, is_tail):
-            nonlocal cwd, custom_title, ai_title, summary_title, first, last_prompt, last_user
-            text = raw_bytes.decode('utf-8', 'ignore')
-            lines = text.splitlines()
-            if not is_tail:
-                lines = lines[:120]
-            for line in lines:
-                if not line or line[0] != '{':
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                ep = obj.get('entrypoint')
-                if isinstance(ep, str) and ep:
-                    entrypoints.add(ep)
-                if not cwd and not obj.get('isSidechain') and isinstance(obj.get('cwd'), str) and obj['cwd']:
-                    cwd = norm_dir(obj['cwd'])
-                typ = obj.get('type')
-                if typ == 'custom-title' and isinstance(obj.get('customTitle'), str):
-                    ct = clean(obj['customTitle'], 120)
-                    if ct:
-                        custom_title = ct
-                elif typ == 'ai-title' and isinstance(obj.get('aiTitle'), str):
-                    at = clean(obj['aiTitle'], 120)
-                    if at:
-                        ai_title = at
-                elif typ == 'summary' and isinstance(obj.get('summary'), str):
-                    st_t = clean(obj['summary'], 120)
-                    if st_t:
-                        summary_title = st_t
-                elif typ == 'last-prompt' and isinstance(obj.get('lastPrompt'), str):
-                    lp = clean(claude_user_text(obj['lastPrompt']), 200)
-                    if lp:
-                        last_prompt = lp
-                elif typ in ('user', 'attachment', 'system'):
-                    ext = extract_claude_line(obj)
-                    if ext and ext[0] == 'user':
-                        ut = clean(ext[1], 200)
-                        if ut:
-                            if not is_tail and not first:
-                                first = ut
-                            last_user = ut
-        scan_lines(head, False)
         if tail:
             scan_lines(tail, True)
-        # Fallback: if cwd or first was still beyond head, read one extra chunk after head_end.
-        if (not cwd or not first) and sz > head_end:
-            with open(path, 'rb') as f:
-                f.seek(head_end)
-                mid = _read(f, 32768)
-            nl = mid.find(b'\n')
-            if nl >= 0 and head_end > 0:
-                mid = mid[nl + 1:]
-            scan_lines(mid, False)
-        # Unified "prefer showing over hiding" auto classification:
-        # If sdk-cli was seen and no human entrypoint appeared in head/tail yet,
-        # inspect up to 512 KiB of the remaining file bytes for any non-sdk-cli entrypoint
-        # (e.g. a human resuming an sdk-cli conversation mid-file).
-        if ('sdk-cli' in entrypoints) and not any(e != 'sdk-cli' for e in entrypoints):
-            # Check raw head+tail bytes first (handles truncated lines with entrypoint).
-            for raw_b in (head, tail):
-                for m in EP_BYTES_RE.finditer(raw_b):
-                    ev = m.group(1).decode('ascii', 'ignore')
-                    if ev and ev != 'sdk-cli':
-                        entrypoints.add(ev)
-            if not any(e != 'sdk-cli' for e in entrypoints) and sz > len(head) + len(tail):
-                scan_start = head_end
-                scan_end = max(head_end, sz - tail_win)
-                if scan_end > scan_start:
-                    mid_budget = 524288
-                    with open(path, 'rb') as f:
-                        if scan_end - scan_start <= mid_budget:
-                            f.seek(scan_start)
-                            probe = _read(f, scan_end - scan_start)
-                        else:
-                            # Sample up to 256 KiB from start of middle and 256 KiB before tail.
-                            f.seek(scan_start)
-                            p1 = _read(f, 262144)
-                            f.seek(max(scan_start + 262144, scan_end - 262144))
-                            p2 = _read(f, 262144)
-                            probe = p1 + b'\n' + p2
-                    for m in EP_BYTES_RE.finditer(probe):
-                        ev = m.group(1).decode('ascii', 'ignore')
-                        if ev and ev != 'sdk-cli':
-                            entrypoints.add(ev)
-                            break
     except OSError:
         return None
     title = custom_title or ai_title or summary_title or first
     last = last_prompt or last_user
-    if not title and not first and long_first:
+    if cwd and not title and not first:
+        long_first = True
         title = '(first message too long)'
-    is_auto = ('sdk-cli' in entrypoints) and not any(e != 'sdk-cli' for e in entrypoints)
+    # Auto only when head explicitly says sdk-cli, neither head nor tail has a
+    # human entrypoint, and there is no unseen middle gap between head and tail.
+    is_auto = (not unseen_middle) and ('sdk-cli' in head_eps) and not any(e != 'sdk-cli' for e in all_eps)
     return (cwd, title, first, last, is_auto, long_first)
 
 def opencode_revert_info(con, sid, is_v2):
@@ -685,114 +645,6 @@ def opencode_is_reverted(mid, seq, rev_info):
     if rev_seq > 0 and isinstance(seq, int) and seq > 0:
         return seq > rev_seq or (mid == rev_id and not rev_part)
     return mid > rev_id or (mid == rev_id and not rev_part)
-
-# Matches internal/convo/codex.go backtrack(): task_started opens a turn; the first
-# entry emitted after task_started (or standalone user message) starts a turn;
-# event_msg/thread_rolled_back with num_turns=N marks the last N turns gone.
-def codex_apply_rollbacks(raw_lines):
-    # raw_lines: list of (off, obj)
-    # Returns set of rolled-back offsets (and filtered list of (off, role, text)).
-    entries = []  # list of [off, role, text, gone]
-    turns = []    # indices into entries where each turn started
-    turn_open = False
-    for off, obj in raw_lines:
-        if not isinstance(obj, dict):
-            continue
-        typ = obj.get('type')
-        p = obj.get('payload')
-        if typ == 'event_msg' and isinstance(p, dict):
-            pt = p.get('type')
-            if pt == 'task_started':
-                turn_open = True
-                continue
-            if pt == 'thread_rolled_back':
-                n = p.get('num_turns')
-                if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-                    if n <= len(turns):
-                        cut = turns[len(turns) - n]
-                        turns = turns[:len(turns) - n]
-                        for k in range(cut, len(entries)):
-                            entries[k][3] = True
-                    else:
-                        turns = []
-                        for k in range(len(entries)):
-                            entries[k][3] = True
-                continue
-        ext = extract_codex_line(obj)
-        if ext is None:
-            continue
-        idx = len(entries)
-        entries.append([off, ext[0], ext[1], False])
-        if turn_open:
-            turn_open = False
-            turns.append(idx)
-        elif ext[0] == 'user' and not turns:
-            turns.append(idx)
-    kept = []
-    rolled_offs = set()
-    for off, role, text, gone in entries:
-        if gone:
-            rolled_offs.add(off)
-        else:
-            kept.append((off, role, text))
-    return kept, rolled_offs
-
-# Matches internal/convo/claude_tree.go: tracks parentUuid/logicalParentUuid tree
-# cuts made by non-isMeta user rewinds plus retractedMessageUuids.
-def claude_dead_uuids(objs):
-    at = {}
-    up = []
-    ids = []
-    dead = set()
-    again = {}
-    for obj in objs:
-        if not isinstance(obj, dict):
-            continue
-        retracted = obj.get('retractedMessageUuids')
-        if isinstance(retracted, list):
-            for ru in retracted:
-                if isinstance(ru, str) and ru:
-                    dead.add(ru)
-        uid = obj.get('uuid')
-        if not isinstance(uid, str) or not uid:
-            continue
-        parent = obj.get('parentUuid')
-        if not isinstance(parent, str) or not parent:
-            lp = obj.get('logicalParentUuid')
-            parent = lp if isinstance(lp, str) else ''
-        cur_ord = at.get(uid)
-        if cur_ord is None:
-            cur_ord = len(ids)
-            at[uid] = cur_ord
-            ids.append(uid)
-            up.append(parent)
-        if parent and parent in dead:
-            dead.add(uid)
-            continue
-        # Non-isMeta user message hanging on an earlier row cuts rows already written below that row.
-        if obj.get('type') == 'user' and not obj.get('isMeta') and not obj.get('isSidechain'):
-            p_ord = -1
-            if parent:
-                p_ord = at.get(parent, -2)
-            elif 'parentUuid' in obj and obj.get('parentUuid') is None:
-                p_ord = -1
-            else:
-                p_ord = -2
-            if p_ord >= -1:
-                key = parent if p_ord >= 0 else ''
-                lo = again.get(key, p_ord)
-                if cur_ord > lo + 1:
-                    branch = set()
-                    if p_ord >= 0:
-                        branch.add(parent)
-                    for i in range(lo + 1, cur_ord):
-                        u_i = ids[i]
-                        p_i = up[i]
-                        if (p_ord < 0 and not p_i) or (p_i and p_i in branch):
-                            branch.add(u_i)
-                            dead.add(u_i)
-                    again[key] = cur_ord
-    return dead
 
 def devin_chain_nodes(con, sid):
     r = con.execute('SELECT main_chain_id FROM sessions WHERE id = ?', (sid,)).fetchone()

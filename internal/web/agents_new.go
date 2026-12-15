@@ -423,11 +423,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			return
 		}
 	}
-	// The folder: the home's when under ~/, a folder that is there.
-	// When forking a Claude session, always resolve and pass the source log's
-	// physical CLAUDE_CONFIG_DIR (including default ~/.claude) so an inherited
-	// CLAUDE_CONFIG_DIR in the target shell/herdr cannot redirect resume.
-	var claudeCfgDir string
+	// Resolve config home from the source log path (CLAUDE_CONFIG_DIR / CODEX_HOME)
+	// so both herdr and tmux launch against the exact home that holds the log.
+	var claudeCfgDir, codexHome string
 	err := s.withSFTP(ctx, sess, newAgentDirStatLimit, func(c *sftplite.Client) error {
 		if strings.HasPrefix(dir, "~") {
 			home, rerr := c.RealPath(".")
@@ -450,6 +448,14 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 			}
 			claudeCfgDir = claudeForkConfigDir(src, realCfg)
+		} else if kind == "codex" && src != "" {
+			if ch := codexHomeFromLog(src); ch != "" {
+				if rp, rerr := c.RealPath(ch); rerr == nil && strings.HasPrefix(rp, "/") {
+					codexHome = path.Clean(rp)
+				} else {
+					codexHome = ch
+				}
+			}
 		}
 		fi, err := c.Stat(dir)
 		if err != nil {
@@ -527,12 +533,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		// (A Codex's or Claude Code's conversation taken up or copied: in the
 		// config home its log is in.)
 		home := ""
-		if kind == "codex" && src != "" {
-			// (<home>/sessions/<year>/<month>/<day>/rollout-…: up from the log, not
-			// at the first "/sessions/", which a home's own path may hold — review b2b-3.)
-			if s := path.Dir(path.Dir(path.Dir(path.Dir(src)))); path.Base(s) == "sessions" {
-				home = path.Dir(s)
-			}
+		if kind == "codex" && codexHome != "" {
+			home = codexHome
 		} else if kind == "claude" && claudeCfgDir != "" {
 			home = claudeCfgDir
 		}
@@ -693,12 +695,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 		}
 	}
-	if claudeCfgDir != "" {
-		if spawnEnv == nil {
-			spawnEnv = map[string]string{}
-		}
-		spawnEnv["CLAUDE_CONFIG_DIR"] = claudeCfgDir
-	}
+	spawnEnv = applyResumeConfigEnv(spawnEnv, claudeCfgDir, codexHome)
 	if how.placement == "split" && !hasParent {
 		keep = false
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
@@ -871,6 +868,31 @@ startedOK:
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// codexHomeFromLog extracts <home> from <home>/sessions/<year>/<month>/<day>/rollout-….
+func codexHomeFromLog(src string) string {
+	if s := path.Dir(path.Dir(path.Dir(path.Dir(src)))); path.Base(s) == "sessions" {
+		return path.Dir(s)
+	}
+	return ""
+}
+
+// applyResumeConfigEnv injects CLAUDE_CONFIG_DIR / CODEX_HOME into herdr spawnEnv.
+func applyResumeConfigEnv(env map[string]string, claudeCfgDir, codexHome string) map[string]string {
+	if claudeCfgDir == "" && codexHome == "" {
+		return env
+	}
+	if env == nil {
+		env = map[string]string{}
+	}
+	if claudeCfgDir != "" {
+		env["CLAUDE_CONFIG_DIR"] = claudeCfgDir
+	}
+	if codexHome != "" {
+		env["CODEX_HOME"] = codexHome
+	}
+	return env
 }
 
 // agentStartCmd: herdr's own `agent start` of the agent, every value quoted.
