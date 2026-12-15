@@ -207,18 +207,14 @@ func unescapeTmuxField(s string) string {
 	return string(buf)
 }
 
-// splitUnescapeTmuxLine decodes one `tmux list-panes -a -F ...` line character
+// splitUnescapeTmuxLineCols decodes one `tmux list-panes -a -F ...` line character
 // by character according to tmux's escaping rules (`\\` -> `\`, `\ooo` -> byte).
 // Unescaped 0x1F bytes (including tmux 3.5a's `\037` escape sequence and raw
 // 0x1F from older tmux versions) act as field boundaries up to the last column
-// (pane_title). Supports the 22-column format (window_zoomed_flag at col 9,
-// automatic-rename at col 10, host_short at col 20), the 20-column format
-// (window_zoomed_flag at col 9, pane_id at col 10), and the 19-column format
-// (pane_id directly at col 9).
-func splitUnescapeTmuxLine(line string) ([]string, bool) {
-	return splitUnescapeTmuxLineCols(line, false)
-}
-
+// (pane_title). When formatV2 is false, supports the 22-column format
+// (window_zoomed_flag at col 9, automatic-rename at col 10, host_short at col 20),
+// the 20-column format, and the 19-column format. When formatV2 is true, parses
+// the explicit 23-column format (adding #{start_time} at col 21).
 func splitUnescapeTmuxLineCols(line string, formatV2 bool) ([]string, bool) {
 	defaultMax := tmuxListPanesCols22
 	if formatV2 {

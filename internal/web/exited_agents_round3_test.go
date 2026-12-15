@@ -635,19 +635,18 @@ func TestRound3_TargetedInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("api_exited_agents_reports_enabled_false_when_off_N15", func(t *testing.T) {
+	t.Run("api_exited_agents_unregistered_404_when_off_N15", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = false })
 		me := h.admin()
-		r := me.do("GET", "/api/exited-agents", nil)
-		if r.Status != 200 {
-			t.Fatalf("GET /api/exited-agents = %d %s", r.Status, r.Body)
-		}
-		j := r.json()
-		if en, ok := j["enabled"].(bool); !ok || en {
-			t.Fatalf("expected enabled=false when CORRAL_EXITED_AGENTS=off, got %v", j)
-		}
-		if ags, ok := j["agents"].([]any); !ok || len(ags) != 0 {
-			t.Fatalf("expected empty agents when off, got %v", j)
+		for _, ep := range []struct{ m, p string }{
+			{"GET", "/api/exited-agents"},
+			{"POST", "/api/exited-agents/seen"},
+			{"POST", "/api/exited-agents/unread"},
+		} {
+			r := me.do(ep.m, ep.p, nil)
+			if r.Status != 404 {
+				t.Fatalf("Flag-OFF %s %s = %d %s, want 404", ep.m, ep.p, r.Status, r.Body)
+			}
 		}
 	})
 

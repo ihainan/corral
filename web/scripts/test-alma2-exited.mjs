@@ -283,12 +283,15 @@ async function runFlagOffBrowserChecks(bin) {
           convoRequests.push({ sid, pane: url.searchParams.get('pane') || '' })
           const label = sid === sessExited ? 'Hello from session exited' : sid === sessInst ? 'Hello from session inst' : 'Hello from default'
           return sendJson(res, {
-            bind: { agent: 'claude', session: `sid-${sid}`, cwd: '/repo', file: '/tmp/log.jsonl', pane: 'w1:p1', title: label },
+            available: true,
+            bind: { agent: 'claude', session: `sid-${sid}`, cwd: '/repo', pid: 4100, start: 100, pane: 'w1:p1', title: label },
             entries: [
-              { seq: 1, role: 'user', ts: '2026-12-15T07:00:00Z', parts: [{ kind: 'text', text: `Prompt in ${sid}` }] },
-              { seq: 2, role: 'assistant', ts: '2026-12-15T07:00:05Z', parts: [{ kind: 'text', text: label }] },
+              { id: 'u-1', seq: 1, role: 'user', ts: '2026-12-15T07:00:00Z', parts: [{ kind: 'text', text: `Prompt in ${sid}` }] },
+              { id: 'a-2', seq: 2, role: 'assistant', ts: '2026-12-15T07:00:05Z', parts: [{ kind: 'text', text: label }] },
             ],
-            next: 2,
+            gen: 1,
+            rev: 1,
+            older: false,
           })
         }
         const seenM = /^\/api\/sessions\/([^/]+)\/herdr\/panes\/([^/]+)\/seen$/.exec(p)
@@ -382,7 +385,7 @@ async function runFlagOffBrowserChecks(bin) {
         if (await evalJson(`Boolean(${expr})`)) return
         await new Promise((r) => setTimeout(r, 80))
       }
-      const diag = await evalJson(`JSON.stringify({ href: location.href, text: (document.body.innerText || '').slice(0, 400) })`)
+      const diag = await evalJson(`JSON.stringify({ href: location.href, text: (document.body?.innerText || '').slice(0, 400) })`)
       throw new Error(`Timed out waiting for ${label}: ${diag}`)
     }
     await send('Page.enable')
@@ -398,21 +401,27 @@ async function runFlagOffBrowserChecks(bin) {
       [1440, 900, 'desktop-1440'],
     ]) {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw <= 500 })
-      // Clear localStorage on origin first
-      await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
-      await new Promise((r) => setTimeout(r, 200))
+      // Cold-start on origin, clear storage, reset mock state, then open session 'exited'.
+      await send('Page.navigate', { url: 'about:blank' })
+      await new Promise((r) => setTimeout(r, 80))
+      paneExitedStatus = 'done'
+      await send('Page.navigate', { url: `${baseUrl}/` })
+      await waitFor(`document.readyState === 'complete'`, `${label} origin load`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
       convoRequests.length = 0
       seenPayloads.length = 0
       paneExitedStatus = 'done'
 
       await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
-      await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, `${label} exited session conversation`)
+      await waitFor(`(document.body?.innerText || '').includes('Hello from session exited')`, `${label} exited session conversation`)
       // Touch page so someoneHere() is true and auto-/seen fires
       await evalJson(`window.dispatchEvent(new Event('pointerdown'))`)
-      await new Promise((r) => setTimeout(r, 350))
+      const seenDeadline = Date.now() + 4000
+      while (seenPayloads.length === 0 && Date.now() < seenDeadline) {
+        await new Promise((r) => setTimeout(r, 80))
+      }
 
-      const stExited = await evalJson(`({ href: location.href, text: document.body.innerText || '' })`)
+      const stExited = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
       assert.ok(!stExited.href.includes('inst='), `[${label}] F1: session named 'exited' must NOT append inst= to URL (got ${stExited.href})`)
       assert.ok(!stExited.text.includes('This agent has ended'), `[${label}] F1: live session named 'exited' must NOT show ended banner`)
       assert.ok(convoRequests.some((r) => r.sid === sessExited), `[${label}] F1: must fetch conversation for session 'exited'`)
@@ -423,20 +432,22 @@ async function runFlagOffBrowserChecks(bin) {
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
       convoRequests.length = 0
       await send('Page.navigate', { url: resultingUrl })
-      await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, `${label} reload exited session URL`)
+      await waitFor(`(document.body?.innerText || '').includes('Hello from session exited')`, `${label} reload exited session URL`)
       assert.ok(!convoRequests.some((r) => r.sid === sessFirst), `[${label}] F1 reload: must stay on session 'exited'`)
 
       // Verify /seen body under Flag-OFF has ONLY {round, session} (no instance_id).
-      if (seenPayloads.length > 0) {
-        const body = seenPayloads[0].body
-        assert.deepEqual(Object.keys(body).sort(), ['round', 'session'], `[${label}] F7: Flag-OFF /seen body must match main keys, got ${JSON.stringify(body)}`)
-      }
+      assert.ok(seenPayloads.length > 0, `[${label}] F7: expected auto-/seen POST to fire`)
+      assert.deepEqual(
+        Object.keys(seenPayloads[0].body).sort(),
+        ['round', 'session'],
+        `[${label}] F7: Flag-OFF /seen body must match main keys, got ${JSON.stringify(seenPayloads[0].body)}`,
+      )
 
       // Also verify session named "inst" opens cleanly.
       convoRequests.length = 0
       await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessInst}&pane=w1%3Ap1` })
-      await waitFor(`(document.body.innerText || '').includes('Hello from session inst')`, `${label} inst session conversation`)
-      const stInst = await evalJson(`({ href: location.href, text: document.body.innerText || '' })`)
+      await waitFor(`(document.body?.innerText || '').includes('Hello from session inst')`, `${label} inst session conversation`)
+      const stInst = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
       assert.ok(!stInst.href.includes('inst='), `[${label}] F1: session named 'inst' must NOT append inst= to URL (got ${stInst.href})`)
       assert.ok(!stInst.text.includes('This agent has ended'), `[${label}] F1: live session named 'inst' must NOT show ended banner`)
     }
@@ -446,22 +457,30 @@ async function runFlagOffBrowserChecks(bin) {
     unreadPayloads.length = 0
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
     await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
-    await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, 'desktop unread setup')
+    await waitFor(`(document.body?.innerText || '').includes('Hello from session exited')`, 'desktop unread setup')
     const clickedUnread = await evalJson(`(async () => {
-      const more = document.querySelector('.convo-head button[aria-haspopup="menu"], .convo-head .convo-more');
-      if (!more) return false;
-      more.click();
-      await new Promise((r) => setTimeout(r, 120));
-      const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => /Mark as unread|标为未读/.test(el.textContent || ''));
-      if (!item) return false;
-      item.click();
-      await new Promise((r) => setTimeout(r, 250));
-      return true;
+      const btns = [...document.querySelectorAll('button[aria-haspopup="menu"]')];
+      for (const b of btns) {
+        b.click();
+        await new Promise((r) => setTimeout(r, 120));
+        const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => /Mark as unread|标为未读/.test(el.textContent || ''));
+        if (item) {
+          item.click();
+          await new Promise((r) => setTimeout(r, 300));
+          return true;
+        }
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      return false;
     })()`)
-    if (clickedUnread && unreadPayloads.length > 0) {
-      const body = unreadPayloads[0].body
-      assert.deepEqual(Object.keys(body).sort(), ['session'], `F7: Flag-OFF /unread body must strictly be {session}, got ${JSON.stringify(body)}`)
-    }
+    assert.equal(clickedUnread, true, 'F7: expected to find and click Mark as unread menu item')
+    assert.ok(unreadPayloads.length > 0, 'F7: expected POST /unread request after clicking Mark as unread')
+    assert.deepEqual(
+      Object.keys(unreadPayloads[0].body).sort(),
+      ['session'],
+      `F7: Flag-OFF /unread body must strictly be {session}, got ${JSON.stringify(unreadPayloads[0].body)}`,
+    )
 
     assert.equal(exitedRequests.length, 0, `Flag-OFF must make ZERO requests to /api/exited-agents*, got ${JSON.stringify(exitedRequests)}`)
     console.log('alma2 exited flag-off browser checks: passed (phone-390 / tablet-820 / desktop-1440)')

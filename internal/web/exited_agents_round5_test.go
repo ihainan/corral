@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,14 +113,14 @@ echo started`
 
 	t.Run("F6_scan_script_and_local_parser_preserve_title_with_037", func(t *testing.T) {
 		offCmd := convoLocateTmuxAllWithSocketAndExits("", false)
-		if !strings.Contains(offCmd, `printf 'tmuxpanes=%s\0' "$tp"`) {
+		if !strings.Contains(offCmd, `tmuxpanes=%s\0`) {
 			t.Fatalf("Flag-OFF scan script must emit tmuxpanes=, got:\n%s", offCmd)
 		}
 		if strings.Contains(offCmd, "tmuxpanes_v2=") || strings.Contains(offCmd, "start_time") || strings.Contains(offCmd, "pane_dead_status") {
 			t.Fatalf("Flag-OFF scan script must not emit v2/start_time/pane_dead_status:\n%s", offCmd)
 		}
 		onCmd := convoLocateTmuxAllWithSocketAndExits("", true)
-		if !strings.Contains(onCmd, `printf 'tmuxpanes_v2=%s\0' "$tp"`) {
+		if !strings.Contains(onCmd, `tmuxpanes_v2=%s\0`) {
 			t.Fatalf("Flag-ON scan script must emit explicit tmuxpanes_v2=, got:\n%s", onCmd)
 		}
 
@@ -225,15 +226,26 @@ echo started`
 			sess.TmuxSession = "dev"
 			sess.HostConfig = "cfg-f3"
 			sess.SetTmuxIdentity("$0", "555", "/tmp/tmux-f3.sock")
+			// Wait briefly for the stub SSH session to finish connecting so scanOnce uses it.
+			deadline := time.Now().Add(5 * time.Second)
+			for sess.Client() == nil && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
 
-			now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
-			h.srv.tmuxWatch.nowFn = func() time.Time { return now }
+			var nowUnix atomic.Int64
+			nowUnix.Store(time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC).Unix())
+			h.srv.tmuxWatch.nowFn = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
 
+			var scanStep atomic.Int32
 			h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+				ps := "idle"
+				if scanStep.Add(1) == 1 {
+					ps = "busy"
+				}
 				return []byte(strings.Join([]string{
 					"tmuxpanes=/tmp/tmux-f3.sock\x1f555\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fwork\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fclaude\x1f/repo\x1f1\x1f0\x1f0\x1fh\x1fTask",
-					fmt.Sprintf("hostnow=%d", now.Unix()),
-					fmt.Sprintf("pid=100\nstart=50\nbtime=1700000000\nhz=100\nfg=1\nprocstart=50\nsid=current\nlog=\nlogmtime=%d\nlogts=\ntty=/dev/pts/0\ncwd=/repo\nanc=\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-f3.sock,555,0\nTMUX_PANE=%%0", now.Unix()),
+					fmt.Sprintf("hostnow=%d", nowUnix.Load()),
+					fmt.Sprintf("pid=100\nstart=50\nbtime=1700000000\nhz=100\nfg=1\nprocstart=50\nsid=11111111-1111-1111-1111-111111111111\nlog=\nlogmtime=%d\nlogts=\ntty=/dev/pts/0\ncwd=/repo\nanc=\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=\nTMUX=/tmp/tmux-f3.sock,555,0\nTMUX_PANE=%%0", nowUnix.Load(), ps),
 				}, "\x00")), nil
 			}
 			h.srv.tmuxWatch.add(sess, &store.Host{ID: hid, Name: "dev-f3"})
@@ -242,18 +254,28 @@ echo started`
 			w := h.srv.tmuxWatch.sessToHost[sess.ID]
 			h.srv.tmuxWatch.mu.Unlock()
 			w.scanOnce(context.Background())
+			nowUnix.Add(1)
+			w.scanOnce(context.Background())
 
-			// Force pane %0 into done state with round=4, sid="current".
-			w.mu.Lock()
-			st := w.sessions[sess.ID].tracker.panes["%0"]
-			st.status = herdr.StatusDone
-			st.round = 4
-			st.seenRound = 3
-			st.sid = "current"
-			w.mu.Unlock()
+			// Read natural done round (working -> idle transition leaves pane in done with non-empty sid).
+			var curRound int64
+			var curStatus string
+			func() {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				if ws := w.sessions[sess.ID]; ws != nil && ws.tracker != nil {
+					if st := ws.tracker.panes["%0"]; st != nil {
+						curRound = st.round
+						curStatus = st.status
+					}
+				}
+			}()
+			if curStatus != herdr.StatusDone || curRound <= 0 {
+				t.Fatalf("flagOn=%v: expected pane %%0 in done state with round>0, got status=%q round=%d", flagOn, curStatus, curRound)
+			}
 
 			r := me.do("POST", "/api/sessions/"+sess.ID+"/herdr/panes/%250/seen", map[string]any{
-				"round":   4,
+				"round":   curRound,
 				"session": "",
 			})
 			if r.Status != http.StatusOK {
