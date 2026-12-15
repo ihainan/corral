@@ -3426,6 +3426,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
           lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
           initialLaunchInfo={typeof newAgent === 'object' && 'launchInfo' in newAgent ? newAgent.launchInfo : undefined}
+          initialDirError={typeof newAgent === 'object' && 'dirError' in newAgent ? newAgent.dirError : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onSessionCreated={() => {

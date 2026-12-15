@@ -173,6 +173,7 @@ export function NewAgentDialog({
   initialKind,
   lockHost,
   initialLaunchInfo,
+  initialDirError,
   onDone,
   onOpen,
   onSessionCreated,
@@ -190,6 +191,7 @@ export function NewAgentDialog({
   initialKind?: StartableAgentKind
   lockHost?: boolean
   initialLaunchInfo?: AgentLaunchInfoResponse | null
+  initialDirError?: 'not_found' | 'not_dir' | 'not_accessible' | 'bad_format'
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onSessionCreated?: (s: SessionInfo) => void
@@ -487,13 +489,24 @@ export function NewAgentDialog({
   const [kind, setKind] = useState<Kind>(
     () => initialKind ?? pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
   )
+  const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
   const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || initialHostId || -1) : null)
+  const [handoffDirError, setHandoffDirError] = useState<
+    { hostId: number; dir: string; error: 'not_found' | 'not_dir' | 'not_accessible' | 'bad_format' } | null
+  >(() =>
+    initialDirError && initialDirMatchesHost
+      ? { hostId: initialHostId || activeHostId || 0, dir: (initialDir?.trim() || '~/'), error: initialDirError }
+      : null,
+  )
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
   const preflightPending = !!sessId && tab === 'new' && launchInfo === null
   useEffect(() => {
     const hostId = activeHostId
     if (visibleKinds.length === 0) return
+    // A Quick-New handed-off agent choice is never overwritten by default-kind
+    // selection; only an explicit user click in this dialog can change it.
+    if (pinnedInitialKindRef.current) return
     const isManualForHost = manualKindHost.current === hostId || manualKindHost.current === -1
     if (isManualForHost && visibleKinds.includes(kind)) {
       if (manualKindHost.current === -1 && hostId > 0) manualKindHost.current = hostId
@@ -530,6 +543,12 @@ export function NewAgentDialog({
       mountedRef.current = false
     }
   }, [])
+  const activeHandoffDirError =
+    handoffDirError &&
+    (dir.trim() || '~/') === handoffDirError.dir &&
+    (handoffDirError.hostId === 0 || activeHostId === 0 || activeHostId === handoffDirError.hostId)
+      ? handoffDirError.error
+      : null
   useEffect(() => {
     const seq = ++launchInfoSeq.current
     const checkDir = dir.trim() || '~/'
@@ -550,7 +569,9 @@ export function NewAgentDialog({
     }
     const startAuthGen = authGen()
     let alive = true
-    const forceRefresh = launchInfoRefreshTick > 0
+    // Force a fresh server check when rechecking or when Quick-New already saw
+    // a backend bad_folder (so a stale 60s preflight cache cannot clear it).
+    const forceRefresh = launchInfoRefreshTick > 0 || !!activeHandoffDirError
     const timer = setTimeout(() => {
       const params = new URLSearchParams({ dir: checkDir })
       if (forceRefresh) params.set('refresh', '1')
@@ -560,6 +581,9 @@ export function NewAgentDialog({
         .then((res) => {
           if (alive && mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
             setLaunchInfo(res)
+            if (forceRefresh && res.preflight && !res.preflight.preflight_failed && res.preflight.dir_ok) {
+              setHandoffDirError(null)
+            }
           }
         })
         .catch(() => {
@@ -577,7 +601,7 @@ export function NewAgentDialog({
       alive = false
       clearTimeout(timer)
     }
-  }, [sessId, dir, tab, launchInfoRefreshTick])
+  }, [sessId, dir, tab, launchInfoRefreshTick, activeHandoffDirError])
   const formatInferredModel = (k: Kind): string => {
     const m = launchInfo?.models?.[k]
     if (!m) return ''
@@ -589,13 +613,15 @@ export function NewAgentDialog({
   }
   const currentInferredModel = formatInferredModel(kind)
   const preflightDirWarn = (() => {
-    const pre = launchInfo?.preflight
-    if (!pre || pre.preflight_failed || pre.dir_ok) return ''
     const shortD = formatShortQuickDir(dir.trim() || '~/')
-    if (pre.dir_error === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
-    if (pre.dir_error === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
-    if (pre.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
-    if (pre.dir_error === 'bad_format') return t('worktree.err.badFolder')
+    const pre = launchInfo?.preflight
+    const dirErr =
+      pre && !pre.preflight_failed && !pre.dir_ok ? pre.dir_error : activeHandoffDirError
+    if (!dirErr) return ''
+    if (dirErr === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
+    if (dirErr === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
+    if (dirErr === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
+    if (dirErr === 'bad_format') return t('worktree.err.badFolder')
     return ''
   })()
   const preflightBackendWarn = (() => {
@@ -606,10 +632,17 @@ export function NewAgentDialog({
     if (pre.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
     return t('newAgent.preflightHerdrUnavailable')
   })()
+  // Validate the selected kind against the merged effective agent states (which
+  // already apply fresh-probe / live-preflight precedence and treat expired >5m
+  // cache as unknown) so a missing kind can never be submitted during a forced
+  // preflight refresh right after Recheck.
+  const selectedKindMissing =
+    effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
   const preflightKindMissing = !!(
-    launchInfo?.preflight &&
-    !launchInfo.preflight.preflight_failed &&
-    (launchInfo.preflight.agents?.[kind] === 'missing' || launchInfo.preflight.agents?.[kind] === 'broken')
+    selectedKindMissing ||
+    (launchInfo?.preflight &&
+      !launchInfo.preflight.preflight_failed &&
+      (launchInfo.preflight.agents?.[kind] === 'missing' || launchInfo.preflight.agents?.[kind] === 'broken'))
   )
   const preflightBlocksSubmit =
     tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
@@ -1598,7 +1631,8 @@ export function NewAgentDialog({
     </div>
   )
   const selectKind = (k: Kind) => {
-    manualKindHost.current = activeHostId || null
+    pinnedInitialKindRef.current = false
+    manualKindHost.current = activeHostId || -1
     setKind(k)
   }
   const onKindKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {

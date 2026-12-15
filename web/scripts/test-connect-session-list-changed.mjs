@@ -156,6 +156,7 @@ i18n.setLang('zh-CN')
   const apiStub = `data:text/javascript;base64,${Buffer.from(`
     export const ApiError = globalThis.__testConnectApiErr
     export const api = (m, p, b) => globalThis.__testConnectApi(m, p, b)
+    export const authGen = () => 1
     export const choiceOf = () => undefined
     export const errorText = (e) => String(e)
   `).toString('base64')}`

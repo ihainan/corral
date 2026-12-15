@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Lock } from 'lucide-react'
-import { api, ApiError, choiceOf, errorText, type Host, type HostChoices, type OpenChoice, type SessionInfo } from './api'
+import { api, ApiError, authGen, choiceOf, errorText, type Host, type HostChoices, type OpenChoice, type SessionInfo } from './api'
 import { hasKey, t } from './i18n'
 import { navigate } from './router'
 import { Dialog, Field, useToast } from './components/ui'
@@ -35,6 +35,7 @@ export async function createMuxSession(opts: {
           kind: 'herdr_new',
           ...(opts.name ? { name: opts.name } : {}),
         }
+  const startAuthGen = authGen()
   const s = await api<(SessionInfo & { reused?: boolean }) | HostChoices>('POST', '/api/sessions', {
     host_id: opts.hostId,
     ...estimateSize(),
@@ -44,8 +45,10 @@ export async function createMuxSession(opts: {
   if ('choose' in s) {
     throw new ApiError(0, 'start_failed', 'unexpected session picker response')
   }
-  const opened = choiceOf(s) ?? choice
-  if (opened) rememberChoice(opts.hostId, opened)
+  if (authGen() === startAuthGen) {
+    const opened = choiceOf(s) ?? choice
+    if (opened) rememberChoice(opts.hostId, opened)
+  }
   return s
 }
 
@@ -114,6 +117,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
     }
     inflight.current = true
     busyInfo.current = { id: h.id, name: h.name }
+    const startAuthGen = authGen()
     const mine = ++attempt.current
     const hintSeq = installHintSyncSeq()
     setBusyHost(h.id)
@@ -130,6 +134,9 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
         open: choice ?? null,
         pending: token,
       })
+      if (authGen() !== startAuthGen) {
+        return 'done'
+      }
       if ('choose' in s) {
         // The host was asked what it has: the user picks (the connection is
         // kept a minute for it). Gone back meanwhile, it simply expires.
@@ -150,7 +157,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
       onOpen(s)
       return 'done'
     } catch (e) {
-      if (mine !== attempt.current) return 'done'
+      if (mine !== attempt.current || authGen() !== startAuthGen) return 'done'
       if (e instanceof ApiError) {
         if (e.code === 'password_required') {
           setPending({ kind: 'password', host: h, accept, keepCorrald: keepCorraldOpt, choice })

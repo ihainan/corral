@@ -124,6 +124,7 @@ export interface QuickNewFullDialogOpts {
   kind?: StartableAgentKind
   lockHost?: boolean
   launchInfo?: AgentLaunchInfoResponse | null
+  dirError?: LaunchDirErrorKind | 'bad_format'
 }
 
 let pendingFullOpts: QuickNewFullDialogOpts | null = null
@@ -393,8 +394,9 @@ export function QuickNewOverlay({
       userPickedItemRef.current = false
       setExpandedInstallId(null)
       setError('')
-      setBackendDirBlocked(false)
+      setBackendDirError(null)
       setUncertainRec(null)
+      pendingLaunchRef.current = null
       pendingTmuxAttachRef.current = null
       if (createdMuxRef.current && createdMuxRef.current.hostId !== activeTarget?.hostId) {
         createdMuxRef.current = null
@@ -418,8 +420,16 @@ export function QuickNewOverlay({
     (UncertainNewAgentRef & { session: SessionInfo; hostName: string; targetKey: string }) | null
   >(null)
   const [error, setError] = useState('')
-  const [backendDirBlocked, setBackendDirBlocked] = useState(false)
-  const launchKeyRef = useRef({ sig: '', key: '' })
+  const [backendDirError, setBackendDirError] = useState<LaunchDirErrorKind | 'bad_format' | null>(null)
+  const backendDirBlocked = backendDirError !== null
+  const pendingLaunchRef = useRef<{
+    attemptSig: string
+    targetSess: SessionInfo
+    inSession: boolean
+    dir: string
+    itemId: QuickNewItemId
+    key: string
+  } | null>(null)
   const createdMuxRef = useRef<{ hostId: number; sess: SessionInfo; createdNewTmux: boolean } | null>(null)
   const pendingTmuxAttachRef = useRef<{
     sig: string
@@ -429,14 +439,6 @@ export function QuickNewOverlay({
     itemId: QuickNewItemId
     hostName: string
   } | null>(null)
-
-  const keyOf = (sig: string) => {
-    if (launchKeyRef.current.sig !== sig) {
-      launchKeyRef.current.sig = sig
-      launchKeyRef.current.key = crypto.randomUUID()
-    }
-    return launchKeyRef.current.key
-  }
 
   // Keep initial focus on the listbox across desktop, tablet, and phone so
   // Dialog's default focus trap never lands on the "<" target-switch button.
@@ -468,6 +470,17 @@ export function QuickNewOverlay({
   const openMoreOptions = useCallback(() => {
     if (busyItem) return
     const selectedAgent = selectedId !== 'terminal' ? selectedId : undefined
+    const handoffLaunchInfo: AgentLaunchInfoResponse | null = backendDirError
+      ? {
+          ...(launchInfo ?? { inferred_from_config: true }),
+          preflight: {
+            ...(launchInfo?.preflight ?? { dir_ok: false, backend_ok: true }),
+            dir_ok: false,
+            dir_error: backendDirError,
+            preflight_failed: false,
+          },
+        }
+      : launchInfo
     const opts: QuickNewFullDialogOpts = {
       ...(activeTarget
         ? {
@@ -479,12 +492,13 @@ export function QuickNewOverlay({
         : {}),
       ...(selectedAgent ? { kind: selectedAgent } : {}),
       lockHost: !!preferredHostId,
-      launchInfo,
+      launchInfo: handoffLaunchInfo,
+      ...(backendDirError ? { dirError: backendDirError } : {}),
     }
     onClose()
     requestFullNewAgentDialog(opts)
     if (path !== '/agents') navigate('/agents')
-  }, [busyItem, selectedId, activeTarget, activeSession?.id, preferredHostId, launchInfo, onClose, path])
+  }, [busyItem, selectedId, activeTarget, activeSession?.id, preferredHostId, launchInfo, backendDirError, onClose, path])
 
   const finishAgentLaunch = useCallback(
     async (
@@ -518,6 +532,7 @@ export function QuickNewOverlay({
           })
           if (isStale()) return
           recordSuccess()
+          pendingLaunchRef.current = null
           pendingTmuxAttachRef.current = null
           createdMuxRef.current = null
           submittingRef.current = false
@@ -526,6 +541,7 @@ export function QuickNewOverlay({
           return
         }
         recordSuccess()
+        pendingLaunchRef.current = null
         pendingTmuxAttachRef.current = null
         createdMuxRef.current = null
         submittingRef.current = false
@@ -547,6 +563,7 @@ export function QuickNewOverlay({
         })
         if (isStale()) return
         recordSuccess()
+        pendingLaunchRef.current = null
         pendingTmuxAttachRef.current = null
         createdMuxRef.current = null
         submittingRef.current = false
@@ -556,6 +573,7 @@ export function QuickNewOverlay({
         return
       }
       recordSuccess()
+      pendingLaunchRef.current = null
       pendingTmuxAttachRef.current = null
       createdMuxRef.current = null
       submittingRef.current = false
@@ -586,7 +604,7 @@ export function QuickNewOverlay({
       }
 
       if (!isValidAgentDir(activeTarget.dir)) {
-        setBackendDirBlocked(true)
+        setBackendDirError('bad_format')
         setError(t('worktree.err.badFolder'))
         return
       }
@@ -613,8 +631,14 @@ export function QuickNewOverlay({
           return
         }
 
-        let targetSess = activeSession
-        let createdNewTmux = false
+        // Replay the exact bundle (targetSess, inSession, key) of an in-flight
+        // or uncertain attempt even if the session list refreshed in the meantime.
+        const replay =
+          pendingLaunchRef.current && pendingLaunchRef.current.attemptSig === attachSig
+            ? pendingLaunchRef.current
+            : null
+        let targetSess = replay ? replay.targetSess : activeSession
+        let createdNewTmux = replay ? replay.inSession : false
         if (!targetSess && createdMuxRef.current && createdMuxRef.current.hostId === activeTarget.hostId) {
           targetSess = createdMuxRef.current.sess
           createdNewTmux = createdMuxRef.current.createdNewTmux
@@ -695,12 +719,20 @@ export function QuickNewOverlay({
           createdMuxRef.current = { hostId: resolvedHost.id, sess: created, createdNewTmux }
         }
 
+        const reqKey = replay ? replay.key : crypto.randomUUID()
+        pendingLaunchRef.current = {
+          attemptSig: attachSig,
+          targetSess,
+          inSession: createdNewTmux,
+          dir: activeTarget.dir,
+          itemId: item.id,
+          key: reqKey,
+        }
         const body = {
           dir: activeTarget.dir,
           kind: item.id,
           ...(createdNewTmux ? { in_session: true } : {}),
         }
-        const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
 
         let createdResp: {
           pane?: string
@@ -726,14 +758,15 @@ export function QuickNewOverlay({
           const errCode = err instanceof ApiError ? err.code : undefined
           const uncertain = isUncertainNewAgentError(errCode)
           if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
-            launchKeyRef.current.sig = ''
+            pendingLaunchRef.current = null
           }
           if (!uncertain && err instanceof ApiError) {
             const dirErrKind = classifyLaunchDirError(err)
             if (dirErrKind) {
-              setBackendDirBlocked(true)
+              const resolvedDirErr = isBadFolderFormatError(activeTarget.dir, err) ? 'bad_format' : dirErrKind
+              setBackendDirError(resolvedDirErr)
               setError(
-                isBadFolderFormatError(activeTarget.dir, err)
+                resolvedDirErr === 'bad_format'
                   ? t('worktree.err.badFolder')
                   : formatDirErrorText(dirErrKind, activeTarget.dir),
               )
@@ -771,14 +804,14 @@ export function QuickNewOverlay({
               createdResp = reconciled.result
             } else if (reconciled.outcome === 'failed') {
               if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
-                launchKeyRef.current.sig = ''
+                pendingLaunchRef.current = null
               }
               setError(reconciled.message || t('error.start_failed'))
               setBusyItem(null)
               submittingRef.current = false
               return
             } else if (reconciled.outcome === 'gone') {
-              launchKeyRef.current.sig = ''
+              pendingLaunchRef.current = null
               setError(t('newAgent.paneGone'))
               setBusyItem(null)
               submittingRef.current = false
@@ -875,11 +908,13 @@ export function QuickNewOverlay({
         return
       }
       if (res.outcome === 'gone') {
-        launchKeyRef.current.sig = ''
+        pendingLaunchRef.current = null
         setUncertainRec(null)
         setError(t('newAgent.paneGone'))
       } else if (res.outcome === 'failed') {
-        launchKeyRef.current.sig = ''
+        if (!shouldPreserveNewAgentKey({ code: res.error, extra: res.extra })) {
+          pendingLaunchRef.current = null
+        }
         setUncertainRec(null)
         setError(res.message || t('error.start_failed'))
       } else {
