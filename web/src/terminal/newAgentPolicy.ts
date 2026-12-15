@@ -27,8 +27,9 @@ export interface AgentInstallGuide {
 export const AGENT_INSTALL_GUIDES: readonly AgentInstallGuide[] = [
   { kind: 'claude', cmd: 'npm install -g @anthropic-ai/claude-code' },
   { kind: 'codex', cmd: 'npm install -g @openai/codex' },
-  { kind: 'opencode', cmd: 'curl -fsSL https://opencode.ai/install | bash' },
   { kind: 'devin', cmd: 'curl -fsSL https://cli.devin.ai/install.sh | bash' },
+  { kind: 'opencode', cmd: 'curl -fsSL https://opencode.ai/install | bash' },
+  { kind: 'agy', cmd: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
 ]
 
 // Filters startable agent kinds by a host's capability probe result.
@@ -544,12 +545,16 @@ export function findArrivingEntry<
   S extends ProvisionalSessionRef,
   E extends ProvisionalEntryLike<S>,
 >(entries: readonly E[], arriving: ArrivingAgentState<S>): E | undefined {
-  if (arriving.s.persistence === 'tmux' && !arriving.pane) {
-    const byId = entries.find((e) => !!e.pane && e.s.id === arriving.s.id)
+  if (arriving.s.persistence === 'tmux') {
+    const exact = entries.find((e) => !!e.pane && e.key === arriving.key)
+    if (exact) return exact
+    const wantPane = arriving.pane || ''
+    const byId = entries.find((e) => !!e.pane && e.s.id === arriving.s.id && (!wantPane || e.pane === wantPane))
     if (byId) return byId
     const wantTmuxId = tmuxSessionIdOf(arriving.s)
     return entries.find((e) => {
       if (!e.pane || e.s.persistence !== 'tmux' || e.s.host_id !== arriving.s.host_id) return false
+      if (wantPane && e.pane !== wantPane) return false
       if (!tmuxSocketMatch(e.s, arriving.s)) return false
       const candTmuxId = tmuxSessionIdOf(e.s)
       if (wantTmuxId && candTmuxId) return candTmuxId === wantTmuxId
@@ -739,6 +744,8 @@ export interface NewAgentCheckResult {
   tmux?: string
   tmux_session_id?: string
   tmux_socket?: string
+  in_session?: boolean
+  terminal?: boolean
   prompt_sent?: boolean
   prompt?: string
   rewound?: boolean

@@ -335,7 +335,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
-    'const api = (...a) => globalThis.__uxApi(...a), ApiError = globalThis.__uxApiError, errorText = (e) => e?.message || String(e);\n',
+    'const api = (...a) => globalThis.__uxApi(...a), ApiError = globalThis.__uxApiError, authGen = () => 0, errorText = (e) => e?.message || String(e);\n',
   )
   .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
@@ -374,6 +374,8 @@ const patchedNewAgent = newAgentTsx
     /^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m,
     'const resolveInitialAgentSession = (opts) => ({ sid: opts?.herdrs?.[0]?.id || "" });\n',
   )
+  .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, mergePreflightAgents = (a) => a, recordQuickNewTarget = () => {};\n')
+  .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
 const naOut = ts.transpileModule(patchedNewAgent, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
