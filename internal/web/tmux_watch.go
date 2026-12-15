@@ -907,6 +907,7 @@ type tmuxSessionTracker struct {
 	exited              map[string]*tmuxExitedAgent // keyed by instanceID
 	lastSummary         *tmuxSummary
 	lastJSON            []byte
+	lastSemanticJSON    []byte
 	scanSeq             uint64
 	fgInputSeq          uint64
 }
@@ -1038,6 +1039,7 @@ type tmuxTransitionResult struct {
 	summary         tmuxSummary
 	summaryBytes    []byte
 	changed         bool
+	notifyChanged   bool
 	transitions     []tmuxTransitionEvent
 	relocPanes      []string
 	gonePanes       []string
@@ -1243,13 +1245,11 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				Lost:       true,
 				LostAt:     now.UnixMilli(),
 			}
-			b, _ := json.Marshal(sum)
-			changed := !bytes.Equal(b, tr.lastJSON)
-			tr.lastSummary = &sum
-			tr.lastJSON = b
+			b, changed, notifyChanged := tr.diffAndStoreSummaryLocked(sum)
 			res.summary = sum
 			res.summaryBytes = b
 			res.changed = changed
+			res.notifyChanged = notifyChanged
 			res.serverLost = true
 			return res
 		}
@@ -2050,14 +2050,27 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		FocusedAgent:  focusedAgent,
 		FocusedCmd:    focusedCmd,
 	}
-	b, _ := json.Marshal(sum)
-	changed := !bytes.Equal(b, tr.lastJSON)
-	tr.lastSummary = &sum
-	tr.lastJSON = b
+	b, changed, notifyChanged := tr.diffAndStoreSummaryLocked(sum)
 	res.summary = sum
 	res.summaryBytes = b
 	res.changed = changed
+	res.notifyChanged = notifyChanged
 	return res
+}
+
+func (tr *tmuxSessionTracker) diffAndStoreSummaryLocked(sum tmuxSummary) ([]byte, bool, bool) {
+	b, _ := json.Marshal(sum)
+	rawChanged := !bytes.Equal(b, tr.lastJSON)
+	notifyChanged := rawChanged
+	if sb, serr := json.Marshal(semanticTmuxSummary(sum)); serr == nil {
+		notifyChanged = !bytes.Equal(sb, tr.lastSemanticJSON)
+		if notifyChanged {
+			tr.lastSemanticJSON = sb
+		}
+	}
+	tr.lastSummary = &sum
+	tr.lastJSON = b
+	return b, rawChanged, notifyChanged
 }
 
 func (tr *tmuxSessionTracker) buildExitedRecordLocked(
@@ -2401,6 +2414,9 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 	}
 	tr.lastSummary = &sum
 	tr.lastJSON = b
+	if sb, serr := json.Marshal(semanticTmuxSummary(sum)); serr == nil {
+		tr.lastSemanticJSON = sb
+	}
 	pubSum := sum
 	pubSum.ScanSeq = tr.scanSeq
 	pubSum.FGInputSeq = tr.fgInputSeq
@@ -2433,6 +2449,9 @@ func (tr *tmuxSessionTracker) markLost(lostAt int64) ([]byte, bool) {
 	}
 	tr.lastSummary = &sum
 	tr.lastJSON = b
+	if sb, serr := json.Marshal(semanticTmuxSummary(sum)); serr == nil {
+		tr.lastSemanticJSON = sb
+	}
 	pubSum := sum
 	pubSum.ScanSeq = tr.scanSeq
 	pubSum.FGInputSeq = tr.fgInputSeq
@@ -4854,6 +4873,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		bytes           []byte
 		publish         bool
 		changed         bool
+		notifyChanged   bool
 		cwds            []string
 		transitions     []tmuxTransitionEvent
 		relocPanes      []string
@@ -5283,6 +5303,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			bytes:           pubBytes,
 			publish:         len(pubBytes) > 0,
 			changed:         res.changed,
+			notifyChanged:   res.notifyChanged,
 			cwds:            cwds,
 			transitions:     res.transitions,
 			relocPanes:      res.relocPanes,
@@ -5445,6 +5466,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 						items[idx].bytes = pb
 						items[idx].publish = true
 						items[idx].changed = true
+						items[idx].notifyChanged = true
 					}
 				}
 			}
@@ -5501,7 +5523,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		}
 		if it.publish && len(it.bytes) > 0 {
 			var pubEvents *eventHub
-			if it.changed || nameUpdated {
+			if it.notifyChanged || nameUpdated {
 				pubEvents = events
 			}
 			it.ws.publishMeta(it.seq, it.bytes, pubEvents)

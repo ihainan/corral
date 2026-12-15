@@ -93,6 +93,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- The agent list no longer reloads every second while an agent is working just because the spinning indicator at the start of its title changes frame; real title, status, or prefix changes still update the list immediately.
 - **Rewind here** (Claude Code) and forking from a turn (Codex) now work on every kind of message: ones with pictures anywhere in them or nothing but pictures, pasted content, tags, several paragraphs, very long text, and messages in a long conversation whose beginning is no longer loaded.
   - Before choosing, Corral checks that the agent's own list is on the message you picked, by its text and its place in the list. If it cannot be sure, it stops and says why instead of rewinding to another message. The same words sent several times ("continue") are told apart by their place.
   - After a rewind, the agent's terminal input is cleared only when it holds exactly the original message. A long message, which Claude Code folds to one line, is recognised by its number of lines. If the text was edited or cannot be recognised, it stays in the terminal, and Corral tells you.
