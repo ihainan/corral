@@ -506,17 +506,23 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
       const res = await api<ProbeResponse>('POST', `/api/hosts/${targetHost.id}/probe`, undefined, { timeoutMs: 60000 })
       if (reqSeqRef.current !== seq) return
       if (res.host) {
+        hostRef.current = res.host
         setHost(res.host)
+        setFailed(false)
+        hostCtlRef.current?.markLoaded()
       } else if (res.diagnostics || res.capabilities) {
-        setHost((cur) =>
-          cur
+        setHost((cur) => {
+          const next = cur
             ? {
                 ...cur,
                 capabilities: res.capabilities ?? cur.capabilities,
                 diagnostics: res.diagnostics ?? cur.diagnostics,
               }
-            : cur,
-        )
+            : cur
+          hostRef.current = next
+          return next
+        })
+        hostCtlRef.current?.markLoaded()
       }
       if (!res.ok) {
         setProbeError(checkText(res, targetHost.auth))

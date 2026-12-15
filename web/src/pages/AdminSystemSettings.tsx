@@ -26,7 +26,7 @@ import {
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
 } from '../api'
-import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, isLoadRetryNoRetryStatus, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, getLang, t } from '../i18n'
 import { ssoErrorText } from './Auth'
 import { PhoneBack, useSession } from '../app'
@@ -969,6 +969,7 @@ export function AdminSystemSettingsContent({
   const toast = useToast()
   const [data, setData] = useState<AdminSystemSettingsResponse | null>(null)
   const [securityPolicy, setSecurityPolicy] = useState<AdminSecurityPolicy | null>(null)
+  const [securityPolicyFailed, setSecurityPolicyFailed] = useState(false)
   const [draft, setDraft] = useState<SettingDraftMap>({})
   const [pendingResets, setPendingResets] = useState<Set<string>>(() => new Set())
   const [customExpanded, setCustomExpanded] = useState<Record<string, boolean>>({})
@@ -1039,8 +1040,19 @@ export function AdminSystemSettingsContent({
 
   const load = useCallback(() => {
     setFailed(false)
+    setSecurityPolicyFailed(false)
     settingsCtlRef.current?.retryNow()
     policyCtlRef.current?.retryNow()
+  }, [])
+  const retrySecurityPolicy = useCallback(() => {
+    setSecurityPolicyFailed(false)
+    policyCtlRef.current?.retryNow()
+  }, [])
+  const handleSecurityPolicyChange = useCallback((p: AdminSecurityPolicy) => {
+    policyLoadedRef.current = true
+    setSecurityPolicy(p)
+    setSecurityPolicyFailed(false)
+    policyCtlRef.current?.markLoaded()
   }, [])
 
   useEffect(() => {
@@ -1052,7 +1064,12 @@ export function AdminSystemSettingsContent({
       onSuccess: (res) => {
         if (!res || typeof res !== 'object' || !Array.isArray(res.settings)) throw new Error('invalid admin settings payload')
         dataRef.current = res
-        applyResponseRef.current(res)
+        if (anyDirtyRef.current) {
+          setData(res)
+          setFailed(false)
+        } else {
+          applyResponseRef.current(res)
+        }
       },
       onError: () => setFailed(true),
     })
@@ -1065,8 +1082,9 @@ export function AdminSystemSettingsContent({
         if (!p || typeof p !== 'object') throw new Error('invalid security policy payload')
         policyLoadedRef.current = true
         setSecurityPolicy(p)
+        setSecurityPolicyFailed(false)
       },
-      onError: () => {},
+      onError: () => setSecurityPolicyFailed(true),
     })
     settingsCtlRef.current = settingsCtl
     policyCtlRef.current = policyCtl
@@ -1111,8 +1129,8 @@ export function AdminSystemSettingsContent({
             timer = window.setTimeout(poll, DISK_POLL_INTERVAL_MS)
           }
         })
-        .catch(() => {
-          if (!cancelled) {
+        .catch((err) => {
+          if (!cancelled && !isLoadRetryNoRetryStatus(err)) {
             timer = window.setTimeout(poll, DISK_POLL_INTERVAL_MS)
           }
         })
@@ -1257,7 +1275,9 @@ export function AdminSystemSettingsContent({
         completedResets.add(k)
       }
       if (latestRes) {
+        dataRef.current = latestRes
         applyResponse(latestRes)
+        settingsCtlRef.current?.markLoaded()
         syncBootFromSettings(latestRes.settings)
       }
       const touchedKeys = [...putKeys, ...check.resetKeys]
@@ -1304,7 +1324,9 @@ export function AdminSystemSettingsContent({
       return
     }
     const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    dataRef.current = updated
     setData(updated)
+    settingsCtlRef.current?.markLoaded()
     setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, AUX_CONN_KEYS))
     setFieldErrors((prev) => {
       let next = prev
@@ -1341,7 +1363,9 @@ export function AdminSystemSettingsContent({
       updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(k))
     }
     if (updated) {
+      dataRef.current = updated
       setData(updated)
+      settingsCtlRef.current?.markLoaded()
       setDraft((prev) => mergeKeysIntoDraft(prev, updated!.settings, AUX_THOUGHT_DEFAULT_KEYS))
       setFieldErrors((prev) => {
         let next = prev
@@ -1391,7 +1415,9 @@ export function AdminSystemSettingsContent({
       return
     }
     const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    dataRef.current = updated
     setData(updated)
+    settingsCtlRef.current?.markLoaded()
     setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, SPEECH_CONN_KEYS))
     setFieldErrors((prev) => {
       let next = prev
@@ -1458,6 +1484,7 @@ export function AdminSystemSettingsContent({
     return (
       <div className="admin-sys-content">
         {scopeBanner}
+        {failed && <LoadError onRetry={load} />}
         <section className="section">
           <div className="settings-group">
             {groups.map((g) => (
@@ -1493,6 +1520,7 @@ export function AdminSystemSettingsContent({
   return (
     <div className="admin-sys-content">
       {scopeBanner}
+      {failed && <LoadError onRetry={load} />}
       <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
         <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
         {activeGroup && (
@@ -1550,7 +1578,10 @@ export function AdminSystemSettingsContent({
                 <SecurityPolicyRows
                   onDialog={handleSecurityDialog}
                   onOpenAccount={onOpenAccount}
-                  onPolicyChange={setSecurityPolicy}
+                  policy={securityPolicy}
+                  failed={securityPolicyFailed}
+                  onRetry={retrySecurityPolicy}
+                  onPolicyChange={handleSecurityPolicyChange}
                 />
               )}
             </div>

@@ -295,9 +295,24 @@ onClearUserStorage(() => {
   notify()
 })
 
-export function applyTranslateConfig(c: TranslateConfig): void {
-  const seq = ++configReqSeq
-  latestAppliedSeq = seq
+export interface TranslateFetchToken {
+  gen: number
+  seq: number
+}
+
+// Acquire a monotonic fetch token at request start so a response that resolves
+// after a newer PUT (saveTranslateConfig) or invalidation is discarded.
+export function beginTranslateConfigFetch(): TranslateFetchToken {
+  return { gen: storeGen, seq: ++configReqSeq }
+}
+
+export function applyTranslateConfig(c: TranslateConfig, token?: TranslateFetchToken): boolean {
+  if (token) {
+    if (token.gen !== storeGen || token.seq < latestAppliedSeq) return false
+    latestAppliedSeq = token.seq
+  } else {
+    latestAppliedSeq = ++configReqSeq
+  }
   if (config && connTagOf(config) !== connTagOf(c)) {
     invalidateConnectionCache()
   }
@@ -305,6 +320,7 @@ export function applyTranslateConfig(c: TranslateConfig): void {
   configLoaded = true
   configStale = false
   notify()
+  return true
 }
 
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {

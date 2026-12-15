@@ -737,7 +737,7 @@ async function main() {
           await waitFor(`${tc.name}@${vp.w} recovery`, async () => {
             if (activeRule.count < 3) return false
             return cdp.evalJs(`(() => {
-              const hasErr = Boolean(document.querySelector('.load-err'))
+              const hasErr = Boolean(document.querySelector('.inline-error'))
               if (hasErr) return false
               const text = (document.body?.innerText || '') + ' ' + Array.from(document.querySelectorAll('input')).map((i) => i.value).join(' ')
               const okText = ${JSON.stringify(tc.expectText || '')} ? text.includes(${JSON.stringify(tc.expectText || '')}) : true
@@ -775,10 +775,71 @@ async function main() {
       }
     }
 
+    // Round 2 #10: desktop /settings/notifications must call GET /api/push only once.
+    {
+      activeRule = { endpoint: '/api/push', failCount: 0, status: 0, count: 0 }
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' })
+        await sleep(20)
+        await cdp.send('Page.navigate', { url: `${baseUrl}/settings/notifications` })
+        await waitFor('desktop-push-single-fetch', () => activeRule.count >= 1, 2000)
+        await sleep(400)
+        assert.equal(activeRule.count, 1, `#10: desktop /settings/notifications must fetch /api/push once, got ${activeRule.count}`)
+      } catch (err) {
+        failures.push(`round2-#10-single-push: ${err.message} (reqs=${activeRule.count})`)
+      }
+    }
+
+    // Round 2 #9: /settings/sysconf/security must call GET /api/admin/security-policy only once.
+    {
+      activeRule = { endpoint: '/api/admin/security-policy', failCount: 0, status: 0, count: 0 }
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' })
+        await sleep(20)
+        await cdp.send('Page.navigate', { url: `${baseUrl}/settings/sysconf/security` })
+        await waitFor('security-policy-single-fetch', () => activeRule.count >= 1, 2000)
+        await sleep(400)
+        assert.equal(activeRule.count, 1, `#9: /settings/sysconf/security must fetch /api/admin/security-policy once, got ${activeRule.count}`)
+      } catch (err) {
+        failures.push(`round2-#9-single-security-policy: ${err.message} (reqs=${activeRule.count})`)
+      }
+    }
+
+    // Round 2 #6: switching filter on /admin/audit?tab=refusals when next GET fails must hide old rows and show LoadError.
+    {
+      activeRule = { endpoint: '/api/admin/reply-refusals', failCount: 0, status: 0, count: 0 }
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' })
+        await sleep(20)
+        await cdp.send('Page.navigate', { url: `${baseUrl}/admin/audit?tab=refusals` })
+        await waitFor('refusals-initial', async () => {
+          return cdp.evalJs(`(document.body?.innerText || '').includes('refusal-host-01')`)
+        }, 2500)
+        // Now make subsequent GET /api/admin/reply-refusals fail with 403 and switch filter.
+        activeRule = { endpoint: '/api/admin/reply-refusals', failCount: 99, status: 403, count: 0 }
+        const clicked = await cdp.evalJs(`(() => {
+          const btn = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('prompt_changed'))
+          if (!btn) return false
+          btn.click()
+          return true
+        })()`)
+        assert.equal(clicked, true, '#6: expected refusal reason filter button to exist')
+        await waitFor('refusals-filter-error', async () => {
+          return cdp.evalJs(`(() => {
+            const hasErr = Boolean(document.querySelector('.inline-error'))
+            const tableRows = document.querySelectorAll('tbody tr').length
+            return hasErr && tableRows === 0
+          })()`)
+        }, 2500)
+      } catch (err) {
+        failures.push(`round2-#6-refusals-filter-clear: ${err.message} (reqs=${activeRule.count})`)
+      }
+    }
+
     if (failures.length > 0) {
       throw new Error(`page-load-retry failures (${failures.length}):\n  - ${failures.join('\n  - ')}`)
     }
-    console.log(`page-load-retry browser tests: all ${RECOVERY_CASES.length} pages x 3 widths + ${NO_RETRY_CASES.length} non-retry cases passed`)
+    console.log(`page-load-retry browser tests: all ${RECOVERY_CASES.length} pages x 3 widths + ${NO_RETRY_CASES.length} non-retry + 3 round2 regression cases passed`)
   } finally {
     activeRule = null
     try { cdp?.close() } catch { /* ignore */ }

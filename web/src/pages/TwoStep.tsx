@@ -44,6 +44,10 @@ export function TwoStepSetting() {
     setFailed(false)
     ctlRef.current?.retryNow()
   }
+  const reload = () => {
+    setFailed(false)
+    ctlRef.current?.reload()
+  }
   useEffect(() => {
     const ctl = createLoadRetryController<Status>({
       load: (signal) => api<Status>('GET', '/api/me/totp', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
@@ -68,7 +72,15 @@ export function TwoStepSetting() {
   }, [])
   const changed = (on: boolean) => {
     if (me) setMe({ ...me, totp: on })
-    load()
+    const prev = statusRef.current
+    const optimistic: Status = {
+      on,
+      recovery_left: on ? (prev?.recovery_left || 10) : 0,
+      required: prev?.required,
+    }
+    statusRef.current = optimistic
+    setStatus(optimistic)
+    reload()
   }
   // (No password: single sign-on its only way in, the provider's own second step its second step.)
   if (me?.has_password === false && !status?.on) {
@@ -105,9 +117,10 @@ export function TwoStepSetting() {
           ) : (
             <span className="hint">{t('totp.offLead')}</span>
           )}
+          {failed && status !== null && <LoadError onRetry={load} />}
         </div>
       </div>
-      {status && !failed && (
+      {status && (
         <div className="setting-control">
           {status.on ? (
             <>

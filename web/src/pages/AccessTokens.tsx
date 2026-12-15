@@ -157,6 +157,10 @@ export function AccessTokensSubpage() {
     setFailed(false)
     ctlRef.current?.retryNow()
   }, [])
+  const reload = useCallback(() => {
+    setFailed(false)
+    ctlRef.current?.reload()
+  }, [])
 
   useEffect(() => {
     const ctl = createLoadRetryController<PersonalAccessToken[]>({
@@ -268,7 +272,7 @@ export function AccessTokensSubpage() {
           onCreated={(created) => {
             setCreateOpen(false)
             setJustCreated(created)
-            load()
+            reload()
           }}
         />
       )}
@@ -290,7 +294,7 @@ export function AccessTokensSubpage() {
           onConfirm={async () => {
             await api('DELETE', '/api/me/tokens/' + revoking.id)
             toast(t('tokens.revokeDone'))
-            load()
+            reload()
           }}
         />
       )}

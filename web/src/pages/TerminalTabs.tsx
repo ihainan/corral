@@ -11,7 +11,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, sessionsUpdateSeq, useWaitingCount } from '../terminal/agents'
+import { HIDDEN_EVERY, latestSessions, markRead, noteSessions, readAt, sessionAgents, sessionsUpdateSeq, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -307,7 +307,7 @@ export function TerminalTabs({ current }: { current: string }) {
       reopening.current = false
     }
   }
-  const load = useCallback(async (signal?: AbortSignal): Promise<SessionInfo[]> => {
+  const load = useCallback(async (signal?: AbortSignal): Promise<SessionInfo[] | null> => {
     const at = Date.now()
     const inst = instanceRef.current
     const signedIn = authGen()
@@ -325,9 +325,9 @@ export function TerminalTabs({ current }: { current: string }) {
         },
       })
       if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-      if (authGen() !== signedIn) return l
+      if (authGen() !== signedIn) return null
       // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
-      if (!noteSessions(l, readAtGw)) return l
+      if (!noteSessions(l, readAtGw)) return null
       const running = l.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
       const next = inPlace(running)
       markRead(next, readAtGw)
@@ -337,7 +337,13 @@ export function TerminalTabs({ current }: { current: string }) {
       void keepTabs(running, respInst || inst, signedIn)
       return l
     } catch (e) {
-      if (authGen() === signedIn) noteSessions(null, 0, seq)
+      const aborted =
+        !!signal?.aborted ||
+        (typeof e === 'object' &&
+          e !== null &&
+          (('code' in e && (e as { code?: unknown }).code === 'aborted') ||
+            ('name' in e && (e as { name?: unknown }).name === 'AbortError')))
+      if (authGen() === signedIn && !aborted) noteSessions(null, 0, seq)
       throw e
     }
   }, [])
@@ -346,14 +352,31 @@ export function TerminalTabs({ current }: { current: string }) {
   const loadRef = useRef<() => void>(triggerLoad)
   loadRef.current = triggerLoad
   useEffect(() => {
-    const ctl = createLoadRetryController<SessionInfo[]>({
+    const ctl = createLoadRetryController<SessionInfo[] | null>({
       load: (signal) => fetchSessionsRef.current(signal),
       hasData: () => sessionsLoadedRef.current,
       isHidden: () => document.hidden,
       selfRetry: false,
       getAuthGen: authGen,
-      onSuccess: () => {
-        sessionsLoadedRef.current = true
+      onSuccess: (committed) => {
+        if (committed !== null) {
+          sessionsLoadedRef.current = true
+          return
+        }
+        // Our response was older than the global list rejected by noteSessions().
+        // Adopt the newer global list if we haven't rendered one yet; otherwise
+        // leave sessionsLoadedRef false so subsequent failures still surface an error.
+        if (!sessionsLoadedRef.current) {
+          const newer = latestSessions()
+          if (newer) {
+            const at = Date.now()
+            const running = newer.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+            sessionsLoadedRef.current = true
+            setSessions(inPlace(running))
+            setInitialError('')
+            setListAt(at)
+          }
+        }
       },
       onError: ({ error: e }) => {
         if (!sessionsLoadedRef.current) setInitialError(errorText(e))

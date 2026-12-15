@@ -61,6 +61,8 @@ export type LoadTriggerSource = 'poll' | 'push' | 'resume' | 'manual'
 export interface LoadRetryController {
   trigger: (opts?: { force?: boolean; queueIfInFlight?: boolean; source?: LoadTriggerSource }) => void
   retryNow: () => void
+  /** Invalidate any in-flight request (aborting and ignoring its result) and immediately fetch fresh data without clearing existing content. */
+  reload: () => void
   onVisibilityChange: () => void
   onOnline: () => void
   markLoaded: () => void
@@ -107,7 +109,7 @@ export function computeLoadRetryDelayMs(attempt: number, err?: unknown, opts: Lo
   return Math.min(maxMs, Math.max(1, Math.round(rawBase * factor)))
 }
 
-function isLoadRetryNoRetryStatus(err: unknown): boolean {
+export function isLoadRetryNoRetryStatus(err: unknown): boolean {
   if (isBootUnauthorizedError(err)) return true
   if (typeof err !== 'object' || err === null) return false
   const st = (err as { status?: unknown }).status
@@ -399,6 +401,27 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       if (!opts.hasData() && errorRevealed) {
         // Keep the error visible if this manual retry also fails, while restarting post-reveal backoff.
         attempt = silentDelaysMs.length
+      }
+      runAttempt()
+    },
+    reload() {
+      if (disposed) return
+      if (authChanged()) {
+        cancel()
+        return
+      }
+      seq++
+      queued = false
+      queuedForce = false
+      autoRetrying = false
+      refreshRetrying = false
+      clearFailureState()
+      clearRetryTimer()
+      abortActive()
+      if (!opts.hasData() && errorRevealed) {
+        attempt = silentDelaysMs.length
+      } else {
+        attempt = 0
       }
       runAttempt()
     },

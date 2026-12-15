@@ -277,17 +277,27 @@ export function SecurityPolicyRows({
   onDialog,
   onOpenAccount,
   onPolicyChange,
+  policy: managedPolicy,
+  failed: managedFailed,
+  onRetry: managedRetry,
 }: {
   onDialog: (node: React.ReactNode) => void
   onOpenAccount?: () => void
   onPolicyChange?: (policy: AdminSecurityPolicy) => void
+  policy?: AdminSecurityPolicy | null
+  failed?: boolean
+  onRetry?: () => void
 }) {
   const { patchBoot } = useSession()
   const toast = useToast()
-  const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
-  const [failed, setFailed] = useState(false)
+  const isManaged = managedRetry !== undefined
+  const [localPolicy, setLocalPolicy] = useState<AdminSecurityPolicy | null>(null)
+  const [localFailed, setLocalFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const mountedRef = useRef(true)
+
+  const policy = isManaged ? (managedPolicy ?? null) : localPolicy
+  const failed = isManaged ? Boolean(managedFailed) : localFailed
 
   useEffect(() => {
     mountedRef.current = true
@@ -298,16 +308,22 @@ export function SecurityPolicyRows({
   }, [onDialog])
 
   const policyRef = useRef<AdminSecurityPolicy | null>(null)
+  policyRef.current = policy
   const onPolicyChangeRef = useRef(onPolicyChange)
   onPolicyChangeRef.current = onPolicyChange
   const ctlRef = useRef<LoadRetryController | null>(null)
 
   const load = useCallback(() => {
-    setFailed(false)
+    if (managedRetry) {
+      managedRetry()
+      return
+    }
+    setLocalFailed(false)
     ctlRef.current?.retryNow()
-  }, [])
+  }, [managedRetry])
 
   useEffect(() => {
+    if (isManaged) return
     const ctl = createLoadRetryController<AdminSecurityPolicy>({
       load: (signal) => api<AdminSecurityPolicy>('GET', '/api/admin/security-policy', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => policyRef.current !== null,
@@ -317,12 +333,12 @@ export function SecurityPolicyRows({
         if (!mountedRef.current) return
         if (!p || typeof p !== 'object') throw new Error('invalid security policy payload')
         policyRef.current = p
-        setPolicy(p)
-        setFailed(false)
+        setLocalPolicy(p)
+        setLocalFailed(false)
         onPolicyChangeRef.current?.(p)
       },
       onError: () => {
-        if (mountedRef.current) setFailed(true)
+        if (mountedRef.current) setLocalFailed(true)
       },
     })
     ctlRef.current = ctl
@@ -332,7 +348,17 @@ export function SecurityPolicyRows({
       unbind()
       if (ctlRef.current === ctl) ctlRef.current = null
     }
-  }, [])
+  }, [isManaged])
+
+  const commitPolicy = (next: AdminSecurityPolicy) => {
+    policyRef.current = next
+    if (!isManaged) {
+      setLocalPolicy(next)
+      setLocalFailed(false)
+      ctlRef.current?.markLoaded()
+    }
+    onPolicyChange?.(next)
+  }
 
   const setRequireTotp = async (next: boolean) => {
     if (!policy || busy || policy.require_totp === next) return
@@ -344,8 +370,7 @@ export function SecurityPolicyRows({
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
       if (!mountedRef.current) return
-      setPolicy(updated)
-      onPolicyChange?.(updated)
+      commitPolicy(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
     } catch (e) {
@@ -362,8 +387,7 @@ export function SecurityPolicyRows({
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
         if (!mountedRef.current) return
-        setPolicy(updated)
-        onPolicyChange?.(updated)
+        commitPolicy(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
       } catch (e) {
@@ -381,9 +405,7 @@ export function SecurityPolicyRows({
       toast(t('common.loadFailed'), true)
       return
     }
-    policyRef.current = fresh
-    setPolicy(fresh)
-    onPolicyChange?.(fresh)
+    commitPolicy(fresh)
     const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
     onDialog(
       <ForbidPasswordConfirmDialog
@@ -392,8 +414,7 @@ export function SecurityPolicyRows({
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
           if (mountedRef.current) {
-            setPolicy(updated)
-            onPolicyChange?.(updated)
+            commitPolicy(updated)
           }
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
@@ -527,7 +548,10 @@ export function SecurityPolicyPanel({
     setBusy(true)
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      policyRef.current = updated
       setPolicy(updated)
+      setFailed(false)
+      ctlRef.current?.markLoaded()
       onPolicyChange?.(updated)
       patchBoot({ require_totp: updated.require_totp })
       toast(t('settings.saved'))
@@ -544,7 +568,10 @@ export function SecurityPolicyPanel({
       setBusy(true)
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        policyRef.current = updated
         setPolicy(updated)
+        setFailed(false)
+        ctlRef.current?.markLoaded()
         onPolicyChange?.(updated)
         patchBoot({ forbid_saved_password: false })
         toast(t('settings.saved'))
@@ -572,7 +599,10 @@ export function SecurityPolicyPanel({
         onClose={() => onDialog(null)}
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+          policyRef.current = updated
           setPolicy(updated)
+          setFailed(false)
+          ctlRef.current?.markLoaded()
           onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
@@ -748,11 +778,13 @@ export function UserDetailAside({
     setFailed(false)
     ctlRef.current?.retryNow()
   }, [])
+  const prevRefreshKeyRef = useRef(refreshKey)
 
   useEffect(() => {
     detailRef.current = null
     setDetail(null)
     setFailed(false)
+    prevRefreshKeyRef.current = refreshKey
     const ctl = createLoadRetryController<AdminUserDetail>({
       load: (signal) => api<AdminUserDetail>('GET', '/api/admin/users/' + user.id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => detailRef.current !== null,
@@ -773,7 +805,15 @@ export function UserDetailAside({
       unbind()
       if (ctlRef.current === ctl) ctlRef.current = null
     }
-  }, [user.id, refreshKey])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id])
+
+  useEffect(() => {
+    if (prevRefreshKeyRef.current === refreshKey) return
+    prevRefreshKeyRef.current = refreshKey
+    setFailed(false)
+    ctlRef.current?.reload()
+  }, [refreshKey])
 
   const hostsMap = sessionHosts(detail?.recent_audit ?? [])
   const displayName = detail?.display_name || user.display_name || user.username
@@ -807,6 +847,11 @@ export function UserDetailAside({
         </div>
       </div>
 
+      {failed && detail !== null && (
+        <div className="admin-aside-pad">
+          <LoadError onRetry={load} />
+        </div>
+      )}
       {failed && detail === null ? (
         <div className="admin-aside-pad">
           <LoadError onRetry={load} />
@@ -971,6 +1016,11 @@ export function AdminUserDetailPage({ id }: { id: number }) {
     setNotFound(false)
     ctlRef.current?.retryNow()
   }, [])
+  const reload = useCallback(() => {
+    setFailed(false)
+    setNotFound(false)
+    ctlRef.current?.reload()
+  }, [])
 
   useEffect(() => {
     detailRef.current = null
@@ -1018,7 +1068,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
         onConfirm={async () => {
           const res = await api<{ ok?: boolean; status?: string; persistence?: string }>('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
           toast(t(adminEndSessionToastKey(res?.status, res?.persistence ?? s.persistence)))
-          load()
+          reload()
         }}
       />,
     )
@@ -1052,6 +1102,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
         )}
       </div>
 
+      {failed && detail !== null && !notFound && <LoadError onRetry={load} />}
       {notFound ? (
         <p className="hint">{t('admin.detail.notFound')}</p>
       ) : failed && detail === null ? (

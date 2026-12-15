@@ -139,7 +139,7 @@ import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
-import { applyTranslateConfig, fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { applyTranslateConfig, beginTranslateConfigFetch, fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateFetchToken, type TranslateMode } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionModelsPayload,
@@ -287,6 +287,10 @@ function usePushInfo() {
     setError('')
     ctlRef.current?.retryNow()
   }, [])
+  const reload = useCallback(() => {
+    setError('')
+    ctlRef.current?.reload()
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -343,7 +347,7 @@ function usePushInfo() {
     }
   }, [busy])
 
-  return { info, view, busy, error, refresh, run }
+  return { info, view, busy, error, refresh, reload, run }
 }
 
 function useSearchItemFocus(
@@ -494,15 +498,19 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const translateLoadedRef = useRef(config !== null)
   translateLoadedRef.current = config !== null
   useEffect(() => {
+    let reqToken: TranslateFetchToken = beginTranslateConfigFetch()
     const ctl = createLoadRetryController<TranslateConfig>({
-      load: (signal) => api<TranslateConfig>('GET', '/api/me/translate', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      load: (signal) => {
+        reqToken = beginTranslateConfigFetch()
+        return api<TranslateConfig>('GET', '/api/me/translate', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
       hasData: () => translateLoadedRef.current,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (c) => {
         if (!c || typeof c !== 'object') throw new Error('invalid translate payload')
         translateLoadedRef.current = true
-        applyTranslateConfig(c)
+        applyTranslateConfig(c, reqToken)
       },
       onError: () => {},
     })
@@ -776,6 +784,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
 
   const configRef = useRef<UserSpeechConfig | null>(null)
   configRef.current = config
+  const termsDirtyRef = useRef(false)
   const applyConfigRef = useRef(applyConfig)
   applyConfigRef.current = applyConfig
   const speechCtlRef = useRef<LoadRetryController | null>(null)
@@ -794,7 +803,12 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       onSuccess: (res) => {
         if (!res || typeof res !== 'object') throw new Error('invalid speech payload')
         configRef.current = res
-        applyConfigRef.current(res)
+        if (termsDirtyRef.current) {
+          setConfig(res)
+          setFailed(false)
+        } else {
+          applyConfigRef.current(res)
+        }
       },
       onError: () => setFailed(true),
     })
@@ -821,6 +835,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   const termsCount = countSpeechTermsChars(terms)
   const termsOverLimit = termsCount > SPEECH_TERMS_MAX_CHARS
   const termsDirty = config !== null && terms.trim() !== (config.terms || '').trim()
+  termsDirtyRef.current = termsDirty
 
   useEffect(() => {
     onDirty?.(termsDirty || connDirty)
@@ -835,7 +850,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setSavingSource(true)
     try {
       const saved = await api<UserSpeechConfig>('PUT', '/api/speech/user-connection', { source: next })
+      configRef.current = saved
       applyConnectionConfig(saved)
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
     } catch (err) {
       toast(errorText(err), true)
@@ -851,7 +868,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       '/api/speech/user-connection',
       buildUserSpeechConnSavePayload(val),
     )
+    configRef.current = saved
     applyConnectionConfig(saved)
+    speechCtlRef.current?.markLoaded()
     void refreshSpeechConfig({ broadcast: true })
     toast(t('settings.saved'))
   }
@@ -879,7 +898,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setClearingConn(true)
     try {
       const saved = await api<UserSpeechConfig>('DELETE', '/api/speech/user-connection')
+      configRef.current = saved
       applyConnectionConfig(saved)
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(formatClearPersonalSpeechResult(saved))
     } catch (err) {
@@ -898,7 +919,12 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       const res = await api<{ language: SpeechLanguage; terms: string }>('PUT', '/api/speech/prefs', {
         language: next,
       })
-      setConfig((c) => (c ? { ...c, language: res.language } : c))
+      setConfig((c) => {
+        const updated = c ? { ...c, language: res.language } : c
+        configRef.current = updated
+        return updated
+      })
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.speech.langSaved'))
     } catch (err) {
@@ -923,7 +949,12 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
         terms: check.value,
       })
       setTerms(res.terms)
-      setConfig((c) => (c ? { ...c, language: res.language, terms: res.terms } : c))
+      setConfig((c) => {
+        const updated = c ? { ...c, language: res.language, terms: res.terms } : c
+        configRef.current = updated
+        return updated
+      })
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.speech.prefsSaved'))
     } catch (err) {
@@ -946,6 +977,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
 
   return (
     <>
+      {failed && <LoadError onRetry={load} />}
       <section className="section" data-settings-speech="">
         <div className="sm-sec-head">
           <h2>{t('settings.speech.title')}</h2>
@@ -1207,12 +1239,17 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
 
   const savedRef = useRef<WebhookConfigResponse | null>(null)
   savedRef.current = saved
+  const hasEditsRef = useRef(false)
   const webhookCtlRef = useRef<LoadRetryController | null>(null)
 
   const loadConfig = useCallback(() => {
     if (savedRef.current === null) setLoading(true)
     setLoadFailed(false)
     webhookCtlRef.current?.retryNow()
+  }, [])
+  const reloadConfig = useCallback(() => {
+    setLoadFailed(false)
+    webhookCtlRef.current?.reload()
   }, [])
 
   useEffect(() => {
@@ -1225,8 +1262,10 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
         if (!cfg || typeof cfg !== 'object') throw new Error('invalid webhook payload')
         savedRef.current = cfg
         setSaved(cfg)
-        setForm(createInitialWebhookForm(cfg))
-        setDrafts({})
+        if (!hasEditsRef.current) {
+          setForm(createInitialWebhookForm(cfg))
+          setDrafts({})
+        }
         setLoadFailed(false)
         setLoading(false)
       },
@@ -1258,6 +1297,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
   const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
   const formDirty = isWebhookFormDirty(form, saved)
+  hasEditsRef.current = formDirty || Object.keys(drafts).length > 0
   const saveBlocked = prefixCheck.checked && !prefixCheck.allowed
   const currentChannelOfficialBlocked = isWebhookChannelOfficialBlocked(form.channel, webhooksEnabled, origins, channelAllowed)
 
@@ -1306,6 +1346,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
     setErr('')
     try {
       const next = await api<WebhookConfigResponse>('PUT', '/api/push/webhook', res.payload)
+      savedRef.current = next
       setSaved(next)
       setForm(createInitialWebhookForm(next))
       setDrafts((prev) => {
@@ -1313,7 +1354,9 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
         delete copy[form.channel]
         return copy
       })
-      void push.refresh()
+      setLoadFailed(false)
+      webhookCtlRef.current?.markLoaded()
+      void push.reload()
       toast(t('push.webhookSaved'))
     } catch (e) {
       if (e instanceof ApiError) {
@@ -1338,8 +1381,27 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
     setErr('')
     try {
       await api('DELETE', '/api/push/webhook', buildWebhookDeletePayload(saved))
-      await loadConfig()
-      void push.refresh()
+      const cleared: WebhookConfigResponse = {
+        ...(saved ?? {}),
+        enabled: saved?.enabled ?? webhooksEnabled,
+        configured: false,
+        channel: 'generic',
+        webhook_origins: saved?.webhook_origins ?? [],
+        masked_url: '',
+        server_url: '',
+        chat_id: '',
+        has_url: false,
+        has_secret: false,
+        has_topic: false,
+        legacy: false,
+        version: saved?.version,
+      }
+      savedRef.current = cleared
+      setSaved(cleared)
+      setForm(createInitialWebhookForm(cleared))
+      setDrafts({})
+      reloadConfig()
+      void push.reload()
       toast(t('push.webhookCleared'))
     } catch (e) {
       setErr(errorText(e))
@@ -1370,7 +1432,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
       </section>
     )
   }
-  if (loadFailed || push.view === 'load-failed') {
+  if ((loadFailed && saved === null) || (push.view === 'load-failed' && push.info === null)) {
     return (
       <section className="section">
         <p className="inline-error" role="alert">
@@ -1383,6 +1445,14 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
 
   return (
     <>
+      {loadFailed && saved !== null && (
+        <section className="section">
+          <p className="inline-error" role="alert">
+            <span>{t('common.loadFailed')}</span>
+            <button type="button" className="link-btn" onClick={() => { void push.refresh(); void loadConfig() }}>{t('common.retry')}</button>
+          </p>
+        </section>
+      )}
       {webhooksEnabled && saved?.configured && (
         <section className="section">
           <h2>{t('push.webhookSavedCardTitle')}</h2>
@@ -1796,6 +1866,10 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
     setLoadFailed(false)
     deliveriesCtlRef.current?.retryNow()
   }, [])
+  const reloadDeliveries = useCallback(() => {
+    setLoadFailed(false)
+    deliveriesCtlRef.current?.reload()
+  }, [])
 
   useEffect(() => {
     const ctl = createLoadRetryController<{ items: PushDeliveryItem[] }>({
@@ -1833,7 +1907,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       const res = await api<PushTestResponse>('POST', '/api/push/test', { target: 'all' })
       const outcome = formatPushTestOutcome(res, 'all')
       toast(outcome.text, outcome.error)
-      void loadDeliveries()
+      reloadDeliveries()
     } catch (e) {
       toast(t('push.testFailed') + ' ' + errorText(e), true)
     } finally {
@@ -1849,7 +1923,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
           <div className="delivery-toolbar">
             <span className="hint">{t('push.delivery.hint')}</span>
             <div className="delivery-toolbar-acts">
-              <button type="button" className="btn" onClick={() => void loadDeliveries()} disabled={loading}>
+              <button type="button" className="btn" onClick={() => reloadDeliveries()} disabled={loading}>
                 <RefreshCw size={14} aria-hidden="true" />
                 <span>{t('push.delivery.refresh')}</span>
               </button>
@@ -1995,7 +2069,7 @@ function NotificationsHome({
             void push.run(async () => {
               if (checked) await enablePush(push.info!.public_key!)
               else await disablePush()
-              await push.refresh()
+              push.reload()
             }, checked ? t('push.failed') : t('push.disableFailed'))
           }
         />
@@ -3717,6 +3791,25 @@ export function SettingsPage() {
   const liveDesktop = useDesktopSettings()
   const [desktop, setDesktop] = useState(liveDesktop)
   const [workbenchDirty, setWorkbenchDirty] = useState(false)
+  const [mobileDirty, setMobileDirty] = useState(false)
+  const anyDirty = desktop ? workbenchDirty : mobileDirty
+  useEffect(() => {
+    if (!anyDirty && desktop !== liveDesktop) {
+      setDesktop(liveDesktop)
+    }
+  }, [anyDirty, desktop, liveDesktop])
+
+  if (desktop) {
+    return (
+      <main className="page page-settings-desktop">
+        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
+      </main>
+    )
+  }
+  return <MobileSettingsPage onDirtyChange={setMobileDirty} />
+}
+
+function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
   const path = usePath()
   const { me, setMe, boot } = useSession()
   const toast = useToast()
@@ -3740,34 +3833,29 @@ export function SettingsPage() {
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
   const hasDirtyRef = useRef(hasDirty)
   hasDirtyRef.current = hasDirty
-  const anyDirty = desktop ? workbenchDirty : hasDirty
   useEffect(() => {
-    if (!anyDirty && desktop !== liveDesktop) {
-      setDesktop(liveDesktop)
-    }
-  }, [anyDirty, desktop, liveDesktop])
+    onDirtyChange(hasDirty)
+  }, [hasDirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange])
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
 
   useEffect(() => {
-    if (desktop) return
     const f = new URLSearchParams(location.search).get('focus')
     if (f) setFocusItemId(f)
-  }, [desktop, path])
+  }, [path])
 
-  useEffect(() => {
-    if (desktop) return
-    return registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true })
-  }, [desktop])
+  useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
-  useEffect(() => {
-    if (desktop) return
-    return registerNavGuard((_to, proceed) => {
-      if (!hasDirtyRef.current) return false
-      setLeaveAction(() => proceed)
-      return true
-    })
-  }, [desktop])
+  useEffect(
+    () =>
+      registerNavGuard((_to, proceed) => {
+        if (!hasDirtyRef.current) return false
+        setLeaveAction(() => proceed)
+        return true
+      }),
+    [],
+  )
 
   const switchLang = (v: Lang) => {
     setLang(v)
@@ -3789,19 +3877,18 @@ export function SettingsPage() {
 
   // OIDC callback lands on /settings?sso=linked or ?sso_error=... — jump to account so SSOSetting handles it.
   useEffect(() => {
-    if (desktop) return
     const q = new URLSearchParams(location.search)
     if ((q.has('sso') || q.has('sso_error')) && routeState.cat !== 'account') {
       navigate('/settings/account' + location.search, true)
     }
-  }, [desktop, routeState.cat])
+  }, [routeState.cat])
 
   // Back from a page opened here (phones): restore home scroll.
   useLayoutEffect(() => {
-    if (desktop || routeState.cat !== null) return
+    if (routeState.cat !== null) return
     const y = takeSettingsScroll()
     if (y) window.scrollTo(0, y)
-  }, [desktop, routeState.cat])
+  }, [routeState.cat])
 
   useSearchItemFocus(pageRef, focusItemId, () => setFocusItemId(null), [routeState.cat, routeState.sub])
 
@@ -3828,14 +3915,6 @@ export function SettingsPage() {
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
     [query, isAdmin, hasRecordings, visibility],
   )
-
-  if (desktop) {
-    return (
-      <main className="page page-settings-desktop">
-        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
-      </main>
-    )
-  }
 
   const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })
   const searching = query.trim().length > 0
@@ -4188,6 +4267,10 @@ function SSOSetting() {
     setFailed(false)
     ssoCtlRef.current?.retryNow()
   }
+  const reload = () => {
+    setFailed(false)
+    ssoCtlRef.current?.reload()
+  }
   useEffect(() => {
     const ctl = createLoadRetryController<Me>({
       load: (signal) => api<Me>('GET', '/api/me', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
@@ -4228,8 +4311,13 @@ function SSOSetting() {
   }
   const unlink = async () => {
     await api('DELETE', '/api/me/oidc')
+    if (meRef.current) {
+      const next = { ...meRef.current, sso: [] }
+      meRef.current = next
+      setMe(next)
+    }
     toast(t('sso.unlinked'))
-    await load()
+    reload()
   }
   const pwOK = !!me?.has_password && (boot?.local_login === 'all' || !boot?.local_login || (boot.local_login === 'admins' && me?.role === 'admin'))
   const who = id ? id.username_hint || id.email || id.subject : ''
@@ -4255,6 +4343,7 @@ function SSOSetting() {
             </span>
           )}
           {err && <span className="err hint-block" role="alert">{ssoErrorText(err)}</span>}
+          {failed && me !== null && <LoadError text={t('sso.loadFailed')} onRetry={load} />}
         </>
       }
     >

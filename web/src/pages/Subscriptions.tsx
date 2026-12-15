@@ -646,6 +646,10 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
     setFailed(false)
     ctlRef.current?.retryNow()
   }, [])
+  const reload = useCallback(() => {
+    setFailed(false)
+    ctlRef.current?.reload()
+  }, [])
 
   useEffect(() => {
     const ctl = createLoadRetryController<SubscriptionsListResponse>({
@@ -683,7 +687,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
     const syncLock = () => setRefreshLock({ ...refreshLockState })
     const onEvent = (ev: RefreshItemEvent) => {
       if (ev.kind === 'reload') {
-        void load()
+        void reload()
         return
       }
       if (ev.kind === 'item') {
@@ -717,7 +721,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       refreshLockListeners.delete(syncLock)
       refreshEventListeners.delete(onEvent)
     }
-  }, [load])
+  }, [reload])
 
   // Poll GET /api/subscriptions every 3s while any entry is updating in the
   // background (capped at 40s, paused while hidden, stopped on unmount).

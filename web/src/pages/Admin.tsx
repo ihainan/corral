@@ -209,17 +209,20 @@ export function AdminUsersPage() {
 
   const load = () => {
     setFailed(false)
+    usersCtlRef.current?.reload()
+  }
+  const retryUsers = () => {
+    setFailed(false)
     usersCtlRef.current?.retryNow()
   }
   const loadSessions = () => {
     setSessionsFailed(false)
-    sessionsCtlRef.current?.retryNow()
+    sessionsCtlRef.current?.reload()
   }
   const loadInvites = (all = invitesShowAllRef.current) => {
     invitesShowAllRef.current = all
     setInvitesFailed(false)
-    invitesCtlRef.current?.reset()
-    invitesCtlRef.current?.trigger({ force: true })
+    invitesCtlRef.current?.reload()
   }
   const toggleInvitesShowAll = () => {
     const next = !invitesShowAll
@@ -233,7 +236,7 @@ export function AdminUsersPage() {
   }
   const loadTokens = () => {
     setTokensFailed(false)
-    tokensCtlRef.current?.retryNow()
+    tokensCtlRef.current?.reload()
   }
   const confirmRevokeToken = (tok: AdminPersonalAccessToken) =>
     setDialog(
@@ -709,7 +712,7 @@ export function AdminUsersPage() {
           <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
             <div className="desk-body">
               <CorraldPolicyStatus compact />
-              {failed && <LoadError onRetry={load} />}
+              {failed && <LoadError onRetry={retryUsers} />}
               {users === null && !failed && <p className="loading">{t('common.loading')}</p>}
               {users && users.length > 0 && shownUsers.length === 0 && (
                 <p className="page-none">
@@ -956,7 +959,7 @@ export function AdminUsersPage() {
       {activeTab === 'users' && (
         <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
           <CorraldPolicyStatus />
-          {failed && <LoadError onRetry={load} />}
+          {failed && <LoadError onRetry={retryUsers} />}
           {users === null ? (
             !failed && <p className="loading">{t('common.loading')}</p>
           ) : (
@@ -2129,6 +2132,11 @@ export function AdminAuditPage() {
   const [refusalsLoading, setRefusalsLoading] = useState(false)
   const [selRefusal, setSelRefusal] = useState<number | null>(null)
   const [refusalFilter, setRefusalFilter] = useState<RefusalFilter>(EMPTY_REFUSAL_FILTER)
+  const [refusalFilterMeta, setRefusalFilterMeta] = useState<{ hosts: string[]; agents: string[]; by_reason: Record<string, number> }>({
+    hosts: [],
+    agents: [],
+    by_reason: {},
+  })
   const [confirmClearRefusals, setConfirmClearRefusals] = useState(false)
   const [exportingRefusalId, setExportingRefusalId] = useState<number | null>(null)
   const refusalGen = useRef(0)
@@ -2139,18 +2147,29 @@ export function AdminAuditPage() {
   const loadRefusals = (f = refusalFilterRef.current) => {
     refusalFilterRef.current = f
     setRefusalsFailed(false)
-    refusalsCtlRef.current?.reset()
-    refusalsCtlRef.current?.trigger({ force: true })
+    refusalsCtlRef.current?.reload()
+  }
+  const retryRefusals = () => {
+    setRefusalsFailed(false)
+    refusalsCtlRef.current?.retryNow()
   }
   const narrowRefusals = (next: RefusalFilter) => {
     refusalFilterRef.current = next
+    refusalsRef.current = null
+    setSelRefusal(null)
     setRefusalFilter(next)
+    setRefusals(null)
+    setRefusalsFailed(false)
     loadRefusals(next)
   }
   const clearAllRefusals = async () => {
     await api('DELETE', '/api/admin/reply-refusals')
     setSelRefusal(null)
     setConfirmClearRefusals(false)
+    setRefusalFilterMeta({ hosts: [], agents: [], by_reason: {} })
+    refusalsRef.current = null
+    setRefusals(null)
+    setRefusalsFailed(false)
     refusalFilterRef.current = EMPTY_REFUSAL_FILTER
     setRefusalFilter(EMPTY_REFUSAL_FILTER)
     toast(t('admin.refusals.cleared'))
@@ -2206,6 +2225,7 @@ export function AdminAuditPage() {
         if (!res || typeof res !== 'object' || !Array.isArray(res.records)) throw new Error('invalid refusals payload')
         refusalsRef.current = res
         setRefusals(res)
+        setRefusalFilterMeta({ hosts: res.hosts ?? [], agents: res.agents ?? [], by_reason: res.by_reason ?? {} })
         setRefusalsFailed(false)
       },
       onError: () => {
@@ -2339,8 +2359,12 @@ export function AdminAuditPage() {
     fallbackFilterRef.current = f
     fallbackRefreshDetailsRef.current = refreshDetails
     setFallbacksFailed(false)
-    fallbacksCtlRef.current?.reset()
-    fallbacksCtlRef.current?.trigger({ force: true })
+    fallbacksCtlRef.current?.reload()
+  }
+  const retryFallbacks = (refreshDetails = false) => {
+    fallbackRefreshDetailsRef.current = refreshDetails
+    setFallbacksFailed(false)
+    fallbacksCtlRef.current?.retryNow()
   }
   const narrowFallbacks = (next: FallbackFilter) => {
     fallbackFilterRef.current = next
@@ -2494,8 +2518,7 @@ export function AdminAuditPage() {
     if (!before) {
       filterRef.current = f
       setFailed(false)
-      auditCtlRef.current?.reset()
-      auditCtlRef.current?.trigger({ force: true })
+      auditCtlRef.current?.reload()
       return
     }
     if (busy.current) return
@@ -2759,7 +2782,7 @@ export function AdminAuditPage() {
         aria-label={t('admin.refusals.filterHost')}
       >
         <option value="">{t('admin.refusals.allHosts')}</option>
-        {(refusals?.hosts ?? []).map((h) => (
+        {(refusals?.hosts ?? refusalFilterMeta.hosts).map((h) => (
           <option key={h} value={h}>
             {h}
           </option>
@@ -2772,7 +2795,7 @@ export function AdminAuditPage() {
         aria-label={t('admin.refusals.filterAgent')}
       >
         <option value="">{t('admin.refusals.allAgents')}</option>
-        {(refusals?.agents ?? []).map((a) => (
+        {(refusals?.agents ?? refusalFilterMeta.agents).map((a) => (
           <option key={a} value={a}>
             {a}
           </option>
@@ -2780,9 +2803,10 @@ export function AdminAuditPage() {
       </select>
     </>
   )
-  const refusalReasonChips = refusals && Object.keys(refusals.by_reason).length > 0 && (
+  const refusalByReason = refusals?.by_reason ?? refusalFilterMeta.by_reason
+  const refusalReasonChips = Object.keys(refusalByReason).length > 0 && (
     <div className="page-tools refusal-chips">
-      {Object.entries(refusals.by_reason)
+      {Object.entries(refusalByReason)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, n]) => {
           const active = refusalFilter.reason === k
@@ -3092,7 +3116,7 @@ export function AdminAuditPage() {
             )}
             {refusalReasonChips}
             {refusals === null && refusalsFailed ? (
-              <LoadError onRetry={() => void loadRefusals()} />
+              <LoadError onRetry={retryRefusals} />
             ) : refusals === null ? (
               <p className="loading">{t('common.loading')}</p>
             ) : recs.length === 0 && refusalFiltered ? (
@@ -3233,10 +3257,10 @@ export function AdminAuditPage() {
             )}
             {fallbackRuleChips}
             {fallbacksFailed && fallbacks !== null && (
-              <LoadError onRetry={() => void loadFallbacks(fallbackFilter, true)} />
+              <LoadError onRetry={() => retryFallbacks(true)} />
             )}
             {fallbacks === null && fallbacksFailed ? (
-              <LoadError onRetry={() => void loadFallbacks(fallbackFilter)} />
+              <LoadError onRetry={() => retryFallbacks(false)} />
             ) : fallbacks === null ? (
               <p className="loading">{t('common.loading')}</p>
             ) : recs.length === 0 && fallbackFiltered ? (
@@ -3533,7 +3557,7 @@ export function AdminAuditPage() {
         )}
         {refusalReasonChips}
         {refusals === null && refusalsFailed ? (
-          <LoadError onRetry={() => void loadRefusals()} />
+          <LoadError onRetry={retryRefusals} />
         ) : refusals === null ? (
           <p className="loading">{t('common.loading')}</p>
         ) : recs.length === 0 && refusalFiltered ? (
@@ -3621,10 +3645,10 @@ export function AdminAuditPage() {
         )}
         {fallbackRuleChips}
         {fallbacksFailed && fallbacks !== null && (
-          <LoadError onRetry={() => void loadFallbacks(fallbackFilter, true)} />
+          <LoadError onRetry={() => retryFallbacks(true)} />
         )}
         {fallbacks === null && fallbacksFailed ? (
-          <LoadError onRetry={() => void loadFallbacks(fallbackFilter)} />
+          <LoadError onRetry={() => retryFallbacks(false)} />
         ) : fallbacks === null ? (
           <p className="loading">{t('common.loading')}</p>
         ) : recs.length === 0 && fallbackFiltered ? (
