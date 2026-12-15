@@ -1178,6 +1178,14 @@ try {
     assert.equal(hasQuick, false, `${ctx}: .quick-new must never exist`)
   }
 
+  // The terminal takes the focus once, as it is put on the page. Moving it to the
+  // bar before then is undone, and the key that follows goes to the terminal: wait
+  // for the terminal first.
+  const focusTermBar = async (label) => {
+    await waitFor(`Boolean(document.querySelector('.term-root .xterm textarea') && document.querySelector('.term-bar button'))`, label + ' (terminal on the page)')
+    await waitFor(`(() => { const b = document.querySelector('.term-bar button'); b?.focus(); return Boolean(b) && document.activeElement === b })()`, label)
+  }
+
   const waitForDialogOpen = async (ctx) => {
     await waitFor(
       `(() => { const d = document.querySelector('.new-agent-dialog'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
@@ -1776,8 +1784,7 @@ try {
   // Wait until terminal page has fetched /api/sessions (knownSession('sess-b') ready)
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'Item 6: terminal bar ready on /t/sess-b')
   // Move focus out of .xterm canvas onto the terminal bar (since default keysFirst is 'terminal')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
-  await waitFor(`!document.activeElement?.closest('.xterm')`, 'Item 6a: focus on terminal bar outside .xterm')
+  await focusTermBar('Item 6a: focus on terminal bar outside .xterm')
   // 9a. Alt+N from /t/sess-b
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 6a: Alt+N from /t/sess-b')
@@ -1956,8 +1963,7 @@ try {
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-1a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-1a: /api/sessions held at server gate')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
-  await waitFor(`!document.activeElement?.closest('.xterm')`, 'R3-1a: focus on terminal bar')
+  await focusTermBar('R3-1a: focus on terminal bar')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1a: Alt+N from /t/sess-b while /api/sessions pending')
   const r3PendingState = await evalJson(`({
@@ -2007,7 +2013,7 @@ try {
     route: '/t/sess-plain3',
   })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1b: /t/sess-plain3 mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1b: Alt+N from plain shell on Host 3')
   await waitFor(
@@ -2044,7 +2050,7 @@ try {
   //        back minutes later), and still let another host's session be picked.
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, betaReconnecting: true, route: '/t/sess-b' })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1c: /t/sess-b mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1c: Alt+N from a reconnecting terminal')
   await waitFor(
@@ -2481,7 +2487,7 @@ try {
     },
   })
   await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-5: /t/sess-b mounted')
-  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await focusTermBar('focus on terminal bar outside .xterm')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-5: legacy global dir vs Host B default')
   assert.equal(
