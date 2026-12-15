@@ -144,7 +144,7 @@ function createMockServerState() {
     name,
     address,
     port: 22,
-    username: 'ihainan',
+    username: 'dev',
     auth: 'key',
     credential_id: 1,
     host_key_trusted: true,
@@ -162,7 +162,7 @@ function createMockServerState() {
   const makeHosts = () => {
     if (hostsMode === 'empty') return []
     if (hostsMode === 'single') {
-      return [baseHost(101, '101', '192.168.100.101')]
+      return [baseHost(101, 'dev-box', '10.0.0.11')]
     }
     if (hostsMode === 'plain') {
       return [
@@ -188,9 +188,9 @@ function createMockServerState() {
     }
     // 'multi' (matches mock look closely)
     return [
-      baseHost(101, '101', '192.168.100.101', { last_connected_at: nowSec - 120 }),
-      baseHost(230, 'dev-230', '192.168.100.230', { last_connected_at: nowSec - 86400 * 10 }),
-      baseHost(129, 'Home Services', '192.168.100.129', { last_connected_at: nowSec - 2400 }),
+      baseHost(101, 'dev-box', '10.0.0.11', { last_connected_at: nowSec - 120 }),
+      baseHost(230, 'build-box', '10.0.0.12', { last_connected_at: nowSec - 86400 * 10 }),
+      baseHost(129, 'staging', '10.0.0.13', { last_connected_at: nowSec - 2400 }),
     ]
   }
 
@@ -211,7 +211,7 @@ function createMockServerState() {
             status,
             title,
             since: nowMs - 60_000,
-            cwd: '/home/ihainan/work',
+            cwd: '/home/dev/work',
             session: `c-${id}`,
           },
         ],
@@ -246,7 +246,7 @@ function createMockServerState() {
       {
         id: 'sess-home-1',
         host_id: 129,
-        host_name: 'Home Services',
+        host_name: 'staging',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'default',
@@ -270,8 +270,8 @@ function createMockServerState() {
         host_name: '101',
         state: 'running',
         persistence: 'herdr',
-        mux_session: 'zgcai',
-        display_name: 'ZGCAI Services',
+        mux_session: 'docs-site',
+        display_name: 'Docs site',
         created_at: nowSec - 2520,
         viewers: 1,
         cols: 120,
@@ -279,10 +279,10 @@ function createMockServerState() {
         title: '',
         meta: {
           t: 'herdr',
-          session: 'zgcai',
+          session: 'docs-site',
           version: '0.9.5',
           waiting: 0,
-          workspaces: mkWs('101-1', 'codex', 'working', 'ZGCAI'),
+          workspaces: mkWs('101-1', 'codex', 'working', 'Docs'),
         },
       },
       {
@@ -312,8 +312,8 @@ function createMockServerState() {
         host_name: '101',
         state: 'running',
         persistence: 'herdr',
-        mux_session: 'corral-ihainan-3',
-        display_name: 'corral-ihainan-3',
+        mux_session: 'web-shop-3',
+        display_name: 'web-shop-3',
         created_at: nowSec - 2480,
         viewers: 1,
         cols: 120,
@@ -321,7 +321,7 @@ function createMockServerState() {
         title: '',
         meta: {
           t: 'herdr',
-          session: 'corral-ihainan-3',
+          session: 'web-shop-3',
           version: '0.9.5',
           waiting: 0,
           workspaces: mkWs('101-3', 'codex', 'working', 'Corral'),
@@ -334,9 +334,9 @@ function createMockServerState() {
     const runningForHost =
       hostId === 101
         ? [
-            { id: 'sess-101-1', kind: 'herdr', name: 'zgcai', display_name: 'ZGCAI Services', title: '', created_at: nowSec - 2520 },
+            { id: 'sess-101-1', kind: 'herdr', name: 'docs-site', display_name: 'Docs site', title: '', created_at: nowSec - 2520 },
             { id: 'sess-101-2', kind: 'herdr', name: 'default', display_name: '', title: '', created_at: nowSec - 2500 },
-            { id: 'sess-101-3', kind: 'herdr', name: 'corral-ihainan-3', display_name: 'corral-ihainan-3', title: '', created_at: nowSec - 2480 },
+            { id: 'sess-101-3', kind: 'herdr', name: 'web-shop-3', display_name: 'web-shop-3', title: '', created_at: nowSec - 2480 },
           ]
         : []
 
@@ -371,8 +371,8 @@ function createMockServerState() {
           tmux_socket: '',
           tmux_sessions: tmuxSessions,
           herdr_sessions: [
-            { name: 'corral-ihainan', running: true, default: false },
-            { name: 'from-ld', running: true, default: false },
+            { name: 'web-shop', running: true, default: false },
+            { name: 'mobile-app', running: true, default: false },
           ],
         },
       }
@@ -391,12 +391,12 @@ function createMockServerState() {
           { id: '$2', name: 'build-watch', windows: 1, attached: true },
         ],
         herdr_sessions: [
-          { name: 'corral-ihainan', running: true, default: false },
-          { name: 'from-ld', running: true, default: false },
-          { name: '2', display_name: 'Life', running: false, default: false },
-          { name: 'ccpaste1115', running: false, default: false },
-          { name: 'corral-ihainan-2', running: false, default: false },
-          { name: 'corraltest', running: false, default: false },
+          { name: 'web-shop', running: true, default: false },
+          { name: 'mobile-app', running: true, default: false },
+          { name: '2', display_name: 'Notes', running: false, default: false },
+          { name: 'parser-lab', running: false, default: false },
+          { name: 'web-shop-2', running: false, default: false },
+          { name: 'api-tests', running: false, default: false },
         ],
       },
     }
@@ -446,7 +446,7 @@ function createMockServerState() {
       return sendJson(res, requests)
     }
 
-    const me = { id: 1, username: 'ihainan', display_name: 'ihainan', role: 'admin', must_change_password: false }
+    const me = { id: 1, username: 'dev', display_name: 'dev', role: 'admin', must_change_password: false }
     if (p === '/api/bootstrap') {
       return sendJson(res, {
         version: '0.2.0-test',
@@ -889,16 +889,16 @@ try {
   await waitFor('!document.querySelector(".menu")', 'host menu closed via Escape')
   await waitFor('document.activeElement === document.querySelector(".hosts-new-btn")', 'focus returned after closing host menu')
 
-  // Reopen menu, pick second host (dev-230, host_id=230), verify POST /api/sessions host_id
+  // Reopen menu, pick second host (build-box, host_id=230), verify POST /api/sessions host_id
   await evalJson(`document.querySelector('.hosts-new-btn').click()`)
   await waitFor('!!document.querySelector(".menu [role=menuitem]")', 'host menu reopened')
   await evalJson(`document.querySelectorAll('.menu [role=menuitem]')[1].click()`)
   await waitFor('!!document.querySelector(".dialog.picker")', 'OpenPicker opened for chosen host')
   const reqs2 = await getRequests()
   const post2 = reqs2.filter((r) => r.kind === 'post-sessions').at(-1)
-  assert.equal(post2.body.host_id, 230, 'selecting dev-230 from menu must request host_id=230')
+  assert.equal(post2.body.host_id, 230, 'selecting build-box from menu must request host_id=230')
   const pickerTitle2 = await evalJson(`document.querySelector('.pick-head h2')?.textContent`)
-  assert.match(pickerTitle2, /dev-230/)
+  assert.match(pickerTitle2, /build-box/)
   // Close OpenPicker -> focus returns to "+ New session" button
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
   await waitFor('!document.querySelector(".dialog.picker")', 'OpenPicker closed after multi-host pick')
@@ -915,8 +915,8 @@ try {
   }))`)
   assert.deepEqual(dupItems, [
     { label: 'dev-box', hint: null },
-    { label: 'prod', hint: 'ihainan@10.0.1.10' },
-    { label: 'prod', hint: 'ihainan@10.0.1.20' },
+    { label: 'prod', hint: 'dev@10.0.1.10' },
+    { label: 'prod', hint: 'dev@10.0.1.20' },
   ])
 
   // Many hosts (24): menu scrolls inside viewport and is unaffected by page search filter
@@ -1108,7 +1108,7 @@ try {
   assert.equal(await evalJson('document.querySelectorAll("[aria-labelledby=pick-new] .pick-item").length'), 1)
 
   // Initial focus + scrollTop behavior (desktop AND phone):
-  // Case A: Remembered choice is in a lower section ("herdr:corral-ihainan") that is VISIBLE at scrollTop=0 ->
+  // Case A: Remembered choice is in a lower section ("herdr:web-shop") that is VISIBLE at scrollTop=0 ->
   // focus moves to it AND scrollTop stays 0 so "New" is never scrolled out of view.
   for (const vp of [
     { label: 'desktop-1440', width: 1440, height: 900, mobile: false },
@@ -1121,7 +1121,7 @@ try {
       width: vp.width,
       height: vp.height,
       mobile: vp.mobile,
-      seedStorage: { 'corral.u.1.lastOpen.101': JSON.stringify({ kind: 'herdr', name: 'corral-ihainan' }) },
+      seedStorage: { 'corral.u.1.lastOpen.101': JSON.stringify({ kind: 'herdr', name: 'web-shop' }) },
     })
     await evalJson(`document.querySelector('.hosts-new-btn').click()`)
     await waitFor('!!document.querySelector(".dialog.picker")', `${vp.label} picker opened`)
