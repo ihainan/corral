@@ -2245,7 +2245,7 @@ export function ConversationView({
           icon={<AgentIcon program={stateProgram} size={40} />}
           title={t('convo.status.exited')}
           body={exitedBody}
-          action={selfKey?.startsWith('exited|') ? undefined : terminalAction}
+          action={selfKey?.startsWith('exited-inst|') ? undefined : terminalAction}
         />
       )
     } else {

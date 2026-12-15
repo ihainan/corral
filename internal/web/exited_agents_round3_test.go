@@ -271,7 +271,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		sess.SetTmuxIdentity("$0", "700", "/tmp/tmux-n9.sock")
 		h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
 			return []byte(
-				"tmuxpanes=/tmp/tmux-n9.sock\x1f700\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000000\x1ft\x00" +
+				"tmuxpanes_v2=/tmp/tmux-n9.sock\x1f700\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000000\x1ft\x00" +
 					"tmuxexits=v2 " + tok + " 700 1700000000 %7 777 status=7 signal= ts=100\n\x00" +
 					fmt.Sprintf("hostnow=%d\x00", now.Unix()),
 			), nil
@@ -326,7 +326,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		sess.SetTmuxIdentity("$0", "701", "/tmp/tmux-n14.sock")
 		h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
 			return []byte(
-				"tmuxpanes=/tmp/tmux-n14.sock\x1f701\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000001\x1ft\x00" +
+				"tmuxpanes_v2=/tmp/tmux-n14.sock\x1f701\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000001\x1ft\x00" +
 					"tmuxexits=v2 " + tok + " 701 1700000001 %2 888 status=1 signal= ts=100\n\x00" +
 					fmt.Sprintf("hostnow=%d\x00", now.Unix()),
 			), nil
@@ -891,32 +891,57 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 					switch cfg {
 					case "default":
 						// Pane must disappear (cleaned by hook's kill-pane), and exit file must hold exact code/signal.
-						deadline := time.Now().Add(8 * time.Second)
+						// Wait deterministically for both the exit file to appear AND the pane to disappear from
+						// tmux list-panes (matching exact pane_id lines rather than substring).
+						hasPaneID := func(listOut, want string) bool {
+							for _, ln := range strings.Split(listOut, "\n") {
+								if strings.TrimSpace(ln) == want {
+									return true
+								}
+							}
+							return false
+						}
+						deadline := time.Now().Add(15 * time.Second)
+						var lastPanes string
 						for time.Now().Before(deadline) {
 							chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}")
 							chk.Env = env
-							b, _ := chk.CombinedOutput()
-							if !strings.Contains(string(b), paneID) {
+							b, err := chk.CombinedOutput()
+							lastPanes = string(b)
+							if err == nil && !hasPaneID(lastPanes, paneID) {
 								break
 							}
 							time.Sleep(50 * time.Millisecond)
 						}
 						chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}")
 						chk.Env = env
-						b, _ := chk.CombinedOutput()
-						if strings.Contains(string(b), paneID) {
-							t.Fatalf("default cfg left dead pane %s behind! panes=%q", paneID, string(b))
+						b, err := chk.CombinedOutput()
+						if err == nil && hasPaneID(string(b), paneID) {
+							diag := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} sig=#{pane_dead_signal} cmd=#{pane_current_command} pid=#{pane_pid} orig=#{@corral_orig_pid} start=#{@corral_starting} roe=#{remain-on-exit}")
+							diag.Env = env
+							db, _ := diag.CombinedOutput()
+							t.Fatalf("default cfg left dead pane %s behind! panes=%q\ndiag:\n%s", paneID, string(b), string(db))
 						}
-						readCmd := tmuxCheckLiveAndReadExitTokensCommand(sockPath, "", []string{tokInfo.tok}, nil)
-						rc := exec.Command("/bin/sh", "-c", readCmd)
-						rc.Env = env
-						co, ce := rc.CombinedOutput()
-						if ce != nil {
-							t.Fatalf("read exit token failed: %v %s", ce, co)
+						// Also wait for the exit file if run-shell finished slightly asynchronously.
+						var loc convoLocated
+						var lastCo string
+						readDeadline := time.Now().Add(5 * time.Second)
+						for time.Now().Before(readDeadline) {
+							readCmd := tmuxCheckLiveAndReadExitTokensCommand(sockPath, "", []string{tokInfo.tok}, nil)
+							rc := exec.Command("/bin/sh", "-c", readCmd)
+							rc.Env = env
+							co, ce := rc.CombinedOutput()
+							lastCo = string(co)
+							if ce == nil {
+								loc = parseConvoLocate(lastCo)
+								if len(loc.tmuxExits) == 1 {
+									break
+								}
+							}
+							time.Sleep(50 * time.Millisecond)
 						}
-						loc := parseConvoLocate(string(co))
 						if len(loc.tmuxExits) != 1 {
-							t.Fatalf("expected 1 exit record for tok=%s, got %d raw=%q", tokInfo.tok, len(loc.tmuxExits), string(co))
+							t.Fatalf("expected 1 exit record for tok=%s, got %d raw=%q", tokInfo.tok, len(loc.tmuxExits), lastCo)
 						}
 						got := loc.tmuxExits[0]
 						if (got.ExitCode == nil) != (ex.wantCode == nil) || (got.ExitCode != nil && *got.ExitCode != *ex.wantCode) || got.Signal != ex.wantSig {

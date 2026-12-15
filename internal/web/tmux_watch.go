@@ -216,9 +216,17 @@ func unescapeTmuxField(s string) string {
 // (window_zoomed_flag at col 9, pane_id at col 10), and the 19-column format
 // (pane_id directly at col 9).
 func splitUnescapeTmuxLine(line string) ([]string, bool) {
-	fields := make([]string, 0, tmuxListPanesCols23)
+	return splitUnescapeTmuxLineCols(line, false)
+}
+
+func splitUnescapeTmuxLineCols(line string, formatV2 bool) ([]string, bool) {
+	defaultMax := tmuxListPanesCols22
+	if formatV2 {
+		defaultMax = tmuxListPanesCols23
+	}
+	fields := make([]string, 0, defaultMax)
 	buf := make([]byte, 0, 64)
-	maxCols := tmuxListPanesCols23
+	maxCols := defaultMax
 
 	flushField := func() bool {
 		f := string(buf)
@@ -227,24 +235,24 @@ func splitUnescapeTmuxLine(line string) ([]string, bool) {
 		switch len(fields) {
 		case 10:
 			// Disambiguate 19-col (col 9 is %N pane_id) vs 20/22/23-col (col 9 is 0/1 window_zoomed_flag).
-			if tmuxPane.MatchString(f) {
+			if !formatV2 && tmuxPane.MatchString(f) {
 				maxCols = tmuxListPanesCols19
 			} else if isZeroOrOne(f) {
-				maxCols = tmuxListPanesCols23
+				maxCols = defaultMax
 			} else {
 				return false
 			}
 		case 11:
-			if maxCols == tmuxListPanesCols23 {
+			if maxCols == defaultMax {
 				// Disambiguate 20-col (col 10 is %N pane_id) vs 22/23-col (col 10 is 0/1 automatic-rename).
-				if tmuxPane.MatchString(f) {
+				if !formatV2 && tmuxPane.MatchString(f) {
 					maxCols = tmuxListPanesCols20
 				} else if !isZeroOrOne(f) {
 					return false
 				}
 			}
 		case 12:
-			if maxCols == tmuxListPanesCols23 && !tmuxPane.MatchString(f) {
+			if maxCols == defaultMax && !tmuxPane.MatchString(f) {
 				return false
 			}
 		}
@@ -287,12 +295,6 @@ func splitUnescapeTmuxLine(line string) ([]string, bool) {
 		i++
 	}
 	fields = append(fields, string(buf))
-	if maxCols == tmuxListPanesCols23 {
-		if len(fields) != tmuxListPanesCols22 && len(fields) != tmuxListPanesCols23 {
-			return nil, false
-		}
-		return fields, true
-	}
 	if len(fields) != maxCols {
 		return nil, false
 	}
@@ -347,17 +349,17 @@ func parseTmuxDeadField(s string) (dead bool, status *int, signal string, ok boo
 // parseTmuxListPanes parses live panes from `tmux list-panes -a -F ...` (skipping
 // dead panes so live terminal/conversation locators never bind a dead TTY).
 func parseTmuxListPanes(raw string) []tmuxPaneRecord {
-	return parseTmuxListPanesOpts(raw, false)
+	return parseTmuxListPanesOpts(raw, false, false)
 }
 
 // parseTmuxListPanesWithDead parses both live and remain-on-exit dead panes from
 // `tmux list-panes -a -F ...`, preserving dead exit status and signal metadata
 // for the tmux agent watcher.
 func parseTmuxListPanesWithDead(raw string) []tmuxPaneRecord {
-	return parseTmuxListPanesOpts(raw, true)
+	return parseTmuxListPanesOpts(raw, true, false)
 }
 
-func parseTmuxListPanesOpts(raw string, includeDead bool) []tmuxPaneRecord {
+func parseTmuxListPanesOpts(raw string, includeDead bool, formatV2 bool) []tmuxPaneRecord {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
@@ -367,7 +369,7 @@ func parseTmuxListPanesOpts(raw string, includeDead bool) []tmuxPaneRecord {
 		if line == "" {
 			continue
 		}
-		f, ok := splitUnescapeTmuxLine(line)
+		f, ok := splitUnescapeTmuxLineCols(line, formatV2)
 		if !ok {
 			continue
 		}
@@ -431,13 +433,11 @@ func parseTmuxListPanesOpts(raw string, includeDead bool) []tmuxPaneRecord {
 				continue
 			}
 			if hasStartTime {
-				if isDigits(f[base+10]) {
-					serverStart = f[base+10]
-					paneTitle = f[base+11]
-				} else {
-					// Legacy 22-col line whose pane_title contained an unescaped 0x1f.
-					paneTitle = f[base+10] + "\x1f" + f[base+11]
+				if f[base+10] != "" && !isDigits(f[base+10]) {
+					continue
 				}
+				serverStart = f[base+10]
+				paneTitle = f[base+11]
 			} else {
 				paneTitle = f[base+10]
 			}
@@ -3960,9 +3960,16 @@ func (m *tmuxWatchManager) markSeenInternal(ctx context.Context, sess *term.Sess
 		w.mu.Unlock()
 		return false, false, st.instanceID, nil
 	}
-	if requireRound && (st.round != round || (session != "" && st.sid != "" && st.sid != session)) {
-		w.mu.Unlock()
-		return false, false, st.instanceID, nil
+	if requireRound {
+		if ws.tracker.exitedAgentsEnabled {
+			if st.round != round || (session != "" && st.sid != "" && st.sid != session) {
+				w.mu.Unlock()
+				return false, false, st.instanceID, nil
+			}
+		} else if st.round != round || st.sid != session {
+			w.mu.Unlock()
+			return false, false, st.instanceID, nil
+		}
 	}
 	targetRound := st.round
 	targetSID := st.sid
@@ -4693,7 +4700,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 	var panes []tmuxPaneRecord
 	if exitsOn {
-		panes = parseTmuxListPanesWithDead(located.tmuxPanesRaw)
+		panes = parseTmuxListPanesOpts(located.tmuxPanesRaw, true, located.tmuxPanesV2)
 	} else {
 		panes = parseTmuxListPanes(located.tmuxPanesRaw)
 	}

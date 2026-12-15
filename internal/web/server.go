@@ -473,9 +473,11 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/credentials/{id}", SignedIn, s.apiDeleteCredential)
 
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
-	s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
-	s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)
-	s.handle("POST /api/exited-agents/unread", SignedIn, s.apiExitedAgentUnread)
+	if s.exitedAgentsEnabled() {
+		s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
+		s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)
+		s.handle("POST /api/exited-agents/unread", SignedIn, s.apiExitedAgentUnread)
+	}
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
 	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)

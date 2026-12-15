@@ -1,7 +1,488 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
+import { build as viteBuild } from 'vite'
+import { waitPageTarget } from './cdp-target.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webDir = resolve(here, '..')
+
+function findChromium() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ].filter(Boolean)
+  const pwCache = join(homedir(), '.cache', 'ms-playwright')
+  if (existsSync(pwCache)) {
+    try {
+      for (const entry of readdirSync(pwCache).sort().reverse()) {
+        if (entry.startsWith('chromium_headless_shell-')) {
+          candidates.push(join(pwCache, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
+        } else if (entry.startsWith('chromium-')) {
+          candidates.push(join(pwCache, entry, 'chrome-linux64', 'chrome'))
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return candidates.find((p) => existsSync(p))
+}
+
+function createSpeechWorkletPlugin(rootDir) {
+  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
+  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
+  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
+  let assetFileName = ''
+  return {
+    name: 'speech-worklet-asset',
+    buildStart() {
+      const source = readFileSync(workletPath, 'utf8')
+      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+      assetFileName = `assets/pcm-worklet-${hash}.js`
+      this.emitFile({ type: 'asset', fileName: assetFileName, source })
+    },
+    resolveId(id) {
+      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
+    },
+    load(id) {
+      if (id !== WORKLET_RESOLVED) return
+      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
+    },
+  }
+}
+
+const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+}
+
+async function runFlagOffBrowserChecks(bin) {
+  const cacheBase = join(webDir, 'node_modules', '.cache', 'exited-flag-off-test')
+  mkdirSync(cacheBase, { recursive: true })
+  const buildOutDir = mkdtempSync(join(cacheBase, 'dist-'))
+  const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  const exitedRequests = []
+  const convoRequests = []
+  const seenPayloads = []
+  const unreadPayloads = []
+
+  const sessFirst = '1111111111111111'
+  const sessExited = '2222222222222222'
+  const sessInst = '3333333333333333'
+
+  let paneExitedStatus = 'done'
+
+  const makeSessions = () => [
+    {
+      id: sessFirst,
+      host_id: 1,
+      host_name: 'dev-host',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'default',
+      created_at: nowSec - 600,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'default',
+      meta: {
+        t: 'herdr',
+        session: 'default',
+        version: '0.9.5',
+        waiting: 0,
+        workspaces: [
+          {
+            id: 'w1',
+            label: 'main-ws',
+            number: 1,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'claude',
+                status: 'idle',
+                title: 'First Default Agent',
+                cwd: '/repo/main',
+                session: 'sid-first-1',
+                since: (nowSec - 100) * 1000,
+                round: 1,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: sessExited,
+      host_id: 1,
+      host_name: 'dev-host',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'exited',
+      created_at: nowSec - 500,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'exited',
+      meta: {
+        t: 'herdr',
+        session: 'exited',
+        version: '0.9.5',
+        waiting: 0,
+        workspaces: [
+          {
+            id: 'w1',
+            label: 'exited-ws',
+            number: 1,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'claude',
+                status: paneExitedStatus,
+                title: 'Live Agent In Session Named Exited',
+                cwd: '/repo/exited',
+                session: 'sid-exited-live',
+                since: (nowSec - 50) * 1000,
+                round: 4,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: sessInst,
+      host_id: 1,
+      host_name: 'dev-host',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'inst',
+      created_at: nowSec - 400,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'inst',
+      meta: {
+        t: 'herdr',
+        session: 'inst',
+        version: '0.9.5',
+        waiting: 0,
+        workspaces: [
+          {
+            id: 'w1',
+            label: 'inst-ws',
+            number: 1,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'codex',
+                status: 'idle',
+                title: 'Live Agent In Session Named Inst',
+                cwd: '/repo/inst',
+                session: 'sid-inst-live',
+                since: (nowSec - 40) * 1000,
+                round: 2,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+
+  const readBody = (req) =>
+    new Promise((resolveBody) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
+    })
+
+  const sendJson = (res, obj, status = 200) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify(obj))
+  }
+
+  let appServer = null
+  let proc = null
+  let ws = null
+  try {
+    await viteBuild({
+      root: webDir,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [react(), createSpeechWorkletPlugin(webDir)],
+      build: {
+        outDir: buildOutDir,
+        emptyOutDir: true,
+        target: 'es2022',
+        minify: false,
+        reportCompressedSize: false,
+        chunkSizeWarningLimit: 900,
+      },
+    })
+
+    const resolvedDist = resolve(buildOutDir)
+    const indexHtml = readFileSync(join(resolvedDist, 'index.html'))
+    appServer = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1')
+      const p = url.pathname
+      if (p.startsWith('/api/')) {
+        if (p.startsWith('/api/exited-agents')) {
+          exitedRequests.push(`${req.method} ${p}`)
+          return sendJson(res, { error: 'not_found' }, 404)
+        }
+        if (p === '/api/bootstrap') {
+          return sendJson(res, {
+            version: 'v0.2.0-test',
+            commit: 'test',
+            setup_needed: false,
+            exited_agents: false,
+            user: { id: 1, username: 'alice', display_name: 'Alice', role: 'admin', has_password: true, totp: false, must_change_password: false, mfa_required: false },
+            recordings: false,
+            local_login: 'all',
+            default_language: 'en',
+          })
+        }
+        if (p === '/api/me') {
+          return sendJson(res, { id: 1, username: 'alice', display_name: 'Alice', role: 'admin', has_password: true, totp: false, must_change_password: false, mfa_required: false })
+        }
+        if (p === '/api/prefs') return sendJson(res, {})
+        if (p === '/api/hosts') {
+          return sendJson(res, [{ id: 1, name: 'dev-host', address: '127.0.0.1', port: 22, username: 'alice', auth: 'key', host_key_trusted: true }])
+        }
+        if (p === '/api/sessions') return sendJson(res, makeSessions())
+        if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
+        if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+        if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
+        if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
+        if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
+        if (p === '/api/corrald/notices') return sendJson(res, { notices: [], scope_changes: [] })
+        const convoM = /^\/api\/sessions\/([^/]+)\/conversation$/.exec(p)
+        if (convoM) {
+          const sid = convoM[1]
+          convoRequests.push({ sid, pane: url.searchParams.get('pane') || '' })
+          const label = sid === sessExited ? 'Hello from session exited' : sid === sessInst ? 'Hello from session inst' : 'Hello from default'
+          return sendJson(res, {
+            bind: { agent: 'claude', session: `sid-${sid}`, cwd: '/repo', file: '/tmp/log.jsonl', pane: 'w1:p1', title: label },
+            entries: [
+              { seq: 1, role: 'user', ts: '2026-12-15T07:00:00Z', parts: [{ kind: 'text', text: `Prompt in ${sid}` }] },
+              { seq: 2, role: 'assistant', ts: '2026-12-15T07:00:05Z', parts: [{ kind: 'text', text: label }] },
+            ],
+            next: 2,
+          })
+        }
+        const seenM = /^\/api\/sessions\/([^/]+)\/herdr\/panes\/([^/]+)\/seen$/.exec(p)
+        if (seenM && req.method === 'POST') {
+          void readBody(req).then((raw) => {
+            const body = JSON.parse(raw || '{}')
+            seenPayloads.push({ sid: seenM[1], pane: decodeURIComponent(seenM[2]), body })
+            if (seenM[1] === sessExited) paneExitedStatus = 'idle'
+            sendJson(res, { seen: true })
+          })
+          return
+        }
+        const unreadM = /^\/api\/sessions\/([^/]+)\/herdr\/panes\/([^/]+)\/unread$/.exec(p)
+        if (unreadM && req.method === 'POST') {
+          void readBody(req).then((raw) => {
+            const body = JSON.parse(raw || '{}')
+            unreadPayloads.push({ sid: unreadM[1], pane: decodeURIComponent(unreadM[2]), body })
+            if (unreadM[1] === sessExited) paneExitedStatus = 'done'
+            sendJson(res, { unread: true })
+          })
+          return
+        }
+        return sendJson(res, {})
+      }
+      const rel = p === '/' ? 'index.html' : decodeURIComponent(p).replace(/^\/+/, '')
+      const abs = resolve(resolvedDist, rel)
+      if (abs.startsWith(resolvedDist + '/') && existsSync(abs) && statSync(abs).isFile()) {
+        res.writeHead(200, { 'Content-Type': STATIC_MIME[extname(abs).toLowerCase()] || 'application/octet-stream' })
+        res.end(readFileSync(abs))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(indexHtml)
+    })
+    await new Promise((r) => appServer.listen(0, '127.0.0.1', r))
+    const baseUrl = `http://127.0.0.1:${appServer.address().port}`
+
+    proc = spawn(
+      bin,
+      ['--headless', '--disable-gpu', '--no-sandbox', `--user-data-dir=${chromeUserDataDir}`, '--remote-debugging-port=0', 'about:blank'],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    let stderr = ''
+    const wsUrl = await new Promise((resolveWs, rejectWs) => {
+      const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timeout: ${stderr}`)), 30000)
+      proc.stderr.on('data', (d) => {
+        stderr = (stderr + d.toString()).slice(-4096)
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
+        if (m) {
+          clearTimeout(timer)
+          resolveWs(m[1])
+        }
+      })
+      proc.on('exit', (code, sig) => {
+        clearTimeout(timer)
+        rejectWs(new Error(`Chromium exited early (${code}/${sig}): ${stderr}`))
+      })
+    })
+    const cdpPort = new URL(wsUrl).port
+    const target = await waitPageTarget(cdpPort)
+    ws = new WebSocket(target.webSocketDebuggerUrl)
+    await new Promise((res, rej) => {
+      ws.addEventListener('open', res, { once: true })
+      ws.addEventListener('error', (e) => rej(new Error(`CDP open error: ${e?.message}`)), { once: true })
+    })
+    let cid = 1
+    const pend = new Map()
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data))
+      if (msg.id && pend.has(msg.id)) {
+        const { res, rej } = pend.get(msg.id)
+        pend.delete(msg.id)
+        if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+        else res(msg.result)
+      }
+    })
+    const send = (method, params = {}) =>
+      new Promise((res, rej) => {
+        const id = cid++
+        pend.set(id, { res, rej })
+        ws.send(JSON.stringify({ id, method, params }))
+      })
+    const evalJson = async (expr) => {
+      const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
+      if (r.exceptionDetails) throw new Error(`eval error: ${JSON.stringify(r.exceptionDetails)}`)
+      return r.result?.value
+    }
+    const waitFor = async (expr, label, timeoutMs = 15000) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (await evalJson(`Boolean(${expr})`)) return
+        await new Promise((r) => setTimeout(r, 80))
+      }
+      const diag = await evalJson(`JSON.stringify({ href: location.href, text: (document.body.innerText || '').slice(0, 400) })`)
+      throw new Error(`Timed out waiting for ${label}: ${diag}`)
+    }
+    await send('Page.enable')
+    await send('Runtime.enable')
+    await send('Emulation.setFocusEmulationEnabled', { enabled: true })
+
+    // Verify across phone (390), tablet (820), desktop (1440) that live herdr sessions
+    // named "exited" and "inst" open cleanly without &inst= pollution, without showing
+    // "This agent has ended.", and with exact main /seen & /unread payloads when flag is OFF.
+    for (const [vw, vh, label] of [
+      [390, 844, 'phone-390'],
+      [820, 1180, 'tablet-820'],
+      [1440, 900, 'desktop-1440'],
+    ]) {
+      await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw <= 500 })
+      // Clear localStorage on origin first
+      await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
+      await new Promise((r) => setTimeout(r, 200))
+      await evalJson(`localStorage.clear(); sessionStorage.clear()`)
+      convoRequests.length = 0
+      seenPayloads.length = 0
+      paneExitedStatus = 'done'
+
+      await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
+      await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, `${label} exited session conversation`)
+      // Touch page so someoneHere() is true and auto-/seen fires
+      await evalJson(`window.dispatchEvent(new Event('pointerdown'))`)
+      await new Promise((r) => setTimeout(r, 350))
+
+      const stExited = await evalJson(`({ href: location.href, text: document.body.innerText || '' })`)
+      assert.ok(!stExited.href.includes('inst='), `[${label}] F1: session named 'exited' must NOT append inst= to URL (got ${stExited.href})`)
+      assert.ok(!stExited.text.includes('This agent has ended'), `[${label}] F1: live session named 'exited' must NOT show ended banner`)
+      assert.ok(convoRequests.some((r) => r.sid === sessExited), `[${label}] F1: must fetch conversation for session 'exited'`)
+      assert.ok(!convoRequests.some((r) => r.sid === sessFirst), `[${label}] F1: must NOT jump to first session (${JSON.stringify(convoRequests)})`)
+
+      // Reopen resulting URL in clean storage to confirm no wrong-session redirect.
+      const resultingUrl = stExited.href
+      await evalJson(`localStorage.clear(); sessionStorage.clear()`)
+      convoRequests.length = 0
+      await send('Page.navigate', { url: resultingUrl })
+      await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, `${label} reload exited session URL`)
+      assert.ok(!convoRequests.some((r) => r.sid === sessFirst), `[${label}] F1 reload: must stay on session 'exited'`)
+
+      // Verify /seen body under Flag-OFF has ONLY {round, session} (no instance_id).
+      if (seenPayloads.length > 0) {
+        const body = seenPayloads[0].body
+        assert.deepEqual(Object.keys(body).sort(), ['round', 'session'], `[${label}] F7: Flag-OFF /seen body must match main keys, got ${JSON.stringify(body)}`)
+      }
+
+      // Also verify session named "inst" opens cleanly.
+      convoRequests.length = 0
+      await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessInst}&pane=w1%3Ap1` })
+      await waitFor(`(document.body.innerText || '').includes('Hello from session inst')`, `${label} inst session conversation`)
+      const stInst = await evalJson(`({ href: location.href, text: document.body.innerText || '' })`)
+      assert.ok(!stInst.href.includes('inst='), `[${label}] F1: session named 'inst' must NOT append inst= to URL (got ${stInst.href})`)
+      assert.ok(!stInst.text.includes('This agent has ended'), `[${label}] F1: live session named 'inst' must NOT show ended banner`)
+    }
+
+    // Trigger /unread on desktop via row action menu and verify body is strictly { session } (no instance_id, no round).
+    paneExitedStatus = 'idle'
+    unreadPayloads.length = 0
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await send('Page.navigate', { url: `${baseUrl}/agents?s=${sessExited}&pane=w1%3Ap1` })
+    await waitFor(`(document.body.innerText || '').includes('Hello from session exited')`, 'desktop unread setup')
+    const clickedUnread = await evalJson(`(async () => {
+      const more = document.querySelector('.convo-head button[aria-haspopup="menu"], .convo-head .convo-more');
+      if (!more) return false;
+      more.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => /Mark as unread|标为未读/.test(el.textContent || ''));
+      if (!item) return false;
+      item.click();
+      await new Promise((r) => setTimeout(r, 250));
+      return true;
+    })()`)
+    if (clickedUnread && unreadPayloads.length > 0) {
+      const body = unreadPayloads[0].body
+      assert.deepEqual(Object.keys(body).sort(), ['session'], `F7: Flag-OFF /unread body must strictly be {session}, got ${JSON.stringify(body)}`)
+    }
+
+    assert.equal(exitedRequests.length, 0, `Flag-OFF must make ZERO requests to /api/exited-agents*, got ${JSON.stringify(exitedRequests)}`)
+    console.log('alma2 exited flag-off browser checks: passed (phone-390 / tablet-820 / desktop-1440)')
+  } finally {
+    try {
+      ws?.close()
+    } catch {
+      // ignore
+    }
+    try {
+      proc?.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+    if (appServer) {
+      await new Promise((r) => appServer.close(() => r()))
+    }
+    rmSync(buildOutDir, { recursive: true, force: true })
+    rmSync(chromeUserDataDir, { recursive: true, force: true })
+  }
+}
 
 function transpile(relPath, stubs = {}) {
   const full = fileURLToPath(new URL(relPath, import.meta.url))
@@ -252,7 +733,7 @@ async function main() {
   )
   assert.match(
     agentsSrc,
-    /if \(exitedAgentsEnabledFlag === false\) return/,
+    /if \(!exitedAgentsEnabledFlag\) return/,
     'agents.ts must skip /api/exited-agents when disabled via bootstrap (N15)',
   )
   const appSrc = readFileSync(new URL('../src/app.tsx', import.meta.url), 'utf8')
@@ -261,6 +742,47 @@ async function main() {
     /setExitedAgentsEnabled\(!!b\.exited_agents\)/,
     'app.tsx must propagate bootstrap exited_agents flag to agents.ts (N15)',
   )
+
+  // Round 5 F1: historical exited keys use collision-free prefixes (exited-row| / exited-inst|)
+  // and instFromKey is gated by exitedAgentsOn, never misparsing normal sessions named 'exited' or 'inst'.
+  assert.match(agentsSrc, /key = `exited-row\|\$\{baseKey\}\|/, 'agents.ts must prefix co-located exited keys with exited-row| (F1)')
+  assert.match(agentsSrc, /const key = `exited-inst\|\$\{item\.host_id\}\|\$\{instId\}`/, 'agents.ts must prefix standalone exited keys with exited-inst| (F1)')
+  assert.match(agentsChatSrc, /const instFromKey = \(key\?: string, enabled = isExitedAgentsEnabled\(\)\): string \| undefined => \{\s*if \(!enabled \|\| !key\) return undefined\s*const m1 = \/\^exited-row\\\|\.\+\\\|\(\[\^\|\]\+\)\$\/\.exec\(key\)/, 'AgentsChat instFromKey must be flag-gated and match only exited-row|/exited-inst| prefixes (F1)')
+  const testInstFromKey = (key, enabled) => {
+    if (!enabled || !key) return undefined
+    const m1 = /^exited-row\|.+\|([^|]+)$/.exec(key)
+    if (m1) return m1[1]
+    const m2 = /^exited-inst\|\d+\|([^|]+)$/.exec(key)
+    if (m2) return m2[1]
+    return undefined
+  }
+  for (const liveKey of ['1|exited|w1:p1', '1|inst|w1:p1', '1|exited-row|w1:p1', '1|exited-inst|w1:p1', '1||w1:p1']) {
+    assert.equal(testInstFromKey(liveKey, false), undefined, `F1 OFF must not parse live key ${liveKey}`)
+    assert.equal(testInstFromKey(liveKey, true), undefined, `F1 ON must not parse live key ${liveKey}`)
+  }
+  assert.equal(testInstFromKey('exited-row|1|exited|w1:p1|inst_abc', false), undefined, 'F1 OFF must ignore exited-row key')
+  assert.equal(testInstFromKey('exited-row|1|exited|w1:p1|inst_abc', true), 'inst_abc', 'F1 ON must parse exited-row key')
+  assert.equal(testInstFromKey('exited-inst|1|inst_xyz', false), undefined, 'F1 OFF must ignore exited-inst key')
+  assert.equal(testInstFromKey('exited-inst|1|inst_xyz', true), 'inst_xyz', 'F1 ON must parse exited-inst key')
+
+  // Round 5 F7: /seen and /unread payloads must omit instance_id and round when flag is OFF.
+  assert.match(
+    agentsChatSrc,
+    /exitedAgentsOn \? \{ round, session, instance_id: instanceId \} : \{ round, session \}/,
+    'AgentsChat /seen must omit instance_id when exited_agents is off (F7)',
+  )
+  assert.match(
+    agentsChatSrc,
+    /exitedAgentsOn \? \{ session: r\.a\.session \|\| '', instance_id: r\.a\.instance_id \|\| '', round: r\.a\.round \?\? 0 \} : \{ session: r\.a\.session \|\| '' \}/,
+    'AgentsChat /unread must omit instance_id and round when exited_agents is off (F7)',
+  )
+
+  const chromeBin = findChromium()
+  if (chromeBin && typeof WebSocket === 'function') {
+    await runFlagOffBrowserChecks(chromeBin)
+  } else {
+    console.log('alma2 exited flag-off browser checks: skipped (no headless Chromium or global WebSocket)')
+  }
 
   console.log('alma2 exited agents tests: all passed')
 }

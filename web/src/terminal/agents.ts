@@ -138,10 +138,10 @@ export function listAgents(
     const had = byKey.get(baseKey)
     if (had) {
       if (a.exited && (!had.a.exited || (a.instance_id && had.a.instance_id !== a.instance_id))) {
-        key = `${baseKey}|exited|${a.instance_id || a.since || byKey.size}`
+        key = `exited-row|${baseKey}|${a.instance_id || a.since || byKey.size}`
       } else if (!a.exited && had.a.exited) {
         // Live row takes the canonical pane key; shift older exited row to its instance key.
-        const movedKey = `${baseKey}|exited|${had.a.instance_id || had.a.since || byKey.size}`
+        const movedKey = `exited-row|${baseKey}|${had.a.instance_id || had.a.since || byKey.size}`
         byKey.set(movedKey, { ...had, key: movedKey })
         byKey.delete(baseKey)
       } else if (!((had.lost || had.reconnecting) && !m.lost && !hostReconnecting)) {
@@ -194,7 +194,7 @@ export function listAgents(
     const dedupKey = `${item.host_id}|${instId}`
     if (seenInstances.has(dedupKey)) continue
     seenInstances.add(dedupKey)
-    const key = `exited|${item.host_id}|${instId}`
+    const key = `exited-inst|${item.host_id}|${instId}`
     const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'idle'
     const syntheticSession: SessionInfo = {
       id: `exited:${item.host_id}:${instId}`,
@@ -270,11 +270,12 @@ export function markRead(list: SessionInfo[], at: number) {
 // it rather than from nothing, so its list does not appear a moment later.)
 let lastList: SessionInfo[] | null = null
 let lastStandaloneExited: ExitedAgentItem[] = []
-let exitedAgentsEnabledFlag: boolean | null = null
+let exitedAgentsEnabledFlag = false
 let exitedAsking = false
 let exitedAgain = false
 
 export function setExitedAgentsEnabled(enabled: boolean) {
+  const prev = exitedAgentsEnabledFlag
   exitedAgentsEnabledFlag = enabled
   if (!enabled && lastStandaloneExited.length > 0) {
     lastStandaloneExited = []
@@ -284,11 +285,13 @@ export function setExitedAgentsEnabled(enabled: boolean) {
       markRead(lastList, prevAt)
     }
     told()
+  } else if (enabled && !prev && lastList !== null) {
+    refreshExitedAgents()
   }
 }
 
 export function isExitedAgentsEnabled(): boolean {
-  return exitedAgentsEnabledFlag !== false
+  return exitedAgentsEnabledFlag
 }
 
 export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
@@ -307,7 +310,7 @@ export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
 // failing /api/exited-agents call never blocks the live sessions poll, and skip
 // it completely when CORRAL_EXITED_AGENTS is disabled.
 export function refreshExitedAgents(): void {
-  if (exitedAgentsEnabledFlag === false) return
+  if (!exitedAgentsEnabledFlag) return
   if (exitedAsking) {
     exitedAgain = true
     return
@@ -327,7 +330,7 @@ export function refreshExitedAgents(): void {
     .catch(() => {})
     .finally(() => {
       exitedAsking = false
-      if (exitedAgain && exitedAgentsEnabledFlag !== false) {
+      if (exitedAgain && exitedAgentsEnabledFlag) {
         exitedAgain = false
         refreshExitedAgents()
       } else {

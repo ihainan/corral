@@ -510,9 +510,11 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 	deadFmt := `#{pane_dead}`
 	startTimeFmt := ""
 	exitsCollect := ""
+	panesKey := "tmuxpanes"
 	if withExits {
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
 		startTimeFmt = `${us}#{start_time}`
+		panesKey = "tmuxpanes_v2"
 		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
 			exitsCollect = "\n" + sn
 		}
@@ -527,7 +529,7 @@ if [ "$mode" = tmux_all ]; then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else
-      printf 'tmuxpanes=%s\0' "$tp"
+      printf '` + panesKey + `=%s\0' "$tp"
     fi
   else
     printf 'tmuxpanes_err=failed\0'
@@ -1395,7 +1397,8 @@ type convoLocated struct {
 	paneMissing                    bool                 // (the asked tmux pane does not exist)
 	tmuxPanesRaw                   string               // (tmux_all list-panes output)
 	tmuxPanesErr                   string               // (tmux_all list-panes error: "failed" / "truncated")
-	hasTmuxPanes                   bool                 // (true when tmuxpanes= record was present)
+	hasTmuxPanes                   bool                 // (true when tmuxpanes= or tmuxpanes_v2= record was present)
+	tmuxPanesV2                    bool                 // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
 	tmuxExits                      []tmuxExitFileRecord // (captured tmux launch-wrapper exit files)
 	noProc                         bool                 // the host has no /proc
 	fastIncomplete                 bool                 // pane-tree fast locate could not confirm a single candidate
@@ -1514,8 +1517,15 @@ func parseConvoLocate(out string) (l convoLocated) {
 			l.tmuxPanesErr = v
 			continue
 		}
+		if v, ok := strings.CutPrefix(rec, "tmuxpanes_v2="); ok {
+			l.hasTmuxPanes = true
+			l.tmuxPanesV2 = true
+			l.tmuxPanesRaw = v
+			continue
+		}
 		if v, ok := strings.CutPrefix(rec, "tmuxpanes="); ok {
 			l.hasTmuxPanes = true
+			l.tmuxPanesV2 = false
 			l.tmuxPanesRaw = v
 			continue
 		}
@@ -4464,7 +4474,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			boundID := sess.CurrentTmuxSessionID()
 			var paneMatched bool
 			if l.hasTmuxPanes && l.tmuxPanesErr == "" {
-				if rp, forbidden, found := matchPaneInListPanes(parseTmuxListPanes(l.tmuxPanesRaw), tmuxName, boundID, boundSrv, boundSock, tmuxPaneArg); found {
+				if rp, forbidden, found := matchPaneInListPanes(parseTmuxListPanesOpts(l.tmuxPanesRaw, false, l.tmuxPanesV2), tmuxName, boundID, boundSrv, boundSock, tmuxPaneArg); found {
 					paneMatched = true
 					if forbidden {
 						l.paneOther = true

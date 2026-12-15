@@ -395,20 +395,25 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 	// foreground_cwd may likewise be present only on the panes' entry.)
 	named := map[string]string{}
 	paneFgCwd := map[string]string{}
-	paneTermID := map[string]string{}
+	var paneTermID map[string]string
+	if trackExits {
+		paneTermID = map[string]string{}
+	}
 	for _, p := range s.Panes {
 		named[p.ID] = p.Label
 		if p.ForegroundCwd != "" {
 			paneFgCwd[p.ID] = p.ForegroundCwd
 		}
-		if p.TerminalID != "" {
-			paneTermID[p.ID] = p.TerminalID
-		}
-		if p.Agent == "" && !p.Exited && p.ID != "" {
-			if out.shellPanes == nil {
-				out.shellPanes = map[string]string{}
+		if trackExits {
+			if p.TerminalID != "" {
+				paneTermID[p.ID] = p.TerminalID
 			}
-			out.shellPanes[p.ID] = sanitizeTermID(p.TerminalID)
+			if p.Agent == "" && !p.Exited && p.ID != "" {
+				if out.shellPanes == nil {
+					out.shellPanes = map[string]string{}
+				}
+				out.shellPanes[p.ID] = sanitizeTermID(p.TerminalID)
+			}
 		}
 	}
 	agents := s.Agents
@@ -427,7 +432,7 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 		if p.ForegroundCwd == "" {
 			p.ForegroundCwd = paneFgCwd[p.ID]
 		}
-		if p.TerminalID == "" {
+		if trackExits && p.TerminalID == "" {
 			p.TerminalID = paneTermID[p.ID]
 		}
 		cwd := p.WorkCwd()

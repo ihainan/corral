@@ -1115,7 +1115,7 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 	// login shell is fish has not been verified on a real fish binary.
 	sock = sanitizeTmuxSocketArg(sock)
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
-	inner := `exec /bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
+	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
 
 	exitTok := ""
 	if !how.noExitRecord {
@@ -1123,8 +1123,8 @@ func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock s
 	}
 
 	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true), emit the exact
-	// baseline launch script without any tmux version/option/hook probing
-	// (only retaining the outer `exec /bin/sh -c` improvement on inner).
+	// baseline launch script (byte-for-byte identical to origin/main) without
+	// outer exec or any tmux version/option/hook probing.
 	if exitTok == "" {
 		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
@@ -1175,6 +1175,13 @@ case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 		return "/bin/sh -c " + q(outer)
 	}
+
+	// When CORRAL_EXITED_AGENTS is on, prepend outer `exec` so dash /bin/sh
+	// does not stay as a wrapper parent (preserving pane_pid == agent and real
+	// pane_dead_signal on SIGTERM/SIGKILL). The startup dead-check below extends
+	// its wait for POSIX sh so agents that exit or receive SIGTERM within ~4s
+	// of launch are still caught as startup failures.
+	inner = `exec ` + inner
 
 	// Pre-flight check: inspect tmux version (>= 3.2 required for pane-level
 	// pane-died hooks) and user-configured remain-on-exit / pane-died hooks
@@ -1334,7 +1341,15 @@ while [ $i -lt 20 ]; do
   [ "$(tcmd list-panes -t "$t" -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
   i=$((i + 1))
 done
-sleep 1.5; dead` + exitHookSnippet + `
+if [ "$sh" = "sh" ]; then
+  j=0
+  while [ $j -lt 9 ]; do
+    sleep 0.5; dead
+    j=$((j + 1))
+  done
+else
+  sleep 1.5; dead
+fi` + exitHookSnippet + `
 # (The pane it was made with, as tmux said on making it: the one the agent
 # runs in, whichever is active there later. Not split by the shell: zsh
 # does not split words — review fork4b-4.)

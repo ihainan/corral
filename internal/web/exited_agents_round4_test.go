@@ -346,20 +346,16 @@ func TestRound4_FlagOffMatchesMainBaselineComprehensive(t *testing.T) {
 		t.Fatal("exitedAgents pruner goroutine must NOT start when CORRAL_EXITED_AGENTS is off")
 	}
 
-	// 2. tmux launch command with noExitRecord=true matches baseline (no version/hook/option probes).
+	// 2. tmux launch command with noExitRecord=true matches baseline byte-for-byte (no version/hook/option probes, no outer exec).
 	for _, how := range []agentStart{
 		{noExitRecord: true},
 		{noExitRecord: true, inSession: true, targetTmuxSession: "$0"},
 	} {
 		cmd := agentTmuxCmdWithSocket("dev", "/work", "codex", "", how, "")
-		for _, forbidden := range []string{"corral_tmux_ge32", "show-hooks", "show-options", "pane-died", "@corral_starting", "@corral_orig_pid", "exittok"} {
+		for _, forbidden := range []string{"corral_tmux_ge32", "show-hooks", "show-options", "pane-died", "@corral_starting", "@corral_orig_pid", "exittok", "exec /bin/sh -c '\\''export _corral_run"} {
 			if strings.Contains(cmd, forbidden) {
 				t.Fatalf("flag OFF agentTmuxCmdWithSocket(inSession=%v) must not contain %q:\n%s", how.inSession, forbidden, cmd)
 			}
-		}
-		// Permitted single improvement: outer `exec /bin/sh -c` on inner.
-		if !strings.Contains(cmd, "exec /bin/sh -c") {
-			t.Fatalf("expected retained exec /bin/sh -c improvement in cmd:\n%s", cmd)
 		}
 	}
 
@@ -406,14 +402,20 @@ func TestRound4_FlagOffMatchesMainBaselineComprehensive(t *testing.T) {
 	h.srv.noteHerdrPaneEvent("herdr-off-sess-1", "pane_removed", json.RawMessage(`{"pane_id":"w1:p1"}`))
 	h.srv.onSessionBeforeClose(sess, term.StateExited, nil)
 
-	// API checks under flag OFF: /api/bootstrap has exited_agents=false, /api/exited-agents has enabled=false.
+	// API checks under flag OFF: /api/bootstrap has exited_agents=false, and all 3 exited-agent endpoints are unregistered (404).
 	boot := me.do("GET", "/api/bootstrap", nil).json()
 	if boot["exited_agents"] != false {
 		t.Fatalf("flag OFF /api/bootstrap exited_agents = %v, want false", boot["exited_agents"])
 	}
-	exAPI := me.do("GET", "/api/exited-agents", nil).json()
-	if exAPI["enabled"] != false || len(exAPI["agents"].([]any)) != 0 {
-		t.Fatalf("flag OFF /api/exited-agents = %v, want enabled=false agents=[]", exAPI)
+	for _, ep := range []struct{ method, path string }{
+		{"GET", "/api/exited-agents"},
+		{"POST", "/api/exited-agents/seen"},
+		{"POST", "/api/exited-agents/unread"},
+	} {
+		resp := me.do(ep.method, ep.path, nil)
+		if resp.Status != http.StatusNotFound {
+			t.Fatalf("flag OFF %s %s = %d %s, want 404", ep.method, ep.path, resp.Status, resp.Body)
+		}
 	}
 
 	// Verify ZERO rows written to exited_agents and exited_pending_launches tables.
@@ -486,7 +488,7 @@ func TestRound4_UnknownExitDistinguishesIdleVsWorkingAndPending(t *testing.T) {
 	sess.SetTmuxIdentity("$0", "910", "/tmp/tmux-pu.sock")
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
 		return []byte(
-			"tmuxpanes=/tmp/tmux-pu.sock\x1f910\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000000\x1ft\x00" +
+			"tmuxpanes_v2=/tmp/tmux-pu.sock\x1f910\x1f$0\x1fanchor\x1f1\x1f@0\x1f0\x1fsh\x1f1\x1f0\x1f0\x1f%0\x1f0\x1f10\x1f/dev/pts/0\x1fsh\x1f/\x1f1\x1f0\x1f0\x1fh\x1f1700000000\x1ft\x00" +
 				"tmuxexits=v2 " + tok + " 910 1700000000 %9 99 status= signal= ts=100\n\x00" +
 				fmt.Sprintf("hostnow=%d\x00", now.Unix()),
 		), nil

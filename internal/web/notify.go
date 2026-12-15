@@ -1246,16 +1246,17 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		return
 	}
 	if isMoved {
+		if !s.exitedAgentsEnabled() {
+			return
+		}
 		var mv struct {
 			PreviousPaneID string `json:"previous_pane_id"`
 			OldPaneID      string `json:"old_pane_id"`
 			NewPaneID      string `json:"new_pane_id"`
 			PaneID         string `json:"pane_id"`
-			TerminalID     string `json:"terminal_id"`
 			Pane           *struct {
-				PaneID     string `json:"pane_id"`
-				ID         string `json:"id"`
-				TerminalID string `json:"terminal_id"`
+				PaneID string `json:"pane_id"`
+				ID     string `json:"id"`
 			} `json:"pane"`
 		}
 		if json.Unmarshal(data, &mv) != nil {
@@ -1269,51 +1270,39 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		if newID == "" {
 			newID = mv.PaneID
 		}
-		termID := mv.TerminalID
-		if mv.Pane != nil {
-			if newID == "" {
-				if mv.Pane.PaneID != "" {
-					newID = mv.Pane.PaneID
-				} else {
-					newID = mv.Pane.ID
-				}
-			}
-			if termID == "" {
-				termID = mv.Pane.TerminalID
+		if mv.Pane != nil && newID == "" {
+			if mv.Pane.PaneID != "" {
+				newID = mv.Pane.PaneID
+			} else {
+				newID = mv.Pane.ID
 			}
 		}
+		termID := parseHerdrTerminalID(data)
 		if prevID != "" && newID != "" {
 			s.herdrSocks.recordPaneMove(sessionID, prevID, newID, sanitizeTermID(termID))
 		}
 		return
 	}
-	// Decode only pane identity first (identical to 9344b4eb) so unexpected
-	// extra fields (e.g. string "exit_code":"1") on pane_closed / pane_removed
-	// or pane_exited NEVER fail unmarshaling or skip cleanup.
+	// Decode only pane identity first (identical to 9344b4eb / origin/main) so
+	// unexpected extra fields (e.g. string "exit_code":"1" or numeric
+	// "terminal_id":123) on pane_closed / pane_removed / pane_exited NEVER fail
+	// unmarshaling or skip cleanup.
 	var base struct {
-		PaneID     string `json:"pane_id"`
-		TerminalID string `json:"terminal_id"`
-		Pane       *struct {
-			PaneID     string `json:"pane_id"`
-			ID         string `json:"id"`
-			TerminalID string `json:"terminal_id"`
+		PaneID string `json:"pane_id"`
+		Pane   *struct {
+			PaneID string `json:"pane_id"`
+			ID     string `json:"id"`
 		} `json:"pane"`
 	}
 	if json.Unmarshal(data, &base) != nil {
 		return
 	}
 	pid := base.PaneID
-	termID := base.TerminalID
-	if base.Pane != nil {
-		if pid == "" {
-			if base.Pane.PaneID != "" {
-				pid = base.Pane.PaneID
-			} else {
-				pid = base.Pane.ID
-			}
-		}
-		if termID == "" {
-			termID = base.Pane.TerminalID
+	if base.Pane != nil && pid == "" {
+		if base.Pane.PaneID != "" {
+			pid = base.Pane.PaneID
+		} else {
+			pid = base.Pane.ID
 		}
 	}
 	if pid == "" {
@@ -1322,17 +1311,54 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	if isInput {
 		s.notePaneInput(sessionID, pid)
 	} else if isClosed {
-		if isExited {
-			exitCode, sigStr, reason := parseHerdrExitMetadata(data)
-			s.herdrSocks.recordExitEvent(s, sessionID, pid, sanitizeTermID(termID), exitCode, sigStr, reason)
-		} else if s.exitedAgentsEnabled() {
-			s.herdrSocks.notePaneClosedEvent(sessionID, pid, sanitizeTermID(termID))
+		if s.exitedAgentsEnabled() {
+			termID := sanitizeTermID(parseHerdrTerminalID(data))
+			if isExited {
+				exitCode, sigStr, reason := parseHerdrExitMetadata(data)
+				s.herdrSocks.recordExitEvent(s, sessionID, pid, termID, exitCode, sigStr, reason)
+			} else {
+				s.herdrSocks.notePaneClosedEvent(sessionID, pid, termID)
+			}
 		}
 		// Do not clear exited records on pane_closed / pane_removed: herdr emits
 		// pane_removed right after pane_exited when removing the exited pane.
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}
+}
+
+// parseHerdrTerminalID tolerantly extracts a string terminal_id from a herdr
+// event payload (top-level or nested under "pane"), ignoring non-string types
+// (e.g. numbers) so malformed or unexpected terminal_id types never break
+// event handling or notification cleanup.
+func parseHerdrTerminalID(data json.RawMessage) string {
+	var raw struct {
+		TerminalID json.RawMessage `json:"terminal_id"`
+		Pane       *struct {
+			TerminalID json.RawMessage `json:"terminal_id"`
+		} `json:"pane"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return ""
+	}
+	decodeStr := func(b json.RawMessage) string {
+		b = bytes.TrimSpace(b)
+		if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(b, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if s := decodeStr(raw.TerminalID); s != "" {
+		return s
+	}
+	if raw.Pane != nil {
+		return decodeStr(raw.Pane.TerminalID)
+	}
+	return ""
 }
 
 func parseTolerantExitCode(raw json.RawMessage) *int {
