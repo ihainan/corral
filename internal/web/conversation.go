@@ -3084,25 +3084,25 @@ func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
 	}
 }
 
-// invalidateTmuxHost bumps host-level scan generations, clears the watcher's
-// cached snapshot, and nudges a background rescan. Safe while holding st.mu.
-func (s *Server) invalidateTmuxHost(sess *term.Session) {
+// invalidateTmuxHost bumps host scan generations once per missing/moved pane. Safe under st.mu.
+func (s *Server) invalidateTmuxHost(sess *term.Session, pane string) {
 	if s == nil || sess == nil || sess.CurrentPersistence() != store.PersistTmux {
 		return
 	}
-	s.convoScans.invalidate(sess)
-	s.tmuxWatch.invalidate(sess.ID)
+	if s.convoScans.invalidate(sess, pane) {
+		s.tmuxWatch.invalidate(sess.ID)
+		return
+	}
+	s.tmuxWatch.nudge(sess.ID)
 }
 
-// revokeTmuxPaneMoved is the unified path for confirmed pane move/missing:
-// revokes per-pane conversation state and derived caches, invalidates host-level
-// scan caches, and nudges the tmux watcher. Must not be called while holding st.mu.
+// revokeTmuxPaneMoved revokes pane state, invalidates host scans once, and nudges the watcher.
 func (s *Server) revokeTmuxPaneMoved(sess *term.Session, pane string) {
 	if s == nil || sess == nil {
 		return
 	}
 	s.revokeTmuxPaneState(sess, pane)
-	s.invalidateTmuxHost(sess)
+	s.invalidateTmuxHost(sess, pane)
 }
 
 // verifyTmuxPaneAccess confirms pane currently belongs to sess's bound tmux
@@ -3154,6 +3154,7 @@ func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane
 		return convoLocated{}, errPaneUnverified
 	}
 	id := s.ensureTmuxTarget(ctx, sess)
+	liveGen := s.convoScans.currentGen(sess)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	chkRes, chkErr := sshx.Exec(cctx, sess.Client(), tmuxCheckPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, pane), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -3171,6 +3172,9 @@ func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane
 	}
 	if !allowUnverified && chk.tmuxActive != pane && chk.paneTTY == "" {
 		return chk, errPaneUnverified
+	}
+	if pane != "" && (chk.tmuxActive == pane || chk.paneTTY != "") {
+		s.convoScans.clearInvalidPane(sess, liveGen, pane)
 	}
 	return chk, nil
 }
@@ -4044,11 +4048,12 @@ func convoScanHostGenKey(sess *term.Session) convoScanGenKey {
 }
 
 type convoScans struct {
-	mu   sync.Mutex
-	m    map[string]*convoScan
-	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
-	gen  map[convoScanGenKey]uint64
-	now  func() time.Time // optional clock override for tests
+	mu           sync.Mutex
+	m            map[string]*convoScan
+	last         map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
+	gen          map[convoScanGenKey]uint64
+	invalidPanes map[string]map[string]bool // sessID -> panes already invalidated until seen live again
+	now          func() time.Time           // optional clock override for tests
 }
 
 func (c *convoScans) currentGen(sess *term.Session) uint64 {
@@ -4062,16 +4067,26 @@ func (c *convoScans) currentGen(sess *term.Session) uint64 {
 	return g
 }
 
-// invalidate advances the host-level generation for sess's owner+host and
-// drops cached scans from older generations so pre-invalidation snapshots
-// (including in-flight scans or seeds from sibling sessions) cannot be reused.
-func (c *convoScans) invalidate(sess *term.Session) {
+// invalidate advances the host generation once per missing/moved (session, pane).
+func (c *convoScans) invalidate(sess *term.Session, pane string) bool {
 	if c == nil || sess == nil {
-		return
+		return false
 	}
 	gk := convoScanHostGenKey(sess)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if pane != "" {
+		if c.invalidPanes[sess.ID][pane] {
+			return false
+		}
+		if c.invalidPanes == nil || (len(c.invalidPanes) >= 256 && c.invalidPanes[sess.ID] == nil) {
+			c.invalidPanes = map[string]map[string]bool{}
+		}
+		if len(c.invalidPanes[sess.ID]) == 0 || len(c.invalidPanes[sess.ID]) >= 64 {
+			c.invalidPanes[sess.ID] = map[string]bool{}
+		}
+		c.invalidPanes[sess.ID][pane] = true
+	}
 	if c.gen == nil {
 		c.gen = map[convoScanGenKey]uint64{}
 	}
@@ -4091,6 +4106,19 @@ func (c *convoScans) invalidate(sess *term.Session) {
 		if e.genKey == gk && e.gen != curGen {
 			delete(c.last, k)
 		}
+	}
+	return true
+}
+
+func (c *convoScans) clearInvalidPane(sess *term.Session, scanGen uint64, pane string) {
+	if c != nil && sess != nil {
+		c.mu.Lock()
+		if pane == "" {
+			delete(c.invalidPanes, sess.ID)
+		} else if c.gen[convoScanHostGenKey(sess)] == scanGen {
+			delete(c.invalidPanes[sess.ID], pane)
+		}
+		c.mu.Unlock()
 	}
 }
 
@@ -4502,6 +4530,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	} else if !cooldownShared && hasHP && sess.CurrentPersistence() == "herdr" && pane != "" && socket != "" && isOpenCodeAgent(hp.Agent) {
 		ocOnly = true
 	}
+	locateGen := s.convoScans.currentGen(sess)
 	if !cooldownShared && !fastHit && sess.CurrentPersistence() == "tmux" && pane != "" && !hasScanAfter && after.IsZero() {
 		if rp, rl, rat, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheForbidden {
 			oldLog := revokeConvoStateLocked(st)
@@ -4679,7 +4708,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			}
 			s.revokeDerivedPaneCaches(sess, convoStateKey(sess, pane), pane, oldLog)
 			s.looks.forget(sess.ID, pane)
-			s.invalidateTmuxHost(sess)
+			s.invalidateTmuxHost(sess, pane)
 			return errPaneForbidden
 		}
 		in := pane // (herdr: the pane asked of; tmux: pane asked of, or active pane when omitted)
@@ -4694,8 +4723,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		}
 		var p *convoProc
 		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing {
-			s.invalidateTmuxHost(sess)
+			s.invalidateTmuxHost(sess, pane)
 		} else {
+			if sess.CurrentPersistence() == "tmux" && pane != "" && (l.paneTTY != "" || l.tmuxActive == pane) {
+				s.convoScans.clearInvalidPane(sess, locateGen, pane)
+			}
 			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrWantSID(sess, pane))
 		}
 		claudeActiveMiss := false

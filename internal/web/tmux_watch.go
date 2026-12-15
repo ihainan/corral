@@ -5506,6 +5506,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		if w.mgr != nil && w.mgr.s != nil {
+			srv, sock := sess.CurrentTmuxServerIdentity()
+			for _, p := range panes {
+				if sid := sess.CurrentTmuxSessionID(); sid != "" && p.PaneID != "" && p.SessionID == sid && (srv == "" || p.ServerPID == srv) && (sock == "" || p.SocketPath == sock) {
+					w.mgr.s.convoScans.clearInvalidPane(sess, convoGen, p.PaneID)
+				}
+			}
 			for _, p := range it.relocPanes {
 				w.mgr.s.convoRelocNow(sess, p)
 			}
@@ -5598,6 +5604,7 @@ func (s *Server) stopTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.remove(sess)
+	s.convoScans.clearInvalidPane(sess, 0, "")
 }
 
 func (s *Server) nudgeTmuxWatch(sess *term.Session) {

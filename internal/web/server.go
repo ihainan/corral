@@ -326,6 +326,7 @@ func New(d Deps) *Server {
 		s.onSessionEndedForCorrald(sess)
 		s.codexPerms.forgetSession(s, sess.ID)
 		s.newAgents.forgetSession(sess.ID)
+		s.convoScans.clearInvalidPane(sess, 0, "")
 		s.agentLaunchMeta.invalidateSession(sess.ID)
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)

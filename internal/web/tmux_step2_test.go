@@ -1588,7 +1588,7 @@ func TestConvoScansGenerationInvalidation(t *testing.T) {
 
 	// Invalidation bumps generation, drops gen0 cache entries, and rejects stale gen0 seeds.
 	now = now.Add(time.Second)
-	cs.invalidate(sess)
+	cs.invalidate(sess, "")
 	if _, _, _, ok := cs.lastSince(sess, cmd, time.Time{}); ok {
 		t.Fatal("gen0 scan must not be readable after invalidate")
 	}
@@ -1657,7 +1657,7 @@ func TestConvoScansCrossSessionInvalidationAndWaiterRedo(t *testing.T) {
 	time.Sleep(25 * time.Millisecond)
 
 	// Session A invalidates host scans while B's scan #1 is still in flight.
-	cs.invalidate(sessA)
+	cs.invalidate(sessA, "")
 	close(releaseScan1)
 
 	r1 := <-resB
@@ -1685,7 +1685,7 @@ func TestConvoScansCrossSessionInvalidationAndWaiterRedo(t *testing.T) {
 	var calls2 atomic.Int32
 	_, _, _, _, _, err2 := cs2.runWithGate(context.Background(), sessB, cmd, time.Time{}, func(ctx context.Context) ([]byte, bool) {
 		n := calls2.Add(1)
-		cs2.invalidate(sessA) // invalidate during every scan
+		cs2.invalidate(sessA, "") // invalidate during every scan
 		return []byte(fmt.Sprintf("stale-%d", n)), true
 	}, nil)
 	if err2 == nil {
@@ -1824,5 +1824,588 @@ func TestTmuxWatchDiscardedStaleScanPreservesTransitions(t *testing.T) {
 	}
 	if _, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); state != tmuxCacheForbidden {
 		t.Fatalf("recentPane(%%1) = %v, want tmuxCacheForbidden", state)
+	}
+}
+
+// TestTmuxRepeatedMissingPaneDoesNotStarveHostScan reproduces the starvation bug:
+// a scan takes 3s (simulated with controllable clock + gate, no real sleeping)
+// while a page stuck on a missing/moved pane polls every 1s.
+//  1. First miss on (sessA, %1) invalidates once (discarding pre-move scan).
+//  2. Repeated misses on (sessA, %1) during the next 3s scan must NOT bump
+//     snapGen/convoGen again, so the scan publishes and sessB's %2 working->done
+//     transition is observed.
+//  3. Same holds when both sessA (%1) and sessB (%9) on the same host have
+//     missing panes polled repeatedly during an in-flight scan.
+func TestTmuxRepeatedMissingPaneDoesNotStarveHostScan(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	const sidA = "44444444-1111-4222-8333-444444444401"
+	const sidB = "44444444-1111-4222-8333-444444444402"
+	logA := filepath.Join(dir, sidA+".jsonl")
+	logB := filepath.Join(dir, sidB+".jsonl")
+	_ = os.WriteFile(logA, []byte(`{"type":"user","uuid":"u-a","message":{"role":"user","content":"a"}}`+"\n"), 0o644)
+	_ = os.WriteFile(logB, []byte(`{"type":"user","uuid":"u-b","message":{"role":"user","content":"b"}}`+"\n"), 0o644)
+
+	var clockMu sync.Mutex
+	curTime := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	var pane1Missing atomic.Bool
+	var pane9Missing atomic.Bool
+	var pane2Status atomic.Value
+	pane2Status.Store("working")
+
+	buildOut := func(p1Missing bool, p2Status string) []byte {
+		nowUnix := nowFn().Unix()
+		rows := []string{
+			"/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev-a\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fbash\x1f/w\x1f1\x1f0\x1f0\x1fmain",
+			"/tmp/tmux-1000/default\x1f504\x1f$2\x1fdev-b\x1f1\x1f@2\x1f0\x1fwork\x1f1\x1f%2\x1f0\x1f102\x1f/dev/pts/2\x1fclaude\x1f/w\x1f1\x1f0\x1f0\x1fwork",
+		}
+		if !p1Missing {
+			rows = append(rows, "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev-a\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%1\x1f1\x1f101\x1f/dev/pts/1\x1fclaude\x1f/w\x1f0\x1f0\x1f0\x1fother")
+		}
+		return []byte(fmt.Sprintf(
+			"tmuxpanes=%s\x00hostnow=%d\x00"+
+				"pid=202\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/2\ncwd=/w\nanc=102:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,2\nTMUX_PANE=%%2\x00",
+			strings.Join(rows, "\n"), nowUnix, sidB, logB, nowUnix, p2Status,
+		))
+	}
+
+	var gateMu sync.Mutex
+	holdNext := false
+	blockAfter := false
+	scanHeld := make(chan struct{}, 8)
+	var releaseHeld chan struct{}
+	var releaseAfter chan struct{}
+	var scanCount atomic.Int32
+
+	armHold := func() (release func(), unblockAfter func()) {
+		gateMu.Lock()
+		rel := make(chan struct{})
+		aft := make(chan struct{})
+		releaseHeld = rel
+		releaseAfter = aft
+		holdNext = true
+		blockAfter = true
+		gateMu.Unlock()
+		var relOnce, aftOnce sync.Once
+		unblock := func() {
+			aftOnce.Do(func() {
+				gateMu.Lock()
+				blockAfter = false
+				gateMu.Unlock()
+				close(aft)
+			})
+		}
+		t.Cleanup(func() {
+			relOnce.Do(func() { close(rel) })
+			unblock()
+		})
+		return func() { relOnce.Do(func() { close(rel) }) }, unblock
+	}
+
+	h.srv.convoScans.now = nowFn
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.nowFn = nowFn
+	h.srv.tmuxWatch.nudgeDebounce = 5 * time.Millisecond
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		scanCount.Add(1)
+		out := buildOut(pane1Missing.Load(), pane2Status.Load().(string))
+		gateMu.Lock()
+		shouldHold := holdNext
+		rel := releaseHeld
+		shouldBlockAfter := !shouldHold && blockAfter
+		aft := releaseAfter
+		if shouldHold {
+			holdNext = false
+		}
+		gateMu.Unlock()
+		if shouldHold {
+			scanHeld <- struct{}{}
+			select {
+			case <-rel:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else if shouldBlockAfter {
+			select {
+			case <-aft:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return out, nil
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+
+	srv := h.sshServer(dir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev-a"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case cmd == tmuxResolveSessionIDCommand("dev-b"):
+			return sshExecReply("$2 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			return sshExecReply(string(buildOut(pane1Missing.Load(), pane2Status.Load().(string))), 0)
+		case strings.Contains(cmd, "paneother=1") || strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			if strings.Contains(cmd, "%1") && pane1Missing.Load() {
+				return sshExecReply("paneother=1\x00", 0)
+			}
+			if strings.Contains(cmd, "%9") && pane9Missing.Load() {
+				return sshExecReply("panemissing=1\x00", 0)
+			}
+			return sshExecReply("panetty=/dev/pts/1\x00panetitle=work\x00", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev-a",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	srA := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "dev-a"}})
+	mustStatus(t, srA, http.StatusCreated, "open session A")
+	sessIDA := srA.json()["id"].(string)
+	sessA, err := h.terms.Get(h.userID(admin), sessIDA)
+	if err != nil {
+		t.Fatalf("session A missing: %v", err)
+	}
+
+	srB := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "dev-b"}})
+	mustStatus(t, srB, http.StatusCreated, "open session B")
+	sessIDB := srB.json()["id"].(string)
+	sessB, err := h.terms.Get(h.userID(admin), sessIDB)
+	if err != nil {
+		t.Fatalf("session B missing: %v", err)
+	}
+
+	snapAt := func() time.Time {
+		h.srv.tmuxWatch.mu.Lock()
+		w := h.srv.tmuxWatch.sessToHost[sessIDB]
+		h.srv.tmuxWatch.mu.Unlock()
+		if w == nil {
+			return time.Time{}
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.lastSnapAt
+	}
+
+	eventually(t, "initial scan records sessB %2 working", func() bool {
+		_, st, _, ok := h.srv.tmuxWatch.currentRound(sessIDB, "%2")
+		return ok && st == herdr.StatusWorking
+	})
+
+	// Step 1: %1 moves/closes on sessA; first read triggers invalidation once.
+	gen0 := h.srv.convoScans.currentGen(sessA)
+	pane1Missing.Store(true)
+	advanceClock(tmuxRecentSnapTTL + time.Second)
+	r1 := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessIDA), nil)
+	if r1.Status != http.StatusForbidden || r1.code() != "pane_not_in_session" {
+		t.Fatalf("first read of moved %%1 = %d %s, want 403 pane_not_in_session", r1.Status, r1.Body)
+	}
+	gen1 := h.srv.convoScans.currentGen(sessA)
+	if gen1 != gen0+1 {
+		t.Fatalf("first miss on (sessA, %%1) gen = %d, want %d", gen1, gen0+1)
+	}
+	eventually(t, "post-r1 invalidation scan settles", func() bool {
+		return !snapAt().IsZero()
+	})
+
+	// Arm a slow (3s) scan while %2 becomes idle (done); block any follow-up scan
+	// so only the held scan itself can publish the update.
+	pane2Status.Store("idle")
+	rel1, unblock1 := armHold()
+	h.srv.tmuxWatch.nudge(sessIDB)
+	select {
+	case <-scanHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for held slow scan")
+	}
+
+	// Simulate a 3s scan while a page stuck on (sessA, %1) polls every 1s (3 polls during the scan).
+	for sec := 1; sec <= 3; sec++ {
+		advanceClock(time.Second)
+		r := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessIDA), nil)
+		if r.Status != http.StatusForbidden || r.code() != "pane_not_in_session" {
+			t.Fatalf("repeated poll #%d on %%1 = %d %s, want 403 pane_not_in_session", sec, r.Status, r.Body)
+		}
+		if got := h.srv.convoScans.currentGen(sessA); got != gen1 {
+			t.Fatalf("repeated poll #%d bumped convoScans gen from %d to %d", sec, gen1, got)
+		}
+	}
+
+	// Release the 3s scan: THAT exact scan MUST publish (not discarded!) and sessB %2 MUST transition working -> done.
+	rel1()
+	eventually(t, "slow scan publishes itself despite repeated missing-pane polls and sessB %2 becomes done", func() bool {
+		_, st, _, ok := h.srv.tmuxWatch.currentRound(sessIDB, "%2")
+		return !snapAt().IsZero() && ok && st == herdr.StatusDone
+	})
+	unblock1()
+
+	// Step 2: Two sessions on the same host BOTH have missing panes (%1 on sessA, %9 on sessB).
+	pane9Missing.Store(true)
+	advanceClock(tmuxRecentSnapTTL + time.Second)
+	// First miss on (sessB, %9) invalidates once.
+	rB1 := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%259", sessIDB), nil)
+	if rB1.Status == http.StatusOK {
+		t.Fatalf("first read of missing %%9 unexpectedly succeeded: %s", rB1.Body)
+	}
+	gen2 := h.srv.convoScans.currentGen(sessB)
+	if gen2 != gen1+1 {
+		t.Fatalf("first miss on (sessB, %%9) gen = %d, want %d", gen2, gen1+1)
+	}
+	eventually(t, "post-rB1 invalidation scan settles", func() bool {
+		return !snapAt().IsZero()
+	})
+
+	// Arm another slow 3s scan with %2 resuming working; repeatedly poll BOTH (sessA, %1) and (sessB, %9).
+	pane2Status.Store("working")
+	rel2, unblock2 := armHold()
+	h.srv.tmuxWatch.nudge(sessIDB)
+	select {
+	case <-scanHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second held slow scan")
+	}
+	for sec := 1; sec <= 3; sec++ {
+		advanceClock(time.Second)
+		rA := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessIDA), nil)
+		if rA.Status != http.StatusForbidden || rA.code() != "pane_not_in_session" {
+			t.Fatalf("two-session poll #%d on sessA %%1 = %d %s, want 403", sec, rA.Status, rA.Body)
+		}
+		rB := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%259", sessIDB), nil)
+		if rB.Status == http.StatusOK {
+			t.Fatalf("two-session poll #%d on sessB %%9 unexpectedly succeeded: %s", sec, rB.Body)
+		}
+		if got := h.srv.convoScans.currentGen(sessB); got != gen2 {
+			t.Fatalf("two-session poll #%d bumped convoScans gen from %d to %d", sec, gen2, got)
+		}
+	}
+	rel2()
+	eventually(t, "second slow scan publishes itself with both sessions polling missing panes", func() bool {
+		_, st, _, ok := h.srv.tmuxWatch.currentRound(sessIDB, "%2")
+		return !snapAt().IsZero() && ok && st == herdr.StatusWorking
+	})
+	unblock2()
+	_ = scanCount.Load()
+}
+
+// TestTmuxReturnedPaneMovedAgainDiscardsStaleScan proves that once a new
+// snapshot shows a previously invalidated pane back in its session, moving it
+// away a second time MUST invalidate again and discard a scan begun before the
+// second move.
+func TestTmuxReturnedPaneMovedAgainDiscardsStaleScan(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	const sid = "55555555-1111-4222-8333-555555555501"
+	logPath := filepath.Join(dir, sid+".jsonl")
+	_ = os.WriteFile(logPath, []byte(`{"type":"user","uuid":"u-ret","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+
+	var moved atomic.Bool
+	buildOut := func(isMoved bool) []byte {
+		p1Sess := "$0\x1fdev"
+		if isMoved {
+			p1Sess = "$1\x1fother"
+		}
+		row0 := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fbash\x1f/w\x1f1\x1f0\x1f0\x1fmain"
+		row1 := "/tmp/tmux-1000/default\x1f504\x1f" + p1Sess + "\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%1\x1f1\x1f101\x1f/dev/pts/1\x1fclaude\x1f/w\x1f0\x1f0\x1f0\x1fother"
+		nowUnix := time.Now().Unix()
+		return []byte(fmt.Sprintf(
+			"tmuxpanes=%s\n%s\x00hostnow=%d\x00pid=201\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/w\nanc=101:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%1\x00",
+			row0, row1, nowUnix, sid, logPath, nowUnix,
+		))
+	}
+
+	var gateMu sync.Mutex
+	holdNext := false
+	blockAfter := false
+	scanHeld := make(chan struct{}, 4)
+	afterBlocked := make(chan struct{}, 4)
+	var releaseHeld chan struct{}
+	var releaseAfter chan struct{}
+
+	h.srv.tmuxWatch.mu.Lock()
+	h.srv.tmuxWatch.nudgeDebounce = 5 * time.Millisecond
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		out := buildOut(moved.Load())
+		gateMu.Lock()
+		shouldHold := holdNext
+		rel := releaseHeld
+		shouldBlockAfter := !shouldHold && blockAfter
+		aft := releaseAfter
+		if shouldHold {
+			holdNext = false
+		}
+		gateMu.Unlock()
+		if shouldHold {
+			scanHeld <- struct{}{}
+			select {
+			case <-rel:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else if shouldBlockAfter {
+			select {
+			case afterBlocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-aft:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return out, nil
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+
+	srv := h.sshServer(dir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			return sshExecReply(string(buildOut(moved.Load())), 0)
+		case strings.Contains(cmd, "paneother=1") || strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			if moved.Load() {
+				return sshExecReply("paneother=1\x00", 0)
+			}
+			return sshExecReply("panetty=/dev/pts/1\x00panetitle=work\x00", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(hr.json()["id"].(float64))})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+	sess, err := h.terms.Get(h.userID(admin), sessID)
+	if err != nil {
+		t.Fatalf("session missing: %v", err)
+	}
+
+	eventually(t, "initial scan sees %1 in $0", func() bool {
+		_, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL)
+		return state == tmuxCacheHit
+	})
+
+	// Move #1: %1 leaves $0, trigger invalidation via live check.
+	moved.Store(true)
+	h.srv.tmuxWatch.mu.Lock()
+	if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+		w.mu.Lock()
+		w.lastSnapAt = time.Time{}
+		w.mu.Unlock()
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+	r1 := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessID), nil)
+	if r1.Status != http.StatusForbidden || r1.code() != "pane_not_in_session" {
+		t.Fatalf("move #1 read = %d %s, want 403 pane_not_in_session", r1.Status, r1.Body)
+	}
+	eventually(t, "watcher observes move #1", func() bool {
+		_, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL)
+		return state == tmuxCacheForbidden
+	})
+
+	// Return: %1 comes back to $0, watcher snapshot shows %1 back in $0 (must clear invalidation dedup).
+	moved.Store(false)
+	h.srv.tmuxWatch.nudge(sessID)
+	eventually(t, "watcher observes %1 returned to $0", func() bool {
+		_, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL)
+		return state == tmuxCacheHit
+	})
+
+	// Start a scan BEFORE move #2 (captures %1 in $0) and hold it; block any follow-up scan
+	// so once the follow-up scan enters scanFn we know the pre-move-#2 scanOnce has exited.
+	rel := make(chan struct{})
+	aft := make(chan struct{})
+	var relOnce, aftOnce sync.Once
+	t.Cleanup(func() {
+		relOnce.Do(func() { close(rel) })
+		aftOnce.Do(func() {
+			gateMu.Lock()
+			blockAfter = false
+			gateMu.Unlock()
+			close(aft)
+		})
+	})
+	gateMu.Lock()
+	releaseHeld = rel
+	releaseAfter = aft
+	holdNext = true
+	blockAfter = true
+	gateMu.Unlock()
+	h.srv.tmuxWatch.nudge(sessID)
+	select {
+	case <-scanHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-move-#2 scan")
+	}
+
+	// Move #2: %1 leaves $0 again while pre-move-#2 scan is in flight!
+	moved.Store(true)
+	h.srv.tmuxWatch.mu.Lock()
+	if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+		w.mu.Lock()
+		w.lastSnapAt = time.Time{}
+		w.mu.Unlock()
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+	r2 := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessID), nil)
+	if r2.Status != http.StatusForbidden || r2.code() != "pane_not_in_session" {
+		t.Fatalf("move #2 read = %d %s, want 403 pane_not_in_session", r2.Status, r2.Body)
+	}
+
+	// Release pre-move-#2 scan; wait for the post-invalidation rescan to enter scanFn
+	// (proving the pre-move-#2 scanOnce has completely returned).
+	relOnce.Do(func() { close(rel) })
+	select {
+	case <-afterBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-move-#2 rescan to start")
+	}
+	// If the pre-move-#2 scan had NOT been discarded, recentPane would return tmuxCacheHit!
+	if _, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL); state != tmuxCacheMiss {
+		t.Fatalf("after stale pre-move-#2 scan returned, recentPane(%%1) = %v, want tmuxCacheMiss (stale scan must be discarded)", state)
+	}
+
+	// Unblock the fresh post-move-#2 scan and verify it records tmuxCacheForbidden.
+	aftOnce.Do(func() {
+		gateMu.Lock()
+		blockAfter = false
+		gateMu.Unlock()
+		close(aft)
+	})
+	eventually(t, "post-move-#2 fresh scan observes %1 forbidden", func() bool {
+		_, _, _, state := h.srv.tmuxWatch.recentPane(sess, "%1", tmuxRecentSnapTTL)
+		return state == tmuxCacheForbidden
+	})
+}
+
+// TestTmuxRepeatedMissingPaneWithoutWatcherDoesNotStarveConvoScans verifies
+// requirement #3: even for a tmux session with NO tmuxHostWatcher entry in
+// sessToHost, repeated misses on the same (session, pane) do not keep bumping
+// convoScans.gen and starving in-flight shared scans / waiters; seeing the pane
+// live again re-enables invalidation; and session cleanup removes the record.
+func TestTmuxRepeatedMissingPaneWithoutWatcherDoesNotStarveConvoScans(t *testing.T) {
+	h := newHarness(t)
+	srv := h.srv
+	sess := &term.Session{ID: "no-watcher-sess", OwnerID: 9, HostID: 77, HostConfig: "cfg-nw", Persistence: store.PersistTmux, TmuxSession: "dev"}
+	cmd := convoLocateTmuxAllWithSocketAndExits("", false)
+
+	// Confirm session has no watcher in sessToHost.
+	srv.tmuxWatch.mu.Lock()
+	_, hasWatcher := srv.tmuxWatch.sessToHost[sess.ID]
+	srv.tmuxWatch.mu.Unlock()
+	if hasWatcher {
+		t.Fatal("expected session not to have a watcher in sessToHost")
+	}
+
+	// First move/missing invalidates once (gen 0 -> 1).
+	srv.revokeTmuxPaneMoved(sess, "%1")
+	genAfterFirst := srv.convoScans.currentGen(sess)
+	if genAfterFirst != 1 {
+		t.Fatalf("gen after first revokeTmuxPaneMoved = %d, want 1", genAfterFirst)
+	}
+
+	// Start an in-flight shared scan + concurrent waiter on the same host;
+	// repeated revokeTmuxPaneMoved for the same missing (sess, %1) must NOT bump
+	// gen or cause either caller to redo.
+	scanStarted := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var calls atomic.Int32
+	tryAlt := func(ctx context.Context) ([]byte, bool) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(scanStarted)
+			<-releaseScan
+		}
+		return []byte(fmt.Sprintf("scan-%d", n)), true
+	}
+	res1 := make(chan string, 1)
+	go func() {
+		out, _, _, _, _, err := srv.convoScans.runWithGate(context.Background(), sess, cmd, time.Time{}, tryAlt, nil)
+		if err != nil {
+			res1 <- "ERR:" + err.Error()
+			return
+		}
+		res1 <- string(out)
+	}()
+	<-scanStarted
+	res2 := make(chan string, 1)
+	go func() {
+		out, _, _, _, _, err := srv.convoScans.runWithGate(context.Background(), sess, cmd, time.Time{}, tryAlt, nil)
+		if err != nil {
+			res2 <- "ERR:" + err.Error()
+			return
+		}
+		res2 <- string(out)
+	}()
+	eventually(t, "waiter joins in-flight scan", func() bool {
+		srv.convoScans.mu.Lock()
+		defer srv.convoScans.mu.Unlock()
+		return len(srv.convoScans.m) == 1
+	})
+
+	for i := 0; i < 4; i++ {
+		srv.revokeTmuxPaneMoved(sess, "%1")
+	}
+	if got := srv.convoScans.currentGen(sess); got != genAfterFirst {
+		t.Fatalf("repeated revokeTmuxPaneMoved on same missing pane bumped gen from %d to %d", genAfterFirst, got)
+	}
+	close(releaseScan)
+	if got := <-res1; got != "scan-1" {
+		t.Fatalf("starter result = %q, want scan-1 (must not redo)", got)
+	}
+	if got := <-res2; got != "scan-1" {
+		t.Fatalf("waiter result = %q, want scan-1 (must not redo)", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 scan attempt, got %d", calls.Load())
+	}
+
+	// Pane returns (seen live at genAfterFirst) -> subsequent move #2 MUST invalidate again (gen 1 -> 2).
+	srv.convoScans.clearInvalidPane(sess, genAfterFirst, "%1")
+	srv.revokeTmuxPaneMoved(sess, "%1")
+	genAfterSecond := srv.convoScans.currentGen(sess)
+	if genAfterSecond != 2 {
+		t.Fatalf("gen after return + second revokeTmuxPaneMoved = %d, want 2", genAfterSecond)
+	}
+
+	// Stale clearInvalidPane from older gen must NOT clear the newer invalidation.
+	srv.convoScans.clearInvalidPane(sess, genAfterFirst, "%1")
+	srv.revokeTmuxPaneMoved(sess, "%1")
+	if got := srv.convoScans.currentGen(sess); got != genAfterSecond {
+		t.Fatalf("stale clearInvalidPane allowed gen bump from %d to %d", genAfterSecond, got)
+	}
+
+	// Session cleanup removes invalidPanes entry for sess.ID.
+	srv.convoScans.clearInvalidPane(sess, 0, "")
+	srv.convoScans.mu.Lock()
+	_, stillTracked := srv.convoScans.invalidPanes[sess.ID]
+	srv.convoScans.mu.Unlock()
+	if stillTracked {
+		t.Fatal("expected session cleanup to remove invalidPanes record")
 	}
 }
