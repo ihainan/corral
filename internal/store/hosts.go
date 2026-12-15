@@ -383,6 +383,9 @@ func (s *Store) DeleteHost(ctx context.Context, ownerID, id int64) error {
 	}
 	if err == nil {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM approval_receipts WHERE owner_id = ? AND host_id = ?`, ownerID, id)
+		// Intentionally runs even when CORRAL_EXITED_AGENTS is off: a no-op when
+		// the table is empty, and cleans up any historical rows from earlier opt-in runs.
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM exited_agents WHERE owner_id = ? AND host_id = ?`, ownerID, id)
 	}
 	return err
 }

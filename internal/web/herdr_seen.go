@@ -54,7 +54,10 @@ const seenKeptFor = 30 * 24 * time.Hour
 // keeps none open, say). A terminal begun again (herdr started anew) is
 // told by the log, as before.
 type seenRounds struct {
-	id     uint64 // monotonic watcher instance ID assigned by newSeenRounds
+	id uint64 // monotonic watcher instance ID assigned by newSeenRounds
+	// Lock order: seenRounds.mu may call back into herdrSockets.mu (via
+	// sameSessionLocked -> paneSameClaudeProcess -> paneOf). NEVER acquire
+	// seenRounds.mu while holding herdrSockets.mu.
 	mu     sync.Mutex
 	at     map[string]seenRound // pane → the round it is in
 	seen   map[string]seenRound // pane → the round of "done" looked at
@@ -552,6 +555,12 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 	for i := range sum.Workspaces {
 		for j := range sum.Workspaces[i].Agents {
 			a := &sum.Workspaces[i].Agents[j]
+			if a.Exited {
+				// Exited instances manage their own monotonic round and seen/unread
+				// state by instance_id (see exited_agents.go / herdr.go) so they
+				// never collide with live panes sharing the same pane_id.
+				continue
+			}
 			here[a.PaneID] = true
 			if !old && a.Status != herdr.StatusDone {
 				if k, ok := r.prior[a.PaneID]; !ok || !k.Unread {
@@ -793,6 +802,25 @@ func (r *seenRounds) current(pane string) (seenRound, bool) {
 	return x, ok
 }
 
+// snapshotAll returns a point-in-time map of paneID -> current round number so
+// callers (such as herdrSockets.decorateExitsWithServer) can read rounds BEFORE
+// acquiring herdrSockets.mu and avoid lock-order inversion.
+func (r *seenRounds) snapshotAll() map[string]int64 {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.at) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(r.at))
+	for pane, x := range r.at {
+		out[pane] = x.n
+	}
+	return out
+}
+
 // turnStart returns when pane's current working turn began (unix ms on the
 // gateway clock), or 0 when not recorded.
 func (r *seenRounds) turnStart(pane string) int64 {
@@ -894,6 +922,9 @@ func (r *seenRounds) withSeen(sum herdrSummary) herdrSummary {
 	for i, w := range sum.Workspaces {
 		w.Agents = append(make([]herdrAgent, 0, len(w.Agents)), w.Agents...) // (none: [], not null)
 		for j, a := range w.Agents {
+			if a.Exited {
+				continue
+			}
 			if u, ok := r.unread[a.PaneID]; ok && u == a.Round && a.Round != 0 && (a.Status == herdr.StatusIdle || a.Status == herdr.StatusDone) {
 				w.Agents[j].Status = herdr.StatusDone
 				continue

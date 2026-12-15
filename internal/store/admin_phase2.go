@@ -88,11 +88,14 @@ func (s *Store) DeleteUserGuarded(ctx context.Context, id, actorID int64) (*Dele
 	}
 
 	// Delete tables that hold user-owned rows without FK cascade to users(id).
+	// exited_agents is cleaned unconditionally even when CORRAL_EXITED_AGENTS is off
+	// (no-op on an empty table; cleans up historical rows if it was previously enabled).
 	for _, stmt := range []string{
 		`DELETE FROM recordings WHERE owner_id = ?`,
 		`DELETE FROM agent_seen WHERE owner_id = ?`,
 		`DELETE FROM agent_lineage WHERE owner_id = ?`,
 		`DELETE FROM settings_pending WHERE owner_id = ?`,
+		`DELETE FROM exited_agents WHERE owner_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
 			return nil, err

@@ -166,7 +166,8 @@ export interface ConvoAgent {
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
   interrupted?: boolean // latest ended turn was interrupted by the user
-  exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!)
+  exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!) or process exit
+  exitAbnormal?: boolean // process exited abnormally (non-zero exit code / signal / crash / unknown mid-work)
   since?: number // reconciled status-change timestamp (shared with sidebar row)
 }
 
@@ -2236,6 +2237,18 @@ export function ConversationView({
   else if (convo.status === 'none') {
     if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
       body = null
+    } else if (agent?.exited) {
+      const exitedBody = agent.exitAbnormal
+        ? (agent.failed ? failedWhy(agent.failed) : '') || t('convo.failed.exit_unknown')
+        : t('agents.exitedSend')
+      body = (
+        <ConvoEmptyState
+          icon={<AgentIcon program={stateProgram} size={40} />}
+          title={t('convo.status.exited')}
+          body={exitedBody}
+          action={selfKey?.startsWith('exited-inst|') ? undefined : terminalAction}
+        />
+      )
     } else {
       const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
       const effectiveNoneKey: I18nKey =
@@ -2418,7 +2431,7 @@ export function ConversationView({
     } else if (barDisplay.primary === 'blocked') {
       status = t('convo.status.blocked')
     } else if (barDisplay.primary === 'failed') {
-      status = t('convo.status.failed')
+      status = agent.exited && agent.exitAbnormal ? failedWhy(agent.failed || 'exit_unknown') : t('convo.status.failed')
     } else if (barDisplay.primary === 'stale') {
       status = t('convo.status.bgStale')
     } else if (barDisplay.primary === 'done') {
@@ -2434,7 +2447,10 @@ export function ConversationView({
     } else if (barDisplay.primary === 'bg') {
       if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
-      status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      status =
+        agent.exited && agent.exitAbnormal
+          ? failedWhy(agent.failed || 'exit_unknown')
+          : t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
       status = t(
         agent.exited
@@ -6284,7 +6300,11 @@ const FAILED_KINDS: Record<string, I18nKey> = {
 }
 export const failedWhy = (kind: string) => {
   if (kind.startsWith('exit_code:')) return t('convo.failed.exit_code', { code: kind.slice('exit_code:'.length) })
-  if (kind.startsWith('exit_signal:')) return t('convo.failed.exit_signal', { signal: kind.slice('exit_signal:'.length) })
+  if (kind.startsWith('exit_signal:')) {
+    const sig = kind.slice('exit_signal:'.length)
+    return /^\d+$/.test(sig) ? t('convo.failed.exit_signal_num', { signal: sig }) : t('convo.failed.exit_signal', { signal: sig })
+  }
+  if (kind === 'exit_unknown') return t('convo.failed.exit_unknown')
   if (kind === 'crash') return t('convo.failed.crash')
   return t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
 }
@@ -7393,6 +7413,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
           const failed = display.primary === 'failed' ? r.failed : undefined
           const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+          const exitAbnormal = !r.lost && !r.reconnecting && !!r.exited && !!r.exitAbnormal
+          const exitFailKind = exitAbnormal ? r.failed || 'exit_unknown' : undefined
           const exited = !r.lost && !r.reconnecting && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.exited
           // (At rest, nothing to say of it but when; interrupted/exited turns explicitly say so.)
           const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted || exited
@@ -7450,7 +7472,12 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   </span>
                 )}
                 {exitedTag && (
-                  <span className="convo-list-exited" data-exited="">
+                  <span
+                    className={'convo-list-exited' + (exitAbnormal ? ' is-abnormal' : '')}
+                    data-exited=""
+                    data-exit-abnormal={exitAbnormal ? '1' : undefined}
+                    title={exitFailKind ? failedWhy(exitFailKind) : undefined}
+                  >
                     {t('convo.status.exited')}
                   </span>
                 )}
@@ -7639,8 +7666,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   </span>
                 )}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
-                {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
-                {!(r.status === 'blocked' && r.now) && !failed && r.worktree && (
+                {(failed || (exited && exitFailKind)) && <span className="convo-list-now is-failed">{failedWhy((failed || exitFailKind)!)}</span>}
+                {!(r.status === 'blocked' && r.now) && !failed && !(exited && exitFailKind) && r.worktree && (
                   <span className="convo-list-now convo-list-wt" title={r.worktree.title}>
                     <GitFork size={11} className="convo-list-wt-ic" aria-hidden="true" />
                     <span className="convo-list-wt-text">{r.worktree.label}</span>

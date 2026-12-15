@@ -46,7 +46,7 @@ export interface Bootstrap {
   require_totp?: boolean // security policy: require two-step sign-in for password logins
   forbid_saved_password?: boolean // security policy: forbid saving host passwords
   personal_access_tokens?: boolean // whether personal access tokens (/api/v1) are allowed
-  exited_agents?: boolean // experimental: retain exited agent rows (CORRAL_EXITED_AGENTS)
+  exited_agents?: boolean // retain exited agent rows (CORRAL_EXITED_AGENTS, experimental, disabled by default)
 }
 
 export type CapState = 'installed' | 'missing' | 'broken' | 'unknown'
@@ -221,7 +221,10 @@ export interface SessionInfo {
   title: string
   recording?: boolean // its output is being recorded
   watching?: number // windows of others watching it
-  meta?: HerdrSummary | TmuxSummary | SessionMetaNotice // last side information published by the session
+  meta?: HerdrSummary | TmuxSummary
+  // Client-only marker for synthetic SessionInfo wrappers built from /api/exited-agents
+  // when the original tmux/herdr session is no longer running.
+  standalone_exited?: boolean | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   tmux_session_id?: string // immutable tmux #{session_id} ($N)
@@ -806,7 +809,8 @@ export interface HerdrAgent {
   bg_since?: number
   // Claude Code done or idle: the kind of the API error its turn ended on ("rate_limit", "server_error", …).
   failed?: string
-  // Exited process metadata (herdr / tmux remain-on-exit): normal exit vs abnormal (non-zero code / signal / crash).
+  // Exited process metadata (herdr / tmux): instance identity, normal vs abnormal exit.
+  instance_id?: string
   exited?: boolean
   exit_code?: number
   exit_signal?: string
@@ -851,6 +855,18 @@ export interface HerdrAgent {
   // Linked git worktree metadata resolved by the gateway in the background
   // (omitted for main checkouts, non-repos, or while unknown).
   worktree?: AgentWorktree
+}
+
+export interface ExitedAgentItem {
+  host_id: number
+  host_name: string
+  backend: 'herdr' | 'tmux'
+  mux_session?: string
+  session_id?: string
+  workspace_id?: string
+  workspace_label?: string
+  workspace_num?: number
+  agent: HerdrAgent
 }
 
 export interface HerdrWorkspace {
