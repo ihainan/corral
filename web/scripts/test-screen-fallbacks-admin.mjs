@@ -384,6 +384,8 @@ function createStubGateway() {
     setEmpty: () => { records = [] },
     bumpFirstRecordFailShape: (nextShape) => {
       if (records[0]) {
+        records[0].hit_count += 1
+        records[0].last_seen_at = new Date(Date.now()).toISOString()
         records[0].fail_shape = nextShape
         records[0].shapes = [...records[0].shapes.slice(0, -1), nextShape]
       }
@@ -986,9 +988,86 @@ async function runBrowserTests(bin) {
       window.dispatchEvent(new PopStateEvent('popstate'))
     })()`)
     await waitFor(`document.querySelectorAll('[role="tab"]')[1]?.getAttribute('aria-selected') === 'true'`, 'URL change to ?tab=refusals switches tab')
-    // Manual click still works without breaking tab switching.
+    // Manual click syncs URL via replaceState (no history push) so clicking a notification
+    // for the original tab later still navigates and switches tabs (Round 4 Item 6 Trigger 1).
+    const histLenBefore = await evalJS(`history.length`)
     await evalJS(`document.querySelectorAll('[role="tab"]')[0].click()`)
     await waitFor(`document.querySelectorAll('[role="tab"]')[0]?.getAttribute('aria-selected') === 'true'`, 'manual click switches back to audit tab')
+    const afterManual = await evalJS(`({ search: location.search, len: history.length })`)
+    assert.equal(afterManual.search, '', 'manual switch to audit tab must sync URL search (remove ?tab=)')
+    assert.equal(afterManual.len, histLenBefore, 'manual tab switch must use replaceState (no extra history entry)')
+
+    // Round 4 Item 6 Trigger 2: Service Worker `open` message (notifyopen onOpenRequest path)
+    // updates URL via replaceState and switches active tab to fallbacks / refusals immediately.
+    await evalJS(`navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { t: 'open', url: '/admin/audit?tab=fallbacks' } }))`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[2]?.getAttribute('aria-selected') === 'true'`, 'SW open message switches to fallbacks tab')
+    await evalJS(`navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { t: 'open', url: '/admin/audit?tab=refusals' } }))`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[1]?.getAttribute('aria-selected') === 'true'`, 'SW open message switches to refusals tab')
+
+    // Round 4 Item 5: Filter change & tab re-entry must invalidate stale detail cache when
+    // hit_count / last_seen_at changed and refetch visible detail.
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 3`, 'r4 item 5 ready')
+    await evalJS(`document.querySelector('.desk-fallbacks tbody tr[data-shape="a1b2c3d4e5f60718"]').click()`)
+    await waitFor(`!!document.querySelector('.desk-aside [data-fail-line="true"]')`, 'r4 item 5 initial detail')
+    gw.bumpFirstRecordFailShape('──── FILTER_FRESH 8888 ────')
+    gw.state.delivered.length = 0
+    await evalJS(`(() => {
+      const sel = document.querySelector('select[aria-label="按智能体筛选"]')
+      const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')
+      desc.set.call(sel, 'claude')
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await waitDelivered((d) => d.kind === 'list' && d.agent === 'claude', 'r4 item 5 filtered list delivered')
+    await waitDelivered((d) => d.kind === 'detail' && d.hash === 'a1b2c3d4e5f60718', 'r4 item 5 detail refetched after filter')
+    await waitFor(
+      `(document.querySelector('.desk-aside .fallback-fail-pre')?.textContent || '').includes('FILTER_FRESH')`,
+      'r4 item 5 detail updated after filter',
+    )
+    // Switch tab away and back after another update -> detail must refetch again!
+    await evalJS(`document.querySelectorAll('[role="tab"]')[0].click()`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[0]?.getAttribute('aria-selected') === 'true'`, 'switched to audit tab')
+    gw.bumpFirstRecordFailShape('──── REENTER_FRESH 9999 ────')
+    gw.state.delivered.length = 0
+    await evalJS(`document.querySelectorAll('[role="tab"]')[2].click()`)
+    await waitDelivered((d) => d.kind === 'list', 'r4 item 5 re-enter list delivered')
+    await waitDelivered((d) => d.kind === 'detail' && d.hash === 'a1b2c3d4e5f60718', 'r4 item 5 detail refetched after tab re-entry')
+    await waitFor(
+      `(document.querySelector('.desk-aside .fallback-fail-pre')?.textContent || '').includes('REENTER_FRESH')`,
+      'r4 item 5 detail updated after tab re-entry',
+    )
+
+    // Round 4 Item 8: Activating a reason filter chip keeps chips mounted and preserves
+    // keyboard focus during loading (does not drop focus to document.body).
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.fallback-chip').length === 3`, 'r4 item 8 chips ready')
+    const releaseChipList = gw.holdNextList()
+    const chipFocusWhileLoading = await evalJS(`(() => {
+      const chip = document.querySelector('.fallback-chip')
+      chip.focus()
+      chip.click()
+      return {
+        chipCount: document.querySelectorAll('.fallback-chip').length,
+        sameFocused: document.activeElement === chip,
+        tag: document.activeElement?.tagName || '',
+      }
+    })()`)
+    // Wait one tick for React re-render while list request is still held.
+    await new Promise((r) => setTimeout(r, 80))
+    const chipFocusAfterRender = await evalJS(`(() => {
+      const active = document.activeElement
+      return {
+        chipCount: document.querySelectorAll('.fallback-chip').length,
+        isChipFocused: !!active && active.classList.contains('fallback-chip'),
+        tag: active?.tagName || '',
+      }
+    })()`)
+    releaseChipList()
+    await waitDelivered((d) => d.kind === 'list', 'r4 item 8 chip list delivered')
+    assert.ok(chipFocusWhileLoading.chipCount >= 3 && chipFocusAfterRender.chipCount >= 3, 'reason filter chips must stay mounted during loading')
+    assert.equal(chipFocusAfterRender.isChipFocused, true, `keyboard focus must remain on chip during loading, got activeElement=${chipFocusAfterRender.tag}`)
 
     assert.equal(pageErrors.length, 0, `unexpected browser runtime errors: ${pageErrors.join('; ')}`)
     console.log('test-screen-fallbacks-admin: all real Chrome behavior and layout checks passed')

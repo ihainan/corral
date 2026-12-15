@@ -126,6 +126,36 @@ assert.equal(repClipped.shapes.length, 24)
 assert.equal(repClipped.fail_line, 3)
 assert.equal(repClipped.fail_index, -1, 'fail_line sliced out of last 24 non-blank shapes must yield fail_index = -1')
 
+// 4b. Round 4 Item 7: Codex plan bad tail with separator line or blank line before
+//     failing footer line must report exact original lineIndex and matching fail_index.
+{
+  const codexPlanWithRule = [
+    'Implement this plan?',
+    '› 1. Yes',
+    '  2. No',
+    '──────────',
+    'Enter to confirm',
+  ].join('\n')
+  const repRule = buildFallbackReport('codex', codexPlanWithRule)
+  assert.equal(repRule.rule, 'codex_plan_bad_tail')
+  assert.equal(repRule.fail_line, 4, 'Codex plan with divider must point fail_line to line 4 (not divider line 3)')
+  assert.equal(repRule.fail_index, 4, 'Codex plan with divider must point fail_index to shapes[4]')
+  assert.equal(repRule.shapes[repRule.fail_index], repRule.fail_shape, 'shapes[fail_index] must equal fail_shape')
+
+  const codexPlanWithBlank = [
+    'Implement this plan?',
+    '› 1. Yes',
+    '  2. No',
+    '',
+    'Enter to confirm',
+  ].join('\n')
+  const repBlank = buildFallbackReport('codex', codexPlanWithBlank)
+  assert.equal(repBlank.rule, 'codex_plan_bad_tail')
+  assert.equal(repBlank.fail_line, 4, 'Codex plan with blank line must point fail_line to line 4')
+  assert.equal(repBlank.fail_index, 3, 'Codex plan with blank line must point fail_index to shapes[3] (not -1)')
+  assert.equal(repBlank.shapes[repBlank.fail_index], repBlank.fail_shape, 'shapes[fail_index] must equal fail_shape')
+}
+
 // 5. Cross-language shared fixture test: TS coarsenShapeLine & coarseFallbackSignature must
 //    match internal/web/testdata/screen_fallback_coarse_cases.json byte-for-byte with Go.
 {
@@ -170,23 +200,33 @@ assert.equal(repClipped.fail_index, -1, 'fail_line sliced out of last 24 non-bla
     assert.equal(got, fc.want, `lineShape(${fc.name}: ${JSON.stringify(fc.raw)}) mismatch`)
     assert.equal(lineShape(got), got, `lineShape(${fc.name}) must be idempotent`)
   }
-  assert.ok(fixture.qr_screens.length >= 2, 'shared fixture must include qr_screens cases')
-  const qrSigs = fixture.qr_screens.map((qr) => {
-    const foldedShapes = qr.lines.map((l) => {
-      const out = lineShape(l)
-      assert.equal(hasBlockChar(out), false, `QR ${qr.name} leaked block element: ${out}`)
-      return out
-    })
-    const failShape = lineShape(qr.fail_line_raw)
-    assert.equal(hasBlockChar(failShape), false, `QR ${qr.name} fail_shape leaked block element: ${failShape}`)
+  // All 4 QR representations (##, **, ●●, █▀▄) × 2 distinct payloads must collapse
+  // via buildFallbackReport to the exact same 3 lines (header, "#", footer) with zero
+  // block chars or QR matrices left, and produce identical coarse signatures.
+  assert.ok(fixture.qr_screens.length >= 8, 'shared fixture must include all 4 QR formats × 2 payloads')
+  const qrReports = fixture.qr_screens.map((qr) => {
+    const rep = buildFallbackReport(qr.agent, qr.lines.join('\n'))
+    const joined = JSON.stringify(rep)
+    assert.equal(hasBlockChar(joined), false, `QR ${qr.name} leaked block element: ${joined}`)
+    assert.equal(rep.shapes.length, 3, `QR ${qr.name} expected 3 collapsed lines, got ${rep.shapes.length}: ${JSON.stringify(rep.shapes)}`)
+    assert.equal(rep.shapes[1], '#', `QR ${qr.name} graphic block must collapse to single "#"`)
+    assert.ok(!joined.includes('##') && !joined.includes('●●'), `QR ${qr.name} leaked ASCII/dot QR modules: ${joined}`)
     return {
-      foldedShapes,
-      failShape,
-      sig: coarseFallbackSignature(qr.agent, qr.rule, failShape, foldedShapes),
+      name: qr.name,
+      shapes: rep.shapes,
+      sig: coarseFallbackSignature(rep.agent, rep.rule, rep.fail_shape, rep.shapes),
     }
   })
-  assert.equal(qrSigs[0].failShape, qrSigs[1].failShape, 'distinct QR code rows must fold to identical fail_shape')
-  assert.equal(qrSigs[0].sig, qrSigs[1].sig, 'distinct QR code screens must produce identical coarse signatures')
+  for (let i = 1; i < qrReports.length; i++) {
+    assert.deepEqual(qrReports[i].shapes, qrReports[0].shapes, `QR ${qrReports[i].name} shapes differed from ${qrReports[0].name}`)
+    assert.equal(qrReports[i].sig, qrReports[0].sig, `QR ${qrReports[i].name} signature differed from ${qrReports[0].name}`)
+  }
+
+  // Real waiting-screen fixtures must NOT be altered by graphic-region collapsing.
+  const realSample = readFileSync(resolve(rootDir, 'internal/convo/testdata/prompt-semantic/real-2.1.341-askmulti-q1.txt'), 'utf8')
+  const realRep = buildFallbackReport('claude', realSample)
+  assert.ok(realRep.shapes.length >= 10, `real ask dialog should keep all dialog lines, got ${realRep.shapes.length}`)
+  assert.ok(realRep.shapes.some((l) => l.startsWith('────')), 'real ask dialog horizontal rule must stay intact')
 }
 
 // 6. Client 10-minute dedup uses the exact same coarse signature as server shape_hash.

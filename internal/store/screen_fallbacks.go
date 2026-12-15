@@ -117,9 +117,60 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 	results := make([]ScreenFallbackUpsertResult, 0, len(items))
 	nowMs := s.now().UnixMilli()
 
+	// Check which referenced user IDs still exist in users inside this transaction
+	// so delayed batches never re-associate deleted users or restore their host info,
+	// while still counting anonymous hits and never rolling back the batch.
+	userIDSet := make(map[int64]struct{})
+	for _, item := range items {
+		if item.LastUserID > 0 {
+			userIDSet[item.LastUserID] = struct{}{}
+		}
+		for uid := range item.Users {
+			if uid > 0 {
+				userIDSet[uid] = struct{}{}
+			}
+		}
+	}
+	existingUsers := make(map[int64]bool, len(userIDSet))
+	if len(userIDSet) > 0 {
+		placeholders := make([]string, 0, len(userIDSet))
+		uArgs := make([]any, 0, len(userIDSet))
+		for uid := range userIDSet {
+			placeholders = append(placeholders, "?")
+			uArgs = append(uArgs, uid)
+		}
+		uRows, err := tx.QueryContext(ctx,
+			`SELECT id FROM users WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+			uArgs...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for uRows.Next() {
+			var uid int64
+			if err := uRows.Scan(&uid); err != nil {
+				uRows.Close()
+				return nil, err
+			}
+			existingUsers[uid] = true
+		}
+		uRows.Close()
+		if err := uRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	for _, item := range items {
 		if item.ShapeHash == "" || item.DeltaCount <= 0 {
 			continue
+		}
+		lastUserID := item.LastUserID
+		lastHostID := item.LastHostID
+		lastHostName := item.LastHostName
+		if lastUserID > 0 && !existingUsers[lastUserID] {
+			lastUserID = 0
+			lastHostID = 0
+			lastHostName = ""
 		}
 		firstMs := item.FirstSeenAtMs
 		if firstMs <= 0 {
@@ -154,7 +205,7 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 					first_seen_at, last_seen_at, hit_count, last_user_id, last_host_id, last_host_name, notified_milestone
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 				item.ShapeHash, item.Agent, item.AgentVersion, item.Rule, item.FailLine, item.FailIndex, item.FailShape, shapesJSON, item.Lines,
-				firstMs, lastMs, item.DeltaCount, item.LastUserID, item.LastHostID, item.LastHostName,
+				firstMs, lastMs, item.DeltaCount, lastUserID, lastHostID, lastHostName,
 			)
 			if err != nil {
 				return nil, err
@@ -186,9 +237,9 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 				firstMs,
 				lastMs,
 				item.DeltaCount,
-				lastMs, item.LastUserID,
-				lastMs, item.LastHostID,
-				lastMs, item.LastHostName,
+				lastMs, lastUserID,
+				lastMs, lastHostID,
+				lastMs, lastHostName,
 				item.ShapeHash,
 			)
 			if err != nil {
@@ -212,7 +263,7 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 		}
 
 		for uid, seenAt := range item.Users {
-			if uid <= 0 {
+			if uid <= 0 || !existingUsers[uid] {
 				continue
 			}
 			if seenAt <= 0 {

@@ -23,6 +23,15 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	dayMinus1 := base.Add(-24 * time.Hour).Format("2006-01-02")
 	dayMinus2 := base.Add(-48 * time.Hour).Format("2006-01-02")
 
+	u1, err := s.CreateUser(ctx, "u1", "User 1", "hash1", RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser u1: %v", err)
+	}
+	u2, err := s.CreateUser(ctx, "u2", "User 2", "hash2", RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser u2: %v", err)
+	}
+
 	const maxAge = 90 * 24 * time.Hour
 
 	// 1. First upsert creates a new shape with fail_index, daily count, and user count.
@@ -41,8 +50,8 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			LastSeenAtMs:  base.Add(-24 * time.Hour).UnixMilli(),
 			DeltaCount:    3,
 			DailyDeltas:   map[string]int64{dayMinus1: 3},
-			Users:         map[int64]int64{1: base.Add(-24 * time.Hour).UnixMilli()},
-			LastUserID:    1,
+			Users:         map[int64]int64{u1.ID: base.Add(-24 * time.Hour).UnixMilli()},
+			LastUserID:    u1.ID,
 			LastHostID:    10,
 			LastHostName:  "gpu-01",
 		},
@@ -92,8 +101,8 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			LastSeenAtMs:  base.UnixMilli(),
 			DeltaCount:    7,
 			DailyDeltas:   map[string]int64{day0: 7},
-			Users:         map[int64]int64{2: base.UnixMilli()},
-			LastUserID:    2,
+			Users:         map[int64]int64{u2.ID: base.UnixMilli()},
+			LastUserID:    u2.ID,
 			LastHostID:    11,
 			LastHostName:  "gpu-02",
 		},
@@ -122,8 +131,8 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			LastSeenAtMs:  olderTs.UnixMilli(),
 			DeltaCount:    1,
 			DailyDeltas:   map[string]int64{dayMinus2: 1},
-			Users:         map[int64]int64{1: olderTs.UnixMilli()},
-			LastUserID:    1,
+			Users:         map[int64]int64{u1.ID: olderTs.UnixMilli()},
+			LastUserID:    u1.ID,
 			LastHostID:    9,
 			LastHostName:  "stale-host",
 		},
@@ -137,7 +146,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetScreenFallback: %v", err)
 	}
-	if got.HitCount != 11 || got.UserCount != 2 || got.LastUserID != 2 || got.LastHostName != "gpu-02" || got.AgentVersion != "2.1.345" {
+	if got.HitCount != 11 || got.UserCount != 2 || got.LastUserID != u2.ID || got.LastHostName != "gpu-02" || got.AgentVersion != "2.1.345" {
 		t.Fatalf("GetScreenFallback metadata = %+v", got)
 	}
 	if got.FailLine != 14 || got.FailIndex != 2 || got.FailShape != "AAAAAA 99" || got.Lines != 15 || got.ShapesJSON != `["❯ 9# AAAA","  9# AAAA","AAAAAA 99"]` {
@@ -318,7 +327,30 @@ func TestScreenFallbackUsersPruneByOwnLastSeenIndexAndUserDelete(t *testing.T) {
 		t.Fatalf("expired screen_fallback_users row survived PruneScreenFallbacks")
 	}
 
-	// Deleting uFresh via DeleteUserGuarded must also remove their screen_fallback_users row.
+	// Deleting uFresh via DeleteUserGuarded must remove their screen_fallback_users row
+	// AND clear last_user_id / last_host_id / last_host_name on screen_fallbacks in the same tx.
+	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
+		{
+			ShapeHash:     "userprune0000001",
+			Agent:         "claude",
+			Rule:          "ask_bad_tail",
+			FailLine:      1,
+			FailIndex:     0,
+			FailShape:     "AAA",
+			ShapesJSON:    `["AAA"]`,
+			Lines:         2,
+			FirstSeenAtMs: freshMs,
+			LastSeenAtMs:  freshMs + 1000,
+			DeltaCount:    1,
+			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 1},
+			Users:         map[int64]int64{uFresh.ID: freshMs + 1000},
+			LastUserID:    uFresh.ID,
+			LastHostID:    77,
+			LastHostName:  "fresh-host.internal",
+		},
+	}); err != nil {
+		t.Fatalf("seed host metadata before delete: %v", err)
+	}
 	if err := s.SetDisabled(ctx, uFresh.ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -335,6 +367,55 @@ func TestScreenFallbackUsersPruneByOwnLastSeenIndexAndUserDelete(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("screen_fallback_users rows survived DeleteUserGuarded: got %d", remaining)
 	}
+	rowAfterDel, _, err := s.GetScreenFallback(ctx, "userprune0000001", maxAge, 14, now)
+	if err != nil {
+		t.Fatalf("GetScreenFallback after DeleteUserGuarded: %v", err)
+	}
+	if rowAfterDel.LastUserID != 0 || rowAfterDel.LastHostID != 0 || rowAfterDel.LastHostName != "" {
+		t.Fatalf("DeleteUserGuarded must clear main-table identity/host fields, got %+v", rowAfterDel)
+	}
+
+	// A delayed batch referencing the already-deleted user alongside an active user
+	// must NOT fail or re-insert the deleted user; counts still accumulate and active user is kept.
+	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
+		{
+			ShapeHash:     "userprune0000001",
+			Agent:         "claude",
+			Rule:          "ask_bad_tail",
+			FailLine:      1,
+			FailIndex:     0,
+			FailShape:     "AAA",
+			ShapesJSON:    `["AAA"]`,
+			Lines:         2,
+			FirstSeenAtMs: freshMs + 2000,
+			LastSeenAtMs:  freshMs + 2000,
+			DeltaCount:    2,
+			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 2},
+			Users:         map[int64]int64{uFresh.ID: freshMs + 2000, admin.ID: freshMs + 2000},
+			LastUserID:    uFresh.ID,
+			LastHostID:    88,
+			LastHostName:  "ghost-host",
+		},
+	}); err != nil {
+		t.Fatalf("delayed batch with deleted user must succeed without rolling back: %v", err)
+	}
+	var ghostRows int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM screen_fallback_users WHERE user_id = ?`,
+		uFresh.ID,
+	).Scan(&ghostRows); err != nil {
+		t.Fatal(err)
+	}
+	if ghostRows != 0 {
+		t.Fatalf("delayed batch re-inserted deleted user into screen_fallback_users: got %d", ghostRows)
+	}
+	rowDelayed, _, err := s.GetScreenFallback(ctx, "userprune0000001", maxAge, 14, now)
+	if err != nil {
+		t.Fatalf("GetScreenFallback after delayed batch: %v", err)
+	}
+	if rowDelayed.HitCount != 5 || rowDelayed.UserCount != 1 || rowDelayed.LastUserID != 0 || rowDelayed.LastHostID != 0 || rowDelayed.LastHostName != "" {
+		t.Fatalf("delayed batch with deleted user: got %+v (want HitCount=5 UserCount=1 cleared identity/host)", rowDelayed)
+	}
 }
 
 func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
@@ -348,6 +429,15 @@ func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	t1 := now.Add(-2 * time.Minute).UnixMilli()
 	t2 := now.Add(-1 * time.Minute).UnixMilli()
+
+	uA, err := s.CreateUser(ctx, "snap_a", "Snap A", "hashA", RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uB, err := s.CreateUser(ctx, "snap_b", "Snap B", "hashB", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Report 1 has full user/host/version metadata.
 	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
@@ -365,8 +455,8 @@ func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
 			LastSeenAtMs:  t1,
 			DeltaCount:    1,
 			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 1},
-			Users:         map[int64]int64{10: t1},
-			LastUserID:    10,
+			Users:         map[int64]int64{uA.ID: t1},
+			LastUserID:    uA.ID,
 			LastHostID:    20,
 			LastHostName:  "prod-1",
 		},
@@ -374,7 +464,7 @@ func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
 		t.Fatalf("first upsert: %v", err)
 	}
 
-	// Report 2 is newer, has user 11, but NO host/version metadata -> must overwrite missing fields to empty/0!
+	// Report 2 is newer, has user uB, but NO host/version metadata -> must overwrite missing fields to empty/0!
 	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
 		{
 			ShapeHash:     "snap000000000001",
@@ -390,8 +480,8 @@ func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
 			LastSeenAtMs:  t2,
 			DeltaCount:    1,
 			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 1},
-			Users:         map[int64]int64{11: t2},
-			LastUserID:    11,
+			Users:         map[int64]int64{uB.ID: t2},
+			LastUserID:    uB.ID,
 			LastHostID:    0,
 			LastHostName:  "",
 		},
@@ -403,7 +493,7 @@ func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetScreenFallback: %v", err)
 	}
-	if row.LastUserID != 11 || row.LastHostID != 0 || row.LastHostName != "" || row.AgentVersion != "" || row.FailShape != "BBB" {
+	if row.LastUserID != uB.ID || row.LastHostID != 0 || row.LastHostName != "" || row.AgentVersion != "" || row.FailShape != "BBB" {
 		t.Fatalf("latest snapshot mixed stale metadata from earlier report: %+v", row)
 	}
 }

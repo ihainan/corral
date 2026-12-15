@@ -7,6 +7,7 @@ import { formatDateTime, formatParen, hasKey, joinLabel, t } from '../i18n'
 import { AdminBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate, onNavigate } from '../router'
+import { onOpenRequest } from '../notifyopen'
 import { saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
@@ -2008,17 +2009,33 @@ export function AdminAuditPage() {
   const toast = useToast()
   const [auditTab, setAuditTab] = useState<AdminAuditTab>(initialAdminAuditTab)
   const lastUrlTabRef = useRef<AdminAuditTab>(initialAdminAuditTab())
-  useEffect(
-    () =>
-      onNavigate(() => {
-        const next = initialAdminAuditTab()
-        if (next !== lastUrlTabRef.current) {
-          lastUrlTabRef.current = next
-          setAuditTab(next)
-        }
-      }),
-    [],
-  )
+  const switchAuditTab = (next: AdminAuditTab) => {
+    setAuditTab(next)
+    lastUrlTabRef.current = next
+    const q = new URLSearchParams(location.search)
+    if (next === 'audit') q.delete('tab')
+    else q.set('tab', next)
+    const qs = q.toString()
+    const target = location.pathname + (qs ? '?' + qs : '') + location.hash
+    if (target !== location.pathname + location.search + location.hash) {
+      navigate(target, true, history.state ?? null)
+    }
+  }
+  useEffect(() => {
+    const syncTabFromUrl = () => {
+      const next = initialAdminAuditTab()
+      if (next !== lastUrlTabRef.current) {
+        lastUrlTabRef.current = next
+        setAuditTab(next)
+      }
+    }
+    const offNav = onNavigate(syncTabFromUrl)
+    const offOpen = onOpenRequest(syncTabFromUrl)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [])
   const [refusals, setRefusals] = useState<AdminReplyRefusalsResponse | null>(null)
   const [refusalsFailed, setRefusalsFailed] = useState(false)
   const [refusalsLoading, setRefusalsLoading] = useState(false)
@@ -2101,6 +2118,10 @@ export function AdminAuditPage() {
   const [fallbackFilter, setFallbackFilter] = useState<FallbackFilter>(EMPTY_FALLBACK_FILTER)
   const [fallbackFilterMeta, setFallbackFilterMeta] = useState<{ agents: string[]; by_rule: Record<string, number> }>({ agents: [], by_rule: {} })
   const [fallbackDetailsMap, setFallbackDetailsMap] = useState<Record<string, ScreenFallbackDetail>>({})
+  const fallbackDetailsMapRef = useRef<Record<string, ScreenFallbackDetail>>({})
+  const prevFallbackSummaryRef = useRef<Map<string, { last_seen_at: string; hit_count: number }>>(new Map())
+  const fallbackRuleSelectRef = useRef<HTMLSelectElement>(null)
+  const lastFocusedRuleChipRef = useRef<string | null>(null)
   const [fallbackDetailLoading, setFallbackDetailLoading] = useState<Record<string, boolean>>({})
   const [fallbackDetailFailed, setFallbackDetailFailed] = useState<Record<string, boolean>>({})
   const [confirmClearFallbacks, setConfirmClearFallbacks] = useState(false)
@@ -2110,7 +2131,7 @@ export function AdminAuditPage() {
   const fallbackDetailGen = useRef<Record<string, number>>({})
   const loadFallbackDetail = async (hash: string, force = false) => {
     if (!hash) return
-    if (!force && fallbackDetailsMap[hash] && !fallbackDetailFailed[hash]) return
+    if (!force && fallbackDetailsMapRef.current[hash] && !fallbackDetailFailed[hash]) return
     const epoch = fallbackDetailEpoch.current
     const mine = (fallbackDetailGen.current[hash] ?? 0) + 1
     fallbackDetailGen.current[hash] = mine
@@ -2119,6 +2140,7 @@ export function AdminAuditPage() {
     try {
       const det = await api<ScreenFallbackDetail>('GET', `/api/admin/screen-fallbacks/${encodeURIComponent(hash)}`)
       if (fallbackDetailEpoch.current !== epoch || fallbackDetailGen.current[hash] !== mine) return
+      fallbackDetailsMapRef.current = { ...fallbackDetailsMapRef.current, [hash]: det }
       setFallbackDetailsMap((prev) => ({ ...prev, [hash]: det }))
       setFallbackDetailFailed((prev) => ({ ...prev, [hash]: false }))
     } catch {
@@ -2140,20 +2162,54 @@ export function AdminAuditPage() {
       setFallbacks(res)
       setFallbackFilterMeta({ agents: res.agents ?? [], by_rule: res.by_rule ?? {} })
       setFallbacksFailed(false)
-      if (refreshDetails) {
-        fallbackDetailEpoch.current += 1
-        const present = new Set(res.records.map((x) => x.shape_hash))
-        const latestSel = selFallbackRef.current && present.has(selFallbackRef.current) ? selFallbackRef.current : null
-        if (selFallbackRef.current !== latestSel) setSelFallbackSync(latestSel)
-        const keptOpen = openFallbacksRef.current.filter((h) => present.has(h))
+
+      // Always bump the detail epoch on list replacement so stale in-flight
+      // detail responses from an older list version are discarded.
+      fallbackDetailEpoch.current += 1
+      const presentByHash = new Map(res.records.map((x) => [x.shape_hash, x]))
+      const latestSel = selFallbackRef.current && presentByHash.has(selFallbackRef.current) ? selFallbackRef.current : null
+      if (selFallbackRef.current !== latestSel) setSelFallbackSync(latestSel)
+      const keptOpen = openFallbacksRef.current.filter((h) => presentByHash.has(h))
+      if (keptOpen.length !== openFallbacksRef.current.length) {
         openFallbacksRef.current = keptOpen
         setOpenFallbacks(keptOpen)
-        setFallbackDetailsMap({})
+      }
+
+      const staleHashes = new Set<string>()
+      const nextDetails: Record<string, ScreenFallbackDetail> = refreshDetails ? {} : { ...fallbackDetailsMapRef.current }
+      for (const rec of res.records) {
+        const cached = nextDetails[rec.shape_hash]
+        const prevSum = prevFallbackSummaryRef.current.get(rec.shape_hash)
+        const changed =
+          refreshDetails ||
+          (cached !== undefined && (cached.last_seen_at !== rec.last_seen_at || cached.hit_count !== rec.hit_count)) ||
+          (prevSum !== undefined && (prevSum.last_seen_at !== rec.last_seen_at || prevSum.hit_count !== rec.hit_count))
+        if (changed) {
+          staleHashes.add(rec.shape_hash)
+          delete nextDetails[rec.shape_hash]
+        }
+        prevFallbackSummaryRef.current.set(rec.shape_hash, {
+          last_seen_at: rec.last_seen_at,
+          hit_count: rec.hit_count,
+        })
+      }
+      fallbackDetailsMapRef.current = nextDetails
+      setFallbackDetailsMap(nextDetails)
+      setFallbackDetailLoading({})
+      if (refreshDetails) {
         setFallbackDetailFailed({})
-        setFallbackDetailLoading({})
-        const toReload = new Set<string>(keptOpen)
-        if (latestSel) toReload.add(latestSel)
-        for (const h of toReload) {
+      } else if (staleHashes.size > 0) {
+        setFallbackDetailFailed((prev) => {
+          const next = { ...prev }
+          for (const h of staleHashes) delete next[h]
+          return next
+        })
+      }
+
+      const visible = new Set<string>(keptOpen)
+      if (latestSel) visible.add(latestSel)
+      for (const h of visible) {
+        if (refreshDetails || staleHashes.has(h) || !nextDetails[h]) {
           void loadFallbackDetail(h, true)
         }
       }
@@ -2190,6 +2246,8 @@ export function AdminAuditPage() {
     setSelFallbackSync(null)
     openFallbacksRef.current = []
     setOpenFallbacks([])
+    fallbackDetailsMapRef.current = {}
+    prevFallbackSummaryRef.current.clear()
     setFallbackDetailsMap({})
     setFallbackDetailFailed({})
     setFallbackDetailLoading({})
@@ -2347,7 +2405,7 @@ export function AdminAuditPage() {
         role="tab"
         aria-selected={auditTab === 'audit'}
         className={'admin-users-tab' + (auditTab === 'audit' ? ' is-active' : '')}
-        onClick={() => setAuditTab('audit')}
+        onClick={() => switchAuditTab('audit')}
       >
         <span>{t('admin.auditTabLog')}</span>
       </button>
@@ -2357,7 +2415,7 @@ export function AdminAuditPage() {
         role="tab"
         aria-selected={auditTab === 'refusals'}
         className={'admin-users-tab' + (auditTab === 'refusals' ? ' is-active' : '')}
-        onClick={() => setAuditTab('refusals')}
+        onClick={() => switchAuditTab('refusals')}
       >
         <span>{t('admin.auditTabRefusals')}</span>
         {refusals && <span className="admin-users-tab-n tnum">{refusals.total ?? refusals.records.length}</span>}
@@ -2368,7 +2426,7 @@ export function AdminAuditPage() {
         role="tab"
         aria-selected={auditTab === 'fallbacks'}
         className={'admin-users-tab' + (auditTab === 'fallbacks' ? ' is-active' : '')}
-        onClick={() => setAuditTab('fallbacks')}
+        onClick={() => switchAuditTab('fallbacks')}
       >
         <span>{t('admin.auditTabFallbacks')}</span>
         {fallbacks && <span className="admin-users-tab-n tnum">{fallbacks.total ?? fallbacks.records.length}</span>}
@@ -2529,6 +2587,16 @@ export function AdminAuditPage() {
     () => sortFallbackCounts(fallbacks?.by_rule ?? fallbackFilterMeta.by_rule),
     [fallbacks, fallbackFilterMeta],
   )
+  useEffect(() => {
+    const focused = lastFocusedRuleChipRef.current
+    if (!focused) return
+    if (!fallbackRuleEntries.some(([k]) => k === focused)) {
+      lastFocusedRuleChipRef.current = null
+      if (!document.activeElement || document.activeElement === document.body) {
+        fallbackRuleSelectRef.current?.focus()
+      }
+    }
+  }, [fallbackRuleEntries])
   const fallbackAgentOptions = useMemo(() => {
     const base = fallbacks?.agents ?? fallbackFilterMeta.agents
     if (fallbackFilter.agent && !base.includes(fallbackFilter.agent)) {
@@ -2677,6 +2745,7 @@ export function AdminAuditPage() {
         ))}
       </select>
       <select
+        ref={fallbackRuleSelectRef}
         className="select"
         value={fallbackFilter.rule}
         onChange={(e) => narrowFallbacks({ ...fallbackFilter, rule: e.target.value })}
@@ -2691,7 +2760,7 @@ export function AdminAuditPage() {
       </select>
     </>
   )
-  const fallbackRuleChips = fallbacks && fallbackRuleEntries.length > 0 && (
+  const fallbackRuleChips = fallbackRuleEntries.length > 0 && (
     <div className="page-tools refusal-chips">
       {fallbackRuleEntries.map(([k, n]) => {
         const active = fallbackFilter.rule === k
@@ -2703,6 +2772,12 @@ export function AdminAuditPage() {
             className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
             aria-pressed={active}
             title={`${label} (${k})`}
+            onFocus={() => {
+              lastFocusedRuleChipRef.current = k
+            }}
+            onBlur={(e) => {
+              if (e.relatedTarget) lastFocusedRuleChipRef.current = null
+            }}
             onClick={() => narrowFallbacks({ ...fallbackFilter, rule: active ? '' : k })}
           >
             {label} · {n}

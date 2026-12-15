@@ -3,9 +3,12 @@ import { diagnoseAskScreen } from './askScreen'
 
 // Privacy-preserving structural signature for terminal fallback diagnostics.
 // NEVER transmits raw screen text: every letter/ideograph folds to 'A', every
-// digit folds to '9', only box-drawing/block characters and a fixed UI-symbol
-// whitelist are preserved, all other punctuation folds to '#', control chars
-// are stripped, and each line is truncated to at most 80 characters.
+// digit folds to '9', only box-drawing characters (U+2500..U+257F) and a fixed
+// UI-symbol whitelist are preserved, block elements (U+2580..U+259F) and
+// graphic-matrix regions (ASCII/dot/block QR codes or charts) collapse into a
+// single '#' placeholder without preserving width/segments/rows, all other
+// punctuation folds to '#', control chars are stripped, and each line is
+// truncated to at most 80 characters.
 
 const ANSI_SGR_RE = /\x1b\[[0-9;:]*m/g
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
@@ -92,6 +95,103 @@ export function lineShape(raw: string): string {
     }
   }
   return out.trimEnd()
+}
+
+// Matches Go's isGraphicSymbolOnlyLine exactly: reports whether a folded shape
+// line consists solely of non-alphanumeric graphic/punctuation symbols (no
+// letters, digits, CJK, or their 'A'/'9' placeholders), returning whether it is
+// a graphic-region candidate and its whitespace-separated segment count. Pure
+// box-drawing lines (U+2500..U+257F) with fewer than 6 segments (horizontal
+// rules, box borders) are excluded so normal terminal dialog chrome is kept.
+export function isGraphicSymbolOnlyLine(folded: string): { candidate: boolean; segCount: number } {
+  let inSeg = false
+  let segCount = 0
+  let allBoxDrawing = true
+  for (const ch of Array.from(folded)) {
+    if (isShapeSpaceCh(ch)) {
+      inSeg = false
+      continue
+    }
+    if (ch === 'A' || ch === '9' || LETTER_RE.test(ch) || NUMBER_RE.test(ch)) {
+      return { candidate: false, segCount: 0 }
+    }
+    const cp = ch.codePointAt(0)!
+    if (!isBoxDrawingCp(cp)) {
+      allBoxDrawing = false
+    }
+    if (!inSeg) {
+      segCount++
+      inSeg = true
+    }
+  }
+  if (segCount === 0) return { candidate: false, segCount: 0 }
+  if (allBoxDrawing && segCount < 6) return { candidate: false, segCount }
+  return { candidate: true, segCount }
+}
+
+// Matches Go's collapseGraphicRegions exactly: collapses any graphic-matrix
+// line (symbol-only candidate with >= 6 whitespace-separated segments) or any
+// contiguous run of >= 5 symbol-only candidate lines into a single fixed "#"
+// line, discarding width, segment count, and row count, and remaps failIndex
+// and failShape consistently.
+export function collapseGraphicRegions(
+  shapes: string[],
+  failShape: string,
+  failIndex: number,
+): { shapes: string[]; failShape: string; failIndex: number } {
+  const n = shapes.length
+  const cands: boolean[] = new Array(n)
+  const segs: number[] = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const r = isGraphicSymbolOnlyLine(shapes[i])
+    cands[i] = r.candidate
+    segs[i] = r.segCount
+  }
+  const trigger: boolean[] = new Array(n).fill(false)
+  for (let i = 0; i < n; ) {
+    if (!cands[i]) {
+      i++
+      continue
+    }
+    let j = i + 1
+    while (j < n && cands[j]) j++
+    if (j - i >= 5) {
+      for (let k = i; k < j; k++) trigger[k] = true
+    } else {
+      for (let k = i; k < j; k++) {
+        if (segs[k] >= 6) trigger[k] = true
+      }
+    }
+    i = j
+  }
+
+  const out: string[] = []
+  let newFailIndex = -1
+  let newFailShape = failShape
+  for (let i = 0; i < n; ) {
+    if (trigger[i]) {
+      let j = i + 1
+      while (j < n && trigger[j]) j++
+      const outIdx = out.length
+      out.push('#')
+      if (failIndex >= i && failIndex < j) {
+        newFailIndex = outIdx
+        newFailShape = '#'
+      }
+      i = j
+      continue
+    }
+    if (failIndex === i) {
+      newFailIndex = out.length
+    }
+    out.push(shapes[i])
+    i++
+  }
+  const failCheck = isGraphicSymbolOnlyLine(newFailShape)
+  if (failCheck.candidate && failCheck.segCount >= 6) {
+    newFailShape = '#'
+  }
+  return { shapes: out, failShape: newFailShape, failIndex: newFailIndex }
 }
 
 // Coarsens a folded shape line into a layout-level signature matching Go's
@@ -224,17 +324,19 @@ export function buildFallbackReport(agent: string | undefined, text: string): Sc
     }
   }
   const tailEntries = nonBlank.slice(-MAX_SHAPE_LINES)
-  const shapes = tailEntries.map((e) => lineShape(e.line))
-  const failIndex = absFailLine >= 0 ? tailEntries.findIndex((e) => e.idx === absFailLine) : -1
+  const rawShapes = tailEntries.map((e) => lineShape(e.line))
+  const rawFailIndex = absFailLine >= 0 ? tailEntries.findIndex((e) => e.idx === absFailLine) : -1
+  const rawFailShape = lineShape(reason.lineText)
+  const collapsed = collapseGraphicRegions(rawShapes, rawFailShape, rawFailIndex)
 
   return {
     agent: (agent || 'unknown').toLowerCase().slice(0, 24),
     lines: rawLines.length,
     rule: reason.rule,
     fail_line: reason.lineIndex,
-    fail_index: failIndex,
-    fail_shape: lineShape(reason.lineText),
-    shapes,
+    fail_index: collapsed.failIndex,
+    fail_shape: collapsed.failShape,
+    shapes: collapsed.shapes,
   }
 }
 

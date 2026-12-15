@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"sort"
@@ -253,6 +254,10 @@ type screenFallbackTracker struct {
 	nextAlertDue          time.Time
 	started               bool
 	closing               bool
+	inFlightShapes        int
+	inFlightHits          int64
+	unflushedLogged       atomic.Bool
+	logFn                 func() *slog.Logger
 	wakeCh                chan struct{}
 	stopCh                chan struct{}
 	done                  chan struct{}
@@ -270,6 +275,7 @@ type screenFallbackTracker struct {
 	nowFn                 func() time.Time                     // optional test clock override
 	notifyHook            func(userID int64, note notify.Note) // optional test hook
 	beforeFlush           func()                               // optional test hook
+	afterListAdmins       func()                               // optional test hook
 	beforeMilestoneUpdate func() error                         // optional test hook
 }
 
@@ -425,9 +431,33 @@ func (s *Server) startScreenFallbackWorkerLocked() {
 	t.done = done
 	t.stepCh = stepCh
 	t.drainCancel = drainCancel
+	t.logFn = func() *slog.Logger { return s.log }
+	t.unflushedLogged.Store(false)
 	t.started = true
 
 	go s.runScreenFallbackWorker(drainCtx, wakeCh, stopCh, stepCh, done, interval)
+}
+
+func (t *screenFallbackTracker) logUnflushedIfNeeded(log *slog.Logger) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	remShapes := len(t.pending) + t.inFlightShapes
+	remHits := t.inFlightHits
+	for _, p := range t.pending {
+		remHits += p.deltaCount
+	}
+	if log == nil && t.logFn != nil {
+		log = t.logFn()
+	}
+	t.mu.Unlock()
+	if remShapes > 0 && log != nil && t.unflushedLogged.CompareAndSwap(false, true) {
+		log.Warn("screen_fallback_shutdown_unflushed",
+			"shapes", remShapes,
+			"hits", remHits,
+		)
+	}
 }
 
 func (t *screenFallbackTracker) shutdown() {
@@ -440,12 +470,15 @@ func (t *screenFallbackTracker) shutdown() {
 		wait := t.shutdownTimeout()
 		cancel := t.drainCancel
 		t.mu.Unlock()
-		waitWorkerDone(done, wait, cancel)
+		if !waitWorkerDone(done, wait, cancel) {
+			t.logUnflushedIfNeeded(nil)
+		}
 		return
 	}
 	t.closing = true
 	if !t.started {
 		t.mu.Unlock()
+		t.logUnflushedIfNeeded(nil)
 		return
 	}
 	close(t.stopCh)
@@ -453,7 +486,9 @@ func (t *screenFallbackTracker) shutdown() {
 	wait := t.shutdownTimeout()
 	cancel := t.drainCancel
 	t.mu.Unlock()
-	waitWorkerDone(done, wait, cancel)
+	if !waitWorkerDone(done, wait, cancel) {
+		t.logUnflushedIfNeeded(nil)
+	}
 }
 
 // stepForTest flushes pending DB writes and, if the virtual clock has reached
@@ -836,19 +871,7 @@ func (s *Server) runScreenFallbackWorker(
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			s.screenFallbacks.mu.Lock()
-			remShapes := len(s.screenFallbacks.pending)
-			var remHits int64
-			for _, p := range s.screenFallbacks.pending {
-				remHits += p.deltaCount
-			}
-			s.screenFallbacks.mu.Unlock()
-			if remShapes > 0 && s.log != nil {
-				s.log.Warn("screen_fallback_shutdown_unflushed",
-					"shapes", remShapes,
-					"hits", remHits,
-				)
-			}
+			s.screenFallbacks.logUnflushedIfNeeded(s.log)
 			return
 		}
 	}
@@ -919,10 +942,14 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 		return true
 	}
 	batch := make([]*pendingScreenFallback, 0, len(t.pending))
+	var batchHits int64
 	for _, p := range t.pending {
 		batch = append(batch, p)
+		batchHits += p.deltaCount
 	}
 	t.pending = make(map[string]*pendingScreenFallback)
+	t.inFlightShapes = len(batch)
+	t.inFlightHits = batchHits
 	beforeFlush := t.beforeFlush
 	t.mu.Unlock()
 
@@ -931,6 +958,8 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 	}
 	if parent.Err() != nil {
 		t.mu.Lock()
+		t.inFlightShapes = 0
+		t.inFlightHits = 0
 		evicted := s.mergePendingBatchBackLocked(batch)
 		droppedTotal := t.dropped.Load()
 		t.mu.Unlock()
@@ -938,7 +967,9 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 		return false
 	}
 
-	writeTimeout := min(5*time.Second, t.shutdownTimeout())
+	wait := t.shutdownTimeout()
+	drainBudget := max(10*time.Millisecond, wait-min(500*time.Millisecond, wait/4))
+	writeTimeout := min(5*time.Second, drainBudget)
 	ctx, cancel := context.WithTimeout(parent, writeTimeout)
 	defer cancel()
 
@@ -978,6 +1009,8 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 			s.log.Warn("persist screen fallbacks failed", "count", len(batch), "err", err)
 		}
 		t.mu.Lock()
+		t.inFlightShapes = 0
+		t.inFlightHits = 0
 		evicted := s.mergePendingBatchBackLocked(batch)
 		droppedTotal := t.dropped.Load()
 		t.mu.Unlock()
@@ -987,6 +1020,8 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 
 	now := t.now()
 	t.mu.Lock()
+	t.inFlightShapes = 0
+	t.inFlightHits = 0
 	for _, r := range results {
 		target := store.ScreenFallbackMilestone(r.HitCount)
 		if target > r.NotifiedMilestone {
@@ -1073,6 +1108,7 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 	t.pendingAlerts = make(map[string]screenFallbackAlert)
 	t.nextAlertDue = time.Time{}
 	hook := t.notifyHook
+	afterAdmins := t.afterListAdmins
 	beforeMilestone := t.beforeMilestoneUpdate
 	t.mu.Unlock()
 
@@ -1141,8 +1177,23 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 			t.writeMu.Unlock()
 			return true
 		}
+		if afterAdmins != nil {
+			afterAdmins()
+		}
 		adminIDs = ids
 	}
+
+	// Re-check shutdown right after admin lookup and before updating milestones
+	// so Server.Close() starting while ListActiveAdminIDs was waiting cannot
+	// advance notified_milestone without delivering the alert.
+	t.mu.Lock()
+	if t.closing || s.closed.Load() || parent.Err() != nil {
+		s.requeueAlertsLocked(liveItems)
+		t.mu.Unlock()
+		t.writeMu.Unlock()
+		return false
+	}
+	t.mu.Unlock()
 
 	if beforeMilestone != nil {
 		if err := beforeMilestone(); err != nil {
@@ -1351,6 +1402,109 @@ func foldShapeLine(raw string) string {
 	return strings.TrimRight(b.String(), " ")
 }
 
+// isGraphicSymbolOnlyLine reports whether a folded shape line consists solely
+// of non-alphanumeric graphic/punctuation symbols (no letters, digits, CJK, or
+// their 'A'/'9' placeholders), returning whether it is a graphic-region
+// candidate and its whitespace-separated segment count. Pure box-drawing lines
+// (U+2500..U+257F) with fewer than 6 segments (horizontal rules, box borders)
+// are excluded so standard terminal dialog chrome is never collapsed.
+// Matches web/src/terminal/screenFallback.ts isGraphicSymbolOnlyLine exactly.
+func isGraphicSymbolOnlyLine(folded string) (candidate bool, segCount int) {
+	inSeg := false
+	allBoxDrawing := true
+	for _, r := range folded {
+		if isShapeSpace(r) {
+			inSeg = false
+			continue
+		}
+		if r == 'A' || r == '9' || unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return false, 0
+		}
+		if !isBoxDrawingRune(r) {
+			allBoxDrawing = false
+		}
+		if !inSeg {
+			segCount++
+			inSeg = true
+		}
+	}
+	if segCount == 0 {
+		return false, 0
+	}
+	if allBoxDrawing && segCount < 6 {
+		return false, segCount
+	}
+	return true, segCount
+}
+
+// collapseGraphicRegions replaces any graphic-matrix line (a symbol-only
+// candidate with >= 6 whitespace-separated segments) or any contiguous run of
+// >= 5 symbol-only candidate lines with a single fixed "#" placeholder line,
+// discarding width, segment count, and row count so ASCII ('##', '**'), UI-dot
+// ('●●'), and Unicode-block ('█▀▄') QR codes or charts can never be
+// reconstructed. Also remaps failIndex and collapses failShape consistently.
+// Matches web/src/terminal/screenFallback.ts collapseGraphicRegions exactly.
+func collapseGraphicRegions(shapes []string, failShape string, failIndex int) ([]string, string, int) {
+	n := len(shapes)
+	cands := make([]bool, n)
+	segs := make([]int, n)
+	for i, line := range shapes {
+		cands[i], segs[i] = isGraphicSymbolOnlyLine(line)
+	}
+	trigger := make([]bool, n)
+	for i := 0; i < n; {
+		if !cands[i] {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && cands[j] {
+			j++
+		}
+		if j-i >= 5 {
+			for k := i; k < j; k++ {
+				trigger[k] = true
+			}
+		} else {
+			for k := i; k < j; k++ {
+				if segs[k] >= 6 {
+					trigger[k] = true
+				}
+			}
+		}
+		i = j
+	}
+
+	out := make([]string, 0, n)
+	newFailIndex := -1
+	newFailShape := failShape
+	for i := 0; i < n; {
+		if trigger[i] {
+			j := i + 1
+			for j < n && trigger[j] {
+				j++
+			}
+			outIdx := len(out)
+			out = append(out, "#")
+			if failIndex >= i && failIndex < j {
+				newFailIndex = outIdx
+				newFailShape = "#"
+			}
+			i = j
+			continue
+		}
+		if failIndex == i {
+			newFailIndex = len(out)
+		}
+		out = append(out, shapes[i])
+		i++
+	}
+	if cand, sc := isGraphicSymbolOnlyLine(newFailShape); cand && sc >= 6 {
+		newFailShape = "#"
+	}
+	return out, newFailShape, newFailIndex
+}
+
 // coarsenShapeLine reduces a folded shape line to a layout-level signature
 // matching web/src/terminal/screenFallback.ts coarsenShapeLine byte-for-byte:
 //   - leading indentation collapses to presence (" ") vs absence ("")
@@ -1534,6 +1688,10 @@ func isValidShapeHash(s string) bool {
 }
 
 func screenFallbackSummaryFromRow(r store.ScreenFallbackRow) ScreenFallbackSummary {
+	failShape := foldShapeLine(r.FailShape)
+	if cand, sc := isGraphicSymbolOnlyLine(failShape); cand && sc >= 6 {
+		failShape = "#"
+	}
 	return ScreenFallbackSummary{
 		ShapeHash:    r.ShapeHash,
 		Agent:        r.Agent,
@@ -1541,7 +1699,7 @@ func screenFallbackSummaryFromRow(r store.ScreenFallbackRow) ScreenFallbackSumma
 		Rule:         r.Rule,
 		FailLine:     r.FailLine,
 		FailIndex:    r.FailIndex,
-		FailShape:    foldShapeLine(r.FailShape),
+		FailShape:    failShape,
 		Lines:        r.Lines,
 		FirstSeenAt:  time.UnixMilli(r.FirstSeenAtMs).UTC(),
 		LastSeenAt:   time.UnixMilli(r.LastSeenAtMs).UTC(),
@@ -1625,6 +1783,7 @@ func (s *Server) apiScreenFallback(w http.ResponseWriter, r *http.Request) {
 	if req.FailIndex != nil && *req.FailIndex >= 0 && *req.FailIndex < len(shapes) {
 		failIndex = *req.FailIndex
 	}
+	shapes, failShape, failIndex = collapseGraphicRegions(shapes, failShape, failIndex)
 
 	shapeHash := screenFallbackShapeHash(agent, rule, failShape, shapes)
 
@@ -1784,6 +1943,7 @@ func (s *Server) apiAdminScreenFallbackDetail(w http.ResponseWriter, r *http.Req
 	if sum.FailIndex < 0 || sum.FailIndex >= len(shapes) {
 		sum.FailIndex = -1
 	}
+	shapes, sum.FailShape, sum.FailIndex = collapseGraphicRegions(shapes, sum.FailShape, sum.FailIndex)
 	detail := ScreenFallbackDetail{
 		ScreenFallbackSummary: sum,
 		Shapes:                shapes,
@@ -1819,6 +1979,8 @@ func (s *Server) apiAdminExportScreenFallback(w http.ResponseWriter, r *http.Req
 	if failIndex < 0 || failIndex >= len(shapes) {
 		failIndex = -1
 	}
+	failShape := foldShapeLine(row.FailShape)
+	shapes, failShape, failIndex = collapseGraphicRegions(shapes, failShape, failIndex)
 	exp := ScreenFallbackExport{
 		Format:       "corral-screen-fallback-v1",
 		ShapeHash:    row.ShapeHash,
@@ -1828,7 +1990,7 @@ func (s *Server) apiAdminExportScreenFallback(w http.ResponseWriter, r *http.Req
 		Lines:        row.Lines,
 		FailLine:     row.FailLine,
 		FailIndex:    failIndex,
-		FailShape:    foldShapeLine(row.FailShape),
+		FailShape:    failShape,
 		Shapes:       shapes,
 		FirstSeenAt:  time.UnixMilli(row.FirstSeenAtMs).UTC(),
 		LastSeenAt:   time.UnixMilli(row.LastSeenAtMs).UTC(),

@@ -270,26 +270,52 @@ func (st *replyRefusalStore) shutdown() {
 	st.waitDone(done, wait, cancel)
 }
 
-func waitWorkerDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
+// waitWorkerDone waits up to wait for done to close, reserving up to 500ms (or
+// 25% of shorter test budgets) after calling cancel so the worker can finish
+// exiting and emit any shutdown warnings before the caller returns. Returns
+// true if the worker exited cleanly before the final deadline.
+func waitWorkerDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) bool {
 	if done == nil {
-		return
+		return true
 	}
-	timer := time.NewTimer(wait)
+	grace := min(500*time.Millisecond, wait/4)
+	drainWait := wait - grace
+	if drainWait < 0 {
+		drainWait = 0
+	}
+	timer := time.NewTimer(drainWait)
 	defer timer.Stop()
 	select {
 	case <-done:
 		if cancel != nil {
 			cancel()
 		}
+		return true
 	case <-timer.C:
 		if cancel != nil {
 			cancel()
 		}
 	}
+	if grace <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	graceTimer := time.NewTimer(grace)
+	defer graceTimer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-graceTimer.C:
+		return false
+	}
 }
 
 func (st *replyRefusalStore) waitDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
-	waitWorkerDone(done, wait, cancel)
+	_ = waitWorkerDone(done, wait, cancel)
 }
 
 func refusalHostKey(hostID int64, hostName string) string {

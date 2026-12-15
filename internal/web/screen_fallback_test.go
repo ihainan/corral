@@ -1420,8 +1420,9 @@ func TestScreenFallbackBlockCharsFoldedAndQRCodesIdentical(t *testing.T) {
 		}
 	}
 
-	// Both distinct QR codes must produce zero block runes, identical folded QR rows,
-	// and identical coarse signatures / shape hashes even when sent RAW to the server.
+	// All 4 QR formats (##, **, ●●, █▀▄) × 2 distinct payloads must produce ZERO
+	// block elements, collapse to the exact same single placeholder line, and produce
+	// identical shapes, fail_shape, and shape_hash — even when sent RAW to the server.
 	h := newHarness(t)
 	var logMu sync.Mutex
 	var logBuf bytes.Buffer
@@ -1429,61 +1430,89 @@ func TestScreenFallbackBlockCharsFoldedAndQRCodesIdentical(t *testing.T) {
 	admin := h.admin()
 
 	var hashes []string
-	var sigs []string
+	var detBodies []ScreenFallbackDetail
 	for _, qr := range fixture.QRScreens {
-		// Send raw un-folded lines directly to server (untrusted client test!).
+		midIdx := len(qr.Lines) / 2
 		resp := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
 			"agent":      qr.Agent,
 			"lines":      len(qr.Lines),
 			"rule":       qr.Rule,
-			"fail_line":  6,
-			"fail_index": 6,
+			"fail_line":  midIdx,
+			"fail_index": midIdx,
 			"fail_shape": qr.FailLineRaw,
 			"shapes":     qr.Lines,
 		})
 		mustStatus(t, resp, http.StatusOK, "raw QR POST "+qr.Name)
 		hash, _ := resp.json()["shape_hash"].(string)
 		hashes = append(hashes, hash)
-
-		foldedShapes := make([]string, len(qr.Lines))
-		for i, l := range qr.Lines {
-			foldedShapes[i] = foldShapeLine(l)
-			if hasBlockElementRune(foldedShapes[i]) {
-				t.Fatalf("QR %s line %d leaked block char: %q", qr.Name, i, foldedShapes[i])
-			}
-		}
-		sigs = append(sigs, coarseFallbackSignature(qr.Agent, qr.Rule, foldShapeLine(qr.FailLineRaw), foldedShapes))
 	}
-	if hashes[0] != hashes[1] || sigs[0] != sigs[1] {
-		t.Fatalf("distinct QR codes must produce identical shape_hash and coarse signature:\nhash0=%s hash1=%s\nsig0:\n%s\nsig1:\n%s",
-			hashes[0], hashes[1], sigs[0], sigs[1])
+	for i := 1; i < len(hashes); i++ {
+		if hashes[i] != hashes[0] {
+			t.Fatalf("QR %s hash=%s differs from %s hash=%s (all 4 formats & distinct QR payloads must collapse identically)",
+				fixture.QRScreens[i].Name, hashes[i], fixture.QRScreens[0].Name, hashes[0])
+		}
 	}
 
 	h.srv.screenFallbacks.flushPendingForTest()
 
-	// Logs, DB, Detail API, and Export JSON must all have ZERO block elements.
+	// Logs, DB, Detail API, and Export JSON must all have ZERO block elements and
+	// ZERO uncollapsed QR matrix rows (shapes must be the 3 collapsed lines!).
 	logMu.Lock()
 	logStr := logBuf.String()
 	logMu.Unlock()
-	if hasBlockElementRune(logStr) {
-		t.Fatalf("server log leaked block element from raw QR: %s", logStr)
+	if hasBlockElementRune(logStr) || strings.Contains(logStr, "####") || strings.Contains(logStr, "●●") {
+		t.Fatalf("server log leaked QR matrix: %s", logStr)
 	}
 	row, _, err := h.store.GetScreenFallback(context.Background(), hashes[0], screenFallbackMaxAge, 14, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("GetScreenFallback: %v", err)
 	}
-	if hasBlockElementRune(row.FailShape) || hasBlockElementRune(row.ShapesJSON) {
-		t.Fatalf("SQLite row leaked block element: fail=%q shapes=%q", row.FailShape, row.ShapesJSON)
+	if hasBlockElementRune(row.FailShape) || hasBlockElementRune(row.ShapesJSON) ||
+		strings.Contains(row.FailShape, "##") || strings.Contains(row.ShapesJSON, "##") ||
+		strings.Contains(row.FailShape, "●●") || strings.Contains(row.ShapesJSON, "●●") {
+		t.Fatalf("SQLite row leaked QR matrix: fail=%q shapes=%q", row.FailShape, row.ShapesJSON)
 	}
 	detResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hashes[0], nil)
 	mustStatus(t, detResp, http.StatusOK, "QR detail")
-	if hasBlockElementRune(string(detResp.Body)) {
-		t.Fatalf("detail JSON leaked block element: %s", string(detResp.Body))
+	var det ScreenFallbackDetail
+	if err := json.Unmarshal(detResp.Body, &det); err != nil {
+		t.Fatalf("unmarshal QR detail: %v", err)
+	}
+	detBodies = append(detBodies, det)
+	if len(det.Shapes) != 3 || det.Shapes[1] != "#" || det.FailShape != "#" || det.FailIndex != 1 {
+		t.Fatalf("expected QR matrix collapsed into 3 lines with shapes[1]=# fail_shape=# fail_index=1, got %+v", detBodies[0])
 	}
 	expResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hashes[0]+"/export", nil)
 	mustStatus(t, expResp, http.StatusOK, "QR export")
-	if hasBlockElementRune(string(expResp.Body)) {
-		t.Fatalf("export JSON leaked block element: %s", string(expResp.Body))
+	if hasBlockElementRune(string(expResp.Body)) || strings.Contains(string(expResp.Body), "##") || strings.Contains(string(expResp.Body), "●●") {
+		t.Fatalf("export JSON leaked QR matrix: %s", string(expResp.Body))
+	}
+
+	// Real waiting-screen fixtures in internal/convo/testdata must NOT be altered by graphic collapsing.
+	for _, glob := range []string{
+		filepath.Join("..", "convo", "testdata", "prompt-semantic", "real-*.txt"),
+		filepath.Join("..", "convo", "testdata", "prompt-wrap", "*-visible.txt"),
+	} {
+		matches, err := filepath.Glob(glob)
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("glob %s failed (%v, %d matches)", glob, err, len(matches))
+		}
+		for _, path := range matches {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			folded := foldNonBlankLines(string(data), 24)
+			gotShapes, _, _ := collapseGraphicRegions(folded, "", -1)
+			if len(gotShapes) != len(folded) {
+				t.Fatalf("real fixture %s line count changed by graphic collapse: %d -> %d", filepath.Base(path), len(folded), len(gotShapes))
+			}
+			for i := range folded {
+				if gotShapes[i] != folded[i] {
+					t.Fatalf("real fixture %s line %d altered by graphic collapse: %q -> %q", filepath.Base(path), i, folded[i], gotShapes[i])
+				}
+			}
+		}
 	}
 }
 
@@ -1912,13 +1941,8 @@ func TestScreenFallbackShutdownLogsUnflushedWarnAndCapsWriteTimeout(t *testing.T
 		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "unflushed0000002", agent: "codex", rule: "codex_plan_bad_tail", failIndex: -1, at: now})
 	}
 
-	done := h.srv.screenFallbacks.done
+	// Shutdown MUST have already written the WARN log BEFORE returning (no extra wait on <-done!).
 	h.srv.screenFallbacks.shutdown()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("worker did not exit after shutdown")
-	}
 
 	logMu.Lock()
 	logs := logBuf.String()
@@ -1927,6 +1951,186 @@ func TestScreenFallbackShutdownLogsUnflushedWarnAndCapsWriteTimeout(t *testing.T
 		!strings.Contains(logs, "screen_fallback_shutdown_unflushed") ||
 		!strings.Contains(logs, "shapes=2") ||
 		!strings.Contains(logs, "hits=5") {
-		t.Fatalf("expected WARN screen_fallback_shutdown_unflushed with shapes=2 hits=5, got:\n%s", logs)
+		t.Fatalf("expected WARN screen_fallback_shutdown_unflushed with shapes=2 hits=5 immediately on shutdown() return, got:\n%s", logs)
+	}
+
+	// Also verify caller-side WARN fallback when worker is completely wedged past the final grace deadline.
+	var logMu2 sync.Mutex
+	var logBuf2 bytes.Buffer
+	h.srv.log = slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu2, w: &logBuf2}, noTimeLogOpts))
+	wedgeRelease := make(chan struct{})
+	defer close(wedgeRelease)
+	wedged := make(chan struct{}, 1)
+	var wedgeOnce sync.Once
+	h.srv.screenFallbacks = screenFallbackTracker{
+		shutdownWait: 60 * time.Millisecond,
+		beforeFlush: func() {
+			wedgeOnce.Do(func() {
+				wedged <- struct{}{}
+				<-wedgeRelease
+			})
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+	h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "wedged0000000001", agent: "claude", rule: "ask_bad_tail", failIndex: -1, at: now})
+	<-wedged
+	h.srv.screenFallbacks.shutdown()
+	logMu2.Lock()
+	logs2 := logBuf2.String()
+	logMu2.Unlock()
+	if !strings.Contains(logs2, "level=WARN") ||
+		!strings.Contains(logs2, "screen_fallback_shutdown_unflushed") ||
+		!strings.Contains(logs2, "shapes=1") ||
+		!strings.Contains(logs2, "hits=1") {
+		t.Fatalf("expected caller-emitted WARN when worker wedged past final deadline, got:\n%s", logs2)
+	}
+}
+
+// Round 4 Item 3: If Server.Close() begins while ListActiveAdminIDs is blocked/running,
+// notified_milestone MUST NOT be updated so the alert is recovered after restart.
+func TestScreenFallbackCloseDuringAdminQueryDoesNotAdvanceMilestone(t *testing.T) {
+	dataDir := t.TempDir()
+	st1, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := st1.CreateUser(context.Background(), "admin", "Admin", "hash", store.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
+	var alertMu sync.Mutex
+	var alerts []notify.Note
+	hook := func(_ int64, n notify.Note) {
+		alertMu.Lock()
+		alerts = append(alerts, n)
+		alertMu.Unlock()
+	}
+
+	newDiskSrv := func(st *store.Store, afterAdmins func()) (*Server, *term.Manager) {
+		u, _ := url.Parse("http://127.0.0.1:8080")
+		cfg := &config.Config{
+			PublicURL:          u,
+			MasterKey:          bytes.Repeat([]byte{7}, 32),
+			AllowedNetworks:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			DeniedNetworks:     []netip.Prefix{netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("0.0.0.0/8")},
+			DetachTimeout:      time.Hour,
+			LoginIdleTimeout:   time.Hour,
+			LoginAbsoluteLimit: 24 * time.Hour,
+			MaxSessionsPerUser: 5,
+			UploadMaxBytes:     1 << 20,
+		}
+		v, _ := vault.New(cfg.MasterKey)
+		authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
+		tm := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)
+		srv := New(Deps{
+			Config: cfg,
+			Store:  st,
+			Auth:   authSvc,
+			Vault:  v,
+			Guard:  netguard.New(cfg.AllowedNetworks, cfg.DeniedNetworks),
+			Terms:  tm,
+			Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		srv.screenFallbacks.shutdown()
+		srv.screenFallbacks = screenFallbackTracker{
+			nowFn:             clk.now,
+			notifyCoalesce:    5 * time.Second,
+			notifyMinInterval: 30 * time.Minute,
+			notifyHook:        hook,
+			afterListAdmins:   afterAdmins,
+		}
+		srv.startScreenFallbackWorker()
+		return srv, tm
+	}
+
+	inAdminQuery := make(chan struct{}, 1)
+	releaseAdminQuery := make(chan struct{})
+	srv1, tm1 := newDiskSrv(st1, func() {
+		select {
+		case inAdminQuery <- struct{}{}:
+		default:
+		}
+		<-releaseAdminQuery
+	})
+
+	srv1.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "closeadm00000001",
+		agent:     "claude",
+		rule:      "ask_bad_tail",
+		failIndex: 0,
+		failShape: "AAA",
+		shapes:    []string{"AAA"},
+		lines:     1,
+		userID:    adminUser.ID,
+		at:        clk.now(),
+	})
+	srv1.screenFallbacks.flushPendingForTest()
+
+	// Trigger alert flush in background; it blocks inside ListActiveAdminIDs.
+	clk.add(6 * time.Second)
+	stepDone := make(chan struct{})
+	go func() {
+		srv1.screenFallbacks.stepForTest()
+		close(stepDone)
+	}()
+	<-inAdminQuery
+
+	// Start real Server.Close() while admin query is blocked, wait for s.closed=true, then unblock!
+	closeDone := make(chan struct{})
+	go func() {
+		srv1.Close()
+		close(closeDone)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !srv1.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !srv1.closed.Load() {
+		t.Fatalf("srv1.closed did not flip true")
+	}
+	close(releaseAdminQuery)
+	<-closeDone
+	<-stepDone
+	tm1.Shutdown()
+
+	row1, _, err := st1.GetScreenFallback(context.Background(), "closeadm00000001", screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback after Close during admin query: %v", err)
+	}
+	if row1.NotifiedMilestone != 0 {
+		t.Fatalf("Close() during ListActiveAdminIDs falsely advanced notified_milestone to %d (want 0)", row1.NotifiedMilestone)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	alertMu.Lock()
+	sent1 := len(alerts)
+	alertMu.Unlock()
+	if sent1 != 0 {
+		t.Fatalf("expected 0 alerts when Close() interrupted admin query, got %d", sent1)
+	}
+
+	// Reopen DB on restart -> unnotified milestone MUST be recovered and delivered once!
+	st2, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	srv2, tm2 := newDiskSrv(st2, nil)
+	defer func() {
+		srv2.Close()
+		tm2.Shutdown()
+	}()
+	srv2.screenFallbacks.flushPendingForTest()
+	clk.add(6 * time.Second)
+	srv2.screenFallbacks.stepForTest()
+
+	alertMu.Lock()
+	sent2 := len(alerts)
+	alertMu.Unlock()
+	if sent2 != 1 {
+		t.Fatalf("restart must recover the alert interrupted during Close(), got %d alerts", sent2)
 	}
 }
