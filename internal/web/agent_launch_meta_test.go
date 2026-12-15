@@ -658,4 +658,135 @@ func TestAgentLaunchInfoAndPreflightHTTP(t *testing.T) {
 	if tj["terminal"] != true || tj["workspace"] == "" || tj["pane"] == "" {
 		t.Fatalf("unexpected terminal launch response: %+v", tj)
 	}
+
+	// 4. Launching into a missing directory returns 400 bad_folder with reason="not_found"
+	missingDir := filepath.Join(root, "does-not-exist-dir")
+	mr := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  missingDir,
+		"kind": "claude",
+		"key":  "missing-dir-key-0001",
+	})
+	mustStatus(t, mr, http.StatusBadRequest, "missing dir launch")
+	mj := mr.json()
+	mExtra, _ := mj["extra"].(map[string]any)
+	if mj["error"] != "bad_folder" || mExtra["reason"] != "not_found" {
+		t.Fatalf("expected bad_folder/not_found, got %+v", mj)
+	}
+
+	// 5. Launching into a regular file (not a directory) returns 400 bad_folder with reason="not_dir"
+	notDirFile := filepath.Join(root, "not-a-dir.txt")
+	if err := os.WriteFile(notDirFile, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nr := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  notDirFile,
+		"kind": "claude",
+		"key":  "not-dir-key-0001",
+	})
+	mustStatus(t, nr, http.StatusBadRequest, "not_dir launch")
+	nj := nr.json()
+	nExtra, _ := nj["extra"].(map[string]any)
+	if nj["error"] != "bad_folder" || nExtra["reason"] != "not_dir" {
+		t.Fatalf("expected bad_folder/not_dir, got %+v", nj)
+	}
+}
+
+func TestAgentPreflightWithoutPython3(t *testing.T) {
+	home := t.TempDir()
+	fakeBin := t.TempDir()
+	projDir := filepath.Join(home, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notDirFile := filepath.Join(home, "file.txt")
+	if err := os.WriteFile(notDirFile, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Write a valid Claude settings file so we prove models are omitted when python3 is absent.
+	writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"high"}`)
+
+	// Symlink POSIX sh into fakeBin so `sh -c ...` runs with PATH containing ONLY fakeBin (no python3).
+	if err := os.Symlink("/bin/sh", filepath.Join(fakeBin, "sh")); err != nil {
+		t.Fatal(err)
+	}
+	// Fake executable binaries for claude and herdr only; NO python3 in PATH.
+	for _, name := range []string{"claude", "herdr"} {
+		p := filepath.Join(fakeBin, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Fake login shell that prints only our restricted PATH (so host /usr/bin/python3 is never added).
+	fakeShell := filepath.Join(fakeBin, "fake-login-sh")
+	if err := os.WriteFile(fakeShell, []byte("#!/bin/sh\necho '"+fakeBin+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure /usr/local/bin/python3 is not shadowing our no-python3 test on hosts that install it there.
+	if _, err := os.Stat("/usr/local/bin/python3"); err == nil {
+		t.Skip("host has /usr/local/bin/python3 which agentSupplementPathBody appends")
+	}
+
+	runNoPy := func(dir, backend, hsock string) AgentLaunchInfo {
+		t.Helper()
+		const nonce = "nopy9988"
+		cmdStr := agentLaunchInfoCommand(dir, backend, "", hsock, true, nonce)
+		// Run with /bin/sh directly and PATH containing ONLY fakeBin (no python3).
+		c := exec.Command("/bin/sh", "-c", "PATH="+fakeBin+"; export PATH; "+cmdStr)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=" + fakeBin,
+			"SHELL=" + fakeShell,
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("agentLaunchInfoCommand without python3 failed: %v\nout=%s", err, string(out))
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, backend, nil, 1700000100)
+		if !ok {
+			t.Fatalf("parseAgentLaunchInfoOutput returned ok=false, out=%s", string(out))
+		}
+		return info
+	}
+
+	// 1. Existing dir + installed claude + missing others + herdr available (without socket check)
+	info := runNoPy(projDir, "herdr", "")
+	if info.Preflight.PreflightFailed {
+		t.Fatalf("preflight should succeed without python3, got %+v", info.Preflight)
+	}
+	if !info.Preflight.DirOK || info.Preflight.DirError != "" {
+		t.Fatalf("expected dir ok without python3, got %+v", info.Preflight)
+	}
+	if !info.Preflight.BackendOK || info.Preflight.BackendError != "" {
+		t.Fatalf("expected herdr backend ok without python3, got %+v", info.Preflight)
+	}
+	if info.Preflight.Agents["claude"] != store.CapInstalled {
+		t.Fatalf("expected claude installed without python3, got %+v", info.Preflight.Agents)
+	}
+	for _, missing := range []string{"codex", "opencode", "agy", "devin"} {
+		if info.Preflight.Agents[missing] != store.CapMissing {
+			t.Fatalf("expected %s missing without python3, got %+v", missing, info.Preflight.Agents)
+		}
+	}
+	if len(info.Models) != 0 {
+		t.Fatalf("expected models silently omitted without python3, got %+v", info.Models)
+	}
+
+	// 2. Missing directory detected without python3
+	miss := runNoPy(filepath.Join(home, "no-such-dir"), "herdr", "")
+	if miss.Preflight.DirOK || miss.Preflight.DirError != "not_found" {
+		t.Fatalf("expected dir not_found without python3, got %+v", miss.Preflight)
+	}
+
+	// 3. Regular file (not a directory) detected without python3
+	nd := runNoPy(notDirFile, "herdr", "")
+	if nd.Preflight.DirOK || nd.Preflight.DirError != "not_dir" {
+		t.Fatalf("expected dir not_dir without python3, got %+v", nd.Preflight)
+	}
+
+	// 4. Missing tmux backend detected without python3
+	noTmux := runNoPy(projDir, "tmux", "")
+	if noTmux.Preflight.BackendOK || noTmux.Preflight.BackendError != "tmux_unavailable" {
+		t.Fatalf("expected tmux_unavailable without python3, got %+v", noTmux.Preflight)
+	}
 }

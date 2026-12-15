@@ -30,15 +30,19 @@ import {
 import {
   buildQuickNewItems,
   buildQuickNewTargets,
+  classifyLaunchDirError,
   decideQuickNewKey,
   formatQuickNewModel,
   formatShortQuickDir,
+  isQuickNewDirBlocked,
+  isQuickNewRowBlocked,
   pickInitialQuickNewItem,
   quickNewAriaKeyshortcuts,
   quickNewShortcutLabel,
   recordQuickNewTarget,
   stepQuickNewItem,
   stepQuickNewTarget,
+  type LaunchDirErrorKind,
   type QuickNewItemId,
   type QuickNewItemRow,
   type QuickNewModelInfo,
@@ -149,18 +153,22 @@ function formatEffortText(effort: string): string {
   return translated === key ? effort : translated
 }
 
+function formatDirErrorText(kind: LaunchDirErrorKind | string | undefined, dir: string): string {
+  const shortD = formatShortQuickDir(dir)
+  if (kind === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
+  if (kind === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
+  if (kind === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
+  return t('worktree.err.badFolder')
+}
+
 function preflightMessage(
   preflight: NonNullable<AgentLaunchInfoResponse['preflight']> | undefined,
   dir: string,
   selectedId: QuickNewItemId,
 ): string {
   if (!preflight || preflight.preflight_failed) return ''
-  const shortD = formatShortQuickDir(dir)
   if (!preflight.dir_ok) {
-    if (preflight.dir_error === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
-    if (preflight.dir_error === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
-    if (preflight.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
-    return t('worktree.err.badFolder')
+    return formatDirErrorText(preflight.dir_error, dir)
   }
   if (!preflight.backend_ok && selectedId !== 'terminal') {
     if (preflight.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
@@ -346,6 +354,7 @@ export function QuickNewOverlay({
       userPickedItemRef.current = false
       setExpandedInstallId(null)
       setError('')
+      setBackendDirBlocked(false)
       setUncertainRec(null)
       setSelectedId(pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)))
       return
@@ -364,6 +373,7 @@ export function QuickNewOverlay({
   const [checkingUncertain, setCheckingUncertain] = useState(false)
   const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
   const [error, setError] = useState('')
+  const [backendDirBlocked, setBackendDirBlocked] = useState(false)
   const launchKeyRef = useRef({ sig: '', key: '' })
 
   const keyOf = (sig: string) => {
@@ -385,6 +395,7 @@ export function QuickNewOverlay({
     () => (activeTarget ? preflightMessage(launchInfo?.preflight, activeTarget.dir, selectedId) : ''),
     [launchInfo?.preflight, activeTarget, selectedId],
   )
+  const dirBlocked = isQuickNewDirBlocked(launchInfo?.preflight) || backendDirBlocked
   const hasAnyModel = useMemo(() => items.some((x) => !!formatQuickNewModel(x.model, x.effort)), [items])
 
   const switchTarget = useCallback(
@@ -482,17 +493,14 @@ export function QuickNewOverlay({
         return
       }
 
-      // Check already-loaded preflight results (never block when preflight itself failed).
-      const pre = launchInfo?.preflight
-      if (pre && !pre.preflight_failed) {
-        const msg = preflightMessage(pre, activeTarget.dir, item.id)
-        if (msg) {
-          setError(msg)
-          return
-        }
+      // Block launch cleanly when preflight or a prior launch confirmed the
+      // target directory is missing/invalid or the agent backend is unavailable.
+      if (isQuickNewRowBlocked(item, launchInfo?.preflight, backendDirBlocked)) {
+        return
       }
 
       if (!isValidAgentDir(activeTarget.dir)) {
+        setBackendDirBlocked(true)
         setError(t('worktree.err.badFolder'))
         return
       }
@@ -586,11 +594,13 @@ export function QuickNewOverlay({
             launchKeyRef.current.sig = ''
           }
           if (!uncertain && err instanceof ApiError) {
-            if (err.code === 'bad_folder') {
+            const dirErrKind = classifyLaunchDirError(err)
+            if (dirErrKind) {
+              setBackendDirBlocked(true)
               setError(
                 isBadFolderFormatError(activeTarget.dir, err)
                   ? t('worktree.err.badFolder')
-                  : t('newAgent.preflightDirNotFound', { dir: formatShortQuickDir(activeTarget.dir) }),
+                  : formatDirErrorText(dirErrKind, activeTarget.dir),
               )
             } else if (err.code === 'herdr_unavailable') {
               setError(t('newAgent.preflightHerdrUnavailable'))
@@ -665,7 +675,7 @@ export function QuickNewOverlay({
         submittingRef.current = false
       }
     },
-    [busyItem, activeTarget, launchInfo?.preflight, activeSession, activeHost, sessions, finishAgentLaunch, onClose],
+    [busyItem, activeTarget, launchInfo?.preflight, backendDirBlocked, activeSession, activeHost, sessions, finishAgentLaunch, onClose],
   )
 
   const recheckUncertain = async () => {
@@ -829,6 +839,11 @@ export function QuickNewOverlay({
             <AlertTriangle size={15} className="quick-new-alert-ic" aria-hidden="true" />
             <div className="quick-new-alert-body">
               <p>{error || preflightErr}</p>
+              {dirBlocked && (
+                <p className="quick-new-alert-hint">
+                  {t(targets.length > 1 ? 'quickNew.dirBlockedHintSwitch' : 'quickNew.dirBlockedHintMore')}
+                </p>
+              )}
               {uncertainRec && (
                 <button
                   type="button"
@@ -863,6 +878,7 @@ export function QuickNewOverlay({
             {items.map((item) => {
               const selected = selectedId === item.id
               const launching = busyItem === item.id
+              const rowBlocked = isQuickNewRowBlocked(item, launchInfo?.preflight, backendDirBlocked)
               const label = item.id === 'terminal' ? t('quickNew.terminal') : t(`newAgent.kind.${item.id}`)
               const modelText = item.installed ? formatQuickNewModel(item.model, item.effort, formatEffortText) : ''
               const isExpanded = !item.installed && item.isAgent && expandedInstallId === item.id
@@ -874,13 +890,14 @@ export function QuickNewOverlay({
                     role="option"
                     tabIndex={-1}
                     aria-selected={selected}
-                    aria-disabled={!item.installed || undefined}
+                    aria-disabled={!item.installed || rowBlocked || undefined}
                     aria-expanded={!item.installed && item.isAgent ? isExpanded : undefined}
                     disabled={!!busyItem && !launching}
                     className={
                       'quick-new-row' +
                       (selected ? ' is-selected' : '') +
                       (!item.installed ? ' is-uninstalled' : '') +
+                      (rowBlocked ? ' is-blocked' : '') +
                       (launching ? ' is-busy' : '')
                     }
                     onMouseEnter={() => {

@@ -222,6 +222,55 @@ const policy = await loadTs('../src/terminal/quickNewPolicy.ts')
   assert.match(newAgentSrc, /agent-launch-info/)
   assert.match(newAgentSrc, /initialDir/)
   assert.match(newAgentSrc, /initialKind/)
+
+  const overlaySrc = readFileSync(fileURLToPath(new URL('../src/terminal/QuickNewOverlay.tsx', import.meta.url)), 'utf8')
+  assert.match(overlaySrc, /<AgentGlyph\s+program=\{item\.id\}/)
+  assert.match(overlaySrc, /<SquareTerminal\b/)
+  assert.match(overlaySrc, /quickNew\.dirBlockedHintSwitch/)
+  assert.match(overlaySrc, /quickNew\.dirBlockedHintMore/)
+  assert.match(overlaySrc, /is-blocked/)
+
+  const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  assert.match(appCss, /\.quick-new-row\.is-uninstalled\s+\.quick-new-ic\s*\{[^}]*grayscale\(1\)/)
+  assert.match(appCss, /\.quick-new-row\.is-blocked\s+\.quick-new-ic\s*\{[^}]*grayscale\(1\)/)
+}
+
+// 5. Missing-directory blocking & backend dir error classification
+{
+  const preDirMissing = { dir_ok: false, dir_error: 'not_found', backend_ok: true }
+  const preBackendDown = { dir_ok: true, backend_ok: false, backend_error: 'herdr_unavailable' }
+  const preFailed = { dir_ok: false, dir_error: 'not_found', backend_ok: false, preflight_failed: true }
+  const installedAgent = { id: 'claude', isAgent: true, installed: true }
+  const missingAgent = { id: 'devin', isAgent: true, installed: false }
+  const terminalItem = { id: 'terminal', isAgent: false, installed: true }
+
+  assert.equal(policy.isQuickNewDirBlocked(preDirMissing), true)
+  assert.equal(policy.isQuickNewDirBlocked(preFailed), false)
+  assert.equal(policy.isQuickNewDirBlocked(null), false)
+
+  // Missing dir blocks installed agents and terminal, but leaves uninstalled agent expandable
+  assert.equal(policy.isQuickNewRowBlocked(installedAgent, preDirMissing, false), true)
+  assert.equal(policy.isQuickNewRowBlocked(terminalItem, preDirMissing, false), true)
+  assert.equal(policy.isQuickNewRowBlocked(missingAgent, preDirMissing, false), false)
+
+  // Preflight failure never blocks launching
+  assert.equal(policy.isQuickNewRowBlocked(installedAgent, preFailed, false), false)
+  assert.equal(policy.isQuickNewRowBlocked(terminalItem, preFailed, false), false)
+
+  // Unavailable agent backend blocks agents but not terminal
+  assert.equal(policy.isQuickNewRowBlocked(installedAgent, preBackendDown, false), true)
+  assert.equal(policy.isQuickNewRowBlocked(terminalItem, preBackendDown, false), false)
+
+  // Backend missing-dir failure also blocks rows until target switches
+  assert.equal(policy.isQuickNewRowBlocked(installedAgent, { dir_ok: true, backend_ok: true }, true), true)
+
+  // Backend error classification
+  assert.equal(policy.classifyLaunchDirError({ code: 'bad_folder', message: 'no such folder', extra: { reason: 'not_found' } }), 'not_found')
+  assert.equal(policy.classifyLaunchDirError({ code: 'bad_folder', message: 'not a directory', extra: { reason: 'not_dir' } }), 'not_dir')
+  assert.equal(policy.classifyLaunchDirError({ code: 'bad_folder', message: 'a folder\'s full path (or one under ~/) is required', extra: { reason: 'format' } }), 'bad_format')
+  assert.equal(policy.classifyLaunchDirError({ code: 'start_failed', message: 'cd: /work/api: No such file or directory' }), 'not_found')
+  assert.equal(policy.classifyLaunchDirError({ code: 'start_failed', message: 'chdir /work/file: not a directory' }), 'not_dir')
+  assert.equal(policy.classifyLaunchDirError({ code: 'start_failed', message: 'claude exited with status 1' }), null)
 }
 
 console.log('alma3 quick-new unit tests: ok')

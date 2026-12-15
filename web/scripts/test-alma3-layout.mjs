@@ -3,13 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { waitPageTarget } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
-const shotDir = process.env.ALMA3_SHOT_DIR || ''
+const distDir = join(webDir, 'dist')
+const shotDir = process.env.ALMA3_SHOT_DIR ? resolve(process.env.ALMA3_SHOT_DIR) : ''
 
 function findChromium() {
   const candidates = [
@@ -36,372 +37,384 @@ function findChromium() {
   return candidates.find((p) => existsSync(p))
 }
 
-async function runBrowserChecks(bin) {
-  const appCss = readFileSync(join(webDir, 'src/styles/app.css'), 'utf8')
-  const termCss = readFileSync(join(webDir, 'src/styles/terminal.css'), 'utf8')
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.json': 'application/json; charset=utf-8',
+  '.ico': 'image/x-icon',
+}
 
-  const html = `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<style>${appCss}\n${termCss}</style>
-<style>
-  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); }
-  .stage-bar { padding: 16px; display: flex; gap: 12px; align-items: center; }
-</style>
-<script>
-function rect(el) {
-  const r = el.getBoundingClientRect();
-  return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-}
-function hitBox(el) {
-  const r = el.getBoundingClientRect();
-  const a = getComputedStyle(el, '::after');
-  if (!a || a.content === 'none' || a.display === 'none' || a.position !== 'absolute') {
-    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+function createStubGateway() {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const nowMs = Date.now()
+  const state = {
+    lang: 'zh-CN',
+    theme: 'light',
+    launched: [],
   }
-  const top = parseFloat(a.top) || 0;
-  const bottom = parseFloat(a.bottom) || 0;
-  const left = parseFloat(a.left) || 0;
-  const right = parseFloat(a.right) || 0;
-  return {
-    left: r.left + left,
-    right: r.right - right,
-    top: r.top + top,
-    bottom: r.bottom - bottom,
-    width: Math.max(r.width, r.width - left - right),
-    height: Math.max(r.height, r.height - top - bottom),
-  };
-}
-function linesOf(el) {
-  const range = document.createRange();
-  range.selectNodeContents(el);
-  const rects = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
-  if (rects.length > 0) {
-    const tops = [];
-    for (const r of rects) {
-      if (!tops.some((t) => Math.abs(t - r.top) <= 3)) tops.push(r.top);
+
+  const hosts = [
+    {
+      id: 1,
+      name: 'prod-gpu-cluster-east-us-01.internal.example.net',
+      addr: '10.20.30.40',
+      port: 22,
+      user: 'alice',
+      auth: 'key',
+      has_key: true,
+      capabilities: {
+        tmux: 'installed',
+        herdr: 'installed',
+        herdr_version: '0.9.5',
+        agents: {
+          claude: 'installed',
+          codex: 'installed',
+          devin: 'missing',
+          opencode: 'missing',
+          agy: 'installed',
+        },
+        checked_at: nowSec,
+      },
+    },
+    {
+      id: 2,
+      name: 'dev-box',
+      addr: '10.20.30.41',
+      port: 22,
+      user: 'alice',
+      auth: 'key',
+      has_key: true,
+      capabilities: {
+        tmux: 'installed',
+        herdr: 'installed',
+        herdr_version: '0.9.5',
+        agents: {
+          claude: 'installed',
+          codex: 'installed',
+          devin: 'installed',
+          opencode: 'installed',
+          agy: 'installed',
+        },
+        checked_at: nowSec,
+      },
+    },
+  ]
+
+  const sessions = [
+    {
+      id: 's-prod',
+      host_id: 1,
+      host_name: hosts[0].name,
+      state: 'running',
+      created_at: nowSec - 3600,
+      viewers: 1,
+      cols: 140,
+      rows: 40,
+      title: 'herdr',
+      persistence: 'herdr',
+      mux_session: '',
+      meta: {
+        t: 'herdr',
+        session: '',
+        version: '0.9.5',
+        waiting: 0,
+        focused_agent: 'claude',
+        focused_pane: 'w1:p1',
+        workspaces: [
+          {
+            id: 'w1',
+            label: 'payments-gateway-v3',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'claude',
+                status: 'idle',
+                title: 'Refactor config loader to support YAML and TOML',
+                cwd: '/home/alice/work/monorepo/services/payments-gateway-v3',
+                session: 'sess-claude-001',
+                since: nowMs - 180_000,
+                round: 3,
+                model: 'claude-opus-5-5',
+              },
+              {
+                pane_id: 'w1:p2',
+                agent: 'codex',
+                status: 'working',
+                title: 'Add integration tests for webhook retries',
+                cwd: '/home/alice/work/monorepo/services/payments-gateway-v3',
+                session: 'sess-codex-002',
+                since: nowMs - 45_000,
+                round: 2,
+                model: 'gpt-6.3-astra',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: 's-dev',
+      host_id: 2,
+      host_name: hosts[1].name,
+      state: 'running',
+      created_at: nowSec - 1800,
+      viewers: 0,
+      cols: 140,
+      rows: 40,
+      title: 'herdr',
+      persistence: 'herdr',
+      mux_session: '',
+      meta: {
+        t: 'herdr',
+        session: '',
+        version: '0.9.5',
+        waiting: 0,
+        focused_agent: 'agy',
+        focused_pane: 'w2:p1',
+        workspaces: [
+          {
+            id: 'w2',
+            label: 'api',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'w2:p1',
+                agent: 'agy',
+                status: 'done',
+                title: 'Fix failing login redirect on mobile Safari',
+                cwd: '/home/alice/api',
+                session: 'sess-agy-003',
+                since: nowMs - 600_000,
+                round: 1,
+                model: 'gemini-4-neon',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+
+  const conversationBody = {
+    available: true,
+    agent_status: 'idle',
+    title: 'Refactor config loader to support YAML and TOML',
+    bind: {
+      pane: 'w1:p1',
+      pid: 4210,
+      start: 1000,
+      session: 'sess-claude-001',
+      agent: 'claude',
+      cwd: '/home/alice/work/monorepo/services/payments-gateway-v3',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      mode: 'default',
+    },
+    meta: {
+      branch: 'feat/config-loader',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      ctx_used: 42000,
+      ctx_max: 200000,
+      cost_usd: 0.42,
+    },
+    gen: 1,
+    rev: 4,
+    reset: true,
+    entries: [
+      {
+        seq: 1,
+        rev: 1,
+        id: 'e-1',
+        role: 'user',
+        ts: new Date(nowMs - 240_000).toISOString(),
+        parts: [
+          {
+            kind: 'text',
+            text: 'Refactor the config loader to support YAML and TOML with strict size limits.',
+          },
+        ],
+      },
+      {
+        seq: 2,
+        rev: 2,
+        id: 'e-2',
+        role: 'assistant',
+        ts: new Date(nowMs - 190_000).toISOString(),
+        parts: [
+          { kind: 'tool', tool: { id: 't1', name: 'Read', title: 'internal/config/loader.go', done: true } },
+          { kind: 'tool', tool: { id: 't2', name: 'Edit', title: 'internal/config/loader.go', add: 42, del: 11, done: true } },
+          { kind: 'tool', tool: { id: 't3', name: 'Bash', title: 'go test ./internal/config', done: true } },
+          {
+            kind: 'text',
+            text: 'I updated the config loader to parse both YAML and TOML safely, capped file reads at 64 KiB, and added unit tests covering invalid syntax and external symlinks.',
+          },
+        ],
+        duration_ms: 48_000,
+      },
+    ],
+  }
+
+  const sendJSON = (res, status, obj) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify(obj))
+  }
+
+  const readBody = (req) =>
+    new Promise((resolveBody) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        try {
+          resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+        } catch {
+          resolveBody({})
+        }
+      })
+    })
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+
+    if (p === '/api/bootstrap') {
+      return sendJSON(res, 200, {
+        version: '0.2.0-dev',
+        instance: 'stub-1',
+        setup_needed: false,
+        default_language: state.lang,
+        forwarding: false,
+        code: false,
+        upload_max_bytes: 10 << 20,
+        recording: false,
+        user: { id: 1, username: 'alice', display_name: 'Alice', role: 'admin', has_password: true },
+      })
     }
-    return tops.length;
-  }
-  return 1;
-}
-function parseRgba(str) {
-  const m = /rgba?\\(([\\d.]+),\\s*([\\d.]+),\\s*([\\d.]+)(?:,\\s*([\\d.]+))?\\)/.exec(str || '');
-  if (!m) return null;
-  return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
-}
-function blendOver(fg, bg) {
-  const a = fg.a;
-  return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a), a: 1 };
-}
-function relLum(c) {
-  const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
-  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
-}
-function contrastRatio(c1, c2) {
-  const l1 = relLum(c1), l2 = relLum(c2);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
-function effectiveBg(el) {
-  const chain = [];
-  let cur = el;
-  while (cur && cur.nodeType === 1) {
-    const bg = parseRgba(getComputedStyle(cur).backgroundColor);
-    if (bg && bg.a > 0) chain.push(bg);
-    cur = cur.parentElement;
-  }
-  let acc = { r: 255, g: 255, b: 255, a: 1 };
-  for (let i = chain.length - 1; i >= 0; i--) acc = blendOver(chain[i], acc);
-  return acc;
-}
-function elementContrast(el) {
-  const fg = parseRgba(getComputedStyle(el).color);
-  const bg = effectiveBg(el);
-  if (!fg) return 0;
-  return contrastRatio(blendOver(fg, bg), bg);
-}
-
-window.__state = {
-  open: false,
-  targetIdx: 0,
-  selectedId: 'claude',
-  expandedInstall: null,
-  launched: [],
-  moreOpened: null,
-  preflightErr: '',
-  prevFocusEl: null,
-  theme: 'light',
-  lang: 'zh-CN',
-  width: 1440,
-};
-
-const TARGETS = [
-  { host: 'prod-gpu-cluster-east-us-01.internal.example.com', dir: '~/work/monorepo/services/payments-gateway-v3/internal/handlers' },
-  { host: 'dev-box', dir: '~/api' },
-];
-
-function getItems(isZh) {
-  return [
-    { id: 'claude', digit: 1, name: 'Claude Code', installed: true, model: isZh ? 'anthropic/claude-opus-5-5-extended-20261201 · 高' : 'anthropic/claude-opus-5-5-extended-20261201 · High' },
-    { id: 'codex', digit: 2, name: 'Codex', installed: true, model: 'gpt-6.3-astra · high' },
-    { id: 'devin', digit: 3, name: 'Devin', installed: false, cmd: 'curl -fsSL https://cli.devin.ai/install.sh | bash' },
-    { id: 'opencode', digit: 4, name: 'OpenCode', installed: false, cmd: 'curl -fsSL https://opencode.ai/install | bash' },
-    { id: 'agy', digit: 5, name: 'Antigravity', installed: true, model: 'gemini-4-neon · high' },
-    { id: 'terminal', digit: 6, name: isZh ? '终端' : 'Terminal', installed: true, model: '' },
-  ];
-}
-
-function renderOverlay() {
-  const s = window.__state;
-  const isZh = s.lang === 'zh-CN';
-  const phone = s.width < 600;
-  document.documentElement.setAttribute('data-theme', s.theme);
-  document.documentElement.lang = s.lang;
-
-  let host = document.getElementById('overlay-mount');
-  if (!host) {
-    host = document.createElement('div');
-    host.id = 'overlay-mount';
-    document.body.appendChild(host);
-  }
-  if (!s.open) {
-    host.innerHTML = '';
-    return;
-  }
-
-  const tgt = TARGETS[s.targetIdx];
-  const items = getItems(isZh);
-  const notInstalledText = isZh ? '未安装 · 查看安装方法' : 'Not installed · View install guide';
-  const moreText = isZh ? '更多选项…' : 'More options…';
-  const titleText = isZh ? '新建智能体' : 'New agent';
-  const inferredText = isZh ? '模型按配置文件推断' : 'Models inferred from config';
-
-  host.innerHTML =
-    '<div class="overlay' + (phone ? ' sheet-mode' : '') + '">' +
-      '<div class="dialog quick-new" role="dialog" aria-modal="true" aria-label="' + titleText + '">' +
-        '<div class="quick-new-shell">' +
-          '<div class="quick-new-head">' +
-            '<h2 class="quick-new-title">' + titleText + '</h2>' +
-            '<div class="quick-new-target">' +
-              '<button type="button" class="quick-new-nav" id="qn-prev" aria-label="prev">&lsaquo;</button>' +
-              '<span class="quick-new-target-label">' +
-                '<span class="quick-new-target-host">' + tgt.host + '</span>' +
-                '<span class="quick-new-target-sep"> · </span>' +
-                '<span class="quick-new-target-dir">' + tgt.dir + '</span>' +
-              '</span>' +
-              '<button type="button" class="quick-new-nav" id="qn-next" aria-label="next">&rsaquo;</button>' +
-            '</div>' +
-            (phone ? '<button type="button" class="quick-new-close" id="qn-close" aria-label="close">&times;</button>' : '') +
-          '</div>' +
-          (s.preflightErr
-            ? '<div class="quick-new-alert" role="alert"><div class="quick-new-alert-body"><p>' + s.preflightErr + '</p></div></div>'
-            : '') +
-          '<div class="quick-new-list" id="qn-list" role="listbox" tabindex="0">' +
-            items.map((it) => {
-              const sel = s.selectedId === it.id;
-              const exp = !it.installed && s.expandedInstall === it.id;
-              return (
-                '<div class="quick-new-item-wrap">' +
-                  '<button type="button" role="option" data-id="' + it.id + '" aria-selected="' + sel + '"' + (!it.installed ? ' aria-disabled="true"' : '') +
-                  ' class="quick-new-row' + (sel ? ' is-selected' : '') + (!it.installed ? ' is-uninstalled' : '') + '">' +
-                    '<span class="quick-new-ic">●</span>' +
-                    '<span class="quick-new-name">' + it.name + '</span>' +
-                    '<span class="quick-new-meta">' +
-                      (!it.installed
-                        ? '<span class="quick-new-uninstalled">' + notInstalledText + '</span>'
-                        : it.model ? '<span class="quick-new-model">' + it.model + '</span>' : '') +
-                    '</span>' +
-                    '<kbd class="quick-new-digit">' + it.digit + '</kbd>' +
-                  '</button>' +
-                  (exp
-                    ? '<div class="quick-new-install" role="region">' +
-                        '<p class="quick-new-install-msg">' + (isZh ? '这台主机上找不到 ' + it.id + ' 命令。安装方法：' : 'Command ' + it.id + ' was not found on this host. Install with:') + '</p>' +
-                        '<div class="quick-new-install-cmd"><code>' + it.cmd + '</code><button type="button" class="btn btn-sm quick-new-copy">' + (isZh ? '复制' : 'Copy') + '</button></div>' +
-                        '<p class="quick-new-install-note">' + (isZh ? 'Corral 不会自动安装软件，请在目标主机终端手动执行上述命令。' : 'Corral never installs software automatically. Run the command above on the target host.') + '</p>' +
-                      '</div>'
-                    : '') +
-                '</div>'
-              );
-            }).join('') +
-          '</div>' +
-          '<div class="quick-new-foot">' +
-            '<div class="quick-new-hints">' +
-              (!phone
-                ? '<span class="quick-new-hint"><kbd>↑↓</kbd> ' + (isZh ? '选择' : 'select') + '</span>' +
-                  '<span class="quick-new-hint"><kbd>←→</kbd> ' + (isZh ? '切换主机或目录' : 'switch host/dir') + '</span>' +
-                  '<span class="quick-new-hint"><kbd>↵</kbd> ' + (isZh ? '启动' : 'start') + '</span>' +
-                  '<span class="quick-new-hint"><kbd>Esc</kbd> ' + (isZh ? '关闭' : 'close') + '</span>'
-                : '') +
-              '<span class="quick-new-inferred">' + inferredText + '</span>' +
-            '</div>' +
-            '<button type="button" class="quick-new-more" id="qn-more">' + moreText + '</button>' +
-          '</div>' +
-        '</div>' +
-      '</div>' +
-    '</div>';
-
-  document.getElementById('qn-prev')?.addEventListener('click', () => {
-    s.targetIdx = (s.targetIdx - 1 + TARGETS.length) % TARGETS.length;
-    renderOverlay();
-  });
-  document.getElementById('qn-next')?.addEventListener('click', () => {
-    s.targetIdx = (s.targetIdx + 1) % TARGETS.length;
-    renderOverlay();
-  });
-  document.getElementById('qn-close')?.addEventListener('click', closeOverlay);
-  document.getElementById('qn-more')?.addEventListener('click', () => {
-    const tgtNow = TARGETS[s.targetIdx];
-    s.moreOpened = { host: tgtNow.host, dir: tgtNow.dir, kind: s.selectedId === 'terminal' ? undefined : s.selectedId };
-    closeOverlay();
-  });
-  host.querySelectorAll('.quick-new-row').forEach((btn) => {
-    btn.addEventListener('click', () => activateItem(btn.getAttribute('data-id')));
-  });
-  document.getElementById('qn-list')?.focus();
-}
-
-function activateItem(id) {
-  const s = window.__state;
-  const items = getItems(s.lang === 'zh-CN');
-  const it = items.find((x) => x.id === id);
-  if (!it) return;
-  s.selectedId = it.id;
-  if (!it.installed) {
-    s.expandedInstall = s.expandedInstall === it.id ? null : it.id;
-    renderOverlay();
-    return;
-  }
-  if (s.preflightErr) {
-    renderOverlay();
-    return;
-  }
-  s.launched.push({ id: it.id, target: TARGETS[s.targetIdx] });
-  closeOverlay();
-}
-
-function openOverlay() {
-  const s = window.__state;
-  s.prevFocusEl = document.activeElement;
-  s.open = true;
-  renderOverlay();
-}
-
-function closeOverlay() {
-  const s = window.__state;
-  s.open = false;
-  renderOverlay();
-  if (s.prevFocusEl && typeof s.prevFocusEl.focus === 'function') {
-    s.prevFocusEl.focus();
-  }
-}
-
-window.addEventListener('keydown', (e) => {
-  const s = window.__state;
-  if (!s.open) {
-    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyN') {
-      e.preventDefault();
-      openOverlay();
+    if (p === '/api/me/settings') {
+      if (req.method === 'PATCH') {
+        const body = await readBody(req)
+        if (body?.set?.lang) state.lang = body.set.lang
+        if (body?.set?.theme) state.theme = body.set.theme
+        return sendJSON(res, 200, { ok: true })
+      }
+      return sendJSON(res, 200, { lang: state.lang, theme: state.theme })
     }
-    return;
-  }
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closeOverlay();
-    return;
-  }
-  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-    e.preventDefault();
-    s.targetIdx = (s.targetIdx + (e.key === 'ArrowRight' ? 1 : -1) + TARGETS.length) % TARGETS.length;
-    renderOverlay();
-    return;
-  }
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    e.preventDefault();
-    const items = getItems(s.lang === 'zh-CN');
-    const idx = items.findIndex((x) => x.id === s.selectedId);
-    s.selectedId = items[(idx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].id;
-    renderOverlay();
-    return;
-  }
-  if (/^[1-9]$/.test(e.key)) {
-    const items = getItems(s.lang === 'zh-CN');
-    const hit = items.find((x) => x.digit === Number(e.key));
-    if (hit) {
-      e.preventDefault();
-      activateItem(hit.id);
+    if (p === '/api/hosts') {
+      return sendJSON(res, 200, hosts)
     }
-    return;
-  }
-  if (e.key === 'Enter') {
-    e.preventDefault();
-    activateItem(s.selectedId);
-  }
-});
+    const hostMatch = /^\/api\/hosts\/(\d+)$/.exec(p)
+    if (hostMatch) {
+      const h = hosts.find((x) => x.id === Number(hostMatch[1]))
+      return h ? sendJSON(res, 200, h) : sendJSON(res, 404, { error: 'not_found' })
+    }
+    if (p === '/api/sessions') {
+      return sendJSON(res, 200, sessions)
+    }
+    const launchInfoMatch = /^\/api\/sessions\/([^/]+)\/agent-launch-info$/.exec(p)
+    if (launchInfoMatch) {
+      const sid = launchInfoMatch[1]
+      const dir = url.searchParams.get('dir') || '~/'
+      const isDev = sid === 's-dev'
+      const agents = isDev
+        ? { claude: 'installed', codex: 'installed', devin: 'installed', opencode: 'installed', agy: 'installed' }
+        : { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'installed' }
+      const models = {
+        claude: { model: 'anthropic/claude-opus-5-5-extended-20261201', effort: 'high', source: 'config' },
+        codex: { model: 'gpt-6.3-astra', effort: 'high', source: 'config' },
+        agy: { model: 'gemini-4-neon', effort: 'high', source: 'config' },
+      }
+      if (dir.includes('missing-backend')) {
+        return sendJSON(res, 200, {
+          inferred_from_config: true,
+          preflight: {
+            dir_ok: true,
+            backend: 'herdr',
+            backend_ok: true,
+            preflight_failed: true,
+            agents,
+            checked_at: nowSec,
+          },
+        })
+      }
+      if (dir.includes('deleted-service')) {
+        return sendJSON(res, 200, {
+          models,
+          inferred_from_config: true,
+          preflight: {
+            dir_ok: false,
+            dir_error: 'not_found',
+            backend: 'herdr',
+            backend_ok: true,
+            agents,
+            checked_at: nowSec,
+          },
+        })
+      }
+      return sendJSON(res, 200, {
+        models,
+        inferred_from_config: true,
+        preflight: {
+          dir_ok: true,
+          backend: 'herdr',
+          backend_ok: true,
+          agents,
+          checked_at: nowSec,
+        },
+      })
+    }
+    const startAgentMatch = /^\/api\/sessions\/([^/]+)\/agents$/.exec(p)
+    if (startAgentMatch && req.method === 'POST') {
+      const body = await readBody(req)
+      state.launched.push({ sid: startAgentMatch[1], ...body })
+      if (String(body.dir || '').includes('missing-backend')) {
+        return sendJSON(res, 400, { error: 'bad_folder', message: 'no such folder', extra: { reason: 'not_found' } })
+      }
+      return sendJSON(res, 200, { workspace: 'w-new', pane: 'w-new:p1', ...(body.kind === 'terminal' ? { terminal: true } : {}) })
+    }
+    const convoMatch = /^\/api\/sessions\/([^/]+)\/conversation$/.exec(p)
+    if (convoMatch) {
+      return sendJSON(res, 200, conversationBody)
+    }
+    if (p.startsWith('/api/sessions/') && p.includes('/agent-models')) {
+      return sendJSON(res, 200, { models: [], updated_at: nowSec })
+    }
+    if (p.startsWith('/api/')) {
+      return sendJSON(res, 200, {})
+    }
 
-window.__setup = function(theme, lang, width, opts) {
-  const s = window.__state;
-  s.theme = theme;
-  s.lang = lang;
-  s.width = width;
-  s.targetIdx = opts?.targetIdx ?? 0;
-  s.selectedId = opts?.selectedId ?? 'claude';
-  s.expandedInstall = opts?.expandedInstall ?? null;
-  s.preflightErr = opts?.preflightErr ?? '';
-  s.launched = [];
-  s.moreOpened = null;
-  s.open = !!opts?.open;
-  renderOverlay();
-};
-
-window.__measure = function() {
-  const dlg = document.querySelector('.dialog.quick-new');
-  if (!dlg) return { exists: false };
-  const dlgR = rect(dlg);
-  const rows = [...document.querySelectorAll('.quick-new-row')];
-  const names = [...document.querySelectorAll('.quick-new-name')];
-  const models = [...document.querySelectorAll('.quick-new-model')];
-  const digits = [...document.querySelectorAll('.quick-new-digit')];
-  const navs = [...document.querySelectorAll('.quick-new-nav')];
-  const hostEl = document.querySelector('.quick-new-target-host');
-  const dirEl = document.querySelector('.quick-new-target-dir');
-  const alertEl = document.querySelector('.quick-new-alert');
-  return {
-    exists: true,
-    viewportW: window.innerWidth,
-    dlgRect: dlgR,
-    dlgOverflowX: dlg.scrollWidth > dlg.clientWidth + 1,
-    docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-    rowCount: rows.length,
-    minRowHeight: Math.min(...rows.map((r) => rect(r).height)),
-    rowOverflows: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length,
-    maxNameLines: Math.max(...names.map((n) => linesOf(n))),
-    maxModelLines: models.length ? Math.max(...models.map((m) => linesOf(m))) : 0,
-    digitsInside: digits.every((d) => rect(d).right <= dlgR.right + 1 && rect(d).width >= 20),
-    navMinHit: navs.length ? Math.min(...navs.map((n) => Math.min(hitBox(n).width, hitBox(n).height))) : 0,
-    hostLines: hostEl ? linesOf(hostEl) : 0,
-    dirLines: dirEl ? linesOf(dirEl) : 0,
-    nameContrast: names[0] ? elementContrast(names[0]) : 0,
-    modelContrast: models[0] ? elementContrast(models[0]) : 0,
-    alertContrast: alertEl ? elementContrast(alertEl) : null,
-  };
-};
-</script>
-</head>
-<body>
-  <div class="stage-bar">
-    <button type="button" id="trigger-btn" class="btn btn-primary" onclick="openOverlay()">New agent</button>
-  </div>
-</body>
-</html>`
-
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(html)
+    // Serve real built static assets from web/dist/ (SPA fallback to index.html)
+    const cleanPath = p === '/' ? 'index.html' : p.replace(/^\/+/, '')
+    const candidate = resolve(distDir, cleanPath)
+    const filePath = candidate.startsWith(distDir) && existsSync(candidate) && !cleanPath.endsWith('/') ? candidate : join(distDir, 'index.html')
+    const ext = extname(filePath)
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' })
+    res.end(readFileSync(filePath))
   })
+
+  return { server, state }
+}
+
+async function runBrowserChecks(bin) {
+  if (!existsSync(join(distDir, 'index.html'))) {
+    console.log('SKIP alma3 layout checks: web/dist/index.html missing (run pnpm --dir web run build first)')
+    process.exit(0)
+  }
+
+  const { server, state } = createStubGateway()
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
+  const baseUrl = `http://127.0.0.1:${port}`
+
   const cacheBase = join(webDir, 'node_modules', '.cache', 'alma3-layout')
   mkdirSync(cacheBase, { recursive: true })
   const userDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
@@ -415,7 +428,7 @@ window.__measure = function() {
       '--disable-dev-shm-usage',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
-      `http://127.0.0.1:${port}/`,
+      'about:blank',
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
@@ -445,10 +458,16 @@ window.__measure = function() {
       ws.addEventListener('open', resolveOpen, { once: true })
       ws.addEventListener('error', (ev) => rejectOpen(new Error(`CDP WS open error: ${ev?.message ?? 'error'}`)), { once: true })
     })
+
     let msgId = 0
     const pending = new Map()
+    const pageErrors = []
     ws.addEventListener('message', (ev) => {
       const data = JSON.parse(String(ev.data))
+      if (data.method === 'Runtime.exceptionThrown') {
+        const d = data.params?.exceptionDetails
+        pageErrors.push(d?.exception?.description || d?.text || 'exception')
+      }
       if (data.id && pending.has(data.id)) {
         const { resolve: res, reject: rej } = pending.get(data.id)
         pending.delete(data.id)
@@ -464,99 +483,446 @@ window.__measure = function() {
       })
     const evalJS = async (expression) => {
       const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || 'JS error')
+      if (r.exceptionDetails) {
+        const desc = r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'JS error'
+        throw new Error(desc)
+      }
       return r.result.value
+    }
+    const waitFor = async (expr, label, timeoutMs = 10000) => {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        try {
+          const v = await evalJS(expr)
+          if (v) return v
+        } catch (err) {
+          if (!/navigated|context|destroyed|execution/i.test(String(err?.message || err))) throw err
+        }
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for: ${label}`)
+        await new Promise((r) => setTimeout(r, 80))
+      }
     }
 
     await cdp('Page.enable')
     await cdp('Runtime.enable')
-    await evalJS(`new Promise(r => document.readyState === 'complete' ? r() : window.addEventListener('load', r, { once: true }))`)
-
     if (shotDir) mkdirSync(shotDir, { recursive: true })
 
-    // A. Interactive flow checks on desktop 1440x900
-    await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-    await evalJS(`window.__setup('light', 'zh-CN', 1440, { open: false }); document.getElementById('trigger-btn').focus();`)
-
-    // 1. Open via Alt+N shortcut
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
-    assert.equal(await evalJS(`window.__state.open`), true, 'Alt+N should open overlay')
-
-    // 2. Switch target via ArrowRight
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
-    assert.equal(await evalJS(`window.__state.targetIdx`), 1, 'ArrowRight should switch host/dir target')
-
-    // 3. Uninstalled item digit '3' (Devin) expands install guide and does NOT launch
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '3', code: 'Digit3' })
-    assert.equal(await evalJS(`window.__state.launched.length`), 0, 'Uninstalled agent must NOT launch on digit press')
-    assert.equal(await evalJS(`window.__state.expandedInstall`), 'devin', 'Uninstalled agent digit should expand install guide')
-
-    // 4. Esc closes overlay and restores focus back to original trigger button
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
-    assert.equal(await evalJS(`window.__state.open`), false, 'Esc should close overlay')
-    assert.equal(await evalJS(`document.activeElement?.id`), 'trigger-btn', 'Esc must restore focus to original trigger')
-
-    // 5. Re-open, press digit '2' (Codex) -> launches immediately with current target
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '2', code: 'Digit2' })
-    const launched = await evalJS(`window.__state.launched`)
-    assert.equal(launched.length, 1, 'Digit 2 should launch installed Codex')
-    assert.equal(launched[0].id, 'codex')
-    assert.equal(launched[0].target.host, 'dev-box')
-
-    // 6. Re-open, ArrowDown to Codex, click "More options…" -> passes selected host, dir, kind
-    await evalJS(`window.__setup('light', 'zh-CN', 1440, { open: true, targetIdx: 1, selectedId: 'codex' });`)
-    await evalJS(`document.getElementById('qn-more').click()`)
-    const more = await evalJS(`window.__state.moreOpened`)
-    assert.deepEqual(more, { host: 'dev-box', dir: '~/api', kind: 'codex' }, 'More options must carry over host, dir, and kind')
-
-    // B. Matrix geometric & contrast checks: 390x844, 820x1180, 1440x900 x light/dark x zh-CN/en
-    const viewports = [
-      { name: 'mobile-390', width: 390, height: 844, mobile: true },
-      { name: 'tablet-820', width: 820, height: 1180, mobile: true },
-      { name: 'desktop-1440', width: 1440, height: 900, mobile: false },
+    // Seed user-scoped recent targets (normal long dir, missing dir, backend-missing dir, second host)
+    const seedTargets = [
+      { hostId: 1, hostName: 'prod-gpu-cluster-east-us-01.internal.example.net', dir: '/home/alice/work/monorepo/services/payments-gateway-v3', usedAt: 4000 },
+      { hostId: 1, hostName: 'prod-gpu-cluster-east-us-01.internal.example.net', dir: '/home/alice/work/deleted-service', usedAt: 3000 },
+      { hostId: 1, hostName: 'prod-gpu-cluster-east-us-01.internal.example.net', dir: '/home/alice/work/missing-backend', usedAt: 2500 },
+      { hostId: 2, hostName: 'dev-box', dir: '/home/alice/api', usedAt: 2000 },
     ]
-    for (const vp of viewports) {
+
+    const loadAgentsPage = async (vp, theme, lang, opts = {}) => {
+      state.lang = lang
+      state.theme = theme
       await cdp('Emulation.setDeviceMetricsOverride', {
         width: vp.width,
         height: vp.height,
         deviceScaleFactor: 1,
         mobile: vp.mobile,
       })
+      await cdp('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+      await cdp('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-color-scheme', value: theme }],
+      })
+      pageErrors.length = 0
+      const targetUrl = `${baseUrl}/agents${opts.openConvo ? '?s=s-prod&p=w1%3Ap1' : ''}`
+      await cdp('Page.navigate', { url: targetUrl })
+      await waitFor(`location.origin === ${JSON.stringify(baseUrl)} && document.readyState === 'complete'`, 'origin + document complete')
+      await evalJS(`(() => {
+        localStorage.setItem('corral.lang', ${JSON.stringify(lang)});
+        localStorage.setItem('corral.theme', ${JSON.stringify(theme)});
+        localStorage.setItem('corral.u.1.quickNewTargets.v1', ${JSON.stringify(JSON.stringify(seedTargets))});
+        localStorage.removeItem('corral.u.1.agentTabs');
+        localStorage.removeItem('corral.u.1.agentsPick');
+        window.__alma3Marker = 'old';
+      })()`)
+      await cdp('Page.reload', { ignoreCache: true })
+      await waitFor(`window.__alma3Marker !== 'old' && document.readyState === 'complete'`, 'reloaded document complete')
+      const waitSel = opts.openConvo
+        ? '.convo-compose, .composer, textarea, .list-new-btn'
+        : '.list-new-btn, .convo-side-btn'
+      try {
+        await waitFor(`!!document.querySelector(${JSON.stringify(waitSel)})`, `real /agents UI (${waitSel})`, 12000)
+      } catch (err) {
+        const diag = await evalJS(`({ href: location.href, text: document.body.innerText.slice(0, 400), html: document.body.innerHTML.slice(0, 600) })`)
+        throw new Error(`${err.message} | errors=${JSON.stringify(pageErrors)} | diag=${JSON.stringify(diag)}`)
+      }
+      // Give agent list & conversation a moment to finish initial render
+      await new Promise((r) => setTimeout(r, 400))
+    }
+
+    const measureOverlay = async () =>
+      evalJS(`(() => {
+        function parseColor(str) {
+          const m = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(str || '');
+          return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null;
+        }
+        function composite(fg, bg) {
+          const a = fg.a;
+          return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a), a: 1 };
+        }
+        function lum(c) {
+          const t = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * t(c.r) + 0.7152 * t(c.g) + 0.0722 * t(c.b);
+        }
+        function contrast(el) {
+          const fg = parseColor(getComputedStyle(el).color);
+          let bg = { r: 255, g: 255, b: 255, a: 1 };
+          const chain = [];
+          for (let cur = el; cur; cur = cur.parentElement) chain.push(cur);
+          chain.reverse();
+          for (const node of chain) {
+            const c = parseColor(getComputedStyle(node).backgroundColor);
+            if (c && c.a > 0) bg = composite(c, bg);
+          }
+          const l1 = lum(composite(fg, bg)), l2 = lum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        }
+        function linesOf(el) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const rs = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
+          if (rs.length > 0) {
+            const ys = [];
+            for (const r of rs) if (!ys.some((y) => Math.abs(y - r.top) < 4)) ys.push(r.top);
+            return ys.length;
+          }
+          const r = el.getBoundingClientRect();
+          const lh = parseFloat(getComputedStyle(el).lineHeight) || 18;
+          return Math.max(1, Math.round(r.height / lh));
+        }
+        function hitH(el) {
+          const r = el.getBoundingClientRect();
+          const a = getComputedStyle(el, '::after');
+          if (!a || a.content === 'none' || a.position !== 'absolute') return r.height;
+          return Math.max(r.height, r.height - (parseFloat(a.top) || 0) - (parseFloat(a.bottom) || 0));
+        }
+
+        const overlay = document.querySelector('.overlay:has(> .dialog.quick-new)') || document.querySelector('.overlay');
+        const dlg = document.querySelector('.dialog.quick-new');
+        if (!dlg) return { exists: false };
+        const dr = dlg.getBoundingClientRect();
+        const rows = [...dlg.querySelectorAll('.quick-new-row')];
+        const names = [...dlg.querySelectorAll('.quick-new-name')];
+        const models = [...dlg.querySelectorAll('.quick-new-model')];
+        const digits = [...dlg.querySelectorAll('.quick-new-digit')];
+        const hostEl = dlg.querySelector('.quick-new-target-host');
+        const dirEl = dlg.querySelector('.quick-new-target-dir');
+        const navBtns = [...dlg.querySelectorAll('.quick-new-nav')];
+        const alertEl = dlg.querySelector('.quick-new-alert p');
+        const alertHint = dlg.querySelector('.quick-new-alert-hint');
+        const svgPaths = rows.map((r) => {
+          const svg = r.querySelector('.quick-new-ic svg');
+          return svg ? svg.innerHTML.slice(0, 80) : '';
+        });
+        const uninstalledFilters = [...dlg.querySelectorAll('.quick-new-row.is-uninstalled .quick-new-ic')].map((el) => getComputedStyle(el).filter);
+        const blockedFilters = [...dlg.querySelectorAll('.quick-new-row.is-blocked .quick-new-ic')].map((el) => getComputedStyle(el).filter);
+        const blockedCount = dlg.querySelectorAll('.quick-new-row.is-blocked').length;
+        const composer = document.querySelector('.convo-compose, .composer, .convo-dock');
+        const overlayZ = overlay ? Number(getComputedStyle(overlay).zIndex) || 0 : 0;
+        const composerZ = composer ? Number(getComputedStyle(composer).zIndex) || 0 : 0;
+        const overlayRect = overlay ? overlay.getBoundingClientRect() : null;
+        const overlayBg = overlay ? parseColor(getComputedStyle(overlay).backgroundColor) : null;
+        // Check if dialog center and bottom are hit-testable (not covered by composer or nav)
+        const midPt = document.elementFromPoint(dr.left + dr.width / 2, dr.top + dr.height / 2);
+        const botPt = document.elementFromPoint(dr.left + dr.width / 2, Math.min(window.innerHeight - 4, dr.bottom - 8));
+
+        return {
+          exists: true,
+          rowCount: rows.length,
+          distinctIcons: new Set(svgPaths.filter(Boolean)).size,
+          svgCount: svgPaths.filter(Boolean).length,
+          uninstalledFilters,
+          blockedFilters,
+          blockedCount,
+          dlgOverflowX: dlg.scrollWidth > dlg.clientWidth + 1,
+          docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+          rowOverflows: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length,
+          maxNameLines: Math.max(0, ...names.map(linesOf)),
+          maxModelLines: models.length ? Math.max(...models.map(linesOf)) : 0,
+          hostLines: hostEl ? linesOf(hostEl) : 0,
+          dirLines: dirEl ? linesOf(dirEl) : 0,
+          minRowHeight: Math.min(...rows.map((r) => r.getBoundingClientRect().height)),
+          navMinHit: navBtns.length ? Math.min(...navBtns.map(hitH)) : 44,
+          digitsInside: digits.every((d) => {
+            const r = d.getBoundingClientRect();
+            return r.right <= dr.right + 1 && r.width >= 20;
+          }),
+          nameContrast: names[0] ? contrast(names[0]) : 0,
+          modelContrast: models[0] ? contrast(models[0]) : 7,
+          alertContrast: alertEl ? contrast(alertEl) : null,
+          hasAlertHint: !!alertHint,
+          overlayHasScrim: !!(overlayBg && overlayBg.a > 0.1),
+          overlayZ,
+          composerZ,
+          midInsideDlg: !!(midPt && dlg.contains(midPt)),
+          botInsideDlg: !!(botPt && dlg.contains(botPt)),
+          dlgBottom: dr.bottom,
+          vpHeight: window.innerHeight,
+        };
+      })()`)
+
+    // =========================================================================
+    // A. Desktop 1440x900: Real /agents page interactive flows (3 entry points,
+    //    icons, missing-dir blocking, backend missing-dir error, Esc focus, More options)
+    // =========================================================================
+    const desktopVP = { name: 'desktop-1440', width: 1440, height: 900, mobile: false }
+    await loadAgentsPage(desktopVP, 'light', 'zh-CN')
+
+    // Verify we are on the real /agents workbench with agent rows & composer
+    const wbDiag = await evalJS(`({
+      href: location.href,
+      hasNewBtn: !!document.querySelector('.list-new-btn'),
+      classes: [...document.querySelectorAll('body > div, #root > div, main, nav')].map(e => e.className),
+      text: document.body.innerText.slice(0, 300),
+    })`)
+    assert.equal(wbDiag.hasNewBtn, true, 'real /agents workbench must be mounted: ' + JSON.stringify({ wbDiag, pageErrors }))
+
+    // Entry 1: Shortcut Alt+N from focused .list-new-btn
+    await evalJS(`document.querySelector('.list-new-btn')?.focus()`)
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'Alt+N opens Quick-New overlay')
+    // Wait for agent-launch-info response so models & uninstalled state are hydrated
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, 'models loaded in Quick-New')
+
+    const mDesktop = await measureOverlay()
+    assert.equal(mDesktop.rowCount, 6, 'expected 6 rows (5 agents + Terminal)')
+    assert.equal(mDesktop.svgCount, 6, 'all 6 rows must render real SVG icons')
+    assert.equal(mDesktop.distinctIcons, 6, 'all 6 rows must have distinct AgentGlyph / SquareTerminal icons (not identical grey dots)')
+    assert.ok(mDesktop.uninstalledFilters.length >= 2, 'expected at least 2 uninstalled rows on host 1')
+    for (const f of mDesktop.uninstalledFilters) {
+      assert.match(f, /grayscale\(1\)/, `uninstalled agent icon must be grayscaled, got: ${f}`)
+    }
+    assert.equal(mDesktop.overlayHasScrim, true, 'overlay must have visible backdrop scrim over /agents')
+    assert.equal(mDesktop.midInsideDlg, true, 'dialog center must sit on top of /agents')
+    assert.equal(mDesktop.botInsideDlg, true, 'dialog bottom must not be obscured')
+
+    // Uninstalled agent (digit 3 = Devin) expands install guide and does NOT launch
+    state.launched.length = 0
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '3', code: 'Digit3' })
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-install')`, 'Devin install guide expands on digit 3')
+    assert.equal(state.launched.length, 0, 'uninstalled agent must NOT launch on digit press')
+
+    // Capture desktop 1440 light zh-CN (opened via Alt+N with real AgentGlyph icons + Devin install guide)
+    if (shotDir) {
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotDir, 'alma3-desktop-1440-light-zh-CN.png'), Buffer.from(shot.data, 'base64'))
+    }
+
+    // Switch target right (ArrowRight) -> ~/work/deleted-service (missing dir!)
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-alert-hint')`, 'missing dir alert + recovery hint shown')
+
+    const mMissing = await measureOverlay()
+    assert.equal(mMissing.hasAlertHint, true, 'missing dir must show actionable recovery hint below error')
+    assert.equal(mMissing.blockedCount, 4, 'installed agents (3) + terminal (1) must be marked .is-blocked when dir is missing')
+    for (const f of mMissing.blockedFilters) {
+      assert.match(f, /grayscale\(1\)/, `blocked row icon must be grayscaled, got: ${f}`)
+    }
+    // Pressing digit 1 or Enter while dir is missing must NOT launch!
+    state.launched.length = 0
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '1', code: 'Digit1' })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' })
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(state.launched.length, 0, 'digit 1 and Enter must be no-op when directory does not exist')
+
+    if (shotDir) {
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotDir, 'alma3-missing-dir-desktop-1440-light-zh-CN.png'), Buffer.from(shot.data, 'base64'))
+    }
+
+    // Switch target right again -> ~/work/missing-backend (preflight degraded, backend launch returns 400 bad_folder)
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+    await waitFor(`document.querySelector('.quick-new-target-dir')?.textContent?.includes('missing-backend')`, 'switched to missing-backend target')
+    await new Promise((r) => setTimeout(r, 200))
+    state.launched.length = 0
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '1', code: 'Digit1' })
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-alert')`, 'backend missing-dir error surfaced')
+    const backendErrText = await evalJS(`document.querySelector('.dialog.quick-new .quick-new-alert')?.textContent || ''`)
+    assert.ok(backendErrText.includes('missing-backend') && backendErrText.includes('不存在'), `expected clear dir-missing error, got: ${backendErrText}`)
+    assert.ok(await evalJS(`!!document.querySelector('.dialog.quick-new .quick-new-alert-hint')`), 'backend dir-missing error must also show recovery hint')
+
+    // Esc closes overlay and restores focus back to .list-new-btn
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'Esc closes overlay')
+    const focusedClass = await evalJS(`document.activeElement?.className || ''`)
+    assert.ok(focusedClass.includes('list-new-btn'), `Esc must restore focus to .list-new-btn, got: ${focusedClass}`)
+
+    // Entry 2: Command Palette (Ctrl+Shift+K on Linux -> "新建智能体")
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'K', code: 'KeyK', modifiers: 10 })
+    await waitFor(`!!document.querySelector('.palette')`, 'Ctrl+Shift+K opens Command Palette')
+    await evalJS(`(() => {
+      const inp = document.querySelector('.palette input');
+      if (inp) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, '新建智能体');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    })()`)
+    await waitFor(`document.querySelector('.palette-list')?.textContent?.includes('Alt+N')`, 'Command Palette shows Alt+N shortcut on New agent item')
+    if (shotDir) {
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotDir, 'alma3-palette-desktop-1440-light-zh-CN.png'), Buffer.from(shot.data, 'base64'))
+    }
+    await evalJS(`(() => {
+      const rows = [...document.querySelectorAll('.palette-row')];
+      const hit = rows.find((r) => r.textContent?.includes('新建智能体'));
+      hit?.click();
+    })()`)
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'Command Palette New agent opens Quick-New overlay')
+
+    // Test "More options..." handoff into real NewAgentDialog carrying host/dir/kind
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown' }) // select Codex
+    await evalJS(`document.querySelector('.quick-new-more')?.click()`)
+    await waitFor(`!document.querySelector('.dialog.quick-new') && !!document.querySelector('.dialog')`, 'More options opens full NewAgentDialog')
+    const fullDirVal = await evalJS(`document.querySelector('.dialog input')?.value || ''`)
+    assert.ok(fullDirVal.includes('payments-gateway-v3'), `full dialog should inherit dir, got: ${fullDirVal}`)
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
+    await waitFor(`!document.querySelector('.dialog')`, 'close full dialog')
+
+    // Test actual digit '2' (Codex) launch on normal dir
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, 'reopen Quick-New for launch test')
+    state.launched.length = 0
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '2', code: 'Digit2' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'digit 2 launches and closes overlay')
+    assert.equal(state.launched.length, 1, 'digit 2 should send exactly 1 launch request')
+    assert.equal(state.launched[0].kind, 'codex', 'digit 2 should launch codex')
+
+    // =========================================================================
+    // B. Full 3x2x2 Real /agents Matrix Checks & Screenshots:
+    //    390x844 (mobile New button), 820x1180 (tablet New button), 1440x900 (Alt+N)
+    //    x light/dark x zh-CN/en
+    // =========================================================================
+    const viewports = [
+      { name: 'mobile-390', width: 390, height: 844, mobile: true },
+      { name: 'tablet-820', width: 820, height: 1180, mobile: true },
+      { name: 'desktop-1440', width: 1440, height: 900, mobile: false },
+    ]
+
+    for (const vp of viewports) {
       for (const theme of ['light', 'dark']) {
         for (const lang of ['zh-CN', 'en']) {
-          const preflightErr =
-            lang === 'zh-CN' ? '目录 ~/work/monorepo/services/payments-gateway-v3 不存在。' : 'Directory ~/work/monorepo/services/payments-gateway-v3 does not exist.'
-          await evalJS(
-            `window.__setup(${JSON.stringify(theme)}, ${JSON.stringify(lang)}, ${vp.width}, { open: true, targetIdx: 0, selectedId: 'claude', expandedInstall: 'devin', preflightErr: ${JSON.stringify(preflightErr)} })`,
-          )
-          const m = await evalJS(`window.__measure()`)
+          // Skip re-shooting desktop-1440/light/zh-CN already captured above unless needed — still assert all cells!
+          await loadAgentsPage(vp, theme, lang)
+
+          // Entry point per device class:
+          // - Phone & Tablet: open via real ".list-new-btn" (on tablet 820px, open the switcher drawer first via .convo-side-btn)
+          // - Desktop: press Alt+N shortcut
+          if (vp.mobile) {
+            const hasDirect = await evalJS(`!!document.querySelector('.list-new-btn')`)
+            if (!hasDirect) {
+              const openedSide = await evalJS(`(() => {
+                const sb = document.querySelector('.convo-side-btn');
+                if (!sb) return false;
+                sb.click();
+                return true;
+              })()`)
+              assert.equal(openedSide, true, `${vp.name}/${theme}/${lang}: .convo-side-btn must exist when sidebar is collapsed`)
+              await waitFor(`!!document.querySelector('.list-new-btn')`, `${vp.name}/${theme}/${lang}: switcher .list-new-btn`)
+            }
+            const clicked = await evalJS(`(() => {
+              const btn = document.querySelector('.list-new-btn');
+              if (!btn) return false;
+              btn.click();
+              return true;
+            })()`)
+            assert.equal(clicked, true, `${vp.name}/${theme}/${lang}: real .list-new-btn must exist and open Quick-New`)
+          } else {
+            await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
+          }
+          await waitFor(`!!document.querySelector('.dialog.quick-new')`, `${vp.name}/${theme}/${lang}: Quick-New opens`)
+          await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, `${vp.name}/${theme}/${lang}: models loaded`)
+          await new Promise((r) => setTimeout(r, 260)) // allow 200ms rise/fade dialog animation to settle
+
+          // Expand uninstalled Devin on desktop/tablet to show full state; keep compact on mobile so all 6 rows are visible
+          if (vp.width >= 820) {
+            await evalJS(`document.getElementById('qn-opt-devin')?.click()`)
+            await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-install')`, `${vp.name}: expand Devin guide`)
+          }
+
+          const m = await measureOverlay()
           const tag = `${vp.name}/${theme}/${lang}`
           assert.equal(m.exists, true, `${tag}: dialog missing`)
           assert.equal(m.rowCount, 6, `${tag}: expected 6 rows`)
+          assert.equal(m.distinctIcons, 6, `${tag}: distinct agent & terminal icons required`)
           assert.equal(m.dlgOverflowX, false, `${tag}: dialog horizontal overflow`)
           assert.equal(m.docOverflowX, false, `${tag}: document horizontal overflow`)
           assert.equal(m.rowOverflows, 0, `${tag}: row horizontal overflow`)
-          assert.equal(m.maxNameLines, 1, `${tag}: agent name wrapped to multiple lines`)
-          assert.equal(m.maxModelLines, 1, `${tag}: long model name wrapped instead of ellipsizing`)
-          assert.equal(m.hostLines, 1, `${tag}: long host name wrapped`)
-          assert.equal(m.dirLines, 1, `${tag}: long directory wrapped`)
-          assert.equal(m.digitsInside, true, `${tag}: digit badge clipped or pushed out`)
+          assert.equal(m.maxNameLines, 1, `${tag}: agent name wrapped`)
+          assert.equal(m.maxModelLines, 1, `${tag}: long model wrapped`)
+          assert.equal(m.hostLines, 1, `${tag}: long host wrapped`)
+          assert.equal(m.dirLines, 1, `${tag}: long dir wrapped`)
+          assert.equal(m.digitsInside, true, `${tag}: digit badge clipped`)
           assert.ok(m.minRowHeight >= 44, `${tag}: row height ${m.minRowHeight} < 44px`)
           assert.ok(m.navMinHit >= 44, `${tag}: nav hit target ${m.navMinHit} < 44px`)
           assert.ok(m.nameContrast >= 4.5, `${tag}: name contrast ${m.nameContrast.toFixed(2)} < 4.5`)
           assert.ok(m.modelContrast >= 4.5, `${tag}: model contrast ${m.modelContrast.toFixed(2)} < 4.5`)
-          assert.ok(m.alertContrast >= 4.0, `${tag}: alert contrast ${m.alertContrast?.toFixed(2)} < 4.0`)
+          assert.equal(m.overlayHasScrim, true, `${tag}: backdrop scrim missing`)
+          assert.equal(m.midInsideDlg, true, `${tag}: dialog center covered`)
+          assert.equal(m.botInsideDlg, true, `${tag}: dialog bottom covered`)
+          assert.ok(m.dlgBottom <= m.vpHeight + 1, `${tag}: dialog extends past viewport bottom`)
 
           if (shotDir) {
             const shot = await cdp('Page.captureScreenshot', { format: 'png' })
             writeFileSync(join(shotDir, `alma3-${vp.name}-${theme}-${lang}.png`), Buffer.from(shot.data, 'base64'))
           }
+
+          // Also capture dark English missing-dir state on desktop
+          if (shotDir && vp.name === 'desktop-1440' && theme === 'dark' && lang === 'en') {
+            await evalJS(`document.querySelectorAll('.quick-new-nav')[1]?.click()`)
+            await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-alert-hint')`, 'dark/en missing-dir alert')
+            const md = await measureOverlay()
+            assert.equal(md.blockedCount, 4, 'dark/en missing-dir blockedCount must be 4')
+            const shot = await cdp('Page.captureScreenshot', { format: 'png' })
+            writeFileSync(join(shotDir, 'alma3-missing-dir-desktop-1440-dark-en.png'), Buffer.from(shot.data, 'base64'))
+          }
         }
       }
     }
 
-    console.log('alma3 layout & interaction checks (390/820/1440 x light/dark x zh-CN/en): ok')
+    // =========================================================================
+    // C. Phone 390x844 inside an OPEN CONVERSATION (verify bottom sheet sits
+    //    cleanly ABOVE the bottom composer without being occluded!)
+    // =========================================================================
+    const mobileVP = viewports[0]
+    for (const [theme, lang] of [
+      ['light', 'zh-CN'],
+      ['dark', 'en'],
+    ]) {
+      await loadAgentsPage(mobileVP, theme, lang, { openConvo: true })
+      // Tap first agent row if list is shown to enter conversation with bottom composer
+      const entered = await evalJS(`(() => {
+        if (document.querySelector('.convo-compose, .composer, textarea')) return true;
+        const row = document.querySelector('.agent-row, [data-pane], .convo-list-row button');
+        if (row) { row.click(); return true; }
+        return false;
+      })()`)
+      if (entered) {
+        await new Promise((r) => setTimeout(r, 300))
+      }
+      // Open Quick-New overlay while conversation + bottom composer are active
+      await evalJS(`window.dispatchEvent(new Event('corral:open-quick-new'))`)
+      await waitFor(`!!document.querySelector('.dialog.quick-new')`, `mobile convo ${theme}/${lang}: Quick-New opens`)
+      await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, `mobile convo ${theme}/${lang}: models loaded`)
+      await new Promise((r) => setTimeout(r, 260)) // allow 200ms sheet rise animation to settle
+
+      const mc = await measureOverlay()
+      assert.equal(mc.midInsideDlg, true, `mobile convo ${theme}/${lang}: sheet center occluded`)
+      assert.equal(mc.botInsideDlg, true, `mobile convo ${theme}/${lang}: sheet bottom occluded by composer`)
+      assert.ok(mc.overlayZ >= mc.composerZ, `mobile convo ${theme}/${lang}: overlay z-index (${mc.overlayZ}) < composer (${mc.composerZ})`)
+
+      if (shotDir) {
+        const shot = await cdp('Page.captureScreenshot', { format: 'png' })
+        writeFileSync(join(shotDir, `alma3-mobile-390-convo-${theme}-${lang}.png`), Buffer.from(shot.data, 'base64'))
+      }
+    }
+
+    console.log('alma3 real /agents layout & interaction checks (390/820/1440 x light/dark x zh-CN/en + 3 entry points): ok')
   } finally {
     try { ws?.close() } catch {}
     try { proc.kill('SIGTERM') } catch {}

@@ -455,3 +455,62 @@ export function formatShortQuickDir(dir: string): string {
   if (s === '~' || s === '~/') return '~/'
   return s
 }
+
+export interface QuickNewPreflightLike {
+  dir_ok: boolean
+  dir_error?: string
+  backend_ok: boolean
+  backend_error?: string
+  preflight_failed?: boolean
+}
+
+// True when preflight ran cleanly and reported that the target directory does
+// not exist, is not a directory, is inaccessible, or has an invalid format.
+export function isQuickNewDirBlocked(preflight?: QuickNewPreflightLike | null): boolean {
+  return !!(preflight && !preflight.preflight_failed && !preflight.dir_ok)
+}
+
+// True when an installed row (agent or terminal) cannot be launched due to a
+// confirmed preflight problem (missing/bad directory, or unavailable backend
+// for agents) or a backend missing-dir launch failure on the current target.
+export function isQuickNewRowBlocked(
+  item: Pick<QuickNewItemRow, 'id' | 'isAgent' | 'installed'>,
+  preflight?: QuickNewPreflightLike | null,
+  backendDirBlocked?: boolean,
+): boolean {
+  if (!item.installed && item.isAgent) return false
+  if (backendDirBlocked || isQuickNewDirBlocked(preflight)) return true
+  if (preflight && !preflight.preflight_failed && !preflight.backend_ok && item.id !== 'terminal') {
+    return true
+  }
+  return false
+}
+
+export type LaunchDirErrorKind = 'not_found' | 'not_dir' | 'not_accessible' | 'bad_format'
+
+// Maps backend launch errors (400 bad_folder, 404 not_found, 403 permission_denied,
+// or 422 start_failed with a missing-directory message) to a specific directory
+// error kind so the UI explains the cause clearly instead of generic "Could not start".
+export function classifyLaunchDirError(err?: {
+  code?: string
+  message?: string
+  extra?: Record<string, unknown>
+} | null): LaunchDirErrorKind | null {
+  if (!err) return null
+  const code = err.code ?? ''
+  const msg = err.message ?? ''
+  const reason = typeof err.extra?.reason === 'string' ? err.extra.reason : ''
+  if (code === 'bad_folder') {
+    if (reason === 'format' || /full path|under ~\//i.test(msg)) return 'bad_format'
+    if (reason === 'not_dir' || /not a directory/i.test(msg)) return 'not_dir'
+    return 'not_found'
+  }
+  if (code === 'not_found' && /folder|dir|path|file/i.test(msg)) return 'not_found'
+  if (code === 'permission_denied' && /folder|dir|path/i.test(msg)) return 'not_accessible'
+  if (code === 'start_failed') {
+    if (/not a directory/i.test(msg)) return 'not_dir'
+    if (/(?:no such file|no such folder|does not exist|chdir.*(?:no such|not found))/i.test(msg)) return 'not_found'
+    if (/(?:permission denied|cannot access|not accessible).*(?:dir|folder|chdir|cd\b)/i.test(msg)) return 'not_accessible'
+  }
+  return null
+}

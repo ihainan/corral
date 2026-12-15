@@ -1021,7 +1021,13 @@ export function NewAgentDialog({
 
   const applyDefiniteError = (err: { code: string; message: string; extra: Record<string, unknown> }, useDir: string) => {
     if (err.code === 'bad_folder') {
-      setError(t(isBadFolderFormatError(useDir, err) ? 'worktree.err.badFolder' : 'newAgent.badFolder'))
+      if (isBadFolderFormatError(useDir, err)) {
+        setError(t('worktree.err.badFolder'))
+      } else if (err.extra?.reason === 'not_dir') {
+        setError(t('newAgent.preflightDirNotDir', { dir: formatShortQuickDir(useDir) }))
+      } else {
+        setError(useDir ? t('newAgent.preflightDirNotFound', { dir: formatShortQuickDir(useDir) }) : t('newAgent.badFolder'))
+      }
     } else if (err.code === 'sftp_unavailable') {
       setError(t('newAgent.sftpUnavailable'))
     } else if (err.code === 'invalid_model') setError(t('newAgent.invalidModel'))

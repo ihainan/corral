@@ -433,7 +433,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		return nil
 	})
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDir) {
+	if errors.Is(err, errNotDir) {
+		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "not a directory", map[string]any{"reason": "not_dir"})
+		return
+	}
+	if errors.Is(err, fs.ErrNotExist) {
 		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "no such folder", map[string]any{"reason": "not_found"})
 		return
 	}
