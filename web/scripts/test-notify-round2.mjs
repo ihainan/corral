@@ -1263,15 +1263,20 @@ function encodeWsFrame(opcode, payloadBuf) {
 }
 
 function attachMinimalWs(socket) {
-  const sendText = (obj) => {
-    if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')))
+  // A close frame ends our side of the socket, but the same chunk (or a later
+  // one) can still carry a ping; writing after end() threw
+  // ERR_STREAM_WRITE_AFTER_END and crashed the whole script in precheck.
+  const writable = () => !socket.destroyed && !socket.writableEnded
+  const safeWrite = (frame) => {
+    if (writable()) socket.write(frame)
   }
-  const sendBinary = (str) => {
-    if (!socket.destroyed) socket.write(encodeWsFrame(0x2, Buffer.from(str, 'utf8')))
-  }
+  socket.on('error', () => {})
+  const sendText = (obj) => safeWrite(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')))
+  const sendBinary = (str) => safeWrite(encodeWsFrame(0x2, Buffer.from(str, 'utf8')))
   // Consume incoming frames (masked from browser) so TCP buffer never stalls; reply to ping.
   let buf = Buffer.alloc(0)
   socket.on('data', (chunk) => {
+    if (!writable()) return
     buf = Buffer.concat([buf, chunk])
     while (buf.length >= 2) {
       const opcode = buf[0] & 0x0f
@@ -1302,7 +1307,7 @@ function attachMinimalWs(socket) {
         return
       }
       if (opcode === 0x9) {
-        socket.write(encodeWsFrame(0xa, payload))
+        safeWrite(encodeWsFrame(0xa, payload))
       } else if (opcode === 0x1) {
         try {
           const m = JSON.parse(payload.toString('utf8'))
