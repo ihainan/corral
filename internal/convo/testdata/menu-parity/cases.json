@@ -341,5 +341,305 @@
       "Yes, proceed (y)",
       "No, and tell Codex what to do differently (esc)"
     ]
+  },
+  {
+    "name": "claude-ask-draft-old-3",
+    "agent": "claude",
+    "file": "../ask-draft/old-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone who can talk to the agent to create tasks",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create tasks",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-old-5",
+    "agent": "claude",
+    "file": "../ask-draft/old-5.txt",
+    "selected": 0,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone who can talk to the agent to create tasks",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create tasks",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-single-3",
+    "agent": "claude",
+    "file": "../ask-draft/single-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone who can talk to the agent to create tasks",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create tasks"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-single-5",
+    "agent": "claude",
+    "file": "../ask-draft/single-5.txt",
+    "selected": 0,
+    "check_ask_own": true,
+    "ask_own": 0,
+    "ask_own_draft": "",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create tasks"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-wrap-3",
+    "agent": "claude",
+    "file": "../ask-draft/wrap-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone who can talk to the agent to create scheduled tasks, but log every task with its creator so the owner can review and remove them later from the dashboard",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create scheduled tasks, but log every task"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-oldwrap-3",
+    "agent": "claude",
+    "file": "../ask-draft/oldwrap-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone who can talk to the agent to create scheduled tasks, but log every task with its creator so the owner can review and remove them later from the dashboard",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone who can talk to the agent to create scheduled tasks, but log every task with",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-multi-3",
+    "agent": "claude",
+    "file": "../ask-draft/multi-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "audit log",
+    "labels": [
+      "[ ] Search",
+      "[ ] Export",
+      "[✔] audit log",
+      "Submit"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-multi-4",
+    "agent": "claude",
+    "file": "../ask-draft/multi-4.txt",
+    "selected": 1,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "audit log",
+    "labels": [
+      "[ ] Search",
+      "[ ] Export",
+      "[✔] audit log",
+      "Submit"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-oldmulti-3",
+    "agent": "claude",
+    "file": "../ask-draft/oldmulti-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "audit log",
+    "labels": [
+      "[ ] Search",
+      "[ ] Export",
+      "[✔] audit log",
+      "Submit",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-oldmulti-4",
+    "agent": "claude",
+    "file": "../ask-draft/oldmulti-4.txt",
+    "selected": 1,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "audit log",
+    "labels": [
+      "[ ] Search",
+      "[ ] Export",
+      "[✔] audit log",
+      "Submit",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-tabs-3",
+    "agent": "claude",
+    "file": "../ask-draft/tabs-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-oldtabs-3",
+    "agent": "claude",
+    "file": "../ask-draft/oldtabs-3.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "allow everyone",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "allow everyone",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-digit-4",
+    "agent": "claude",
+    "file": "../ask-draft/digit-4.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "abc1",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "abc1"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-olddigit-4",
+    "agent": "claude",
+    "file": "../ask-draft/olddigit-4.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "abc1",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "abc1",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-digit-5",
+    "agent": "claude",
+    "file": "../ask-draft/digit-5.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "Type something else"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-olddigit-5",
+    "agent": "claude",
+    "file": "../ask-draft/olddigit-5.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "Type something.",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-wrapped-url",
+    "agent": "claude",
+    "file": "claude-ask-draft-wrapped-url.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "https://example.com/very/long/path/without/spaces/to/test/wrap/joining",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "https://example.com/very/long/path/without/spaces/to/te",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-wrapped-cjk-latin",
+    "agent": "claude",
+    "file": "claude-ask-draft-wrapped-cjk-latin.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "请打开https://example.com/long-endpoint/v2 测试",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "请打开https://example.com/long-end",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-multiselect-real-last-ticked",
+    "agent": "claude",
+    "file": "claude-ask-multiselect-real-last-ticked.txt",
+    "selected": 0,
+    "check_ask_own": true,
+    "ask_own": 0,
+    "ask_own_draft": "",
+    "check_ask_multi": true,
+    "ask_multi": true,
+    "labels": [
+      "[ ] Dark mode",
+      "[✔] Offline cache",
+      "[✔] Telemetry",
+      "Submit"
+    ]
+  },
+  {
+    "name": "claude-ask-single-checkbox-prefix-draft",
+    "agent": "claude",
+    "file": "claude-ask-single-checkbox-prefix-draft.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "[ ] todo item",
+    "check_ask_multi": true,
+    "ask_multi": false,
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "[ ] todo item",
+      "Chat about this"
+    ]
   }
 ]

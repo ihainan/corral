@@ -48,9 +48,13 @@ export type AskScreen =
       screenCols?: number // terminal width measured from visible horizontal rules, 0 if unknown
       options: ScreenOption[] // its choices (visible window when partial), then "Type something" (own: its number)
       own?: number
+      ownDraft?: string // non-empty draft already typed into the own-answer row (wrapped lines rejoined)
+      tailDraft?: string // candidate draft text on the last row when screen alone cannot confirm own (used with log)
       multi: boolean // ticks
       beside: boolean // previews beside: a number only moves the cursor
       submit?: { cursor: boolean; label?: string } // (a choice of many) the line that goes on ("Submit" or "Next")
+      chat?: { cursor: boolean; n?: number } // legacy "4. Chat about this" row when cursor sits on it (after own)
+      newLayout?: boolean // true for Claude Code 2.1.340+ Ask · <Header> / Ask <tabs> layout
       partial?: boolean // header/question or some choices scrolled off (matched against the log only)
     }
   | { kind: 'review'; answers: { question: string; answer: string }[]; incomplete: boolean; compact?: boolean; options: ScreenOption[] }
@@ -60,7 +64,7 @@ export type AskScreen =
 const optionLine = /^\s*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
 const optionHeadRe = /^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+(?:\[(?: |✔)\]\s+)?/
 const scrolledOptLine = /^\s*[↑↓]\s*\d{1,2}\.\s+/
-const chatLine = /^\s*(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
+const chatLine = /^\s*(❯\s*)?(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const arrowTabLine = /^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$/
@@ -619,6 +623,45 @@ export interface AskScreenFailure {
   lineText: string
 }
 
+// Structural check for narrow 2.1.340+ screens where "↑/↓ to navigate" is
+// omitted and the footer shrinks to "enter to confirm · [ctrl+g … ·] esc to cancel".
+// Only accepts when the active dialog above hintIdx clearly has AskUserQuestion
+// structure (an "Ask · <Header>" / "Ask <tabs> Submit" bar, OR numbered checkbox
+// options with a standalone Submit/Next row) so permission, trust, plan, and
+// /model menus sharing "enter to confirm · esc to cancel" are never misparsed.
+function hasAskStructureAbove(lines: string[], hintIdx: number): boolean {
+  const bar = findTabBar(lines, hintIdx)
+  if (bar && (bar.isNewMulti || newLoneTabLine.test(lines[bar.start]))) return true
+  let checkboxOpts = 0
+  let hasSubmitRow = false
+  const floor = Math.max(0, hintIdx - 48)
+  for (let i = hintIdx - 1; i >= floor; i--) {
+    const l = lines[i]
+    if (isUnindentedSolidPureRule(l) || isBoxTopLine(l)) break
+    if (/^\s*(?:❯\s*)?(?:Submit|Next)\s*$/.test(l)) {
+      hasSubmitRow = true
+      continue
+    }
+    const m = optionLine.exec(besideAt(l))
+    if (m && m[3] !== undefined && m[4].trim().length > 0) {
+      checkboxOpts++
+    }
+  }
+  return checkboxOpts >= 2 && hasSubmitRow
+}
+
+// Collect the contiguous wrapped footer block starting at i (no hardcoded 2/3-line cap).
+function wrappedHintBlockAt(lines: string[], i: number): string {
+  const parts: string[] = []
+  for (let k = i; k < lines.length && k - i < 8; k++) {
+    const l = lines[k]
+    if (!l || isBlankLine(l) || l.includes('❯') || isRuleLine(l) || isBoxLine(l) || isScrollHint(l) || isStatusFooterLine(l)) break
+    if (optionLine.test(besideAt(l))) break
+    parts.push(l.trim())
+  }
+  return parts.join(' ')
+}
+
 const isQuestionHintAt = (lines: string[], i: number) => {
   const l = lines[i]
   if (!l || l.includes('❯')) return false
@@ -629,11 +672,13 @@ const isQuestionHintAt = (lines: string[], i: number) => {
   ) {
     return false
   }
-  const win = l + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? '')
-  return (
-    /(?:Space to toggle|Enter to (?:select|submit))/i.test(win) ||
-    (/Enter to confirm/i.test(win) && /(?:to navigate|to switch)/i.test(win))
-  )
+  const win = wrappedHintBlockAt(lines, i)
+  if (/(?:Space to toggle|Enter to (?:select|submit))/i.test(win)) return true
+  if (/Enter to confirm/i.test(win)) {
+    if (/(?:to navigate|to switch)/i.test(win)) return true
+    if (isAskKeyHintLine(win) && hasAskStructureAbove(lines, i)) return true
+  }
+  return false
 }
 
 function findQuestionHint(lines: string[]): number {
@@ -642,12 +687,14 @@ function findQuestionHint(lines: string[]): number {
   while (hint > 0 && isQuestionHintAt(lines, hint - 1)) hint--
   // If a narrow screen broke the first segment mid-phrase (e.g. "↑/↓ to" / "navigate · space to toggle · esc to cancel"),
   // walk hint back to the first line of the wrapped key-hint bar.
-  for (let back = 1; back <= 2 && hint - back >= 0; back++) {
-    const slice = lines.slice(hint - back, Math.min(lines.length, hint + 2))
-    if (slice.some((l) => !l.trim() || l.includes('❯') || optionLine.test(besideAt(l)))) break
-    const cur = lines.slice(hint - back, hint + 1).map((l) => l.trim())
-    if (isAskKeyHintLine(cur.join(' ')) || isAskKeyHintLine(cur.join(''))) {
-      hint -= back
+  for (let back = 1; back <= 5 && hint - back >= 0; back++) {
+    const start = hint - back
+    if (isBlankLine(lines[start]) || lines[start].includes('❯') || optionLine.test(besideAt(lines[start])) || isRuleLine(lines[start]) || isBoxLine(lines[start]) || isScrollHint(lines[start])) {
+      break
+    }
+    const joined = wrappedHintBlockAt(lines, start)
+    if (isAskKeyHintLine(joined)) {
+      hint = start
       break
     }
   }
@@ -887,7 +934,9 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       let optEnd = hint - 1
       let sawFooterScroll = false
       let chatN: number | undefined
+      let chatCursor = false
       let sawChat = false
+      let sawChatRule = false
       while (optEnd >= 0) {
         const l = lines[optEnd]
         if (isBlankLine(l)) {
@@ -903,14 +952,16 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           optEnd--
           continue
         }
-        if (!l.includes('❯') && chatLine.test(l)) {
+        if (chatLine.test(l)) {
           const cm = chatLine.exec(l)!
-          if (cm[1]) chatN = Number(cm[1])
+          if (cm[1]) chatCursor = true
+          if (cm[2]) chatN = Number(cm[2])
           sawChat = true
           optEnd--
           continue
         }
         if (sawChat && isRuleLine(l)) {
+          sawChatRule = true
           optEnd--
           break
         }
@@ -1094,23 +1145,67 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             if (badAfterLastOpt >= 0) {
               bestFail = { rule: 'ask_unexpected_after_options', lineIndex: badAfterLastOpt, lineText: lines[badAfterLastOpt] ?? '' }
             } else {
-              const own = opts.find((o) => ownLabel.test(o.label))?.n
               const hasScrollArrow = optBlock.some((l) => scrolledOptLine.test(besideAt(l)))
               const hasChatGap = chatN !== undefined && opts.length > 0 && chatN > opts[opts.length - 1].n + 1
-              const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
+              const hasChatRule =
+                sawChatRule &&
+                !besideNow &&
+                !hasChatGap &&
+                chatN !== undefined &&
+                opts.length > 0 &&
+                chatN === opts[opts.length - 1].n + 1
+              const footerJoined = lines
+                .slice(hint)
+                .map((l) => l.trim())
+                .join(' ')
+              const hasVimHint = /ctrl\+g\s+to\s+edit\s+in\s+Vim/i.test(footerJoined)
               const screenCols = screenColsFromLines(lines)
+              const cbCount = opts.filter((o) => o.ticked !== undefined).length
+              const hasChecked = opts.some((o) => o.ticked === true)
+              const hasSpaceToggle = /space to toggle/i.test(footerJoined)
+              const regularNonOwnCount = opts.filter((o, idx) => !(idx === opts.length - 1 && ownLabel.test(o.label))).length
+              const onlyLastHasCb = cbCount === 1 && opts.length >= 2 && opts[opts.length - 1].ticked !== undefined
+              const isCheckboxMenu =
+                cbCount > 0 &&
+                !onlyLastHasCb &&
+                (!!submitInfo || hasSpaceToggle || (cbCount >= 2 && cbCount >= regularNonOwnCount && (hasChecked || !!bar))) &&
+                (cbCount >= regularNonOwnCount || (cbCount >= 2 && (!!submitInfo || hasSpaceToggle)))
+              if (!isCheckboxMenu && cbCount > 0) {
+                for (const o of opts) {
+                  if (o.ticked !== undefined) {
+                    const box = o.ticked ? '[✔] ' : '[ ] '
+                    o.label = box + o.label
+                    if (o.rows?.length) o.rows[0] = box + o.rows[0]
+                    if (o.rowIndents?.length) o.rowIndents[0] = Math.max(0, o.rowIndents[0] - 4)
+                    delete o.ticked
+                  }
+                }
+              }
+              const multi = isCheckboxMenu
+              const isNewTab = !!bar && (bar.isNewMulti || newLoneTabLine.test(lines[bar.start]))
+              const { own, ownDraft, tailDraft } = detectScreenOwn(opts, {
+                hasChatRule,
+                hasVimHint,
+                multi,
+                hasSubmit: !!submitInfo,
+                isNewTab,
+                hasChatGap,
+                screenCols,
+              })
+              const cursorElsewhere = subCursor || chatCursor
+              const isPartial = top < 0 || !whole(opts, cursorElsewhere) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
               const activeTab = bar ? detectActiveAskTab(rawLines.slice(bar.start, bar.end + 1), bar.tabs, bar.isMulti) : undefined
               const singleHeader = tabs.length === 1 ? tabs[0].label : undefined
               const arrowTab = tabs.length === 1 && !!bar?.arrow ? true : undefined
               const tabWrapped = bar?.wrapped ? true : undefined
+              const chatInfo = chatCursor ? { cursor: true, ...(chatN ? { n: chatN } : {}) } : undefined
 
               if (isPartial) {
-                if (!contiguous(opts, subCursor)) {
+                if (!contiguous(opts, cursorElsewhere)) {
                   bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
                 } else if (top >= 0 && !question) {
                   bestFail = { rule: 'ask_empty_question', lineIndex: top, lineText: lines[top] }
                 } else {
-                  const multi = opts.some((o) => o.ticked !== undefined)
                   return {
                     screen: {
                       kind: 'question',
@@ -1124,19 +1219,22 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                       ...(screenCols > 0 ? { screenCols } : {}),
                       options: opts,
                       ...(own ? { own } : {}),
+                      ...(ownDraft ? { ownDraft } : {}),
+                      ...(tailDraft ? { tailDraft } : {}),
                       multi,
                       beside: besideNow,
                       ...(submitInfo ? { submit: submitInfo } : {}),
+                      ...(chatInfo ? { chat: chatInfo } : {}),
+                      ...(isNewTab ? { newLayout: true } : {}),
                       partial: true,
                     },
                   }
                 }
               } else if (!question) {
                 bestFail = { rule: 'ask_empty_question', lineIndex: top >= 0 ? top : optEnd, lineText: lines[top >= 0 ? top : optEnd] }
-              } else if (!whole(opts, subCursor)) {
+              } else if (!whole(opts, cursorElsewhere)) {
                 bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
               } else {
-                const multi = opts.some((o) => o.ticked !== undefined)
                 // (Tabs of one question shown as one: a lone question.)
                 return {
                   screen: {
@@ -1151,9 +1249,13 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                     ...(screenCols > 0 ? { screenCols } : {}),
                     options: opts,
                     ...(own ? { own } : {}),
+                    ...(ownDraft ? { ownDraft } : {}),
+                    ...(tailDraft ? { tailDraft } : {}),
                     multi,
                     beside: besideNow,
                     ...(submitInfo ? { submit: submitInfo } : {}),
+                    ...(chatInfo ? { chat: chatInfo } : {}),
+                    ...(isNewTab ? { newLayout: true } : {}),
                   },
                 }
               }
@@ -1560,4 +1662,155 @@ export function askOptionMatches(
     return true
   }
   return false
+}
+
+// Rejoin a possibly wrapped own-answer draft across its screen rows using the
+// same width-aware rule as Go's joinOwnDraftRowsWithCols:
+//   - Join without a space ONLY when both sides of the seam are CJK (filling
+//     near the wrap margin), OR when the previous line filled the terminal
+//     width and the combined token across the seam exceeds the available line
+//     width (a hard-wrapped URL, long word, or emoji run).
+//   - Otherwise keep a single space (when ambiguous, prefer space because
+//     unmodified pre-filled drafts are submitted directly without retyping).
+export function joinOwnDraft(opt: ScreenOption, screenCols = 0): string {
+  const rawRows = opt.rows?.length ? opt.rows : [opt.label, ...(opt.desc ? [opt.desc] : opt.under ? [opt.under] : [])]
+  const hasIndents = !!opt.rowIndents && opt.rowIndents.length === rawRows.length
+  const rows: string[] = []
+  const indents: number[] = []
+  for (let i = 0; i < rawRows.length; i++) {
+    const t = rawRows[i].trim()
+    if (t) {
+      rows.push(t)
+      if (hasIndents) indents.push(opt.rowIndents![i])
+    }
+  }
+  if (!rows.length) return ''
+  let out = rows[0]
+  for (let i = 0; i < rows.length - 1; i++) {
+    const prev = rows[i]
+    const next = rows[i + 1]
+    const prevChars = [...prev]
+    const prevLast = prevChars[prevChars.length - 1] ?? ''
+    const nextFirst = String.fromCodePoint(next.codePointAt(0)!)
+    const bothCJK = cjk.test(prevLast) && cjk.test(nextFirst)
+    let noSpace = false
+    if (bothCJK) {
+      noSpace = screenCols <= 0 || !hasIndents || indents[i] + wrapWidth(prev) + wrapWidth(nextFirst) > screenCols - 4
+    } else if (screenCols > 0 && hasIndents) {
+      const rw = indents[i] + wrapWidth(prev)
+      const avail = screenCols - indents[i]
+      const spPrev = prev.search(/\S+$/)
+      const prevToken = spPrev >= 0 ? prev.slice(spPrev) : prev
+      const spNext = next.search(/\s/)
+      const nextToken = spNext >= 0 ? next.slice(0, spNext) : next
+      if (rw >= screenCols - 2 && avail > 0 && wrapWidth(prevToken) + wrapWidth(nextToken) > avail) {
+        noSpace = true
+      }
+    }
+    out += (noSpace ? '' : ' ') + next
+  }
+  return out
+}
+
+// Reports whether opt's continuation rows (if any) look like a soft-wrapped
+// single-paragraph draft rather than an option label + separate description
+// (keeps real options with descriptions from being misclassified when matched
+// against a log question).
+export function ownDraftLooksWrapped(opt: ScreenOption, screenCols = 0): boolean {
+  const rawRows = opt.rows?.length ? opt.rows : [opt.label, ...(opt.desc ? [opt.desc] : opt.under ? [opt.under] : [])]
+  const hasIndents = !!opt.rowIndents && opt.rowIndents.length === rawRows.length
+  const rows: string[] = []
+  const indents: number[] = []
+  for (let i = 0; i < rawRows.length; i++) {
+    const t = rawRows[i].trim()
+    if (t) {
+      rows.push(t)
+      if (hasIndents) indents.push(opt.rowIndents![i])
+    }
+  }
+  if (rows.length <= 1) return true
+  // A placeholder ("Type something.") never wraps onto a second line; extra
+  // rows underneath it belong to an agent choice's description.
+  if (ownLabel.test(rows[0])) return false
+  if (hasIndents) {
+    for (let i = 1; i < indents.length; i++) {
+      if (indents[i] !== indents[0]) return false
+    }
+  }
+  let effCols = screenCols
+  if (effCols <= 0 && hasIndents) {
+    for (let i = 0; i < rows.length; i++) {
+      const w = indents[i] + wrapWidth(rows[i])
+      if (w > effCols) effCols = w
+    }
+  }
+  if (effCols <= 0 || !hasIndents) return true
+  for (let i = 0; i < rows.length - 1; i++) {
+    const next = rows[i + 1]
+    const firstCh = String.fromCodePoint(next.codePointAt(0)!)
+    const isCjkJoin = cjk.test(rows[i].slice(-1)) || cjk.test(firstCh)
+    let nextWord = firstCh
+    if (!isCjkJoin) {
+      const sp = next.search(/\s/)
+      nextWord = sp >= 0 ? next.slice(0, sp) : next
+    }
+    const rw = indents[i] + wrapWidth(rows[i])
+    const gap = isCjkJoin ? 0 : 1
+    if (rw + gap + wrapWidth(nextWord) < effCols - ASK_WRAP_SLACK) return false
+  }
+  return true
+}
+
+export function isOwnPlaceholder(label: string): boolean {
+  return ownLabel.test(label.trim())
+}
+
+function detectScreenOwn(
+  opts: ScreenOption[],
+  ctx: {
+    hasChatRule: boolean
+    hasVimHint: boolean
+    multi: boolean
+    hasSubmit: boolean
+    isNewTab: boolean
+    hasChatGap: boolean
+    screenCols: number
+  },
+): { own?: number; ownDraft?: string; tailDraft?: string } {
+  if (!opts.length || ctx.hasChatGap) return {}
+  const last = opts[opts.length - 1]
+  if (last.n < 2) return {}
+  const isBare = last.rows ? last.rows.length <= 1 : !last.desc && !last.under
+  // (1) Exact placeholder ("Type something." / "Type something else") with no description.
+  if (ownLabel.test(last.label) && isBare) {
+    return { own: last.n }
+  }
+  // (2) Legacy layout: divider rule directly before numbered "Chat about this"
+  // sits right after the own-answer row (or after Submit on multi-select).
+  if (ctx.hasChatRule) {
+    const draft = joinOwnDraft(last, ctx.screenCols)
+    return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
+  }
+  // (3) Footer shows "ctrl+g to edit in Vim" while cursor sits on the last numbered row.
+  if (ctx.hasVimHint && last.cursor) {
+    const draft = joinOwnDraft(last, ctx.screenCols)
+    return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
+  }
+  // (4) New-style (2.1.340+) multi-select: ticked checkbox row immediately
+  // before "Submit"/"Next" (legacy layouts without a "Chat about this" rule,
+  // e.g. ask-multiselect-space-toggle.txt, may have no own-answer row at all).
+  if (ctx.multi && ctx.hasSubmit && ctx.isNewTab && last.ticked === true && (isBare || ownDraftLooksWrapped(last, ctx.screenCols))) {
+    const draft = joinOwnDraft(last, ctx.screenCols)
+    return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
+  }
+  // (5) Screen alone cannot tell, but record a candidate draft on the last row
+  // when its wrapping looks like a single-paragraph input so log-assisted
+  // matching (askOn) can identify it when the log has last.n - 1 options.
+  if (isBare || ownDraftLooksWrapped(last, ctx.screenCols)) {
+    const draft = joinOwnDraft(last, ctx.screenCols)
+    if (draft && !ownLabel.test(draft)) {
+      return { tailDraft: draft }
+    }
+  }
+  return {}
 }

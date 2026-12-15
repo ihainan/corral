@@ -1,0 +1,1 @@
+[{"tool": "AskUserQuestion", "input": {"questions": [{"header": "Features", "question": "Which features should be on at launch?", "multiSelect": true, "options": [{"label": "Search", "description": "Full-text search"}, {"label": "Export", "description": "CSV export"}]}]}}, {"text": "ok"}]

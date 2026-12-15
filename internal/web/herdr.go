@@ -3570,7 +3570,7 @@ var (
 	// replyKeys are the keys an answer may press: choices, confirming,
 	// cancelling, moving in a list.
 	replyKeys = map[string]bool{"enter": true, "esc": true, "tab": true, "space": true,
-		"up": true, "down": true, "left": true, "right": true}
+		"up": true, "down": true, "left": true, "right": true, "ctrl+e": true, "ctrl+u": true}
 )
 
 const (
@@ -3819,6 +3819,12 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		resp["focused_choice"] = ocFocusedChoice
 	}
 	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+		if (agentKind == "claude" || agentKind == "") && s.corraldNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_outdated"] = true
+		}
+		if (agentKind == "claude" || agentKind == "") && s.corraldSemanticNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_sem_outdated"] = true
+		}
 		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
 			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
 				resp["prompt_kind"] = sem.Kind
@@ -4595,8 +4601,18 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		writeErrorExtra(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone", screen)
 		return
 	}
+	if text == "" && convo.KeysHaveOwnDraftClear(keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+		writeHerdrReplyRefusal(w, &herdrReplyRefusal{
+			status: http.StatusConflict,
+			code:   "cannot_verify",
+			detail: "own_draft_corrald_outdated",
+			msgEn:  "The corrald agent on this host is outdated; update it to edit drafts here, or edit in the terminal.",
+			msgZh:  "这台主机上的组件版本较旧，更新后才能在这里修改草稿；现在可以在终端里修改",
+		})
+		return
+	}
 	isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
-	isSubmitAction := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || keysHasSpace(keys)
+	isSubmitAction := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || keysHasSpace(keys) || convo.KeysHaveOwnDraftClear(keys)
 	var liveSem *convo.PromptSemantic
 	semParsed := false
 	isNonToolMenu := false
@@ -4614,6 +4630,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				})
 				return
 			}
+		}
+		if text == "" && convo.KeysHaveOwnDraftClear(keys) && (!semParsed || !convo.IsSemanticCursorOnOwnRow(liveSem)) {
+			writeErrorExtra(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering", screen)
+			return
 		}
 	}
 	runMenuCheck := func() bool {
@@ -5409,11 +5429,11 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 			return
 		}
-	} else if keysHasSpace(keys) && (verifiedClaude.required || still != nil || (agentKind == "codex" && (reqInstID != "" || liveCodexCallID != ""))) {
+	} else if (keysHasSpace(keys) && (verifiedClaude.required || still != nil || (agentKind == "codex" && (reqInstID != "" || liveCodexCallID != "")))) || convo.KeysHaveOwnDraftClear(keys) {
 		refStage = "before_key"
-		// Re-read the live screen right before sending Space (e.g. toggling a
-		// Claude AskUserQuestion multi-select checkbox) and re-verify the
-		// prompt state and bound pending instance.
+		// Re-read the live screen right before sending Space or Ctrl+U and
+		// re-verify the prompt state, cursor position (for Ctrl+U), and bound
+		// pending instance.
 		reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
 		if rerr != nil {
 			writeHerdrReplyRefusal(w, &herdrReplyRefusal{
@@ -5464,7 +5484,15 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		spaceChanged := errors.Is(finalErr, convo.ErrMenuChanged)
 		if !spaceChanged {
-			if verifiedClaude.required && verifiedClaude.sem != nil {
+			if convo.KeysHaveOwnDraftClear(keys) {
+				liveAfterSem, okAfter := convo.ParseClaudePromptSemantic(afterFull)
+				if !okAfter || !convo.IsSemanticCursorOnOwnRow(liveAfterSem) {
+					spaceChanged = true
+				} else if verifiedClaude.required && verifiedClaude.sem != nil &&
+					(liveAfterSem.Kind != verifiedClaude.sem.Kind || liveAfterSem.ContentHash != verifiedClaude.sem.ContentHash || liveAfterSem.StateHash != verifiedClaude.sem.StateHash) {
+					spaceChanged = true
+				}
+			} else if verifiedClaude.required && verifiedClaude.sem != nil {
 				liveAfterSem, okAfter := convo.ParseClaudePromptSemantic(afterFull)
 				if !okAfter || liveAfterSem.Kind != verifiedClaude.sem.Kind || liveAfterSem.ContentHash != verifiedClaude.sem.ContentHash || liveAfterSem.StateHash != verifiedClaude.sem.StateHash {
 					spaceChanged = true

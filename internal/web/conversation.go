@@ -6328,20 +6328,29 @@ waiting() {
 # (Right before the Enter that sends a text: it may have come to wait
 # meanwhile, the text typed. Exit 5: typed, not sent.)
 gate_enter() {
+  _gtaken=0
   # A command typed into Claude Code opens its list of commands, which
   # takes the place of the input box on the screen; the Enter after it
   # would go to that list, not to the box. Escape closes the list and
   # leaves the words typed where they are. Pressed only where the box is
   # not to be seen and the screen holds a list of commands — nothing else
   # of Claude Code's is ever answered this way.
-  if [ "$kind" = claude ] && [ -z "$cx" ] && [ "$gate" = free ] && [ "$cmd1" = / ]; then
+  if [ "$kind" = claude ] && [ -z "$cx" ] && { [ "$gate" = free ] || [ "$gate" = idle ]; } && [ "$cmd1" = / ] && [ "${_pesc:-0}" = 0 ]; then
     front_or_exit 16
     waiting
-    case $st:$wf in
-      title-unread:*|waiting:*)
-        # Its own palette may be a dialog; a question must stay unanswered.
-        [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
-    esac
+    if [ "$gate" = idle ]; then
+      case $st:$wf in
+        idle:*|'waiting:dialog open') ;;
+        *) exit 5 ;;
+      esac
+    else
+      case $st:$wf in
+        title-unread:*|waiting:*)
+          # Its own palette may be a dialog; a question must stay unanswered.
+          [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+      esac
+    fi
+    _pst=$st
     owner 1
     if [ "$o" = none ] && [ -n "$os" ] &&
       printf '%s\n' "$os" | awk 'PALETTEAWK'; then
@@ -6349,7 +6358,63 @@ gate_enter() {
         check_tmux_pane || exit 22
         case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
-      sleep 0.3
+      _pesc=1
+      [ -n "$_pst" ] && _phadst=1
+      # (About 2 s at most; by the clock too, a look at a slow host being slow.
+      # 300 ms of frames not known are let by: one may be half drawn.)
+      _pn=0 _po=0 _pt=$(date +%s)
+      while [ "$_pn" -lt 40 ] && [ $(($(date +%s) - _pt)) -le 3 ]; do
+        if sleep 0.05 2>/dev/null; then _pn=$((_pn + 1)); else sleep 1; _pn=$((_pn + 20)); fi
+        # (Its session file may be read half written: owned, below, looks
+        # once more before anything is pressed.)
+        front
+        case $? in
+          0) ;;
+          22) exit 22 ;;
+          *) _po=$((_po + 1)); [ "$_po" -lt 6 ] || exit 16; continue ;;
+        esac
+        waiting
+        if [ -n "$st" ]; then
+          _phadst=1
+        elif [ "${_phadst:-0}" = 1 ]; then
+          _po=$((_po + 1))
+          [ "$_po" -lt 6 ] || exit 16
+          continue
+        fi
+        if [ "$gate" = idle ]; then
+          case $st:$wf in
+            idle:*|'waiting:dialog open') ;;
+            *) exit 5 ;;
+          esac
+        else
+          case $st:$wf in
+            title-unread:*|waiting:*)
+              [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+          esac
+        fi
+        owner 1
+        if [ "$o" = main ]; then
+          if ! palette_box_ok; then
+            _po=$((_po + 1))
+            [ "$_po" -lt 6 ] || exit 16
+            continue
+          fi
+          _po=0
+          if [ "$gate" = idle ]; then
+            [ "$st" = idle ] && break
+          else
+            [ "$st" = waiting ] || break
+          fi
+          continue
+        fi
+        [ "$o" = none ] || exit 16
+        if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+          _po=0
+          continue
+        fi
+        _po=$((_po + 1))
+        [ "$_po" -lt 6 ] || break
+      done
     fi
   fi
   [ -n "$gate" ] || return 0
@@ -6359,8 +6424,50 @@ gate_enter() {
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
+  if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
+    exit 16
+  fi
   owned 1 1
+  if [ "${_pesc:-0}" = 1 ]; then
+    if ! palette_box_ok; then
+      if [ "${1:-}" = retry ]; then
+        if _pbo=$(printf '%s\n' "$os" | awk 'BOXAWK' && printf x) && [ "$_pbo" != x ]; then
+          _pbx=$(printf '%s' "${_pbo%x}")
+          if [ "$_pbx" != "$b1" ]; then
+            _gtaken=1
+            return 0
+          fi
+        fi
+      fi
+      exit 16
+    fi
+  fi
   return 0
+}
+_pesc=0 _phadst=0 _gtaken=0
+palette_box_ok() {
+  [ -n "${f:-}" ] && [ -f "$f" ] || return 1
+  _pbx=$(printf '%s\n' "$os" | awk 'BOXAWK') || return 1
+  [ -n "$_pbx" ] || return 1
+  _pbs=$(printf '%s' "$_pbx" | awk 'SQUEEZEAWK')
+  _pbw=$(awk 'SQUEEZEAWK' "$f")
+  [ -n "$_pbs" ] && [ -n "$_pbw" ] || return 1
+  { printf '%s\n' "$_pbw"; printf '%s\n' "$_pbs"; } | LC_ALL=C awk '
+    NR == 1 { want = $0; next }
+    NR == 2 { box = $0 }
+    END {
+      if (want == "" || box == "") exit 1
+      if (box == want) exit 0
+      if (index(box, want) == 1) {
+        c = substr(box, length(want) + 1, 1)
+        if (c == "[" || c == "<") exit 0
+      }
+      u = box
+      gsub(/[\200-\277]/, "", u)
+      if (length(u) >= 200 && index(want, box) > 0) exit 0
+      exit 1
+    }
+  '
 }
 # A message to Claude Code, sent for sure (11-15). A path to a picture in
 # what is pasted, it reads that file before it puts anything in its box
@@ -6434,7 +6541,8 @@ taken() {
       fi
     done
     [ "$k" = 2 ] && exit 18
-    gate_enter
+    gate_enter retry
+    [ "${_gtaken:-0}" = 1 ] && return 0
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
       tcmd send-keys -t "$p" Enter 9>&- || exit 18
@@ -6690,6 +6798,29 @@ reply_check_digit() {
   esac
   rm -f "$lk"; lk=
 }
+# (Before the Ctrl+U that follows a Ctrl+E: the caret moved and no word changed.)
+reply_check_same() {
+  if [ "$mode" = tmux ]; then
+    tmux_cap
+  else
+    lk=$(mktemp) || exit 10
+    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2" "$lk"; lk2=; lk=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+  *)
+    d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+  esac
+}
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
@@ -6703,6 +6834,20 @@ if [ "$mode" = tmux ]; then
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6713,6 +6858,9 @@ if [ "$mode" = tmux ]; then
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
+        fi
         check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
@@ -6771,6 +6919,20 @@ else
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6800,6 +6962,9 @@ else
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
+        fi
         check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
@@ -8088,6 +8253,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	switch {
 	case what == "reply":
+		if convo.KeysHaveOwnDraftClear(b.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+			ended.Done()
+			reason = "own_draft_corrald_outdated"
+			writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to edit drafts here, or edit in the terminal", map[string]any{
+				"detail":     "own_draft_corrald_outdated",
+				"message_zh": "这台主机上的组件版本较旧，更新后才能在这里修改草稿；现在可以在终端里修改",
+			})
+			return
+		}
 		useSem := false
 		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
 		cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -8192,10 +8366,25 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(semEntry.sem, instToolName, instToolInput) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
 					ended.Done()
 					reason = "bad_request"
 					writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
+					return
+				}
+				if convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(semEntry.sem) {
+					ended.Done()
+					reason = "state_changed"
+					writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
 					return
 				}
 				if keysHasEnter(b.Keys) {
@@ -8243,7 +8432,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
 					return
 				}
-				if front.agent != "claude" || b.Fill {
+				if front.agent != "claude" {
 					ended.Done()
 					reason = "semantic_unavailable"
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
@@ -8364,7 +8553,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
-			if front.agent == "claude" && !b.Fill {
+			if front.agent == "claude" && (!b.Fill || wantInst != "") {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 					if semEntry.screenText != "" && replyScreenText == "" {
 						replyScreenText = semEntry.screenText
@@ -8471,7 +8660,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			// reply verifies the live screen before sending keys; Enter/Devin
 			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && keysHasSpace(b.Keys))) {
+			if (len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && (keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))))) || (front.agent == "claude" && b.Fill && wantInst != "") {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -8495,11 +8684,18 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				replyScreenText = string(res.Out)
 				replyScreenFromCache = false
-				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
-					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
+				if front.agent == "claude" && ((!b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) {
+					if wantInst == "" && !convo.KeysHaveOwnDraftClear(b.Keys) && isClaudeNonToolMenu(string(res.Out)) {
 						// Recognized non-tool Claude menu (trust, login, update,
 						// exit, /model): no pending tool_use; proceed with menu check.
 					} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+						if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(liveSem) {
+							setFallbackPromptRefusal(liveSem, res.Out)
+							ended.Done()
+							reason = "state_changed"
+							writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
+							return
+						}
 						resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
 						if !ok {
 							return
@@ -8628,10 +8824,20 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
+			if front.agent == "claude" && ((!b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) && verifiedInstance {
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(verifiedLiveSem, semToolName, nil) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
-					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
+					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify)) &&
+					(!convo.KeysHaveOwnDraftClear(b.Keys) || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyOwnDraft))
 				if canUpgradeToSem {
 					semExpected = verifiedLiveSem
 					semLogPath = fallbackLogPath
@@ -8704,6 +8910,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							if expectedLiveSem == nil || !convo.SameSemanticPromptAcrossScroll(expectedLiveSem, finalSem) {
 								return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
 							}
+						}
+						if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(finalSem) {
+							return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
 						}
 						return nil
 					}

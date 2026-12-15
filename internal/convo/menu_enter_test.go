@@ -249,6 +249,11 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 		Scrolled          bool     `json:"scrolled"`
 		PromptDiffersFrom string   `json:"prompt_differs_from"`
 		Labels            []string `json:"labels"`
+		CheckAskOwn       bool     `json:"check_ask_own"`
+		AskOwn            int      `json:"ask_own"`
+		AskOwnDraft       string   `json:"ask_own_draft"`
+		CheckAskMulti     bool     `json:"check_ask_multi"`
+		AskMulti          bool     `json:"ask_multi"`
 	}
 	raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "cases.json"))
 	if err != nil {
@@ -283,6 +288,30 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 			for i, want := range tc.Labels {
 				if m.Options[i].Label != want {
 					t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+				}
+			}
+			if tc.CheckAskOwn {
+				if m.OwnNumber != tc.AskOwn || m.OwnDraft != tc.AskOwnDraft {
+					t.Fatalf("ParsedMenu own = (%d, %q), want (%d, %q)", m.OwnNumber, m.OwnDraft, tc.AskOwn, tc.AskOwnDraft)
+				}
+				sem, semOK := ParseClaudePromptSemantic(string(screenBytes))
+				if !semOK || sem.Kind != PromptKindClaudeAsk {
+					t.Fatalf("ParseClaudePromptSemantic(%s) failed: ok=%v sem=%+v", tc.File, semOK, sem)
+				}
+				if sem.OwnNumber != tc.AskOwn || sem.OwnDraft != tc.AskOwnDraft {
+					t.Fatalf("PromptSemantic own = (%d, %q), want (%d, %q)", sem.OwnNumber, sem.OwnDraft, tc.AskOwn, tc.AskOwnDraft)
+				}
+				if tc.CheckAskMulti {
+					hasCb := false
+					for _, o := range sem.Options {
+						if o.Checkbox {
+							hasCb = true
+							break
+						}
+					}
+					if hasCb != tc.AskMulti {
+						t.Fatalf("PromptSemantic multi = %v, want %v", hasCb, tc.AskMulti)
+					}
 				}
 			}
 			if tc.PromptDiffersFrom != "" {
