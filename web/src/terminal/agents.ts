@@ -925,6 +925,12 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       refreshVisibleHosts()
       if (lastList !== null) sessionsCtl.trigger({ source: 'resume' })
     }
+    // (Loaded by another view while this one was still retrying: its own polling starts.)
+    const onExternalSessions = () => {
+      if (stopped || lastList === null) return
+      if (sessionsCtl.isAutoRetrying()) sessionsCtl.markLoaded()
+      if (!timer && !sessionsCtl.isInFlight()) schedule(sessionsCtl.nextPollDelay(nextDelay()))
+    }
     const coalescer = createAgentsHintCoalescer({
       isHidden: () => document.hidden,
       onFlush: () => {
@@ -941,6 +947,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
     const offAgents = onPushAgents(onPushTrigger)
     const offState = onPushStateChange(onHostsOrState)
     pushRead.add(onPushTrigger)
+    listeners.add(onExternalSessions)
     visibleHostListeners.add(onHostsOrState)
     document.addEventListener('visibilitychange', onResume)
     if (typeof window !== 'undefined') window.addEventListener('online', onResume)
@@ -956,6 +963,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       offAgents()
       offState()
       pushRead.delete(onPushTrigger)
+      listeners.delete(onExternalSessions)
       visibleHostListeners.delete(onHostsOrState)
       unwatch()
       document.removeEventListener('visibilitychange', onResume)
@@ -1186,9 +1194,9 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
     // the error banner, and transition into normal polling.
     const onExternalSessions = () => {
       if (stopped || lastList === null) return
-      if (sessionsCtl.isAutoRetrying() || sessionsCtl.isInFlight()) {
-        sessionsCtl.markLoaded()
-      }
+      // (Only a first load still being retried is settled: a refresh under way may
+      // be the one a click asked for, newer than what was just told.)
+      if (sessionsCtl.isAutoRetrying()) sessionsCtl.markLoaded()
       if (!listFailed) setFailed(false)
       syncWatch()
       if (!timer && !sessionsCtl.isInFlight() && !sessionsCtl.isFatalStopped()) {

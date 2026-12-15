@@ -1089,6 +1089,65 @@ for (const err of [
 
       reactMod.__unmount()
     }
+
+    // 15c. useWaitingCount: the first load keeps failing, another view loads the list -> its own polling starts
+    {
+      let sessReqs = 0
+      let mode = '503'
+      apiHandler = async (_m, path) => {
+        if (path === '/api/hosts') return [{ id: 1 }]
+        if (path === '/api/sessions') {
+          sessReqs++
+          if (mode === '503') throw { status: 503, code: 'unavailable' }
+          return [makeSession('s1', 'blocked'), makeSession('s2', 'blocked')]
+        }
+        return []
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useWaitingCount(true)
+      reactMod.__flushEffects()
+      await flushMicro()
+      assert.equal(sessReqs, 1)
+      agentsMod.noteSessions([makeSession('s1', 'blocked')])
+      mode = 'ok'
+      await clk.advance(14999)
+      await flushMicro()
+      assert.equal(sessReqs, 1, 'the initial retry is settled once another view loaded the list')
+      await clk.advance(1)
+      await flushMicro()
+      assert.equal(sessReqs, 2, 'polling must start after another view loaded the list')
+      assert.equal(reactMod.__getStates()[0].n, 2)
+      reactMod.__unmount()
+    }
+
+    // 15d. useRunningSessions: a list told by another view does not cancel the read a click asked for
+    {
+      let sessReqs = 0
+      let answer = null
+      let aborted = false
+      apiHandler = (_m, path, _b, opts) => {
+        if (path === '/api/hosts') return Promise.resolve([{ id: 1 }])
+        if (path !== '/api/sessions') return Promise.resolve([])
+        sessReqs++
+        if (sessReqs === 1) return Promise.resolve([makeSession('s1', 'blocked')])
+        opts.signal.addEventListener('abort', () => (aborted = true))
+        return new Promise((r) => (answer = r))
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useRunningSessions(true, 3000)
+      reactMod.__flushEffects()
+      await flushMicro()
+      agentsMod.readSessionsNow()
+      assert.equal(sessReqs, 2)
+      agentsMod.noteSessions([makeSession('s1', 'blocked')])
+      assert.equal(aborted, false, 'the read under way must not be cancelled')
+      answer([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')])
+      await flushMicro()
+      assert.equal(reactMod.__getStates()[0].length, 2, 'the answer to the click must be shown')
+      reactMod.__unmount()
+    }
   } finally {
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
