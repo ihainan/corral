@@ -169,6 +169,110 @@ async function runUnitTests() {
   assert.equal(gTwoHosts.mergedSuccess?.hostCount, 2)
   assert.deepEqual(gTwoHosts.mergedSuccess?.ids.slice().sort((a, b) => a - b), [40, 41])
 
+  // 4. Round 2 #12: merged multi-host body omits build date when hosts have different build dates.
+  const stampVer15 = `v0.2.0-workbench-${nowYear}1215-090000-11111111`
+  const stampVer16 = `v0.2.0-workbench-${nowYear}1216-053000-22222222`
+  assert.equal(typeof logicMod.formatCorraldMergedUpdatedBody, 'function', '#12: formatCorraldMergedUpdatedBody must be exported')
+  assert.equal(
+    logicMod.formatCorraldMergedUpdatedBody(
+      '2 台主机',
+      [
+        { id: 50, host_id: 1, host_name: 'host-a', old_version: 'v0.2.0-old', new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 200 },
+        { id: 51, host_id: 2, host_name: 'host-b', old_version: 'v0.2.0-old', new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 100 },
+      ],
+      stampVer16,
+      200,
+      'zh-CN',
+      nowYear,
+    ),
+    '2 台主机 · 12 月 16 日的版本',
+    '#12: same build date across hosts should keep build date',
+  )
+  assert.equal(
+    logicMod.formatCorraldMergedUpdatedBody(
+      '2 台主机',
+      [
+        { id: 52, host_id: 1, host_name: 'host-a', old_version: 'v0.2.0-old', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 200 },
+        { id: 53, host_id: 2, host_name: 'host-b', old_version: 'v0.2.0-old', new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 100 },
+      ],
+      stampVer16,
+      200,
+      'zh-CN',
+      nowYear,
+    ),
+    '2 台主机',
+    '#12: different build dates across hosts must omit build date in zh-CN',
+  )
+  assert.equal(
+    logicMod.formatCorraldMergedUpdatedBody(
+      '2 hosts',
+      [
+        { id: 52, host_id: 1, host_name: 'host-a', old_version: 'v0.2.0-old', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 200 },
+        { id: 53, host_id: 2, host_name: 'host-b', old_version: 'v0.2.0-old', new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 100 },
+      ],
+      stampVer16,
+      200,
+      'en',
+      nowYear,
+    ),
+    '2 hosts',
+    '#12: different build dates across hosts must omit build date in en',
+  )
+  assert.equal(
+    logicMod.formatCorraldMergedUpdatedBody(
+      '2 台主机',
+      [
+        { id: 54, host_id: 1, host_name: 'host-a', old_version: 'v0.2.0-old', new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 200 },
+        { id: 55, host_id: 2, host_name: 'host-b', old_version: 'v0.2.0-old', new_version: 'v0.2.0-custom', new_release: 0, success: true, created_at: nowSec - 100 },
+      ],
+      stampVer16,
+      200,
+      'zh-CN',
+      nowYear,
+    ),
+    '2 台主机',
+    '#12: mixed dated and undated hosts must omit build date',
+  )
+
+  // 5. Round 2 #13: cross-tab partial seen re-groups surviving notices by newest outcome per host.
+  assert.equal(typeof logicMod.regroupSurvivingCorraldNotices, 'function', '#13: regroupSurvivingCorraldNotices must be exported')
+  {
+    const olderOk = { id: 60, host_id: 6, host_name: 'host-f', old_version: 'v0.2.0-a', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 3600 }
+    const newerFail = { id: 61, host_id: 6, host_name: 'host-f', old_version: stampVer15, new_version: stampVer16, new_release: 200, success: false, created_at: nowSec - 600 }
+    const rebuilt = logicMod.regroupSurvivingCorraldNotices([olderOk, newerFail], new Set([61]))
+    assert.equal(rebuilt.failureGroups.length, 0, '#13: surviving older success must NOT become a failure toast')
+    assert.deepEqual(rebuilt.successNotices.map((n) => n.id), [60], '#13: surviving older success must rebuild as success')
+
+    const f1 = { id: 62, host_id: 7, host_name: 'host-g', old_version: 'v0.2.0-a', new_version: 'v0.2.0-b', new_release: 100, success: false, created_at: nowSec - 5000 }
+    const f2 = { id: 63, host_id: 7, host_name: 'host-g', old_version: 'v0.2.0-a', new_version: 'v0.2.0-c', new_release: 200, success: false, created_at: nowSec - 2000 }
+    const f3 = { id: 64, host_id: 7, host_name: 'host-g', old_version: 'v0.2.0-a', new_version: 'v0.2.0-d', new_release: 300, success: false, created_at: nowSec - 100 }
+    const rebuiltFail = logicMod.regroupSurvivingCorraldNotices([f1, f2, f3], new Set([64]))
+    assert.equal(rebuiltFail.failureGroups.length, 1)
+    assert.equal(rebuiltFail.failureGroups[0].failure.id, 63, '#13: must pick newest surviving failure (63), not remaining[0] (62)')
+
+    const olderFail = { id: 65, host_id: 8, host_name: 'host-h', old_version: 'v0.2.0-a', new_version: 'v0.2.0-b', new_release: 100, success: false, created_at: nowSec - 3000 }
+    const newerOk = { id: 66, host_id: 8, host_name: 'host-h', old_version: 'v0.2.0-a', new_version: 'v0.2.0-c', new_release: 200, success: true, created_at: nowSec - 300 }
+    const rebuiltFromOk = logicMod.regroupSurvivingCorraldNotices([olderFail, newerOk], new Set([66]))
+    assert.equal(rebuiltFromOk.successNotices.length, 0)
+    assert.equal(rebuiltFromOk.failureGroups.length, 1, '#13: surviving older failure after newer success seen must rebuild as failure')
+    assert.equal(rebuiltFromOk.failureGroups[0].failure.id, 65)
+  }
+
+  // 6. Round 2 #14: visible merged [A, B] toast + new update on A preserves B in a single replacement toast.
+  assert.equal(typeof logicMod.mergeCorraldUpdatePool, 'function', '#14: mergeCorraldUpdatePool must be exported')
+  {
+    const a1 = { id: 70, host_id: 10, host_name: 'host-a', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 1800 }
+    const b1 = { id: 71, host_id: 11, host_name: 'host-b', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 1700 }
+    const a2 = { id: 72, host_id: 10, host_name: 'host-a', old_version: stampVer15, new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 60 }
+    const merged = logicMod.mergeCorraldUpdatePool([], [[a1, b1]], [a2], new Set([70, 71]))
+    assert.deepEqual(merged.consumedShownIndices, [0])
+    assert.ok(merged.preservedSeenIds.has(71), '#14: host-b notice ID must be preserved from dismissed visible toast')
+    assert.ok(!merged.preservedSeenIds.has(70), '#14: superseded host-a notice must NOT be carried over')
+    const grouped = logicMod.groupCorraldUpdateNotices(merged.mergedPool)
+    assert.equal(grouped.mergedSuccess?.hostCount, 2, '#14: replacement toast must still include both host-a and host-b')
+    assert.deepEqual(grouped.mergedSuccess?.ids.slice().sort((x, y) => x - y), [71, 72])
+  }
+
   console.log('corrald-update-notice unit tests: passed')
 }
 
@@ -562,7 +666,70 @@ async function runBrowserTests() {
         assert.ok(dlgText.includes(expectEntry), `${lang}@${vp.w}: changelog dialog must display matching entry`)
       }
     }
-    console.log('corrald-update-notice browser tests (zh-CN + en x 390/820/1440): passed')
+
+    // Round 2 #12 & #14 browser verification (zh-CN + en @ 1440):
+    // Visible merged toast [host-a (Dec 15), host-b (Dec 15)] -> host-a updates to Dec 16 ->
+    // STILL 1 toast containing BOTH hosts with NO misleading shared date ("2 台主机" / "2 hosts"),
+    // and Release notes opens latest version ver2.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    for (const lang of ['zh-CN', 'en']) {
+      seenBatches.length = 0
+      changelogReqs.length = 0
+      currentNotices = []
+      await cdp.evalJs(`localStorage.setItem('corral.lang', ${JSON.stringify(lang)})`)
+      await cdp.send('Page.navigate', { url: 'about:blank' })
+      await sleep(20)
+      currentNotices = [
+        { id: 201, host_id: 10, host_name: 'host-a', old_version: 'v0.2.0-old', new_version: ver1, new_release: 100, success: true, created_at: nowSec - 1800 },
+        { id: 202, host_id: 11, host_name: 'host-b', old_version: 'v0.2.0-old', new_version: ver1, new_release: 100, success: true, created_at: nowSec - 1700 },
+      ]
+      await cdp.send('Page.navigate', { url: `${baseUrl}/hosts` })
+      await waitViewportReady(cdp.evalJs, 1440, 900, { mobile: false })
+      const abToast = await waitFor(`merged-AB (${lang})`, async () => {
+        return cdp.evalJs(`(() => {
+          const nodes = Array.from(document.querySelectorAll('.toast.is-notice'))
+          if (nodes.length === 0) return null
+          return nodes.map((el) => ({
+            title: el.querySelector('.toast-title')?.textContent?.trim() || '',
+            body: el.querySelector('.toast-body')?.textContent?.trim() || '',
+          }))
+        })()`)
+      })
+      assert.equal(abToast.length, 1)
+      assert.equal(
+        abToast[0].body,
+        lang === 'zh-CN' ? '2 台主机 · 12 月 15 日的版本' : '2 hosts · Dec 15 build',
+      )
+      await waitFor('seen-AB', () => seenBatches.flat().includes(201) && seenBatches.flat().includes(202))
+
+      // Host A updates again to Dec 16 while [A, B] is visible -> B must stay in the single merged toast,
+      // and because A is Dec 16 while B is Dec 15, the body must omit the build date ("2 台主机" / "2 hosts").
+      currentNotices = [
+        { id: 203, host_id: 10, host_name: 'host-a', old_version: ver1, new_version: ver2, new_release: 200, success: true, created_at: nowSec - 30 },
+      ]
+      await cdp.evalJs(`window.dispatchEvent(new CustomEvent('corral.corraldNoticesRefresh'))`)
+      const expectBody = lang === 'zh-CN' ? '2 台主机' : '2 hosts'
+      const replacedAB = await waitFor(`replaced-AB (${lang})`, async () => {
+        return cdp.evalJs(`(() => {
+          const nodes = Array.from(document.querySelectorAll('.toast.is-notice'))
+          if (nodes.length === 0) return null
+          const bodies = nodes.map((el) => el.querySelector('.toast-body')?.textContent?.trim() || '')
+          if (!bodies.includes(${JSON.stringify(expectBody)})) return null
+          return nodes.map((el) => ({
+            title: el.querySelector('.toast-title')?.textContent?.trim() || '',
+            body: el.querySelector('.toast-body')?.textContent?.trim() || '',
+          }))
+        })()`)
+      })
+      assert.equal(replacedAB.length, 1, `${lang}: #14 must still render exactly 1 merged toast`)
+      assert.equal(replacedAB[0].body, expectBody, `${lang}: #12+#14 body must be "${expectBody}" without misleading shared date`)
+      await waitFor('seen-A2', () => seenBatches.flat().includes(203))
+
+      await cdp.evalJs(`document.querySelector('.toast.is-notice .toast-action')?.click()`)
+      await waitFor(`changelog-latest (${lang})`, () => changelogReqs.includes(ver2))
+    }
+
+    console.log('corrald-update-notice browser tests (zh-CN + en x 390/820/1440 + round2 #12/#14): passed')
   } finally {
     try { cdp?.close() } catch { /* ignore */ }
     try { proc?.kill('SIGKILL') } catch { /* ignore */ }

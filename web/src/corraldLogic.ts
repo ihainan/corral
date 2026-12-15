@@ -1054,6 +1054,161 @@ export function formatCorraldUpdatedBody(
   return hostLabel ? `${hostLabel} · ${buildLabel}` : buildLabel
 }
 
+// Format the body line for a single- or multi-host success update notice.
+// For a single host, shows host + build date (or full version string if undated).
+// For multiple hosts, includes the build date only when every host's latest
+// surviving notice shares the exact same calendar build date; when dates differ
+// (or any host lacks a build date), returns only hostLabel ("{n} 台主机" / "{n} hosts").
+export function formatCorraldMergedUpdatedBody(
+  hostLabel: string,
+  notices: readonly CorraldUpdateNotice[],
+  fallbackVersion: string,
+  fallbackRelease?: number,
+  lang = 'zh-CN',
+  nowYear = new Date().getFullYear(),
+): string {
+  const { kept } = dedupeCorraldUpdateNoticesByHost(notices)
+  const latestPerHost = kept.map((item) => item.notice).filter((n) => n.success)
+  if (latestPerHost.length <= 1) {
+    const one = latestPerHost[0]
+    return formatCorraldUpdatedBody(
+      hostLabel,
+      one?.new_version || fallbackVersion,
+      one?.new_release ?? fallbackRelease,
+      lang,
+      nowYear,
+    )
+  }
+  const firstDate = extractCorraldBuildDate(latestPerHost[0].new_version, latestPerHost[0].new_release)
+  if (!firstDate) return hostLabel
+  for (let i = 1; i < latestPerHost.length; i++) {
+    const d = extractCorraldBuildDate(latestPerHost[i].new_version, latestPerHost[i].new_release)
+    if (!d || d.year !== firstDate.year || d.month !== firstDate.month || d.day !== firstDate.day) {
+      return hostLabel
+    }
+  }
+  return formatCorraldUpdatedBody(
+    hostLabel,
+    latestPerHost[0].new_version,
+    latestPerHost[0].new_release,
+    lang,
+    nowYear,
+  )
+}
+
+export interface RebuiltQueuedNotices {
+  successNotices: CorraldUpdateNotice[]
+  failureGroups: Array<{ failure: CorraldUpdateNotice; notices: CorraldUpdateNotice[] }>
+}
+
+// Re-group surviving notices of a queued toast after cross-tab partial seen
+// confirmation so each host's outcome (success vs failure) is determined by its
+// newest surviving notice rather than taking remaining[0].
+export function regroupSurvivingCorraldNotices(
+  notices: readonly CorraldUpdateNotice[],
+  confirmedIds: ReadonlySet<number>,
+): RebuiltQueuedNotices {
+  const remaining = notices.filter(
+    (n) => n && typeof n.id === 'number' && !confirmedIds.has(n.id),
+  )
+  if (remaining.length === 0) return { successNotices: [], failureGroups: [] }
+  const grouped = groupCorraldUpdateNotices(remaining)
+  const byId = new Map<number, CorraldUpdateNotice>()
+  for (const n of remaining) byId.set(n.id, n)
+
+  const successNotices = grouped.mergedSuccess
+    ? grouped.mergedSuccess.ids
+        .map((id) => byId.get(id))
+        .filter((n): n is CorraldUpdateNotice => Boolean(n))
+    : []
+
+  const failureGroups = grouped.failures.map((failure) => {
+    const coveredIds = grouped.failureIdsByNoticeId?.[failure.id] ?? [failure.id]
+    const covered = coveredIds
+      .map((id) => byId.get(id))
+      .filter((n): n is CorraldUpdateNotice => Boolean(n))
+    return {
+      failure,
+      notices: covered.length > 0 ? covered : [failure],
+    }
+  })
+
+  return { successNotices, failureGroups }
+}
+
+// Combine incoming unseen notices with any overlapping (same-host within 24h)
+// queued or currently visible toasts so updates for one host replace that host's
+// prior notice without dropping other hosts that shared a merged visible toast.
+export function mergeCorraldUpdatePool(
+  queuedEntries: readonly (readonly CorraldUpdateNotice[])[],
+  shownEntries: readonly (readonly CorraldUpdateNotice[])[],
+  freshStandard: readonly CorraldUpdateNotice[],
+  confirmedSeenIds: ReadonlySet<number>,
+  windowSec = CORRALD_UPDATE_DEDUPE_WINDOW_SEC,
+): {
+  mergedPool: CorraldUpdateNotice[]
+  preservedSeenIds: Set<number>
+  consumedQueuedIndices: number[]
+  consumedShownIndices: number[]
+} {
+  const overlapsWithin24h = (
+    existing: readonly CorraldUpdateNotice[],
+    incoming: readonly CorraldUpdateNotice[],
+  ) =>
+    existing.some(
+      (oldN) =>
+        oldN.host_id > 0 &&
+        incoming.some(
+          (newN) => newN.host_id === oldN.host_id && areNoticesWithinWindow(oldN, newN, windowSec),
+        ),
+    )
+
+  const mergedPool: CorraldUpdateNotice[] = []
+  const seenInPool = new Set<number>()
+  const preservedSeenIds = new Set<number>()
+  const consumedQueuedIndices: number[] = []
+  const consumedShownIndices: number[] = []
+
+  for (let i = 0; i < queuedEntries.length; i++) {
+    const entry = queuedEntries[i]
+    if (!overlapsWithin24h(entry, freshStandard)) continue
+    consumedQueuedIndices.push(i)
+    for (const n of entry) {
+      if (!confirmedSeenIds.has(n.id) && !seenInPool.has(n.id)) {
+        seenInPool.add(n.id)
+        mergedPool.push(n)
+      }
+    }
+  }
+
+  for (const n of freshStandard) {
+    if (!seenInPool.has(n.id)) {
+      seenInPool.add(n.id)
+      mergedPool.push(n)
+    }
+  }
+
+  for (let i = 0; i < shownEntries.length; i++) {
+    const entry = shownEntries[i]
+    if (!overlapsWithin24h(entry, mergedPool)) continue
+    consumedShownIndices.push(i)
+    for (const oldN of entry) {
+      const superseded =
+        oldN.host_id > 0 &&
+        mergedPool.some(
+          (newN) => newN.host_id === oldN.host_id && areNoticesWithinWindow(oldN, newN, windowSec),
+        )
+      if (!superseded && !seenInPool.has(oldN.id)) {
+        seenInPool.add(oldN.id)
+        mergedPool.push(oldN)
+        preservedSeenIds.add(oldN.id)
+      }
+    }
+  }
+
+  return { mergedPool, preservedSeenIds, consumedQueuedIndices, consumedShownIndices }
+}
+
 function isChronologicallyNewerNotice(a: CorraldUpdateNotice, b: CorraldUpdateNotice): boolean {
   if (a.created_at !== b.created_at) return a.created_at > b.created_at
   return isNewerUpdateNotice(a, b)
