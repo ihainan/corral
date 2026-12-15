@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -529,11 +529,17 @@ createRoot(document.getElementById('root')!).render(<App />)
       assert.ok(state.scrollLeft > 20, `long-dir-input must be horizontally scrolled (scrollLeft=${state.scrollLeft}, scrollWidth=${state.scrollWidth}, clientWidth=${state.clientWidth})`)
     }
 
+    const setViewport = async (width, height, mobile) => {
+      await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      await waitViewportReady(evalJson, width, height, { mobile })
+    }
+
     await cdp('Page.enable')
     await cdp('Runtime.enable')
-    await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await setViewport(1440, 900, false)
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })
     await waitFor(`document.getElementById('lb-trigger')`, 'harness mounted')
+    await waitViewportReady(evalJson, 1440, 900, { mobile: false })
     await cdp('Page.bringToFront')
 
     // ---- Test 1: ListboxSelect ----
