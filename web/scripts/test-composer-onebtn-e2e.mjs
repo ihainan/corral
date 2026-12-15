@@ -349,6 +349,15 @@ const proc = spawn(
   { stdio: ['ignore', 'ignore', 'pipe'] },
 )
 
+// A test stopped from outside (a time limit, Ctrl+C) never reaches its finally: the browser goes with it.
+const endBrowser = () => {
+  try {
+    proc.kill('SIGKILL')
+  } catch {}
+}
+process.once('exit', endBrowser)
+for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) process.once(sig, () => process.exit(code))
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 let ws = null
