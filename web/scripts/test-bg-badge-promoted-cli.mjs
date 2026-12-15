@@ -132,7 +132,7 @@ function createScenarioState() {
       cwd: '/srv/corral',
       session: 'cc-sess-1',
     }
-    if (scenario === 'promoted-only') {
+    if (scenario === 'promoted-only' || scenario === 'promoted-with-ended') {
       baseAgent.bg_agent_list = [
         { id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD },
       ]
@@ -142,7 +142,7 @@ function createScenarioState() {
       baseAgent.bg_cmd_list = [
         { task: AGY_TASK, title: AGY_CMD, desc: AGY_WHAT, since: startedMs, out: `/tmp/${AGY_TASK}.output` },
       ]
-    } else if (scenario === 'mixed-cli-and-plain') {
+    } else if (scenario === 'mixed-cli-and-plain' || scenario === 'mixed-with-ended') {
       baseAgent.bg_agent_list = [
         { id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD },
       ]
@@ -157,10 +157,8 @@ function createScenarioState() {
         { task: AGY_TASK, title: AGY_CMD, desc: AGY_WHAT, since: startedMs, out: `/tmp/${AGY_TASK}.output` },
         { task: PLAIN_TASK, title: PLAIN_CMD, desc: PLAIN_WHAT, since: startedMs + 30_000, out: `/tmp/${PLAIN_TASK}.output` },
       ]
-    } else if (scenario === 'ended-inspectable') {
-      baseAgent.bg_agent_list = [
-        { id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD },
-      ]
+    } else if (scenario === 'ended-only') {
+      // 0 live items, only ended inspectable commands in conversation log.
     }
     return [
       {
@@ -215,22 +213,43 @@ function createScenarioState() {
       out: `/tmp/${PLAIN_TASK}.output`,
     }
     const running =
-      scenario === 'mixed-cli-and-plain' || scenario === 'mixed-stale-herdr'
-        ? [promotedItem, plainItem]
-        : [promotedItem]
+      scenario === 'ended-only'
+        ? []
+        : scenario === 'mixed-cli-and-plain' || scenario === 'mixed-stale-herdr' || scenario === 'mixed-with-ended'
+          ? [promotedItem, plainItem]
+          : [promotedItem]
+    const ended3 = [
+      {
+        id: ENDED_TASK,
+        what: ENDED_WHAT,
+        cmd: 'check-neon-round5.sh',
+        ts: new Date(startedMs - 180_000).toISOString(),
+        ended_at: new Date(startedMs - 150_000).toISOString(),
+        status: 'done',
+        code: 0,
+      },
+      {
+        id: 'b-ended-1',
+        what: 'Verify build artifacts',
+        cmd: 'pnpm --dir web run build',
+        ts: new Date(startedMs - 140_000).toISOString(),
+        ended_at: new Date(startedMs - 110_000).toISOString(),
+        status: 'done',
+        code: 0,
+      },
+      {
+        id: 'b-ended-2',
+        what: 'Run lint gate',
+        cmd: 'make lint',
+        ts: new Date(startedMs - 100_000).toISOString(),
+        ended_at: new Date(startedMs - 70_000).toISOString(),
+        status: 'done',
+        code: 0,
+      },
+    ]
     const endedCmds =
-      scenario === 'ended-inspectable'
-        ? [
-            {
-              id: ENDED_TASK,
-              what: ENDED_WHAT,
-              cmd: 'check-neon-round5.sh',
-              ts: new Date(startedMs - 120_000).toISOString(),
-              ended_at: new Date(startedMs - 90_000).toISOString(),
-              status: 'done',
-              code: 0,
-            },
-          ]
+      scenario === 'promoted-with-ended' || scenario === 'mixed-with-ended' || scenario === 'ended-only'
+        ? ended3
         : undefined
     return {
       available: true,
@@ -242,7 +261,9 @@ function createScenarioState() {
       older: false,
       running,
       ...(endedCmds ? { ended_cmds: endedCmds } : {}),
-      bg_agent_list: [{ id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD }],
+      ...(scenario === 'ended-only'
+        ? {}
+        : { bg_agent_list: [{ id: AGY_SID, what: AGY_WHAT, since: startedMs, agent: 'agy', task: AGY_TASK, cmd: AGY_CMD }] }),
       entries: [
         {
           seq: 1,
@@ -477,13 +498,15 @@ try {
     })
   }
 
-  const openChat = async ({ scenario, lang, theme, width, height, mobile }) => {
+  const openChat = async ({ scenario, lang, theme, width, height, mobile, expectStrip = true }) => {
     await setState({ scenario, lang, theme })
     await setViewport(width, height, mobile, theme)
     await cdp('Page.navigate', { url: `${baseUrl}/agents?s=sess-bg&pane=w1%3Ap1` })
     await waitFor(
-      `document.querySelector('.convo-bar') && document.querySelector('.convo-running')`,
-      `${scenario} ${lang} ${theme} ${width}x${height}: convo header & running strip mounted`,
+      expectStrip
+        ? `document.querySelector('.convo-bar') && document.querySelector('.convo-running')`
+        : `document.querySelector('.convo-bar') && document.querySelector('.convo-bar-bg')`,
+      `${scenario} ${lang} ${theme} ${width}x${height}: convo header mounted`,
     )
     // Give React one extra poll/render frame to settle bgSummary & runningItems together.
     await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
@@ -502,12 +525,18 @@ try {
         const r = el.getBoundingClientRect();
         return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
       };
+      const badgeStyle = badge ? getComputedStyle(badge) : null;
       return {
         viewportW: window.innerWidth,
         docOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
         barRect: rectOf(bar),
         badgeCount: document.querySelectorAll('.convo-bar-bg').length,
         badgeText: badge ? (badge.textContent || '').trim() : '',
+        badgeMode: badge ? badge.getAttribute('data-bg-mode') : null,
+        badgeIsEnded: Boolean(badge && badge.classList.contains('is-ended')),
+        badgeHasDot: Boolean(badge && badge.querySelector('.convo-bar-bg-dot')),
+        badgeColor: badgeStyle ? badgeStyle.color : null,
+        badgeBg: badgeStyle ? badgeStyle.backgroundColor : null,
         badgeRect: rectOf(badge),
         statusText: status ? (status.textContent || '').trim() : '',
         stripVisible: Boolean(strip && strip.getBoundingClientRect().height > 0),
@@ -564,10 +593,71 @@ try {
     }
   }
 
-  // 2. Mixed: 1 promoted CLI subagent + 1 plain background command (both synced & stale herdr):
-  //    Header badge MUST appear with exact count 2 (NOT 3), and sheet lists 2 distinct items!
+  // 2. Screenshot scenario (Rule 2): 1 promoted agy CLI subagent running + 3 ended background commands.
+  //    Across 390x844, 820x1180, 1440x900 in zh-CN & en, light & dark:
+  //    Running strip shows "1 个子智能体运行中" / "1 subagent running";
+  //    Header shows ONLY the distinct muted ended badge ("已结束 3" / "3 ended", no live dot),
+  //    NEVER "后台 1" / "1 in background", and clicking opens the existing background list!
+  const endedColorsByTheme = new Map()
   for (const vp of viewports) {
-    for (const scenario of ['mixed-cli-and-plain', 'mixed-stale-herdr']) {
+    for (const { lang, theme } of [
+      { lang: 'zh-CN', theme: 'light' },
+      { lang: 'zh-CN', theme: 'dark' },
+      { lang: 'en', theme: 'light' },
+      { lang: 'en', theme: 'dark' },
+    ]) {
+      await openChat({ scenario: 'promoted-with-ended', lang, theme, ...vp })
+      const st = await inspectDom()
+      const ctx = `[${vp.label} promoted-with-ended ${lang} ${theme}]`
+      assert.equal(st.stripVisible, true, `${ctx} running strip must be visible`)
+      assert.match(
+        st.stripSumText,
+        lang === 'zh-CN' ? /1 个子智能体运行中/ : /1 subagent running/,
+        `${ctx} running strip must display 1 subagent running (got "${st.stripSumText}")`,
+      )
+      assert.equal(st.badgeCount, 1, `${ctx} ended badge must be rendered`)
+      assert.equal(st.badgeMode, 'ended', `${ctx} badge mode must be "ended"`)
+      assert.equal(st.badgeIsEnded, true, `${ctx} ended badge must carry .is-ended styling`)
+      assert.equal(st.badgeHasDot, false, `${ctx} ended badge must NOT render running dot`)
+      assert.equal(
+        st.badgeText,
+        lang === 'zh-CN' ? '已结束 3' : '3 ended',
+        `${ctx} header must show ended badge instead of live "后台 1" (got "${st.badgeText}")`,
+      )
+      assert.ok(
+        !/(后台运行中|Working in the background|子智能体运行中|subagent running)/.test(st.statusText),
+        `${ctx} header status must not repeat running-strip subagent status (got "${st.statusText}")`,
+      )
+      assert.ok(
+        st.badgeRect && st.barRect && st.badgeRect.width > 20 && st.badgeRect.height >= 20 && st.badgeRect.right <= st.barRect.right + 1,
+        `${ctx} ended badge must fit cleanly inside header bar`,
+      )
+      assert.equal(st.docOverflowX, false, `${ctx} page must not horizontally overflow`)
+      assert.notEqual(st.badgeColor, st.badgeBg, `${ctx} ended badge text and background must contrast`)
+      endedColorsByTheme.set(theme, st.badgeColor)
+
+      if ((lang === 'zh-CN' && theme === 'light') || (lang === 'en' && theme === 'dark')) {
+        await saveShot(`${vp.label}-${lang}-${theme}-screenshot-ended`)
+      }
+      if (vp.label === 'phone-390' && lang === 'zh-CN' && theme === 'light') {
+        await evalJson(`document.querySelector('.convo-bar-bg')?.click()`)
+        await waitFor(`document.querySelector('.scard-dialog [data-sec="running"]')`, `${ctx} phone bg sheet opened from ended badge`)
+        const sheetInfo = await evalJson(`(() => ({
+          liveRows: document.querySelectorAll('.scard-dialog .scard-row').length,
+          hasEndedFold: Boolean(document.querySelector('.scard-dialog .scard-bg-fold')),
+        }))()`)
+        assert.equal(sheetInfo.liveRows, 1, `${ctx} bg sheet shows the 1 live promoted CLI`)
+        assert.equal(sheetInfo.hasEndedFold, true, `${ctx} bg sheet shows folded ended commands toggle`)
+        await saveShot(`${vp.label}-${lang}-${theme}-screenshot-ended-sheet`)
+      }
+    }
+  }
+
+  // 3. Mixed (Rules 1 & 3): 1 promoted CLI subagent + 1 plain background command (+ optional ended cmds):
+  //    Header badge MUST appear in "live" mode with dot, counting ONLY the 1 uncovered plain command
+  //    ("后台 1" / "1 in background", excluding covered CLI and ended cmds), and sheet lists all items cleanly!
+  for (const vp of viewports) {
+    for (const scenario of ['mixed-cli-and-plain', 'mixed-stale-herdr', 'mixed-with-ended']) {
       for (const { lang, theme } of [
         { lang: 'zh-CN', theme: 'light' },
         { lang: 'en', theme: 'dark' },
@@ -577,10 +667,18 @@ try {
         const ctx = `[${vp.label} ${scenario} ${lang} ${theme}]`
         assert.equal(st.stripVisible, true, `${ctx} running strip must be visible`)
         assert.equal(st.badgeCount, 1, `${ctx} header bg badge must be visible for mixed work`)
+        assert.equal(st.badgeMode, 'live', `${ctx} mixed badge mode must be "live"`)
+        assert.equal(st.badgeIsEnded, false, `${ctx} live badge must not have .is-ended class`)
+        assert.equal(st.badgeHasDot, true, `${ctx} live badge must render running dot`)
         assert.equal(
           st.badgeText,
-          lang === 'zh-CN' ? '后台 2' : '2 in background',
-          `${ctx} header bg badge must show exact count 2 (got "${st.badgeText}")`,
+          lang === 'zh-CN' ? '后台 1' : '1 in background',
+          `${ctx} live badge must count ONLY the 1 uncovered plain command (got "${st.badgeText}")`,
+        )
+        assert.notEqual(
+          st.badgeColor,
+          endedColorsByTheme.get(theme),
+          `${ctx} live badge color must visually differ from ended badge color`,
         )
         assert.ok(
           st.badgeRect && st.barRect && st.badgeRect.width > 20 && st.badgeRect.height >= 20 && st.badgeRect.right <= st.barRect.right + 1,
@@ -588,28 +686,38 @@ try {
         )
         assert.equal(st.docOverflowX, false, `${ctx} page must not horizontally overflow`)
 
-        if (scenario === 'mixed-cli-and-plain' && vp.label === 'phone-390' && lang === 'zh-CN' && theme === 'light') {
+        if (scenario === 'mixed-with-ended' && vp.label === 'phone-390' && lang === 'zh-CN' && theme === 'light') {
           await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
-          // Click header badge on phone -> opens background tasks bottom sheet with exactly 2 live rows (no dup!)
+          // Click header badge on phone -> opens background tasks bottom sheet with 2 live rows + folded ended toggle
           await evalJson(`document.querySelector('.convo-bar-bg')?.click()`)
           await waitFor(`document.querySelector('.scard-dialog [data-sec="running"]')`, `${ctx} phone bg sheet opened`)
-          const sheetRows = await evalJson(`document.querySelectorAll('.scard-dialog .scard-row').length`)
-          assert.equal(sheetRows, 2, `${ctx} phone bg sheet must show exactly 2 deduplicated live items`)
+          const sheetInfo = await evalJson(`(() => ({
+            liveRows: document.querySelectorAll('.scard-dialog .scard-row').length,
+            hasEndedFold: Boolean(document.querySelector('.scard-dialog .scard-bg-fold')),
+          }))()`)
+          assert.equal(sheetInfo.liveRows, 2, `${ctx} phone bg sheet must show exactly 2 deduplicated live items`)
+          assert.equal(sheetInfo.hasEndedFold, true, `${ctx} phone bg sheet must still expose ended items`)
           await saveShot(`${vp.label}-${lang}-${theme}-mixed-sheet`)
-        } else if (scenario === 'mixed-cli-and-plain' && lang === 'zh-CN' && theme === 'light') {
+        } else if (scenario === 'mixed-with-ended' && lang === 'zh-CN' && theme === 'light') {
           await saveShot(`${vp.label}-${lang}-${theme}-mixed`)
         }
       }
     }
   }
 
-  // 3. Promoted CLI subagent + ended inspectable command -> badge stays visible with count 1
-  await openChat({ scenario: 'ended-inspectable', lang: 'zh-CN', theme: 'light', ...viewports[0] })
-  {
+  // 4. Ended-only (Rule 2 with 0 live): running strip absent, header shows muted "已结束 3" / "3 ended"
+  for (const { lang, theme } of [
+    { lang: 'zh-CN', theme: 'light' },
+    { lang: 'en', theme: 'dark' },
+  ]) {
+    await openChat({ scenario: 'ended-only', lang, theme, ...viewports[0], expectStrip: false })
     const st = await inspectDom()
-    assert.equal(st.stripVisible, true, '[ended-inspectable] running strip must be visible')
-    assert.equal(st.badgeCount, 1, '[ended-inspectable] header bg badge must stay visible when ended inspectable cmd exists')
-    assert.equal(st.badgeText, '后台 1', `[ended-inspectable] badge count must remain 1 (got "${st.badgeText}")`)
+    const ctx = `[phone-390 ended-only ${lang} ${theme}]`
+    assert.equal(st.stripVisible, false, `${ctx} running strip must be hidden when 0 live`)
+    assert.equal(st.badgeCount, 1, `${ctx} ended badge must be visible`)
+    assert.equal(st.badgeMode, 'ended')
+    assert.equal(st.badgeHasDot, false)
+    assert.equal(st.badgeText, lang === 'zh-CN' ? '已结束 3' : '3 ended')
   }
 
   console.log('test-bg-badge-promoted-cli: all browser checks passed (390x844, 820x1180, 1440x900; zh-CN/en; light/dark)')

@@ -2173,6 +2173,106 @@ export function reconcileBgSummaryWithRunning(
   }
 }
 
+export type HeaderBgBadgeMode = 'none' | 'live' | 'ended'
+
+export interface HeaderBgBadgeState {
+  mode: HeaderBgBadgeMode
+  /** Number shown on the badge: uncovered live count when mode==='live', ended count when mode==='ended', 0 when mode==='none'. */
+  count: number
+  /** Running items (plus overflow) NOT covered by the visible composer-above running strip. */
+  uncoveredLiveCount: number
+  /** Ended inspectable items in bgSummary.ended. */
+  endedCount: number
+  /** True when the running strip is visible and covers ALL live items (with 0 overflow), regardless of ended items. */
+  allLiveCoveredByStrip: boolean
+}
+
+// Single source of truth for how many live background items (plus overflow) are
+// NOT covered by the visible composer-above running strip (`runningItems`).
+//
+// - When the running strip is hidden (e.g. terminal view or session not ready),
+//   every live item (and overflow) counts as uncovered.
+// - When the running strip is visible, a live item in `bgSummary.live` is
+//   covered iff it is a running subagent shown in `runningItems`, matching by
+//   stable subagent `id` OR — for a background command promoted to any CLI
+//   subagent (Antigravity, Codex, Claude Code, Devin, OpenCode, etc.) — by
+//   either its promoted subagent `id` or original command `task` ID.
+// - Ordinary unpromoted plain background commands (`kind === 'cmd'` not
+//   promoted in `runningItems`) and overflow items are never treated as covered.
+export function countUncoveredLiveBgItems(opts: {
+  runningStripShown: boolean
+  bgSummary: Pick<AgentBgTasks, 'live' | 'overflowCount'>
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
+}): number {
+  const overflow = Math.max(0, opts.bgSummary.overflowCount)
+  if (!opts.runningStripShown || opts.runningItems.length === 0) {
+    return opts.bgSummary.live.length + overflow
+  }
+  const stripAgentIds = new Set<string>()
+  for (const r of opts.runningItems) {
+    if (r.kind === 'agent' && r.id) stripAgentIds.add(r.id)
+  }
+  const stripPromotedTasks = promotedTaskIdsOf(opts.runningItems)
+  let uncovered = 0
+  for (const x of opts.bgSummary.live) {
+    let covered = false
+    if (x.kind === 'agent') {
+      covered =
+        (!!x.id && (stripAgentIds.has(x.id) || stripPromotedTasks.has(x.id))) ||
+        (!!x.agent && !!x.task && (stripPromotedTasks.has(x.task) || stripAgentIds.has(x.task)))
+    } else if (x.kind === 'cmd') {
+      covered = !!x.id && stripPromotedTasks.has(x.id)
+    }
+    if (!covered) uncovered++
+  }
+  return uncovered + overflow
+}
+
+// Single source of truth for the conversation header's clickable background
+// badge ("后台 N" / "已结束 N") so the header never duplicates items already
+// shown in the composer-above running strip:
+// 1. Live items: counts ONLY items NOT covered by the visible running strip
+//    (when the strip is hidden, all live items count as uncovered).
+// 2. Ended inspectable items only (all live covered by strip, or 0 live):
+//    switches to `mode: 'ended'` with `count = ended.length` (distinct muted
+//    appearance without a running dot).
+// 3. Both uncovered live items and ended items: `mode: 'live'` counting ONLY
+//    uncovered live items (ended items are not added to the badge number, and
+//    remain accessible in the opened background list).
+// 4. Nothing uncovered and no ended items (or gated off by stop/loading/no convo):
+//    `mode: 'none'`.
+export function resolveHeaderBgBadge(opts: {
+  runningStripShown: boolean
+  bgSummary: Pick<AgentBgTasks, 'live' | 'ended' | 'overflowCount'>
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
+  hasStopNote: boolean
+  hasConvo: boolean
+  convoStatus: string
+}): HeaderBgBadgeState {
+  const uncoveredLiveCount = countUncoveredLiveBgItems({
+    runningStripShown: opts.runningStripShown,
+    bgSummary: opts.bgSummary,
+    runningItems: opts.runningItems,
+  })
+  const endedCount = opts.bgSummary.ended.length
+  const allLiveCoveredByStrip =
+    opts.runningStripShown && opts.bgSummary.live.length > 0 && uncoveredLiveCount === 0
+  const allowed =
+    !opts.hasStopNote &&
+    opts.hasConvo &&
+    (opts.convoStatus === 'ready' || opts.convoStatus === 'none')
+  if (!allowed) {
+    return { mode: 'none', count: 0, uncoveredLiveCount, endedCount, allLiveCoveredByStrip }
+  }
+  if (uncoveredLiveCount > 0) {
+    return { mode: 'live', count: uncoveredLiveCount, uncoveredLiveCount, endedCount, allLiveCoveredByStrip }
+  }
+  if (endedCount > 0) {
+    return { mode: 'ended', count: endedCount, uncoveredLiveCount, endedCount, allLiveCoveredByStrip }
+  }
+  return { mode: 'none', count: 0, uncoveredLiveCount, endedCount, allLiveCoveredByStrip }
+}
+
 // Reports whether every item represented by the header background badge
 // (`bgSummary`: live items, ended inspectable items, and overflow) consists
 // exclusively of running subagents already shown in the visible composer-above
@@ -2194,22 +2294,7 @@ export function isBgBadgeCoveredByRunningStrip(opts: {
   if (opts.bgSummary.overflowCount > 0 || opts.bgSummary.ended.length > 0) return false
   if (opts.bgSummary.live.length === 0 || opts.runningItems.length === 0) return false
   if (opts.runningItems.some((x) => x.kind !== 'agent')) return false
-  const stripAgentIds = new Set<string>()
-  for (const r of opts.runningItems) {
-    if (r.id) stripAgentIds.add(r.id)
-  }
-  const stripPromotedTasks = promotedTaskIdsOf(opts.runningItems)
-  return opts.bgSummary.live.every((x) => {
-    if (x.kind === 'agent') {
-      if (x.id && (stripAgentIds.has(x.id) || stripPromotedTasks.has(x.id))) return true
-      if (x.agent && x.task && (stripPromotedTasks.has(x.task) || stripAgentIds.has(x.task))) return true
-      return false
-    }
-    if (x.kind === 'cmd') {
-      return !!x.id && stripPromotedTasks.has(x.id)
-    }
-    return false
-  })
+  return countUncoveredLiveBgItems(opts) === 0
 }
 
 // Single source of truth for whether the conversation header's clickable

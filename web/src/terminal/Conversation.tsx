@@ -15,7 +15,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { shouldCloseOnScroll } from '../components/popoverScroll'
@@ -2400,18 +2400,17 @@ export function ConversationView({
     convoStatus: convo.status,
     runningCount: runningItems.length,
   })
-  const bgCoveredByRunningStrip = isBgBadgeCoveredByRunningStrip({
+  const headerBgBadge = resolveHeaderBgBadge({
     runningStripShown: showRunning,
     bgSummary,
     runningItems,
-  })
-  const showBgBadge = shouldShowHeaderBgBadge({
-    bgCount: bgSummary.count,
     hasStopNote: !!stop,
     hasConvo: !!convo.of,
     convoStatus: convo.status,
-    coveredByRunningStrip: bgCoveredByRunningStrip,
   })
+  const showBgBadge = headerBgBadge.mode !== 'none'
+  const showLiveBgBadge = headerBgBadge.mode === 'live'
+  const bgCoveredByRunningStrip = headerBgBadge.allLiveCoveredByStrip
   let status = ''
   if (agent && barDisplay) {
     if (answered && waits) {
@@ -2433,7 +2432,7 @@ export function ConversationView({
             : 'convo.status.working',
       )
     } else if (barDisplay.primary === 'bg') {
-      if (!showBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
+      if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
       status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
@@ -2447,7 +2446,7 @@ export function ConversationView({
     }
   }
   const barBgNote =
-    agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
+    agent && shouldShowHeaderBgNote({ bgBadgeShown: showLiveBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
       ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: bgSummary.tasks ?? agent.tasks, bgOverflow: bgSummary.overflowCount }), t, 'convo.status.bg')
       : ''
   let workedFor = ''
@@ -2864,7 +2863,7 @@ export function ConversationView({
             }
             if (
               shouldSuppressHeaderBgStatus({
-                bgBadgeShown: showBgBadge,
+                bgBadgeShown: showLiveBgBadge,
                 coveredByRunningStrip: bgCoveredByRunningStrip,
                 barPrimary: barDisplay?.primary,
                 failing: convo.failing,
@@ -2910,7 +2909,8 @@ export function ConversationView({
             return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
           })()}
           {showBgBadge && (() => {
-            const singleOnly = bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
+            const isEndedBadge = headerBgBadge.mode === 'ended'
+            const singleOnly = !isEndedBadge && bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
             const singleItem = singleOnly ? bgSummary.live[0] : null
             const expanded = singleItem
               ? singleItem.kind === 'agent'
@@ -2919,12 +2919,16 @@ export function ConversationView({
               : dockable && convo.status === 'ready'
                 ? dockInfoVisible
                 : bgSheetOpen
-            const badgeLabel = t(bgSummary.count === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: bgSummary.count })
+            const badgeCount = headerBgBadge.count
+            const badgeLabel = isEndedBadge
+              ? t(badgeCount === 1 ? 'convo.bgBadgeEndedShow1' : 'convo.bgBadgeEndedShow', { n: badgeCount })
+              : t(badgeCount === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: badgeCount })
             return (
               <button
                 type="button"
-                className="convo-bar-bg"
+                className={'convo-bar-bg' + (isEndedBadge ? ' is-ended' : '')}
                 data-bg-toggle
+                data-bg-mode={headerBgBadge.mode}
                 data-card-toggle
                 aria-haspopup="dialog"
                 aria-expanded={expanded}
@@ -2953,8 +2957,8 @@ export function ConversationView({
                   setBgSheet((open) => !open)
                 }}
               >
-                <span className="convo-bar-bg-dot" aria-hidden="true" />
-                <span>{t('convo.bgBadge', { n: bgSummary.count })}</span>
+                {!isEndedBadge && <span className="convo-bar-bg-dot" aria-hidden="true" />}
+                <span>{t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: badgeCount })}</span>
               </button>
             )
           })()}
