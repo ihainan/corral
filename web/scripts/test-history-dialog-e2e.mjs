@@ -1138,6 +1138,14 @@ try {
   // Dedicated body CTA button must be type="button"
   await waitFor(`Boolean(document.querySelector('.hist-body-cta'))`, 'dedicated body search CTA rendered')
   assert.equal(await evalJson(`document.querySelector('.hist-body-cta').type`), 'button', 'body search CTA must be type=button (#1)')
+  assert.deepEqual(
+    await evalJson(`({
+      starts: [...document.querySelectorAll('.hist-list button')].filter((b) => b.textContent.includes('在对话正文里查找')).length,
+      heading: Boolean(document.querySelector('.hist-day-body')),
+    })`),
+    { starts: 1, heading: false },
+    'before the text search: one way to start it, and no "0 found" heading',
+  )
 
   // Rapid double Enter inside search input -> runs body search, ZERO agent launches (#9)
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
@@ -1399,6 +1407,11 @@ try {
   assert.ok(!stoppedState.listText.includes('没有匹配'), `stopped search must NOT show noMatch (#8): ${stoppedState.listText}`)
   assert.ok(!stoppedState.footText.includes('全部'), `stopped search must NOT show checkedAll (#8): ${stoppedState.footText}`)
   assert.ok(stoppedState.retryBtn.includes('重新查找'), `stopped search must offer retry CTA (#8): ${stoppedState.retryBtn}`)
+  assert.equal(
+    await evalJson(`[...document.querySelectorAll('.hist-list button')].filter((b) => b.textContent.includes('重新查找')).length`),
+    1,
+    'after a stop: one way to search again',
+  )
   assert.ok((await getRequests()).some((r) => r.kind === 'body-cancel'), 'Stop button must notify host cancel endpoint')
 
   // Finding #8 (error case): failed body search -> shows error + retry, NEVER "没有匹配" or "已查全部"

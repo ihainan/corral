@@ -4560,22 +4560,17 @@ export function NewAgentDialog({
                       !bodyMore && (
                         <p className="hint hist-empty">{t('newAgent.noMatch')}</p>
                       )}
-                    <div className="hist-day hist-day-body">
-                      <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
-                      {bodyBusy ? (
-                        <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
-                          {t('newAgent.history.stopSearch')}
-                        </button>
-                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? (
-                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
-                          {t('newAgent.history.retrySearch')}
-                        </button>
-                      ) : bodySearchDirty ? (
-                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
-                          {t('newAgent.history.searchBodyBtn')}
-                        </button>
-                      ) : null}
-                    </div>
+                    {/* Not searched yet: no heading, as its "0" would read as "nothing found". The button below starts or repeats the search. */}
+                    {(bodyBusy || !bodySearchDirty || dedupedBodyHits.length > 0 || bodyStatus === 'stopped' || bodyStatus === 'error') && (
+                      <div className="hist-day hist-day-body">
+                        <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
+                        {bodyBusy && (
+                          <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
+                            {t('newAgent.history.stopSearch')}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {bodyBusy && dedupedBodyHits.length === 0 && (
                       <p className="hint hist-status">{t('newAgent.history.searchingBody')}</p>
                     )}
