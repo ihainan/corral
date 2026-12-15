@@ -129,7 +129,7 @@ function forwardSeenToSw(tag: string, seq: number) {
 
 function renderKindIcon(kind: InPageDisplayKind, size: number) {
   if (kind === 'done') return <CheckCircle2 size={size} strokeWidth={1.85} />
-  if (kind === 'failed') return <CircleAlert size={size} strokeWidth={1.85} />
+  if (kind === 'failed' || kind === 'diagnostic') return <CircleAlert size={size} strokeWidth={1.85} />
   return <Bell size={size} strokeWidth={1.85} />
 }
 

@@ -41,3 +41,6 @@ CREATE TABLE screen_fallback_users (
     PRIMARY KEY (shape_hash, user_id),
     FOREIGN KEY (shape_hash) REFERENCES screen_fallbacks(shape_hash) ON DELETE CASCADE
 );
+
+CREATE INDEX idx_screen_fallback_users_last_seen ON screen_fallback_users(last_seen_at);
+CREATE INDEX idx_screen_fallback_users_user ON screen_fallback_users(user_id);

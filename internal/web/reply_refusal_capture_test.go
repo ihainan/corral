@@ -450,6 +450,13 @@ func TestReplyRefusalAdminNotificationDBDrivenAndRestart(t *testing.T) {
 		if s.note.URL != "/admin/audit?tab=refusals" {
 			t.Fatalf("unexpected URL: %q", s.note.URL)
 		}
+		if s.note.Kind != "diagnostic" {
+			t.Fatalf("refusal admin note Kind = %q, want diagnostic (must not be failed/error-stop)", s.note.Kind)
+		}
+		titleOnly := notify.ApplyTitleOnly(s.note)
+		if strings.Contains(titleOnly.Title, "Stopped with an error") || strings.Contains(titleOnly.TitleZh, "出错停止") {
+			t.Fatalf("title-only refusal alert rendered as error stop: %+v", titleOnly)
+		}
 	}
 	sent = nil
 	mu.Unlock()

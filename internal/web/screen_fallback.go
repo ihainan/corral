@@ -606,18 +606,10 @@ func mergeEventIntoPending(p *pendingScreenFallback, ev screenFallbackEvent, atM
 		p.failShape = ev.failShape
 		p.shapes = append([]string(nil), ev.shapes...)
 		p.lines = ev.lines
-		if ev.userID > 0 {
-			p.lastUserID = ev.userID
-		}
-		if ev.hostID > 0 {
-			p.lastHostID = ev.hostID
-		}
-		if ev.hostName != "" {
-			p.lastHostName = ev.hostName
-		}
-		if ev.agentVersion != "" {
-			p.agentVersion = ev.agentVersion
-		}
+		p.lastUserID = ev.userID
+		p.lastHostID = ev.hostID
+		p.lastHostName = ev.hostName
+		p.agentVersion = ev.agentVersion
 	}
 	if ev.userID > 0 {
 		if p.users == nil {
@@ -644,18 +636,10 @@ func (s *Server) mergePendingBatchBackLocked(failed []*pendingScreenFallback) (e
 				existing.failShape = f.failShape
 				existing.shapes = append([]string(nil), f.shapes...)
 				existing.lines = f.lines
-				if f.lastUserID > 0 {
-					existing.lastUserID = f.lastUserID
-				}
-				if f.lastHostID > 0 {
-					existing.lastHostID = f.lastHostID
-				}
-				if f.lastHostName != "" {
-					existing.lastHostName = f.lastHostName
-				}
-				if f.agentVersion != "" {
-					existing.agentVersion = f.agentVersion
-				}
+				existing.lastUserID = f.lastUserID
+				existing.lastHostID = f.lastHostID
+				existing.lastHostName = f.lastHostName
+				existing.agentVersion = f.agentVersion
 			}
 			for day, d := range f.dailyDeltas {
 				existing.dailyDeltas[day] += d
@@ -760,8 +744,9 @@ func (s *Server) runScreenFallbackWorker(
 	// Enforce retention on startup, then load any retained shapes whose hit_count
 	// reached a higher milestone than notified_milestone (e.g. persisted during a
 	// previous shutdown) so they are merged into one notification and never lost.
+	// If startup loading fails transiently, hourly prunes retry until it succeeds once.
 	s.pruneScreenFallbacksOnce(drainCtx)
-	s.loadPendingAlertsAtStartup(drainCtx)
+	startupAlertsLoaded := s.loadPendingAlertsAtStartup(drainCtx)
 	syncAlertTimer()
 
 	pruneTicker := time.NewTicker(pruneInterval)
@@ -810,6 +795,10 @@ func (s *Server) runScreenFallbackWorker(
 			}
 		case <-pruneTicker.C:
 			s.pruneScreenFallbacksOnce(drainCtx)
+			if !startupAlertsLoaded {
+				startupAlertsLoaded = s.loadPendingAlertsAtStartup(drainCtx)
+				syncAlertTimer()
+			}
 		case req := <-stepCh:
 			stopRetryTimer()
 			ok := s.flushPendingScreenFallbacks(drainCtx)
@@ -847,14 +836,27 @@ func (s *Server) runScreenFallbackWorker(
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
+			s.screenFallbacks.mu.Lock()
+			remShapes := len(s.screenFallbacks.pending)
+			var remHits int64
+			for _, p := range s.screenFallbacks.pending {
+				remHits += p.deltaCount
+			}
+			s.screenFallbacks.mu.Unlock()
+			if remShapes > 0 && s.log != nil {
+				s.log.Warn("screen_fallback_shutdown_unflushed",
+					"shapes", remShapes,
+					"hits", remHits,
+				)
+			}
 			return
 		}
 	}
 }
 
-func (s *Server) loadPendingAlertsAtStartup(parent context.Context) {
+func (s *Server) loadPendingAlertsAtStartup(parent context.Context) bool {
 	if s == nil || s.store == nil || parent.Err() != nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
@@ -864,15 +866,18 @@ func (s *Server) loadPendingAlertsAtStartup(parent context.Context) {
 		if parent.Err() == nil && s.log != nil {
 			s.log.Warn("load pending screen fallback alerts failed", "err", err)
 		}
-		return
+		return false
 	}
 	if len(rows) == 0 {
-		return
+		return true
 	}
 	s.screenFallbacks.mu.Lock()
 	for _, r := range rows {
 		target := store.ScreenFallbackMilestone(r.HitCount)
 		if target <= r.NotifiedMilestone {
+			continue
+		}
+		if existing, ok := s.screenFallbacks.pendingAlerts[r.ShapeHash]; ok && existing.targetMilestone >= target && existing.hitCount >= r.HitCount {
 			continue
 		}
 		s.screenFallbacks.pendingAlerts[r.ShapeHash] = screenFallbackAlert{
@@ -885,6 +890,7 @@ func (s *Server) loadPendingAlertsAtStartup(parent context.Context) {
 		}
 	}
 	s.screenFallbacks.mu.Unlock()
+	return true
 }
 
 func (s *Server) pruneScreenFallbacksOnce(parent context.Context) {
@@ -932,7 +938,8 @@ func (s *Server) flushPendingScreenFallbacks(parent context.Context) bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	writeTimeout := min(5*time.Second, t.shutdownTimeout())
+	ctx, cancel := context.WithTimeout(parent, writeTimeout)
 	defer cancel()
 
 	upserts := make([]store.ScreenFallbackUpsert, 0, len(batch))
@@ -1035,19 +1042,26 @@ func (s *Server) requeueAlertsLocked(items []screenFallbackAlert) {
 	t.nextAlertDue = t.now()
 }
 
-// flushScreenFallbackAlerts refreshes live counts from SQLite, persists
-// notified_milestone, and delivers one merged notification to active admins.
+// flushScreenFallbackAlerts refreshes live counts from SQLite, fetches recipient
+// admins (when notifications are enabled), persists notified_milestone under writeMu,
+// and delivers one merged notification outside all locks.
 // Returns true if a transient DB failure occurred and the batch was re-queued
-// for retry. Never advances notified_milestone while the server is closing.
+// for retry. Never advances notified_milestone while the server is closing or
+// when recipient admin lookup fails.
 func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) {
 	if s == nil || s.store == nil || s.closed.Load() || parent.Err() != nil {
 		return false
 	}
 	t := &s.screenFallbacks
+
+	// Lock order invariant: ALWAYS acquire writeMu before mu, and NEVER hold
+	// either lock while delivering notifications.
+	t.writeMu.Lock()
 	t.mu.Lock()
 	if len(t.pendingAlerts) == 0 {
 		t.nextAlertDue = time.Time{}
 		t.mu.Unlock()
+		t.writeMu.Unlock()
 		return false
 	}
 	items := make([]screenFallbackAlert, 0, len(t.pendingAlerts))
@@ -1075,6 +1089,7 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 		t.mu.Lock()
 		s.requeueAlertsLocked(items)
 		t.mu.Unlock()
+		t.writeMu.Unlock()
 		return true
 	}
 
@@ -1095,6 +1110,7 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 		milestones[it.shapeHash] = target
 	}
 	if len(liveItems) == 0 {
+		t.writeMu.Unlock()
 		return false
 	}
 
@@ -1103,7 +1119,29 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 		t.mu.Lock()
 		s.requeueAlertsLocked(liveItems)
 		t.mu.Unlock()
+		t.writeMu.Unlock()
 		return false
+	}
+
+	// Fetch recipient admins BEFORE advancing milestones so a transient admin-query
+	// error requeues the alert instead of falsely marking it notified. When the
+	// notification toggle is OFF, still advance milestones without delivering.
+	notifyEnabled := s.sysSettings == nil || s.sysSettings.ReplyRefusalNotify()
+	wantDeliver := notifyEnabled && (s.notifier != nil || hook != nil)
+	var adminIDs []int64
+	if wantDeliver {
+		ids, err := s.store.ListActiveAdminIDs(ctx)
+		if err != nil {
+			if parent.Err() == nil && s.log != nil {
+				s.log.Warn("list active admins for screen fallback alert failed", "err", err)
+			}
+			t.mu.Lock()
+			s.requeueAlertsLocked(liveItems)
+			t.mu.Unlock()
+			t.writeMu.Unlock()
+			return true
+		}
+		adminIDs = ids
 	}
 
 	if beforeMilestone != nil {
@@ -1111,33 +1149,58 @@ func (s *Server) flushScreenFallbackAlerts(parent context.Context) (retry bool) 
 			t.mu.Lock()
 			s.requeueAlertsLocked(liveItems)
 			t.mu.Unlock()
+			t.writeMu.Unlock()
 			return true
 		}
 	}
-	if err := s.store.UpdateScreenFallbackNotifiedMilestones(ctx, milestones); err != nil {
+	updatedHashes, err := s.store.UpdateScreenFallbackNotifiedMilestones(ctx, milestones)
+	if err != nil {
 		if parent.Err() == nil && s.log != nil {
 			s.log.Warn("update screen fallback notified milestones failed", "err", err)
 		}
 		t.mu.Lock()
 		s.requeueAlertsLocked(liveItems)
 		t.mu.Unlock()
+		t.writeMu.Unlock()
 		return true
 	}
 
-	sort.Slice(liveItems, func(i, j int) bool {
-		if liveItems[i].hitCount != liveItems[j].hitCount {
-			return liveItems[i].hitCount > liveItems[j].hitCount
+	// Only notify for shapes whose milestone UPDATE affected > 0 rows.
+	// If all updates affected 0 rows (e.g. cleared/pruned), skip delivery and do
+	// NOT consume the 30-minute cooldown.
+	deliverItems := make([]screenFallbackAlert, 0, len(liveItems))
+	for _, it := range liveItems {
+		if updatedHashes[it.shapeHash] {
+			deliverItems = append(deliverItems, it)
 		}
-		return liveItems[i].shapeHash < liveItems[j].shapeHash
-	})
+	}
+	if len(deliverItems) == 0 {
+		t.writeMu.Unlock()
+		return false
+	}
 
 	now := t.now()
-	t.mu.Lock()
-	t.lastAlertSentAt = now
-	t.mu.Unlock()
+	shouldSend := wantDeliver && len(adminIDs) > 0
+	if shouldSend {
+		t.mu.Lock()
+		t.lastAlertSentAt = now
+		t.mu.Unlock()
+	}
+	t.writeMu.Unlock()
 
-	note := buildScreenFallbackAdminNote(liveItems, now)
-	s.sendAdminDiagnosticNote(ctx, note, hook)
+	if !shouldSend {
+		return false
+	}
+
+	sort.Slice(deliverItems, func(i, j int) bool {
+		if deliverItems[i].hitCount != deliverItems[j].hitCount {
+			return deliverItems[i].hitCount > deliverItems[j].hitCount
+		}
+		return deliverItems[i].shapeHash < deliverItems[j].shapeHash
+	})
+
+	note := buildScreenFallbackAdminNote(deliverItems, now)
+	s.deliverDiagnosticNoteToAdmins(ctx, adminIDs, note, hook)
 	return false
 }
 
@@ -1157,7 +1220,7 @@ func buildScreenFallbackAdminNote(items []screenFallbackAlert, now time.Time) no
 			Agent:    it.agent,
 			URL:      "/admin/audit?tab=fallbacks",
 			Tag:      fmt.Sprintf("screen-fallback:%s", it.shapeHash),
-			Kind:     "failed",
+			Kind:     "diagnostic",
 			At:       now.UnixMilli(),
 			Distinct: true,
 		}
@@ -1189,14 +1252,26 @@ func buildScreenFallbackAdminNote(items []screenFallbackAlert, now time.Time) no
 		BodyZh:   bodyZh,
 		URL:      "/admin/audit?tab=fallbacks",
 		Tag:      "screen-fallback:batch",
-		Kind:     "failed",
+		Kind:     "diagnostic",
 		At:       now.UnixMilli(),
 		Distinct: true,
 	}
 }
 
+func isBoxDrawingRune(r rune) bool {
+	return r >= 0x2500 && r <= 0x257f
+}
+
+func isBlockElementRune(r rune) bool {
+	return r >= 0x2580 && r <= 0x259f
+}
+
+func isShapeSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\u00a0'
+}
+
 func isSafeFallbackGlyph(r rune) bool {
-	if r >= 0x2500 && r <= 0x259f { // box drawing & block elements
+	if isBoxDrawingRune(r) { // box drawing ONLY (U+2500..U+257F); block elements fold away
 		return true
 	}
 	switch r {
@@ -1217,34 +1292,61 @@ func isMenuLeadGlyph(r rune) bool {
 }
 
 // foldShapeLine enforces the privacy invariant server-side: every Unicode
-// letter/ideograph is folded to 'A', every digit to '9', only box-drawing/block
-// elements and a fixed UI-symbol whitelist are preserved, all other punctuation
-// folds to '#', control characters are stripped, and output is truncated to at
-// most 80 runes. No raw screen text can ever reach server logs or SQLite.
+// letter/ideograph is folded to 'A', every digit to '9', any contiguous run of
+// block elements (U+2580..U+259F, with optional spaces between them) collapses
+// into a single '#' without preserving length or internal spaces so QR codes
+// and bar charts are never stored, only box-drawing characters (U+2500..U+257F)
+// and a fixed UI-symbol whitelist are preserved, all other punctuation folds to
+// '#', control characters are stripped, and output is truncated to at most 80
+// runes. No raw screen text can ever reach server logs or SQLite.
 func foldShapeLine(raw string) string {
 	clean := screenFallbackSGRRe.ReplaceAllString(strings.ReplaceAll(raw, "\r", ""), "")
+	rs := []rune(clean)
 	var b strings.Builder
 	b.Grow(min(len(clean), screenFallbackMaxLineRunes*3))
 	count := 0
-	for _, r := range clean {
-		if count >= screenFallbackMaxLineRunes {
-			break
-		}
+	for i := 0; i < len(rs) && count < screenFallbackMaxLineRunes; {
+		r := rs[i]
 		switch {
-		case r == ' ' || r == '\t' || r == '\u00a0':
+		case isBlockElementRune(r):
+			end := i + 1
+			for {
+				k := end
+				for k < len(rs) && (isShapeSpace(rs[k]) || rs[k] < 0x20 || rs[k] == 0x7f) {
+					k++
+				}
+				if k < len(rs) && isBlockElementRune(rs[k]) {
+					end = k + 1
+					continue
+				}
+				break
+			}
+			b.WriteByte('#')
+			count++
+			i = end
+		case isShapeSpace(r):
 			b.WriteByte(' ')
+			count++
+			i++
 		case unicode.IsLetter(r):
 			b.WriteByte('A')
+			count++
+			i++
 		case unicode.IsNumber(r):
 			b.WriteByte('9')
+			count++
+			i++
 		case isSafeFallbackGlyph(r):
 			b.WriteRune(r)
+			count++
+			i++
 		case r < 0x20 || r == 0x7f:
-			continue
+			i++
 		default:
 			b.WriteByte('#')
+			count++
+			i++
 		}
-		count++
 	}
 	return strings.TrimRight(b.String(), " ")
 }
@@ -1334,7 +1436,7 @@ func coarsenShapeLine(folded string) string {
 			}
 			b.WriteByte('A')
 			i = end
-		case r >= 0x2500 && r <= 0x259f:
+		case isBoxDrawingRune(r):
 			b.WriteRune(r)
 			i++
 			for i < len(rs) && rs[i] == r {
@@ -1595,7 +1697,7 @@ func (s *Server) apiAdminScreenFallbacks(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	rows, err := s.store.ListScreenFallbacks(r.Context(), store.ScreenFallbackFilter{Limit: screenFallbackMaxPersisted}, screenFallbackMaxAge)
+	rows, err := s.store.ListScreenFallbacks(r.Context(), store.ScreenFallbackFilter{Limit: screenFallbackMaxPersisted}, screenFallbackMaxAge, s.screenFallbacks.now())
 	if err != nil {
 		if s.log != nil {
 			s.log.Warn("list screen fallbacks from db failed", "err", err)

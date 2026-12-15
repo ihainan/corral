@@ -158,6 +158,35 @@ assert.equal(repClipped.fail_index, -1, 'fail_line sliced out of last 24 non-bla
     sigByName.get('different_footer_hint_separates'),
     'different footer hint structure must produce distinct coarse signatures',
   )
+
+  // Block elements (U+2580-U+259F, e.g. QR codes, bar charts) must collapse to a
+  // single fixed placeholder without leaking length/spaces, while box drawing
+  // (U+2500-U+257F) is preserved; distinct QR codes must produce identical results.
+  const hasBlockChar = (s) => /[\u2580-\u259f]/.test(s)
+  assert.ok(fixture.fold_lines.length >= 5, 'shared fixture must include fold_lines block-char cases')
+  for (const fc of fixture.fold_lines) {
+    const got = lineShape(fc.raw)
+    assert.equal(hasBlockChar(got), false, `lineShape(${fc.name}) leaked block element: ${got}`)
+    assert.equal(got, fc.want, `lineShape(${fc.name}: ${JSON.stringify(fc.raw)}) mismatch`)
+    assert.equal(lineShape(got), got, `lineShape(${fc.name}) must be idempotent`)
+  }
+  assert.ok(fixture.qr_screens.length >= 2, 'shared fixture must include qr_screens cases')
+  const qrSigs = fixture.qr_screens.map((qr) => {
+    const foldedShapes = qr.lines.map((l) => {
+      const out = lineShape(l)
+      assert.equal(hasBlockChar(out), false, `QR ${qr.name} leaked block element: ${out}`)
+      return out
+    })
+    const failShape = lineShape(qr.fail_line_raw)
+    assert.equal(hasBlockChar(failShape), false, `QR ${qr.name} fail_shape leaked block element: ${failShape}`)
+    return {
+      foldedShapes,
+      failShape,
+      sig: coarseFallbackSignature(qr.agent, qr.rule, failShape, foldedShapes),
+    }
+  })
+  assert.equal(qrSigs[0].failShape, qrSigs[1].failShape, 'distinct QR code rows must fold to identical fail_shape')
+  assert.equal(qrSigs[0].sig, qrSigs[1].sig, 'distinct QR code screens must produce identical coarse signatures')
 }
 
 // 6. Client 10-minute dedup uses the exact same coarse signature as server shape_hash.

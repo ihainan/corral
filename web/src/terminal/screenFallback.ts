@@ -25,27 +25,71 @@ const ASK_WINDOW_LINES = 60
 const CLIENT_DEDUP_MS = 10 * 60 * 1000
 const CLIENT_DEDUP_CAP = 64
 
+function isBoxDrawingCp(cp: number): boolean {
+  return cp >= 0x2500 && cp <= 0x257f
+}
+
+function isBlockElementCp(cp: number): boolean {
+  return cp >= 0x2580 && cp <= 0x259f
+}
+
+function isShapeSpaceCh(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\u00a0'
+}
+
 export function lineShape(raw: string): string {
   const clean = raw.replace(/\r/g, '').replace(ANSI_SGR_RE, '')
+  const rs = Array.from(clean)
   let out = ''
   let count = 0
-  for (const ch of clean) {
-    if (count >= MAX_SHAPE_CHARS) break
+  for (let i = 0; i < rs.length && count < MAX_SHAPE_CHARS; ) {
+    const ch = rs[i]
     const cp = ch.codePointAt(0)!
-    if (ch === ' ' || ch === '\t' || ch === '\u00a0') {
+    if (isBlockElementCp(cp)) {
+      let end = i + 1
+      for (;;) {
+        let k = end
+        while (k < rs.length) {
+          const kch = rs[k]
+          const kcp = kch.codePointAt(0)!
+          if (isShapeSpaceCh(kch) || kcp < 0x20 || kcp === 0x7f) {
+            k++
+            continue
+          }
+          break
+        }
+        if (k < rs.length && isBlockElementCp(rs[k].codePointAt(0)!)) {
+          end = k + 1
+          continue
+        }
+        break
+      }
+      out += '#'
+      count++
+      i = end
+    } else if (isShapeSpaceCh(ch)) {
       out += ' '
+      count++
+      i++
     } else if (LETTER_RE.test(ch)) {
       out += 'A'
+      count++
+      i++
     } else if (NUMBER_RE.test(ch)) {
       out += '9'
-    } else if ((cp >= 0x2500 && cp <= 0x259f) || SAFE_UI_GLYPHS.has(ch)) {
+      count++
+      i++
+    } else if (isBoxDrawingCp(cp) || SAFE_UI_GLYPHS.has(ch)) {
       out += ch
+      count++
+      i++
     } else if (cp < 0x20 || cp === 0x7f) {
-      continue
+      i++
     } else {
       out += '#'
+      count++
+      i++
     }
-    count++
   }
   return out.trimEnd()
 }
@@ -117,7 +161,7 @@ export function coarsenShapeLine(folded: string): string {
       }
       out += 'A'
       i = end
-    } else if (cp >= 0x2500 && cp <= 0x259f) {
+    } else if (isBoxDrawingCp(cp)) {
       out += ch
       i++
       while (i < rs.length && rs[i] === ch) i++

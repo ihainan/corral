@@ -2,7 +2,7 @@
 // for InPageAlerts (top-right alert card with +N unseen dropdown). Kept DOM-
 // and React-free so Node unit tests can execute it directly.
 
-export type InPageAlertRawKind = 'needs' | 'failed' | 'done' | 'handled' | 'session_ended' | 'test' | string
+export type InPageAlertRawKind = 'needs' | 'failed' | 'done' | 'diagnostic' | 'handled' | 'session_ended' | 'test' | string
 
 export interface InPageAlertPayload {
   title: string
@@ -28,7 +28,7 @@ export interface InPageAlertPayload {
   replace?: boolean
 }
 
-export type InPageDisplayKind = 'needs' | 'failed' | 'done'
+export type InPageDisplayKind = 'needs' | 'failed' | 'done' | 'diagnostic'
 export type InPageAlertDisposition = InPageDisplayKind | 'suppress' | 'passthrough'
 
 export interface InPageAlertItem {
@@ -215,6 +215,7 @@ export function classifyInPageAlert(raw: InPageAlertPayload): InPageAlertDisposi
   if (kind === 'needs') return 'needs'
   if (kind === 'failed') return 'failed'
   if (kind === 'done') return 'done'
+  if (kind === 'diagnostic') return 'diagnostic'
   if (kind === 'handled' || kind === 'session_ended') return 'suppress'
   if (kind === 'test') return 'passthrough'
 
@@ -338,9 +339,15 @@ export function extractAlertHost(body?: string, taskName?: string): string {
 // formatStatusLabel returns the localized status label for the card header row.
 export function formatStatusLabel(kind: InPageDisplayKind, lang: 'zh-CN' | 'en'): string {
   if (lang === 'zh-CN') {
-    return kind === 'failed' ? '出错停止' : kind === 'done' ? '已完成' : '需要你'
+    if (kind === 'failed') return '出错停止'
+    if (kind === 'done') return '已完成'
+    if (kind === 'diagnostic') return '诊断提醒'
+    return '需要你'
   }
-  return kind === 'failed' ? 'Stopped with an error' : kind === 'done' ? 'Done' : 'Needs you'
+  if (kind === 'failed') return 'Stopped with an error'
+  if (kind === 'done') return 'Done'
+  if (kind === 'diagnostic') return 'Diagnostic'
+  return 'Needs you'
 }
 
 // formatRelativeTime renders a concise relative timestamp for an alert card

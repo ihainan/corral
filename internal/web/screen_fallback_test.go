@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,7 +56,7 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 	var logBuf bytes.Buffer
 	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
-	clk := newSFTestClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
@@ -216,7 +217,7 @@ func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
 	var logBuf bytes.Buffer
 	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
-	clk := newSFTestClock(time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
@@ -388,7 +389,7 @@ func TestScreenFallbackCoarseGroupingRealFixtures(t *testing.T) {
 	}
 
 	h := newHarness(t)
-	clk := newSFTestClock(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 	admin := h.admin()
 
@@ -538,7 +539,7 @@ func TestScreenFallbackCoarseGroupingRealFixtures(t *testing.T) {
 
 func TestScreenFallbackPersistencePrivacyAndTenMinDedupCounts(t *testing.T) {
 	h := newHarness(t)
-	clk := newSFTestClock(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
@@ -600,7 +601,7 @@ func TestScreenFallbackPersistencePrivacyAndTenMinDedupCounts(t *testing.T) {
 
 func TestScreenFallbackConcurrentCountingAndShutdownFlush(t *testing.T) {
 	h := newHarness(t)
-	clk := newSFTestClock(time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
@@ -666,7 +667,7 @@ func TestScreenFallbackConcurrentCountingAndShutdownFlush(t *testing.T) {
 
 func TestScreenFallbackFirstSeenNotDroppedWhenBusyAndPruned(t *testing.T) {
 	h := newHarness(t)
-	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	h.srv.screenFallbacks.shutdown()
 
 	blockCh := make(chan struct{})
@@ -742,7 +743,7 @@ func TestScreenFallbackPendingQueueHardCapEviction(t *testing.T) {
 	h := newHarness(t)
 	var logBuf bytes.Buffer
 	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
-	base := time.Date(2026, 12, 15, 15, 30, 0, 0, time.UTC)
+	base := time.Now().UTC().Truncate(time.Second)
 
 	h.srv.screenFallbacks.shutdown()
 	blockCh := make(chan struct{})
@@ -815,7 +816,7 @@ func TestScreenFallbackPendingQueueHardCapEviction(t *testing.T) {
 func TestScreenFallbackGlobalThrottleLatestCountEscalationAndRetry(t *testing.T) {
 	h := newHarness(t)
 	var nowMu sync.Mutex
-	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	getNow := func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
@@ -890,6 +891,12 @@ func TestScreenFallbackGlobalThrottleLatestCountEscalationAndRetry(t *testing.T)
 	}
 	if notes1[0].URL != "/admin/audit?tab=fallbacks" {
 		t.Fatalf("alert URL = %q, want /admin/audit?tab=fallbacks", notes1[0].URL)
+	}
+	if notes1[0].Kind != "diagnostic" {
+		t.Fatalf("alert Kind = %q, want diagnostic (must not be failed/error-stop)", notes1[0].Kind)
+	}
+	if titleOnly := notify.ApplyTitleOnly(notes1[0]); strings.Contains(titleOnly.Title, "Stopped with an error") || strings.Contains(titleOnly.TitleZh, "出错停止") {
+		t.Fatalf("title-only fallback alert rendered as error stop: %+v", titleOnly)
 	}
 
 	// 2. Within 30-minute global minimum interval:
@@ -989,7 +996,7 @@ func TestScreenFallbackGlobalThrottleLatestCountEscalationAndRetry(t *testing.T)
 func TestScreenFallbackServerClosePreservesPendingAlertAcrossRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	var nowMu sync.Mutex
-	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	getNow := func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
@@ -1159,7 +1166,7 @@ func TestScreenFallbackServerClosePreservesPendingAlertAcrossRestart(t *testing.
 
 func TestScreenFallbackAdminEndpointsAuthDetailExportClearAudit(t *testing.T) {
 	h := newHarness(t)
-	clk := newSFTestClock(time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC))
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
@@ -1252,10 +1259,21 @@ func TestScreenFallbackAdminEndpointsAuthDetailExportClearAudit(t *testing.T) {
 	expResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hash1+"/export", nil)
 	mustStatus(t, expResp, http.StatusOK, "admin export")
 	expStr := string(expResp.Body)
-	for _, forbidden := range []string{"SecretRow", "42", "机密", "Submit", "last_user_id", "last_host_name"} {
+	for _, forbidden := range []string{"SecretRow", "机密", "Submit", "last_user_id", "last_host_name"} {
 		if strings.Contains(expStr, forbidden) {
 			t.Fatalf("export JSON leaked %q: %s", forbidden, expStr)
 		}
+	}
+	// (The digits are looked for in the shapes only: the times in the export hold any.)
+	var expBody struct {
+		FailShape string   `json:"fail_shape"`
+		Shapes    []string `json:"shapes"`
+	}
+	if err := json.Unmarshal(expResp.Body, &expBody); err != nil || len(expBody.Shapes) != 2 || expBody.FailShape == "" {
+		t.Fatalf("export body = %+v, %v", expBody, err)
+	}
+	if got := strings.Join(append(expBody.Shapes, expBody.FailShape), "\n"); strings.ContainsAny(got, "012345678") {
+		t.Fatalf("export shapes hold digits of the screen: %q", got)
 	}
 
 	// 5. Admin clear: deletes all records and writes admin.screen_fallbacks_clear audit log.
@@ -1323,7 +1341,7 @@ func TestScreenFallbackClearIsExclusiveWithInFlightBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.srv.screenFallbacks.shutdown()
-	rows, err := h.srv.store.ListScreenFallbacks(context.Background(), store.ScreenFallbackFilter{}, 0)
+	rows, err := h.srv.store.ListScreenFallbacks(context.Background(), store.ScreenFallbackFilter{}, 0, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1347,5 +1365,568 @@ func TestScreenFallbackFailedClearKeepsPendingCounts(t *testing.T) {
 	}
 	if got := len(tr.pending); got != 1 {
 		t.Fatalf("failed clear dropped pending counts: %d left, want 1", got)
+	}
+}
+
+func hasBlockElementRune(s string) bool {
+	for _, r := range s {
+		if r >= 0x2580 && r <= 0x259f {
+			return true
+		}
+	}
+	return false
+}
+
+// Item 1: Block elements (U+2580-U+259F, e.g. QR codes and bar charts) must never
+// survive folding in logs, DB, detail API, or JSON export, and distinct QR codes
+// must fold & hash identically while box-drawing lines (U+2500-U+257F) are preserved.
+func TestScreenFallbackBlockCharsFoldedAndQRCodesIdentical(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "screen_fallback_coarse_cases.json"))
+	if err != nil {
+		t.Fatalf("read shared fixture: %v", err)
+	}
+	var fixture struct {
+		FoldLines []struct {
+			Name string `json:"name"`
+			Raw  string `json:"raw"`
+			Want string `json:"want"`
+		} `json:"fold_lines"`
+		QRScreens []struct {
+			Name        string   `json:"name"`
+			Agent       string   `json:"agent"`
+			Rule        string   `json:"rule"`
+			FailLineRaw string   `json:"fail_line_raw"`
+			Lines       []string `json:"lines"`
+		} `json:"qr_screens"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(fixture.FoldLines) == 0 || len(fixture.QRScreens) < 2 {
+		t.Fatalf("fixture missing fold_lines or qr_screens")
+	}
+
+	for _, tc := range fixture.FoldLines {
+		got := foldShapeLine(tc.Raw)
+		if hasBlockElementRune(got) {
+			t.Fatalf("foldShapeLine(%s) leaked block element: %q", tc.Name, got)
+		}
+		if got != tc.Want {
+			t.Fatalf("foldShapeLine(%s: %q) = %q, want %q", tc.Name, tc.Raw, got, tc.Want)
+		}
+		// Idempotent re-folding.
+		if again := foldShapeLine(got); again != got {
+			t.Fatalf("foldShapeLine(%s) not idempotent: %q -> %q", tc.Name, got, again)
+		}
+	}
+
+	// Both distinct QR codes must produce zero block runes, identical folded QR rows,
+	// and identical coarse signatures / shape hashes even when sent RAW to the server.
+	h := newHarness(t)
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	h.srv.log = slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, noTimeLogOpts))
+	admin := h.admin()
+
+	var hashes []string
+	var sigs []string
+	for _, qr := range fixture.QRScreens {
+		// Send raw un-folded lines directly to server (untrusted client test!).
+		resp := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+			"agent":      qr.Agent,
+			"lines":      len(qr.Lines),
+			"rule":       qr.Rule,
+			"fail_line":  6,
+			"fail_index": 6,
+			"fail_shape": qr.FailLineRaw,
+			"shapes":     qr.Lines,
+		})
+		mustStatus(t, resp, http.StatusOK, "raw QR POST "+qr.Name)
+		hash, _ := resp.json()["shape_hash"].(string)
+		hashes = append(hashes, hash)
+
+		foldedShapes := make([]string, len(qr.Lines))
+		for i, l := range qr.Lines {
+			foldedShapes[i] = foldShapeLine(l)
+			if hasBlockElementRune(foldedShapes[i]) {
+				t.Fatalf("QR %s line %d leaked block char: %q", qr.Name, i, foldedShapes[i])
+			}
+		}
+		sigs = append(sigs, coarseFallbackSignature(qr.Agent, qr.Rule, foldShapeLine(qr.FailLineRaw), foldedShapes))
+	}
+	if hashes[0] != hashes[1] || sigs[0] != sigs[1] {
+		t.Fatalf("distinct QR codes must produce identical shape_hash and coarse signature:\nhash0=%s hash1=%s\nsig0:\n%s\nsig1:\n%s",
+			hashes[0], hashes[1], sigs[0], sigs[1])
+	}
+
+	h.srv.screenFallbacks.flushPendingForTest()
+
+	// Logs, DB, Detail API, and Export JSON must all have ZERO block elements.
+	logMu.Lock()
+	logStr := logBuf.String()
+	logMu.Unlock()
+	if hasBlockElementRune(logStr) {
+		t.Fatalf("server log leaked block element from raw QR: %s", logStr)
+	}
+	row, _, err := h.store.GetScreenFallback(context.Background(), hashes[0], screenFallbackMaxAge, 14, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GetScreenFallback: %v", err)
+	}
+	if hasBlockElementRune(row.FailShape) || hasBlockElementRune(row.ShapesJSON) {
+		t.Fatalf("SQLite row leaked block element: fail=%q shapes=%q", row.FailShape, row.ShapesJSON)
+	}
+	detResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hashes[0], nil)
+	mustStatus(t, detResp, http.StatusOK, "QR detail")
+	if hasBlockElementRune(string(detResp.Body)) {
+		t.Fatalf("detail JSON leaked block element: %s", string(detResp.Body))
+	}
+	expResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hashes[0]+"/export", nil)
+	mustStatus(t, expResp, http.StatusOK, "QR export")
+	if hasBlockElementRune(string(expResp.Body)) {
+		t.Fatalf("export JSON leaked block element: %s", string(expResp.Body))
+	}
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
+// Item 2: Querying active admins failure must requeue alerts and NOT advance
+// notified_milestone; when reply_refusal_notify is OFF, milestone still advances.
+func TestScreenFallbackAdminQueryFailureDoesNotAdvanceMilestone(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	adminUser, err := st.CreateUser(context.Background(), "admin", "Admin", "hash", store.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "corral.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
+	var alertMu sync.Mutex
+	var alerts []notify.Note
+	hook := func(_ int64, n notify.Note) {
+		alertMu.Lock()
+		alerts = append(alerts, n)
+		alertMu.Unlock()
+	}
+
+	srv := &Server{
+		store: st,
+		screenFallbacks: screenFallbackTracker{
+			nowFn:             clk.now,
+			notifyCoalesce:    5 * time.Second,
+			notifyMinInterval: 30 * time.Minute,
+			notifyHook:        hook,
+		},
+	}
+	srv.startScreenFallbackWorker()
+	defer srv.screenFallbacks.shutdown()
+
+	srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "admqry0000000001",
+		agent:     "claude",
+		rule:      "ask_bad_tail",
+		failIndex: 0,
+		failShape: "AAA",
+		shapes:    []string{"AAA"},
+		lines:     1,
+		userID:    adminUser.ID,
+		at:        clk.now(),
+	})
+	srv.screenFallbacks.flushPendingForTest()
+
+	// Temporarily break ListActiveAdminIDs by renaming users table.
+	if _, err := rawDB.Exec(`PRAGMA foreign_keys = OFF; ALTER TABLE users RENAME TO users_bak;`); err != nil {
+		t.Fatalf("rename users: %v", err)
+	}
+
+	clk.add(6 * time.Second)
+	srv.screenFallbacks.stepForTest()
+
+	// Restore users table before inspecting DB or retrying.
+	if _, err := rawDB.Exec(`ALTER TABLE users_bak RENAME TO users; PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatalf("restore users: %v", err)
+	}
+
+	row, _, err := st.GetScreenFallback(context.Background(), "admqry0000000001", screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback: %v", err)
+	}
+	if row.NotifiedMilestone != 0 {
+		t.Fatalf("notified_milestone = %d after ListActiveAdminIDs failure, want 0 (must not advance on failure)", row.NotifiedMilestone)
+	}
+
+	// Retry after DB recovers -> alert delivers and milestone advances to 1.
+	srv.screenFallbacks.stepForTest()
+	alertMu.Lock()
+	gotCount := len(alerts)
+	alertMu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected 1 alert on retry after admin query recovered, got %d", gotCount)
+	}
+	row2, _, err := st.GetScreenFallback(context.Background(), "admqry0000000001", screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row2.NotifiedMilestone != 1 {
+		t.Fatalf("notified_milestone = %d after successful retry, want 1", row2.NotifiedMilestone)
+	}
+
+	// When reply_refusal_notify is OFF, milestone still advances (row remains visible in console) and 0 alerts are sent.
+	h := newHarness(t)
+	admin := h.admin()
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{"reply_refusal_notify": false},
+	}), http.StatusOK, "disable reply_refusal_notify")
+	clk2 := newSFTestClock(time.Now().UTC().Truncate(time.Second))
+	var disabledAlerts atomic.Int32
+	h.srv.screenFallbacks.shutdown()
+	h.srv.screenFallbacks = screenFallbackTracker{
+		nowFn:             clk2.now,
+		notifyCoalesce:    5 * time.Second,
+		notifyMinInterval: 30 * time.Minute,
+		notifyHook:        func(_ int64, _ notify.Note) { disabledAlerts.Add(1) },
+	}
+	h.srv.startScreenFallbackWorker()
+	h.srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "off0000000000001", agent: "claude", rule: "ask_bad_tail", failIndex: 0, failShape: "AAA", shapes: []string{"AAA"}, lines: 1, userID: 1, at: clk2.now(),
+	})
+	h.srv.screenFallbacks.flushPendingForTest()
+	clk2.add(6 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+	if disabledAlerts.Load() != 0 {
+		t.Fatalf("expected 0 alerts when reply_refusal_notify is false, got %d", disabledAlerts.Load())
+	}
+	rowOff, _, err := h.store.GetScreenFallback(context.Background(), "off0000000000001", screenFallbackMaxAge, 14, clk2.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback when notify disabled: %v", err)
+	}
+	if rowOff.NotifiedMilestone != 1 {
+		t.Fatalf("notified_milestone = %d when reply_refusal_notify is false, want 1", rowOff.NotifiedMilestone)
+	}
+}
+
+// Item 3: If startup pending-alert load fails, hourly prune retries it until it succeeds once.
+func TestScreenFallbackStartupLoadFailureRetriesOnPrune(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	adminUser, err := st.CreateUser(context.Background(), "admin", "Admin", "hash", store.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := st.RecordScreenFallbacks(context.Background(), []store.ScreenFallbackUpsert{{
+		ShapeHash:     "stload0000000001",
+		Agent:         "claude",
+		Rule:          "ask_bad_tail",
+		FailLine:      0,
+		FailIndex:     0,
+		FailShape:     "AAA",
+		ShapesJSON:    `["AAA"]`,
+		Lines:         1,
+		FirstSeenAtMs: now.UnixMilli(),
+		LastSeenAtMs:  now.UnixMilli(),
+		DeltaCount:    1,
+		DailyDeltas:   map[string]int64{now.Format("2006-01-02"): 1},
+		Users:         map[int64]int64{adminUser.ID: now.UnixMilli()},
+		LastUserID:    adminUser.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "corral.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	// Make startup loadPendingAlertsAtStartup fail by temporarily renaming screen_fallbacks.
+	if _, err := rawDB.Exec(`PRAGMA foreign_keys = OFF; ALTER TABLE screen_fallbacks RENAME TO screen_fallbacks_bak;`); err != nil {
+		t.Fatalf("rename screen_fallbacks: %v", err)
+	}
+
+	clk := newSFTestClock(now)
+	var alertMu sync.Mutex
+	var alerts []notify.Note
+	hook := func(_ int64, n notify.Note) {
+		alertMu.Lock()
+		alerts = append(alerts, n)
+		alertMu.Unlock()
+	}
+
+	srv := &Server{
+		store: st,
+		screenFallbacks: screenFallbackTracker{
+			nowFn:             clk.now,
+			pruneInterval:     25 * time.Millisecond,
+			notifyCoalesce:    5 * time.Second,
+			notifyMinInterval: 30 * time.Minute,
+			notifyHook:        hook,
+		},
+	}
+	srv.startScreenFallbackWorker()
+	defer srv.screenFallbacks.shutdown()
+
+	// Ensure startup pass already ran while table was unavailable.
+	srv.screenFallbacks.flushPendingForTest()
+
+	// Restore table -> next prune tick must retry startup load and queue the pending alert!
+	if _, err := rawDB.Exec(`ALTER TABLE screen_fallbacks_bak RENAME TO screen_fallbacks; PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatalf("restore screen_fallbacks: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	loaded := false
+	for time.Now().Before(deadline) {
+		srv.screenFallbacks.mu.Lock()
+		_, loaded = srv.screenFallbacks.pendingAlerts["stload0000000001"]
+		srv.screenFallbacks.mu.Unlock()
+		if loaded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !loaded {
+		t.Fatalf("startup pending alert was never retried on prune tick after initial startup failure")
+	}
+
+	clk.add(6 * time.Second)
+	srv.screenFallbacks.stepForTest()
+	alertMu.Lock()
+	got := len(alerts)
+	alertMu.Unlock()
+	if got != 1 {
+		t.Fatalf("expected 1 recovered alert after prune retry, got %d", got)
+	}
+}
+
+// Item 4: If milestone UPDATE affects 0 rows (e.g. cleared/deleted), send NO alert
+// and do NOT consume the 30-minute cooldown.
+func TestScreenFallbackZeroRowMilestoneSkipsAlertAndCooldown(t *testing.T) {
+	h := newHarness(t)
+	_ = h.admin()
+	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
+
+	var alertMu sync.Mutex
+	var alerts []notify.Note
+	hook := func(_ int64, n notify.Note) {
+		alertMu.Lock()
+		alerts = append(alerts, n)
+		alertMu.Unlock()
+	}
+
+	var deleteBeforeUpdate atomic.Bool
+	h.srv.screenFallbacks.shutdown()
+	h.srv.screenFallbacks = screenFallbackTracker{
+		nowFn:             clk.now,
+		notifyCoalesce:    5 * time.Second,
+		notifyMinInterval: 30 * time.Minute,
+		notifyHook:        hook,
+		beforeMilestoneUpdate: func() error {
+			if deleteBeforeUpdate.Swap(false) {
+				_, _ = h.store.ClearScreenFallbacks(context.Background())
+			}
+			return nil
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+
+	// Enqueue Shape A, flush to DB, then delete it right before milestone update.
+	h.srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "zero000000000001", agent: "claude", rule: "ask_bad_tail", failIndex: 0, failShape: "AAA", shapes: []string{"AAA"}, lines: 1, userID: 1, at: clk.now(),
+	})
+	h.srv.screenFallbacks.flushPendingForTest()
+	deleteBeforeUpdate.Store(true)
+	clk.add(6 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+
+	alertMu.Lock()
+	gotAfterZero := len(alerts)
+	alertMu.Unlock()
+	if gotAfterZero != 0 {
+		t.Fatalf("0-row milestone update must not send alert, got %d", gotAfterZero)
+	}
+
+	// Shape B arrives 1 minute later (well within 30m!) -> MUST fire after 5s because
+	// the skipped 0-row alert did NOT consume the 30-minute cooldown!
+	clk.add(1 * time.Minute)
+	h.srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "zero000000000002", agent: "codex", rule: "codex_plan_bad_tail", failIndex: 0, failShape: "BBB", shapes: []string{"BBB"}, lines: 1, userID: 1, at: clk.now(),
+	})
+	h.srv.screenFallbacks.flushPendingForTest()
+	clk.add(6 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+
+	alertMu.Lock()
+	gotB := len(alerts)
+	alertMu.Unlock()
+	if gotB != 1 {
+		t.Fatalf("Shape B should fire immediately (no cooldown consumed by 0-row update), got %d alerts", gotB)
+	}
+}
+
+// Item 6: In-memory merge and failed-batch requeue must overwrite user, host, version,
+// and sample atomically from the latest report (missing fields overwrite to empty/0).
+func TestScreenFallbackMemoryMergeAndRequeueOverwriteMissingMetadata(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.UnixMilli()
+	t2 := now.Add(time.Minute).UnixMilli()
+
+	// 1. mergeEventIntoPending: newer event with empty host/version/user=2 overwrites earlier non-empty fields.
+	p := &pendingScreenFallback{
+		shapeHash:     "coh0000000000001",
+		agent:         "claude",
+		agentVersion:  "2.1.341",
+		rule:          "review_bad_tail",
+		failLine:      5,
+		failIndex:     0,
+		failShape:     "AAA",
+		shapes:        []string{"AAA"},
+		lines:         6,
+		firstSeenAtMs: t1,
+		lastSeenAtMs:  t1,
+		deltaCount:    1,
+		dailyDeltas:   map[string]int64{now.Format("2006-01-02"): 1},
+		users:         map[int64]int64{10: t1},
+		lastUserID:    10,
+		lastHostID:    20,
+		lastHostName:  "prod-1",
+	}
+	mergeEventIntoPending(p, screenFallbackEvent{
+		shapeHash:    "coh0000000000001",
+		agent:        "claude",
+		agentVersion: "",
+		rule:         "review_bad_tail",
+		failLine:     2,
+		failIndex:    0,
+		failShape:    "BBB",
+		shapes:       []string{"BBB"},
+		lines:        3,
+		userID:       11,
+		hostID:       0,
+		hostName:     "",
+	}, t2, now.Format("2006-01-02"))
+	if p.lastUserID != 11 || p.lastHostID != 0 || p.lastHostName != "" || p.agentVersion != "" || p.failShape != "BBB" {
+		t.Fatalf("mergeEventIntoPending retained stale metadata: %+v", p)
+	}
+
+	// 2. mergePendingBatchBackLocked: failed batch that is newer (t2) with empty host/version
+	//    overwrites older existing pending entry (t1) with non-empty host/version.
+	srv := &Server{}
+	srv.screenFallbacks.init()
+	srv.screenFallbacks.pending["coh0000000000002"] = &pendingScreenFallback{
+		shapeHash:     "coh0000000000002",
+		agent:         "claude",
+		agentVersion:  "2.1.341",
+		rule:          "ask_bad_tail",
+		failLine:      4,
+		failIndex:     0,
+		failShape:     "OLD",
+		shapes:        []string{"OLD"},
+		lines:         5,
+		firstSeenAtMs: t1,
+		lastSeenAtMs:  t1,
+		deltaCount:    1,
+		dailyDeltas:   map[string]int64{now.Format("2006-01-02"): 1},
+		users:         map[int64]int64{10: t1},
+		lastUserID:    10,
+		lastHostID:    20,
+		lastHostName:  "prod-1",
+	}
+	failedNewer := &pendingScreenFallback{
+		shapeHash:     "coh0000000000002",
+		agent:         "claude",
+		agentVersion:  "",
+		rule:          "ask_bad_tail",
+		failLine:      1,
+		failIndex:     0,
+		failShape:     "NEW",
+		shapes:        []string{"NEW"},
+		lines:         2,
+		firstSeenAtMs: t2,
+		lastSeenAtMs:  t2,
+		deltaCount:    2,
+		dailyDeltas:   map[string]int64{now.Format("2006-01-02"): 2},
+		users:         map[int64]int64{12: t2},
+		lastUserID:    12,
+		lastHostID:    0,
+		lastHostName:  "",
+	}
+	srv.mergePendingBatchBackLocked([]*pendingScreenFallback{failedNewer})
+	got := srv.screenFallbacks.pending["coh0000000000002"]
+	if got.lastUserID != 12 || got.lastHostID != 0 || got.lastHostName != "" || got.agentVersion != "" || got.failShape != "NEW" {
+		t.Fatalf("mergePendingBatchBackLocked retained stale metadata: %+v", got)
+	}
+}
+
+// Item 7: Shutdown must emit a WARN log with remaining shape & hit counts when
+// unflushed data remains on worker exit, and single write timeout <= shutdownWait.
+func TestScreenFallbackShutdownLogsUnflushedWarnAndCapsWriteTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.srv.screenFallbacks.shutdown()
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	h.srv.log = slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, noTimeLogOpts))
+
+	// Close the underlying store so every flush attempt fails during shutdown drain.
+	stBroken, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stBroken.Close()
+	h.srv.store = stBroken
+
+	h.srv.screenFallbacks = screenFallbackTracker{
+		shutdownWait: 80 * time.Millisecond,
+	}
+	h.srv.startScreenFallbackWorker()
+
+	now := time.Now().UTC()
+	for i := 0; i < 3; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "unflushed0000001", agent: "claude", rule: "ask_bad_tail", failIndex: -1, at: now})
+	}
+	for i := 0; i < 2; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "unflushed0000002", agent: "codex", rule: "codex_plan_bad_tail", failIndex: -1, at: now})
+	}
+
+	done := h.srv.screenFallbacks.done
+	h.srv.screenFallbacks.shutdown()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("worker did not exit after shutdown")
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "level=WARN") ||
+		!strings.Contains(logs, "screen_fallback_shutdown_unflushed") ||
+		!strings.Contains(logs, "shapes=2") ||
+		!strings.Contains(logs, "hits=5") {
+		t.Fatalf("expected WARN screen_fallback_shutdown_unflushed with shapes=2 hits=5, got:\n%s", logs)
 	}
 }

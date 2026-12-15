@@ -164,7 +164,7 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 		} else {
 			_, err = tx.ExecContext(ctx,
 				`UPDATE screen_fallbacks SET
-					agent_version = CASE WHEN ? >= last_seen_at AND ? != '' THEN ? ELSE agent_version END,
+					agent_version = CASE WHEN ? >= last_seen_at THEN ? ELSE agent_version END,
 					fail_line = CASE WHEN ? >= last_seen_at THEN ? ELSE fail_line END,
 					fail_index = CASE WHEN ? >= last_seen_at THEN ? ELSE fail_index END,
 					fail_shape = CASE WHEN ? >= last_seen_at THEN ? ELSE fail_shape END,
@@ -173,11 +173,11 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 					first_seen_at = MIN(first_seen_at, ?),
 					last_seen_at = MAX(last_seen_at, ?),
 					hit_count = hit_count + ?,
-					last_user_id = CASE WHEN ? >= last_seen_at AND ? > 0 THEN ? ELSE last_user_id END,
-					last_host_id = CASE WHEN ? >= last_seen_at AND ? > 0 THEN ? ELSE last_host_id END,
-					last_host_name = CASE WHEN ? >= last_seen_at AND ? != '' THEN ? ELSE last_host_name END
+					last_user_id = CASE WHEN ? >= last_seen_at THEN ? ELSE last_user_id END,
+					last_host_id = CASE WHEN ? >= last_seen_at THEN ? ELSE last_host_id END,
+					last_host_name = CASE WHEN ? >= last_seen_at THEN ? ELSE last_host_name END
 				 WHERE shape_hash = ?`,
-				lastMs, item.AgentVersion, item.AgentVersion,
+				lastMs, item.AgentVersion,
 				lastMs, item.FailLine,
 				lastMs, item.FailIndex,
 				lastMs, item.FailShape,
@@ -186,9 +186,9 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 				firstMs,
 				lastMs,
 				item.DeltaCount,
-				lastMs, item.LastUserID, item.LastUserID,
-				lastMs, item.LastHostID, item.LastHostID,
-				lastMs, item.LastHostName, item.LastHostName,
+				lastMs, item.LastUserID,
+				lastMs, item.LastHostID,
+				lastMs, item.LastHostName,
 				item.ShapeHash,
 			)
 			if err != nil {
@@ -242,30 +242,40 @@ func (s *Store) RecordScreenFallbacks(ctx context.Context, items []ScreenFallbac
 	return results, nil
 }
 
-// UpdateScreenFallbackNotifiedMilestones advances notified_milestone monotonically for each shape_hash.
-func (s *Store) UpdateScreenFallbackNotifiedMilestones(ctx context.Context, milestones map[string]int64) error {
+// UpdateScreenFallbackNotifiedMilestones advances notified_milestone monotonically
+// for each shape_hash and returns the set of shape hashes whose rows were actually
+// updated (RowsAffected > 0).
+func (s *Store) UpdateScreenFallbackNotifiedMilestones(ctx context.Context, milestones map[string]int64) (map[string]bool, error) {
+	updated := make(map[string]bool, len(milestones))
 	if len(milestones) == 0 {
-		return nil
+		return updated, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for hash, m := range milestones {
 		if hash == "" || m <= 0 {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`UPDATE screen_fallbacks
-			 SET notified_milestone = MAX(notified_milestone, ?)
-			 WHERE shape_hash = ?`,
-			m, hash,
-		); err != nil {
-			return err
+			 SET notified_milestone = ?
+			 WHERE shape_hash = ? AND notified_milestone < ?`,
+			m, hash, m,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			updated[hash] = true
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // ListPendingScreenFallbackAlerts returns retained shapes whose cumulative hit_count
@@ -337,11 +347,17 @@ func (s *Store) GetScreenFallbackCounts(ctx context.Context, hashes []string) (m
 }
 
 // ListScreenFallbacks returns retained fallback shapes ordered by most recently seen first.
-func (s *Store) ListScreenFallbacks(ctx context.Context, filter ScreenFallbackFilter, maxAge time.Duration) ([]ScreenFallbackRow, error) {
+func (s *Store) ListScreenFallbacks(ctx context.Context, filter ScreenFallbackFilter, maxAge time.Duration, now time.Time) ([]ScreenFallbackRow, error) {
+	if now.IsZero() {
+		now = s.now()
+	}
 	var where []string
 	var args []any
+	userCountExpr := `(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash)`
 	if maxAge > 0 {
-		cutoff := s.now().Add(-maxAge).UnixMilli()
+		cutoff := now.Add(-maxAge).UnixMilli()
+		userCountExpr = `(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash AND u.last_seen_at >= ?)`
+		args = append(args, cutoff)
 		where = append(where, `f.last_seen_at >= ?`)
 		args = append(args, cutoff)
 	}
@@ -357,7 +373,7 @@ func (s *Store) ListScreenFallbacks(ctx context.Context, filter ScreenFallbackFi
 	query := `SELECT
 		f.shape_hash, f.agent, f.agent_version, f.rule, f.fail_line, f.fail_index, f.fail_shape, f.shapes_json, f.lines,
 		f.first_seen_at, f.last_seen_at, f.hit_count,
-		(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash) AS user_count,
+		` + userCountExpr + ` AS user_count,
 		f.last_user_id, f.last_host_id, f.last_host_name, f.notified_milestone
 		FROM screen_fallbacks f`
 	if len(where) > 0 {
@@ -395,15 +411,22 @@ func (s *Store) GetScreenFallback(ctx context.Context, shapeHash string, maxAge 
 	if now.IsZero() {
 		now = s.now()
 	}
+	userCountExpr := `(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash)`
+	var args []any
+	var cutoff int64
+	if maxAge > 0 {
+		cutoff = now.Add(-maxAge).UnixMilli()
+		userCountExpr = `(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash AND u.last_seen_at >= ?)`
+		args = append(args, cutoff)
+	}
 	query := `SELECT
 		f.shape_hash, f.agent, f.agent_version, f.rule, f.fail_line, f.fail_index, f.fail_shape, f.shapes_json, f.lines,
 		f.first_seen_at, f.last_seen_at, f.hit_count,
-		(SELECT COUNT(*) FROM screen_fallback_users u WHERE u.shape_hash = f.shape_hash) AS user_count,
+		` + userCountExpr + ` AS user_count,
 		f.last_user_id, f.last_host_id, f.last_host_name, f.notified_milestone
 		FROM screen_fallbacks f WHERE f.shape_hash = ?`
-	args := []any{shapeHash}
+	args = append(args, shapeHash)
 	if maxAge > 0 {
-		cutoff := now.Add(-maxAge).UnixMilli()
 		query += ` AND f.last_seen_at >= ?`
 		args = append(args, cutoff)
 	}
@@ -479,6 +502,9 @@ func (s *Store) PruneScreenFallbacks(ctx context.Context, now time.Time, maxAge 
 		}
 		dayCutoff := now.UTC().Add(-maxAge).Format("2006-01-02")
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM screen_fallback_daily WHERE day < ?`, dayCutoff); err != nil {
+			return removed, err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM screen_fallback_users WHERE last_seen_at < ?`, cutoff); err != nil {
 			return removed, err
 		}
 	}

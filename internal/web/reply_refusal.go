@@ -907,6 +907,22 @@ func (s *Server) lookupHostAgentVersion(ctx context.Context, userID, hostID int6
 	return ""
 }
 
+// deliverDiagnosticNoteToAdmins sends a prepared diagnostic alert to a pre-fetched
+// slice of active admin IDs (callers MUST NOT hold locks during delivery).
+func (s *Server) deliverDiagnosticNoteToAdmins(ctx context.Context, adminIDs []int64, note notify.Note, hook func(userID int64, note notify.Note)) {
+	if s == nil || s.closed.Load() || len(adminIDs) == 0 {
+		return
+	}
+	for _, adminID := range adminIDs {
+		if hook != nil {
+			hook(adminID, note)
+		}
+		if s.notifier != nil {
+			s.notifier.Send(ctx, adminID, note)
+		}
+	}
+}
+
 // sendAdminDiagnosticNote delivers an administrator diagnostic alert via the
 // shared notifier channel (gated on the reply_refusal_notify system setting).
 func (s *Server) sendAdminDiagnosticNote(ctx context.Context, note notify.Note, hook func(userID int64, note notify.Note)) {
@@ -930,17 +946,7 @@ func (s *Server) sendAdminDiagnosticNote(ctx context.Context, note notify.Note, 
 		}
 		adminIDs = ids
 	}
-	if len(adminIDs) == 0 {
-		return
-	}
-	for _, adminID := range adminIDs {
-		if hook != nil {
-			hook(adminID, note)
-		}
-		if s.notifier != nil {
-			s.notifier.Send(ctx, adminID, note)
-		}
-	}
+	s.deliverDiagnosticNoteToAdmins(ctx, adminIDs, note, hook)
 }
 
 func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRefusalRecord, count int) {
@@ -969,7 +975,7 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 		Agent:    rec.Agent,
 		URL:      "/admin/audit?tab=refusals",
 		Tag:      fmt.Sprintf("reply-refusal:%s:%s", hostKey, rec.Reason),
-		Kind:     "failed",
+		Kind:     "diagnostic",
 		At:       rec.At.UnixMilli(),
 		Distinct: true,
 	}

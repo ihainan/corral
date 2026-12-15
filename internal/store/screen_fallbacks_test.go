@@ -16,9 +16,12 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	}
 	defer s.Close()
 
-	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Truncate(24 * time.Hour).Add(10 * time.Hour)
 	now := base
 	s.now = func() time.Time { return now }
+	day0 := base.Format("2006-01-02")
+	dayMinus1 := base.Add(-24 * time.Hour).Format("2006-01-02")
+	dayMinus2 := base.Add(-48 * time.Hour).Format("2006-01-02")
 
 	const maxAge = 90 * 24 * time.Hour
 
@@ -37,7 +40,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			FirstSeenAtMs: base.Add(-24 * time.Hour).UnixMilli(),
 			LastSeenAtMs:  base.Add(-24 * time.Hour).UnixMilli(),
 			DeltaCount:    3,
-			DailyDeltas:   map[string]int64{"2026-12-14": 3},
+			DailyDeltas:   map[string]int64{dayMinus1: 3},
 			Users:         map[int64]int64{1: base.Add(-24 * time.Hour).UnixMilli()},
 			LastUserID:    1,
 			LastHostID:    10,
@@ -58,8 +61,14 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	}
 
 	// Update notified milestone to 1 -> no longer pending.
-	if err := s.UpdateScreenFallbackNotifiedMilestones(ctx, map[string]int64{"aaaa000000000001": 1}); err != nil {
-		t.Fatalf("UpdateScreenFallbackNotifiedMilestones: %v", err)
+	updated, err := s.UpdateScreenFallbackNotifiedMilestones(ctx, map[string]int64{"aaaa000000000001": 1})
+	if err != nil || !updated["aaaa000000000001"] {
+		t.Fatalf("UpdateScreenFallbackNotifiedMilestones = (%+v, %v)", updated, err)
+	}
+	// Re-updating to the same milestone affects 0 rows.
+	updatedAgain, err := s.UpdateScreenFallbackNotifiedMilestones(ctx, map[string]int64{"aaaa000000000001": 1})
+	if err != nil || len(updatedAgain) != 0 {
+		t.Fatalf("idempotent milestone update = (%+v, %v), want empty map", updatedAgain, err)
 	}
 	pend, err = s.ListPendingScreenFallbackAlerts(ctx, now, maxAge)
 	if err != nil || len(pend) != 0 {
@@ -82,7 +91,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			FirstSeenAtMs: base.UnixMilli(),
 			LastSeenAtMs:  base.UnixMilli(),
 			DeltaCount:    7,
-			DailyDeltas:   map[string]int64{"2026-12-15": 7},
+			DailyDeltas:   map[string]int64{day0: 7},
 			Users:         map[int64]int64{2: base.UnixMilli()},
 			LastUserID:    2,
 			LastHostID:    11,
@@ -112,7 +121,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 			FirstSeenAtMs: olderTs.UnixMilli(),
 			LastSeenAtMs:  olderTs.UnixMilli(),
 			DeltaCount:    1,
-			DailyDeltas:   map[string]int64{"2026-12-13": 1},
+			DailyDeltas:   map[string]int64{dayMinus2: 1},
 			Users:         map[int64]int64{1: olderTs.UnixMilli()},
 			LastUserID:    1,
 			LastHostID:    9,
@@ -140,7 +149,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	if len(daily) != 14 {
 		t.Fatalf("len(daily) = %d, want 14", len(daily))
 	}
-	if daily[11].Day != "2026-12-13" || daily[11].Count != 1 || daily[12].Day != "2026-12-14" || daily[12].Count != 3 || daily[13].Day != "2026-12-15" || daily[13].Count != 7 {
+	if daily[11].Day != dayMinus2 || daily[11].Count != 1 || daily[12].Day != dayMinus1 || daily[12].Count != 3 || daily[13].Day != day0 || daily[13].Count != 7 {
 		t.Fatalf("unexpected tail daily = %+v", daily[11:])
 	}
 
@@ -201,7 +210,7 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	if removed != 4 { // 1 expired + 3 oldest beyond cap 3 (total 6 retained -> keep 3)
 		t.Fatalf("removed = %d, want 4", removed)
 	}
-	list, err := s.ListScreenFallbacks(ctx, ScreenFallbackFilter{Limit: 100}, maxAge)
+	list, err := s.ListScreenFallbacks(ctx, ScreenFallbackFilter{Limit: 100}, maxAge, now)
 	if err != nil {
 		t.Fatalf("ListScreenFallbacks: %v", err)
 	}
@@ -223,8 +232,178 @@ func TestScreenFallbacksUpsertDailyUsersPruneAndClear(t *testing.T) {
 	if deleted != 3 {
 		t.Fatalf("deleted = %d, want 3", deleted)
 	}
-	after, err := s.ListScreenFallbacks(ctx, ScreenFallbackFilter{Limit: 100}, maxAge)
+	after, err := s.ListScreenFallbacks(ctx, ScreenFallbackFilter{Limit: 100}, maxAge, now)
 	if err != nil || len(after) != 0 {
 		t.Fatalf("after clear = (%d, %v), want empty", len(after), err)
+	}
+}
+
+func TestScreenFallbackUsersPruneByOwnLastSeenIndexAndUserDelete(t *testing.T) {
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	maxAge := 90 * 24 * time.Hour
+
+	admin, err := s.CreateUser(ctx, "admin1", "Admin 1", "hash1", RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uOld, err := s.CreateUser(ctx, "bob_old", "Bob Old", "hash2", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uFresh, err := s.CreateUser(ctx, "carol_fresh", "Carol Fresh", "hash3", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 0057 migration creates an index on screen_fallback_users(last_seen_at).
+	var idxCount int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'screen_fallback_users' AND sql LIKE '%last_seen_at%'`,
+	).Scan(&idxCount); err != nil {
+		t.Fatalf("check sqlite_master index: %v", err)
+	}
+	if idxCount == 0 {
+		t.Fatalf("expected index on screen_fallback_users(last_seen_at) in migration 0057")
+	}
+
+	oldMs := now.Add(-100 * 24 * time.Hour).UnixMilli()
+	freshMs := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
+		{
+			ShapeHash:     "userprune0000001",
+			Agent:         "claude",
+			Rule:          "ask_bad_tail",
+			FailLine:      1,
+			FailIndex:     0,
+			FailShape:     "AAA",
+			ShapesJSON:    `["AAA"]`,
+			Lines:         2,
+			FirstSeenAtMs: oldMs,
+			LastSeenAtMs:  freshMs,
+			DeltaCount:    2,
+			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 2},
+			Users:         map[int64]int64{uOld.ID: oldMs, uFresh.ID: freshMs},
+			LastUserID:    uFresh.ID,
+		},
+	}); err != nil {
+		t.Fatalf("RecordScreenFallbacks: %v", err)
+	}
+
+	// Shape itself is fresh (1h ago), but uOld's association is 100 days old -> must be pruned!
+	if _, err := s.PruneScreenFallbacks(ctx, now, maxAge, 1000); err != nil {
+		t.Fatalf("PruneScreenFallbacks: %v", err)
+	}
+	row, _, err := s.GetScreenFallback(ctx, "userprune0000001", maxAge, 14, now)
+	if err != nil {
+		t.Fatalf("GetScreenFallback: %v", err)
+	}
+	if row.UserCount != 1 {
+		t.Fatalf("after 90d user prune, UserCount = %d, want 1 (expired user row must be removed)", row.UserCount)
+	}
+	var oldUserRows int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM screen_fallback_users WHERE shape_hash = ? AND user_id = ?`,
+		"userprune0000001", uOld.ID,
+	).Scan(&oldUserRows); err != nil {
+		t.Fatal(err)
+	}
+	if oldUserRows != 0 {
+		t.Fatalf("expired screen_fallback_users row survived PruneScreenFallbacks")
+	}
+
+	// Deleting uFresh via DeleteUserGuarded must also remove their screen_fallback_users row.
+	if err := s.SetDisabled(ctx, uFresh.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteUserGuarded(ctx, uFresh.ID, admin.ID); err != nil {
+		t.Fatalf("DeleteUserGuarded: %v", err)
+	}
+	var remaining int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM screen_fallback_users WHERE user_id = ?`,
+		uFresh.ID,
+	).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("screen_fallback_users rows survived DeleteUserGuarded: got %d", remaining)
+	}
+}
+
+func TestScreenFallbackLatestSnapshotOverwritesMissingFields(t *testing.T) {
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-2 * time.Minute).UnixMilli()
+	t2 := now.Add(-1 * time.Minute).UnixMilli()
+
+	// Report 1 has full user/host/version metadata.
+	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
+		{
+			ShapeHash:     "snap000000000001",
+			Agent:         "claude",
+			AgentVersion:  "2.1.341",
+			Rule:          "review_bad_tail",
+			FailLine:      5,
+			FailIndex:     1,
+			FailShape:     "AAA",
+			ShapesJSON:    `["X","AAA"]`,
+			Lines:         6,
+			FirstSeenAtMs: t1,
+			LastSeenAtMs:  t1,
+			DeltaCount:    1,
+			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 1},
+			Users:         map[int64]int64{10: t1},
+			LastUserID:    10,
+			LastHostID:    20,
+			LastHostName:  "prod-1",
+		},
+	}); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+
+	// Report 2 is newer, has user 11, but NO host/version metadata -> must overwrite missing fields to empty/0!
+	if _, err := s.RecordScreenFallbacks(ctx, []ScreenFallbackUpsert{
+		{
+			ShapeHash:     "snap000000000001",
+			Agent:         "claude",
+			AgentVersion:  "",
+			Rule:          "review_bad_tail",
+			FailLine:      3,
+			FailIndex:     0,
+			FailShape:     "BBB",
+			ShapesJSON:    `["BBB"]`,
+			Lines:         4,
+			FirstSeenAtMs: t2,
+			LastSeenAtMs:  t2,
+			DeltaCount:    1,
+			DailyDeltas:   map[string]int64{now.UTC().Format("2006-01-02"): 1},
+			Users:         map[int64]int64{11: t2},
+			LastUserID:    11,
+			LastHostID:    0,
+			LastHostName:  "",
+		},
+	}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+
+	row, _, err := s.GetScreenFallback(ctx, "snap000000000001", 90*24*time.Hour, 14, now)
+	if err != nil {
+		t.Fatalf("GetScreenFallback: %v", err)
+	}
+	if row.LastUserID != 11 || row.LastHostID != 0 || row.LastHostName != "" || row.AgentVersion != "" || row.FailShape != "BBB" {
+		t.Fatalf("latest snapshot mixed stale metadata from earlier report: %+v", row)
 	}
 }

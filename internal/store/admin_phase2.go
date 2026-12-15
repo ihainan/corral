@@ -96,6 +96,7 @@ func (s *Store) DeleteUserGuarded(ctx context.Context, id, actorID int64) (*Dele
 		`DELETE FROM agent_lineage WHERE owner_id = ?`,
 		`DELETE FROM settings_pending WHERE owner_id = ?`,
 		`DELETE FROM exited_agents WHERE owner_id = ?`,
+		`DELETE FROM screen_fallback_users WHERE user_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
 			return nil, err

@@ -1458,6 +1458,8 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
   max-height: 320px; overflow: auto; border-radius: var(--r-sm); background: var(--bg-subtle);
   border: 1px solid var(--line); max-width: 100%; box-sizing: border-box;
 }
+.fallback-fail-pre:focus-visible,
+.fallback-screen-box:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
 .fallback-screen-lines { display: inline-flex; flex-direction: column; min-width: 100%; padding: 6px 0; }
 .fallback-screen-line {
   display: flex; align-items: baseline; gap: 8px; padding: 1px 10px;
@@ -3148,6 +3150,7 @@ details.adv > .form { margin-top: 16px; }
   color: var(--fg-3);
 }
 .inpage-ic.is-needs { color: var(--warn); }
+.inpage-ic.is-diagnostic { color: var(--warn); }
 .inpage-ic.is-failed { color: var(--danger); }
 .inpage-ic.is-done { color: var(--fg-3); }
 .inpage-card-content {

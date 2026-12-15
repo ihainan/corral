@@ -150,7 +150,16 @@ function createStubGateway() {
     theme: 'light',
     failNextListOnce: false,
     failNextDetailOnce: false,
+    holdNextList: null,
+    holdNextDetail: null,
     delivered: [],
+  }
+
+  const holdOnce = (fn) => {
+    let release
+    const promise = new Promise((r) => { release = r })
+    fn(promise)
+    return () => release()
   }
 
   const resetRecords = () => {
@@ -226,41 +235,50 @@ function createStubGateway() {
       })
     }
     if (p === '/api/admin/screen-fallbacks' && req.method === 'GET') {
-      if (state.failNextListOnce) {
-        state.failNextListOnce = false
-        return sendJSON(res, 500, { error: 'internal', message: 'db temporarily busy' }, { kind: 'list_error' })
+      const finishList = () => {
+        if (state.failNextListOnce) {
+          state.failNextListOnce = false
+          return sendJSON(res, 500, { error: 'internal', message: 'db temporarily busy' }, { kind: 'list_error' })
+        }
+        const filterAgent = (url.searchParams.get('agent') || '').trim()
+        const filterRule = (url.searchParams.get('rule') || '').trim()
+        const byRule = {}
+        const byAgent = {}
+        let totalHits = 0
+        const filtered = []
+        for (const r of records) {
+          totalHits += r.hit_count
+          byRule[r.rule] = (byRule[r.rule] || 0) + 1
+          byAgent[r.agent] = (byAgent[r.agent] || 0) + 1
+          if (filterAgent && r.agent !== filterAgent) continue
+          if (filterRule && r.rule !== filterRule) continue
+          const { shapes: _s, daily: _d, ...summary } = r
+          filtered.push(summary)
+        }
+        return sendJSON(
+          res,
+          200,
+          {
+            records: filtered,
+            total: records.length,
+            total_hits: totalHits,
+            by_rule: byRule,
+            by_agent: byAgent,
+            agents: Object.keys(byAgent).sort(),
+            rules: Object.keys(byRule).sort(),
+            retention_days: 90,
+            max_records: 1000,
+          },
+          { kind: 'list', agent: filterAgent, rule: filterRule, count: filtered.length },
+        )
       }
-      const filterAgent = (url.searchParams.get('agent') || '').trim()
-      const filterRule = (url.searchParams.get('rule') || '').trim()
-      const byRule = {}
-      const byAgent = {}
-      let totalHits = 0
-      const filtered = []
-      for (const r of records) {
-        totalHits += r.hit_count
-        byRule[r.rule] = (byRule[r.rule] || 0) + 1
-        byAgent[r.agent] = (byAgent[r.agent] || 0) + 1
-        if (filterAgent && r.agent !== filterAgent) continue
-        if (filterRule && r.rule !== filterRule) continue
-        const { shapes: _s, daily: _d, ...summary } = r
-        filtered.push(summary)
+      if (state.holdNextList) {
+        const pHold = state.holdNextList
+        state.holdNextList = null
+        pHold.then(finishList)
+        return
       }
-      return sendJSON(
-        res,
-        200,
-        {
-          records: filtered,
-          total: records.length,
-          total_hits: totalHits,
-          by_rule: byRule,
-          by_agent: byAgent,
-          agents: Object.keys(byAgent).sort(),
-          rules: Object.keys(byRule).sort(),
-          retention_days: 90,
-          max_records: 1000,
-        },
-        { kind: 'list', agent: filterAgent, rule: filterRule, count: filtered.length },
-      )
+      return finishList()
     }
     if (p === '/api/admin/screen-fallbacks' && req.method === 'DELETE') {
       const deleted = records.length
@@ -301,13 +319,22 @@ function createStubGateway() {
     }
     const detailMatch = /^\/api\/admin\/screen-fallbacks\/([0-9a-f]+)$/.exec(p)
     if (detailMatch && req.method === 'GET') {
-      if (state.failNextDetailOnce) {
-        state.failNextDetailOnce = false
-        return sendJSON(res, 500, { error: 'internal', message: 'detail error' }, { kind: 'detail_error', hash: detailMatch[1] })
+      const finishDetail = () => {
+        if (state.failNextDetailOnce) {
+          state.failNextDetailOnce = false
+          return sendJSON(res, 500, { error: 'internal', message: 'detail error' }, { kind: 'detail_error', hash: detailMatch[1] })
+        }
+        const rec = records.find((r) => r.shape_hash === detailMatch[1])
+        if (!rec) return sendJSON(res, 404, { error: 'not_found', message: 'not found' })
+        return sendJSON(res, 200, rec, { kind: 'detail', hash: rec.shape_hash })
       }
-      const rec = records.find((r) => r.shape_hash === detailMatch[1])
-      if (!rec) return sendJSON(res, 404, { error: 'not_found', message: 'not found' })
-      return sendJSON(res, 200, rec, { kind: 'detail', hash: rec.shape_hash })
+      if (state.holdNextDetail && state.holdNextDetail.hash === detailMatch[1]) {
+        const pHold = state.holdNextDetail.promise
+        state.holdNextDetail = null
+        pHold.then(finishDetail)
+        return
+      }
+      return finishDetail()
     }
     if (p === '/api/admin/settings' && req.method === 'GET') {
       return sendJSON(res, 200, {
@@ -350,7 +377,20 @@ function createStubGateway() {
     socket.destroy()
   })
 
-  return { server, state, resetRecords, setEmpty: () => { records = [] } }
+  return {
+    server,
+    state,
+    resetRecords,
+    setEmpty: () => { records = [] },
+    bumpFirstRecordFailShape: (nextShape) => {
+      if (records[0]) {
+        records[0].fail_shape = nextShape
+        records[0].shapes = [...records[0].shapes.slice(0, -1), nextShape]
+      }
+    },
+    holdNextList: () => holdOnce((p) => { state.holdNextList = p }),
+    holdNextDetail: (hash) => holdOnce((p) => { state.holdNextDetail = { hash, promise: p } }),
+  }
 }
 
 async function runBrowserTests(bin) {
@@ -801,6 +841,154 @@ async function runBrowserTests(bin) {
     })`)
     assert.ok(emptyCopy.title.includes('退回终端'), `empty title = ${emptyCopy.title}`)
     assert.ok(emptyCopy.body.includes('留下一条记录') && emptyCopy.body.includes('原文'), `empty body must explain what appears here: ${emptyCopy.body}`)
+
+    // =========================================================================
+    // 6. Round 3 regression checks (Items 8, 9, 11, 12)
+    // =========================================================================
+
+    // Item 12: Keyboard scrollability & accessible names on failing-line and full-screen shape boxes.
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 3`, 'item 12 ready')
+    await evalJS(`document.querySelector('.desk-fallbacks tbody tr[data-shape="a1b2c3d4e5f60718"]').click()`)
+    await waitFor(`!!document.querySelector('.desk-aside [data-fail-line="true"]')`, 'item 12 detail loaded')
+    const kbdScrollCheck = await evalJS(`(() => {
+      const pre = document.querySelector('.desk-aside .fallback-fail-pre')
+      const box = document.querySelector('.desk-aside .fallback-screen-box')
+      if (!pre || !box) return null
+      pre.focus()
+      const preStyle = getComputedStyle(pre)
+      box.focus()
+      const boxStyle = getComputedStyle(box)
+      return {
+        preTabIndex: pre.tabIndex,
+        preLabel: pre.getAttribute('aria-label') || '',
+        preRole: pre.getAttribute('role') || '',
+        preShadow: preStyle.boxShadow,
+        boxTabIndex: box.tabIndex,
+        boxLabel: box.getAttribute('aria-label') || '',
+        boxRole: box.getAttribute('role') || '',
+        boxShadow: boxStyle.boxShadow,
+      }
+    })()`)
+    assert.ok(kbdScrollCheck, 'scroll boxes missing')
+    assert.equal(kbdScrollCheck.preTabIndex, 0, 'fallback-fail-pre must have tabIndex=0 for keyboard scrolling')
+    assert.ok(kbdScrollCheck.preLabel.length > 0, 'fallback-fail-pre must have aria-label')
+    assert.equal(kbdScrollCheck.boxTabIndex, 0, 'fallback-screen-box must have tabIndex=0 for keyboard scrolling')
+    assert.ok(kbdScrollCheck.boxLabel.length > 0, 'fallback-screen-box must have aria-label')
+
+    // Item 8 (Desktop): During an in-flight refresh, switching selection to row 2 must
+    // reload detail for row 2 (latest selection, NOT stale row 1) and discard stale row 1 detail.
+    gw.state.delivered.length = 0
+    const releaseList = gw.holdNextList()
+    await evalJS(`(() => {
+      const btn = [...document.querySelectorAll('.desk-bar button')].find((b) => b.textContent.includes('刷新'))
+      btn.click()
+    })()`)
+    // Switch selection from row 1 to row 2 while list refresh is still in flight.
+    await evalJS(`document.querySelector('.desk-fallbacks tbody tr[data-shape="b2c3d4e5f6071829"]').click()`)
+    await waitDelivered((d) => d.kind === 'detail' && d.hash === 'b2c3d4e5f6071829', 'row 2 initial detail delivered')
+    gw.state.delivered.length = 0
+    releaseList()
+    await waitDelivered((d) => d.kind === 'list', 'held refresh list delivered')
+    await waitDelivered((d) => d.kind === 'detail' && d.hash === 'b2c3d4e5f6071829', 'refresh must reload latest selected row 2 detail')
+    assert.equal(
+      gw.state.delivered.some((d) => d.kind === 'detail' && d.hash === 'a1b2c3d4e5f60718'),
+      false,
+      'refresh must NOT reload stale row 1 detail after user switched to row 2',
+    )
+
+    // Item 8 (Narrow 390px): Expanding an item and clicking Refresh must keep it expanded
+    // and reload its detail (never leaving it blank!).
+    gw.resetRecords()
+    await setViewportAndOpen(390, 844, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.fallback-item').length === 3`, 'mobile item 8 ready')
+    await evalJS(`document.querySelector('.fallback-item[data-shape="a1b2c3d4e5f60718"] summary').click()`)
+    await waitFor(`!!document.querySelector('.fallback-item[data-shape="a1b2c3d4e5f60718"] .fallback-screen-line')`, 'mobile item 1 expanded')
+    gw.bumpFirstRecordFailShape('──── UPDATED 9999 ────')
+    gw.state.delivered.length = 0
+    await evalJS(`document.querySelector('button[aria-label="刷新"]').click()`)
+    await waitDelivered((d) => d.kind === 'list', 'mobile refresh list delivered')
+    await waitDelivered((d) => d.kind === 'detail' && d.hash === 'a1b2c3d4e5f60718', 'mobile expanded item detail reloaded on refresh')
+    await waitFor(
+      `document.querySelector('.fallback-item[data-shape="a1b2c3d4e5f60718"]')?.open === true && (document.querySelector('.fallback-item[data-shape="a1b2c3d4e5f60718"] .fallback-fail-pre')?.textContent || '').includes('UPDATED')`,
+      'mobile expanded item stays open with fresh detail after refresh',
+    )
+
+    // Item 9: Filter failure must NOT keep showing old records as if they matched the new filter,
+    // and must show LoadError with retry; Clear success must immediately drop old list/details even if reload fails.
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 3`, 'item 9 ready')
+    gw.state.delivered.length = 0
+    gw.state.failNextListOnce = true
+    await evalJS(`(() => {
+      const sel = document.querySelector('select[aria-label="按智能体筛选"]')
+      const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')
+      desc.set.call(sel, 'codex')
+      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await waitDelivered((d) => d.kind === 'list_error', 'filter error delivered')
+    await waitFor(`!!document.querySelector('.inline-error button')`, 'filter failure must render LoadError with retry')
+    assert.equal(
+      await evalJS(`document.querySelectorAll('.desk-fallbacks tbody tr').length`),
+      0,
+      'filter failure must not leave stale pre-filter rows visible',
+    )
+    // Click retry -> filtered codex row loads!
+    await evalJS(`document.querySelector('.inline-error button').click()`)
+    await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 1`, 'filter retry loaded 1 codex row')
+
+    // Clear succeeds, then follow-up GET fails -> old rows & detail must already be cleared and LoadError shown!
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN')
+    await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 3`, 'item 9 clear ready')
+    await evalJS(`document.querySelector('.desk-fallbacks tbody tr[data-shape="a1b2c3d4e5f60718"]').click()`)
+    await waitFor(`!!document.querySelector('.desk-aside [data-fail-line="true"]')`, 'item 9 detail open before clear')
+    gw.state.delivered.length = 0
+    gw.state.failNextListOnce = true
+    await evalJS(`(() => {
+      const clr = [...document.querySelectorAll('.desk-bar button')].find((b) => b.textContent.includes('清空'))
+      clr.click()
+    })()`)
+    await waitFor(`!!document.querySelector('[role="dialog"], dialog[open], .dialog')`, 'clear dialog open for item 9')
+    await evalJS(`(() => {
+      const dlg = document.querySelector('[role="dialog"], dialog[open], .dialog')
+      const okBtn = [...dlg.querySelectorAll('button')].find((b) => b.classList.contains('btn-danger') || b.textContent.trim() === '清空')
+      okBtn.click()
+    })()`)
+    await waitDelivered((d) => d.kind === 'clear', 'item 9 DELETE finished')
+    await waitDelivered((d) => d.kind === 'list_error', 'item 9 post-clear GET failed')
+    await waitFor(`!!document.querySelector('.inline-error button')`, 'post-clear reload error must render LoadError')
+    assert.equal(
+      await evalJS(`document.querySelectorAll('.desk-fallbacks tbody tr').length`),
+      0,
+      'cleared rows must not stay visible when post-clear GET fails',
+    )
+    assert.equal(
+      await evalJS(`document.querySelectorAll('.desk-aside').length`),
+      0,
+      'detail aside must be cleared when clear succeeds',
+    )
+
+    // Item 11: When already on /admin/audit, changing URL ?tab= (e.g. clicking an alert or
+    // popstate) must switch active tab to fallbacks / refusals / audit; manual click still works.
+    gw.resetRecords()
+    await setViewportAndOpen(1440, 900, 'light', 'zh-CN', '/admin/audit')
+    await waitFor(`document.querySelectorAll('[role="tab"]')[0]?.getAttribute('aria-selected') === 'true'`, 'starts on audit log tab')
+    await evalJS(`(() => {
+      history.pushState(null, '', '/admin/audit?tab=fallbacks')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })()`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[2]?.getAttribute('aria-selected') === 'true'`, 'URL change to ?tab=fallbacks switches tab')
+    await evalJS(`(() => {
+      history.pushState(null, '', '/admin/audit?tab=refusals')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })()`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[1]?.getAttribute('aria-selected') === 'true'`, 'URL change to ?tab=refusals switches tab')
+    // Manual click still works without breaking tab switching.
+    await evalJS(`document.querySelectorAll('[role="tab"]')[0].click()`)
+    await waitFor(`document.querySelectorAll('[role="tab"]')[0]?.getAttribute('aria-selected') === 'true'`, 'manual click switches back to audit tab')
 
     assert.equal(pageErrors.length, 0, `unexpected browser runtime errors: ${pageErrors.join('; ')}`)
     console.log('test-screen-fallbacks-admin: all real Chrome behavior and layout checks passed')

@@ -842,4 +842,26 @@ const appCssSource = readFileSync(
   )
 }
 
+// Diagnostic admin alerts (screen fallbacks & answer refusals) must never render
+// as "出错停止" / "Stopped with an error" and must stay visible until dismissed.
+{
+  const { classifyInPageAlert, formatCardText, formatStatusLabel, shouldAutoDismissKind } = logicMod
+  assert.equal(
+    classifyInPageAlert({ title: 'Terminal fallback (claude)', title_zh: '对话视图退回终端（claude）', kind: 'diagnostic' }),
+    'diagnostic',
+    'diagnostic kind must classify distinctly (not needs/failed)',
+  )
+  assert.equal(formatStatusLabel('diagnostic', 'zh-CN'), '诊断提醒')
+  assert.equal(formatStatusLabel('diagnostic', 'en'), 'Diagnostic')
+  assert.equal(shouldAutoDismissKind('diagnostic'), false, 'diagnostic alerts must persist until opened or dismissed')
+
+  const zhCard = formatCardText('对话视图退回终端（claude）', '回答确认页底部出现无法识别的内容 · 累计 1 次', 'diagnostic', 'zh-CN', '', { agent: 'claude' })
+  assert.equal(zhCard.status, '诊断提醒')
+  assert.ok(!zhCard.statusMetaLine.includes('出错停止'), `diagnostic card must not say 出错停止: ${zhCard.statusMetaLine}`)
+
+  const enCard = formatCardText('Answer card refused (prod-1)', '#1: prompt mismatch', 'diagnostic', 'en', 'prod-1', { agent: 'claude' })
+  assert.equal(enCard.status, 'Diagnostic')
+  assert.ok(!enCard.statusMetaLine.includes('Stopped with an error'), `diagnostic card must not say Stopped with an error: ${enCard.statusMetaLine}`)
+}
+
 console.log('inpage-alerts tests passed')

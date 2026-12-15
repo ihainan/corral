@@ -19,6 +19,63 @@
     { "name": "punctuation_runs", "folded": "  ######## ###", "want": " # #" },
     { "name": "legacy_tab_bar", "folded": "←  ☒ AAAA  ☒ AAAA  ✔ AAAAAA  →", "want": "← ☒ A ☒ A ✔ A →" }
   ],
+  "fold_lines": [
+    { "name": "box_drawing_preserved", "raw": "┌── Header ──┐", "want": "┌── AAAAAA ──┐" },
+    { "name": "block_run_collapsed_no_len", "raw": "▐▛███▛█   Claude Code v2.1.341", "want": "#   AAAAAA AAAA A9#9#999" },
+    { "name": "block_run_with_internal_spaces", "raw": "  ▝▝   ▝▝   ~/tmp/proj", "want": "  #   ##AAA#AAAA" },
+    { "name": "bar_chart_blocks_collapsed", "raw": "CPU ██████████░░░ 82%", "want": "AAA # 99#" },
+    { "name": "qr_row_inverted_a", "raw": "██ ▄▄▄▄▄ █▀▄▀▄ █ ▄▄▄▄▄ ██", "want": "#" },
+    { "name": "qr_row_inverted_b", "raw": "██ ▄▄▄▄▄ █ ▄  ▀▀▄█ ▄▄▄▄▄ ██", "want": "#" },
+    { "name": "qr_row_inside_box", "raw": "│ ██ ▀▄█ ▄▀ ██ │", "want": "│ # │" }
+  ],
+  "qr_screens": [
+    {
+      "name": "qr_code_login_token_alpha",
+      "agent": "claude",
+      "rule": "no_matching_dialog",
+      "fail_line_raw": "██ ▀▄▀▄▄   ▀▄  ▄▀█▀▄ ██",
+      "lines": [
+        "Scan QR code to sign in:",
+        "███████████████████████",
+        "██ ▄▄▄▄▄ █▀▄ █ ▄▄▄▄▄ ██",
+        "██ █   █ █ ▀▄█ █   █ ██",
+        "██ █▄▄▄█ █▀ ▀█ █▄▄▄█ ██",
+        "██▄▄▄▄▄▄▄█▄▀▄█▄▄▄▄▄▄▄██",
+        "██ ▀▄▀▄▄   ▀▄  ▄▀█▀▄ ██",
+        "██ ▄█ ▄▀▀▄█▀▀▄▀ ▄▄ ▀ ██",
+        "██▄▄▄▄▄▄▄█▄ ▄ ▀▄▀█▀█ ██",
+        "██ ▄▄▄▄▄ █ ▀▀▄█ ▀▄▀▄ ██",
+        "██ █   █ █▄ ▀▄ ▀█  ▀ ██",
+        "██ █▄▄▄█ █ ▄▀▄█▄▀▄▀▀ ██",
+        "██▄▄▄▄▄▄▄█▄▄▄▄██▄█▄████",
+        "███████████████████████",
+        "Press Esc to cancel"
+      ]
+    },
+    {
+      "name": "qr_code_login_token_beta_wider",
+      "agent": "claude",
+      "rule": "no_matching_dialog",
+      "fail_line_raw": "██ ▄  ▀▀██▄▀ ▄▀ ▀▀ ▄█▀▄ ▀█ ██",
+      "lines": [
+        "Scan QR code to authenticate:",
+        "█████████████████████████████",
+        "██ ▄▄▄▄▄ █  ▀▄█▀▄▀ █ ▄▄▄▄▄ ██",
+        "██ █   █ ██▄▀  ▀ ▄ █ █   █ ██",
+        "██ █▄▄▄█ █ ▄▀▀▄█▀  █ █▄▄▄█ ██",
+        "██▄▄▄▄▄▄▄█▄▀▄▀▄▀▄█▄█▄▄▄▄▄▄▄██",
+        "██ ▄  ▀▀██▄▀ ▄▀ ▀▀ ▄█▀▄ ▀█ ██",
+        "██ ▀▀▄█ ▄  ▀▄█▄▀▀▄ ▄▀ ▄▀▀▄ ██",
+        "██▄▄▄▄▄▄▄█ ▀▄▀▄ ▀▄██▀▄▀▄ ▀ ██",
+        "██ ▄▄▄▄▄ ██▀ ▄█▀▀ ▄▀ █▄▀▄█ ██",
+        "██ █   █ █ ▄█▀▄ ▀▄ ▄█ ▀▄   ██",
+        "██ █▄▄▄█ ██▀ ▄ ▀█▄▀▄█▀ ▄▀█ ██",
+        "██▄▄▄▄▄▄▄█▄██▄▄▄█▄██▄▄█▄█████",
+        "█████████████████████████████",
+        "Press Esc to abort"
+      ]
+    }
+  ],
   "signatures": [
     {
       "name": "claude_ask_2_opts_width_60",
