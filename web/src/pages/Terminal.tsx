@@ -53,7 +53,6 @@ import { ReplyDialog } from '../terminal/ReplyDialog'
 import { PortsDialog, openForward } from '../terminal/PortsDialog'
 import { FilesDialog } from '../terminal/FilesDialog'
 import { ShareDialog } from '../terminal/ShareDialog'
-import { setQuickNewContext } from '../terminal/QuickNewOverlay'
 import { useCode } from '../terminal/CodeDialog'
 import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
 import { offerAlerts } from '../push'
@@ -271,14 +270,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // person last pressed a key here, the key bar's too.)
   const infoRef = useRef(info)
   infoRef.current = info
-  useEffect(() => {
-    if (!active || watch || !info?.host_id) return
-    setQuickNewContext({
-      hostId: info.host_id,
-      hostName: info.host_name,
-      sessionId: info.id,
-    })
-  }, [active, watch, info?.host_id, info?.host_name, info?.id])
   const savedChoiceKind = useMemo(() => {
     try {
       const parsed = JSON.parse(local.get('corral.sessOpen.' + id) ?? 'null') as { kind?: string } | null
@@ -679,6 +670,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
         if (!guard.acceptFetch(seq)) return
+        noteSessions(list)
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
