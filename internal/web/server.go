@@ -268,6 +268,7 @@ func New(d Deps) *Server {
 	}
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
 	s.startReplyRefusalWorker()
+	s.startScreenFallbackWorker()
 	s.initReconnects()
 	s.events = newEventHub(s)
 	s.herdrCmds.setViewer(s.events.HasActiveHostViewer)
@@ -635,6 +636,10 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/reply-refusals", AdminOnly, s.apiAdminReplyRefusals)
 	s.handle("DELETE /api/admin/reply-refusals", AdminOnly, s.apiAdminClearReplyRefusals)
 	s.handle("GET /api/admin/reply-refusals/{id}/export", AdminOnly, s.apiAdminExportReplyRefusal)
+	s.handle("GET /api/admin/screen-fallbacks", AdminOnly, s.apiAdminScreenFallbacks)
+	s.handle("DELETE /api/admin/screen-fallbacks", AdminOnly, s.apiAdminClearScreenFallbacks)
+	s.handle("GET /api/admin/screen-fallbacks/{hash}", AdminOnly, s.apiAdminScreenFallbackDetail)
+	s.handle("GET /api/admin/screen-fallbacks/{hash}/export", AdminOnly, s.apiAdminExportScreenFallback)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)

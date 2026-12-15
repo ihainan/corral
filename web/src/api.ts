@@ -426,6 +426,47 @@ export interface AdminReplyRefusalsResponse {
   max_records: number
 }
 
+export interface ScreenFallbackDailyCount {
+  day: string
+  count: number
+}
+
+export interface ScreenFallbackSummary {
+  shape_hash: string
+  agent: string
+  agent_version?: string
+  rule: string
+  fail_line: number
+  fail_index: number
+  fail_shape: string
+  lines: number
+  first_seen_at: string
+  last_seen_at: string
+  hit_count: number
+  user_count: number
+  last_user_id?: number
+  last_host_id?: number
+  last_host_name?: string
+}
+
+export interface ScreenFallbackDetail extends ScreenFallbackSummary {
+  shapes: string[]
+  daily: ScreenFallbackDailyCount[]
+}
+
+export interface AdminScreenFallbacksResponse {
+  records: ScreenFallbackSummary[]
+  total: number
+  total_hits: number
+  by_rule: Record<string, number>
+  by_agent: Record<string, number>
+  agents: string[]
+  rules: string[]
+  retention_days: number
+  max_records: number
+  dropped?: number
+}
+
 export interface AdminUserDetail {
   id: number
   username: string
