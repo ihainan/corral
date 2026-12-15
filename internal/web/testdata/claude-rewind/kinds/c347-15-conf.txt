@@ -1,0 +1,45 @@
+
+❯ /compact
+
+● reply 20
+  ⎿  Compacted
+
+● reply 21
+
+! ls -la
+
+● reply 22
+  ⎿  total 0
+
+● reply 23
+
+● Background command "Build" completed (exit code 0)
+
+● reply 24
+
+∷ Interrupted · What should Claude do instead?
+
+● reply 25
+
+● reply 26
+
+❯ the last message
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the conversation to the point before you sent this message:
+
+  │ [Image #20]the string form
+  │ (4h ago)
+
+  The conversation goes back to before this message.
+  The code will be unchanged.
+
+  ❯ 1. Restore conversation
+    2. Summarize from here
+    3. Summarize up to here
+    4. Never mind
+
+  enter to confirm · esc to go back

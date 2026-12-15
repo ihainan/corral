@@ -581,7 +581,7 @@ export function RewindDialog({
 }: {
   target: RewindTarget
   hasDraft?: boolean
-  onDone: (text: string, warning?: string, restoredFiles?: number) => void
+  onDone: (text: string, warning?: string, restoredFiles?: number, images?: string[], missingImages?: number) => void
   onRefresh: () => void
   onClose: () => void
 }) {
@@ -610,13 +610,13 @@ export function RewindDialog({
       body.files = files.map((f) => f.path)
     }
     try {
-      const r = await api<{ ok: boolean; text?: string; warning?: string; restored_code?: boolean }>(
+      const r = await api<{ ok: boolean; text?: string; images?: string[]; missing_images?: number; warning?: string; restored_code?: boolean }>(
         'POST',
         `/api/sessions/${encodeURIComponent(target.sessionId)}/conversation/rewind`,
         body,
         { timeoutMs: 60000 },
       )
-      onDone(r.text ?? target.text, r.warning, restoreCode ? files.length : 0)
+      onDone(r.text ?? target.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images)
     } catch (err) {
       if (err instanceof ApiError) {
         if (isPaneOwnershipErrorCode(err.code)) {

@@ -33,6 +33,24 @@ func TestCodexInputHolds(t *testing.T) {
 	if codexInputHolds(empty, []rune("Ask")) {
 		t.Error("its placeholder taken for words")
 	}
+	// Rewound message with leading or inline [Image #N] tokens: Codex keeps the
+	// placeholders in its input box while convo/codex.go stripped them from `want`.
+	for _, tc := range []struct {
+		name string
+		box  string
+		want string
+		ok   bool
+	}{
+		{"leading_two_images", "› [Image #1]  [Image #2]  两张\n\n  ? for shortcuts\n", "两张", true},
+		{"inline_image", "› 先说两句 [Image #1] 后面\n\n  ? for shortcuts\n", "先说两句后面", true},
+		{"literal_image_token_no_pic", "› no picture: [Image #1] stays\n\n  ? for shortcuts\n", "no picture: [Image #1] stays", true},
+		{"wrong_message_with_image", "› [Image #1] 别的词\n\n  ? for shortcuts\n", "两张", false},
+	} {
+		got := codexInputHolds(tc.box, []rune(squeeze(tc.want)))
+		if got != tc.ok {
+			t.Errorf("%s: codexInputHolds=%v, want %v", tc.name, got, tc.ok)
+		}
+	}
 }
 
 // "/rename <name>" seen alone in Codex's input, under it a footer of any

@@ -1171,9 +1171,13 @@ func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 			if ok, remoteAt := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || remoteAt.IsZero() || keys == "" {
 				t.Fatalf("valid commit failed: code=%d out=%q remoteAt=%v keys=%q", code, out, remoteAt, keys)
 			}
-			// 6) Wrapped / ellipsis-truncated long first line -> exits 0, sends Enter.
+			// 6) Verified ellipsis-truncated first quoted line from Go -> exits 0, sends Enter.
 			longFirst := "refactor authentication middleware to validate signed cookies properly"
-			out, code, keys = run(ccConfirmScreen("above", []string{"refactor authentication middleware…"}, opts, 1), longFirst)
+			ellQuote := "refactor authentication middleware…"
+			if !matchConfirmQuote([]string{ellQuote}, longFirst) {
+				t.Fatal("Go matchConfirmQuote failed on ellipsis quote")
+			}
+			out, code, keys = run(ccConfirmScreen("above", []string{ellQuote}, opts, 1), ellQuote)
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("ellipsis commit failed: code=%d out=%q keys=%q", code, out, keys)
 			}
@@ -1672,19 +1676,20 @@ func TestClaudeRewindCommitScriptLengthLimitAndInjectionSafety(t *testing.T) {
 	if cmdLen >= 64<<10 {
 		t.Fatalf("double-quoted commit command too long: %d bytes (want < 64 KiB)", cmdLen)
 	}
-	// Confirm panel showing ellipsis-truncated prefix of the huge first line matches.
-	out, code, keys := run(ccConfirmScreen("above", []string{strings.Repeat("'", 60) + "…"}, opts, 1), hugeQuotes, true)
+	// Confirm panel showing ellipsis-truncated prefix matches in Go, then Go passes the exact screen line to awk.
+	ellQuotes := strings.Repeat("'", 60) + "…"
+	if !matchConfirmQuote([]string{ellQuotes}, hugeQuotes) {
+		t.Fatal("Go matchConfirmQuote failed on huge quotes ellipsis")
+	}
+	out, code, keys := run(ccConfirmScreen("above", []string{ellQuotes}, opts, 1), ellQuotes, true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("huge quotes ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 	}
-	// Confirm panel showing wrapped >= 2000 quotes also matches prefix when truncated.
-	wrappedQuotes := make([]string, 0, 25)
-	for range 25 {
-		wrappedQuotes = append(wrappedQuotes, strings.Repeat("'", 100))
-	}
-	out, code, keys = run(ccConfirmScreen("above", wrappedQuotes, opts, 1), hugeQuotes, true)
+	// Confirm panel showing a single >2000-rune quoted line matches via TARGET_TRUNC=1 prefix check.
+	longScreenLine := strings.Repeat("'", 2500)
+	out, code, keys = run(ccConfirmScreen("above", []string{longScreenLine}, opts, 1), longScreenLine, true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
-		t.Fatalf("huge quotes wrapped prefix match failed: code=%d out=%q keys=%q", code, out, keys)
+		t.Fatalf("huge quotes truncated screen line match failed: code=%d out=%q keys=%q", code, out, keys)
 	}
 	// Mismatched confirm screen must still exit 35 without sending Enter.
 	_, code, keys = run(ccConfirmScreen("above", []string{"different message"}, opts, 1), hugeQuotes, true)
@@ -1865,7 +1870,7 @@ func TestClaudeRewindMixedWrapConfirmMatch(t *testing.T) {
 	if !matchConfirmQuote(mixedWrapped, target) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap single line")
 	}
-	out, code, keys := run(ccConfirmScreen("above", mixedWrapped, opts, 1), target, true)
+	out, code, keys := run(ccConfirmScreen("above", mixedWrapped, opts, 1), mixedWrapped[0], true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap single line: code=%d out=%q keys=%q", code, out, keys)
 	}
@@ -1880,23 +1885,23 @@ func TestClaudeRewindMixedWrapConfirmMatch(t *testing.T) {
 	if !matchConfirmQuote(multiWrapped, multiTarget) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap multiline")
 	}
-	out, code, keys = run(ccConfirmScreen("above", multiWrapped, opts, 1), multiTarget, true)
+	out, code, keys = run(ccConfirmScreen("above", multiWrapped, opts, 1), multiWrapped[0], true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap multiline: code=%d out=%q keys=%q", code, out, keys)
 	}
 
-	// Mixed-wrap + ellipsis truncation on Go and remote awk.
+	// Mixed-wrap + ellipsis truncation: Go verifies quote, awk verifies exact screen first line.
 	mixedEllipsis := []string{"alpha beta superlong", "wordthathasto…"}
 	if !matchConfirmQuote(mixedEllipsis, target) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap ellipsis")
 	}
-	out, code, keys = run(ccConfirmScreen("above", mixedEllipsis, opts, 1), target, true)
+	out, code, keys = run(ccConfirmScreen("above", mixedEllipsis, opts, 1), mixedEllipsis[0], true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap ellipsis: code=%d out=%q keys=%q", code, out, keys)
 	}
 
 	// Option requirement MUST remain strict: "Restore code and conversation" selected -> exit 35, no Enter!
-	_, code, keys = run(ccConfirmScreen("above", mixedWrapped, opts, 0), target, true)
+	_, code, keys = run(ccConfirmScreen("above", mixedWrapped, opts, 0), mixedWrapped[0], true)
 	if code != 35 || keys != "" {
 		t.Fatalf("wrong option selected with mixed wrap must exit 35, got code=%d keys=%q", code, keys)
 	}
@@ -2261,22 +2266,33 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 				t.Fatalf("valid picker enter failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
-			// 6) Unicode whitespace and ellipsis rules match Go's matchPickerSelection.
+			// 6) Unicode whitespace normalized identically; Go verifies ellipsis rules and passes exact screen line to awk.
 			unicodeTarget := "fix\u00a0login\u3000with\u202fspaces\tand  tabs"
 			out, code, keys = run(ccPickerScreen("above", []string{"fix login with spaces and tabs", "(current)"}, 0), unicodeTarget, true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("unicode whitespace match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 			longFirst := "refactor authentication middleware to validate signed cookies properly"
-			out, code, keys = run(ccPickerScreen("above", []string{"refactor authentication middleware…", "(current)"}, 0), longFirst, true)
+			ellUnicode := "refactor authentication middleware…"
+			if !matchPickerSelection(ellUnicode, longFirst) {
+				t.Fatal("Go matchPickerSelection failed on unicode ellipsis")
+			}
+			out, code, keys = run(ccPickerScreen("above", []string{ellUnicode, "(current)"}, 0), ellUnicode, true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			out, code, keys = run(ccPickerScreen("above", []string{"refactor authentication middleware ...", "(current)"}, 0), longFirst, true)
+			ellASCII := "refactor authentication middleware ..."
+			if !matchPickerSelection(ellASCII, longFirst) {
+				t.Fatal("Go matchPickerSelection failed on ascii ellipsis")
+			}
+			out, code, keys = run(ccPickerScreen("above", []string{ellASCII, "(current)"}, 0), ellASCII, true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("ascii ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			// Too-short ellipsis prefix (< 4 chars) must be rejected.
+			// Too-short ellipsis prefix (< 4 chars) must be rejected by Go.
+			if matchPickerSelection("fix...", "fix login") {
+				t.Fatal("short ellipsis prefix should be rejected by Go matchPickerSelection")
+			}
 			_, code, keys = run(ccPickerScreen("above", []string{"fix...", "(current)"}, 0), "fix login", true)
 			if code != 36 || keys != "" {
 				t.Fatalf("short ellipsis prefix should exit 36, got code=%d keys=%q", code, keys)
@@ -2302,9 +2318,10 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 			if cmdLen := fullCmdLen(hugeQuotes); cmdLen >= 64<<10 {
 				t.Fatalf("double-quoted picker enter command too long: %d bytes", cmdLen)
 			}
-			out, code, keys = run(ccPickerScreen("above", []string{strings.Repeat("'", 60) + "…", "(current)"}, 0), hugeQuotes, true)
+			hugeScreenLine := strings.Repeat("'", 2500)
+			out, code, keys = run(ccPickerScreen("above", []string{hugeScreenLine, "(current)"}, 0), hugeQuotes, true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
-				t.Fatalf("huge quotes ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
+				t.Fatalf("huge quotes truncated prefix match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
 			pwnFile := filepath.Join(t.TempDir(), "pwn")

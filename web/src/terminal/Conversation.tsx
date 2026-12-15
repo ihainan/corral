@@ -10200,7 +10200,7 @@ function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void })
         <MetaActs
           copy={text ? () => onCopy(text) : undefined}
           fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
-          rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, onSelect: () => rewindAt.go(e, text) } : undefined}
+          rewind={rewindAt && !e.mid && !e.gone && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, onSelect: () => rewindAt.go(e, text) } : undefined}
         />
       </div>
     </div>

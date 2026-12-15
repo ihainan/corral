@@ -428,21 +428,25 @@ func claudeRewindPressShWithTmux(mode, pane, socket, tmuxPanePID string, pid, st
 }
 
 // claudeRewindAwkCommon provides shared UTF-8-aware (under LC_ALL=C) whitespace
-// normalization, overline/rule detection, and ellipsis prefix matching helpers
-// used by both claudeRewindPickerAwk and claudeRewindCommitAwk.
+// normalization, overline/rule detection, and panel header/footer helpers used
+// by both claudeRewindPickerAwk and claudeRewindCommitAwk.
+// Go has already verified display/ellipsis/tag rules against the session log and
+// passes the exact verified screen line in ENVIRON["TARGET_FIRST"]; awk only
+// verifies that the live screen right before Enter still shows the same page,
+// the same verified line, and the expected option.
 const claudeRewindAwkCommon = `
 BEGIN {
   want = ENVIRON["TARGET_FIRST"]
   want_trunc = (ENVIRON["TARGET_TRUNC"] == "1")
   arrow = "❯"
   pipe = "│"
-  ell = "…"
-  footer = "Enter to continue · Esc to cancel"
-  header = "Restore to the point before you sent this message:"
   opt_want = "Restore conversation"
   last_bar = 0
 }
 function normspace(s) {
+  gsub(/\342\200\213/, "", s)
+  gsub(/\357\273\277/, "", s)
+  gsub(/\342\201\240/, "", s)
   gsub(/[\r\n\t\v\f ]+/, " ", s)
   gsub(/\302[\205\240]/, " ", s)
   gsub(/\341\232\200/, " ", s)
@@ -461,16 +465,15 @@ function rtrim(s) {
   sub(/[ \t\r]+$/, "", s)
   return s
 }
+function lead_spaces(s) {
+  match(s, /^ */)
+  return RLENGTH
+}
 function onespace(s) {
   s = normspace(s)
   sub(/^ +/, "", s)
   sub(/ +$/, "", s)
   gsub(/ +/, " ", s)
-  return s
-}
-function nospace(s) {
-  s = normspace(s)
-  gsub(/ +/, "", s)
   return s
 }
 function is_bar(s,    tmp, n) {
@@ -514,27 +517,32 @@ function has_normal_box(start, stop,    i, j, t, lim) {
   }
   return 0
 }
-function has_ellipsis(g) {
-  return ((length(g) >= length(ell) && substr(g, length(g) - length(ell) + 1) == ell) ||
-          (length(g) >= 3 && substr(g, length(g) - 2) == "..."))
+function is_picker_footer(s,    l) {
+  l = tolower(onespace(s))
+  return (l == "enter to continue · esc to cancel" ||
+          l == "↑/↓ to navigate · enter to continue · esc to cancel")
 }
-function strip_ellipsis(g) {
-  if (length(g) >= length(ell) && substr(g, length(g) - length(ell) + 1) == ell) {
-    return substr(g, 1, length(g) - length(ell))
-  }
-  if (length(g) >= 3 && substr(g, length(g) - 2) == "...") {
-    return substr(g, 1, length(g) - 3)
-  }
-  return ""
+function is_confirm_footer(s,    l) {
+  l = tolower(onespace(s))
+  return (l == "enter to confirm · esc to go back" ||
+          l == "enter to continue · esc to cancel")
 }
-function match_ellipsis(g, w,    pref, minlen) {
-  if (!has_ellipsis(g)) return 0
-  pref = strip_ellipsis(g)
-  sub(/ +$/, "", pref)
-  minlen = 4
-  if (length(w) < minlen) minlen = length(w)
-  if (length(pref) < minlen || length(pref) == 0) return 0
-  return (substr(w, 1, length(pref)) == pref)
+function is_picker_hint(s,    l) {
+  l = tolower(onespace(s))
+  if (index(l, "you sent this message") > 0) return 0
+  return (index(l, "restore the code and/or conversation") > 0 ||
+          index(l, "restore the conversation to the point before") > 0)
+}
+function is_confirm_header(s,    l) {
+  l = tolower(onespace(s))
+  return (index(l, "restore to the point before you sent this message:") > 0 ||
+          index(l, "restore the conversation to the point before you sent this message:") > 0)
+}
+function is_checking_code(s,    l) {
+  l = tolower(onespace(s))
+  return (l == "checking for code changes…" ||
+          l == "checking for code changes..." ||
+          l == "checking for code changes")
 }
 function is_confirm_opt_label(s,    l) {
   l = tolower(onespace(s))
@@ -554,40 +562,31 @@ function is_confirm_opt_label(s,    l) {
 
 // claudeRewindPickerAwk verifies the captured screen strictly below the last
 // ▔ rule: panel is the Rewind picker (not a confirm screen and not followed by
-// a normal prompt box), and the sole ❯ row matches ENVIRON["TARGET_FIRST"]
-// using the same whitespace and ellipsis rules as Go's matchPickerSelection.
-// Exits 36 on any mismatch.
+// a normal prompt box), and the sole cursor ❯ row (at the same indent as the
+// Rewind title, and not the bottom "(current)" sentinel) still equals the exact
+// verified screen line in ENVIRON["TARGET_FIRST"]. Exits 36 on any mismatch.
 const claudeRewindPickerAwk = claudeRewindAwkCommon + `
 END {
   want_os = onespace(want)
-  want_ns = nospace(want)
   if (want_os == "" || last_bar == 0) exit 36
   if (has_normal_box(last_bar + 1, NR)) exit 36
   title_idx = 0
+  title_indent = 0
   footer_idx = 0
-  has_hint = 0
   opt_lines = 0
   known_opts = 0
-  sel_count = 0
-  sel_idx = 0
-  sel_text = ""
   for (i = last_bar + 1; i <= NR; i++) {
     t = trim(lines[i])
     if (title_idx == 0 && t == "Rewind") {
       title_idx = i
+      title_indent = lead_spaces(lines[i])
     }
-    if (index(t, "Restore the code and/or conversation") > 0 || t == footer) {
-      has_hint = 1
-    }
-    if (t == footer) {
+    if (title_idx > 0 && i > title_idx && is_picker_footer(t)) {
       footer_idx = i
     }
     opt_cand = t
     if (substr(opt_cand, 1, length(arrow)) == arrow) {
-      sel_count++
-      sel_idx = i
-      sel_text = trim(substr(t, length(arrow) + 1))
-      opt_cand = sel_text
+      opt_cand = trim(substr(t, length(arrow) + 1))
     }
     if (opt_cand ~ /^[0-9]+\.[ \t]+/) {
       opt_lines++
@@ -595,17 +594,48 @@ END {
       if (is_confirm_opt_label(opt_cand)) known_opts++
     }
   }
-  if (title_idx == 0 || !has_hint) exit 36
-  if (opt_lines >= 2 && known_opts >= 1) exit 36
+  if (title_idx == 0) exit 36
+  end_idx = (footer_idx > title_idx) ? footer_idx - 1 : NR
+  has_hint = 0
+  for (i = title_idx + 1; i <= end_idx; i++) {
+    t = trim(lines[i])
+    if (t == "") continue
+    if (is_picker_hint(t)) {
+      has_hint = 1
+    } else if (i + 1 <= end_idx && trim(lines[i + 1]) != "" && is_picker_hint(t " " trim(lines[i + 1]))) {
+      has_hint = 1
+    }
+    break
+  }
+  if (!has_hint && footer_idx <= title_idx) exit 36
+  if (opt_lines >= 2 && known_opts >= 1 && !has_hint) exit 36
+  sel_count = 0
+  sel_idx = 0
+  sel_text = ""
+  for (i = title_idx + 1; i <= end_idx; i++) {
+    t = trim(lines[i])
+    if (t == "") continue
+    if (lead_spaces(lines[i]) == title_indent && substr(t, 1, length(arrow)) == arrow) {
+      sel_count++
+      sel_idx = i
+      sel_text = trim(substr(t, length(arrow) + 1))
+    }
+  }
   if (sel_count != 1 || sel_idx <= title_idx) exit 36
-  if (footer_idx > title_idx && sel_idx >= footer_idx) exit 36
   sel_os = onespace(sel_text)
-  sel_ns = nospace(sel_text)
-  if (sel_os == "" || sel_os == "(current)") exit 36
+  if (sel_os == "") exit 36
+  if (sel_os == "(current)") {
+    has_after = 0
+    for (j = sel_idx + 1; j <= end_idx; j++) {
+      if (trim(lines[j]) != "") {
+        has_after = 1
+        break
+      }
+    }
+    if (!has_after) exit 36
+  }
   p_ok = 0
-  if (has_ellipsis(sel_os)) {
-    if (match_ellipsis(sel_os, want_os) || match_ellipsis(sel_ns, want_ns)) p_ok = 1
-  } else if (sel_os == want_os) {
+  if (sel_os == want_os) {
     p_ok = 1
   } else if (want_trunc && length(sel_os) >= length(want_os) && substr(sel_os, 1, length(want_os)) == want_os) {
     p_ok = 1
@@ -615,17 +645,15 @@ END {
 `
 
 // claudeRewindCommitAwk verifies the captured screen strictly below the last
-// ▔ rule: confirm header present, quoted first line matches ENVIRON["TARGET_FIRST"]
-// via fixed-string space-stripped comparison (never regex; runs under LC_ALL=C
-// so UTF-8 Unicode whitespace byte escapes work across gawk/mawk/BSD awk), and
-// the sole ❯ line is strictly "❯ <digits>. <OPT_WANT>" where OPT_WANT must be
-// either "Restore conversation" or "Restore code and conversation".
-// When OPT_WANT is "Restore code and conversation", it also verifies that the
-// description line matches Claude Code's exact file-count format against
-// ENVIRON["EXPECT_FILES"] (one basename per distinct path, preserving
-// duplicates): 1 file "in <f>.", 2 files "in <f1> and <f2>.", 3+ files
-// "in <f> and <N> other files." with N+1 == count and <f> in expected basenames
-// (exiting 37 on mismatch). Exits 35 on option/quote mismatch without sending Enter.
+// ▔ rule: confirm header present (including conversation-only and 2-line wraps),
+// first quoted │ line still matches the exact verified screen line in
+// ENVIRON["TARGET_FIRST"] (never regex; runs under LC_ALL=C so UTF-8 byte
+// escapes work across gawk/mawk/BSD awk), and the sole ❯ line is strictly
+// "❯ <digits>. <OPT_WANT>" where OPT_WANT must be either "Restore conversation"
+// or "Restore code and conversation". When OPT_WANT is "Restore code and
+// conversation", it also verifies that the description line matches Claude
+// Code's exact file-count format against ENVIRON["EXPECT_FILES"] (exiting 37
+// on mismatch). Exits 35 on option/quote/header mismatch without sending Enter.
 const claudeRewindCommitAwk = claudeRewindAwkCommon + `
 function is_ago_only(s) {
   return (s ~ /^\((just now|[0-9]+[smhd][ \t]+ago|[^()]*[ \t]+ago)\)$/)
@@ -657,17 +685,33 @@ END {
   opt_want = ENVIRON["OPT_WANT"]
   if (opt_want != "Restore conversation" && opt_want != "Restore code and conversation") exit 35
   want_code = (opt_want == "Restore code and conversation")
-  want_ns = nospace(want)
-  if (want_ns == "" || last_bar == 0) exit 35
+  want_os = onespace(want)
+  if (want_os == "" || last_bar == 0) exit 35
   if (has_normal_box(last_bar + 1, NR)) exit 35
   hdr = 0
   for (i = last_bar + 1; i <= NR; i++) {
     t = trim(lines[i])
-    if (index(t, header) > 0) { hdr = i; break }
+    if (t == "") continue
+    if (substr(t, 1, length(pipe)) == pipe) break
+    if (is_confirm_header(t)) {
+      hdr = i
+      break
+    }
+    if (i + 1 <= NR) {
+      nt = trim(lines[i + 1])
+      if (nt != "" && substr(nt, 1, length(pipe)) != pipe && is_confirm_header(t " " nt)) {
+        hdr = i + 1
+        break
+      }
+    }
   }
   if (hdr == 0) exit 35
+  footer_idx = 0
+  for (i = hdr + 1; i <= NR; i++) {
+    if (is_confirm_footer(lines[i])) footer_idx = i
+  }
+  end_idx = (footer_idx > hdr) ? footer_idx - 1 : NR
   in_opts = 0
-  ended = 0
   sel_count = 0
   sel_ok = 0
   qn = 0
@@ -676,13 +720,9 @@ END {
   in_code = 0
   for (i = last_bar + 1; i <= NR; i++) {
     t = trim(lines[i])
-    if (i > hdr && !ended && t == footer) {
-      ended = 1
-      continue
-    }
     if (substr(t, 1, length(arrow)) == arrow) {
       sel_count++
-      if (i > hdr && !ended) {
+      if (i > hdr && i <= end_idx) {
         in_opts = 1
         if (in_code == 1) in_code = 2
         rest = substr(t, length(arrow) + 1)
@@ -694,7 +734,7 @@ END {
       }
       continue
     }
-    if (ended || i <= hdr) continue
+    if (i <= hdr || i > end_idx) continue
     if (t == "") {
       if (in_code == 1) in_code = 2
       continue
@@ -714,6 +754,7 @@ END {
       continue
     }
     if (!in_opts) {
+      if (is_checking_code(t)) exit 35
       os = onespace(lines[i])
       if (os == "The code will be restored" || substr(os, 1, 26) == "The code will be restored ") {
         code_blocks++
@@ -736,21 +777,12 @@ END {
     if (tr != "") q[qn] = tr
   }
   if (qn == 0) exit 35
-  acc = ""
+  q1_os = onespace(q[1])
   q_ok = 0
-  for (i = 1; i <= qn; i++) {
-    acc = acc nospace(q[i])
-    if (acc == want_ns) {
-      q_ok = 1
-      break
-    }
-  }
-  if (!q_ok) {
-    if (match_ellipsis(nospace(q[1]), want_ns) || match_ellipsis(acc, want_ns)) {
-      q_ok = 1
-    } else if (want_trunc && length(acc) >= length(want_ns) && substr(acc, 1, length(want_ns)) == want_ns) {
-      q_ok = 1
-    }
+  if (q1_os == want_os) {
+    q_ok = 1
+  } else if (want_trunc && length(q1_os) >= length(want_os) && substr(q1_os, 1, length(want_os)) == want_os) {
+    q_ok = 1
   }
   if (!q_ok) exit 35
   if (want_code) {
@@ -769,12 +801,12 @@ END {
 }
 `
 
-// claudeRewindTargetPrefix normalizes the first non-empty line of targetText
-// (collapsing all Unicode whitespace to single ASCII spaces) and caps it to
-// claudeRewindTargetMaxRunes so double-quoted remote commands stay well below
-// ARG_MAX / MAX_ARG_STRLEN.
-func claudeRewindTargetPrefix(targetText string) (string, bool) {
-	want := oneSpaced(firstNonEmptyLine(targetText))
+// claudeRewindTargetPrefix normalizes the verified screen line (stripping
+// zero-width chars and collapsing Unicode whitespace to single ASCII spaces)
+// and caps it to claudeRewindTargetMaxRunes so double-quoted remote commands
+// stay well below ARG_MAX / MAX_ARG_STRLEN.
+func claudeRewindTargetPrefix(screenLine string) (string, bool) {
+	want := rewindNormSpace(firstNonEmptyLine(screenLine))
 	r := []rune(want)
 	if len(r) <= claudeRewindTargetMaxRunes {
 		return want, false
@@ -963,37 +995,104 @@ func claudeRewindRowCommand(log, uuid string) string {
 	return "grep -m " + strconv.Itoa(imageRowsTried) + " -i -F -e " + q(`"uuid":"`+uuid+`"`) + " -e " + q(`"uuid": "`+uuid+`"`) + " -- " + q(log)
 }
 
-func claudeRewindTextFromRows(out []byte, uuid string) (string, *rewindError) {
+func claudeRewindMessageFromRows(out []byte, uuid string) (convo.ClaudeRewindMessage, *rewindError) {
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if text, ok := convo.ClaudeUserTextOf(line, uuid); ok && strings.TrimSpace(text) != "" {
-			if len(text) > maxSendText {
-				return "", rwErr(http.StatusConflict, "message_too_long", "message exceeds the 100 KiB composer limit and cannot be restored completely")
+		if msg, ok := convo.ClaudeRewindMessageOf(line, uuid); ok && len(msg.DisplayTexts) > 0 {
+			if len(msg.RefillText) > maxSendText {
+				return convo.ClaudeRewindMessage{}, rwErr(http.StatusConflict, "message_too_long", "message exceeds the 100 KiB composer limit and cannot be restored completely")
 			}
-			return text, nil
+			return msg, nil
 		}
 	}
-	return "", rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
+	return convo.ClaudeRewindMessage{}, rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
 }
 
-func (s *Server) claudeRewindFullText(ctx context.Context, sess *term.Session, inflight *inFlightCounter, logPath, uuid string) (string, *rewindError) {
-	if logPath == "" {
+func claudeRewindTextFromRows(out []byte, uuid string) (string, *rewindError) {
+	msg, err := claudeRewindMessageFromRows(out, uuid)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(msg.RefillText) == "" {
 		return "", rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
+	}
+	return msg.RefillText, nil
+}
+
+func (s *Server) claudeRewindMessage(ctx context.Context, sess *term.Session, inflight *inFlightCounter, logPath, uuid string) (convo.ClaudeRewindMessage, *rewindError) {
+	if logPath == "" {
+		return convo.ClaudeRewindMessage{}, rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
 	}
 	out, err := claudeRewindExec(ctx, sess, inflight, claudeRewindRowCommand(logPath, uuid), imageLineMax, 2*time.Second)
 	if err != nil {
 		if errors.Is(err, sshx.ErrOutputTooLarge) {
-			return "", rwErr(http.StatusConflict, "message_too_long", "message exceeds the 100 KiB composer limit and cannot be restored completely")
+			return convo.ClaudeRewindMessage{}, rwErr(http.StatusConflict, "message_too_long", "message exceeds the 100 KiB composer limit and cannot be restored completely")
 		}
 		var ee *sshx.ExitError
 		if errors.As(err, &ee) && ee.Status == 1 {
-			return "", rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
+			return convo.ClaudeRewindMessage{}, rwErr(http.StatusConflict, "message_text_unavailable", "could not read the full original text of this message from the session log")
 		}
-		return "", asRewindErr(err)
+		return convo.ClaudeRewindMessage{}, asRewindErr(err)
 	}
-	return claudeRewindTextFromRows(out, uuid)
+	return claudeRewindMessageFromRows(out, uuid)
+}
+
+func isValidRewindImagePath(p string) bool {
+	return strings.HasPrefix(p, "/") && len(p) <= 4096 && !strings.ContainsAny(p, "\r\n\x00")
+}
+
+func claudeRewindCheckImagesSh(paths []string) string {
+	var b strings.Builder
+	b.WriteString("for p in")
+	for _, p := range paths {
+		b.WriteByte(' ')
+		b.WriteString(sshx.QuoteShell(p))
+	}
+	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then printf '1\\n'; else printf '0\\n'; fi; done\n")
+	return b.String()
+}
+
+func parseRewindCheckImagesOut(out []byte, paths []string) []string {
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	if len(lines) != len(paths) {
+		return nil
+	}
+	var existing []string
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "1" {
+			existing = append(existing, paths[i])
+		}
+	}
+	return existing
+}
+
+func resolveRewindImages(ctx context.Context, sess *term.Session, inflight *inFlightCounter, rawPaths []string, totalCount int) (existing []string, missing int) {
+	if totalCount <= 0 {
+		return nil, 0
+	}
+	var valid []string
+	for _, p := range rawPaths {
+		if isValidRewindImagePath(p) {
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 0 {
+		return nil, totalCount
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	out, err := claudeRewindExec(cctx, sess, inflight, "sh -c "+sshx.QuoteShell(claudeRewindCheckImagesSh(valid)), 4096, 1*time.Second)
+	if err != nil {
+		return nil, totalCount
+	}
+	existing = parseRewindCheckImagesOut(out, valid)
+	missing = totalCount - len(existing)
+	if missing < 0 {
+		missing = 0
+	}
+	return existing, missing
 }
 
 func mapRewindExitErr(err error) error {
@@ -1664,16 +1763,20 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		fail(rwErr(http.StatusConflict, "message_not_found", "that message is no longer in the active conversation"))
 		return
 	}
-	fullText, terr := s.claudeRewindFullText(ctx, sess, &running, logPath, b.MessageID)
+	fullMsg, terr := s.claudeRewindMessage(ctx, sess, &running, logPath, b.MessageID)
 	if terr != nil {
 		fail(terr)
 		return
 	}
 
-	plan, perr := buildClaudeRewindPlan(allEntries, b.MessageID, fullText)
+	plan, perr := buildClaudeRewindPlanWithMsg(allEntries, b.MessageID, &fullMsg)
 	if perr != nil {
 		fail(perr)
 		return
+	}
+	imgPaths, imgTotal := entryImagePaths(allEntries, b.MessageID)
+	if fullMsg.ImageCount > imgTotal {
+		imgTotal = fullMsg.ImageCount
 	}
 	if b.RestoreCode {
 		verifiedPaths, verr := verifyRewindCodePaths(allEntries, b.MessageID, auditFiles)
@@ -1698,6 +1801,9 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		}
 		fail(rwerr)
 		return
+	}
+	if imgTotal > 0 {
+		res.Images, res.MissingImages = resolveRewindImages(ctx, sess, &running, imgPaths, imgTotal)
 	}
 	s.rewinds.set(rewindKey{paneKey: paneKey, sid: front.sid, pid: front.pid, start: front.start}, b.MessageID, knownUsers, res.remoteAt)
 	outcome = "rewound"

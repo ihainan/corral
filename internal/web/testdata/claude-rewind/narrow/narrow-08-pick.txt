@@ -1,0 +1,24 @@
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to
+  the point before…
+
+    ↑ 12 more
+    word00 word01 word02 word03 word04 …
+    ⚠ No code restore
+
+    这是一条很长的中文消息用来看截断的…
+    ⚠ No code restore
+
+    1. one…
+    ⚠ No code restore
+
+  ❯ look at this log 1. one…
+    ⚠ No code restore
+
+    ↓ 8 more
+
+  enter to continue · esc to cancel

@@ -121,3 +121,24 @@ export function shouldWarnRewindDraft(currentDraft: string, targetText: string):
 export function stashRewindDraft(currentDraft: string, restoredText: string): string | null {
   return shouldWarnRewindDraft(currentDraft, restoredText) ? currentDraft : null
 }
+
+// Combine restored image attachment labels (in original message order) with the
+// rewound text for the web composer.
+export function composeRewindDraft(text: string, imageLabels: readonly string[]): string {
+  const labels = imageLabels.filter(Boolean)
+  if (labels.length === 0) return text
+  const head = labels.join(' ')
+  return text ? `${head} ${text}` : `${head} `
+}
+
+// Whether a user entry in the conversation log can be rewound to: requires a
+// stable ID, not mid-turn, not already gone, and either non-empty text or at
+// least one image attachment.
+export function canRewindUserEntry(
+  entry: Pick<ConvoEntry, 'id' | 'mid' | 'gone' | 'parts'>,
+  text: string,
+): boolean {
+  if (!entry.id || entry.mid || entry.gone) return false
+  if (text.trim().length > 0) return true
+  return entry.parts.some((p) => p.kind === 'image')
+}

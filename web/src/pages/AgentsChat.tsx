@@ -25,7 +25,7 @@ import { CorraldSideBannerContext, useCorraldHintController } from '../component
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
-import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft } from '../terminal/drafts'
+import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
@@ -66,7 +66,7 @@ import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
-import { attach, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
+import { attach, ATTACH_LABEL, attachHostImage, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
@@ -81,7 +81,7 @@ import { conversationReadable, prefetchConversation } from '../terminal/conversa
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
-import { needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
+import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 
 // Tracks abnormal exits detected from conversation logs that the user has
@@ -102,7 +102,7 @@ function isAbnormalLogExitSeen(key: string, sig: string): boolean {
   return !!key && !!sig && seenAbnormalLogExits.get(key) === sig
 }
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
-import { shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
+import { composeRewindDraft, shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -7928,8 +7928,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         const p = sent.find((q) => q.id === id)
         if (!p) return
         setSent((ps) => ps.filter((q) => q.id !== id))
+        // Preserve image/file attachment chips when p.shown's labels are still valid on this host.
+        const raw =
+          p.shown && !unsendable(p.shown, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
+            ? p.shown
+            : p.text
         // (After what is in the box already, if anything: the person sends it when ready.)
-        const next = draft.trim() ? draft.replace(/\s+$/, '') + '\n' + p.text : p.text
+        const next = draft.trim() ? draft.replace(/\s+$/, '') + '\n' + raw : raw
         setDraft(next)
         requestAnimationFrame(() => {
           const el = field.current
@@ -8153,12 +8158,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         target={rewinding}
         hasDraft={shouldWarnRewindDraft(draft, rewinding.text)}
         onRefresh={() => convo.refresh()}
-        onDone={(text, warning, restoredFiles) => {
+        onDone={(text, warning, restoredFiles, images, missingImages) => {
           onInteract?.()
-          const prevDraft = stashRewindDraft(draft, text)
+          const labels = (images ?? [])
+            .map((p) => {
+              const quoted = shellPath(p)
+              return quoted ? attachHostImage(p, quoted, cur.s.host_id) : ''
+            })
+            .filter(Boolean)
+          const restoredDraft = composeRewindDraft(text, labels)
+          const prevDraft = stashRewindDraft(draft, restoredDraft)
           const key = draftKey
           setRewinding(null)
-          setDraft(text)
+          setDraft(restoredDraft)
           requestAnimationFrame(() => {
             const f = field.current
             if (!f) return
@@ -8185,9 +8197,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                   },
                 }
               : undefined
+          const missing = missingImages ?? 0
           if (warning === 'input_not_cleared') {
             toast(t('rewind.err.input_not_cleared'), true)
+            if (missing > 0) toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
             if (restore) toast(t('rewind.draftReplaced'), false, restore)
+          } else if (missing > 0) {
+            if (restoredFiles && restoredFiles > 0) {
+              toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
+            } else {
+              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true, restore)
+            }
           } else if (restoredFiles && restoredFiles > 0) {
             toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
           } else if (restore) {

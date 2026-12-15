@@ -1,0 +1,45 @@
+
+● reply 23
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to the point before…
+
+    very first words
+    ⚠ No code restore
+
+    if a < b and c > d then
+    ⚠ No code restore
+
+    use Map<string, number> and List<T> here
+    ⚠ No code restore
+
+    an <b> tag never closed
+    ⚠ No code restore
+
+    see <Foo>inner</Foo> after
+    ⚠ No code restore
+
+    x  y
+    ⚠ No code restore
+
+  ❯ one <br/> two <hr /> three
+    ⚠ No code restore
+
+    <div>…
+    ⚠ No code restore
+
+    words after the block
+    ⚠ No code restore
+
+    k  z
+    ⚠ No code restore
+
+    k  z
+    ⚠ No code restore
+
+
+
+    ↓ 14 more
+
+  ↑/↓ to navigate · enter to continue · esc to cancel

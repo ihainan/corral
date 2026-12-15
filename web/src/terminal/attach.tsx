@@ -48,6 +48,16 @@ export function attach(f: File, path: string, quoted: string, host: number): str
   return a.label
 }
 
+// attachHostImage registers an existing image file on the remote host (e.g.
+// restored by Claude Code Rewind from "[Image: source: <path>]") so it shows
+// as an attachment chip in the composer and expands to its path on send.
+export function attachHostImage(path: string, quoted: string, host: number): string {
+  const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'image'
+  const name = labelName(base)
+  const a = keepAttached({ send: quoted, path, name, image: true, host }, (n) => (GENERIC.test(name) ? t('attach.imageN', { n }) : t('attach.image', { n, name })))
+  return a.label
+}
+
 // takeOut is the draft without a file's label (and the space put after it).
 export const takeOut = (draft: string, label: string) => draft.replace(label + ' ', '').replace(label, '')
 

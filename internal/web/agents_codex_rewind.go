@@ -500,6 +500,11 @@ func (s *Server) codexForkAfter(ctx context.Context, out map[string]any, p rewin
 	}
 }
 
+// codexImageTokenRe matches Codex's squeezed image placeholders ("[Image#1]",
+// "[Image#2]", ...) that Codex keeps in its input box after rewinding a
+// message with images, whereas convo/codex.go strips them via text_elements.
+var codexImageTokenRe = regexp.MustCompile(`\[Image#\d+\]`)
+
 // codexInputHolds: Codex at rest, its input in front holding words that
 // begin as want does (letters, spaces squeezed out) — words, not its
 // placeholder, which a message of a few of its letters would match; its
@@ -514,7 +519,15 @@ func codexInputHolds(s string, want []rune) bool {
 	if !ok || codexEmptyInput(area) {
 		return false
 	}
-	return strings.HasPrefix(strings.TrimPrefix(squeeze(area), "›"), string(want))
+	got := strings.TrimPrefix(squeeze(area), "›")
+	w := string(want)
+	if strings.HasPrefix(got, w) {
+		return true
+	}
+	if noImg := codexImageTokenRe.ReplaceAllString(got, ""); noImg != got && strings.HasPrefix(noImg, w) {
+		return true
+	}
+	return false
 }
 
 // codexHoldsOnly: Codex at rest, its input holding typed and nothing else —

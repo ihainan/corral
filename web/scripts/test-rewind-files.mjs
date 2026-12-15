@@ -16,6 +16,8 @@ const {
   rewindDialogState,
   shouldWarnRewindDraft,
   stashRewindDraft,
+  composeRewindDraft,
+  canRewindUserEntry,
   REWIND_FILES_MAX_SHOWN,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
@@ -228,8 +230,36 @@ assert.equal(stashRewindDraft('old message', 'old message'), null)
 assert.equal(stashRewindDraft('unsent new prompt', 'old message'), 'unsent new prompt')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-for (const key of ['rewind.draftReplaceNote', 'rewind.draftReplaced', 'rewind.restoreDraft']) {
+for (const key of [
+  'rewind.draftReplaceNote',
+  'rewind.draftReplaced',
+  'rewind.restoreDraft',
+  'rewind.missingImages1',
+  'rewind.missingImages',
+  'rewind.err.target_mismatch',
+  'rewind.err.confirm_mismatch',
+]) {
   assert.equal(i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length, 2, `expected zh and en for ${key}`)
+}
+
+// 7. Rewind draft composition with restored image labels and image-only rewind eligibility
+assert.equal(composeRewindDraft('hello world', []), 'hello world')
+assert.equal(composeRewindDraft('hello world', ['[图片 1]']), '[图片 1] hello world')
+assert.equal(composeRewindDraft('hello world', ['[图片 1]', '[图片 2]']), '[图片 1] [图片 2] hello world')
+assert.equal(composeRewindDraft('', ['[图片 1]']), '[图片 1] ')
+assert.equal(composeRewindDraft('', ['[图片 1]', '[图片 2]']), '[图片 1] [图片 2] ')
+assert.equal(composeRewindDraft('', []), '')
+
+assert.equal(canRewindUserEntry({ id: 'u1', parts: [{ kind: 'image', path: '/a.png' }] }, ''), true)
+assert.equal(canRewindUserEntry({ id: 'u1', parts: [{ kind: 'text', text: 'hi' }] }, 'hi'), true)
+assert.equal(canRewindUserEntry({ id: 'u1', parts: [] }, '   '), false)
+assert.equal(canRewindUserEntry({ id: 'u1', mid: true, parts: [{ kind: 'image' }] }, ''), false)
+assert.equal(canRewindUserEntry({ id: 'u1', gone: true, parts: [{ kind: 'image' }] }, ''), false)
+assert.equal(canRewindUserEntry({ id: '', parts: [{ kind: 'image' }] }, ''), false)
+
+// Both target_mismatch and confirm_mismatch explain manual terminal fallback (Esc twice)
+for (const pat of [/按两次 Esc/, /press Esc twice/i]) {
+  assert.match(i18nSrc, pat, `expected manual terminal rewind hint matching ${pat}`)
 }
 
 console.log('rewindFiles: all tests passed')

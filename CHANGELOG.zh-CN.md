@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:1fc9f62a3d22 -->
+<!-- i18n-source: CHANGELOG.md sha256:a6e7c0f5e90a -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -85,6 +85,10 @@
 
 ### 修复
 
+- 修复 Claude Code 原地「回到这里」（以及 Codex 按轮次分叉回退）在各类用户消息形态下误拒或丢失图片的问题，全面覆盖带前置/行中/末尾/独占行 `[Image #N]` 标记的消息、纯图片消息、成对小写 HTML/XML 标签（含非贪婪去除及去完为空时回退原文）、`<pasted_content>` 包装（字符串形式解开、数组形式保留）、前导 `<system-reminder>` 后紧跟正文的输入、特殊字面内容（`(current)`、`1. Restore conversation`、`❯ …`、`… (4h ago)`、自带末尾 `...`）、46 列窄窗口折行，以及 Claude Code 2.1.333–2.1.347 各版本标题/提示语/页脚写法（含无代码检查点时的 `Restore the conversation to the point before you sent this message:` 与 `Checking for code changes…` 等待）：
+  - 将目标文字拆分为用于核对屏幕的**显示用文字**与用于回填网页输入框的**回填用文字**；Go 侧核对列表（忽略状态/翻页等非消息行、兼容 `(previous session)` 后缀，并在多条消息开头相同时依据上下相邻项及步数唯一消歧）与确认页后，把已核对的屏幕原文行传给主机侧 `awk` 脚本做原子核对。
+  - 回退后比对终端输入框回填时忽略重排后的 `[Image #N]` 编号以确保 `Ctrl+C` 清空输入框；Codex 的 `codexInputHolds` 同步忽略输入区中的 `[Image #N]` 占位符。
+  - 原消息通过 `[Image: source: <路径>]` 记录的主机图片若仍在主机上，回退后会按原顺序作为附件放回网页输入框，已不在主机上时弹出明确提示；待发送消息的「放回输入框重发」同步保留有效图片附件卡片；`target_mismatch` / `confirm_mismatch` 错误弹窗补充「按两次 Esc 在终端手动回退」操作说明，服务端诊断日志仅记录字符长度与是否含图片标记，不记录消息正文。
 - 主机组件更新失败、旧版本恢复运行时，收到失败结果后立即重连的客户端不再被当作旧连接一起断开。`corrald` 现在先断开旧连接，再重新接受新连接。
 - 修复网关重启或部署后点击通知（或打开智能体深链接）「无反应」并静默落回上次打开智能体的问题：
   - **重启恢复与浏览器抢先重连均保留原会话编号且录屏不冲突**：`term.Manager.Start` 现支持在启动恢复（同时检查 `Running` 与 `Reconnecting` 活跃会话以避免与 SSH 重连并发产生重复终端）及浏览器抢先重连（`openTmux` 含仅传 `session_id` 请求及 `openHerdr`，均同时校验 `restoreFresh` 与 `DetachTimeout`）阶段沿用 `store.OpenTab` 中已持久化的 32 位十六进制随机 `SessionID`，使恢复后的 `herdr` 与 `tmux` 会话编号保持不变（通知链接、`/t/<id>` 终端链接、通知撤回/替换 tag 以及持久化审批回执均可跨重启继续有效）。通过 `0055_open_tabs_identity.sql` 在 `open_tabs` 原子持久化远端实例身份（`remote_id` 与 `remote_server`，对未记录身份的升级前旧记录安全失败），当远端同名会话被销毁重建（`tmux` 的 `#{session_id}` 变化或服务 PID 重启，或 `herdr` 目录/套接字变化）或发生编号冲突时分配新的随机编号；同时每段会话录屏改用独立随机 ID 并单独记录所属 `session_id`（`0056_recordings_session_id.sql`），避免复用原会话编号后触发录屏主键或 `.cast.gz` 文件冲突而丢失后续录屏。注意：`0055_open_tabs_identity.sql` 与 `0056_recordings_session_id.sql` 迁移会在启动时新增列，升级后若需回滚到更早版本，须先恢复升级前的数据库备份。

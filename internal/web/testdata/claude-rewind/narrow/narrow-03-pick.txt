@@ -1,0 +1,24 @@
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to
+  the point before…
+
+    ↑ 17 more
+    two  spaces   and       tab
+    ⚠ No code restore
+
+    emoji 🚀 and  zero width 　 wide sp…
+    ⚠ No code restore
+
+    /review the diff
+    ⚠ No code restore
+
+  ❯ /compact
+    ⚠ No code restore
+
+    ↓ 3 more
+
+  enter to continue · esc to cancel
