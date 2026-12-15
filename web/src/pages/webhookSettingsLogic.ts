@@ -739,6 +739,8 @@ export function formatDeliveryKindLabel(kind: string): string {
       return t('push.delivery.kindTest')
     case 'summary':
       return t('push.delivery.kindSummary')
+    case 'diagnostic':
+      return t('push.delivery.kindDiagnostic')
     default:
       return kind
   }

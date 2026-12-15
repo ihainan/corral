@@ -1056,6 +1056,10 @@ func ApplyTitleOnly(note Note) Note {
 		actionEn, actionZh = "Session ended", "会话已结束"
 		bodyEn = actorEn + " session ended."
 		bodyZh = actorZh + " 会话已结束。"
+	case "diagnostic":
+		actionEn, actionZh = "Diagnostic alert", "诊断提醒"
+		bodyEn = actorEn + " reported a diagnostic alert."
+		bodyZh = actorZh + " 有新的诊断提醒。"
 	default:
 		actionEn, actionZh = "Notification", "新提醒"
 		bodyEn = actorEn + " has a new alert."
