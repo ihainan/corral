@@ -222,7 +222,7 @@ function createMockServerState() {
         {
           id: 'sess-single-1',
           host_id: 101,
-          host_name: '101',
+          host_name: 'dev-box',
           state: 'running',
           persistence: 'herdr',
           mux_session: 'default',
@@ -231,7 +231,7 @@ function createMockServerState() {
           viewers: 1,
           cols: 120,
           rows: 40,
-          title: '101',
+          title: 'dev-box',
           meta: {
             t: 'herdr',
             session: 'default',
@@ -267,7 +267,7 @@ function createMockServerState() {
       {
         id: 'sess-101-1',
         host_id: 101,
-        host_name: '101',
+        host_name: 'dev-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'docs-site',
@@ -288,7 +288,7 @@ function createMockServerState() {
       {
         id: 'sess-101-2',
         host_id: 101,
-        host_name: '101',
+        host_name: 'dev-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'default',
@@ -309,7 +309,7 @@ function createMockServerState() {
       {
         id: 'sess-101-3',
         host_id: 101,
-        host_name: '101',
+        host_name: 'dev-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'web-shop-3',
@@ -536,7 +536,7 @@ function createMockServerState() {
     const sessMatch = /^\/api\/sessions\/([^/]+)$/.exec(p)
     if (sessMatch && req.method === 'GET') {
       const s = makeSessions().find((x) => x.id === sessMatch[1])
-      return sendJson(res, s || { id: sessMatch[1], host_id: 101, host_name: '101', state: 'running', persistence: 'herdr', created_at: nowSec, viewers: 1, cols: 120, rows: 40, title: '101' })
+      return sendJson(res, s || { id: sessMatch[1], host_id: 101, host_name: 'dev-box', state: 'running', persistence: 'herdr', created_at: nowSec, viewers: 1, cols: 120, rows: 40, title: 'dev-box' })
     }
     return sendJson(res, {})
   }
@@ -925,7 +925,7 @@ try {
   await evalJson(`(() => {
     const inp = document.querySelector('.hosts-search input')
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
-    setter.call(inp, '101')
+    setter.call(inp, 'dev-box')
     inp.dispatchEvent(new Event('input', { bubbles: true }))
   })()`)
   await waitFor('document.querySelectorAll("li[data-host]").length === 0 && document.querySelectorAll("[aria-labelledby=hosts-live-title] .hosts-item").length > 0', 'search filtered hosts while keeping running session match')
