@@ -13,7 +13,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -591,15 +591,25 @@ window.__measureLiveFixes = function(cfg) {
       },
     ]
 
+    const evalJson = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
+      return r.result.value
+    }
+    const setViewport = async (width, height, mobile) => {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 2,
+        mobile,
+      })
+      await waitViewportReady(evalJson, width, height, { mobile })
+    }
+
     for (const mobile of [true, false]) {
       await send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
       for (const width of [320, 360, 390, 430]) {
-        await send('Emulation.setDeviceMetricsOverride', {
-          width,
-          height: 844,
-          deviceScaleFactor: 2,
-          mobile,
-        })
+        await setViewport(width, 844, mobile)
         for (const theme of ['light', 'dark']) {
           for (const used of [0, 12000]) {
             for (const sc of scenarios) {

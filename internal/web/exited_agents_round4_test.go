@@ -78,6 +78,7 @@ func newDiskHarness(t *testing.T, opts ...harnessOpt) (*harness, string) {
 // The old hook MUST NOT kill the newly respawned live process, while still
 // recording the previous process's exit code 7.
 func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
+	requireExitedRealTmux(t)
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}

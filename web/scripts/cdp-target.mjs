@@ -18,3 +18,83 @@ export async function waitPageTarget(port, timeoutMs = 15000) {
     await new Promise((r) => setTimeout(r, 100))
   }
 }
+
+// Wait until Emulation.setDeviceMetricsOverride has taken effect in the renderer
+// (window.innerWidth / window.innerHeight match the requested size) and two
+// animation frames have elapsed so CSS layout, dvh units, and media queries
+// finish reflowing before tests measure DOM geometry.
+export async function waitViewportReady(evalJson, width, height, { mobile = false, timeoutMs = 10000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  for (;;) {
+    try {
+      const state = await evalJson(`(async () => {
+        const blankMobile = ${mobile ? 'true' : 'false'} && location.href === 'about:blank' && !document.querySelector('meta[name="viewport"]');
+        const matches = () =>
+          blankMobile
+            ? window.outerWidth === ${width} && window.outerHeight === ${height}
+            : window.innerWidth === ${width} && window.innerHeight === ${height};
+        if (!matches()) {
+          return {
+            ok: false,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            outerWidth: window.outerWidth,
+            outerHeight: window.outerHeight,
+            href: location.href,
+          };
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          ok: matches(),
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          outerWidth: window.outerWidth,
+          outerHeight: window.outerHeight,
+          href: location.href,
+        };
+      })()`)
+      last = state
+      if (state && state.ok) return
+    } catch (err) {
+      last = { error: err?.message || String(err) }
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `viewport did not settle to ${width}x${height} (mobile=${mobile}) within ${timeoutMs} ms: last=${JSON.stringify(last)}`,
+      )
+    }
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
+// Poll a synchronous JS measurement expression on consecutive animation frames
+// until two consecutive frames return identical non-null snapshots (waiting out
+// CSS animations/transitions/resize reflows on dialogs and popovers).
+export async function waitGeometryStable(evalJson, measureExpr, label, timeoutMs = 5000) {
+  const res = await evalJson(`(async () => {
+    const measure = () => (${measureExpr});
+    const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+    const deadline = performance.now() + ${timeoutMs};
+    let prevKey = null;
+    let prevVal = null;
+    while (performance.now() < deadline) {
+      await nextFrame();
+      const cur = measure();
+      if (cur == null) {
+        prevKey = null;
+        prevVal = null;
+        continue;
+      }
+      const key = JSON.stringify(cur);
+      if (key === prevKey) return { stable: true, value: cur };
+      prevKey = key;
+      prevVal = cur;
+    }
+    return { stable: false, value: prevVal };
+  })()`)
+  if (!res || !res.stable) {
+    throw new Error(`geometry did not stabilize for ${label} within ${timeoutMs} ms: last=${JSON.stringify(res?.value ?? null)}`)
+  }
+  return res.value
+}

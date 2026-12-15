@@ -38,26 +38,32 @@ func startIsolatedTmuxForAgentTest(t *testing.T) (socketName, tmuxTmpDir, tmuxBi
 	}
 	t.Cleanup(func() {
 		cmd := exec.Command(bin, "-L", socketName, "kill-server")
-		cmd.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpDir)
+		cmd.Env = isolatedTmuxEnv(tmpDir)
 		_ = cmd.Run()
 		_ = os.RemoveAll(tmpDir)
 	})
 	return socketName, tmpDir, bin
 }
 
-func runIsolatedTmux(t *testing.T, tmuxBin, socketName, tmpDir string, args ...string) string {
-	t.Helper()
-	full := append([]string{"-L", socketName}, args...)
-	cmd := exec.Command(tmuxBin, full...)
+func isolatedTmuxEnv(tmpDir string) []string {
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "TMUX=") || strings.HasPrefix(e, "TMUX_PANE=") || strings.HasPrefix(e, "TMUX_TMPDIR=") {
+		if strings.HasPrefix(e, "TMUX=") ||
+			strings.HasPrefix(e, "TMUX_PANE=") ||
+			strings.HasPrefix(e, "TMUX_TMPDIR=") ||
+			strings.HasPrefix(e, "CLAUDE_CONFIG_DIR=") {
 			continue
 		}
 		env = append(env, e)
 	}
-	env = append(env, "TMUX_TMPDIR="+tmpDir)
-	cmd.Env = env
+	return append(env, "TMUX_TMPDIR="+tmpDir)
+}
+
+func runIsolatedTmux(t *testing.T, tmuxBin, socketName, tmpDir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-L", socketName, "-f", "/dev/null"}, args...)
+	cmd := exec.Command(tmuxBin, full...)
+	cmd.Env = isolatedTmuxEnv(tmpDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("tmux %v failed: %v (%s)", args, err, strings.TrimSpace(string(out)))
@@ -65,57 +71,107 @@ func runIsolatedTmux(t *testing.T, tmuxBin, socketName, tmpDir string, args ...s
 	return strings.TrimSpace(string(out))
 }
 
-func waitForPaneClaudeProc(t *testing.T, paneTTY, home, sid string) (int64, int64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		entries, _ := os.ReadDir("/proc")
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			pid, err := strconv.ParseInt(e.Name(), 10, 64)
-			if err != nil || pid <= 1 {
-				continue
-			}
-			tty, err := os.Readlink(filepath.Join("/proc", e.Name(), "fd", "0"))
-			if err != nil || tty != paneTTY {
-				continue
-			}
-			statBytes, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
-			if err != nil {
-				continue
-			}
-			s := string(statBytes)
-			idx := strings.LastIndex(s, ") ")
-			if idx < 0 {
-				continue
-			}
-			fields := strings.Fields(s[idx+2:])
-			if len(fields) < 20 {
-				continue
-			}
-			// Foreground check: pgrp == tpgid
-			if fields[2] != fields[5] {
-				continue
-			}
-			start, err := strconv.ParseInt(fields[19], 10, 64)
-			if err != nil || start <= 0 {
-				continue
-			}
-			sessDir := filepath.Join(home, ".claude", "sessions")
-			if err := os.MkdirAll(sessDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			sessJSON := fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, start)
-			if err := os.WriteFile(filepath.Join(sessDir, strconv.FormatInt(pid, 10)+".json"), []byte(sessJSON), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			return pid, start
-		}
-		time.Sleep(50 * time.Millisecond)
+func dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir string) string {
+	cmd := exec.Command(
+		tmuxBin, "-L", socketName, "-f", "/dev/null",
+		"list-panes", "-a", "-F",
+		"#{session_id}:#{session_name} pane_id=#{pane_id} pane_pid=#{pane_pid} active=#{pane_active} pane_tty=#{pane_tty} cmd=#{pane_current_command}",
+	)
+	cmd.Env = isolatedTmuxEnv(tmpDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("<list-panes error: %v (%s)>", err, strings.TrimSpace(string(out)))
 	}
-	t.Fatalf("foreground process on %s not found in /proc", paneTTY)
+	return strings.TrimSpace(string(out))
+}
+
+func waitForPaneClaudeProc(t *testing.T, panePID int64, paneID, srvPID, paneTTY, wantComm, home, sid string) (int64, int64) {
+	t.Helper()
+	if panePID <= 1 {
+		t.Fatalf("invalid pane_pid %d for pane %s", panePID, paneID)
+	}
+	pidStr := strconv.FormatInt(panePID, 10)
+	pidDir := filepath.Join("/proc", pidStr)
+	envAllow := map[string]struct{}{
+		"TMUX_PANE": {},
+		"TMUX":      {},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var lastReason string
+	for time.Now().Before(deadline) {
+		tty, err := os.Readlink(filepath.Join(pidDir, "fd", "0"))
+		if err != nil || tty != paneTTY {
+			lastReason = fmt.Sprintf("fd/0=%q (err=%v), want %q", tty, err, paneTTY)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		statBytes, err := os.ReadFile(filepath.Join(pidDir, "stat"))
+		if err != nil {
+			lastReason = fmt.Sprintf("read stat: %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		st, ok := parseStatBytes(statBytes)
+		if !ok || st.fg != "1" {
+			lastReason = fmt.Sprintf("stat not ready/fg: ok=%v stat=%+v", ok, st)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		start, err := strconv.ParseInt(st.start, 10, 64)
+		if err != nil || start <= 0 {
+			lastReason = fmt.Sprintf("invalid start %q (err=%v)", st.start, err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		commBytes, err := os.ReadFile(filepath.Join(pidDir, "comm"))
+		if err != nil {
+			lastReason = fmt.Sprintf("read comm: %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		comm := strings.TrimRight(string(commBytes), "\n")
+		if wantComm != "" {
+			if comm != wantComm {
+				lastReason = fmt.Sprintf("comm=%q, want %q", comm, wantComm)
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+		} else if comm == "" || strings.HasPrefix(comm, "tmux") {
+			lastReason = fmt.Sprintf("comm=%q (still pre-exec tmux)", comm)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		envBytes, err := os.ReadFile(filepath.Join(pidDir, "environ"))
+		if err != nil {
+			lastReason = fmt.Sprintf("read environ: %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		kvs := filterEnvironBytes(envBytes, envAllow)
+		gotPane := firstEnvVal(kvs, "TMUX_PANE")
+		gotTmux := firstEnvVal(kvs, "TMUX")
+		if gotPane != paneID {
+			lastReason = fmt.Sprintf("TMUX_PANE=%q, want %q", gotPane, paneID)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if envSrv := tmuxServerPIDFromEnv(gotTmux); envSrv == "" || envSrv != srvPID {
+			lastReason = fmt.Sprintf("TMUX=%q (srv=%q), want srv=%q", gotTmux, envSrv, srvPID)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
+		sessDir := filepath.Join(home, ".claude", "sessions")
+		if err := os.MkdirAll(sessDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sessJSON := fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, start)
+		if err := os.WriteFile(filepath.Join(sessDir, pidStr+".json"), []byte(sessJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return panePID, start
+	}
+	t.Fatalf("pane %s proc pid=%d on %s not ready before deadline: %s", paneID, panePID, paneTTY, lastReason)
 	return 0, 0
 }
 
@@ -145,21 +201,27 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 	const sid = "11111111-2222-4333-8444-555555555555"
 
 	// Create session "work" with active pane %0 and inactive pane %1, plus "other".
-	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
+	// Pass argv as separate arguments so tmux execs the target binary directly
+	// without spawning a user shell (which can run startup files or fork children).
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep", "60")
 	// Split window with -d so %0 remains active and %1 is inactive.
-	pane1 := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-d", "-t", "work", "-P", "-F", "#{pane_id}", "cat")
-	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep 60")
+	pane1 := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-d", "-t", "work", "-P", "-F", "#{pane_id}", "cat", "-")
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep", "60")
 
 	pane0 := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{pane_id}")
-	idLine := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", pane1, "#{pid} #{session_id} #{pane_id} #{pane_tty}")
+	idLine := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", pane1, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_pid}")
 	parts := strings.Fields(idLine)
-	if len(parts) < 4 {
+	if len(parts) < 5 {
 		t.Fatalf("unexpected pane1 identity: %q", idLine)
 	}
 	srvPID, sessID, pane1TTY := parts[0], parts[1], parts[3]
+	pane1PID, err := strconv.ParseInt(parts[4], 10, 64)
+	if err != nil {
+		t.Fatalf("invalid pane1 pid %q: %v", parts[4], err)
+	}
 	otherSessID := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "other", "#{session_id}")
 
-	pid, start := waitForPaneClaudeProc(t, pane1TTY, home, sid)
+	pid, start := waitForPaneClaudeProc(t, pane1PID, pane1, srvPID, pane1TTY, "cat", home, sid)
 
 	tmuxExec := NewTmuxExecutorWithPath(home, localTmux, uid)
 	tmuxExec.SetSocketForTest(socketName, tmpDir)
@@ -191,7 +253,7 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("inactive pane send failed: exit=%d", res.Exit)
+		t.Fatalf("inactive pane send failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	if activeNow := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != pane0 {
 		t.Fatalf("active pane mutated: got %s, want %s", activeNow, pane0)
@@ -214,7 +276,7 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("send after rename-session failed: exit=%d, want 0", res.Exit)
+		t.Fatalf("send after rename-session failed: exit=%d, want 0; res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	// Locator also succeeds with immutable SessionID after rename-session.
 	locOut := string(loc.Locate(context.Background(), proto.AgentLocateParams{
@@ -245,7 +307,7 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != exitTmuxPaneMoved {
-		t.Fatalf("send after move-pane exited %d, want %d (pane_moved)", res.Exit, exitTmuxPaneMoved)
+		t.Fatalf("send after move-pane exited %d, want %d (pane_moved); res=%+v\ntmux panes:\n%s", res.Exit, exitTmuxPaneMoved, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	locMoved := string(loc.Locate(context.Background(), proto.AgentLocateParams{
 		Mode:          "tmux",
@@ -274,7 +336,7 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != exitTmuxPaneMoved {
-		t.Fatalf("send with stale server PID exited %d, want %d", res.Exit, exitTmuxPaneMoved)
+		t.Fatalf("send with stale server PID exited %d, want %d; res=%+v\ntmux panes:\n%s", res.Exit, exitTmuxPaneMoved, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	locRestart := string(loc.Locate(context.Background(), proto.AgentLocateParams{
 		Mode:          "tmux",
@@ -388,7 +450,7 @@ func main() {
 		Gate:      "",
 	})
 	if res.Exit != exitTmuxPaneMoved {
-		t.Fatalf("mid-sequence move exited %d, want %d", res.Exit, exitTmuxPaneMoved)
+		t.Fatalf("mid-sequence move exited %d, want %d; res=%+v", res.Exit, exitTmuxPaneMoved, res)
 	}
 	loggedBytes, _ := os.ReadFile(keyLog)
 	lines := strings.Fields(string(loggedBytes))
@@ -437,20 +499,28 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 
 	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "dev", "-n", "backend", "-x", "80", "-y", "24", "sh", "-c", promptCmd)
 	paneA := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "list-panes", "-t", "dev:backend", "-F", "#{pane_id}")
-	paneB := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-t", "dev:backend", "-h", "-P", "-F", "#{pane_id}", "sleep 60")
+	paneB := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-t", "dev:backend", "-h", "-P", "-F", "#{pane_id}", "sleep", "60")
 	paneC := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-window", "-t", "dev", "-n", "frontend", "-P", "-F", "#{pane_id}", "sh", "-c", idleCmd)
 	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "select-window", "-t", "dev:backend")
 	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "select-pane", "-t", paneB)
 
-	metaA := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneA, "#{pid} #{session_id} #{pane_id} #{pane_tty}"))
-	metaC := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneC, "#{pid} #{session_id} #{pane_id} #{pane_tty}"))
-	if len(metaA) < 4 || len(metaC) < 4 {
+	metaA := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneA, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_pid}"))
+	metaC := strings.Fields(runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", paneC, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_pid}"))
+	if len(metaA) < 5 || len(metaC) < 5 {
 		t.Fatalf("unexpected pane metadata: A=%v C=%v", metaA, metaC)
 	}
 	srvPID, sessID, ttyA, ttyC := metaA[0], metaA[1], metaA[3], metaC[3]
+	paneAPID, err := strconv.ParseInt(metaA[4], 10, 64)
+	if err != nil {
+		t.Fatalf("invalid paneA pid %q: %v", metaA[4], err)
+	}
+	paneCPID, err := strconv.ParseInt(metaC[4], 10, 64)
+	if err != nil {
+		t.Fatalf("invalid paneC pid %q: %v", metaC[4], err)
+	}
 
-	pidA, startA := waitForPaneClaudeProc(t, ttyA, home, sidA)
-	pidC, startC := waitForPaneClaudeProc(t, ttyC, home, sidC)
+	pidA, startA := waitForPaneClaudeProc(t, paneAPID, paneA, srvPID, ttyA, "cat", home, sidA)
+	pidC, startC := waitForPaneClaudeProc(t, paneCPID, paneC, srvPID, ttyC, "", home, sidC)
 	writeSess := func(pid, start int64, sid, status, wf string) {
 		t.Helper()
 		p := filepath.Join(home, ".claude", "sessions", strconv.FormatInt(pid, 10)+".json")
@@ -481,14 +551,7 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		}
 		args = append(args, "-t", pane)
 		cmd := exec.Command(tmuxBin, args...)
-		env := make([]string, 0, len(os.Environ())+1)
-		for _, e := range os.Environ() {
-			if strings.HasPrefix(e, "TMUX=") || strings.HasPrefix(e, "TMUX_PANE=") || strings.HasPrefix(e, "TMUX_TMPDIR=") {
-				continue
-			}
-			env = append(env, e)
-		}
-		cmd.Env = append(env, "TMUX_TMPDIR="+tmpDir)
+		cmd.Env = isolatedTmuxEnv(tmpDir)
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("raw capture-pane %s failed: %v", pane, err)
@@ -498,13 +561,21 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 
 	// Wait until static screens render.
 	deadline := time.Now().Add(3 * time.Second)
+	rendered := false
+	var lastA, lastC []byte
+	var lastErrA, lastErrC error
 	for time.Now().Before(deadline) {
-		bA, errA := tmuxExec.CapturePane(context.Background(), paneA, false)
-		bC, errC := tmuxExec.CapturePane(context.Background(), paneC, false)
-		if errA == nil && strings.Contains(string(bA), "❯ 1. Yes") && errC == nil && strings.Contains(string(bC), "❯") {
+		lastA, lastErrA = tmuxExec.CapturePane(context.Background(), paneA, false)
+		lastC, lastErrC = tmuxExec.CapturePane(context.Background(), paneC, false)
+		if lastErrA == nil && strings.Contains(string(lastA), "❯ 1. Yes") && lastErrC == nil && strings.Contains(string(lastC), "❯") {
+			rendered = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !rendered {
+		t.Fatalf("static screens did not render before deadline: errA=%v screenA=%q errC=%v screenC=%q\ntmux panes:\n%s",
+			lastErrA, string(lastA), lastErrC, string(lastC), dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 
 	// 1. Byte-for-byte parity between CLI capture (card read) and corrald TmuxExecutor.CapturePane.
@@ -553,7 +624,7 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      replyGate,
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald approval reply on inactive paneA failed: exit=%d", res.Exit)
+		t.Fatalf("corrald approval reply on inactive paneA failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	if activeNow := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != paneB {
 		t.Fatalf("active pane mutated after corrald approval reply: got %s, want %s", activeNow, paneB)
@@ -601,7 +672,7 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      "free",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald text send to inactive paneC after rename failed: exit=%d", res.Exit)
+		t.Fatalf("corrald text send to inactive paneC after rename failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	var afterSend []byte
@@ -634,6 +705,6 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      replyGateAfter,
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d", res.Exit)
+		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 }

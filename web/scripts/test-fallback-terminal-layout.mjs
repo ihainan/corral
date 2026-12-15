@@ -5,7 +5,7 @@ import http from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -555,6 +555,21 @@ window.__renderHarness = function(lang) {
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/` })
     await loaded
 
+    const evalJson = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
+      return r.result.value
+    }
+    const setViewport = async (width, height, mobile) => {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 2,
+        mobile,
+      })
+      await waitViewportReady(evalJson, width, height, { mobile })
+    }
+
     const viewports = [
       { name: 'mobile', width: 375, height: 812 },
       { name: 'tablet', width: 768, height: 1024 },
@@ -562,12 +577,7 @@ window.__renderHarness = function(lang) {
     ]
     const summary = []
     for (const vp of viewports) {
-      await send('Emulation.setDeviceMetricsOverride', {
-        width: vp.width,
-        height: vp.height,
-        deviceScaleFactor: 2,
-        mobile: vp.name === 'mobile',
-      })
+      await setViewport(vp.width, vp.height, vp.name === 'mobile')
       for (const lang of ['zh', 'en']) {
         const evalRes = await send('Runtime.evaluate', {
           expression: `window.__renderHarness(${JSON.stringify(lang)})`,

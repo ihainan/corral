@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -659,6 +659,7 @@ window.__renderUnified = function(mode, theme, lang, variant) {
               { name: 'prefers-reduced-motion', value: 'reduce' },
             ],
       })
+      await waitViewportReady(evalJson, width, height, { mobile: touch })
     }
 
     await cdp('Page.enable')
