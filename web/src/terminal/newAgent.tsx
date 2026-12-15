@@ -247,12 +247,6 @@ export function NewAgentDialog({
   const preflightWaitSeqRef = useRef(0)
   const [preflightBlockedKind, setPreflightBlockedKind] = useState<Kind | null>(null)
   const [terminalUserPicked, setTerminalUserPicked] = useState(false)
-  const [queuedTerminalStart, setQueuedTerminalStart] = useState(false)
-  const queuedTerminalStartRef = useRef(false)
-  const setQueuedTerminal = (v: boolean) => {
-    queuedTerminalStartRef.current = v
-    setQueuedTerminalStart(v)
-  }
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   useEffect(() => {
@@ -303,8 +297,9 @@ export function NewAgentDialog({
   const isTerminalTarget = !parent && !hostLock && (!!terminalSessionId || (lockHost === false && !!initialHostId))
   const resolvingTerminalSession =
     isTerminalTarget && !!terminalSessionId && !resolvedTerminalHostId && !sessionsLoaded && !terminalUserPicked
+  // (That terminal is gone: the session is the user's to pick, never another host's on its own.)
   const terminalSessionNotFound =
-    isTerminalTarget && !!terminalSessionId && !resolvedTerminalHostId && sessionsLoaded
+    isTerminalTarget && !!terminalSessionId && !resolvedTerminalHostId && sessionsLoaded && !terminalUserPicked
   const terminalHostCheck =
     isTerminalTarget && resolvedTerminalHostId
       ? classifyNewAgentSessions(allSessions, { hostLock: resolvedTerminalHostId })
@@ -320,7 +315,7 @@ export function NewAgentDialog({
     [terminalTargetHostObj, allSessions],
   )
   const [sid, setSid] = useState(() => {
-    if (resolvingTerminalSession) return ''
+    if (resolvingTerminalSession || terminalSessionNotFound) return ''
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
@@ -348,9 +343,8 @@ export function NewAgentDialog({
     (!sessionsLoaded || (terminalHostCheck?.pendingState ?? 'none') !== 'none' || (!terminalHostHasReadyMux && !hostsLoaded))
   const terminalPending = resolvingTerminalSession || waitingTerminalHost
   // (A host that dropped its connection may take minutes to come back: another
-  // session can be picked meanwhile, and no Enter is kept for it.)
+  // session can be picked meanwhile.)
   const terminalHostReconnecting = waitingTerminalHost && terminalHostCheck?.pendingState === 'reconnecting'
-  const canQueueTerminalStart = terminalPending && !terminalHostReconnecting
   const terminalHostUnavailable =
     isTerminalTarget &&
     !terminalUserPicked &&
@@ -462,6 +456,7 @@ export function NewAgentDialog({
       !hostLock &&
       !terminalPending &&
       !terminalHostUnavailable &&
+      !terminalSessionNotFound &&
       !(isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId) &&
       hostsLoaded &&
       !sid &&
@@ -489,6 +484,7 @@ export function NewAgentDialog({
     terminalHostHasReadyMux,
     terminalPending,
     terminalHostUnavailable,
+    terminalSessionNotFound,
     hostsLoaded,
     herdrs,
     currentSessionId,
@@ -634,12 +630,15 @@ export function NewAgentDialog({
   )
   const [dir, setDir] = useState(() => defaultDir)
   const [dirFocused, setDirFocused] = useState(false)
-  const [dirSyncedHostId, setDirSyncedHostId] = useState<number | null>(
-    activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
-  )
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
   )
+  const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
+  const pickDir = (d: string) => {
+    cancelPendingStart()
+    dirTouchedRef.current = true
+    setDir(d)
+  }
   useEffect(() => {
     if (parent || waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId > 0 ? activeHostId : null
@@ -657,13 +656,12 @@ export function NewAgentDialog({
       setPoolError(null)
       setPoolWarnings([])
       setError('')
-    } else if (lastDirHostId.current === null && dir === '~/') {
+    } else if (lastDirHostId.current === null && !dirTouchedRef.current && dir === '~/') {
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       setDir(nextDefault)
     }
     lastDirHostId.current = hostId
-    setDirSyncedHostId(hostId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHostId, parent, waitingPreflight])
   const [kind, setKind] = useState<Kind>(
@@ -717,7 +715,6 @@ export function NewAgentDialog({
       mountedRef.current = false
       preflightWaitSeqRef.current++
       waitingPreflightRef.current = null
-      queuedTerminalStartRef.current = false
     }
   }, [])
   const cancelPreflightWait = () => {
@@ -729,7 +726,6 @@ export function NewAgentDialog({
   }
   const cancelPendingStart = () => {
     cancelPreflightWait()
-    if (queuedTerminalStartRef.current) setQueuedTerminal(false)
     setPreflightBlockedKind((prev) => (prev === null ? prev : null))
   }
   const launchSigFor = (targetSessId: string, checkDir: string, refreshTick: number) =>
@@ -862,9 +858,14 @@ export function NewAgentDialog({
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
     if (prevModelTargetRef.current !== targetKey) {
+      const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
+      const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
       prevModelTargetRef.current = targetKey
-      setModelChoice('')
-      setCustomModel('')
+      // (A model chosen while the session list was loading stays.)
+      if (!loadedOnly) {
+        setModelChoice('')
+        setCustomModel('')
+      }
     }
     setCachedModels([])
     setModelSource('none')
@@ -1161,39 +1162,6 @@ export function NewAgentDialog({
       target.focus({ preventScroll: true })
     }
   }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
-
-  const startSessionRef = useRef<() => void>(() => {})
-  useEffect(() => {
-    if (!queuedTerminalStart) return
-    if (tab !== 'new' || terminalHostUnavailable || terminalHostReconnecting || terminalSessionNotFound) {
-      setQueuedTerminal(false)
-      return
-    }
-    if (terminalPending) return
-    if (!sess && (!createKind || !selectedNewHost)) return
-    if (activeHostId > 0 && dirSyncedHostId !== activeHostId) return
-    if (!pinnedInitialKindRef.current && manualKindHost.current === null && visibleKinds.length > 0 && activeHostId > 0) {
-      const expectedKind = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, activeHostId), unknownKinds)
-      if (expectedKind && expectedKind !== kind) return
-    }
-    setQueuedTerminal(false)
-    startSessionRef.current()
-  }, [
-    queuedTerminalStart,
-    tab,
-    terminalPending,
-    terminalHostUnavailable,
-    terminalHostReconnecting,
-    terminalSessionNotFound,
-    sess,
-    createKind,
-    selectedNewHost,
-    activeHostId,
-    dirSyncedHostId,
-    visibleKinds,
-    unknownKinds,
-    kind,
-  ])
 
   const visibleOlds = useMemo(() => {
     if (!pool) return []
@@ -1953,9 +1921,6 @@ export function NewAgentDialog({
       submittingRef.current = false
     }
   }
-  startSessionRef.current = () => {
-    void startSession()
-  }
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
@@ -1981,7 +1946,6 @@ export function NewAgentDialog({
   const submitDisabled =
     busy ||
     waitingPreflight ||
-    queuedTerminalStart ||
     terminalPending ||
     terminalHostUnavailable ||
     (!sess && (!createKind || !selectedNewHost)) ||
@@ -2014,10 +1978,6 @@ export function NewAgentDialog({
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
       e.preventDefault()
-      if (canQueueTerminalStart && !busy && !waitingPreflight) {
-        setQueuedTerminal(true)
-        return
-      }
       if (!submitDisabled && !pickedPiReadOnly) void startSession()
     }
   }
@@ -2042,8 +2002,7 @@ export function NewAgentDialog({
         icon: <Folder size={15} aria-hidden="true" />,
         trail: isCurrent ? <Check size={15} /> : undefined,
         onSelect: () => {
-          cancelPendingStart()
-          setDir(d)
+          pickDir(d)
         },
       }
     })
@@ -2083,8 +2042,7 @@ export function NewAgentDialog({
             onFocus={() => setDirFocused(true)}
             onBlur={() => setDirFocused(false)}
             onChange={(e) => {
-              cancelPendingStart()
-              setDir(e.target.value)
+              pickDir(e.target.value)
             }}
           />
           {!dirFocused && displayDir && (
@@ -2154,10 +2112,6 @@ export function NewAgentDialog({
     if (e.nativeEvent?.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault()
-      if (canQueueTerminalStart && !busy && !waitingPreflight) {
-        setQueuedTerminal(true)
-        return
-      }
       if (!submitDisabled) void startSession()
       return
     }
@@ -2615,7 +2569,7 @@ export function NewAgentDialog({
           <div className="field">
             <span>{t('newAgent.where')}</span>
             <div className="new-agent-session-static" role="status" aria-busy="true">
-              {t('newAgent.loadingSessions')}
+              {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
             </div>
           </div>
         )}
@@ -3095,7 +3049,7 @@ export function NewAgentDialog({
             <button
               type="submit"
               className="btn btn-primary"
-              aria-busy={busy || waitingPreflight || queuedTerminalStart || undefined}
+              aria-busy={busy || waitingPreflight || undefined}
               disabled={submitDisabled}
             >
               {t(
@@ -3103,7 +3057,7 @@ export function NewAgentDialog({
                   ? 'newAgent.checking'
                   : creatingSession
                     ? 'newAgent.creatingSession'
-                    : busy || waitingPreflight || queuedTerminalStart
+                    : busy || waitingPreflight
                       ? 'newAgent.starting'
                       : tab === 'resume' && pickedRunning && !copying
                         ? 'newAgent.openRunning'
@@ -3113,7 +3067,7 @@ export function NewAgentDialog({
                             ? 'newAgent.resume'
                             : 'newAgent.start',
               )}
-              {tab === 'new' && !busy && !waitingPreflight && !queuedTerminalStart && !terminalPending && !checkingUncertain && !creatingSession && (
+              {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
                 <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
               )}
             </button>
@@ -3126,8 +3080,7 @@ export function NewAgentDialog({
           sessionId={hostHelperSess.id}
           initialPath={dir}
           onSelect={(pickedDir) => {
-            cancelPendingStart()
-            setDir(pickedDir)
+            pickDir(pickedDir)
           }}
           onClose={() => setDirPickerOpen(false)}
           returnFocus={() => browseDirBtn.current}
@@ -3140,8 +3093,7 @@ export function NewAgentDialog({
           initialDir={dir}
           runningAgents={hostRunningAgents}
           onSelect={(pickedDir) => {
-            cancelPendingStart()
-            setDir(pickedDir)
+            pickDir(pickedDir)
           }}
           onClose={() => setWtPickerOpen(false)}
           returnFocus={() => wtPickerBtn.current}

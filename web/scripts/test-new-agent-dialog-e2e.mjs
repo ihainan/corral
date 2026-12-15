@@ -1882,18 +1882,27 @@ try {
   assert.equal(r3PendingState.path, '/agents', 'R3-1a: navigated to /agents')
   assert.ok(r3PendingState.loadingText.length > 0, `R3-1a: session field must show loading state while sessions pending (${JSON.stringify(r3PendingState)})`)
   assert.equal(r3PendingState.submitDisabled, true, 'R3-1a: Start button must be disabled while resolving terminal target')
-  // Press Enter immediately while /api/sessions is STILL held -> must NOT launch to Host 1!
+  // Enter while /api/sessions is STILL held starts nothing, then or later: which host,
+  // agent and folder it would be is not known yet. What was typed meanwhile stays.
+  const setField = (sel, v) => evalJson(`(() => {
+    const el = document.querySelector(${JSON.stringify(sel)});
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(v)});
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await setField('#new-agent-dir-input', '/tmp')
+  await setField('#new-agent-dir-input', '~/')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
-    'R3-1a: Enter remembered while terminal target resolves',
-  )
-  const r3ReqsBeforeRelease = (await getRequests()).filter((r) => r.kind === 'start-agent')
-  assert.equal(r3ReqsBeforeRelease.length, 0, 'R3-1a: zero start-agent requests before /api/sessions resolves')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   await setGate({ name: 'sessions', hold: false })
+  await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'R3-1a: Start enabled once /api/sessions resolved')
+  await new Promise((res) => setTimeout(res, 600))
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1a: an Enter pressed while loading starts nothing later')
+  assert.equal(await evalJson(`document.getElementById('new-agent-dir-input').value`), '~/', 'R3-1a: a folder typed while loading is kept, "~/" too')
+  await setField('#new-agent-dir-input', BETA_DIR)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   await waitForFn(
     async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1,
-    'R3-1a: start-agent fired after /api/sessions resolved',
+    'R3-1a: Enter starts it once the list is there',
   )
   const r3Launch = (await getRequests()).filter((r) => r.kind === 'start-agent')[0]
   assert.equal(r3Launch.sid, 'sess-b', `R3-1a: must start on sess-b (Host B), NOT Host A (${JSON.stringify(r3Launch)})`)
@@ -1970,6 +1979,22 @@ try {
   await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1c: nothing was started')
   await closeDialogViaEsc('R3-1c')
+
+  // R3-1d. The terminal's session is gone from the list: no other host's session is put in
+  //        its place; the user picks one.
+  await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/t/sess-closed' })
+  await waitFor(`Boolean(document.querySelector('.rail button, .rail a, .term-bar button'))`, 'R3-1d: page mounted')
+  await evalJson(`document.activeElement?.blur()`)
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitFor(`/disconnected or closed/.test(document.querySelector('.new-agent-dialog .new-agent-field-err')?.textContent || '')`, 'R3-1d: says the session is gone')
+  assert.equal(await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').disabled`), true, 'R3-1d: Start waits for a pick')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1d: nothing started elsewhere')
+  await evalJson(`document.getElementById('new-agent-session-select').click()`)
+  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1d: sessions offered')
+  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
+  await closeDialogViaEsc('R3-1d')
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
   //        while waiting for preflight must NOT cancel or overwrite frozen Claude start.
