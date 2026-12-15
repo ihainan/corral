@@ -5062,7 +5062,7 @@ const zh = {
   'llm.conn.configure': '配置',
   'llm.conn.edit': '修改',
   // herdr-borrow
-  'newAgent.worktree': '在独立的 worktree 里开（不影响当前目录的改动）',
+  'newAgent.worktree': '在独立的 git worktree 里开（不影响当前目录的改动）',
   'newAgent.worktreeHint': '目录必须是 git 仓库；worktree 由 {agent} 创建和管理。',
   'newAgent.worktreeHintHerdr': '目录必须是 git 仓库；herdr 会创建独立的 worktree。',
   'newAgent.worktreeBranch': 'Worktree 分支名（可选）',
