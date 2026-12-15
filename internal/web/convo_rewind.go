@@ -1394,8 +1394,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	outcome, reason := "refused", ""
 	defer func() {
 		if reason == "pane_moved" || reason == "pane_not_in_session" {
-			s.revokeTmuxPaneState(sess, b.Pane)
-			s.nudgeTmuxWatch(sess)
+			s.revokeTmuxPaneMoved(sess, b.Pane)
 		} else if reason == "terminal_changed" || reason == "process_changed" || reason == "session_changed" {
 			s.convoRelocNow(sess, b.Pane)
 		}

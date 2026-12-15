@@ -22,7 +22,8 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { api, authGen, isActiveSessionState, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
+import { api, authGen, isActiveSessionState, onAuthChange, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { joinClause, joinLabel, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
@@ -44,9 +45,9 @@ import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
-import { noteSessions, noteVisibleHosts, sessionAgents, waitingAgents } from '../terminal/agents'
+import { noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
-import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
+import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
@@ -110,73 +111,26 @@ export function HostsPage() {
 
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
-  const alive = useRef(true)
-  const sessionsRefresher = useRef<SerializedRefresher | null>(null)
-  const runRefreshSessionsOnce = useCallback(() => {
-    const gen = authGen()
-    const ours = () => alive.current && gen === authGen()
-    const pShared = api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000 })
-      .then((l) => {
-        if (!ours()) return
-        setShared(l)
-        setSharedFailed(false)
-      })
-      .catch(() => {
-        if (!ours()) return
-        setSharedFailed(true)
-      })
-    // (Told to the navigation too: its count of agents waiting is this list's.)
-    const pSessions = api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 })
-      .then((x) => {
-        if (!ours()) return
-        setSessions(x)
-        setSessLoaded(true)
-        setSessFailed(false)
-        noteSessions(x)
-      })
-      .catch(() => {
-        if (!ours()) return
-        setSessFailed(true)
-        noteSessions(null)
-      })
-    return Promise.allSettled([pShared, pSessions]).then(() => undefined)
-  }, [])
-  useEffect(() => {
-    alive.current = true
-    const r = createSerializedRefresher(runRefreshSessionsOnce)
-    sessionsRefresher.current = r
-    return () => {
-      alive.current = false
-      r.stop()
-      if (sessionsRefresher.current === r) sessionsRefresher.current = null
-    }
-  }, [runRefreshSessionsOnce])
-  const refreshSessions = useCallback(() => {
-    if (!sessionsRefresher.current) {
-      sessionsRefresher.current = createSerializedRefresher(runRefreshSessionsOnce)
-    }
-    return sessionsRefresher.current.trigger()
-  }, [runRefreshSessionsOnce])
+  const hostsRef = useRef<Host[] | null>(null)
+  hostsRef.current = hosts
+  const sessLoadedRef = useRef(false)
+  const sharedLoadedRef = useRef(false)
+  const hostsCtlRef = useRef<LoadRetryController | null>(null)
+  const sessionsCtlRef = useRef<LoadRetryController | null>(null)
+  const sharedCtlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
-    const gen = authGen()
-    const hintSeq = installHintSyncSeq()
-    api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 })
-      .then((h) => {
-        if (!alive.current || gen !== authGen()) return
-        const synced = h.map((item) => ({
-          ...item,
-          install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
-        }))
-        setHosts(synced)
-        setFailed(false)
-        noteVisibleHosts(synced.map((x) => x.id))
-      })
-      .catch(() => {
-        if (!alive.current || gen !== authGen()) return
-        setFailed(true)
-      })
-    void refreshSessions()
-  }, [refreshSessions])
+    hostsCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+    sessionsCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+    sharedCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+  }, [])
+  const retryHosts = useCallback(() => {
+    hostsCtlRef.current?.retryNow()
+  }, [])
+  const retrySessions = useCallback(() => {
+    sessionsCtlRef.current?.retryNow()
+    sharedCtlRef.current?.retryNow()
+  }, [])
   const markHostMuted = useCallback(
     (hostId: number) => {
       setHosts((list) => list?.map((x) => (x.id === hostId ? { ...x, install_hints_muted: true } : x)) ?? null)
@@ -186,22 +140,122 @@ export function HostsPage() {
   )
 
   useEffect(() => {
-    load()
-    const onVisible = () => document.visibilityState === 'visible' && load()
-    document.addEventListener('visibilitychange', onVisible)
-    const timer = setInterval(() => document.visibilityState === 'visible' && refreshSessions(), 10000)
+    let hintSeq = installHintSyncSeq()
+    const hostsCtl = createLoadRetryController<Host[]>({
+      load: (signal) => {
+        hintSeq = installHintSyncSeq()
+        return api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
+      hasData: () => hostsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (h) => {
+        if (!Array.isArray(h)) throw new Error('invalid hosts payload')
+        const synced = h.map((item) => ({
+          ...item,
+          install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
+        }))
+        hostsRef.current = synced
+        setHosts(synced)
+        setFailed(false)
+        noteVisibleHosts(synced.map((x) => x.id))
+      },
+      onError: () => {
+        setFailed(true)
+      },
+    })
+    let sessAt = 0
+    let sessReqSeq = 0
+    const sessionsCtl = createLoadRetryController<SessionInfo[]>({
+      load: (signal) => {
+        sessAt = 0
+        sessReqSeq = sessionsUpdateSeq()
+        return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+          onResponse: (r) => (sessAt = readAt(r)),
+        })
+      },
+      hasData: () => sessLoadedRef.current,
+      isHidden: () => document.hidden,
+      selfRetry: false,
+      getAuthGen: authGen,
+      onSuccess: (x) => {
+        if (!Array.isArray(x)) throw new Error('invalid sessions payload')
+        if (noteSessions(x, sessAt) || !sessLoadedRef.current) {
+          sessLoadedRef.current = true
+          setSessions(x)
+          setSessLoaded(true)
+          setSessFailed(false)
+        }
+      },
+      onError: () => {
+        if (noteSessions(null, 0, sessReqSeq) || !sessLoadedRef.current) setSessFailed(true)
+      },
+    })
+    const sharedCtl = createLoadRetryController<SharedSession[]>({
+      load: (signal) => api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => sharedLoadedRef.current,
+      isHidden: () => document.hidden,
+      selfRetry: false,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        if (!Array.isArray(l)) throw new Error('invalid shared payload')
+        sharedLoadedRef.current = true
+        setShared(l)
+        setSharedFailed(false)
+      },
+      onError: () => {
+        setSharedFailed(true)
+      },
+    })
+    hostsCtlRef.current = hostsCtl
+    sessionsCtlRef.current = sessionsCtl
+    sharedCtlRef.current = sharedCtl
+    const unbindHosts = bindLoadRetryBrowserEvents(hostsCtl, onAuthChange)
+    const unbindSessions = bindLoadRetryBrowserEvents(sessionsCtl, onAuthChange)
+    const unbindShared = bindLoadRetryBrowserEvents(sharedCtl, onAuthChange)
+
+    hostsCtl.trigger()
+    sessionsCtl.trigger()
+    sharedCtl.trigger()
+
+    const onResume = () => {
+      if (document.hidden) return
+      if (hostsRef.current !== null) hostsCtl.trigger({ source: 'resume' })
+      if (sessLoadedRef.current) sessionsCtl.trigger({ source: 'resume' })
+      if (sharedLoadedRef.current) sharedCtl.trigger({ source: 'resume' })
+    }
+    document.addEventListener('visibilitychange', onResume)
+    window.addEventListener('online', onResume)
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      sessionsCtl.trigger({ source: 'poll' })
+      sharedCtl.trigger({ source: 'poll' })
+    }, 10000)
     const coalescer = createAgentsHintCoalescer({
       isHidden: () => document.hidden,
-      onFlush: () => void refreshSessions(),
+      onFlush: () => {
+        sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
+        sharedCtl.trigger({ source: 'push', queueIfInFlight: true })
+      },
     })
     const offAgents = onPushAgents(() => coalescer.trigger())
     return () => {
-      document.removeEventListener('visibilitychange', onVisible)
+      document.removeEventListener('visibilitychange', onResume)
+      window.removeEventListener('online', onResume)
       clearInterval(timer)
       offAgents()
       coalescer.cancel()
+      unbindHosts()
+      unbindSessions()
+      unbindShared()
+      if (hostsCtlRef.current === hostsCtl) hostsCtlRef.current = null
+      if (sessionsCtlRef.current === sessionsCtl) sessionsCtlRef.current = null
+      if (sharedCtlRef.current === sharedCtl) sharedCtlRef.current = null
     }
-  }, [load, refreshSessions])
+  }, [])
 
   useEffect(() => {
     if (!hosts?.length) return
@@ -551,7 +605,7 @@ export function HostsPage() {
           {shownShared.length > 0 && <span className="hosts-sec-count">{shownShared.length}</span>}
         </h2>
       </div>
-      {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={() => void refreshSessions()} />}
+      {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={retrySessions} />}
       {shownShared.length > 0 && (
         <ul className="hosts-group">
           {shownShared.map((s) => (
@@ -621,7 +675,7 @@ export function HostsPage() {
         <div className="hosts-wrap">
           {sessFailed && (
             <div className="hosts-stale-bar">
-              <button type="button" className="link-btn quiet-note" onClick={refreshSessions}>
+              <button type="button" className="link-btn quiet-note" onClick={retrySessions}>
                 {t('hosts.sessionsStale')}
               </button>
             </div>
@@ -652,7 +706,7 @@ export function HostsPage() {
             </div>
           )}
 
-          {failed && <LoadError onRetry={load} text={t('hosts.loadFailed')} />}
+          {failed && <LoadError onRetry={retryHosts} text={t('hosts.loadFailed')} />}
           {hosts === null && !failed && <p className="loading">{t('common.loading')}</p>}
 
           {noSearchMatch && (

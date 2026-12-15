@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../api'
 import {
+  acquireHostCorraldFirstLoad,
   getHostCorrald,
   publishHostCorrald,
   readCachedCorrald,
@@ -49,6 +50,9 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
     [hostId, toast],
   )
 
+  const handleStatusRef = useRef(handleStatus)
+  handleStatusRef.current = handleStatus
+
   const fetchOnce = useCallback(
     async (signal?: AbortSignal) => {
       try {
@@ -66,15 +70,13 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
     const cached = readCachedCorrald(hostId)
     prevRef.current = cached?.status ?? null
     setStatus(cached?.status ?? null)
-    const unsub = subscribeHostCorrald(hostId, (s) => handleStatus(s))
-    if (cached?.unavailable) return unsub
-    const ctl = new AbortController()
-    if (!cached) void fetchOnce(ctl.signal)
+    const unsub = subscribeHostCorrald(hostId, (s) => handleStatusRef.current(s))
+    const release = acquireHostCorraldFirstLoad(hostId)
     return () => {
       unsub()
-      ctl.abort()
+      release()
     }
-  }, [hostId, fetchOnce, handleStatus])
+  }, [hostId])
 
   // Poll at 1 s only while an active operation (e.g. updating) is running and tab is visible.
   const poll = shouldPollCorrald(status)
