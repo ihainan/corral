@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:98b603a2df49 -->
+<!-- i18n-source: CHANGELOG.md sha256:6c5acbaefcdb -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -39,6 +39,7 @@
 
 ### 变更
 
+- **菜单按按钮所在侧展开**：桌面端弹出菜单（`Popover` / `Menu` / `MenuLayer`）、对话页状态栏/输入框弹层（`Runs`）与桌面端会话信息弹卡（`SessionCard`）现统一通过纯函数 `placePopoverLeft` 决定展开方向——按钮中心位于视口左半边时左边缘对齐按钮并向右展开（不再偏左盖住左侧导航栏），位于右半边时保持右边缘对齐按钮向左展开；选定一侧离视口边缘不足边距时切换另一侧，两侧都放不下再夹入可视区；打开期间异步加载变宽时保持已选一侧不左右跳动，缩放时自动考虑 `visualViewport` 可视边界，同时保持右键定点菜单（`at="point"`）与手机底部面板行为不变。
 - **「新智能体」对话框分离模型与思考级别选择、统一模型图标并从恢复列表移除 Pi**：
   - 将**新智能体**对话框中的模型项拆分为并排的**模型**与**思考级别**两个 `ListboxSelect` 选择框（边框、高度与圆角与上方目录输入框一致）：每个模型只占一行，不再按「模型 × 级别」摊平；**思考级别**仅展示当前所选模型支持的级别（Claude Code 复用对话页同一级别表且对 Haiku 等不支持模型禁用；Codex 从 `models_cache.json` 读取 `supported_reasoning_levels` 与 `default_reasoning_level`，原样保留 `Ultra`、`Persistent` 等未知级别并首字母大写展示；Devin 与 Antigravity 按模型分组展示变体；OpenCode 不支持启动时指定级别，隐藏级别框并让模型框占满整行）。默认项直接展示解析后的主机配置模型名、图标与「来自主机配置」说明；选择**输入其他模型…**时 Claude/Codex 提供通用级别，其余隐藏。`POST /api/sessions/{id}/agents` 新增可选白名单字段 `effort`（Claude Code 传 `--effort <级别>`，Codex 传 `-c model_reasoning_effort="<级别>"`，Devin 与 Antigravity 以对应变体 slug 传 `--model`，同步覆盖 `herdr` 与 `tmux` 两条启动路径，非法值返回 `400 invalid_effort`），并纳入幂等签名、草稿变更保护与重试快照。
   - 全站模型展示统一改用 `modelMark` / `ModelGlyph`（替换模型选择中的 `LlmProviderIcon` / `inferModelProvider`，设置页 LLM 服务商连接图标保持不变）：Claude/Opus/Sonnet/Haiku/Fable 统一使用 Claude 图标，按词边界且忽略 `opencode-go/` 等前缀覆盖 OpenAI/Codex、Gemini/Gemma、DeepSeek、Kimi/Moonshot、GLM/Zhipu、Qwen、Grok、混元/`hy*`、LongCat、MiniMax、MiMo、StepFun、Meta/Muse、NVIDIA/Nemotron、Mistral、豆包/Seed、Devin（`swe`/`adaptive`/`fusion`）与 Cohere，未知模型一律回退中性 `Cpu` 图标，不留空白行。
