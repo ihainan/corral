@@ -217,7 +217,7 @@ import { ListboxSelect } from './src/components/ListboxSelect'
 import { Menu, MenuLayer } from './src/components/ui'
 ${hasPicChipExport ? `import { PicChip } from './src/terminal/Conversation'` : ''}
 
-const LONG_PATH = '/home/ihainan/shared/projects/corral-very-long-workspace-directory-name/packages/web/src/components/deeply/nested/path/for/scroll-reset-repro'
+const LONG_PATH = '/home/dev/projects/corral-very-long-workspace-directory-name/packages/web/src/components/deeply/nested/path/for/scroll-reset-repro'
 
 const OPTIONS = Array.from({ length: 16 }, (_, i) => ({
   value: 'sess-' + i,

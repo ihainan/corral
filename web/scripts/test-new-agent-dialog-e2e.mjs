@@ -103,8 +103,8 @@ function readBody(req) {
   })
 }
 
-const LONG_DIR_PATH = '/home/ihainan/shared/projects/corral-monorepo-workspace/packages/web/src/components/terminal'
-const CUR_CONVO_DIR = '/home/ihainan/shared/projects/corral-work'
+const LONG_DIR_PATH = '/home/dev/projects/corral-monorepo-workspace/packages/web/src/components/terminal'
+const CUR_CONVO_DIR = '/home/dev/projects/corral-work'
 const BETA_DIR = '/srv/beta-service'
 const LOST_SESS_DIR = '/srv/lost-session-dir'
 
@@ -117,7 +117,7 @@ function createMockServerState() {
   let agentCount = 5 // 5 | 4 | 3
   let preflightMode = 'ok' // 'ok' | 'missing_dir' | 'missing_agent' | 'all_missing' | 'no_mux'
   let lostSessMode = 'none' // 'none' | 'active' | 'lost'
-  let host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH]
+  let host1RecentDirs = [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH]
   let host1StaleClaudeUnknown = false
   let plainShellHost3 = false
   let betaReconnecting = false
@@ -263,7 +263,7 @@ function createMockServerState() {
                   status: 'idle',
                   title: 'API Cleanup',
                   since: nowMs - 60_000,
-                  cwd: host1RecentDirs[1] ?? '/home/ihainan/shared/projects/corral-api',
+                  cwd: host1RecentDirs[1] ?? '/home/dev/projects/corral-api',
                   session: 'c-a1',
                 },
               ],
@@ -445,7 +445,7 @@ function createMockServerState() {
   const makeConversation = (sid, pane) => {
     const isB = sid === 'sess-b'
     const isLost = sid === 'sess-lost'
-    const cwd = isLost ? LOST_SESS_DIR : isB ? BETA_DIR : sid === 'sess-a1' ? '/home/ihainan/shared/projects/corral-api' : CUR_CONVO_DIR
+    const cwd = isLost ? LOST_SESS_DIR : isB ? BETA_DIR : sid === 'sess-a1' ? '/home/dev/projects/corral-api' : CUR_CONVO_DIR
     return {
       available: true,
       bind: { pane: pane || 'w2:p1', pid: 4100, start: 100, session: `c-${sid}`, agent: isB ? 'codex' : 'claude' },
@@ -804,8 +804,8 @@ function createMockServerState() {
             {
               id: 'codex-sess-002',
               kind: 'codex',
-              dir: '/home/ihainan/shared/projects/corral-api',
-              repo: '/home/ihainan/shared/projects/corral-api',
+              dir: '/home/dev/projects/corral-api',
+              repo: '/home/dev/projects/corral-api',
               modified: nowMs - 2 * 3600_000,
               title: 'Verify preflight agent-launch-info contract',
               first: 'Check preflight directory and agent checks on remote host',
@@ -851,7 +851,7 @@ function createMockServerState() {
           current_path: CUR_CONVO_DIR,
           worktrees: [
             { path: CUR_CONVO_DIR, branch: 'main', main: true },
-            { path: '/home/ihainan/shared/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
+            { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
           ],
         })
       }
@@ -1146,7 +1146,7 @@ try {
     agentCount = 5,
     preflightMode = 'ok',
     lostSessMode = 'none',
-    host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1RecentDirs = [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
     host1StaleClaudeUnknown = false,
     plainShellHost3 = false,
     betaReconnecting = false,
@@ -1436,7 +1436,7 @@ try {
     mobile: false,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
-        '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', '~/shared/projects/corral-api'],
+        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', '~/shared/projects/corral-api'],
       }),
     },
   })
@@ -1484,14 +1484,14 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
-  //     AND Item 7: ~/shared/projects/corral-api and /home/ihainan/shared/projects/corral-api stay separate!
+  //     AND Item 7: ~/shared/projects/corral-api and /home/dev/projects/corral-api stay separate!
   await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
   await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'recent dirs menu opened')
   const recentLabels = await evalJson(
     `[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim())`,
   )
   assert.ok(
-    recentLabels.includes('/home/ihainan/shared/projects/corral-api') && recentLabels.includes('~/shared/projects/corral-api'),
+    recentLabels.includes('/home/dev/projects/corral-api') && recentLabels.includes('~/shared/projects/corral-api'),
     `Item 7: ~/x and /home/<user>/x must NOT be merged in recent menu (${JSON.stringify(recentLabels)})`,
   )
   await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
@@ -1539,7 +1539,7 @@ try {
   await waitFor(`document.querySelector('.new-agent-dir-display-text')?.textContent === '~/my   spaced   dir'`, 'unfocused dir shows spaced path')
   const dirWhiteSpace = await evalJson(`getComputedStyle(document.querySelector('.new-agent-dir-display-text')).whiteSpace`)
   assert.equal(dirWhiteSpace, 'pre', 'Item 10: unfocused dir display must use white-space: pre to preserve space runs')
-  // Focus again, set CUR_CONVO_DIR, type '/sub' -> verify '/home/ihainan/shared/projects/corral-work/sub' is sent!
+  // Focus again, set CUR_CONVO_DIR, type '/sub' -> verify '/home/dev/projects/corral-work/sub' is sent!
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-dir-input');
     inp.focus();
@@ -1864,7 +1864,7 @@ try {
     mobile: false,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
-        '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
       }),
     },
   })
@@ -1923,7 +1923,7 @@ try {
     target.click();
   })()`)
   await waitFor(
-    `document.getElementById('new-agent-dir-input')?.value === '/home/ihainan/shared/projects/corral-api'`,
+    `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/corral-api'`,
     'recent dir menu updated folder value',
   )
 
@@ -1974,7 +1974,7 @@ try {
     agentCount: 5,
     preflightMode: 'ok',
     lostSessMode: 'none',
-    host1RecentDirs: [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1RecentDirs: [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
     host1StaleClaudeUnknown: false,
     plainShellHost3: false,
     extraSessionOnHost1: false,
@@ -2806,7 +2806,7 @@ try {
             height: vp.height,
             mobile: vp.mobile,
             agentCount,
-            host1RecentDirs: [LONG_DIR_PATH, CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api'],
+            host1RecentDirs: [LONG_DIR_PATH, CUR_CONVO_DIR, '/home/dev/projects/corral-api'],
           })
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
           await waitForDialogOpen(`geometry ${vp.width} ${lang} ${theme} ${agentCount}`)

@@ -3131,7 +3131,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await cdp('Page.bringToFront')
           await openFullNewAgentDialog('hostsess E2E')
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: NewAgentDialog opened')
-          const longDirPath = '/home/ihainan/shared/projects/corral-very-long-workspace-directory-name/packages/web/src/components/terminal'
+          const longDirPath = '/home/dev/projects/corral-very-long-workspace-directory-name/packages/web/src/components/terminal'
           const dirScrollPrep = await evalJson(`(async () => {
             const inp = document.getElementById('new-agent-dir-input');
             const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
