@@ -2,19 +2,61 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/netguard"
+	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
+	"github.com/ihainan/corral/internal/vault"
 )
+
+type sfTestClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newSFTestClock(t0 time.Time) *sfTestClock {
+	return &sfTestClock{t: t0}
+}
+
+func (c *sfTestClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *sfTestClock) add(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+	return c.t
+}
 
 func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T) {
 	h := newHarness(t)
 	var logBuf bytes.Buffer
 	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	h.srv.screenFallbacks.nowFn = func() time.Time { return now }
+	clk := newSFTestClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
 	member := h.member(admin, "bob")
@@ -39,6 +81,7 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 		"lines":      18,
 		"rule":       "review_bad_tail",
 		"fail_line":  17,
+		"fail_index": 1,
 		"fail_shape": "SecretPassword42 中文内容",
 		"shapes": []string{
 			"❯ 1. Submit answers",
@@ -74,13 +117,14 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 	// 3. Duplicate shape within 10 minutes is deduplicated (no second log line),
 	// while total counter increments.
 	logBuf.Reset()
-	now = now.Add(5 * time.Minute)
+	clk.add(5 * time.Minute)
 	r = member.do("POST", "/api/telemetry/screen-fallback", map[string]any{
 		"agent":      "claude",
 		"lines":      18,
 		"rule":       "review_bad_tail",
 		"fail_line":  17,
-		"fail_shape": "OtherTestValue77 别的字啊", // same structural shape as "SecretPassword42 中文内容"!
+		"fail_index": 1,
+		"fail_shape": "OtherTestValue77 别的字啊",
 		"shapes": []string{
 			"❯ 1. Submit answers",
 			longRaw,
@@ -101,12 +145,13 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 	}
 
 	// 4. After 10 minutes elapse, same shape logs again with suppressed=1.
-	now = now.Add(5*time.Minute + time.Second)
+	clk.add(5*time.Minute + time.Second)
 	r = member.do("POST", "/api/telemetry/screen-fallback", map[string]any{
 		"agent":      "claude",
 		"lines":      18,
 		"rule":       "review_bad_tail",
 		"fail_line":  17,
+		"fail_index": 1,
 		"fail_shape": "SecretPassword42 中文内容",
 		"shapes": []string{
 			"❯ 1. Submit answers",
@@ -139,7 +184,7 @@ func TestScreenFallbackEndpointAuthPrivacyDedupRateLimitAndSizeCap(t *testing.T)
 
 	// 6. Per-user per-minute rate limit: 30 requests/min allowed, 31st -> 429;
 	// another user is unaffected.
-	now = now.Add(2 * time.Minute)
+	clk.add(2 * time.Minute)
 	for i := 0; i < screenFallbackRatePerMin; i++ {
 		r = admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
 			"agent": "claude",
@@ -171,8 +216,8 @@ func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
 	var logBuf bytes.Buffer
 	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
 
-	now := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
-	h.srv.screenFallbacks.nowFn = func() time.Time { return now }
+	clk := newSFTestClock(time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
 
@@ -233,7 +278,7 @@ func TestScreenFallbackStrictWhitelistAndRuleDedupBypass(t *testing.T) {
 	// Verify 1024-entry dedup table cap is still enforced.
 	var tr screenFallbackTracker
 	for i := 0; i < screenFallbackMaxEntries+50; i++ {
-		tr.record(strings.Repeat("a", 8)+string(rune('0'+i%10))+string(rune('a'+(i/10)%26))+string(rune('A'+(i/260)%26)), now)
+		tr.record(strings.Repeat("a", 8)+string(rune('0'+i%10))+string(rune('a'+(i/10)%26))+string(rune('A'+(i/260)%26)), clk.now())
 	}
 	tr.mu.Lock()
 	gotLen := len(tr.seen)
@@ -253,4 +298,1054 @@ var noTimeLogOpts = &slog.HandlerOptions{
 		}
 		return a
 	},
+}
+
+// TestScreenFallbackCoarseSignatureSharedFixture verifies Go matches the exact
+// shared fixture also tested by web/scripts/test-screen-fallback.mjs (TS).
+func TestScreenFallbackCoarseSignatureSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "screen_fallback_coarse_cases.json"))
+	if err != nil {
+		t.Fatalf("read shared coarse fixture: %v", err)
+	}
+	var fx struct {
+		Lines []struct {
+			Name   string `json:"name"`
+			Folded string `json:"folded"`
+			Want   string `json:"want"`
+		} `json:"lines"`
+		Signatures []struct {
+			Name          string   `json:"name"`
+			Agent         string   `json:"agent"`
+			Rule          string   `json:"rule"`
+			FailShape     string   `json:"fail_shape"`
+			Shapes        []string `json:"shapes"`
+			WantSignature string   `json:"want_signature"`
+		} `json:"signatures"`
+	}
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatalf("unmarshal shared coarse fixture: %v", err)
+	}
+	for _, tc := range fx.Lines {
+		if got := coarsenShapeLine(tc.Folded); got != tc.Want {
+			t.Errorf("coarsenShapeLine(%s: %q) = %q, want %q", tc.Name, tc.Folded, got, tc.Want)
+		}
+	}
+	for _, tc := range fx.Signatures {
+		if got := coarseFallbackSignature(tc.Agent, tc.Rule, tc.FailShape, tc.Shapes); got != tc.WantSignature {
+			t.Errorf("coarseFallbackSignature(%s) =\n%q\nwant:\n%q", tc.Name, got, tc.WantSignature)
+		}
+	}
+}
+
+// foldNonBlankLines mirrors screenFallback.ts tail folding for real captured fixtures.
+func foldNonBlankLines(screen string, maxLines int) []string {
+	rawLines := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
+	nonBlank := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) != "" {
+			nonBlank = append(nonBlank, foldShapeLine(l))
+		}
+	}
+	if len(nonBlank) > maxLines {
+		nonBlank = nonBlank[len(nonBlank)-maxLines:]
+	}
+	return nonBlank
+}
+
+// TestScreenFallbackCoarseGroupingRealFixtures uses real terminal screen captures
+// from internal/convo/testdata to verify that variations in wording, body line
+// count, option count (2 vs 4), and terminal width (60 vs 120) collapse into one
+// shape_hash with accumulating counts and coherent latest sample replacement,
+// while distinct rules, failing line structures, and footer hints stay separate.
+func TestScreenFallbackCoarseGroupingRealFixtures(t *testing.T) {
+	askRealRaw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-semantic", "real-2.1.341-askmulti-q1.txt"))
+	if err != nil {
+		t.Fatalf("read real-2.1.341-askmulti-q1.txt: %v", err)
+	}
+	reviewRealRaw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-semantic", "real-2.1.340-longask-review-all.txt"))
+	if err != nil {
+		t.Fatalf("read real-2.1.340-longask-review-all.txt: %v", err)
+	}
+	wrap60Raw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-wrap", "2.1.341-60x40-ask-two-visible.txt"))
+	if err != nil {
+		t.Fatalf("read 2.1.341-60x40-ask-two-visible.txt: %v", err)
+	}
+	wrap140Raw, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "prompt-wrap", "2.1.341-140x40-ask-two-visible.txt"))
+	if err != nil {
+		t.Fatalf("read 2.1.341-140x40-ask-two-visible.txt: %v", err)
+	}
+
+	// Slice from the horizontal dialog divider in the real capture so we inspect the
+	// actual dialog lines (11 real non-empty lines + 1 trailing fail line = 12 tail lines).
+	extractDialog := func(raw []byte) string {
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		for i, l := range lines {
+			if strings.HasPrefix(l, "────") {
+				return strings.Join(lines[i:], "\n")
+			}
+		}
+		return strings.TrimRight(string(raw), "\n")
+	}
+
+	h := newHarness(t)
+	clk := newSFTestClock(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
+	admin := h.admin()
+
+	// Variant A: real 2.1.341 ask dialog (width 100, 4 options) with an unrecognized status tail.
+	screenA := extractDialog(askRealRaw) + "\n  Unexpected trailing notice alpha 42"
+	shapesA := foldNonBlankLines(screenA, 24)
+	rA := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      len(strings.Split(screenA, "\n")),
+		"rule":       "ask_bad_tail",
+		"fail_line":  len(strings.Split(screenA, "\n")) - 1,
+		"fail_index": len(shapesA) - 1,
+		"fail_shape": foldShapeLine("  Unexpected trailing notice alpha 42"),
+		"shapes":     shapesA,
+	})
+	mustStatus(t, rA, http.StatusOK, "variant A")
+	hashA, _ := rA.json()["shape_hash"].(string)
+
+	// Variant B: same dialog structure at width 60, different question wording,
+	// 2 lines of question body instead of 1, and only 2 options (instead of 4).
+	screenB := strings.Join([]string{
+		strings.Repeat("─", 60),
+		"  Ask  Storage   Region   Submit",
+		"  Which storage backend should this cluster use",
+		"  for regional replication?",
+		"  ❯ 1. NVMe local",
+		"       Fast, low latency",
+		"    2. Object store",
+		"       Durable, archived",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"  Another completely different trailing status beta 9999",
+	}, "\n")
+	shapesB := foldNonBlankLines(screenB, 24)
+	clk.add(time.Minute)
+	rB := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      10,
+		"rule":       "ask_bad_tail",
+		"fail_line":  9,
+		"fail_index": len(shapesB) - 1,
+		"fail_shape": foldShapeLine("  Another completely different trailing status beta 9999"),
+		"shapes":     shapesB,
+	})
+	mustStatus(t, rB, http.StatusOK, "variant B (width 60, 2 opts, 2 question lines)")
+	hashB, _ := rB.json()["shape_hash"].(string)
+	if hashB != hashA {
+		t.Fatalf("width-60 2-option variant did not merge with real ask dialog:\nA sig:\n%s\nB sig:\n%s",
+			coarseFallbackSignature("claude", "ask_bad_tail", foldShapeLine("  Unexpected trailing notice alpha 42"), shapesA),
+			coarseFallbackSignature("claude", "ask_bad_tail", foldShapeLine("  Another completely different trailing status beta 9999"), shapesB))
+	}
+	if rB.json()["deduped"] != true {
+		t.Fatalf("10m log dedup must use the same coarse shape_hash (got deduped=%v)", rB.json()["deduped"])
+	}
+
+	// Variant C: width 120, 4 options (still inside the 12-line tail window), different wording.
+	screenC := strings.Join([]string{
+		strings.Repeat("─", 120),
+		"  Ask  Env   Rollout   Submit",
+		"  Pick target deployment environment?",
+		"  ❯ 1. Development",
+		"       Local, ephemeral",
+		"    2. Staging",
+		"    3. Canary",
+		"    4. Production",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"  Trailing banner gamma 7",
+	}, "\n")
+	shapesC := foldNonBlankLines(screenC, 24)
+	clk.add(time.Minute)
+	rC := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      10,
+		"rule":       "ask_bad_tail",
+		"fail_line":  9,
+		"fail_index": len(shapesC) - 1,
+		"fail_shape": foldShapeLine("  Trailing banner gamma 7"),
+		"shapes":     shapesC,
+	})
+	mustStatus(t, rC, http.StatusOK, "variant C (width 120, 4 opts)")
+	if got, _ := rC.json()["shape_hash"].(string); got != hashA {
+		t.Fatalf("width-120 4-option variant hash = %q, want %q", got, hashA)
+	}
+
+	// Verify DB merged all 3 variants into 1 row with hit_count=3 and latest sample = variant C!
+	h.srv.screenFallbacks.flushPendingForTest()
+	rowA, _, err := h.store.GetScreenFallback(context.Background(), hashA, screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback(%s): %v", hashA, err)
+	}
+	if rowA.HitCount != 3 {
+		t.Fatalf("merged HitCount = %d, want 3", rowA.HitCount)
+	}
+	wantFailShapeC := foldShapeLine("  Trailing banner gamma 7")
+	if rowA.FailShape != wantFailShapeC || rowA.FailIndex != len(shapesC)-1 || rowA.Lines != 10 {
+		t.Fatalf("latest sample not updated coherently: fail_shape=%q (want %q) fail_index=%d lines=%d",
+			rowA.FailShape, wantFailShapeC, rowA.FailIndex, rowA.Lines)
+	}
+
+	// Separation checks:
+	// 1) Different rule -> must produce a different shape_hash.
+	rDiffRule := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      10,
+		"rule":       "plan_bad_tail",
+		"fail_line":  9,
+		"fail_index": len(shapesC) - 1,
+		"fail_shape": wantFailShapeC,
+		"shapes":     shapesC,
+	})
+	mustStatus(t, rDiffRule, http.StatusOK, "different rule")
+	if got, _ := rDiffRule.json()["shape_hash"].(string); got == hashA {
+		t.Fatalf("different rule must not merge with hashA (%s)", hashA)
+	}
+
+	// 2) Different failing line structure (box-drawn rule + punctuation vs plain text) -> must separate.
+	rDiffFail := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      10,
+		"rule":       "ask_bad_tail",
+		"fail_line":  9,
+		"fail_index": len(shapesC) - 1,
+		"fail_shape": foldShapeLine("──── ⚠ Error: failed ────"),
+		"shapes":     shapesC,
+	})
+	mustStatus(t, rDiffFail, http.StatusOK, "different fail_shape structure")
+	if got, _ := rDiffFail.json()["shape_hash"].(string); got == hashA {
+		t.Fatalf("different failing line structure must not merge with hashA (%s)", hashA)
+	}
+
+	// 3) Real prompt-wrap 60x40 vs 140x40 have DIFFERENT bottom key-hint structures
+	// ("←/→ to switch · enter to select · esc to cancel" vs "↑/↓ to navigate · ←/→ to switch · ...") -> must separate!
+	shapesWrap60 := foldNonBlankLines(strings.TrimRight(string(wrap60Raw), "\n")+"\n  extra tail", 24)
+	shapesWrap140 := foldNonBlankLines(strings.TrimRight(string(wrap140Raw), "\n")+"\n  extra tail", 24)
+	h60 := screenFallbackShapeHash("claude", "ask_bad_tail", foldShapeLine("  extra tail"), shapesWrap60)
+	h140 := screenFallbackShapeHash("claude", "ask_bad_tail", foldShapeLine("  extra tail"), shapesWrap140)
+	if h60 == h140 {
+		t.Fatalf("different bottom key-hint structures (wrap60 vs wrap140) must remain separate (both %s)", h60)
+	}
+
+	// 4) Real review screen capture produces a distinct hash from ask screen.
+	shapesReview := foldNonBlankLines(strings.TrimRight(string(reviewRealRaw), "\n")+"\n  extra tail", 24)
+	hReview := screenFallbackShapeHash("claude", "review_bad_tail", foldShapeLine("  extra tail"), shapesReview)
+	if hReview == hashA {
+		t.Fatalf("review screen hash must differ from ask screen hash")
+	}
+}
+
+func TestScreenFallbackPersistencePrivacyAndTenMinDedupCounts(t *testing.T) {
+	h := newHarness(t)
+	clk := newSFTestClock(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
+
+	admin := h.admin()
+	member := h.member(admin, "bob")
+
+	rawPayload := map[string]any{
+		"agent":      "claude",
+		"lines":      12,
+		"rule":       "review_bad_tail",
+		"fail_line":  11,
+		"fail_index": 2,
+		"fail_shape": "SecretApiKey_987654 机密信息",
+		"shapes": []string{
+			"❯ 1. Submit answers",
+			"  2. Cancel",
+			"SecretApiKey_987654 机密信息",
+		},
+	}
+
+	// Report 3 times within the 10-minute log dedup window across two users.
+	r1 := admin.do("POST", "/api/telemetry/screen-fallback", rawPayload)
+	mustStatus(t, r1, http.StatusOK, "report 1")
+	hash, _ := r1.json()["shape_hash"].(string)
+
+	clk.add(2 * time.Minute)
+	r2 := member.do("POST", "/api/telemetry/screen-fallback", rawPayload)
+	mustStatus(t, r2, http.StatusOK, "report 2 deduped log")
+	if r2.json()["deduped"] != true {
+		t.Fatalf("expected second report within 10m to be log-deduped")
+	}
+
+	clk.add(2 * time.Minute)
+	r3 := admin.do("POST", "/api/telemetry/screen-fallback", rawPayload)
+	mustStatus(t, r3, http.StatusOK, "report 3 deduped log")
+
+	h.srv.screenFallbacks.shutdown()
+
+	// Verify DB row has exact count=3 (NOT 1!), user_count=2, fail_index=2, and ZERO raw text.
+	row, daily, err := h.store.GetScreenFallback(context.Background(), hash, screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback: %v", err)
+	}
+	if row.HitCount != 3 || row.FailIndex != 2 {
+		t.Fatalf("HitCount=%d FailIndex=%d, want 3 and 2", row.HitCount, row.FailIndex)
+	}
+	if row.UserCount != 2 {
+		t.Fatalf("UserCount = %d, want 2", row.UserCount)
+	}
+	dbDump := row.FailShape + "\n" + row.ShapesJSON + "\n" + row.Agent + "\n" + row.Rule
+	for _, secret := range []string{"Secret", "ApiKey", "987654", "机密信息", "Submit", "Cancel"} {
+		if strings.Contains(dbDump, secret) {
+			t.Fatalf("raw screen text %q leaked into SQLite screen_fallbacks row: %s", secret, dbDump)
+		}
+	}
+	if len(daily) != 14 || daily[13].Count != 3 {
+		t.Fatalf("expected 14 daily buckets with today=3, got %+v", daily)
+	}
+}
+
+func TestScreenFallbackConcurrentCountingAndShutdownFlush(t *testing.T) {
+	h := newHarness(t)
+	clk := newSFTestClock(time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
+
+	admin := h.admin()
+	clients := []*client{
+		admin,
+		h.member(admin, "u1"),
+		h.member(admin, "u2"),
+		h.member(admin, "u3"),
+	}
+
+	payload := map[string]any{
+		"agent":      "codex",
+		"lines":      8,
+		"rule":       "codex_plan_bad_tail",
+		"fail_line":  7,
+		"fail_index": 2,
+		"fail_shape": "enter to select",
+		"shapes":     []string{"Implement this plan?", "› 1. Yes", "enter to select"},
+	}
+
+	var (
+		wg        sync.WaitGroup
+		hashMu    sync.Mutex
+		shapeHash string
+	)
+	for _, cl := range clients {
+		cl := cl
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp := cl.do("POST", "/api/telemetry/screen-fallback", payload)
+				if resp.Status != http.StatusOK {
+					t.Errorf("concurrent POST status = %d, body = %s", resp.Status, string(resp.Body))
+					return
+				}
+				if hVal, _ := resp.json()["shape_hash"].(string); hVal != "" {
+					hashMu.Lock()
+					shapeHash = hVal
+					hashMu.Unlock()
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	h.srv.screenFallbacks.shutdown()
+
+	row, daily, err := h.store.GetScreenFallback(context.Background(), shapeHash, screenFallbackMaxAge, 14, clk.now())
+	if err != nil {
+		t.Fatalf("GetScreenFallback after concurrent burst: %v", err)
+	}
+	if row.HitCount != 80 {
+		t.Fatalf("concurrent HitCount = %d, want 80", row.HitCount)
+	}
+	if row.UserCount != 4 {
+		t.Fatalf("concurrent UserCount = %d, want 4", row.UserCount)
+	}
+	if daily[13].Count != 80 {
+		t.Fatalf("concurrent today daily count = %d, want 80", daily[13].Count)
+	}
+}
+
+func TestScreenFallbackFirstSeenNotDroppedWhenBusyAndPruned(t *testing.T) {
+	h := newHarness(t)
+	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
+	h.srv.screenFallbacks.shutdown()
+
+	blockCh := make(chan struct{})
+	inPersist := make(chan struct{}, 1)
+	var once sync.Once
+	h.srv.screenFallbacks = screenFallbackTracker{
+		nowFn:        func() time.Time { return now },
+		shutdownWait: 2 * time.Second,
+		beforeFlush: func() {
+			once.Do(func() {
+				inPersist <- struct{}{}
+				<-blockCh
+			})
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+
+	admin := h.admin()
+	r1 := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent": "claude", "lines": 5, "rule": "ask_bad_tail", "fail_line": 4, "fail_index": 0, "fail_shape": "line-one", "shapes": []string{"line-one"},
+	})
+	mustStatus(t, r1, http.StatusOK, "first shape while worker blocks")
+	<-inPersist
+
+	// While DB write is blocked, send a brand-new second shape.
+	r2 := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent": "claude", "lines": 6, "rule": "plan_bad_tail", "fail_line": 5, "fail_index": 0, "fail_shape": "brand new shape!", "shapes": []string{"brand new shape!"},
+	})
+	mustStatus(t, r2, http.StatusOK, "second shape during busy DB")
+	hash2, _ := r2.json()["shape_hash"].(string)
+
+	close(blockCh)
+	h.srv.screenFallbacks.shutdown()
+
+	row2, _, err := h.store.GetScreenFallback(context.Background(), hash2, screenFallbackMaxAge, 14, now)
+	if err != nil {
+		t.Fatalf("first-seen shape was lost while DB was busy: %v", err)
+	}
+	if row2.HitCount != 1 {
+		t.Fatalf("row2.HitCount = %d, want 1", row2.HitCount)
+	}
+
+	// Verify startup prune removes >90d expired rows.
+	oldTs := now.Add(-95 * 24 * time.Hour)
+	_, err = h.store.RecordScreenFallbacks(context.Background(), []store.ScreenFallbackUpsert{{
+		ShapeHash:     "eeee000000000001",
+		Agent:         "claude",
+		Rule:          "empty_screen",
+		FailIndex:     -1,
+		FirstSeenAtMs: oldTs.UnixMilli(),
+		LastSeenAtMs:  oldTs.UnixMilli(),
+		DeltaCount:    1,
+		DailyDeltas:   map[string]int64{oldTs.Format("2006-01-02"): 1},
+		Users:         map[int64]int64{1: oldTs.UnixMilli()},
+	}})
+	if err != nil {
+		t.Fatalf("seed expired shape: %v", err)
+	}
+	pruneSrv := &Server{
+		store: h.store,
+		screenFallbacks: screenFallbackTracker{
+			nowFn: func() time.Time { return now },
+		},
+	}
+	pruneSrv.startScreenFallbackWorker()
+	pruneSrv.screenFallbacks.shutdown()
+	if _, _, err := h.store.GetScreenFallback(context.Background(), "eeee000000000001", 0, 14, now); err == nil {
+		t.Fatalf("expected startup prune to delete >90d screen_fallback row")
+	}
+}
+
+func TestScreenFallbackPendingQueueHardCapEviction(t *testing.T) {
+	h := newHarness(t)
+	var logBuf bytes.Buffer
+	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, noTimeLogOpts))
+	base := time.Date(2026, 12, 15, 15, 30, 0, 0, time.UTC)
+
+	h.srv.screenFallbacks.shutdown()
+	blockCh := make(chan struct{})
+	inFlush := make(chan struct{}, 1)
+	var once sync.Once
+	h.srv.screenFallbacks = screenFallbackTracker{
+		pendingCap:   3,
+		shutdownWait: 2 * time.Second,
+		nowFn:        func() time.Time { return base },
+		beforeFlush: func() {
+			once.Do(func() {
+				inFlush <- struct{}{}
+				<-blockCh
+			})
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+
+	// Kick worker into blocked flush with a throwaway first event.
+	h.srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "0000000000000000",
+		agent:     "claude",
+		rule:      "ask_bad_tail",
+		failIndex: -1,
+		at:        base,
+	})
+	<-inFlush
+
+	// Now queue is empty while worker is blocked. Fill cap=3 with 3 distinct shapes:
+	// S1: count 5 at base+1s; S2: count 2 at base+2s (oldest among lowest-count); S3: count 2 at base+3s.
+	for i := 0; i < 5; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "1111000000000001", agent: "claude", rule: "ask_bad_tail", failIndex: -1, at: base.Add(time.Second)})
+	}
+	for i := 0; i < 2; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "2222000000000002", agent: "codex", rule: "codex_plan_bad_tail", failIndex: -1, at: base.Add(2 * time.Second)})
+	}
+	for i := 0; i < 2; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "3333000000000003", agent: "claude", rule: "plan_bad_tail", failIndex: -1, at: base.Add(3 * time.Second)})
+	}
+
+	// Enqueue 4th distinct shape -> hard cap MUST evict S2 (lowest count=2 & oldest lastSeen=base+2s).
+	h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "4444000000000004", agent: "claude", rule: "review_bad_tail", failIndex: -1, at: base.Add(4 * time.Second)})
+
+	h.srv.screenFallbacks.mu.Lock()
+	pendingLen := len(h.srv.screenFallbacks.pending)
+	_, hasS1 := h.srv.screenFallbacks.pending["1111000000000001"]
+	_, hasS2 := h.srv.screenFallbacks.pending["2222000000000002"]
+	_, hasS3 := h.srv.screenFallbacks.pending["3333000000000003"]
+	_, hasS4 := h.srv.screenFallbacks.pending["4444000000000004"]
+	h.srv.screenFallbacks.mu.Unlock()
+
+	close(blockCh)
+	h.srv.screenFallbacks.shutdown()
+
+	if pendingLen != 3 {
+		t.Fatalf("pending len = %d, want hard cap 3", pendingLen)
+	}
+	if !hasS1 || hasS2 || !hasS3 || !hasS4 {
+		t.Fatalf("expected S2 evicted (S1=%v S2=%v S3=%v S4=%v)", hasS1, hasS2, hasS3, hasS4)
+	}
+	if got := h.srv.screenFallbacks.droppedCount(); got != 1 {
+		t.Fatalf("droppedCount = %d, want 1", got)
+	}
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "msg=screen_fallback_queue_evicted") || !strings.Contains(logOut, "evicted_shape_hash=2222000000000002") || !strings.Contains(logOut, "dropped_total=1") {
+		t.Fatalf("expected eviction log line, got: %s", logOut)
+	}
+}
+
+func TestScreenFallbackGlobalThrottleLatestCountEscalationAndRetry(t *testing.T) {
+	h := newHarness(t)
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	admin := h.admin()
+	_ = h.member(admin, "bob")
+
+	var (
+		mu   sync.Mutex
+		sent []notify.Note
+	)
+	hook := func(_ int64, n notify.Note) {
+		mu.Lock()
+		sent = append(sent, n)
+		mu.Unlock()
+	}
+	takeSent := func() []notify.Note {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]notify.Note(nil), sent...)
+		sent = nil
+		return out
+	}
+
+	var failMilestone atomic.Bool
+	h.srv.screenFallbacks.shutdown()
+	h.srv.screenFallbacks = screenFallbackTracker{
+		nowFn:             getNow,
+		notifyCoalesce:    5 * time.Second,
+		notifyMinInterval: 30 * time.Minute,
+		notifyHook:        hook,
+		beforeMilestoneUpdate: func() error {
+			if failMilestone.Swap(false) {
+				return errors.New("simulated sqlite busy")
+			}
+			return nil
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+
+	// 1. Shape A arrives at T=0 -> within 5s window (T+2s) nothing fires yet.
+	payloadA := map[string]any{
+		"agent": "claude", "lines": 10, "rule": "review_bad_tail", "fail_line": 9, "fail_index": 0, "fail_shape": "──── ⚠ A", "shapes": []string{"──── ⚠ A"},
+	}
+	respA1 := admin.do("POST", "/api/telemetry/screen-fallback", payloadA)
+	mustStatus(t, respA1, http.StatusOK, "shape A #1")
+	hashA, _ := respA1.json()["shape_hash"].(string)
+	h.srv.screenFallbacks.flushPendingForTest()
+
+	advance(2 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+	if got := takeSent(); len(got) != 0 {
+		t.Fatalf("expected 0 alerts before 5s coalesce window, got %+v", got)
+	}
+
+	// Advance past 5s coalesce window -> 1 alert fires with agent, human-readable rule, and count 1.
+	advance(4 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+	notes1 := takeSent()
+	if len(notes1) != 1 {
+		t.Fatalf("expected 1 alert after coalesce window, got %d: %+v", len(notes1), notes1)
+	}
+	if !strings.Contains(notes1[0].BodyZh, "累计 1 次") || !strings.Contains(notes1[0].Body, "1 hit") {
+		t.Fatalf("first alert missing cumulative count 1: zh=%q en=%q", notes1[0].BodyZh, notes1[0].Body)
+	}
+	if notes1[0].URL != "/admin/audit?tab=fallbacks" {
+		t.Fatalf("alert URL = %q, want /admin/audit?tab=fallbacks", notes1[0].URL)
+	}
+
+	// 2. Within 30-minute global minimum interval:
+	//    - Shape A gets hits 2..9 (never reaches milestone 10)
+	//    - Shape B arrives at T+1m (new shape) and accumulates 5 total hits by T+15m
+	//    - Shape C arrives at T+20m (new shape)
+	//    NONE of them may fire before 30 minutes have elapsed since lastAlertSentAt!
+	for i := 2; i <= 9; i++ {
+		mustStatus(t, admin.do("POST", "/api/telemetry/screen-fallback", payloadA), http.StatusOK, fmt.Sprintf("shape A #%d", i))
+	}
+	h.srv.screenFallbacks.flushPendingForTest()
+	advance(1 * time.Minute)
+	payloadB := map[string]any{
+		"agent": "codex", "lines": 6, "rule": "codex_plan_bad_tail", "fail_line": 5, "fail_index": 0, "fail_shape": "› 1. Yes", "shapes": []string{"› 1. Yes"},
+	}
+	mustStatus(t, admin.do("POST", "/api/telemetry/screen-fallback", payloadB), http.StatusOK, "shape B #1")
+	h.srv.screenFallbacks.stepForTest()
+	if got := takeSent(); len(got) != 0 {
+		t.Fatalf("global 30m throttle violated at +1m: got %+v", got)
+	}
+
+	advance(14 * time.Minute) // +15m
+	for i := 2; i <= 5; i++ {
+		mustStatus(t, admin.do("POST", "/api/telemetry/screen-fallback", payloadB), http.StatusOK, fmt.Sprintf("shape B #%d", i))
+	}
+	h.srv.screenFallbacks.flushPendingForTest()
+	advance(5 * time.Minute) // +20m
+	payloadC := map[string]any{
+		"agent": "claude", "lines": 7, "rule": "plan_bad_tail", "fail_line": 6, "fail_index": 0, "fail_shape": "● status", "shapes": []string{"● status"},
+	}
+	mustStatus(t, admin.do("POST", "/api/telemetry/screen-fallback", payloadC), http.StatusOK, "shape C #1")
+	h.srv.screenFallbacks.flushPendingForTest()
+	advance(9 * time.Minute) // +29m (still < 30m)
+	h.srv.screenFallbacks.stepForTest()
+	if got := takeSent(); len(got) != 0 {
+		t.Fatalf("global 30m throttle violated at +29m: got %+v", got)
+	}
+
+	// 3. At +31m (> 30m): simulate UpdateScreenFallbackNotifiedMilestones failure first ->
+	//    must NOT drop the alerts and must NOT send yet; next retry succeeds with ONE
+	//    merged alert carrying Shape B's LATEST DB count (5) and Shape C (1)!
+	advance(2 * time.Minute) // +31m
+	failMilestone.Store(true)
+	h.srv.screenFallbacks.stepForTest()
+	if got := takeSent(); len(got) != 0 {
+		t.Fatalf("expected 0 alerts when milestone DB update fails, got %+v", got)
+	}
+
+	// Retry succeeds -> 1 merged alert with latest DB counts!
+	h.srv.screenFallbacks.stepForTest()
+	merged := takeSent()
+	if len(merged) != 1 {
+		t.Fatalf("expected 1 merged alert after retry, got %d: %+v", len(merged), merged)
+	}
+	if !strings.Contains(merged[0].TitleZh, "2") || !strings.Contains(merged[0].Title, "2") {
+		t.Fatalf("merged alert title must mention 2 patterns: zh=%q en=%q", merged[0].TitleZh, merged[0].Title)
+	}
+	if !strings.Contains(merged[0].BodyZh, "累计 5 次") || !strings.Contains(merged[0].Body, "(5)") {
+		t.Fatalf("merged alert must report Shape B's latest DB count 5: zh=%q en=%q", merged[0].BodyZh, merged[0].Body)
+	}
+
+	// 4. Escalation at hit 10 and hit 100 for Shape A (each >30m apart) carry distinct cumulative counts.
+	advance(31 * time.Minute)
+	h.srv.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: hashA, agent: "claude", rule: "review_bad_tail", failLine: 9, failIndex: 0, failShape: "─ ⚠ A", shapes: []string{"─ ⚠ A"}, lines: 10, userID: 1, at: getNow(),
+	})
+	h.srv.screenFallbacks.flushPendingForTest()
+	advance(6 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+	notes10 := takeSent()
+	if len(notes10) != 1 || !strings.Contains(notes10[0].BodyZh, "累计 10 次") || !strings.Contains(notes10[0].Body, "10 hits") {
+		t.Fatalf("expected escalation alert at hit 10, got %+v", notes10)
+	}
+	if notes10[0].Body == notes1[0].Body || notes10[0].BodyZh == notes1[0].BodyZh {
+		t.Fatalf("hit-10 alert must differ from hit-1 alert")
+	}
+
+	advance(31 * time.Minute)
+	for i := 0; i < 90; i++ {
+		h.srv.enqueueScreenFallback(screenFallbackEvent{
+			shapeHash: hashA, agent: "claude", rule: "review_bad_tail", failLine: 9, failIndex: 0, failShape: "─ ⚠ A", shapes: []string{"─ ⚠ A"}, lines: 10, userID: 1, at: getNow(),
+		})
+	}
+	h.srv.screenFallbacks.flushPendingForTest()
+	advance(6 * time.Second)
+	h.srv.screenFallbacks.stepForTest()
+	notes100 := takeSent()
+	if len(notes100) != 1 || !strings.Contains(notes100[0].BodyZh, "累计 100 次") || !strings.Contains(notes100[0].Body, "100 hits") {
+		t.Fatalf("expected escalation alert at hit 100, got %+v", notes100)
+	}
+}
+
+// TestScreenFallbackServerClosePreservesPendingAlertAcrossRestart verifies that
+// calling real Server.Close() inside the alert coalesce window persists counts
+// without falsely advancing notified_milestone; reopening the same DB delivers
+// exactly 1 alert, and restarting again does NOT duplicate it.
+func TestScreenFallbackServerClosePreservesPendingAlertAcrossRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	var mu sync.Mutex
+	var alerts []notify.Note
+	hook := func(_ int64, n notify.Note) {
+		mu.Lock()
+		alerts = append(alerts, n)
+		mu.Unlock()
+	}
+	takeAlerts := func() []notify.Note {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]notify.Note(nil), alerts...)
+		alerts = nil
+		return out
+	}
+
+	newDiskServer := func(st *store.Store) (*Server, *term.Manager) {
+		u, _ := url.Parse("http://127.0.0.1:8080")
+		cfg := &config.Config{
+			PublicURL:          u,
+			MasterKey:          bytes.Repeat([]byte{7}, 32),
+			AllowedNetworks:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			DeniedNetworks:     []netip.Prefix{netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("0.0.0.0/8")},
+			DetachTimeout:      time.Hour,
+			LoginIdleTimeout:   time.Hour,
+			LoginAbsoluteLimit: 24 * time.Hour,
+			MaxSessionsPerUser: 5,
+			UploadMaxBytes:     1 << 20,
+		}
+		v, _ := vault.New(cfg.MasterKey)
+		authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
+		tm := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)
+		srv := New(Deps{
+			Config: cfg,
+			Store:  st,
+			Auth:   authSvc,
+			Vault:  v,
+			Guard:  netguard.New(cfg.AllowedNetworks, cfg.DeniedNetworks),
+			Terms:  tm,
+			Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		// Rebind screenFallbacks worker with deterministic test clock & notify hook.
+		srv.screenFallbacks.shutdown()
+		srv.screenFallbacks = screenFallbackTracker{
+			nowFn:             getNow,
+			notifyCoalesce:    5 * time.Second,
+			notifyMinInterval: 30 * time.Minute,
+			notifyHook:        hook,
+		}
+		srv.startScreenFallbackWorker()
+		return srv, tm
+	}
+
+	// Boot 1: report a new shape, then call REAL Server.Close() while still inside
+	// the 5-second coalesce window (alert has not fired yet).
+	st1, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatalf("store.Open 1: %v", err)
+	}
+	u1, err := st1.CreateUser(context.Background(), "admin", "Admin", "hash", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	srv1, tm1 := newDiskServer(st1)
+	srv1.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "abcd1234abcd1234",
+		agent:     "claude",
+		rule:      "ask_bad_tail",
+		failLine:  3,
+		failIndex: 0,
+		failShape: "AAAA",
+		shapes:    []string{"AAAA"},
+		lines:     4,
+		userID:    u1.ID,
+		at:        getNow(),
+	})
+	// Persist row while still inside the 5s coalesce window, then call real Close().
+	srv1.screenFallbacks.flushPendingForTest()
+	srv1.Close()
+	tm1.Shutdown()
+	if err := st1.Close(); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	if got := takeAlerts(); len(got) != 0 {
+		t.Fatalf("real Server.Close() inside coalesce window must not send alerts, got %+v", got)
+	}
+
+	// Boot 2: reopen the exact same SQLite DB -> startup loads unnotified row ->
+	// after coalesce window, EXACTLY 1 alert is delivered and milestone is persisted!
+	st2, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatalf("store.Open 2: %v", err)
+	}
+	rowBefore, _, err := st2.GetScreenFallback(context.Background(), "abcd1234abcd1234", screenFallbackMaxAge, 14, getNow())
+	if err != nil {
+		t.Fatalf("GetScreenFallback before boot 2: %v", err)
+	}
+	if rowBefore.HitCount != 1 || rowBefore.NotifiedMilestone != 0 {
+		t.Fatalf("after Close() inside coalesce window, want HitCount=1 NotifiedMilestone=0, got %+v", rowBefore)
+	}
+
+	srv2, tm2 := newDiskServer(st2)
+	// Ensure startup loader has run before advancing the mock clock.
+	srv2.screenFallbacks.flushPendingForTest()
+	advance(6 * time.Second)
+	srv2.screenFallbacks.stepForTest()
+	gotBoot2 := takeAlerts()
+	if len(gotBoot2) != 1 {
+		t.Fatalf("boot 2 expected exactly 1 recovered alert, got %d: %+v", len(gotBoot2), gotBoot2)
+	}
+	srv2.Close()
+	tm2.Shutdown()
+	if err := st2.Close(); err != nil {
+		t.Fatalf("st2.Close: %v", err)
+	}
+
+	// Boot 3: reopen the exact same SQLite DB again -> 0 duplicate alerts even after
+	// receiving hit 2 (milestone still 1 <= 1)!
+	st3, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatalf("store.Open 3: %v", err)
+	}
+	defer st3.Close()
+	srv3, tm3 := newDiskServer(st3)
+	defer func() {
+		srv3.Close()
+		tm3.Shutdown()
+	}()
+	srv3.screenFallbacks.flushPendingForTest()
+	advance(time.Minute)
+	srv3.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: "abcd1234abcd1234",
+		agent:     "claude",
+		rule:      "ask_bad_tail",
+		failLine:  3,
+		failIndex: 0,
+		failShape: "AAAA",
+		shapes:    []string{"AAAA"},
+		lines:     4,
+		userID:    u1.ID,
+		at:        getNow(),
+	})
+	srv3.screenFallbacks.flushPendingForTest()
+	advance(6 * time.Second)
+	srv3.screenFallbacks.stepForTest()
+	srv3.Close()
+
+	if got := takeAlerts(); len(got) != 0 {
+		t.Fatalf("boot 3 sent duplicate alert after already notified: %+v", got)
+	}
+	rowFinal, _, err := st3.GetScreenFallback(context.Background(), "abcd1234abcd1234", screenFallbackMaxAge, 14, getNow())
+	if err != nil || rowFinal.HitCount != 2 || rowFinal.NotifiedMilestone != 1 {
+		t.Fatalf("final row = (%+v, %v), want HitCount=2 NotifiedMilestone=1", rowFinal, err)
+	}
+}
+
+func TestScreenFallbackAdminEndpointsAuthDetailExportClearAudit(t *testing.T) {
+	h := newHarness(t)
+	clk := newSFTestClock(time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC))
+	h.srv.screenFallbacks.setNowFn(clk.now)
+
+	admin := h.admin()
+	member := h.member(admin, "bob")
+	anon := &client{h: h}
+
+	// Seed two shapes across two agents/rules: one with valid fail_index=1, one with out-of-range fail_index=99 (-> -1).
+	r1 := admin.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "claude",
+		"lines":      10,
+		"rule":       "review_bad_tail",
+		"fail_line":  9,
+		"fail_index": 1,
+		"fail_shape": "SecretRow42 机密",
+		"shapes":     []string{"❯ 1. Submit answers", "SecretRow42 机密"},
+	})
+	mustStatus(t, r1, http.StatusOK, "seed shape 1")
+	hash1, _ := r1.json()["shape_hash"].(string)
+
+	r2 := member.do("POST", "/api/telemetry/screen-fallback", map[string]any{
+		"agent":      "codex",
+		"lines":      6,
+		"rule":       "codex_plan_bad_tail",
+		"fail_line":  5,
+		"fail_index": 99,
+		"fail_shape": "enter to select",
+		"shapes":     []string{"Implement this plan?", "enter to select"},
+	})
+	mustStatus(t, r2, http.StatusOK, "seed shape 2")
+	hash2, _ := r2.json()["shape_hash"].(string)
+
+	h.srv.screenFallbacks.flushPendingForTest()
+
+	// 1. Permission checks for ALL FOUR admin endpoints (anon=401, member=403).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{"GET", "/api/admin/screen-fallbacks"},
+		{"GET", "/api/admin/screen-fallbacks/" + hash1},
+		{"GET", "/api/admin/screen-fallbacks/" + hash1 + "/export"},
+		{"DELETE", "/api/admin/screen-fallbacks"},
+	} {
+		mustStatus(t, anon.do(tc.method, tc.path, nil), http.StatusUnauthorized, "anon "+tc.method+" "+tc.path)
+		mustStatus(t, member.do(tc.method, tc.path, nil), http.StatusForbidden, "member "+tc.method+" "+tc.path)
+	}
+
+	// 2. Admin list + filter by agent & rule.
+	listResp := admin.do("GET", "/api/admin/screen-fallbacks", nil)
+	mustStatus(t, listResp, http.StatusOK, "admin list")
+	var listBody struct {
+		Records       []ScreenFallbackSummary `json:"records"`
+		Total         int                     `json:"total"`
+		RetentionDays int                     `json:"retention_days"`
+		MaxRecords    int                     `json:"max_records"`
+	}
+	if err := json.Unmarshal(listResp.Body, &listBody); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if listBody.Total != 2 || len(listBody.Records) != 2 || listBody.RetentionDays != 90 || listBody.MaxRecords != 1000 {
+		t.Fatalf("unexpected list body: %+v", listBody)
+	}
+
+	filteredResp := admin.do("GET", "/api/admin/screen-fallbacks?agent=codex&rule=codex_plan_bad_tail", nil)
+	mustStatus(t, filteredResp, http.StatusOK, "filtered list")
+	var filteredBody struct {
+		Records []ScreenFallbackSummary `json:"records"`
+		Total   int                     `json:"total"`
+	}
+	_ = json.Unmarshal(filteredResp.Body, &filteredBody)
+	if len(filteredBody.Records) != 1 || filteredBody.Records[0].ShapeHash != hash2 || filteredBody.Records[0].FailIndex != -1 {
+		t.Fatalf("filtered records = %+v, want only %s with fail_index=-1", filteredBody.Records, hash2)
+	}
+
+	// 3. Admin detail: returns shapes, validated fail_index, and 14-day daily counts; invalid/missing hash returns 400/404.
+	mustStatus(t, admin.do("GET", "/api/admin/screen-fallbacks/not-a-hex!", nil), http.StatusBadRequest, "invalid hash detail")
+	mustStatus(t, admin.do("GET", "/api/admin/screen-fallbacks/0000000000000000", nil), http.StatusNotFound, "missing hash detail")
+
+	detResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hash1, nil)
+	mustStatus(t, detResp, http.StatusOK, "admin detail")
+	var detBody ScreenFallbackDetail
+	if err := json.Unmarshal(detResp.Body, &detBody); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if detBody.ShapeHash != hash1 || detBody.FailIndex != 1 || len(detBody.Shapes) != 2 || len(detBody.Daily) != 14 {
+		t.Fatalf("unexpected detail: %+v", detBody)
+	}
+
+	// 4. Admin export: returns downloadable JSON without raw text or user/host info.
+	expResp := admin.do("GET", "/api/admin/screen-fallbacks/"+hash1+"/export", nil)
+	mustStatus(t, expResp, http.StatusOK, "admin export")
+	expStr := string(expResp.Body)
+	for _, forbidden := range []string{"SecretRow", "42", "机密", "Submit", "last_user_id", "last_host_name"} {
+		if strings.Contains(expStr, forbidden) {
+			t.Fatalf("export JSON leaked %q: %s", forbidden, expStr)
+		}
+	}
+
+	// 5. Admin clear: deletes all records and writes admin.screen_fallbacks_clear audit log.
+	clrResp := admin.do("DELETE", "/api/admin/screen-fallbacks", nil)
+	mustStatus(t, clrResp, http.StatusOK, "admin clear")
+	if clrResp.json()["deleted"] != float64(2) {
+		t.Fatalf("clear deleted = %v, want 2", clrResp.json()["deleted"])
+	}
+
+	auditResp := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp, http.StatusOK, "admin audit after clear")
+	if !strings.Contains(string(auditResp.Body), "admin.screen_fallbacks_clear") {
+		t.Fatalf("expected admin.screen_fallbacks_clear in audit log, got: %s", string(auditResp.Body))
+	}
+}
+
+func TestScreenFallbackRuleDescriptionsCoverKnownRules(t *testing.T) {
+	defaultZh, defaultEn := screenFallbackRuleDesc("other")
+	if defaultZh == "" || defaultEn == "" {
+		t.Fatalf("default rule description must be non-empty")
+	}
+	for rule := range knownFallbackRules {
+		zh, en := screenFallbackRuleDesc(rule)
+		if zh == "" || en == "" {
+			t.Fatalf("rule %q has empty description: zh=%q en=%q", rule, zh, en)
+		}
+		if zh == defaultZh || en == defaultEn {
+			t.Fatalf("rule %q fell back to default description: zh=%q en=%q", rule, zh, en)
+		}
+	}
+}
+
+func TestScreenFallbackClearIsExclusiveWithInFlightBatch(t *testing.T) {
+	h := newHarness(t)
+	h.srv.screenFallbacks.shutdown()
+
+	blockCh := make(chan struct{})
+	inFlush := make(chan struct{}, 1)
+	var once sync.Once
+	h.srv.screenFallbacks = screenFallbackTracker{
+		shutdownWait: 5 * time.Second,
+		beforeFlush: func() {
+			once.Do(func() {
+				inFlush <- struct{}{}
+				<-blockCh
+			})
+		},
+	}
+	h.srv.startScreenFallbackWorker()
+	h.srv.enqueueScreenFallback(screenFallbackEvent{shapeHash: "aaaa000000000001", agent: "claude", rule: "ask_bad_tail", failIndex: -1})
+	<-inFlush
+
+	cleared := make(chan error, 1)
+	go func() {
+		_, err := h.srv.clearScreenFallbacks(context.Background())
+		cleared <- err
+	}()
+	select {
+	case err := <-cleared:
+		t.Fatalf("clear returned while a batch was still being written (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(blockCh)
+	if err := <-cleared; err != nil {
+		t.Fatal(err)
+	}
+	h.srv.screenFallbacks.shutdown()
+	rows, err := h.srv.store.ListScreenFallbacks(context.Background(), store.ScreenFallbackFilter{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("cleared rows came back from the in-flight batch: %+v", rows)
+	}
+}
+
+func TestScreenFallbackFailedClearKeepsPendingCounts(t *testing.T) {
+	h := newHarness(t)
+	h.srv.screenFallbacks.shutdown()
+	h.srv.screenFallbacks = screenFallbackTracker{}
+	tr := &h.srv.screenFallbacks
+	tr.init()
+	tr.pending["bbbb000000000002"] = &pendingScreenFallback{shapeHash: "bbbb000000000002", deltaCount: 3}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.srv.clearScreenFallbacks(ctx); err == nil {
+		t.Fatal("clear with a cancelled context should fail")
+	}
+	if got := len(tr.pending); got != 1 {
+		t.Fatalf("failed clear dropped pending counts: %d left, want 1", got)
+	}
 }

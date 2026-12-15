@@ -270,7 +270,7 @@ func (st *replyRefusalStore) shutdown() {
 	st.waitDone(done, wait, cancel)
 }
 
-func (st *replyRefusalStore) waitDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
+func waitWorkerDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
 	if done == nil {
 		return
 	}
@@ -286,6 +286,10 @@ func (st *replyRefusalStore) waitDone(done <-chan struct{}, wait time.Duration, 
 			cancel()
 		}
 	}
+}
+
+func (st *replyRefusalStore) waitDone(done <-chan struct{}, wait time.Duration, cancel context.CancelFunc) {
+	waitWorkerDone(done, wait, cancel)
 }
 
 func refusalHostKey(hostID int64, hostName string) string {
@@ -764,12 +768,8 @@ func (s *Server) persistAndNotifyReplyRefusal(parentCtx context.Context, rec Rep
 
 	// Backfill installed agent version from local SQLite host capabilities if
 	// still unknown (local DB lookup only, inside background worker).
-	if rec.AgentVersion == "" && rec.UserID > 0 && rec.HostID > 0 && rec.Agent != "" {
-		if h, err := s.store.Host(ctx, rec.UserID, rec.HostID); err == nil && h != nil && h.Capabilities != nil {
-			if v := strings.TrimSpace(h.Capabilities.AgentVersions[rec.Agent]); v != "" {
-				rec.AgentVersion = truncateUTF8Bytes(v, 64)
-			}
-		}
+	if rec.AgentVersion == "" {
+		rec.AgentVersion = s.lookupHostAgentVersion(ctx, rec.UserID, rec.HostID, rec.Agent)
 	}
 
 	id, err := s.store.InsertReplyRefusal(ctx, refusalRecordToRow(rec))
@@ -886,16 +886,36 @@ func replyRefusalReasonDesc(reason string) (zh, en string) {
 	}
 }
 
-func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRefusalRecord, count int) {
+// lookupHostAgentVersion reads a host's cached agent version from local SQLite
+// capabilities without issuing any remote SSH/corrald command.
+func (s *Server) lookupHostAgentVersion(ctx context.Context, userID, hostID int64, agent string) string {
+	if s == nil || s.store == nil || userID <= 0 || hostID <= 0 || agent == "" {
+		return ""
+	}
+	h, err := s.store.Host(ctx, userID, hostID)
+	if err != nil || h == nil || h.Capabilities == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Capabilities.AgentVersions[agent]); v != "" {
+		return truncateUTF8Bytes(v, 64)
+	}
+	if agent == "antigravity" {
+		if v := strings.TrimSpace(h.Capabilities.AgentVersions["agy"]); v != "" {
+			return truncateUTF8Bytes(v, 64)
+		}
+	}
+	return ""
+}
+
+// sendAdminDiagnosticNote delivers an administrator diagnostic alert via the
+// shared notifier channel (gated on the reply_refusal_notify system setting).
+func (s *Server) sendAdminDiagnosticNote(ctx context.Context, note notify.Note, hook func(userID int64, note notify.Note)) {
 	if s == nil || s.closed.Load() {
 		return
 	}
 	if s.sysSettings != nil && !s.sysSettings.ReplyRefusalNotify() {
 		return
 	}
-	s.replyRefusals.mu.Lock()
-	hook := s.replyRefusals.notifyHook
-	s.replyRefusals.mu.Unlock()
 	if s.notifier == nil && hook == nil {
 		return
 	}
@@ -904,7 +924,7 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 		ids, err := s.store.ListActiveAdminIDs(ctx)
 		if err != nil {
 			if s.log != nil {
-				s.log.Warn("list active admins for refusal notification failed", "err", err)
+				s.log.Warn("list active admins for diagnostic notification failed", "err", err)
 			}
 			return
 		}
@@ -913,6 +933,23 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 	if len(adminIDs) == 0 {
 		return
 	}
+	for _, adminID := range adminIDs {
+		if hook != nil {
+			hook(adminID, note)
+		}
+		if s.notifier != nil {
+			s.notifier.Send(ctx, adminID, note)
+		}
+	}
+}
+
+func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRefusalRecord, count int) {
+	if s == nil || s.closed.Load() {
+		return
+	}
+	s.replyRefusals.mu.Lock()
+	hook := s.replyRefusals.notifyHook
+	s.replyRefusals.mu.Unlock()
 	hostLabel := truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(rec.HostName)), 255)
 	if hostLabel == "" {
 		if rec.HostID > 0 {
@@ -936,14 +973,7 @@ func (s *Server) maybeNotifyAdminsReplyRefusal(ctx context.Context, rec ReplyRef
 		At:       rec.At.UnixMilli(),
 		Distinct: true,
 	}
-	for _, adminID := range adminIDs {
-		if hook != nil {
-			hook(adminID, note)
-		}
-		if s.notifier != nil {
-			s.notifier.Send(ctx, adminID, note)
-		}
-	}
+	s.sendAdminDiagnosticNote(ctx, note, hook)
 }
 
 // recordReplyRefusal sanitizes and persists a refusal record synchronously to
@@ -1154,31 +1184,32 @@ func (s *Server) apiAdminExportReplyRefusal(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(payload)
 }
 
-func replyRefusalFixtureFilename(rec ReplyRefusalRecord) string {
-	clean := func(s string) string {
-		var b strings.Builder
-		for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
-				b.WriteRune(r)
-			} else {
-				b.WriteByte('-')
-			}
+func sanitizeFilenameToken(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
 		}
-		out := strings.Trim(b.String(), "-_")
-		if out == "" {
-			return "unknown"
-		}
-		if len(out) > 32 {
-			out = out[:32]
-		}
-		return out
 	}
-	ver := clean(rec.AgentVersion)
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "unknown"
+	}
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out
+}
+
+func replyRefusalFixtureFilename(rec ReplyRefusalRecord) string {
+	ver := sanitizeFilenameToken(rec.AgentVersion)
 	if ver == "unknown" {
-		ver = clean(rec.Agent)
+		ver = sanitizeFilenameToken(rec.Agent)
 	}
 	dims := fmt.Sprintf("%dx%d", max(rec.Cols, 0), max(rec.Rows, 0))
-	reason := clean(rec.Reason)
+	reason := sanitizeFilenameToken(rec.Reason)
 	return fmt.Sprintf("%s-%s-refusal-%d-%s-input.json", ver, dims, rec.ID, reason)
 }
 
