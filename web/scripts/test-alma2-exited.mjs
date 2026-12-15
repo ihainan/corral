@@ -568,6 +568,14 @@ async function runFlagOffBrowserChecks(bin) {
       `(document.body?.innerText || '').includes('Hello from tmux session A') || (document.body?.innerText || '').includes('Hello from tmux session B')`,
       'N2 step 2 restore saved tmux tab',
     )
+    // The text can appear from the locally cached conversation before the page has
+    // requested the conversation from the gateway (seen on the loaded build server:
+    // text matched, convoRequests=[]). Wait for the request before judging which
+    // session was selected.
+    {
+      const deadline = Date.now() + 15000
+      while (convoRequests.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 80))
+    }
     const n2State = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
     assert.ok(
       n2State.text.includes('Hello from tmux session A') &&
