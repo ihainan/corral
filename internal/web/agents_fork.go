@@ -38,6 +38,10 @@ const (
 
 // forkSource finds the log of an agent session on the host, by its id: its
 // path and the folder it began in. Not followed: links (find does not).
+func claudeForkHeadLimit() int {
+	return 512 << 10
+}
+
 func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id string) (src, cwd string, err error) {
 	if !sessionUUID.MatchString(id) {
 		return "", "", errForkNotFound
@@ -57,8 +61,9 @@ func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id st
 	}
 	src = found[0]
 	err = s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		// (Codex's first line has its instructions in it: tens of KB.)
-		n := sessionHead
+		// (Codex's first line has its instructions in it: tens of KB;
+		// Claude's first user message can also exceed 16 KiB — match parse_claude_summary.)
+		n := claudeForkHeadLimit()
 		if kind == "codex" {
 			n = maxForkLine
 		}
@@ -169,13 +174,18 @@ func forkFindCommand(kind, id string) string {
 		// each by its real path, one home however written — review b2-5.)
 		return `nl='
 '
-homes=$(cd "${CODEX_HOME:-$HOME/.codex}" 2>/dev/null && pwd -P)
+homes=''
+for raw in "${CODEX_HOME:-}" "$HOME/.codex"; do
+  [ -n "$raw" ] || continue
+  h=$(cd "$raw" 2>/dev/null && pwd -P) || continue
+  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="${homes:+$homes$nl}$h";; esac
+done
 for d in /proc/[0-9]*; do
   [ -O "$d" ] && [ "$(cat "$d/comm" 2>/dev/null)" = codex ] || continue
   h=$(tr '\0' '\n' <"$d/environ" 2>/dev/null | sed -n 's/^CODEX_HOME=//p' | head -n 1)
   [ -n "$h" ] || continue
   h=$(cd "$h" 2>/dev/null && pwd -P) || continue
-  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="$homes$nl$h";; esac
+  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="${homes:+$homes$nl}$h";; esac
 done
 printf '%s\n' "$homes" | grep -v '^$' | head -n 8 | while IFS= read -r h; do find "$h/sessions" -mindepth 4 -maxdepth 4 -type f -name ` + sshx.QuoteShell("rollout-*-"+id+".jsonl") + ` 2>/dev/null; done | head -n 2`
 	}

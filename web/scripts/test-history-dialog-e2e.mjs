@@ -86,6 +86,11 @@ function createMockServer() {
   let warningsMode = 'none' // 'none' | 'missing_tools'
   let delayNextListMs = 0
   let delayNextBodyMs = 0
+  let failNextBody = false
+  let holdAuto = false
+  let holdMore = false
+  let holdPreviewId = ''
+  const heldResolvers = { auto: [], more: [], preview: [] }
 
   const requests = []
 
@@ -185,6 +190,19 @@ function createMockServer() {
     },
   ]
 
+  const AUTO_ITEMS_SESS2 = [
+    {
+      id: 'claude-sess2-auto-999',
+      kind: 'claude',
+      dir: API_DIR,
+      repo: API_DIR,
+      modified: nowMs - 15 * 60_000,
+      title: 'ops session auto script #999',
+      first: 'Run ops backup check',
+      auto: true,
+    },
+  ]
+
   const BODY_HITS_BATCH1 = [
     {
       id: 'codex-hist-002',
@@ -193,7 +211,7 @@ function createMockServer() {
       repo: REPO_MAIN,
       modified: nowMs - 45 * 60_000,
       title: '排查 state_5.sqlite 线程表列名兼容问题与 PRAGMA 探测',
-      snippet: '……在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句……',
+      snippet: '这是一段很长很长的前置背景说明用于验证在窄屏下命中词也不会被挤到右侧省略号外面 PRAGMA table_info(threads) 必须完整可见',
       hit_role: 'assistant',
       hit_loc: 'row:18',
     },
@@ -204,7 +222,7 @@ function createMockServer() {
       repo: API_DIR,
       modified: nowMs - 5 * 86400_000,
       title: 'Antigravity 增量事件流与字节预过滤性能基准',
-      snippet: '……遇到中文关键词时先做 UTF-8 与 \\uXXXX 转义字节匹配，跳过不含 PRAGMA 或目标词的 256 KiB 数据块……',
+      snippet: '前面有很多字符用于模拟正文里较靠后出现的命中位置遇到中文关键词时先做 UTF-8 与 \\uXXXX 转义字节匹配跳过不含 PRAGMA 或目标词的 256 KiB 数据块',
       hit_role: 'user',
       hit_loc: 'line:42',
     },
@@ -322,6 +340,15 @@ function createMockServer() {
         if (b.warningsMode !== undefined) warningsMode = b.warningsMode
         if (b.delayNextListMs !== undefined) delayNextListMs = b.delayNextListMs
         if (b.delayNextBodyMs !== undefined) delayNextBodyMs = b.delayNextBodyMs
+        if (b.failNextBody !== undefined) failNextBody = b.failNextBody
+        if (b.holdAuto !== undefined) holdAuto = b.holdAuto
+        if (b.holdMore !== undefined) holdMore = b.holdMore
+        if (b.holdPreviewId !== undefined) holdPreviewId = b.holdPreviewId
+        if (b.release) {
+          const list = heldResolvers[b.release] || []
+          heldResolvers[b.release] = []
+          for (const fn of list) fn()
+        }
         if (b.clearRequests) requests.length = 0
         seq++
         sendJson(res, { ok: true, seq })
@@ -387,14 +414,16 @@ function createMockServer() {
         requests.push({ kind: 'list', sid, q, kindParam, project, auto, cursor, since, until })
 
         const reply = () => {
+          if (res.writableEnded) return
           if (auto) {
+            const autoList = sid === 'sess-h1-tmux' ? AUTO_ITEMS_SESS2 : AUTO_ITEMS
             return sendJson(res, {
-              sessions: AUTO_ITEMS,
+              sessions: autoList,
               projects: PROJECTS,
-              checked: AUTO_ITEMS.length,
-              oldest: AUTO_ITEMS[AUTO_ITEMS.length - 1].modified,
+              checked: autoList.length,
+              oldest: autoList[autoList.length - 1].modified,
               more: false,
-              auto_count: AUTO_ITEMS.length,
+              auto_count: autoList.length,
               warnings: [],
             })
           }
@@ -431,12 +460,18 @@ function createMockServer() {
             oldest: nowMs - (cursor === 'page2' ? 14 : 5) * 86400_000,
             more: hasMore,
             next: hasMore ? 'page2' : '',
-            auto_count: 1464,
+            auto_count: sid === 'sess-h1-tmux' ? AUTO_ITEMS_SESS2.length : 1464,
             warnings,
           })
         }
 
-        if (delayNextListMs > 0) {
+        if (auto && holdAuto) {
+          holdAuto = false
+          heldResolvers.auto.push(reply)
+        } else if (cursor && holdMore) {
+          holdMore = false
+          heldResolvers.more.push(reply)
+        } else if (delayNextListMs > 0) {
           const d = delayNextListMs
           delayNextListMs = 0
           setTimeout(reply, d)
@@ -450,6 +485,10 @@ function createMockServer() {
         const q = (url.searchParams.get('q') || '').trim()
         const cursor = url.searchParams.get('cursor') || ''
         requests.push({ kind: 'body-search', sid, q, cursor })
+        if (failNextBody) {
+          failNextBody = false
+          return sendJson(res, { error: 'host_error', message: 'simulated host body search failure' }, 502)
+        }
         const hits = cursor === 'body2' ? [] : BODY_HITS_BATCH1
         const replyBody = () => {
           if (res.writableEnded) return
@@ -482,42 +521,52 @@ function createMockServer() {
         const kind = url.searchParams.get('kind') || 'claude'
         const hitLoc = url.searchParams.get('hit_loc') || ''
         requests.push({ kind: 'preview', sid, id, agentKind: kind, hitLoc })
-        const item = ALL_BY_ID.get(`${kind}:${id}`)
-        if (!item) {
-          return sendJson(res, { id, kind, dir_exists: false, found: false })
+        const replyPreview = () => {
+          if (res.writableEnded) return
+          const item = ALL_BY_ID.get(`${kind}:${id}`)
+          if (!item) {
+            return sendJson(res, { id, kind, dir_exists: false, found: false })
+          }
+          const dirExists = item.dir !== DELETED_DIR
+          return sendJson(res, {
+            id: item.id,
+            kind: item.kind,
+            title: item.title,
+            dir: item.dir,
+            repo: item.repo,
+            worktree: item.worktree,
+            dir_exists: dirExists,
+            modified: item.modified,
+            turns: 14,
+            omitted_turns: 10,
+            has_gap: true,
+            first: { role: 'user', text: item.first || item.title },
+            tail: [
+              { role: 'user', text: '把桌面端双栏和移动端底部面板的样式都走现有主题变量。' },
+              { role: 'assistant', text: '已完成桌面 940 双栏与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量。' },
+              { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
+            ],
+            hit_context: hitLoc
+              ? [
+                  { role: 'user', text: '旧版 Codex 的 SQLite 表里可能没有 thread_source 字段怎么办？' },
+                  {
+                    role: 'assistant',
+                    text: '在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句。',
+                    is_hit: true,
+                  },
+                  { role: 'user', text: '很好，顺便把单元测试里旧 schema 的用例也补上。' },
+                ]
+              : undefined,
+            found: true,
+          })
         }
-        const dirExists = item.dir !== DELETED_DIR
-        return sendJson(res, {
-          id: item.id,
-          kind: item.kind,
-          title: item.title,
-          dir: item.dir,
-          repo: item.repo,
-          worktree: item.worktree,
-          dir_exists: dirExists,
-          modified: item.modified,
-          turns: 14,
-          omitted_turns: 10,
-          has_gap: true,
-          first: { role: 'user', text: item.first || item.title },
-          tail: [
-            { role: 'user', text: '把桌面端双栏和移动端底部面板的样式都走现有主题变量。' },
-            { role: 'assistant', text: '已完成桌面 940 双栏与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量。' },
-            { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
-          ],
-          hit_context: hitLoc
-            ? [
-                { role: 'user', text: '旧版 Codex 的 SQLite 表里可能没有 thread_source 字段怎么办？' },
-                {
-                  role: 'assistant',
-                  text: '在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句。',
-                  is_hit: true,
-                },
-                { role: 'user', text: '很好，顺便把单元测试里旧 schema 的用例也补上。' },
-              ]
-            : undefined,
-          found: true,
-        })
+        if (holdPreviewId && id === holdPreviewId) {
+          holdPreviewId = ''
+          heldResolvers.preview.push(replyPreview)
+        } else {
+          replyPreview()
+        }
+        return
       }
 
       if (rest === 'agents' && req.method === 'POST') {
@@ -898,12 +947,29 @@ try {
   await waitFor(`!document.querySelector('.hist-fork-box')`, 'Esc closed fork box')
   assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open after Esc closes fork box')
 
-  // Select row 3 (OpenCode maybe-running) -> NO copy button, explanatory hint shown
+  // Select row 3 (OpenCode maybe-running) -> NO copy button, explanatory hint shown;
+  // clicking Continue shows inline confirmation instead of launching immediately (#18)
+  await setState({ clearRequests: true })
   await evalJson(`document.querySelectorAll('.hist-row')[2].click()`)
   await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('OpenCode')`, 'OpenCode selected')
   const hasOpenCodeForkBtn = await evalJson(`[...document.querySelectorAll('.hist-foot-acts button[type="button"]')].some((b) => b.textContent.includes('复制一份'))`)
   assert.equal(hasOpenCodeForkBtn, false, 'OpenCode must NOT show Copy & resume button')
   assert.equal(await evalJson(`Boolean(document.querySelector('.hist-pv-notice.is-warn'))`), true, 'OpenCode maybe-running note shown')
+  await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]').click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-maybe-confirm'))`, 'inline maybe-running confirm shown (#18)')
+  const maybeInfo = await evalJson(`({
+    dialogs: document.querySelectorAll('.dialog').length,
+    btns: [...document.querySelectorAll('.hist-maybe-confirm-acts button')].map((b) => b.textContent.trim()),
+  })`)
+  assert.equal(maybeInfo.dialogs, 1, 'inline maybe-running confirm must NOT open a second modal (#18)')
+  assert.ok(maybeInfo.btns.some((b) => b.includes('打开正在运行的窗口')), `expected open running pane btn: ${JSON.stringify(maybeInfo.btns)}`)
+  assert.ok(maybeInfo.btns.some((b) => b.includes('仍然继续')), `expected continue anyway btn: ${JSON.stringify(maybeInfo.btns)}`)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'first click on maybe-running must NOT launch (#18)')
+  await shot('1440-zh-light-maybe-confirm')
+  // Esc dismisses inline confirmation without closing the dialog
+  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(`!document.querySelector('.hist-maybe-confirm')`, 'Esc dismissed maybe-running confirm')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open after Esc dismisses maybe confirm')
 
   // Select row 4 (Devin deleted dir) -> shows deleted dir notice, disables resume, keeps preview readable
   await evalJson(`document.querySelectorAll('.hist-row')[3].click()`)
@@ -911,16 +977,67 @@ try {
   assert.equal(await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]').disabled`), true, 'resume must be disabled for deleted dir')
   assert.equal(await evalJson(`document.querySelectorAll('.hist-pv-u, .hist-pv-a').length >= 2`), true, 'preview messages remain readable when dir deleted')
 
-  // Search + no flash while pending + Enter in search box triggers body search (button text synced)
-  await setState({ delayNextListMs: 250 })
+  // Finding #10: returning to a cached preview cancels & ignores a delayed in-flight preview
+  await evalJson(`document.querySelectorAll('.hist-row')[0].click()`)
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('双栏预览')`, 'row 1 preview cached')
+  await setState({ holdPreviewId: 'agy-hist-005' })
+  await evalJson(`document.querySelectorAll('.hist-row')[4].click()`)
+  await pollDelay(60)
+  await evalJson(`document.querySelectorAll('.hist-row')[0].click()`)
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('双栏预览')`, 'row 1 cached preview restored')
+  await setState({ release: 'preview' })
+  await pollDelay(120)
+  assert.ok(
+    await evalJson(`document.querySelector('.hist-pv-title')?.textContent?.includes('双栏预览')`),
+    'stale delayed preview must NOT overwrite cached preview (#10)',
+  )
+
+  // Finding #21: re-selecting the already-selected target session is a no-op (does not clear list)
+  await setState({ clearRequests: true })
+  await evalJson(`document.querySelector('.hist-target-btn').click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'target session menu open')
+  await evalJson(`document.querySelectorAll('[role="menu"] [role="menuitem"]')[0].click()`)
+  await pollDelay(120)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'list').length, 0, 're-selecting active target session must not reload list (#21)')
+  assert.equal(await evalJson(`document.querySelectorAll('.hist-row').length >= 5`), true, 'list stays intact after re-selecting active target session (#21)')
+
+  // Finding #1 & #9: primary button NEVER morphs on focus/blur; Enter in search box ONLY triggers body search (even double Enter)
+  await setState({ clearRequests: true, delayNextListMs: 250 })
   await setInputValue('.hist-search input', 'PRAGMA')
   // Immediately after typing, previous list stays visible (never flashes empty state)
   assert.equal(await evalJson(`document.querySelectorAll('.hist-row').length >= 1`), true, 'must not flash empty while typing')
-  await waitFor(`document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.includes('正文')`, 'primary button synced to body search')
+  const primaryWhileSearch = await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim()`)
+  assert.ok(!primaryWhileSearch.includes('正文'), `primary button must NEVER morph into body search (#1): ${primaryWhileSearch}`)
+  // Dedicated body CTA button must be type="button"
+  await waitFor(`Boolean(document.querySelector('.hist-body-cta'))`, 'dedicated body search CTA rendered')
+  assert.equal(await evalJson(`document.querySelector('.hist-body-cta').type`), 'button', 'body search CTA must be type=button (#1)')
 
-  // Press Enter inside search input -> runs body search instead of launching!
+  // Rapid double Enter inside search input -> runs body search, ZERO agent launches (#9)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'body hits rendered with highlights')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'double Enter in search box must NEVER launch agent (#9)')
+
+  // Verify E19 at 1440px: body hit <mark class="hist-mark"> inside .hist-row-t2 is completely visible (not clipped)
+  const checkMarkVisible = async (vpLabel) => {
+    const res = await evalJson(`(() => {
+      const t2s = [...document.querySelectorAll('.hist-row .hist-row-t2')].filter((el) => el.querySelector('.hist-mark') && el.getClientRects().length > 0);
+      if (t2s.length === 0) return { ok: false, reason: 'no visible marked snippet rows' };
+      const clipped = [];
+      for (const t2 of t2s) {
+        const pr = t2.getBoundingClientRect();
+        const mk = t2.querySelector('.hist-mark');
+        const mr = mk.getBoundingClientRect();
+        if (mr.width <= 0 || mr.left < pr.left - 1 || mr.right > pr.right + 1) {
+          clipped.push({ text: mk.textContent, mr: [Math.round(mr.left), Math.round(mr.right)], pr: [Math.round(pr.left), Math.round(pr.right)] });
+        }
+      }
+      return { ok: clipped.length === 0, count: t2s.length, clipped };
+    })()`)
+    assert.equal(res.ok, true, `${vpLabel}: body hit <mark> clipped or missing (E19): ${JSON.stringify(res)}`)
+  }
+  await checkMarkVisible('1440px')
+
   // Verify search progress footer says "已查 … 还有更早的" + "继续查找"
   const searchState = await evalJson(`({
     progress: document.querySelector('.hist-foot-info')?.textContent?.trim(),
@@ -928,7 +1045,6 @@ try {
   })`)
   assert.ok(searchState.progress.includes('已查') && searchState.progress.includes('还有更早'), `progress text: ${searchState.progress}`)
   assert.equal(searchState.hasContBtn, true, 'Continue searching button present')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter in dirty search must NOT launch agent')
 
   // Click the body hit row -> preview displays hit_context
   await evalJson(`(() => {
@@ -946,6 +1062,43 @@ try {
   })()`)
   assert.notEqual(lightMarkColors.fg, lightMarkColors.bg, 'highlight fg and bg must differ in light mode')
 
+  // Finding #8: Stop in-flight body search -> shows stopped status + retry button, NEVER "没有匹配" or "已查全部"
+  await setState({ clearRequests: true, delayNextBodyMs: 2500 })
+  await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
+  await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'in-flight body search active')
+  await evalJson(`document.querySelector('.hist-day-body .hist-lnk').click()`)
+  await waitFor(`document.querySelector('.hist-status')?.textContent?.includes('已停止')`, 'stopped body search notice shown (#8)')
+  const stoppedState = await evalJson(`({
+    listText: document.querySelector('.hist-list')?.textContent || '',
+    footText: document.querySelector('.hist-foot-info')?.textContent || '',
+    retryBtn: document.querySelector('.hist-body-cta')?.textContent?.trim() || '',
+  })`)
+  assert.ok(!stoppedState.listText.includes('没有匹配'), `stopped search must NOT show noMatch (#8): ${stoppedState.listText}`)
+  assert.ok(!stoppedState.footText.includes('全部'), `stopped search must NOT show checkedAll (#8): ${stoppedState.footText}`)
+  assert.ok(stoppedState.retryBtn.includes('重新查找'), `stopped search must offer retry CTA (#8): ${stoppedState.retryBtn}`)
+  assert.ok((await getRequests()).some((r) => r.kind === 'body-cancel'), 'Stop button must notify host cancel endpoint')
+
+  // Finding #8 (error case): failed body search -> shows error + retry, NEVER "没有匹配" or "已查全部"
+  await setState({ failNextBody: true })
+  await evalJson(`document.querySelector('.hist-body-cta').click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-status.err'))`, 'body search error rendered (#8)')
+  const errState = await evalJson(`({
+    listText: document.querySelector('.hist-list')?.textContent || '',
+    footText: document.querySelector('.hist-foot-info')?.textContent || '',
+    retryBtn: document.querySelector('.hist-body-cta')?.textContent?.trim() || '',
+  })`)
+  assert.ok(!errState.listText.includes('没有匹配'), `errored search must NOT show noMatch (#8)`)
+  assert.ok(!errState.footText.includes('全部'), `errored search must NOT show checkedAll (#8)`)
+  assert.ok(errState.retryBtn.includes('重新查找'), `errored search must offer retry CTA (#8)`)
+
+  // Finding #1: focus search box, then click dedicated body CTA button (blur on pointerdown) -> runs body search, ZERO launches
+  await setState({ clearRequests: true })
+  await evalJson(`document.querySelector('.hist-search input').focus()`)
+  await evalJson(`document.querySelector('.hist-body-cta').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
+  await evalJson(`document.querySelector('.hist-body-cta').click()`)
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'body CTA retry succeeded (#1/#8)')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'clicking body CTA must NEVER launch agent (#1)')
+
   // Changing search query while a body search is in-flight cancels the remote process
   await setState({ clearRequests: true, delayNextBodyMs: 2500 })
   await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
@@ -953,6 +1106,63 @@ try {
   await setInputValue('.hist-search input', 'PRAGMA2')
   await pollDelay(120)
   assert.ok((await getRequests()).some((r) => r.kind === 'body-cancel'), 'changing query during in-flight body search must call body-search cancel')
+
+  // Finding #7: aborting an in-flight loadMore via filter change resets loadingMore cleanly
+  await setInputValue('.hist-search input', '')
+  await waitFor(`Boolean(document.querySelector('.hist-more-btn'))`, 'load more button back after clearing search')
+  await setState({ holdMore: true })
+  await evalJson(`document.querySelector('.hist-more-btn').click()`)
+  await waitFor(`document.querySelector('.hist-more-btn')?.disabled === true`, 'loadMore in flight')
+  // Change filter mid-flight, then clear it
+  await setInputValue('.hist-search input', 'sqlite')
+  await pollDelay(60)
+  await setInputValue('.hist-search input', '')
+  await setState({ release: 'more' })
+  await waitFor(`document.querySelector('.hist-more-btn')?.disabled === false`, 'loadingMore reset after epoch change (#7)')
+  await evalJson(`document.querySelector('.hist-more-btn').click()`)
+  await waitFor(`document.querySelectorAll('.hist-row').length === 6`, 'subsequent loadMore succeeds (#7)')
+
+  // Finding #3: stale auto response from session A must NEVER leak into session B
+  await setState({ holdAuto: true })
+  await evalJson(`document.querySelector('.hist-auto-btn').click()`)
+  await pollDelay(60)
+  // Switch target session to sess-h1-tmux while sess-h1-main's auto request is still in-flight
+  await evalJson(`document.querySelector('.hist-target-btn').click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'target menu open for #3')
+  await evalJson(`document.querySelectorAll('[role="menu"] [role="menuitem"]')[1].click()`)
+  await waitFor(`document.querySelector('.hist-foot-target')?.textContent?.includes('ops')`, 'switched to ops session (#3)')
+  // Release sess-h1-main's stale auto response now
+  await setState({ release: 'auto' })
+  await pollDelay(120)
+  await evalJson(`document.querySelector('.hist-auto-btn').click()`)
+  await waitFor(`document.querySelectorAll('.hist-auto-list .hist-row').length === 1`, 'sess-h1-tmux auto list loaded (#3)')
+  const autoTextSess2 = await evalJson(`document.querySelector('.hist-auto-list')?.textContent || ''`)
+  assert.ok(autoTextSess2.includes('ops session auto script #999'), `expected sess2 auto item: ${autoTextSess2}`)
+  assert.ok(!autoTextSess2.includes('nightly ci triage'), `stale sess1 auto item leaked into sess2 (#3): ${autoTextSess2}`)
+
+  // Finding #2: focusing row 2 (Codex) syncs selection & Enter launches row 2 (codex-hist-002), NOT row 1!
+  await setState({ clearRequests: true })
+  await evalJson(`document.querySelectorAll('.hist-row')[1].focus()`)
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('state_5.sqlite')`, 'focusing row 2 synced selection (#2)')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Enter on focused row 2 launched and closed dialog (#2)')
+  const launchedReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
+  assert.equal(launchedReqs.length, 1, 'expected exactly one launch (#2)')
+  assert.equal(launchedReqs[0].body.resume, 'codex-hist-002', `Enter must launch focused row 2 (#2), got ${launchedReqs[0].body.resume}`)
+  assert.equal(launchedReqs[0].body.kind, 'codex', `expected codex kind (#2), got ${launchedReqs[0].body.kind}`)
+
+  // Finding #18 (confirm launch): reopen, click Continue on OpenCode maybe-running -> confirm "仍然继续" -> launches!
+  await openHistory({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false })
+  await setState({ clearRequests: true })
+  await evalJson(`document.querySelectorAll('.hist-row')[2].click()`)
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('OpenCode')`, 'OpenCode selected for confirm')
+  await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]').click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-maybe-confirm'))`, 'inline maybe-running confirm shown')
+  await evalJson(`[...document.querySelectorAll('.hist-maybe-confirm-acts button')].find((b) => b.textContent.includes('仍然继续')).click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Continue anyway launched OpenCode (#18)')
+  const ocReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
+  assert.equal(ocReqs.length, 1, 'expected 1 OpenCode launch after confirming (#18)')
+  assert.equal(ocReqs[0].body.resume, 'opencode-ambig-003')
 
   // =========================================================================
   // 2. Desktop Dark + Warnings Banner + Agent Dropdown open (1440x900, zh-CN, dark)
@@ -1012,10 +1222,29 @@ try {
   assert.equal(await evalJson(`document.querySelector('.hist-search input').value`), 'sqlite', 'search query preserved on return from preview')
 
   await openHistory({ lang: 'zh-CN', theme: 'dark', width: 820, height: 1024, mobile: false })
+  // Check E19 at 820px: body hit <mark> inside .hist-row-t2 is completely visible
+  await setInputValue('.hist-search input', 'PRAGMA')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, '820 body hits rendered')
+  await checkMarkVisible('820px')
+  await shot('820-zh-dark-search')
+  await setInputValue('.hist-search input', '')
+  await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, '820 list restored')
   await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
   await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '820 dark preview')
   await checkGeometry('820-zh-dark-preview', { width: 820, mobile: false, inPreview: true })
   await shot('820-zh-dark-preview')
+  // Finding #22: switching target session on narrow preview returns to list view (not empty preview)
+  await evalJson(`document.querySelector('.hist-target-btn').click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, '820 target menu open')
+  await evalJson(`(() => {
+    const cur = document.querySelector('.hist-target-btn')?.textContent || '';
+    const items = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+    const other = items.find((m) => cur.includes('ops') ? !m.textContent.includes('ops') : m.textContent.includes('ops'));
+    if (!other) throw new Error('missing alternate target session');
+    other.click();
+  })()`)
+  await waitFor(`!document.querySelector('.hist-back') && document.querySelectorAll('.hist-row').length >= 5`, 'switching target on 820 preview returned to list (#22)')
 
   await openHistory({ lang: 'en', theme: 'light', width: 820, height: 1024, mobile: false })
   await checkGeometry('820-en-light-list', { width: 820, mobile: false, inPreview: false })
@@ -1034,10 +1263,30 @@ try {
   await checkGeometry('390-zh-light-list', { width: 390, mobile: true, inPreview: false })
   await shot('390-zh-light-list')
 
+  // Check E19 at 390px: body hit <mark> inside .hist-row-t2 is completely visible without right-edge clipping
+  await setInputValue('.hist-search input', 'PRAGMA')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, '390 body hits rendered')
+  await checkMarkVisible('390px')
+  await shot('390-zh-light-search')
+  await setInputValue('.hist-search input', '')
+  await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, '390 list restored')
+
   await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
   await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '390 zh light preview')
   await checkGeometry('390-zh-light-preview', { width: 390, mobile: true, inPreview: true })
   await shot('390-zh-light-preview')
+  // Finding #22 on 390px phone preview as well
+  await evalJson(`document.querySelector('.hist-target-btn').click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, '390 target menu open')
+  await evalJson(`(() => {
+    const cur = document.querySelector('.hist-target-btn')?.textContent || '';
+    const items = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+    const other = items.find((m) => cur.includes('ops') ? !m.textContent.includes('ops') : m.textContent.includes('ops'));
+    if (!other) throw new Error('missing alternate target session');
+    other.click();
+  })()`)
+  await waitFor(`!document.querySelector('.hist-back') && document.querySelectorAll('.hist-row').length >= 5`, 'switching target on 390 preview returned to list (#22)')
 
   await openHistory({ lang: 'zh-CN', theme: 'dark', width: 390, height: 844, mobile: true })
   await checkGeometry('390-zh-dark-list', { width: 390, mobile: true, inPreview: false })

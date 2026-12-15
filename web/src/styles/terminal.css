@@ -5493,6 +5493,25 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   background: color-mix(in srgb, var(--warn) 10%, var(--surface));
   color: var(--fg);
 }
+.hist-maybe-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
+  color: var(--fg);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-maybe-confirm p { margin: 0; }
+.hist-maybe-confirm-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .hist-pv-msgs {
   display: flex;
   flex-direction: column;
@@ -5656,6 +5675,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
     flex: 1 1 0;
     min-height: 44px;
     justify-content: center;
+  }
+  .hist-maybe-confirm-acts > .btn {
+    min-height: 44px;
   }
 }
 .convo-models-search {

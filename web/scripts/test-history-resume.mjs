@@ -53,12 +53,14 @@ const thirtyDays = policy.computeHistoryTimeBounds('30d', '', '', nowMs)
 assert.equal(thirtyDays.since, nowMs - 30 * 86400 * 1000)
 assert.equal(thirtyDays.until, 0)
 
-// Custom date range relative to today (yesterday .. today) and inverted range swap
+// Custom date range relative to today (yesterday .. today) and inverted range swap (Finding #24)
 const yestKey = policy.localDayKey(nowMs - 86400 * 1000)
 const customBounds = policy.computeHistoryTimeBounds('custom', yestKey, todayKey, nowMs)
 assert.ok(customBounds.since > 0 && customBounds.until > customBounds.since)
 const swappedBounds = policy.computeHistoryTimeBounds('custom', todayKey, yestKey, nowMs)
-assert.ok(swappedBounds.since > 0 && swappedBounds.until > swappedBounds.since)
+assert.equal(swappedBounds.since, customBounds.since, 'Finding #24: reversed custom dates must start at earlier day 00:00:00')
+assert.equal(swappedBounds.until, customBounds.until, 'Finding #24: reversed custom dates must end at later day 23:59:59.999')
+assert.ok(swappedBounds.until - swappedBounds.since >= 46 * 3600 * 1000, 'Finding #24: reversed 2-day range must span full 2 days, not 2ms')
 
 // 4. formatHistoryProjectParts preserves repo / worktree leaf formatting
 assert.deepEqual(
@@ -99,7 +101,7 @@ assert.equal(policy.resolveHistorySelection(items, 'missing:99', true)?.id, 'c1'
 assert.equal(policy.resolveHistorySelection(items, 'missing:99', false), null)
 assert.equal(policy.resolveHistorySelection([], 'codex:x2', true), null)
 
-// 7. decideHistoryEnterAction: search dirty triggers body_search, otherwise preview/submit
+// 7. decideHistoryEnterAction (Finding #9): Enter in search input ONLY searches, NEVER launches even on repeated Enter
 assert.equal(
   policy.decideHistoryEnterAction({
     inSearchInput: true,
@@ -118,7 +120,19 @@ assert.equal(
     hasSelected: true,
     narrowListMode: false,
   }),
-  'submit',
+  'body_search',
+  'Finding #9: repeated Enter in search input must NEVER launch a conversation',
+)
+assert.equal(
+  policy.decideHistoryEnterAction({
+    inSearchInput: true,
+    query: '   ',
+    bodySearchDirty: false,
+    hasSelected: true,
+    narrowListMode: false,
+  }),
+  'none',
+  'Finding #9: Enter in empty search input must not launch a conversation',
 )
 assert.equal(
   policy.decideHistoryEnterAction({

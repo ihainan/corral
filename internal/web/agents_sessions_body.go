@@ -31,12 +31,15 @@ type agentBodySearchHit struct {
 }
 
 type agentBodySearchCursor struct {
-	MS      int64  `json:"ms"`
-	Kind    string `json:"k"`
-	ID      string `json:"id"`
-	Off     int64  `json:"off,omitempty"`
-	Checked int    `json:"chk,omitempty"`
-	Oldest  int64  `json:"old,omitempty"`
+	MS         int64  `json:"ms"`
+	Kind       string `json:"k"`
+	ID         string `json:"id"`
+	Off        int64  `json:"off,omitempty"`
+	Seq        int64  `json:"seq,omitempty"`
+	ActiveKind string `json:"ak,omitempty"`
+	ActiveID   string `json:"aid,omitempty"`
+	Checked    int    `json:"chk,omitempty"`
+	Oldest     int64  `json:"old,omitempty"`
 }
 
 func decodeAgentBodyCursor(s string) (agentBodySearchCursor, bool) {
@@ -52,10 +55,13 @@ func decodeAgentBodyCursor(s string) (agentBodySearchCursor, bool) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return agentBodySearchCursor{}, false
 	}
-	if c.MS < 0 || c.Off < 0 || c.Checked < 0 || c.Oldest < 0 {
+	if c.MS < 0 || c.Off < 0 || c.Seq < 0 || c.Checked < 0 || c.Oldest < 0 {
 		return agentBodySearchCursor{}, false
 	}
 	if c.Kind != "" && !isSearchAgentKind(c.Kind) {
+		return agentBodySearchCursor{}, false
+	}
+	if c.ActiveKind != "" && !isSearchAgentKind(c.ActiveKind) {
 		return agentBodySearchCursor{}, false
 	}
 	return c, true
@@ -354,13 +360,14 @@ func (s *Server) apiAgentSessionsBodyCancel(w http.ResponseWriter, r *http.Reque
 }
 
 type agentBodySearchResponse struct {
-	Hits      []agentBodySearchHit  `json:"hits"`
-	Next      string                `json:"next,omitempty"`
-	More      bool                  `json:"more"`
-	Checked   int                   `json:"checked"`
-	Oldest    int64                 `json:"oldest,omitempty"`
-	BytesRead int64                 `json:"bytes_read,omitempty"`
-	Warnings  []agentSessionWarning `json:"warnings,omitempty"`
+	Hits        []agentBodySearchHit  `json:"hits"`
+	Next        string                `json:"next,omitempty"`
+	More        bool                  `json:"more"`
+	Checked     int                   `json:"checked"`
+	Oldest      int64                 `json:"oldest,omitempty"`
+	BytesRead   int64                 `json:"bytes_read,omitempty"`
+	SkippedLong bool                  `json:"skipped_long,omitempty"`
+	Warnings    []agentSessionWarning `json:"warnings,omitempty"`
 }
 
 func parseAgentBodySearchResult(out []byte) (agentBodySearchResponse, string, error) {
@@ -369,14 +376,15 @@ func parseAgentBodySearchResult(out []byte) (agentBodySearchResponse, string, er
 		return agentBodySearchResponse{}, "", errors.New("empty body search output")
 	}
 	var env struct {
-		Error     string                `json:"error"`
-		Hits      []rawBodySearchHit    `json:"hits"`
-		Next      string                `json:"next"`
-		More      bool                  `json:"more"`
-		Checked   int                   `json:"checked"`
-		Oldest    int64                 `json:"oldest"`
-		BytesRead int64                 `json:"bytes_read"`
-		Warnings  []agentSessionWarning `json:"warnings"`
+		Error       string                `json:"error"`
+		Hits        []rawBodySearchHit    `json:"hits"`
+		Next        string                `json:"next"`
+		More        bool                  `json:"more"`
+		Checked     int                   `json:"checked"`
+		Oldest      int64                 `json:"oldest"`
+		BytesRead   int64                 `json:"bytes_read"`
+		SkippedLong bool                  `json:"skipped_long"`
+		Warnings    []agentSessionWarning `json:"warnings"`
 	}
 	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
 		return agentBodySearchResponse{}, "", err
@@ -405,13 +413,14 @@ func parseAgentBodySearchResult(out []byte) (agentBodySearchResponse, string, er
 		})
 	}
 	return agentBodySearchResponse{
-		Hits:      hits,
-		Next:      env.Next,
-		More:      env.More,
-		Checked:   env.Checked,
-		Oldest:    env.Oldest,
-		BytesRead: env.BytesRead,
-		Warnings:  filterAgentWarnings(env.Warnings),
+		Hits:        hits,
+		Next:        env.Next,
+		More:        env.More,
+		Checked:     env.Checked,
+		Oldest:      env.Oldest,
+		BytesRead:   env.BytesRead,
+		SkippedLong: env.SkippedLong,
+		Warnings:    filterAgentWarnings(env.Warnings),
 	}, "", nil
 }
 
@@ -497,6 +506,9 @@ def main():
 
     cur_key = cmp_key(int(cursor.get('ms') or 0), cursor.get('k') or '', cursor.get('id') or '') if cursor else None
     cur_off = int(cursor.get('off') or 0) if cursor else 0
+    cur_seq = int(cursor.get('seq') or 0) if cursor else 0
+    cur_ak = (cursor.get('ak') or '') if cursor else ''
+    cur_aid = (cursor.get('aid') or '') if cursor else ''
 
     def time_ok(ms):
         if since_ms > 0 and ms < since_ms:
@@ -775,9 +787,12 @@ def main():
                     seen_oc = set()
                     for tbl in existing_tbls:
                         try:
+                            tcols = {r[1] for r in con.execute('PRAGMA table_info(' + tbl + ')')}
+                            where_oc = 'WHERE parent_id IS NULL'
+                            if 'time_archived' in tcols:
+                                where_oc += ' AND time_archived IS NULL'
                             for sid, cwd, title_raw, upd in con.execute(
-                                'SELECT id, directory, title, time_updated FROM ' + tbl +
-                                ' WHERE parent_id IS NULL AND time_archived IS NULL'
+                                'SELECT id, directory, title, time_updated FROM ' + tbl + ' ' + where_oc
                             ):
                                 if not sid or sid in seen_oc or not OC_ID_RE.match(str(sid)):
                                     continue
@@ -809,123 +824,154 @@ def main():
 
     cands.sort(key=lambda x: (-x[0], x[1], x[2]))
 
-    def claude_head_meta(path):
-        cwd = ''
-        custom_title = ''
-        ai_title = ''
-        summary_title = ''
-        first = ''
-        last_prompt = ''
-        last_user = ''
-        entrypoints = set()
-        try:
-            sz = os.path.getsize(path)
-            with open(path, 'rb') as f:
-                head = f.read(32768)
-                tail = b''
-                if sz > 32768:
-                    t_off = max(32768, sz - 32768)
-                    f.seek(t_off)
-                    tail = f.read(32768)
-                    nl = tail.find(b'\n')
-                    if nl >= 0 and t_off > 32768:
-                        tail = tail[nl + 1:]
-            def scan(raw_b, is_tail):
-                nonlocal cwd, custom_title, ai_title, summary_title, first, last_prompt, last_user
-                for ln in raw_b.decode('utf-8', 'ignore').splitlines()[:100]:
-                    if not ln or ln[0] != '{':
-                        continue
-                    try:
-                        obj = json.loads(ln)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    ep = obj.get('entrypoint')
-                    if isinstance(ep, str) and ep:
-                        entrypoints.add(ep)
-                    if not cwd and not obj.get('isSidechain') and isinstance(obj.get('cwd'), str) and obj['cwd']:
-                        cwd = norm_dir(obj['cwd'])
-                    typ = obj.get('type')
-                    if typ == 'custom-title' and isinstance(obj.get('customTitle'), str):
-                        custom_title = clean(obj['customTitle'], 120) or custom_title
-                    elif typ == 'ai-title' and isinstance(obj.get('aiTitle'), str):
-                        ai_title = clean(obj['aiTitle'], 120) or ai_title
-                    elif typ == 'summary' and isinstance(obj.get('summary'), str):
-                        summary_title = clean(obj['summary'], 120) or summary_title
-                    elif typ == 'last-prompt' and isinstance(obj.get('lastPrompt'), str):
-                        last_prompt = clean(claude_user_text(obj['lastPrompt']), 200) or last_prompt
-                    elif typ in ('user', 'attachment', 'system'):
-                        ext = extract_claude_line(obj)
-                        if ext and ext[0] == 'user':
-                            ut = clean(ext[1], 200)
-                            if ut:
-                                if not is_tail and not first:
-                                    first = ut
-                                last_user = ut
-            scan(head, False)
-            if tail:
-                scan(tail, True)
-        except OSError:
-            return None
-        title = custom_title or ai_title or summary_title or first
-        last = last_prompt or last_user
-        is_auto = ('sdk-cli' in entrypoints) and not any(e != 'sdk-cli' for e in entrypoints)
-        return (cwd, title, first, last, is_auto)
-
     hits = []
     bytes_read = 0
     batch_checked = 0
+    probed_count = 0
+    skipped_long = False
     oldest = int(cursor.get('old') or 0) if cursor else 0
     prev_checked = int(cursor.get('chk') or 0) if cursor else 0
     more = False
     next_cur = ''
 
-    def encode_cur(ms, k, sid, off, chk, old_ms):
+    def add_read(n):
+        nonlocal bytes_read
+        bytes_read += n
+
+    def encode_cur(ms, k, sid, off, chk, old_ms, ak='', aid='', seq=0):
         cobj = {'ms': ms, 'k': k, 'id': sid, 'chk': chk, 'old': old_ms}
         if off > 0:
             cobj['off'] = off
+        if seq > 0:
+            cobj['seq'] = seq
+        if ak and aid:
+            cobj['ak'] = ak
+            cobj['aid'] = aid
         return base64.urlsafe_b64encode(json.dumps(cobj, separators=(',', ':')).encode('utf-8')).decode('ascii').rstrip('=')
+
+    def file_has_bytes(fpath, needle):
+        try:
+            with open(fpath, 'rb') as rf:
+                overlap = b''
+                nlen = len(needle)
+                while True:
+                    chunk = rf.read(262144)
+                    if not chunk:
+                        return False
+                    add_read(len(chunk))
+                    if needle in (overlap + chunk):
+                        return True
+                    overlap = chunk[-(nlen - 1):] if nlen > 1 else b''
+        except OSError:
+            return False
+
+    def codex_rolled_offs_for(fpath):
+        if not file_has_bytes(fpath, b'"thread_rolled_back"'):
+            return set()
+        raw_lines = []
+        try:
+            with open(fpath, 'rb') as rf:
+                off = 0
+                while True:
+                    ln = rf.readline()
+                    if not ln:
+                        break
+                    add_read(len(ln))
+                    if ln and ln[0] == 123:
+                        try:
+                            raw_lines.append((off, json.loads(ln.decode('utf-8', 'ignore'))))
+                        except Exception:
+                            pass
+                    off += len(ln)
+        except OSError:
+            return set()
+        _, rolled = codex_apply_rollbacks(raw_lines)
+        return rolled
+
+    def claude_dead_uuids_for(fpath):
+        # Fast pre-check: rewind/retraction only happens when parentUuid or retractedMessageUuids exists.
+        try:
+            sz = os.path.getsize(fpath)
+            if sz > 16 * 1024 * 1024:
+                return set()
+            objs = []
+            with open(fpath, 'rb') as rf:
+                while True:
+                    ln = rf.readline()
+                    if not ln:
+                        break
+                    add_read(len(ln))
+                    if ln and ln[0] == 123:
+                        try:
+                            objs.append(json.loads(ln.decode('utf-8', 'ignore')))
+                        except Exception:
+                            pass
+            return claude_dead_uuids(objs)
+        except OSError:
+            return set()
+
+    # Build ordered scan worklist:
+    # If cursor pins an active session (ak, aid) — e.g. mid-file or mid-SQLite or
+    # paused at off=0 — locate it directly by (kind, id) regardless of mtime changes (#11).
+    worklist = []
+    pinned_pair = None
+    if cur_ak and cur_aid:
+        for ms, kind, sid, meta in cands:
+            if kind == cur_ak and sid == cur_aid:
+                worklist.append((ms, kind, sid, meta, cur_off, cur_seq, True))
+                pinned_pair = (kind, sid)
+                break
+    for ms, kind, sid, meta in cands:
+        if pinned_pair is not None and (kind, sid) == pinned_pair:
+            continue
+        k_tuple = cmp_key(ms, kind, sid)
+        if cur_key is not None:
+            if k_tuple < cur_key:
+                continue
+            if k_tuple == cur_key:
+                # Legacy cursor without ak/aid: resume if cur_off > 0, else already done.
+                if not cur_ak and cur_off > 0:
+                    worklist.append((ms, kind, sid, meta, cur_off, 0, True))
+                continue
+        worklist.append((ms, kind, sid, meta, 0, 0, False))
 
     dv_con = None
     oc_con = None
     oc_has_p2 = False
-    last_done = None
+    last_done = (int(cursor.get('ms') or 0), cursor.get('k') or '', cursor.get('id') or '') if cursor else None
     try:
-        for idx, (ms, kind, sid, meta) in enumerate(cands):
-            k_tuple = cmp_key(ms, kind, sid)
-            start_off = 0
-            if cur_key is not None:
-                if k_tuple < cur_key:
-                    continue
-                if k_tuple == cur_key:
-                    if cur_off > 0:
-                        start_off = cur_off
-                    else:
-                        continue
-
-            if last_done is not None and (batch_checked > 0 or bytes_read > 0):
+        for ms, kind, sid, meta, start_off, start_seq, is_resumed in worklist:
+            # Soft deadline & byte budget apply even when 0 sessions matched (e.g. 1,500 auto files) (#15).
+            if probed_count > 0:
                 if len(hits) >= max_hits or bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
                     more = True
-                    next_cur = encode_cur(last_done[0], last_done[1], last_done[2], 0, prev_checked + batch_checked, oldest)
+                    # Pin the unstarted current item at off=0 so it is guaranteed not skipped (#6).
+                    wm = last_done if (last_done is not None and last_done[1]) else (ms, kind, sid)
+                    next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak=kind, aid=sid, seq=0)
                     break
 
-            # Resolve Claude metadata lazily and enforce auto / dir / project filters
+            probed_count += 1
+
+            # Resolve Claude metadata lazily using unified parse_claude_summary() with budget callback (#13/#14/#15).
             if kind == 'claude':
-                hm = claude_head_meta(meta['path'])
+                hm = parse_claude_summary(meta['path'], read_cb=add_read)
                 if hm is None:
-                    last_done = (ms, kind, sid)
+                    if not is_resumed:
+                        last_done = (ms, kind, sid)
                     continue
-                cwd, title, first, last, is_auto = hm
-                if not cwd or not (title or first):
-                    last_done = (ms, kind, sid)
+                cwd, title, first, last, is_auto, long_first = hm
+                if not cwd or (not title and not first and not long_first):
+                    if not is_resumed:
+                        last_done = (ms, kind, sid)
                     continue
                 if is_auto != want_auto:
-                    last_done = (ms, kind, sid)
+                    if not is_resumed:
+                        last_done = (ms, kind, sid)
                     continue
                 repo, wt = resolve_repo(cwd)
                 if not dir_proj_ok(cwd, repo):
-                    last_done = (ms, kind, sid)
+                    if not is_resumed:
+                        last_done = (ms, kind, sid)
                     continue
                 meta['dir'] = cwd
                 meta['repo'] = repo
@@ -935,7 +981,7 @@ def main():
                 meta['last'] = last
                 meta['auto'] = is_auto
 
-            if start_off == 0:
+            if not is_resumed:
                 batch_checked += 1
             if ms > 0 and (oldest == 0 or ms < oldest):
                 oldest = ms
@@ -943,9 +989,16 @@ def main():
             if kind in ('claude', 'codex', 'agy'):
                 ext_fn = extract_claude_line if kind == 'claude' else (extract_codex_line if kind == 'codex' else extract_agy_line)
                 fpath = meta['path']
-                paused_off = 0
+                paused = False
+                paused_off = start_off
                 found_hit = None
+                rolled_offs = None
+                dead_uids = None
                 try:
+                    cur_sz = os.path.getsize(fpath)
+                    # If file was truncated or replaced since previous batch, restart from 0 (#11).
+                    if start_off > cur_sz:
+                        start_off = 0
                     with open(fpath, 'rb') as f:
                         if start_off > 0:
                             f.seek(start_off)
@@ -953,18 +1006,24 @@ def main():
                         body_off = start_off
                         CHUNK = 262144
                         MAX_LINE = 4 << 20
+                        lines_in_file = 0
                         while True:
                             rem_bytes = max_bytes - bytes_read
-                            if rem_bytes <= 0 and bytes_read > 0:
-                                paused_off = body_off
-                                break
-                            if (time.monotonic() - t0) >= soft_sec and bytes_read > 0:
-                                paused_off = body_off
-                                break
-                            read_sz = min(CHUNK, max(65536, rem_bytes))
+                            # Guarantee at least one complete line of progress on the first item of a batch (#6).
+                            must_progress = (probed_count == 1 and lines_in_file == 0 and body_off == start_off)
+                            if not must_progress:
+                                if rem_bytes <= 0 and bytes_read > 0:
+                                    paused = True
+                                    paused_off = body_off
+                                    break
+                                if (time.monotonic() - t0) >= soft_sec and bytes_read > 0:
+                                    paused = True
+                                    paused_off = body_off
+                                    break
+                            read_sz = CHUNK if must_progress else min(CHUNK, max(65536, rem_bytes))
                             raw = f.read(read_sz)
                             eof = (len(raw) == 0)
-                            bytes_read += len(raw)
+                            add_read(len(raw))
                             buf = carry + raw
                             if not eof:
                                 nl = buf.rfind(b'\n')
@@ -973,9 +1032,25 @@ def main():
                                     carry = buf[nl + 1:]
                                 else:
                                     if len(buf) > MAX_LINE:
-                                        # Discard oversized unparseable line safely
+                                        # Oversized single line: mark skipped_long and advance past its newline (#13).
+                                        skipped_long = True
                                         body_off += len(buf)
                                         carry = b''
+                                        while True:
+                                            skip_c = f.read(65536)
+                                            if not skip_c:
+                                                eof = True
+                                                break
+                                            add_read(len(skip_c))
+                                            snl = skip_c.find(b'\n')
+                                            if snl >= 0:
+                                                body_off += snl + 1
+                                                carry = skip_c[snl + 1:]
+                                                break
+                                            body_off += len(skip_c)
+                                        lines_in_file += 1
+                                        if eof:
+                                            break
                                     else:
                                         carry = buf
                                     continue
@@ -983,6 +1058,7 @@ def main():
                                 body = buf
                                 carry = b''
                             if body:
+                                lines_in_file += 1
                                 if all(rx.search(body) for rx in byte_rxs):
                                     pos = 0
                                     blen = len(body)
@@ -993,6 +1069,9 @@ def main():
                                         line_b = body[pos:end]
                                         line_off = body_off + pos
                                         pos = end + 1
+                                        if len(line_b) > MAX_LINE:
+                                            skipped_long = True
+                                            continue
                                         if not line_b or line_b[0] != 123:
                                             continue
                                         if not all(rx.search(line_b) for rx in byte_rxs):
@@ -1005,14 +1084,29 @@ def main():
                                         if not ext:
                                             continue
                                         role, text = ext
-                                        if match_tokens_text(text, tokens):
-                                            found_hit = (role, make_snippet(text, tokens, 200), 'off:' + str(line_off))
-                                            break
+                                        if not match_tokens_text(text, tokens):
+                                            continue
+                                        # Exclude rolled-back Codex turns & rewound/retracted Claude rows (#16).
+                                        if kind == 'codex':
+                                            if rolled_offs is None:
+                                                rolled_offs = codex_rolled_offs_for(fpath)
+                                            if line_off in rolled_offs:
+                                                continue
+                                        elif kind == 'claude':
+                                            uid = obj.get('uuid') if isinstance(obj, dict) else None
+                                            if isinstance(uid, str) and uid:
+                                                if dead_uids is None:
+                                                    dead_uids = claude_dead_uuids_for(fpath)
+                                                if uid in dead_uids:
+                                                    continue
+                                        found_hit = (role, make_snippet(text, tokens, 200), 'off:' + str(line_off))
+                                        break
                                 body_off += len(body)
                             if found_hit is not None or eof:
                                 break
                 except OSError:
-                    last_done = (ms, kind, sid)
+                    if not is_resumed:
+                        last_done = (ms, kind, sid)
                     continue
 
                 if found_hit is not None:
@@ -1021,9 +1115,10 @@ def main():
                         'ms': ms, 'title': meta['title'], 'first': meta['first'], 'last': meta['last'], 'auto': meta['auto'],
                         'snippet': found_hit[1], 'hit_role': found_hit[0], 'hit_loc': found_hit[2],
                     })
-                elif paused_off > 0:
+                elif paused:
                     more = True
-                    next_cur = encode_cur(ms, kind, sid, paused_off, prev_checked + batch_checked, oldest)
+                    wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
+                    next_cur = encode_cur(wm[0], wm[1], wm[2], paused_off, prev_checked + batch_checked, oldest, ak=kind, aid=sid, seq=0)
                     break
 
             elif kind == 'devin':
@@ -1032,19 +1127,34 @@ def main():
                     active_con[0] = dv_con
                 try:
                     chain = devin_chain_nodes(dv_con, sid)
+                    if start_seq > len(chain):
+                        start_seq = 0
                     found_hit = None
-                    for i in range(0, len(chain), 200):
-                        if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                    paused = False
+                    paused_seq = start_seq
+                    msgs_done = 0
+                    i = start_seq
+                    while i < len(chain):
+                        must_progress = (probed_count == 1 and msgs_done == 0)
+                        if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                            paused = True
+                            paused_seq = i
                             break
-                        part = chain[i:i + 200]
+                        part = chain[i:i + 50]
                         q = 'SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND node_id IN (' + ','.join('?' * len(part)) + ')'
                         by_id = dict(dv_con.execute(q, [sid] + part))
-                        for nid in part:
+                        for offset_j, nid in enumerate(part):
+                            cur_idx = i + offset_j
+                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                                paused = True
+                                paused_seq = cur_idx
+                                break
+                            msgs_done += 1
                             raw_msg = by_id.get(nid)
                             if not isinstance(raw_msg, str):
                                 continue
                             raw_b = raw_msg.encode('utf-8', 'ignore')
-                            bytes_read += len(raw_b)
+                            add_read(len(raw_b))
                             if not all(rx.search(raw_b) for rx in byte_rxs):
                                 continue
                             try:
@@ -1055,14 +1165,20 @@ def main():
                             if ext and match_tokens_text(ext[1], tokens):
                                 found_hit = (ext[0], make_snippet(ext[1], tokens, 200), 'node:' + str(nid))
                                 break
-                        if found_hit is not None:
+                        if found_hit is not None or paused:
                             break
+                        i += len(part)
                     if found_hit is not None:
                         hits.append({
                             'id': sid, 'kind': 'devin', 'dir': meta['dir'], 'repo': meta['repo'], 'worktree': meta['worktree'],
                             'ms': ms, 'title': meta['title'], 'first': meta['first'], 'last': meta['last'], 'auto': False,
                             'snippet': found_hit[1], 'hit_role': found_hit[0], 'hit_loc': found_hit[2],
                         })
+                    elif paused:
+                        more = True
+                        wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
+                        next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak='devin', aid=sid, seq=paused_seq)
+                        break
                 except sqlite3.Error:
                     add_warning('devin', 'db_error')
 
@@ -1073,16 +1189,26 @@ def main():
                     oc_has_p2 = oc_con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'").fetchone() is not None
                 try:
                     found_hit = None
-                    if meta.get('v2'):
-                        for mid, mtype, mdata in oc_con.execute(
-                            "SELECT id, type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC",
-                            (sid,),
-                        ):
-                            if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                    paused = False
+                    paused_seq = start_seq
+                    msgs_done = 0
+                    is_v2 = bool(meta.get('v2'))
+                    rev_info = opencode_revert_info(oc_con, sid, is_v2)
+                    if is_v2:
+                        sql = "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC LIMIT -1 OFFSET ?"
+                        for offset_j, (mid, mtype, mdata, mseq) in enumerate(oc_con.execute(sql, (sid, start_seq))):
+                            cur_idx = start_seq + offset_j
+                            must_progress = (probed_count == 1 and msgs_done == 0)
+                            if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                                paused = True
+                                paused_seq = cur_idx
                                 break
+                            msgs_done += 1
+                            if opencode_is_reverted(mid, mseq, rev_info):
+                                continue
                             if not isinstance(mdata, str):
                                 continue
-                            bytes_read += len(mdata.encode('utf-8', 'ignore'))
+                            add_read(len(mdata.encode('utf-8', 'ignore')))
                             try:
                                 dobj = json.loads(mdata)
                             except Exception:
@@ -1098,7 +1224,7 @@ def main():
                                 if oc_has_p2 and not items:
                                     for (pdata,) in oc_con.execute('SELECT data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal', (sid, mid)):
                                         if isinstance(pdata, str):
-                                            bytes_read += len(pdata.encode('utf-8', 'ignore'))
+                                            add_read(len(pdata.encode('utf-8', 'ignore')))
                                             try:
                                                 items.append(json.loads(pdata))
                                             except Exception:
@@ -1111,9 +1237,17 @@ def main():
                                 found_hit = (mtype, make_snippet(joined, tokens, 200), 'msg:' + str(mid))
                                 break
                     else:
-                        for mid, mdata in oc_con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC', (sid,)):
-                            if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                        sql = 'SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT -1 OFFSET ?'
+                        for offset_j, (mid, mdata) in enumerate(oc_con.execute(sql, (sid, start_seq))):
+                            cur_idx = start_seq + offset_j
+                            must_progress = (probed_count == 1 and msgs_done == 0)
+                            if not must_progress and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                                paused = True
+                                paused_seq = cur_idx
                                 break
+                            msgs_done += 1
+                            if opencode_is_reverted(mid, 0, rev_info):
+                                continue
                             try:
                                 mo = json.loads(mdata) if isinstance(mdata, str) else {}
                             except Exception:
@@ -1125,7 +1259,7 @@ def main():
                             for (pdata,) in oc_con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC', (sid, mid)):
                                 if not isinstance(pdata, str):
                                     continue
-                                bytes_read += len(pdata.encode('utf-8', 'ignore'))
+                                add_read(len(pdata.encode('utf-8', 'ignore')))
                                 try:
                                     po = json.loads(pdata)
                                 except Exception:
@@ -1142,9 +1276,15 @@ def main():
                             'ms': ms, 'title': meta['title'], 'first': meta['first'], 'last': meta['last'], 'auto': False,
                             'snippet': found_hit[1], 'hit_role': found_hit[0], 'hit_loc': found_hit[2],
                         })
+                    elif paused:
+                        more = True
+                        wm = last_done if (is_resumed and last_done is not None and last_done[1]) else (ms, kind, sid)
+                        next_cur = encode_cur(wm[0], wm[1], wm[2], 0, prev_checked + batch_checked, oldest, ak='opencode', aid=sid, seq=paused_seq)
+                        break
                 except sqlite3.Error:
                     add_warning('opencode', 'db_error')
-            last_done = (ms, kind, sid)
+            if not is_resumed:
+                last_done = (ms, kind, sid)
     finally:
         active_con[0] = None
         for c_obj in (dv_con, oc_con):
@@ -1161,6 +1301,7 @@ def main():
         'checked': prev_checked + batch_checked,
         'oldest': oldest,
         'bytes_read': bytes_read,
+        'skipped_long': skipped_long,
         'warnings': warnings,
     }
 

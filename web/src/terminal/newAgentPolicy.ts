@@ -1472,6 +1472,7 @@ export interface HistorySessionItem {
   first?: string
   last?: string
   auto?: boolean
+  long_first?: boolean
 }
 
 export interface HistoryBodyHit extends HistorySessionItem {
@@ -1549,18 +1550,24 @@ export function computeHistoryTimeBounds(
     return { since: nowMs - 30 * 86400 * 1000, until: 0 }
   }
   // Custom date range (YYYY-MM-DD in user local timezone).
+  // Swap raw YYYY-MM-DD strings BEFORE converting to day start/end so inverted
+  // inputs still cover the full inclusive date range rather than 2 milliseconds.
+  let fromStr = /^\d{4}-\d{2}-\d{2}$/.test(customFrom) ? customFrom : ''
+  let toStr = /^\d{4}-\d{2}-\d{2}$/.test(customTo) ? customTo : ''
+  if (fromStr && toStr && fromStr > toStr) {
+    const tmp = fromStr
+    fromStr = toStr
+    toStr = tmp
+  }
   let since = 0
   let until = 0
-  if (/^\d{4}-\d{2}-\d{2}$/.test(customFrom)) {
-    const [y, m, d] = customFrom.split('-').map(Number)
+  if (fromStr) {
+    const [y, m, d] = fromStr.split('-').map(Number)
     since = new Date(y, m - 1, d, 0, 0, 0, 0).getTime()
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(customTo)) {
-    const [y, m, d] = customTo.split('-').map(Number)
+  if (toStr) {
+    const [y, m, d] = toStr.split('-').map(Number)
     until = new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
-  }
-  if (since > 0 && until > 0 && since > until) {
-    return { since: until, until: since }
   }
   return { since, until }
 }
@@ -1627,10 +1634,10 @@ export function resolveHistorySelection<T extends { kind: string; id: string }>(
 }
 
 // Resolves the Enter key action in the History tab:
-// - When focus is inside the search input and body search has not yet run for
-//   the current non-empty query+filters, Enter triggers body search.
-// - Otherwise Enter opens/resumes the selected conversation (or enters preview
-//   on narrow screens when in list mode).
+// - When focus is inside the search input, Enter ONLY triggers search (never
+//   launches a conversation, even on repeated Enter presses).
+// - Otherwise Enter opens/resumes the focused/selected conversation (or enters
+//   preview on narrow screens when in list mode).
 export function decideHistoryEnterAction(opts: {
   inSearchInput: boolean
   query: string
@@ -1638,8 +1645,8 @@ export function decideHistoryEnterAction(opts: {
   hasSelected: boolean
   narrowListMode: boolean
 }): 'body_search' | 'open_preview' | 'submit' | 'none' {
-  if (opts.inSearchInput && opts.query.trim().length > 0 && opts.bodySearchDirty) {
-    return 'body_search'
+  if (opts.inSearchInput) {
+    return opts.query.trim().length > 0 ? 'body_search' : 'none'
   }
   if (!opts.hasSelected) return 'none'
   if (opts.narrowListMode) return 'open_preview'

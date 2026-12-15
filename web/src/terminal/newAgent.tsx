@@ -141,6 +141,7 @@ type HistoryBodyResponse = {
   checked?: number
   oldest?: number
   bytes_read?: number
+  skipped_long?: boolean
   warnings?: { kind: string; code: string }[]
 }
 type CachedModelChoice = AgentModelChoice
@@ -191,6 +192,17 @@ const SUB_PLACEMENT = 'corral.subagentPlacement'
 const lastPlacement = (): Placement => (local.get(SUB_PLACEMENT) === 'workspace' ? 'workspace' : 'split')
 
 const herdrOf = (s: SessionInfo) => (isReadyHerdrMeta(s) && s.meta?.t === 'herdr' ? s.meta : null)
+
+function centerHitSnippet(text: string, query: string): string {
+  const segs = splitHighlightSegments(text, query)
+  const hitIdx = segs.findIndex((s) => s.hit)
+  if (hitIdx < 0) return text
+  let beforeLen = 0
+  for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
+  const maxLead = 10
+  if (beforeLen <= maxLead) return text
+  return '…' + text.slice(beforeLen - maxLead).replace(/^\s+/, '')
+}
 
 function historyLocale(): string {
   if (typeof document !== 'undefined') {
@@ -1139,13 +1151,14 @@ export function NewAgentDialog({
 
   // Historical conversations browser state (paginated, filterable, full-text body search, preview).
   const [searchQ, setSearchQ] = useState('')
-  const [searchFocused, setSearchFocused] = useState(false)
   const [kindFilters, setKindFilters] = useState<Kind[]>([])
   const [projectFilter, setProjectFilter] = useState('')
   const [timePreset, setTimePreset] = useState<HistoryTimePreset>('all')
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
   const [pool, setPool] = useState<OldSession[] | null>(null)
+  const [poolSyncedSig, setPoolSyncedSig] = useState('')
+  const [poolSyncedSid, setPoolSyncedSid] = useState('')
   const [listNext, setListNext] = useState('')
   const [listMore, setListMore] = useState(false)
   const [listChecked, setListChecked] = useState(0)
@@ -1167,6 +1180,8 @@ export function NewAgentDialog({
 
   // Explicit full-text body search (only runs on button click or Enter in search input).
   const [bodySearchSig, setBodySearchSig] = useState('')
+  const [bodyStatus, setBodyStatus] = useState<'idle' | 'running' | 'done' | 'stopped' | 'error'>('idle')
+  const [bodySkippedLong, setBodySkippedLong] = useState(false)
   const [bodyHits, setBodyHits] = useState<HistoryBodyHit[]>([])
   const [bodyNext, setBodyNext] = useState('')
   const [bodyMore, setBodyMore] = useState(false)
@@ -1175,9 +1190,10 @@ export function NewAgentDialog({
   const [bodyBusy, setBodyBusy] = useState(false)
   const [bodyError, setBodyError] = useState('')
 
-  // Selection (by stable `kind:id` key) & conversation preview.
+  // Selection (by stable `kind:id` key), inline maybe-running confirm, & conversation preview.
   const [pickedKey, setPickedKey] = useState<string | null>(null)
   const [pickedHitLoc, setPickedHitLoc] = useState('')
+  const [maybeConfirmKey, setMaybeConfirmKey] = useState<string | null>(null)
   const [preview, setPreview] = useState<HistoryPreviewData | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
   const [previewErr, setPreviewErr] = useState(false)
@@ -1212,15 +1228,18 @@ export function NewAgentDialog({
     }
   }, [])
 
-  const asked = useRef(0)
-  const autoAsked = useRef(0)
-  const bodyAsked = useRef(0)
-  const previewAsked = useRef(0)
+  // Unified generation counter for all History requests (list, pagination, auto, body, preview)
+  // plus a sub-generation counter for switching previews within the same list epoch.
+  const historyGenRef = useRef(0)
+  const previewGenRef = useRef(0)
   const listAbortRef = useRef<AbortController | null>(null)
+  const moreAbortRef = useRef<AbortController | null>(null)
+  const autoAbortRef = useRef<AbortController | null>(null)
   const bodyAbortRef = useRef<AbortController | null>(null)
   const bodyActiveSessRef = useRef('')
   const previewAbortRef = useRef<AbortController | null>(null)
   const previewCacheRef = useRef<Map<string, HistoryPreviewData>>(new Map())
+  const flushListTimerRef = useRef<(() => void) | null>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   const listScrollRef = useRef<HTMLDivElement>(null)
   const savedListScrollTopRef = useRef(0)
@@ -1311,49 +1330,76 @@ export function NewAgentDialog({
     return params
   }
 
-  const cancelBodySearch = (notifyHost = true) => {
-    bodyAsked.current++
+  const cancelBodySearch = (notifyHost = true, markStopped = false) => {
     if (bodyAbortRef.current) {
       bodyAbortRef.current.abort()
       bodyAbortRef.current = null
     }
     const activeSid = bodyActiveSessRef.current
     bodyActiveSessRef.current = ''
-    if (mountedRef.current) setBodyBusy(false)
+    if (mountedRef.current) {
+      setBodyBusy(false)
+      if (markStopped) {
+        setBodyStatus('stopped')
+      }
+    }
     if (notifyHost && activeSid) {
       void api('POST', `/api/sessions/${activeSid}/agent-sessions/search/cancel`).catch(() => {})
     }
   }
 
-  // Stop any in-flight host body search when filters change, tab switches away, or dialog unmounts.
+  // Single unified epoch invalidator for switching host/session/filters/tab or unmounting:
+  // aborts ALL in-flight history requests (list, load-more, auto, body, preview) at once
+  // and clears transient busy flags so stale responses can never land or wedge pagination.
+  const invalidateHistoryEpoch = (notifyHost = true) => {
+    historyGenRef.current++
+    previewGenRef.current++
+    listAbortRef.current?.abort()
+    listAbortRef.current = null
+    moreAbortRef.current?.abort()
+    moreAbortRef.current = null
+    autoAbortRef.current?.abort()
+    autoAbortRef.current = null
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
+    cancelBodySearch(notifyHost, false)
+    if (mountedRef.current) {
+      setPoolBusy(false)
+      setLoadingMore(false)
+      setAutoBusy(false)
+      setPreviewBusy(false)
+    }
+  }
+
+  // Stop any in-flight host requests when filters or session change.
   useEffect(() => {
-    cancelBodySearch(true)
+    invalidateHistoryEpoch(true)
     setBodyHits([])
     setBodyNext('')
     setBodyMore(false)
     setBodyChecked(0)
     setBodyOldest(0)
     setBodyError('')
+    setBodySkippedLong(false)
+    setBodyStatus('idle')
     setBodySearchSig('')
     setAutoExpanded(false)
     setAutoItems([])
     setAutoNext('')
     setAutoMore(false)
+    setMaybeConfirmKey(null)
   }, [historyFilterSig])
 
   useEffect(() => {
     if (tab !== 'resume') {
-      cancelBodySearch(true)
-      listAbortRef.current?.abort()
-      previewAbortRef.current?.abort()
+      invalidateHistoryEpoch(true)
+      setMaybeConfirmKey(null)
     }
   }, [tab])
 
   useEffect(() => {
     return () => {
-      cancelBodySearch(true)
-      listAbortRef.current?.abort()
-      previewAbortRef.current?.abort()
+      invalidateHistoryEpoch(true)
     }
   }, [])
 
@@ -1361,9 +1407,13 @@ export function NewAgentDialog({
   // Never clears previous `pool` while loading so typing never flashes "no match".
   useEffect(() => {
     if (tab !== 'resume' || !sessId) return
-    const n = ++asked.current
-    const delay = searchQ.trim() ? 220 : 0
-    const timer = window.setTimeout(async () => {
+    const gen = ++historyGenRef.current
+    const reqSid = sessId
+    const reqSig = historyFilterSig
+    let started = false
+    const runFetch = async () => {
+      if (started || gen !== historyGenRef.current) return
+      started = true
       listAbortRef.current?.abort()
       const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
       listAbortRef.current = ctl
@@ -1374,12 +1424,14 @@ export function NewAgentDialog({
         const qs = buildHistoryParams().toString()
         const r = await api<HistoryListResponse>(
           'GET',
-          `/api/sessions/${sessId}/agent-sessions${qs ? '?' + qs : ''}`,
+          `/api/sessions/${reqSid}/agent-sessions${qs ? '?' + qs : ''}`,
           undefined,
           ctl ? { signal: ctl.signal } : {},
         )
-        if (n !== asked.current) return
+        if (gen !== historyGenRef.current) return
         setPool(r.sessions ?? [])
+        setPoolSyncedSid(reqSid)
+        setPoolSyncedSig(reqSig)
         setListNext(r.next ?? '')
         setListMore(!!r.more)
         setListChecked(r.checked ?? (r.sessions?.length ?? 0))
@@ -1398,7 +1450,7 @@ export function NewAgentDialog({
         }
         setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
       } catch (e) {
-        if (n !== asked.current) return
+        if (gen !== historyGenRef.current) return
         if (e instanceof ApiError && e.code === 'aborted') return
         if (e instanceof ApiError && e.code === 'no_python3') {
           setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
@@ -1410,22 +1462,45 @@ export function NewAgentDialog({
           setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
         }
       } finally {
-        if (n === asked.current) setPoolBusy(false)
+        if (gen === historyGenRef.current) {
+          listAbortRef.current = null
+          setPoolBusy(false)
+        }
       }
+    }
+    const delay = searchQ.trim() ? 220 : 0
+    const timer = window.setTimeout(() => {
+      flushListTimerRef.current = null
+      void runFetch()
     }, delay)
+    flushListTimerRef.current = () => {
+      window.clearTimeout(timer)
+      flushListTimerRef.current = null
+      void runFetch()
+    }
     return () => {
       window.clearTimeout(timer)
+      flushListTimerRef.current = null
     }
   }, [tab, sessId, historyFilterSig, poolRetryTick])
 
   const loadMoreList = async () => {
     if (tab !== 'resume' || !sessId || !listMore || !listNext || loadingMore || poolBusy) return
-    const n = asked.current
+    const gen = historyGenRef.current
+    const reqSid = sessId
+    moreAbortRef.current?.abort()
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    moreAbortRef.current = ctl
     setLoadingMore(true)
     try {
       const qs = buildHistoryParams({ cursor: listNext }).toString()
-      const r = await api<HistoryListResponse>('GET', `/api/sessions/${sessId}/agent-sessions?${qs}`)
-      if (n !== asked.current) return
+      const r = await api<HistoryListResponse>(
+        'GET',
+        `/api/sessions/${reqSid}/agent-sessions?${qs}`,
+        undefined,
+        ctl ? { signal: ctl.signal } : {},
+      )
+      if (gen !== historyGenRef.current) return
       setPool((prev) => {
         const base = prev ?? []
         const seen = new Set(base.map(historyRowKey))
@@ -1437,25 +1512,38 @@ export function NewAgentDialog({
       if (typeof r.checked === 'number') setListChecked(r.checked)
       if (typeof r.oldest === 'number' && r.oldest > 0) setListOldest(r.oldest)
       if (typeof r.auto_count === 'number') setAutoCount(r.auto_count)
-      if (Array.isArray(r.warnings) && r.warnings.length > 0) setPoolWarnings(r.warnings)
+      // Retain warnings while a source is still failing; clear once recovered (#17).
+      setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
     } catch (e) {
-      if (n === asked.current) {
+      if (gen === historyGenRef.current && !(e instanceof ApiError && e.code === 'aborted')) {
         setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
       }
     } finally {
-      if (n === asked.current) setLoadingMore(false)
+      if (gen === historyGenRef.current) {
+        moreAbortRef.current = null
+        setLoadingMore(false)
+      }
     }
   }
 
   const loadAutoPage = async (append: boolean) => {
     if (tab !== 'resume' || !sessId || autoBusy) return
     if (append && (!autoMore || !autoNext)) return
-    const n = ++autoAsked.current
+    const gen = historyGenRef.current
+    const reqSid = sessId
+    autoAbortRef.current?.abort()
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    autoAbortRef.current = ctl
     setAutoBusy(true)
     try {
       const qs = buildHistoryParams({ auto: true, cursor: append ? autoNext : undefined }).toString()
-      const r = await api<HistoryListResponse>('GET', `/api/sessions/${sessId}/agent-sessions?${qs}`)
-      if (n !== autoAsked.current) return
+      const r = await api<HistoryListResponse>(
+        'GET',
+        `/api/sessions/${reqSid}/agent-sessions?${qs}`,
+        undefined,
+        ctl ? { signal: ctl.signal } : {},
+      )
+      if (gen !== historyGenRef.current) return
       setAutoItems((prev) => {
         if (!append) return r.sessions ?? []
         const seen = new Set(prev.map(historyRowKey))
@@ -1467,7 +1555,10 @@ export function NewAgentDialog({
     } catch {
       /* non-fatal */
     } finally {
-      if (n === autoAsked.current) setAutoBusy(false)
+      if (gen === historyGenRef.current) {
+        autoAbortRef.current = null
+        setAutoBusy(false)
+      }
     }
   }
 
@@ -1475,31 +1566,34 @@ export function NewAgentDialog({
     const q = searchQ.trim()
     if (tab !== 'resume' || !sessId || !q) return
     if (append && (!bodyMore || !bodyNext || bodyBusy)) return
+    const gen = historyGenRef.current
+    const reqSid = sessId
+    const reqSig = historyFilterSig
     if (!append) {
-      cancelBodySearch(true)
+      cancelBodySearch(true, false)
       setBodyHits([])
       setBodyNext('')
       setBodyMore(false)
       setBodyChecked(0)
       setBodyOldest(0)
       setBodyError('')
-      setBodySearchSig(historyFilterSig)
+      setBodySkippedLong(false)
     }
-    const n = ++bodyAsked.current
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
     bodyAbortRef.current = ctl
-    bodyActiveSessRef.current = sessId
+    bodyActiveSessRef.current = reqSid
     setBodyBusy(true)
+    setBodyStatus('running')
     setBodyError('')
     try {
       const qs = buildHistoryParams({ cursor: append ? bodyNext : undefined }).toString()
       const r = await api<HistoryBodyResponse>(
         'GET',
-        `/api/sessions/${sessId}/agent-sessions/search?${qs}`,
+        `/api/sessions/${reqSid}/agent-sessions/search?${qs}`,
         undefined,
         ctl ? { signal: ctl.signal } : {},
       )
-      if (n !== bodyAsked.current) return
+      if (gen !== historyGenRef.current || bodyAbortRef.current !== ctl) return
       setBodyHits((prev) => {
         const base = append ? prev : []
         const seen = new Set(base.map(historyRowKey))
@@ -1510,17 +1604,21 @@ export function NewAgentDialog({
       setBodyMore(!!r.more)
       setBodyChecked(r.checked ?? 0)
       setBodyOldest(r.oldest ?? 0)
+      if (r.skipped_long) setBodySkippedLong(true)
+      setBodySearchSig(reqSig)
+      setBodyStatus('done')
       if (Array.isArray(r.warnings) && r.warnings.length > 0) setPoolWarnings(r.warnings)
     } catch (e) {
-      if (n !== bodyAsked.current) return
+      if (gen !== historyGenRef.current || bodyAbortRef.current !== ctl) return
       if (e instanceof ApiError && e.code === 'aborted') return
+      setBodyStatus('error')
       if (e instanceof ApiError && e.code === 'busy') {
         setBodyError(t('newAgent.history.bodySearchBusy'))
       } else {
         setBodyError(t('newAgent.history.bodySearchFailed', { why: errorText(e) }))
       }
     } finally {
-      if (n === bodyAsked.current) {
+      if (gen === historyGenRef.current && bodyAbortRef.current === ctl) {
         bodyAbortRef.current = null
         bodyActiveSessRef.current = ''
         setBodyBusy(false)
@@ -1576,7 +1674,8 @@ export function NewAgentDialog({
   }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
 
   const isSearchMode = searchQ.trim().length > 0
-  const bodySearchDirty = isSearchMode && bodySearchSig !== historyFilterSig
+  const bodySearchDirty = isSearchMode && (bodyStatus !== 'done' || bodySearchSig !== historyFilterSig)
+  const historyListSynced = tab !== 'resume' || (poolSyncedSid === sessId && poolSyncedSig === historyFilterSig && !poolBusy)
   const visibleOlds = useMemo(() => pool ?? [], [pool])
   const dayGroups = useMemo(() => {
     if (isSearchMode) return []
@@ -1624,8 +1723,13 @@ export function NewAgentDialog({
     }
   }, [tab, resolvedPickedKey, pickedKey, picked])
 
-  // Fetch conversation preview for the currently selected item (with per-session cache).
+  // Fetch conversation preview for the currently selected item (with per-session+modified cache).
+  // Always cancels any in-flight preview and bumps previewGenRef — even on cache hit (#10).
   useEffect(() => {
+    const pGen = ++previewGenRef.current
+    const hGen = historyGenRef.current
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
     if (tab !== 'resume' || !sessId || !picked) {
       setPreview(null)
       setPreviewBusy(false)
@@ -1633,7 +1737,7 @@ export function NewAgentDialog({
       return
     }
     if (isNarrow && historyView !== 'preview') return
-    const cacheKey = `${sessId}:${picked.kind}:${picked.id}:${pickedHitLoc}`
+    const cacheKey = `${sessId}:${picked.kind}:${picked.id}:${picked.modified}:${pickedHitLoc}`
     const cached = previewCacheRef.current.get(cacheKey)
     if (cached) {
       setPreview(cached)
@@ -1641,8 +1745,6 @@ export function NewAgentDialog({
       setPreviewErr(false)
       return
     }
-    const n = ++previewAsked.current
-    previewAbortRef.current?.abort()
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
     previewAbortRef.current = ctl
     setPreview(null)
@@ -1657,7 +1759,7 @@ export function NewAgentDialog({
       ctl ? { signal: ctl.signal } : {},
     )
       .then((res) => {
-        if (n !== previewAsked.current) return
+        if (pGen !== previewGenRef.current || hGen !== historyGenRef.current) return
         if (previewCacheRef.current.size > 64) {
           const oldestKey = previewCacheRef.current.keys().next().value
           if (oldestKey) previewCacheRef.current.delete(oldestKey)
@@ -1667,17 +1769,18 @@ export function NewAgentDialog({
         setPreviewBusy(false)
       })
       .catch((e) => {
-        if (n !== previewAsked.current) return
+        if (pGen !== previewGenRef.current || hGen !== historyGenRef.current) return
         if (e instanceof ApiError && e.code === 'aborted') return
         setPreviewBusy(false)
         setPreviewErr(true)
       })
-  }, [tab, sessId, picked?.kind, picked?.id, picked?.dir, pickedHitLoc, isNarrow, historyView])
+  }, [tab, sessId, picked?.kind, picked?.id, picked?.dir, picked?.modified, pickedHitLoc, isNarrow, historyView])
 
   const selectHistoryItem = (item: OldSession & { hit_loc?: string }, openPreviewOnNarrow = false) => {
     const k = historyRowKey(item)
     setPickedKey(k)
     setPickedHitLoc(item.hit_loc ?? '')
+    setMaybeConfirmKey((prev) => (prev === k ? prev : null))
     setFork(false)
     setDirCopied(false)
     setError('')
@@ -1759,6 +1862,10 @@ export function NewAgentDialog({
     onClose()
   }
   const handleDialogDismiss = () => {
+    if (tab === 'resume' && maybeConfirmKey) {
+      setMaybeConfirmKey(null)
+      return
+    }
     if (tab === 'resume' && fork) {
       setFork(false)
       return
@@ -1819,6 +1926,7 @@ export function NewAgentDialog({
                 className="btn btn-primary"
                 onClick={() => {
                   cancelPendingStart()
+                  invalidateHistoryEpoch(true)
                   setHostLock(undefined)
                   setSid(herdrs[0]?.id ?? '')
                   setNewSessionName('')
@@ -2125,22 +2233,38 @@ export function NewAgentDialog({
     }
   }
 
-  const startSession = async (override?: OldSession, opts?: { confirmDuplicate?: boolean; forceFork?: boolean }) => {
+  const startSession = async (
+    override?: OldSession,
+    opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
+  ) => {
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
     if (terminalPending || terminalHostUnavailable) return
     if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
-    if (tab === 'resume' && !target) return
+    if (tab === 'resume') {
+      if (!target) return
+      // Only launch a conversation that is visibly in the current host's fresh list
+      // (no pending debounce, no in-flight list reload, matches current session & filters) (#1/#2/#9).
+      if (!historyListSynced || flushListTimerRef.current !== null) return
+      const targetKey = historyRowKey(target)
+      const stillVisible = selectableHistoryItems.some((item) => historyRowKey(item) === targetKey)
+      if (!stillVisible) return
+    }
     if (tab === 'new' && (noneInstalled || preflightBlocksSubmit)) return
     const wantFork = opts?.forceFork !== undefined ? opts.forceFork : fork
     if (target) {
       const open = matchRunningAgentSession(target, running, runningOpenCodeDirs)
-      // Only jump directly when we have an exact session match (never jump blindly on
-      // uncertain OpenCode same-dir matches so we never land on the wrong pane).
+      // Exact running match jumps straight to the pane (unless copying).
       if (open && open.match === 'exact' && !(wantFork && canForkHistoryKind(target.kind))) {
         onOpen(open.s, open.pane)
         return
       }
+      // Uncertain OpenCode same-dir match ("可能运行中"): ask inline confirmation first (#18).
+      if (open && open.match === 'possible' && !(wantFork && canForkHistoryKind(target.kind)) && !opts?.confirmMaybeRunning) {
+        setMaybeConfirmKey(historyRowKey(target))
+        return
+      }
+      setMaybeConfirmKey(null)
       if (
         preview &&
         preview.found &&
@@ -2485,10 +2609,6 @@ export function NewAgentDialog({
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
-    if (tab === 'resume' && searchFocused && bodySearchDirty) {
-      void runBodySearch(false)
-      return
-    }
     void startSession()
   }
 
@@ -2538,11 +2658,8 @@ export function NewAgentDialog({
         narrowListMode: isNarrow && historyView === 'list',
       })
       if (act === 'body_search') {
+        flushListTimerRef.current?.()
         void runBodySearch(false)
-      } else if (act === 'open_preview' && picked) {
-        selectHistoryItem(picked, true)
-      } else if (act === 'submit' && picked && !submitDisabled) {
-        void startSession(picked)
       }
     }
   }
@@ -2558,7 +2675,6 @@ export function NewAgentDialog({
     !preview.dir_exists
   )
   const pickedExactRunning = pickedRunning?.match === 'exact'
-  const historyPrimaryIsBodySearch = tab === 'resume' && searchFocused && bodySearchDirty
   const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
   const submitDisabled =
     busy ||
@@ -2568,7 +2684,7 @@ export function NewAgentDialog({
     (!sess && (!createKind || !selectedNewHost)) ||
     (!!createKind && !!effectiveNewNameErr) ||
     (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
-    (tab === 'resume' && !historyPrimaryIsBodySearch && (!picked || !activeDir || (pickedDirMissing && !pickedExactRunning)))
+    (tab === 'resume' && (!picked || !activeDir || !historyListSynced || (pickedDirMissing && !pickedExactRunning)))
 
   const hasOpenFormPopup = (): boolean => {
     const form = formRef.current
@@ -2609,10 +2725,13 @@ export function NewAgentDialog({
         !inInput &&
         (!(target instanceof HTMLButtonElement) || isRowBtn)
       ) {
-        if (picked && !submitDisabled) {
+        const focusedKey = isRowBtn ? target.getAttribute('data-row-key') : null
+        const targetItem =
+          (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
+        if (targetItem && !submitDisabled) {
           e.preventDefault()
-          if (isNarrow && historyView === 'list') selectHistoryItem(picked, true)
-          else void startSession(picked)
+          if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
+          else void startSession(targetItem)
           return
         }
       }
@@ -3376,10 +3495,11 @@ export function NewAgentDialog({
   const showNarrowPreview = isHistoryTab && isNarrow && historyView === 'preview'
 
   const switchTargetSession = (nextId: string) => {
+    if (nextId === sid) return
     cancelPendingStart()
     setTerminalUserPicked(true)
     if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
-    asked.current++
+    invalidateHistoryEpoch(true)
     const nextCreate = newSessionKindOf(nextId)
     const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
     if (nextCreate) {
@@ -3392,15 +3512,32 @@ export function NewAgentDialog({
     setSid(nextId)
     setNewSessionNameErr('')
     setPool(null)
+    setPoolSyncedSid('')
+    setPoolSyncedSig('')
     setListNext('')
     setListMore(false)
     setPoolError(null)
     setPoolWarnings([])
     setPickedKey(null)
     setPickedHitLoc('')
+    setMaybeConfirmKey(null)
     setProjects([])
     setProjectFilter('')
+    setAutoExpanded(false)
+    setAutoItems([])
+    setAutoNext('')
+    setAutoMore(false)
+    setBodyHits([])
+    setBodyNext('')
+    setBodyMore(false)
+    setBodyChecked(0)
+    setBodyOldest(0)
+    setBodyError('')
+    setBodySkippedLong(false)
+    setBodyStatus('idle')
+    setBodySearchSig('')
     setError('')
+    if (isNarrow) setHistoryView('list')
     if (nextSess && sess && nextSess.host_id !== sess.host_id) {
       setFork(false)
       setWorktree(false)
@@ -3412,7 +3549,8 @@ export function NewAgentDialog({
     const rowKey = historyRowKey(o)
     const open = matchRunningAgentSession(o, running, runningOpenCodeDirs)
     const selected = resolvedPickedKey === rowKey && !(isNarrow && historyView === 'list')
-    const title = o.title || o.first || o.id.slice(0, 8)
+    const rawTitle = o.title === '(first message too long)' ? '' : (o.title || '')
+    const title = rawTitle || o.first || (o.long_first ? t('newAgent.history.longFirstTitle') : o.id.slice(0, 8))
     const lastText = o.last && o.last !== title ? o.last : o.first && o.first !== title ? o.first : ''
     const projParts = formatHistoryProjectParts(o)
     const exactTip = formatHistoryFullTooltipTime(o.modified)
@@ -3425,8 +3563,14 @@ export function NewAgentDialog({
         }}
         type="button"
         role="option"
+        data-row-key={rowKey}
         aria-selected={resolvedPickedKey === rowKey}
         className={'hist-row' + (selected ? ' on' : '')}
+        onFocus={() => {
+          if (resolvedPickedKey !== rowKey || pickedHitLoc !== (o.hit_loc ?? '')) {
+            selectHistoryItem(o, false)
+          }
+        }}
         onClick={() => selectHistoryItem(o, isNarrow)}
       >
         <span className="hist-row-ic">
@@ -3451,7 +3595,7 @@ export function NewAgentDialog({
           {(o.snippet || lastText) && (
             <span className="hist-row-t2">
               {o.snippet ? (
-                renderHighlighted(o.snippet, searchQ)
+                renderHighlighted(centerHitSnippet(o.snippet, searchQ), searchQ)
               ) : (
                 <>
                   {!isSearchMode && <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>}
@@ -3541,7 +3685,11 @@ export function NewAgentDialog({
       )
     }
     const pv = preview && preview.id === picked.id && preview.kind === picked.kind ? preview : null
-    const pvTitle = pv?.title || picked.title || picked.first || picked.id.slice(0, 8)
+    const rawPvTitle =
+      (pv?.title === '(first message too long)' ? '' : pv?.title) ||
+      (picked.title === '(first message too long)' ? '' : picked.title) ||
+      ''
+    const pvTitle = rawPvTitle || picked.first || (picked.long_first ? t('newAgent.history.longFirstTitle') : picked.id.slice(0, 8))
     const pvDir = pv?.dir || picked.dir
     const pvDisplayDir = formatDisplayDir(pvDir, currentHost?.username)
     const pvTime = formatHistoryExactTime(pv?.modified || picked.modified)
@@ -3588,11 +3736,44 @@ export function NewAgentDialog({
             {t('newAgent.history.runningNotice')}
           </div>
         )}
-        {pickedRunning?.match === 'possible' && (
-          <div className="hist-pv-notice is-warn" role="status">
-            {t('newAgent.maybeRunningHint')}
-          </div>
-        )}
+        {pickedRunning?.match === 'possible' &&
+          (maybeConfirmKey === resolvedPickedKey ? (
+            <div className="hist-maybe-confirm" role="alert">
+              <p>{t('newAgent.history.maybeConfirmBody')}</p>
+              <div className="hist-maybe-confirm-acts">
+                {pickedRunning.s && pickedRunning.pane && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => onOpen(pickedRunning.s, pickedRunning.pane)}
+                  >
+                    {t('newAgent.history.openRunningPane')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => void startSession(picked, { confirmMaybeRunning: true })}
+                >
+                  {t('newAgent.history.continueAnyway')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => setMaybeConfirmKey(null)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="hist-pv-notice is-warn" role="status">
+              {t('newAgent.maybeRunningHint')}
+            </div>
+          ))}
 
         <div className="hist-pv-msgs">
           {hitCtx.length > 0 && (
@@ -4050,8 +4231,6 @@ export function NewAgentDialog({
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    onFocus={() => setSearchFocused(true)}
-                    onBlur={() => setSearchFocused(false)}
                     onChange={(e) => setSearchQ(e.target.value)}
                     onKeyDown={onSearchKey}
                   />
@@ -4231,14 +4410,25 @@ export function NewAgentDialog({
                   <>
                     <div className="hist-day">{t('newAgent.history.metaHits', { n: visibleOlds.length })}</div>
                     {visibleOlds.map((o) => renderHistoryRow(o, false))}
-                    {visibleOlds.length === 0 && !poolBusy && !listMore && bodySearchSig === historyFilterSig && dedupedBodyHits.length === 0 && !bodyBusy && !bodyMore && (
-                      <p className="hint hist-empty">{t('newAgent.noMatch')}</p>
-                    )}
+                    {visibleOlds.length === 0 &&
+                      !poolBusy &&
+                      !listMore &&
+                      bodyStatus === 'done' &&
+                      bodySearchSig === historyFilterSig &&
+                      dedupedBodyHits.length === 0 &&
+                      !bodyBusy &&
+                      !bodyMore && (
+                        <p className="hint hist-empty">{t('newAgent.noMatch')}</p>
+                      )}
                     <div className="hist-day hist-day-body">
                       <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
                       {bodyBusy ? (
-                        <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true)}>
+                        <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
                           {t('newAgent.history.stopSearch')}
+                        </button>
+                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? (
+                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
+                          {t('newAgent.history.retrySearch')}
                         </button>
                       ) : bodySearchDirty ? (
                         <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
@@ -4249,20 +4439,32 @@ export function NewAgentDialog({
                     {bodyBusy && dedupedBodyHits.length === 0 && (
                       <p className="hint hist-status">{t('newAgent.history.searchingBody')}</p>
                     )}
+                    {bodyStatus === 'stopped' && !bodyBusy && (
+                      <p className="hint hist-status" role="status">{t('newAgent.history.stoppedStatus')}</p>
+                    )}
                     {bodyError && (
                       <p className="err hist-status" role="alert">{bodyError}</p>
+                    )}
+                    {bodySkippedLong && (
+                      <p className="hint hist-status" role="status">{t('newAgent.history.skippedLongNotice')}</p>
                     )}
                     {dedupedBodyHits.map((h) => renderHistoryRow(h, true))}
                     {bodySearchDirty && !bodyBusy && (
                       <button type="button" className="hist-body-cta" onClick={() => void runBodySearch(false)}>
                         <Search size={14} aria-hidden="true" />
-                        <span>{t('newAgent.history.searchBodyBtn')}</span>
+                        <span>
+                          {t(
+                            bodyStatus === 'stopped' || bodyStatus === 'error'
+                              ? 'newAgent.history.retrySearch'
+                              : 'newAgent.history.searchBodyBtn',
+                          )}
+                        </span>
                       </button>
                     )}
                     <div className="hist-foot-info" role="status">
                       {poolBusy || loadingMore || bodyBusy ? (
                         <span>{t(bodyBusy ? 'newAgent.history.searchingBody' : 'newAgent.history.loadingMore')}</span>
-                      ) : activeSearchMore ? (
+                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? null : activeSearchMore ? (
                         <>
                           <span>
                             {activeSearchOldest > 0
@@ -4451,7 +4653,7 @@ export function NewAgentDialog({
                     {t('common.cancel')}
                   </button>
                 )}
-                {picked && canFork && !pickedDirMissing && !historyPrimaryIsBodySearch && !fork && (
+                {picked && canFork && !pickedDirMissing && !fork && (
                   <button
                     type="button"
                     className="btn"
@@ -4482,13 +4684,11 @@ export function NewAgentDialog({
                         ? 'newAgent.creatingSession'
                         : busy || waitingPreflight
                           ? 'newAgent.starting'
-                          : historyPrimaryIsBodySearch
-                            ? 'newAgent.history.searchBodyBtn'
-                            : fork && canFork
-                              ? 'newAgent.history.copyStart'
-                              : pickedExactRunning
-                                ? 'newAgent.openRunning'
-                                : 'newAgent.resume',
+                          : fork && canFork
+                            ? 'newAgent.history.copyStart'
+                            : pickedExactRunning
+                              ? 'newAgent.openRunning'
+                              : 'newAgent.resume',
                   )}
                 </button>
               </div>

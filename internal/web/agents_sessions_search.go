@@ -27,16 +27,17 @@ type agentSessionWarning struct {
 // agentOldSession is one resumable conversation returned by
 // GET /api/sessions/{id}/agent-sessions across all folders and agent kinds.
 type agentOldSession struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	Dir      string `json:"dir"`
-	Repo     string `json:"repo,omitempty"`
-	Worktree string `json:"worktree,omitempty"`
-	Modified int64  `json:"modified"`
-	Title    string `json:"title,omitempty"`
-	First    string `json:"first,omitempty"`
-	Last     string `json:"last,omitempty"`
-	Auto     bool   `json:"auto,omitempty"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Dir       string `json:"dir"`
+	Repo      string `json:"repo,omitempty"`
+	Worktree  string `json:"worktree,omitempty"`
+	Modified  int64  `json:"modified"`
+	Title     string `json:"title,omitempty"`
+	First     string `json:"first,omitempty"`
+	Last      string `json:"last,omitempty"`
+	Auto      bool   `json:"auto,omitempty"`
+	LongFirst bool   `json:"long_first,omitempty"`
 }
 
 // agentHistoryProject represents a repository/directory option for filtering
@@ -47,12 +48,20 @@ type agentHistoryProject struct {
 	LastModified int64  `json:"last_modified"`
 }
 
+type agentSourceCursor struct {
+	Start bool   `json:"start,omitempty"`
+	MS    int64  `json:"ms,omitempty"`
+	Kind  string `json:"k,omitempty"`
+	ID    string `json:"id,omitempty"`
+}
+
 type agentHistoryCursor struct {
-	MS      int64  `json:"ms"`
-	Kind    string `json:"k"`
-	ID      string `json:"id"`
-	Checked int    `json:"chk,omitempty"`
-	Oldest  int64  `json:"old,omitempty"`
+	MS      int64                         `json:"ms"`
+	Kind    string                        `json:"k"`
+	ID      string                        `json:"id"`
+	Checked int                           `json:"chk,omitempty"`
+	Oldest  int64                         `json:"old,omitempty"`
+	Hold    map[string]*agentSourceCursor `json:"hold,omitempty"`
 }
 
 func encodeAgentHistoryCursor(c agentHistoryCursor) string {
@@ -82,14 +91,37 @@ func decodeAgentHistoryCursor(s string) (agentHistoryCursor, bool) {
 	if c.Kind != "" && !isSearchAgentKind(c.Kind) {
 		return agentHistoryCursor{}, false
 	}
+	for k, sc := range c.Hold {
+		if !isSearchAgentKind(k) || sc == nil || sc.MS < 0 {
+			return agentHistoryCursor{}, false
+		}
+		if sc.Kind != "" && !isSearchAgentKind(sc.Kind) {
+			return agentHistoryCursor{}, false
+		}
+	}
 	return c, true
 }
 
 // afterCursor returns true when (ms, kind, id) comes strictly AFTER cursor c in
-// deterministic descending-time order: (-ms, kind, id).
+// deterministic descending-time order: (-ms, kind, id), honoring any per-source
+// held cursor (e.g. when a SQLite source was locked on an earlier page).
 func afterCursor(ms int64, kind, id string, c *agentHistoryCursor) bool {
 	if c == nil {
 		return true
+	}
+	if c.Hold != nil {
+		if sc, ok := c.Hold[kind]; ok && sc != nil {
+			if sc.Start {
+				return true
+			}
+			if ms != sc.MS {
+				return ms < sc.MS
+			}
+			if kind != sc.Kind {
+				return kind > sc.Kind
+			}
+			return id > sc.ID
+		}
 	}
 	if ms != c.MS {
 		return ms < c.MS
@@ -135,19 +167,20 @@ type agentHistoryCacheKey struct {
 }
 
 type claudeCachedSummary struct {
-	Path     string
-	Size     int64
-	MTimeNS  int64
-	ID       string
-	Dir      string
-	Repo     string
-	Worktree string
-	Modified int64
-	Title    string
-	First    string
-	Last     string
-	Auto     bool
-	StoredAt time.Time
+	Path      string
+	Size      int64
+	MTimeNS   int64
+	ID        string
+	Dir       string
+	Repo      string
+	Worktree  string
+	Modified  int64
+	Title     string
+	First     string
+	Last      string
+	Auto      bool
+	LongFirst bool
+	StoredAt  time.Time
 }
 
 type agentHistoryCache struct {
@@ -464,18 +497,19 @@ type agentSessionsListResponse struct {
 }
 
 type rawClaudeNew struct {
-	Path     string `json:"p"`
-	Size     int64  `json:"sz"`
-	MTimeNS  int64  `json:"mt"`
-	ID       string `json:"id"`
-	Dir      string `json:"d"`
-	Repo     string `json:"rp,omitempty"`
-	Worktree string `json:"wt,omitempty"`
-	MS       int64  `json:"ms"`
-	Title    string `json:"t,omitempty"`
-	First    string `json:"f,omitempty"`
-	Last     string `json:"l,omitempty"`
-	Auto     bool   `json:"a,omitempty"`
+	Path      string `json:"p"`
+	Size      int64  `json:"sz"`
+	MTimeNS   int64  `json:"mt"`
+	ID        string `json:"id"`
+	Dir       string `json:"d"`
+	Repo      string `json:"rp,omitempty"`
+	Worktree  string `json:"wt,omitempty"`
+	MS        int64  `json:"ms"`
+	Title     string `json:"t,omitempty"`
+	First     string `json:"f,omitempty"`
+	Last      string `json:"l,omitempty"`
+	Auto      bool   `json:"a,omitempty"`
+	LongFirst bool   `json:"lf,omitempty"`
 }
 
 type rawListEnvelope struct {
@@ -559,19 +593,20 @@ func (s *Server) mergeAgentSessionsListResponse(
 			repo = d
 		}
 		ent := claudeCachedSummary{
-			Path:     cn.Path,
-			Size:     cn.Size,
-			MTimeNS:  cn.MTimeNS,
-			ID:       cn.ID,
-			Dir:      d,
-			Repo:     repo,
-			Worktree: clipText(strings.TrimSpace(cn.Worktree), 120),
-			Modified: cn.MS,
-			Title:    clipText(strings.TrimSpace(cn.Title), 120),
-			First:    clipText(strings.TrimSpace(cn.First), 200),
-			Last:     clipText(strings.TrimSpace(cn.Last), 200),
-			Auto:     cn.Auto,
-			StoredAt: now,
+			Path:      cn.Path,
+			Size:      cn.Size,
+			MTimeNS:   cn.MTimeNS,
+			ID:        cn.ID,
+			Dir:       d,
+			Repo:      repo,
+			Worktree:  clipText(strings.TrimSpace(cn.Worktree), 120),
+			Modified:  cn.MS,
+			Title:     clipText(strings.TrimSpace(cn.Title), 120),
+			First:     clipText(strings.TrimSpace(cn.First), 200),
+			Last:      clipText(strings.TrimSpace(cn.Last), 200),
+			Auto:      cn.Auto,
+			LongFirst: cn.LongFirst,
+			StoredAt:  now,
 		}
 		added = append(added, ent)
 		newByPath[ent.Path] = ent
@@ -624,7 +659,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 	wantProject := strings.TrimRight(params.Project, "/")
 
 	claudeMatchesBase := func(c claudeCachedSummary) bool {
-		if c.Title == "" && c.First == "" {
+		if c.Title == "" && c.First == "" && !c.LongFirst {
 			return false
 		}
 		if len(dirSet) > 0 {
@@ -659,8 +694,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 	}
 
 	claudeAutoCount := 0
-	claudeChecked := 0
-	var claudeOldest int64
+	var claudeEligible []claudeCachedSummary
 	var merged []agentOldSession
 
 	for _, c := range allClaude {
@@ -673,10 +707,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 		if !afterCursor(c.Modified, "claude", c.ID, params.Cursor) {
 			continue
 		}
-		claudeChecked++
-		if c.Modified > 0 && (claudeOldest == 0 || c.Modified < claudeOldest) {
-			claudeOldest = c.Modified
-		}
+		claudeEligible = append(claudeEligible, c)
 		if c.Auto != params.Auto {
 			continue
 		}
@@ -684,28 +715,31 @@ func (s *Server) mergeAgentSessionsListResponse(
 			continue
 		}
 		merged = append(merged, agentOldSession{
-			ID:       c.ID,
-			Kind:     "claude",
-			Dir:      c.Dir,
-			Repo:     c.Repo,
-			Worktree: c.Worktree,
-			Modified: c.Modified,
-			Title:    c.Title,
-			First:    c.First,
-			Last:     c.Last,
-			Auto:     c.Auto,
+			ID:        c.ID,
+			Kind:      "claude",
+			Dir:       c.Dir,
+			Repo:      c.Repo,
+			Worktree:  c.Worktree,
+			Modified:  c.Modified,
+			Title:     c.Title,
+			First:     c.First,
+			Last:      c.Last,
+			Auto:      c.Auto,
+			LongFirst: c.LongFirst,
 		})
 	}
 
 	// Merge SQLite rows; if Claude stopped early at a watermark, hold back any
-	// SQLite rows strictly older than Claude's watermark so global order stays exact.
+	// SQLite rows strictly older than Claude's watermark so global order stays exact
+	// (except for sources recovering from a held cursor on an earlier lock).
 	sqliteRows := filterAgentOldSessions(env.SQLiteSessions)
 	sqliteHeldBack := false
 	for _, r := range sqliteRows {
 		if !afterCursor(r.Modified, r.Kind, r.ID, params.Cursor) {
 			continue
 		}
-		if env.ClaudeMore && !atOrBeforeKey(r.Modified, r.Kind, r.ID, env.ClaudeStopMS, "claude", env.ClaudeStopID) {
+		isHeldRecovery := params.Cursor != nil && params.Cursor.Hold != nil && params.Cursor.Hold[r.Kind] != nil
+		if env.ClaudeMore && !isHeldRecovery && !atOrBeforeKey(r.Modified, r.Kind, r.ID, env.ClaudeStopMS, "claude", env.ClaudeStopID) {
 			sqliteHeldBack = true
 			continue
 		}
@@ -745,8 +779,52 @@ func (s *Server) mergeAgentSessionsListResponse(
 		hasMore = true
 	}
 
+	// Determine the page cutoff watermark so Checked only counts records actually
+	// consumed up to this page's cutoff (no double-counting cached rows on page 2+).
+	hasCutoff := false
+	var cutMS int64
+	var cutKind, cutID string
+	if hasMore {
+		if len(merged) == limit {
+			last := merged[len(merged)-1]
+			hasCutoff, cutMS, cutKind, cutID = true, last.Modified, last.Kind, last.ID
+		} else if env.ClaudeMore {
+			hasCutoff, cutMS, cutKind, cutID = true, env.ClaudeStopMS, "claude", env.ClaudeStopID
+		} else if len(merged) > 0 {
+			last := merged[len(merged)-1]
+			hasCutoff, cutMS, cutKind, cutID = true, last.Modified, last.Kind, last.ID
+		}
+	}
+
+	claudeChecked := 0
+	var claudeOldest int64
+	for _, c := range claudeEligible {
+		if hasCutoff && !atOrBeforeKey(c.Modified, "claude", c.ID, cutMS, cutKind, cutID) {
+			continue
+		}
+		claudeChecked++
+		if c.Modified > 0 && (claudeOldest == 0 || c.Modified < claudeOldest) {
+			claudeOldest = c.Modified
+		}
+	}
+	sqliteSkippedAfterCut := 0
+	if hasCutoff {
+		for _, r := range sqliteRows {
+			if !afterCursor(r.Modified, r.Kind, r.ID, params.Cursor) {
+				continue
+			}
+			if !atOrBeforeKey(r.Modified, r.Kind, r.ID, cutMS, cutKind, cutID) {
+				sqliteSkippedAfterCut++
+			}
+		}
+	}
+	sqliteChecked := env.Checked - sqliteSkippedAfterCut
+	if sqliteChecked < 0 {
+		sqliteChecked = 0
+	}
+
 	// Compute checked & oldest cumulatively across pages.
-	batchChecked := claudeChecked + env.Checked
+	batchChecked := claudeChecked + sqliteChecked
 	totalChecked := batchChecked
 	if params.Cursor != nil {
 		totalChecked += params.Cursor.Checked
@@ -768,6 +846,33 @@ func (s *Server) mergeAgentSessionsListResponse(
 		oldest = env.ClaudeStopMS
 	}
 
+	// Build per-source held cursors for any source that failed on this page (e.g.
+	// locked SQLite DB) so subsequent pages recover its missed records once unlocked.
+	var nextHold map[string]*agentSourceCursor
+	if len(warnings) > 0 {
+		nextHold = make(map[string]*agentSourceCursor, len(warnings))
+		for _, w := range warnings {
+			if !isSearchAgentKind(w.Kind) {
+				continue
+			}
+			if params.Cursor != nil && params.Cursor.Hold != nil && params.Cursor.Hold[w.Kind] != nil {
+				cp := *params.Cursor.Hold[w.Kind]
+				nextHold[w.Kind] = &cp
+			} else if params.Cursor == nil {
+				nextHold[w.Kind] = &agentSourceCursor{Start: true}
+			} else {
+				nextHold[w.Kind] = &agentSourceCursor{
+					MS:   params.Cursor.MS,
+					Kind: params.Cursor.Kind,
+					ID:   params.Cursor.ID,
+				}
+			}
+		}
+		if len(nextHold) == 0 {
+			nextHold = nil
+		}
+	}
+
 	var nextCursor string
 	if hasMore {
 		if len(merged) == limit {
@@ -778,6 +883,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 				ID:      last.ID,
 				Checked: totalChecked,
 				Oldest:  oldest,
+				Hold:    nextHold,
 			})
 		} else if env.ClaudeMore {
 			nextCursor = encodeAgentHistoryCursor(agentHistoryCursor{
@@ -786,6 +892,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 				ID:      env.ClaudeStopID,
 				Checked: totalChecked,
 				Oldest:  oldest,
+				Hold:    nextHold,
 			})
 		} else if len(merged) > 0 {
 			last := merged[len(merged)-1]
@@ -795,6 +902,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 				ID:      last.ID,
 				Checked: totalChecked,
 				Oldest:  oldest,
+				Hold:    nextHold,
 			})
 		} else {
 			hasMore = false
@@ -913,6 +1021,19 @@ def want_kind(k):
 def after_cur(ms, k, sid):
     if not cursor:
         return True
+    hold = cursor.get('hold')
+    if isinstance(hold, dict) and k in hold:
+        hc = hold.get(k)
+        if not isinstance(hc, dict) or hc.get('start'):
+            return True
+        cms = int(hc.get('ms') or 0)
+        ck = hc.get('k') or ''
+        cid = hc.get('id') or ''
+        if ms != cms:
+            return ms < cms
+        if k != ck:
+            return k > ck
+        return sid > cid
     cms = int(cursor.get('ms') or 0)
     ck = cursor.get('k') or ''
     cid = cursor.get('id') or ''
@@ -967,90 +1088,7 @@ def check_sqlite_db(kind_name, db_path):
         return False
     return True
 
-def parse_claude_file(path):
-    cwd = ''
-    custom_title = ''
-    ai_title = ''
-    summary_title = ''
-    first = ''
-    last_prompt = ''
-    last_user = ''
-    entrypoints = set()
-    try:
-        sz = os.path.getsize(path)
-        with open(path, 'rb') as f:
-            head = f.read(32768)
-            tail = b''
-            if sz > 32768:
-                t_off = max(32768, sz - 49152)
-                f.seek(t_off)
-                tail = f.read(49152)
-                nl = tail.find(b'\n')
-                if nl >= 0 and t_off > 32768:
-                    tail = tail[nl + 1:]
-        def scan_lines(raw_bytes, is_tail):
-            nonlocal cwd, custom_title, ai_title, summary_title, first, last_prompt, last_user
-            text = raw_bytes.decode('utf-8', 'ignore')
-            lines = text.splitlines()
-            if not is_tail:
-                lines = lines[:120]
-            for line in lines:
-                if not line or line[0] != '{':
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                ep = obj.get('entrypoint')
-                if isinstance(ep, str) and ep:
-                    entrypoints.add(ep)
-                if not cwd and not obj.get('isSidechain') and isinstance(obj.get('cwd'), str) and obj['cwd']:
-                    cwd = norm_dir(obj['cwd'])
-                typ = obj.get('type')
-                if typ == 'custom-title' and isinstance(obj.get('customTitle'), str):
-                    ct = clean(obj['customTitle'], 120)
-                    if ct:
-                        custom_title = ct
-                elif typ == 'ai-title' and isinstance(obj.get('aiTitle'), str):
-                    at = clean(obj['aiTitle'], 120)
-                    if at:
-                        ai_title = at
-                elif typ == 'summary' and isinstance(obj.get('summary'), str):
-                    st_t = clean(obj['summary'], 120)
-                    if st_t:
-                        summary_title = st_t
-                elif typ == 'last-prompt' and isinstance(obj.get('lastPrompt'), str):
-                    lp = clean(claude_user_text(obj['lastPrompt']), 200)
-                    if lp:
-                        last_prompt = lp
-                elif typ in ('user', 'attachment', 'system'):
-                    ext = extract_claude_line(obj)
-                    if ext and ext[0] == 'user':
-                        ut = clean(ext[1], 200)
-                        if ut:
-                            if not is_tail and not first:
-                                first = ut
-                            last_user = ut
-        scan_lines(head, False)
-        if tail:
-            scan_lines(tail, True)
-        # Fallback if cwd or first was beyond 32 KiB (e.g. huge initial attachment)
-        if (not cwd or not first) and sz > 32768:
-            with open(path, 'rb') as f:
-                f.seek(32768)
-                mid = f.read(32768)
-            nl = mid.find(b'\n')
-            if nl >= 0:
-                mid = mid[nl + 1:]
-            scan_lines(mid, False)
-    except OSError:
-        return None
-    title = custom_title or ai_title or summary_title or first
-    last = last_prompt or last_user
-    is_auto = ('sdk-cli' in entrypoints) and not any(e != 'sdk-cli' for e in entrypoints)
-    return (cwd, title, first, last, is_auto)
+# Claude file parsing uses shared parse_claude_summary() from pyHistoryCommon.
 
 # Read known cached Claude entries from stdin when use_cache=True.
 known = {}
@@ -1122,6 +1160,7 @@ if want_kind('claude'):
     matched_after_cur = 0
     first_screen_fast = (not query) and (cursor is None) and (not want_project) and (not want_dirs) and (since_ms == 0) and (until_ms == 0)
 
+    claude_soft_out = max(32768, max_out - (73728 if (not want_kinds or len(want_kinds) > 1) else 16384))
     for mtime_ms, sid, fpath, sz, mtime_ns in files:
         if sid in seen_sid:
             continue
@@ -1138,20 +1177,20 @@ if want_kind('claude'):
         # Soft deadline / output budget / first-screen fast return (always parse at least 1 file).
         if parsed_new_count > 0:
             elapsed = time.monotonic() - t0
-            if elapsed >= soft_sec or out_bytes >= max_out:
+            if elapsed >= soft_sec or out_bytes >= claude_soft_out:
                 claude_more = True
                 break
             if first_screen_fast and matched_after_cur >= limit + 1 and elapsed >= 0.9:
                 claude_more = True
                 break
-        parsed = parse_claude_file(fpath)
+        parsed = parse_claude_summary(fpath)
         parsed_new_count += 1
         claude_stop_ms = mtime_ms
         claude_stop_id = sid
         if parsed is None:
             continue
-        cwd, title, first, last, is_auto = parsed
-        if not cwd or not (title or first):
+        cwd, title, first, last, is_auto, long_first = parsed
+        if not cwd or (not title and not first and not long_first):
             continue
         repo, wt = resolve_repo(cwd)
         note_project(repo, mtime_ms)
@@ -1169,6 +1208,8 @@ if want_kind('claude'):
                 rec['l'] = last
             if is_auto:
                 rec['a'] = True
+            if long_first:
+                rec['lf'] = True
             claude_new.append(rec)
             out_bytes += len(json.dumps(rec, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 2
             if is_auto == want_auto and dir_proj_ok(cwd, repo) and time_ok(mtime_ms) and match_query('claude', cwd, repo, wt, title, first, last, sid):
@@ -1192,6 +1233,7 @@ if want_kind('claude'):
             claude_sessions.append({
                 'id': sid, 'kind': 'claude', 'dir': cwd, 'repo': repo, 'worktree': wt,
                 'ms': mtime_ms, 'title': title, 'first': first, 'last': last, 'auto': is_auto,
+                'long_first': long_first,
             })
     if use_cache:
         for i in range(known_count):
@@ -1440,9 +1482,12 @@ if want_kind('opencode'):
                 oc_items = []
                 for tbl in existing_tbls:
                     try:
+                        tcols = {r[1] for r in con.execute('PRAGMA table_info(' + tbl + ')')}
+                        where_oc = 'WHERE parent_id IS NULL'
+                        if 'time_archived' in tcols:
+                            where_oc += ' AND time_archived IS NULL'
                         for sid, cwd, title_raw, upd in con.execute(
-                            'SELECT id, directory, title, time_updated FROM ' + tbl +
-                            ' WHERE parent_id IS NULL AND time_archived IS NULL'
+                            'SELECT id, directory, title, time_updated FROM ' + tbl + ' ' + where_oc
                         ):
                             if not sid or sid in seen_oc or not OC_ID_RE.match(str(sid)):
                                 continue
@@ -1538,6 +1583,9 @@ projects_out = [
     for p, ms in sorted(projects_map.items(), key=lambda kv: (-kv[1], kv[0]))[:200]
 ]
 
+def encode_envelope(obj):
+    return (json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+
 if use_cache:
     out_obj = {
         'claude_new': claude_new,
@@ -1553,6 +1601,34 @@ if use_cache:
         'projects': projects_out,
         'warnings': warnings,
     }
+    raw_out = encode_envelope(out_obj)
+    if len(raw_out) > max_out:
+        if len(projects_out) > 40:
+            projects_out = projects_out[:40]
+            out_obj['projects'] = projects_out
+            raw_out = encode_envelope(out_obj)
+        while len(raw_out) > max_out and len(claude_new) > 1:
+            drop = max(1, len(claude_new) // 5)
+            if len(claude_new) - drop < 1:
+                drop = len(claude_new) - 1
+            del claude_new[-drop:]
+            last_c = claude_new[-1]
+            out_obj['claude_more'] = True
+            out_obj['claude_stop_ms'] = last_c['ms']
+            out_obj['claude_stop_id'] = last_c['id']
+            raw_out = encode_envelope(out_obj)
+        if len(raw_out) > max_out and len(sqlite_sessions) > 1:
+            sqlite_sessions.sort(key=lambda r: (-r.get('ms', 0), r.get('kind', ''), r.get('id', '')))
+            while len(raw_out) > max_out and len(sqlite_sessions) > 1:
+                drop = max(1, len(sqlite_sessions) // 5)
+                if len(sqlite_sessions) - drop < 1:
+                    drop = len(sqlite_sessions) - 1
+                del sqlite_sessions[-drop:]
+                out_obj['sqlite_more'] = True
+                raw_out = encode_envelope(out_obj)
+        if len(raw_out) > max_out and projects_out:
+            out_obj['projects'] = []
+            raw_out = encode_envelope(out_obj)
 else:
     merged = list(claude_sessions)
     held_back = False
@@ -1568,43 +1644,60 @@ else:
     if len(merged) > limit:
         merged = merged[:limit]
         has_more = True
-    tot_checked = claude_checked + sqlite_checked + (int(cursor.get('chk') or 0) if cursor else 0)
-    oldest = sqlite_oldest
-    if claude_oldest > 0 and (oldest == 0 or claude_oldest < oldest):
-        oldest = claude_oldest
-    if merged:
-        lms = merged[-1].get('ms', 0)
-        if lms > 0 and (oldest == 0 or lms < oldest):
-            oldest = lms
-    if cursor and int(cursor.get('old') or 0) > 0 and (oldest == 0 or int(cursor.get('old') or 0) < oldest):
-        oldest = int(cursor.get('old') or 0)
-    next_cur = ''
-    if has_more:
-        if len(merged) == limit:
-            last_r = merged[-1]
-            cobj = {'ms': last_r['ms'], 'k': last_r['kind'], 'id': last_r['id'], 'chk': tot_checked, 'old': oldest}
-        elif claude_more:
-            cobj = {'ms': claude_stop_ms, 'k': 'claude', 'id': claude_stop_id, 'chk': tot_checked, 'old': oldest}
-        elif merged:
-            last_r = merged[-1]
-            cobj = {'ms': last_r['ms'], 'k': last_r['kind'], 'id': last_r['id'], 'chk': tot_checked, 'old': oldest}
-        else:
-            cobj = None
-            has_more = False
-        if cobj is not None:
-            next_cur = base64.urlsafe_b64encode(json.dumps(cobj, separators=(',', ':')).encode('utf-8')).decode('ascii').rstrip('=')
-    out_obj = {
-        'sessions': merged,
-        'next': next_cur,
-        'more': has_more,
-        'checked': tot_checked,
-        'oldest': oldest,
-        'auto_count': claude_auto_count + sqlite_auto_count,
-        'projects': projects_out,
-        'warnings': warnings,
-    }
+    def build_noncache(cur_merged, cur_more, cur_projs):
+        tot_checked = claude_checked + sqlite_checked + (int(cursor.get('chk') or 0) if cursor else 0)
+        oldest = sqlite_oldest
+        if claude_oldest > 0 and (oldest == 0 or claude_oldest < oldest):
+            oldest = claude_oldest
+        if cur_merged:
+            lms = cur_merged[-1].get('ms', 0)
+            if lms > 0 and (oldest == 0 or lms < oldest):
+                oldest = lms
+        if cursor and int(cursor.get('old') or 0) > 0 and (oldest == 0 or int(cursor.get('old') or 0) < oldest):
+            oldest = int(cursor.get('old') or 0)
+        next_cur = ''
+        if cur_more:
+            if len(cur_merged) > 0:
+                last_r = cur_merged[-1]
+                cobj = {'ms': last_r['ms'], 'k': last_r['kind'], 'id': last_r['id'], 'chk': tot_checked, 'old': oldest}
+            elif claude_more:
+                cobj = {'ms': claude_stop_ms, 'k': 'claude', 'id': claude_stop_id, 'chk': tot_checked, 'old': oldest}
+            else:
+                cobj = None
+                cur_more = False
+            if cobj is not None:
+                next_cur = base64.urlsafe_b64encode(json.dumps(cobj, separators=(',', ':')).encode('utf-8')).decode('ascii').rstrip('=')
+        return {
+            'sessions': cur_merged,
+            'next': next_cur,
+            'more': cur_more,
+            'checked': tot_checked,
+            'oldest': oldest,
+            'auto_count': claude_auto_count + sqlite_auto_count,
+            'projects': cur_projs,
+            'warnings': warnings,
+        }
+    out_obj = build_noncache(merged, has_more, projects_out)
+    raw_out = encode_envelope(out_obj)
+    if len(raw_out) > max_out:
+        if len(projects_out) > 40:
+            projects_out = projects_out[:40]
+            out_obj = build_noncache(merged, has_more, projects_out)
+            raw_out = encode_envelope(out_obj)
+        while len(raw_out) > max_out and len(merged) > 1:
+            drop = max(1, len(merged) // 5)
+            if len(merged) - drop < 1:
+                drop = len(merged) - 1
+            merged = merged[:-drop]
+            has_more = True
+            out_obj = build_noncache(merged, has_more, projects_out)
+            raw_out = encode_envelope(out_obj)
+        if len(raw_out) > max_out and projects_out:
+            out_obj = build_noncache(merged, has_more, [])
+            raw_out = encode_envelope(out_obj)
 
-sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, separators=(',', ':')) + '\n')
+sys.stdout.buffer.write(raw_out)
+sys.stdout.buffer.flush()
 `
 
 type rawAgentOldSession struct {

@@ -246,14 +246,14 @@ def take_last_turns(msgs, n_turns=3):
     start = user_idxs[-n_turns]
     return msgs[start:], n_turns
 
-def parse_jsonl_chunk(raw_bytes, base_off, ext_fn, drop_first_partial=False):
-    msgs = []
+def parse_jsonl_chunk(raw_bytes, base_off, ext_fn, drop_first_partial=False, kind_name=''):
+    raw_objs = []
     pos = 0
     blen = len(raw_bytes)
     if drop_first_partial:
         nl = raw_bytes.find(b'\n')
         if nl < 0:
-            return msgs
+            return []
         pos = nl + 1
     while pos < blen:
         end = raw_bytes.find(b'\n', pos)
@@ -268,6 +268,17 @@ def parse_jsonl_chunk(raw_bytes, base_off, ext_fn, drop_first_partial=False):
             obj = json.loads(line_b.decode('utf-8', 'ignore'))
         except Exception:
             continue
+        raw_objs.append((line_off, obj))
+    if kind_name == 'codex':
+        kept, _ = codex_apply_rollbacks(raw_objs)
+        return kept
+    dead_uids = claude_dead_uuids([o for _, o in raw_objs]) if kind_name == 'claude' else set()
+    msgs = []
+    for line_off, obj in raw_objs:
+        if dead_uids:
+            uid = obj.get('uuid') if isinstance(obj, dict) else None
+            if isinstance(uid, str) and uid in dead_uids:
+                continue
         ext = ext_fn(obj)
         if ext:
             msgs.append((line_off, ext[0], ext[1]))
@@ -299,7 +310,7 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
     if sz <= FULL_LIMIT:
         with open(fpath, 'rb') as f:
             raw = f.read(FULL_LIMIT)
-        parsed = parse_jsonl_chunk(raw, 0, ext_fn, False)
+        parsed = parse_jsonl_chunk(raw, 0, ext_fn, False, kind)
         if kind == 'claude' and (not title or not cwd):
             # Extract title/cwd from raw if missing
             ct, at, st_t = '', '', ''
@@ -370,8 +381,8 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
                 f.seek(hit_base)
                 hit_raw = f.read(HIT_WINDOW * 2)
 
-        head_parsed = parse_jsonl_chunk(head_raw, 0, ext_fn, False)
-        tail_parsed = parse_jsonl_chunk(tail_raw, t_off, ext_fn, t_off > 0)
+        head_parsed = parse_jsonl_chunk(head_raw, 0, ext_fn, False, kind)
+        tail_parsed = parse_jsonl_chunk(tail_raw, t_off, ext_fn, t_off > 0, kind)
         if kind == 'claude' and (not title or not cwd):
             ct, at, st_t = '', '', ''
             for raw_b in (head_raw, tail_raw):
@@ -405,7 +416,7 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
         has_gap = bool(first_msg and tail_msgs)
 
         if hit_raw and hit_off >= 0:
-            hit_parsed = parse_jsonl_chunk(hit_raw, hit_base, ext_fn, hit_base > 0)
+            hit_parsed = parse_jsonl_chunk(hit_raw, hit_base, ext_fn, hit_base > 0, kind)
             h_idx = -1
             for i, (off, r, tx) in enumerate(hit_parsed):
                 if off == hit_off:
@@ -548,49 +559,99 @@ def main():
             title = clean(row[1], 120)
             modified = to_ms(row[2])
             chain = devin_chain_nodes(con, sid)
-            msgs_with_id = []
+            def load_devin_node(nid):
+                r = con.execute('SELECT chat_message FROM message_nodes WHERE session_id = ? AND node_id = ?', (sid, nid)).fetchone()
+                if not r or not isinstance(r[0], str):
+                    return (None, 0)
+                raw = r[0]
+                blen = len(raw.encode('utf-8', 'ignore'))
+                try:
+                    m = json.loads(raw)
+                except Exception:
+                    return (None, blen)
+                return (extract_devin_msg(m), blen)
+
+            # Read first user message from head of chain (bounded).
+            first_msg = None
+            first_nid = None
             read_bytes = 0
-            for i in range(0, len(chain), 200):
-                if read_bytes >= (2 << 20):
+            for nid in chain[:200]:
+                if read_bytes >= (512 << 10):
                     break
-                part = chain[i:i + 200]
-                q = 'SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND node_id IN (' + ','.join('?' * len(part)) + ')'
-                by_id = dict(con.execute(q, [sid] + part))
-                for nid in part:
-                    raw = by_id.get(nid)
-                    if not isinstance(raw, str):
-                        continue
-                    read_bytes += len(raw.encode('utf-8', 'ignore'))
-                    try:
-                        m = json.loads(raw)
-                    except Exception:
-                        continue
-                    ext = extract_devin_msg(m)
-                    if ext:
-                        msgs_with_id.append((nid, ext[0], ext[1]))
+                ext, blen = load_devin_node(nid)
+                read_bytes += blen
+                if ext and ext[0] == 'user':
+                    first_msg = {'role': 'user', 'text': clean_multiline(ext[1], 800)}
+                    first_nid = nid
+                    break
+
+            # Read true tail from END of chain backwards until we have 3 full user turns (or 1.5 MiB).
+            tail_rev = []
+            tail_nids = set()
+            tail_users = 0
+            tail_bytes = 0
+            scanned_all = True
+            for nid in reversed(chain):
+                if tail_bytes >= (1536 << 10) and tail_rev:
+                    scanned_all = False
+                    break
+                ext, blen = load_devin_node(nid)
+                tail_bytes += blen
+                if ext:
+                    tail_rev.append((nid, ext[0], ext[1]))
+                    tail_nids.add(nid)
+                    if ext[0] == 'user':
+                        tail_users += 1
+                        if tail_users >= 3 and len(chain) > len(tail_rev):
+                            # Check whether earlier messages exist before breaking
+                            if first_nid is not None and first_nid not in tail_nids:
+                                scanned_all = False
+                                break
+            tail_rev.reverse()
+            tail_merged = merge_consecutive([(r, tx) for _, r, tx in tail_rev])
+            t_slice, t_turns = take_last_turns(tail_merged, 3)
+
             hit_ctx = []
             if hit_loc.startswith('node:'):
                 try:
                     want_nid = int(hit_loc[5:])
                 except ValueError:
                     want_nid = -1
-                h_idx = next((i for i, x in enumerate(msgs_with_id) if x[0] == want_nid), -1)
-                if h_idx >= 0:
-                    for j in range(max(0, h_idx - 1), min(len(msgs_with_id), h_idx + 2)):
-                        hit_ctx.append({'role': msgs_with_id[j][1], 'text': clean_multiline(msgs_with_id[j][2], 800), 'is_hit': (j == h_idx)})
-            merged = merge_consecutive([(r, tx) for _, r, tx in msgs_with_id])
-            user_idxs = [i for i, (r, _) in enumerate(merged) if r == 'user']
-            turns = len(user_idxs) if read_bytes < (2 << 20) else 0
-            first_msg = {'role': 'user', 'text': merged[user_idxs[0]][1]} if user_idxs else None
-            t_slice, t_turns = take_last_turns(merged, 3)
-            if turns and turns <= 3:
+                if want_nid >= 0:
+                    try:
+                        ci = chain.index(want_nid)
+                    except ValueError:
+                        ci = -1
+                    if ci >= 0:
+                        hit_ext, _ = load_devin_node(want_nid)
+                        if hit_ext:
+                            prev_ext = None
+                            for pi in range(ci - 1, max(-1, ci - 60), -1):
+                                pe, _ = load_devin_node(chain[pi])
+                                if pe:
+                                    prev_ext = pe
+                                    break
+                            next_ext = None
+                            for ni in range(ci + 1, min(len(chain), ci + 60)):
+                                ne, _ = load_devin_node(chain[ni])
+                                if ne:
+                                    next_ext = ne
+                                    break
+                            if prev_ext:
+                                hit_ctx.append({'role': prev_ext[0], 'text': clean_multiline(prev_ext[1], 800), 'is_hit': False})
+                            hit_ctx.append({'role': hit_ext[0], 'text': clean_multiline(hit_ext[1], 800), 'is_hit': True})
+                            if next_ext:
+                                hit_ctx.append({'role': next_ext[0], 'text': clean_multiline(next_ext[1], 800), 'is_hit': False})
+
+            turns = sum(1 for r, _ in tail_merged if r == 'user') if scanned_all else 0
+            if scanned_all and turns <= 3:
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 first_msg = None
                 omitted, has_gap = 0, False
             else:
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
-                has_gap = bool(omitted > 0 or (not turns and first_msg and tail_msgs))
+                has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_nid not in tail_nids)))
             if not title and first_msg:
                 title = clean(first_msg['text'], 120)
             repo, wt = resolve_repo(cwd) if cwd else ('', '')
@@ -630,88 +691,233 @@ def main():
             cwd = norm_dir(row[0]) or hint_dir
             title = clean(row[1], 120)
             modified = to_ms(row[2])
-            msgs_with_id = []
-            read_bytes = 0
+            rev_info = opencode_revert_info(con, sid, is_v2)
+            has_p2 = is_v2 and ('session_part' in tbls)
+
+            def extract_oc_v2(mid, mtype, mdata):
+                if not isinstance(mdata, str):
+                    return ('', 0)
+                blen = len(mdata.encode('utf-8', 'ignore'))
+                try:
+                    dobj = json.loads(mdata)
+                except Exception:
+                    return ('', blen)
+                if not isinstance(dobj, dict):
+                    return ('', blen)
+                texts = []
+                if mtype == 'user':
+                    if isinstance(dobj.get('text'), str) and dobj['text'].strip():
+                        texts.append(dobj['text'].strip())
+                else:
+                    items = dobj.get('content') or []
+                    if has_p2 and not items:
+                        for (pdata,) in con.execute('SELECT data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal', (sid, mid)):
+                            if isinstance(pdata, str):
+                                blen += len(pdata.encode('utf-8', 'ignore'))
+                                try:
+                                    items.append(json.loads(pdata))
+                                except Exception:
+                                    pass
+                    for it in items:
+                        if isinstance(it, dict) and it.get('type') == 'text' and isinstance(it.get('text'), str) and it['text'].strip():
+                            texts.append(it['text'].strip())
+                return ('\n'.join(texts), blen)
+
+            def extract_oc_v1(mid, mdata):
+                try:
+                    mo = json.loads(mdata) if isinstance(mdata, str) else {}
+                except Exception:
+                    return ('', '', 0)
+                role = mo.get('role') if isinstance(mo, dict) else ''
+                if role not in ('user', 'assistant'):
+                    return ('', '', 0)
+                blen = len(mdata.encode('utf-8', 'ignore')) if isinstance(mdata, str) else 0
+                texts = []
+                for (pdata,) in con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC', (sid, mid)):
+                    if not isinstance(pdata, str):
+                        continue
+                    blen += len(pdata.encode('utf-8', 'ignore'))
+                    try:
+                        po = json.loads(pdata)
+                    except Exception:
+                        continue
+                    if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
+                        texts.append(po['text'].strip())
+                return (role, '\n'.join(texts), blen)
+
+            first_msg = None
+            first_mid = ''
+            tail_rev = []
+            tail_mids = set()
+            hit_ctx = []
+            turns = 0
+            scanned_all = True
+
             if is_v2 and 'session_message' in tbls:
-                has_p2 = 'session_part' in tbls
-                for mid, mtype, mdata in con.execute(
-                    "SELECT id, type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC",
+                # 1. Exact non-reverted user turn count (cheap SQL query, no data payload read).
+                try:
+                    if rev_info[0]:
+                        all_u = con.execute("SELECT id, seq FROM session_message WHERE session_id = ? AND type = 'user'", (sid,)).fetchall()
+                        turns = sum(1 for u_id, u_seq in all_u if not opencode_is_reverted(u_id, u_seq, rev_info))
+                    else:
+                        rc = con.execute("SELECT COUNT(*) FROM session_message WHERE session_id = ? AND type = 'user'", (sid,)).fetchone()
+                        turns = int(rc[0]) if rc and rc[0] else 0
+                except sqlite3.Error:
+                    turns = 0
+
+                # 2. First visible user message (ASC).
+                for mid, mtype, mdata, mseq in con.execute(
+                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 20",
                     (sid,),
                 ):
-                    if read_bytes >= (2 << 20):
+                    if opencode_is_reverted(mid, mseq, rev_info):
+                        continue
+                    tx, _ = extract_oc_v2(mid, mtype, mdata)
+                    if tx:
+                        first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                        first_mid = str(mid)
                         break
-                    if not isinstance(mdata, str):
+
+                # 3. True tail in DESC order until 3 full user turns collected (or 1.5 MiB read) (#12).
+                tail_bytes = 0
+                tail_users = 0
+                for mid, mtype, mdata, mseq in con.execute(
+                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC, time_created DESC",
+                    (sid,),
+                ):
+                    if opencode_is_reverted(mid, mseq, rev_info):
                         continue
-                    read_bytes += len(mdata.encode('utf-8', 'ignore'))
-                    try:
-                        dobj = json.loads(mdata)
-                    except Exception:
-                        continue
-                    if not isinstance(dobj, dict):
-                        continue
-                    texts = []
-                    if mtype == 'user':
-                        if isinstance(dobj.get('text'), str) and dobj['text'].strip():
-                            texts.append(dobj['text'].strip())
-                    else:
-                        items = dobj.get('content') or []
-                        if has_p2 and not items:
-                            for (pdata,) in con.execute('SELECT data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal', (sid, mid)):
-                                if isinstance(pdata, str):
-                                    read_bytes += len(pdata.encode('utf-8', 'ignore'))
-                                    try:
-                                        items.append(json.loads(pdata))
-                                    except Exception:
-                                        pass
-                        for it in items:
-                            if isinstance(it, dict) and it.get('type') == 'text' and isinstance(it.get('text'), str) and it['text'].strip():
-                                texts.append(it['text'].strip())
-                    if texts:
-                        msgs_with_id.append((str(mid), mtype, '\n'.join(texts)))
+                    if tail_bytes >= (1536 << 10) and tail_rev:
+                        scanned_all = False
+                        break
+                    tx, blen = extract_oc_v2(mid, mtype, mdata)
+                    tail_bytes += blen
+                    if tx:
+                        tail_rev.append((str(mid), mtype, tx))
+                        tail_mids.add(str(mid))
+                        if mtype == 'user':
+                            tail_users += 1
+                            if tail_users >= 3 and turns > 3:
+                                scanned_all = False
+                                break
+
+                # 4. Targeted hit_context by msg id (#12).
+                if hit_loc.startswith('msg:'):
+                    want_mid = hit_loc[4:]
+                    hr = con.execute(
+                        "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND id = ?",
+                        (sid, want_mid),
+                    ).fetchone()
+                    if hr and not opencode_is_reverted(hr[0], hr[3], rev_info):
+                        htx, _ = extract_oc_v2(hr[0], hr[1], hr[2])
+                        if htx:
+                            hseq = hr[3]
+                            prev_msg = None
+                            for pm_id, pm_t, pm_d, pm_s in con.execute(
+                                "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq < ? ORDER BY seq DESC LIMIT 20",
+                                (sid, hseq),
+                            ):
+                                if opencode_is_reverted(pm_id, pm_s, rev_info):
+                                    continue
+                                ptx, _ = extract_oc_v2(pm_id, pm_t, pm_d)
+                                if ptx:
+                                    prev_msg = {'role': pm_t, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                    break
+                            next_msg = None
+                            for nm_id, nm_t, nm_d, nm_s in con.execute(
+                                "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq > ? ORDER BY seq ASC LIMIT 20",
+                                (sid, hseq),
+                            ):
+                                if opencode_is_reverted(nm_id, nm_s, rev_info):
+                                    continue
+                                ntx, _ = extract_oc_v2(nm_id, nm_t, nm_d)
+                                if ntx:
+                                    next_msg = {'role': nm_t, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                    break
+                            if prev_msg:
+                                hit_ctx.append(prev_msg)
+                            hit_ctx.append({'role': hr[1], 'text': clean_multiline(htx, 800), 'is_hit': True})
+                            if next_msg:
+                                hit_ctx.append(next_msg)
+
             elif (not is_v2) and 'message' in tbls and 'part' in tbls:
-                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC', (sid,)):
-                    if read_bytes >= (2 << 20):
+                # v1 schema: head ASC for first user message, tail DESC for true end, targeted hit_context.
+                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 40', (sid,)):
+                    if opencode_is_reverted(mid, 0, rev_info):
+                        continue
+                    role, tx, _ = extract_oc_v1(mid, mdata)
+                    if role == 'user' and tx:
+                        first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                        first_mid = str(mid)
                         break
-                    try:
-                        mo = json.loads(mdata) if isinstance(mdata, str) else {}
-                    except Exception:
+
+                tail_bytes = 0
+                tail_users = 0
+                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC', (sid,)):
+                    if opencode_is_reverted(mid, 0, rev_info):
                         continue
-                    role = mo.get('role') if isinstance(mo, dict) else ''
-                    if role not in ('user', 'assistant'):
-                        continue
-                    texts = []
-                    for (pdata,) in con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC', (sid, mid)):
-                        if not isinstance(pdata, str):
-                            continue
-                        read_bytes += len(pdata.encode('utf-8', 'ignore'))
-                        try:
-                            po = json.loads(pdata)
-                        except Exception:
-                            continue
-                        if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
-                            texts.append(po['text'].strip())
-                    if texts:
-                        msgs_with_id.append((str(mid), role, '\n'.join(texts)))
-            hit_ctx = []
-            if hit_loc.startswith('msg:'):
-                want_mid = hit_loc[4:]
-                h_idx = next((i for i, x in enumerate(msgs_with_id) if x[0] == want_mid), -1)
-                if h_idx >= 0:
-                    for j in range(max(0, h_idx - 1), min(len(msgs_with_id), h_idx + 2)):
-                        hit_ctx.append({'role': msgs_with_id[j][1], 'text': clean_multiline(msgs_with_id[j][2], 800), 'is_hit': (j == h_idx)})
-            merged = merge_consecutive([(r, tx) for _, r, tx in msgs_with_id])
-            user_idxs = [i for i, (r, _) in enumerate(merged) if r == 'user']
-            turns = len(user_idxs) if read_bytes < (2 << 20) else 0
-            first_msg = {'role': 'user', 'text': merged[user_idxs[0]][1]} if user_idxs else None
-            t_slice, t_turns = take_last_turns(merged, 3)
-            if turns and turns <= 3:
+                    if tail_bytes >= (1536 << 10) and tail_rev:
+                        scanned_all = False
+                        break
+                    role, tx, blen = extract_oc_v1(mid, mdata)
+                    tail_bytes += blen
+                    if role and tx:
+                        tail_rev.append((str(mid), role, tx))
+                        tail_mids.add(str(mid))
+                        if role == 'user':
+                            tail_users += 1
+                            if tail_users >= 3 and first_mid and first_mid not in tail_mids:
+                                scanned_all = False
+                                break
+
+                if hit_loc.startswith('msg:'):
+                    want_mid = hit_loc[4:]
+                    hr = con.execute('SELECT id, time_created, data FROM message WHERE session_id = ? AND id = ?', (sid, want_mid)).fetchone()
+                    if hr and not opencode_is_reverted(hr[0], 0, rev_info):
+                        hrole, htx, _ = extract_oc_v1(hr[0], hr[2])
+                        if hrole and htx:
+                            htc = hr[1]
+                            prev_msg = None
+                            for pm_id, pm_d in con.execute(
+                                'SELECT id, data FROM message WHERE session_id = ? AND (time_created < ? OR (time_created = ? AND id < ?)) ORDER BY time_created DESC, id DESC LIMIT 20',
+                                (sid, htc, htc, want_mid),
+                            ):
+                                if opencode_is_reverted(pm_id, 0, rev_info):
+                                    continue
+                                pr, ptx, _ = extract_oc_v1(pm_id, pm_d)
+                                if pr and ptx:
+                                    prev_msg = {'role': pr, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                    break
+                            next_msg = None
+                            for nm_id, nm_d in con.execute(
+                                'SELECT id, data FROM message WHERE session_id = ? AND (time_created > ? OR (time_created = ? AND id > ?)) ORDER BY time_created ASC, id ASC LIMIT 20',
+                                (sid, htc, htc, want_mid),
+                            ):
+                                if opencode_is_reverted(nm_id, 0, rev_info):
+                                    continue
+                                nr, ntx, _ = extract_oc_v1(nm_id, nm_d)
+                                if nr and ntx:
+                                    next_msg = {'role': nr, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                    break
+                            if prev_msg:
+                                hit_ctx.append(prev_msg)
+                            hit_ctx.append({'role': hrole, 'text': clean_multiline(htx, 800), 'is_hit': True})
+                            if next_msg:
+                                hit_ctx.append(next_msg)
+
+            tail_rev.reverse()
+            tail_merged = merge_consecutive([(r, tx) for _, r, tx in tail_rev])
+            t_slice, t_turns = take_last_turns(tail_merged, 3)
+            if scanned_all and turns == 0:
+                turns = sum(1 for r, _ in tail_merged if r == 'user')
+            if turns > 0 and turns <= 3 and scanned_all:
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 first_msg = None
                 omitted, has_gap = 0, False
             else:
                 tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
-                has_gap = bool(omitted > 0 or (not turns and first_msg and tail_msgs))
+                has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_mid not in tail_mids)))
             if not title and first_msg:
                 title = clean(first_msg['text'], 120)
             repo, wt = resolve_repo(cwd) if cwd else ('', '')
