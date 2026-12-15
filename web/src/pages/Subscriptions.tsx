@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Gauge, Info, RefreshCw } from 'lucide-react'
-import { api, ApiError, errorText, type Host } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Host } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
@@ -634,28 +635,48 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
     return () => window.clearInterval(id)
   }, [])
 
+  const itemsRef = useRef<SubscriptionItem[] | null>(null)
+  itemsRef.current = items
+  const ctlRef = useRef<LoadRetryController | null>(null)
+
   // Load subscription snapshots immediately on mount; the server returns cached
   // data right away and marks `refreshing: true` while any background
   // singleflight refresh runs (Antigravity, OpenCode, Devin).
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     setFailed(false)
-    try {
-      const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
-      setItems((prev) => {
-        const merged = mergeSubscriptionItems(prev, res.items ?? [])
-        recordLatestItems(merged)
-        return merged
-      })
-      setBgRefreshing(hasRefreshingSubscriptions(res))
-      setNowSec(Math.floor(Date.now() / 1000))
-    } catch {
-      setFailed(true)
-    }
+    ctlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    const ctl = createLoadRetryController<SubscriptionsListResponse>({
+      load: (signal) => api<SubscriptionsListResponse>('GET', '/api/subscriptions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => itemsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object' || !Array.isArray(res.items)) throw new Error('invalid subscriptions payload')
+        setItems((prev) => {
+          const merged = mergeSubscriptionItems(prev, res.items ?? [])
+          itemsRef.current = merged
+          recordLatestItems(merged)
+          return merged
+        })
+        setFailed(false)
+        setBgRefreshing(hasRefreshingSubscriptions(res))
+        setNowSec(Math.floor(Date.now() / 1000))
+      },
+      onError: () => {
+        setFailed(true)
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   // Subscribe to module-level refresh lock and item updates across modal reopenings.
   useEffect(() => {
@@ -832,7 +853,8 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           <span>{t('subs.viaBanner', { host: via })}</span>
         </div>
       )}
-      {failed ? (
+      {failed && items !== null && <LoadError text={t('common.loadFailed')} onRetry={() => void load()} />}
+      {failed && items === null ? (
         <LoadError text={t('common.loadFailed')} onRetry={() => void load()} />
       ) : items === null ? (
         <p className="loading">{t('common.loading')}</p>

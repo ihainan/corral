@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Copy, Download, ShieldCheck } from 'lucide-react'
 import { encode } from 'uqr'
-import { api, ApiError, errorText, type Me } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Me } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { t } from '../i18n'
 import { useSession } from '../app'
 import { Dialog, Field, LoadError, copyText, isCoarse, useToast } from '../components/ui'
@@ -35,15 +36,36 @@ function useStepFocus(step: unknown) {
 export function TwoStepSetting() {
   const { me, setMe } = useSession()
   const [status, setStatus] = useState<Status | null>(null)
+  const statusRef = useRef<Status | null>(null)
   const [failed, setFailed] = useState(false)
   const [dialog, setDialog] = useState<'enrol' | 'recovery' | 'disable' | null>(null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
   const load = () => {
     setFailed(false)
-    api<Status>('GET', '/api/me/totp')
-      .then(setStatus)
-      .catch(() => setFailed(true))
+    ctlRef.current?.retryNow()
   }
-  useEffect(load, [])
+  useEffect(() => {
+    const ctl = createLoadRetryController<Status>({
+      load: (signal) => api<Status>('GET', '/api/me/totp', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => statusRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (s) => {
+        if (!s || typeof s !== 'object' || typeof s.on !== 'boolean') throw new Error('invalid totp payload')
+        statusRef.current = s
+        setStatus(s)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
   const changed = (on: boolean) => {
     if (me) setMe({ ...me, totp: on })
     load()
@@ -70,7 +92,7 @@ export function TwoStepSetting() {
         <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
         <div className="setting-label">
           <span>{t('totp.title')}</span>
-          {failed ? (
+          {failed && status === null ? (
             <LoadError onRetry={load} />
           ) : status === null ? (
             <span className="hint">{t('common.loading')}</span>

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, Plus, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminScreenFallbacksResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord, type ScreenFallbackDetail, type ScreenFallbackSummary } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminScreenFallbacksResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord, type ScreenFallbackDetail, type ScreenFallbackSummary } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { formatDateTime, formatParen, hasKey, joinLabel, t } from '../i18n'
@@ -196,61 +197,44 @@ export function AdminUsersPage() {
   const [dialog, setDialog] = useState<React.ReactNode>(null)
   const [detailRefreshKey, setDetailRefreshKey] = useState(0)
   const bumpDetail = () => setDetailRefreshKey((n) => n + 1)
-  const load = () =>
-    api<AdminUser[]>('GET', '/api/admin/users')
-      .then((u) => {
-        setUsers(u)
-        setFailed(false)
-        bumpDetail()
-      })
-      .catch(() => setFailed(true))
-  const loadSessions = () =>
-    api<AdminSession[]>('GET', '/api/admin/sessions')
-      .then((l) => {
-        setSessions(l)
-        setSessionsFailed(false)
-      })
-      .catch(() => setSessionsFailed(true))
-  const loadInvites = (all = invitesShowAll) => {
-    const mine = ++invitesGen.current
-    const path = all ? '/api/admin/invites' : '/api/admin/invites?status=unused'
-    const req = api<AdminInvite[]>('GET', path)
-      .then((l) => {
-        if (mine !== invitesGen.current) return
-        setInvites(l)
-        setInvitesFailed(false)
-        if (!all) setUnusedInviteCount(l.length)
-        else if (l.length < 500) setUnusedInviteCount(l.filter((x) => x.status === 'unused').length)
-      })
-      .catch(() => {
-        if (mine !== invitesGen.current) return
-        setInvitesFailed(true)
-      })
-    if (all) {
-      // Keep the active invite count accurate even when history exceeds the 500-row cap.
-      void api<AdminInvite[]>('GET', '/api/admin/invites?status=unused')
-        .then((u) => {
-          if (mine === invitesGen.current) setUnusedInviteCount(u.length)
-        })
-        .catch(() => {})
-    }
-    return req
+  const usersRef = useRef<AdminUser[] | null>(null)
+  const sessionsRef = useRef<AdminSession[] | null>(null)
+  const invitesRef = useRef<AdminInvite[] | null>(null)
+  const invitesShowAllRef = useRef(false)
+  const adminTokensRef = useRef<AdminPersonalAccessToken[] | null>(null)
+  const usersCtlRef = useRef<LoadRetryController | null>(null)
+  const sessionsCtlRef = useRef<LoadRetryController | null>(null)
+  const invitesCtlRef = useRef<LoadRetryController | null>(null)
+  const tokensCtlRef = useRef<LoadRetryController | null>(null)
+
+  const load = () => {
+    setFailed(false)
+    usersCtlRef.current?.retryNow()
+  }
+  const loadSessions = () => {
+    setSessionsFailed(false)
+    sessionsCtlRef.current?.retryNow()
+  }
+  const loadInvites = (all = invitesShowAllRef.current) => {
+    invitesShowAllRef.current = all
+    setInvitesFailed(false)
+    invitesCtlRef.current?.reset()
+    invitesCtlRef.current?.trigger({ force: true })
   }
   const toggleInvitesShowAll = () => {
     const next = !invitesShowAll
+    invitesShowAllRef.current = next
+    invitesRef.current = null
     setInvitesShowAll(next)
     setInvitesVisible(INVITES_PAGE_SIZE)
     setInvites(null)
     setInvitesFailed(false)
-    void loadInvites(next)
+    loadInvites(next)
   }
-  const loadTokens = () =>
-    api<AdminPersonalAccessToken[]>('GET', '/api/admin/tokens')
-      .then((l) => {
-        setAdminTokens(l)
-        setTokensFailed(false)
-      })
-      .catch(() => setTokensFailed(true))
+  const loadTokens = () => {
+    setTokensFailed(false)
+    tokensCtlRef.current?.retryNow()
+  }
   const confirmRevokeToken = (tok: AdminPersonalAccessToken) =>
     setDialog(
       <Confirm
@@ -270,11 +254,100 @@ export function AdminUsersPage() {
       />,
     )
   useEffect(() => {
-    load()
-    loadSessions()
-    loadInvites(false)
-    loadTokens()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const usersCtl = createLoadRetryController<AdminUser[]>({
+      load: (signal) => api<AdminUser[]>('GET', '/api/admin/users', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => usersRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (u) => {
+        if (!Array.isArray(u)) throw new Error('invalid users payload')
+        usersRef.current = u
+        setUsers(u)
+        setFailed(false)
+        bumpDetail()
+      },
+      onError: () => setFailed(true),
+    })
+    const sessionsCtl = createLoadRetryController<AdminSession[]>({
+      load: (signal) => api<AdminSession[]>('GET', '/api/admin/sessions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => sessionsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        if (!Array.isArray(l)) throw new Error('invalid sessions payload')
+        sessionsRef.current = l
+        setSessions(l)
+        setSessionsFailed(false)
+      },
+      onError: () => setSessionsFailed(true),
+    })
+    let invitesReqAll = false
+    let invitesReqGen = 0
+    const invitesCtl = createLoadRetryController<AdminInvite[]>({
+      load: (signal) => {
+        invitesReqAll = invitesShowAllRef.current
+        invitesReqGen = ++invitesGen.current
+        const path = invitesReqAll ? '/api/admin/invites' : '/api/admin/invites?status=unused'
+        return api<AdminInvite[]>('GET', path, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
+      hasData: () => invitesRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        if (!Array.isArray(l)) throw new Error('invalid invites payload')
+        if (invitesReqGen !== invitesGen.current) return
+        invitesRef.current = l
+        setInvites(l)
+        setInvitesFailed(false)
+        if (!invitesReqAll) setUnusedInviteCount(l.length)
+        else if (l.length < 500) setUnusedInviteCount(l.filter((x) => x.status === 'unused').length)
+        if (invitesReqAll) {
+          const mine = invitesReqGen
+          void api<AdminInvite[]>('GET', '/api/admin/invites?status=unused')
+            .then((u) => {
+              if (mine === invitesGen.current) setUnusedInviteCount(u.length)
+            })
+            .catch(() => {})
+        }
+      },
+      onError: () => {
+        if (invitesReqGen === invitesGen.current) setInvitesFailed(true)
+      },
+    })
+    const tokensCtl = createLoadRetryController<AdminPersonalAccessToken[]>({
+      load: (signal) => api<AdminPersonalAccessToken[]>('GET', '/api/admin/tokens', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => adminTokensRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (l) => {
+        if (!Array.isArray(l)) throw new Error('invalid tokens payload')
+        adminTokensRef.current = l
+        setAdminTokens(l)
+        setTokensFailed(false)
+      },
+      onError: () => setTokensFailed(true),
+    })
+    usersCtlRef.current = usersCtl
+    sessionsCtlRef.current = sessionsCtl
+    invitesCtlRef.current = invitesCtl
+    tokensCtlRef.current = tokensCtl
+    const cleanups = [
+      bindLoadRetryBrowserEvents(usersCtl, onAuthChange),
+      bindLoadRetryBrowserEvents(sessionsCtl, onAuthChange),
+      bindLoadRetryBrowserEvents(invitesCtl, onAuthChange),
+      bindLoadRetryBrowserEvents(tokensCtl, onAuthChange),
+    ]
+    usersCtl.trigger()
+    sessionsCtl.trigger()
+    invitesCtl.trigger()
+    tokensCtl.trigger()
+    return () => {
+      for (const fn of cleanups) fn()
+      if (usersCtlRef.current === usersCtl) usersCtlRef.current = null
+      if (sessionsCtlRef.current === sessionsCtl) sessionsCtlRef.current = null
+      if (invitesCtlRef.current === invitesCtl) invitesCtlRef.current = null
+      if (tokensCtlRef.current === tokensCtl) tokensCtlRef.current = null
+    }
   }, [])
 
   // Finding one among many (pages-1105 2.7): a search past a few, and who is
@@ -1056,7 +1129,12 @@ function OnlineSessionsPanel({
           {t('admin.sessions.refresh')}
         </button>
       </div>
-      {failed ? (
+      {failed && sessions !== null && (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      )}
+      {failed && sessions === null ? (
         <div className={desk ? 'admin-desk-body' : undefined}>
           <LoadError onRetry={onRetry} />
         </div>
@@ -1256,7 +1334,12 @@ function InvitesPanel({
           {t('admin.invite')}
         </button>
       </div>
-      {failed ? (
+      {failed && invites !== null && (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      )}
+      {failed && invites === null ? (
         <div className={desk ? 'admin-desk-body' : undefined}>
           <LoadError onRetry={onRetry} />
         </div>
@@ -1476,7 +1559,12 @@ function TokensPanel({
           {showAll ? t('admin.tokens.showActive') : t('admin.tokens.showAll')}
         </button>
       </div>
-      {failed ? (
+      {failed && tokens !== null && (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      )}
+      {failed && tokens === null ? (
         <div className={desk ? 'admin-desk-body' : undefined}>
           <LoadError onRetry={onRetry} />
         </div>
@@ -2044,33 +2132,29 @@ export function AdminAuditPage() {
   const [confirmClearRefusals, setConfirmClearRefusals] = useState(false)
   const [exportingRefusalId, setExportingRefusalId] = useState<number | null>(null)
   const refusalGen = useRef(0)
-  const loadRefusals = async (f = refusalFilter) => {
-    const mine = ++refusalGen.current
-    setRefusalsLoading(true)
-    try {
-      const q = refusalQueryParams(f)
-      const res = await api<AdminReplyRefusalsResponse>('GET', '/api/admin/reply-refusals' + (q.toString() ? '?' + q : ''))
-      if (mine !== refusalGen.current) return
-      setRefusals(res)
-      setRefusalsFailed(false)
-    } catch {
-      if (mine !== refusalGen.current) return
-      setRefusalsFailed(true)
-    } finally {
-      if (mine === refusalGen.current) setRefusalsLoading(false)
-    }
+  const refusalsRef = useRef<AdminReplyRefusalsResponse | null>(null)
+  const refusalFilterRef = useRef<RefusalFilter>(EMPTY_REFUSAL_FILTER)
+  refusalFilterRef.current = refusalFilter
+  const refusalsCtlRef = useRef<LoadRetryController | null>(null)
+  const loadRefusals = (f = refusalFilterRef.current) => {
+    refusalFilterRef.current = f
+    setRefusalsFailed(false)
+    refusalsCtlRef.current?.reset()
+    refusalsCtlRef.current?.trigger({ force: true })
   }
   const narrowRefusals = (next: RefusalFilter) => {
+    refusalFilterRef.current = next
     setRefusalFilter(next)
-    void loadRefusals(next)
+    loadRefusals(next)
   }
   const clearAllRefusals = async () => {
     await api('DELETE', '/api/admin/reply-refusals')
     setSelRefusal(null)
     setConfirmClearRefusals(false)
+    refusalFilterRef.current = EMPTY_REFUSAL_FILTER
     setRefusalFilter(EMPTY_REFUSAL_FILTER)
     toast(t('admin.refusals.cleared'))
-    await loadRefusals(EMPTY_REFUSAL_FILTER)
+    loadRefusals(EMPTY_REFUSAL_FILTER)
   }
   const downloadRefusalFixture = async (r: ReplyRefusalRecord) => {
     if (exportingRefusalId !== null) return
@@ -2101,8 +2185,43 @@ export function AdminAuditPage() {
     }
   }
   useEffect(() => {
-    if (auditTab === 'refusals') void loadRefusals()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (auditTab !== 'refusals') return
+    let mine = 0
+    const ctl = createLoadRetryController<AdminReplyRefusalsResponse>({
+      load: (signal) => {
+        mine = ++refusalGen.current
+        setRefusalsLoading(true)
+        const q = refusalQueryParams(refusalFilterRef.current)
+        return api<AdminReplyRefusalsResponse>('GET', '/api/admin/reply-refusals' + (q.toString() ? '?' + q : ''), undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+        })
+      },
+      hasData: () => refusalsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (mine !== refusalGen.current) return
+        if (!res || typeof res !== 'object' || !Array.isArray(res.records)) throw new Error('invalid refusals payload')
+        refusalsRef.current = res
+        setRefusals(res)
+        setRefusalsFailed(false)
+      },
+      onError: () => {
+        if (mine === refusalGen.current) setRefusalsFailed(true)
+      },
+      onSettled: () => {
+        if (mine === refusalGen.current) setRefusalsLoading(false)
+      },
+    })
+    refusalsCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (refusalsCtlRef.current === ctl) refusalsCtlRef.current = null
+    }
   }, [auditTab])
   const [fallbacks, setFallbacks] = useState<AdminScreenFallbacksResponse | null>(null)
   const [fallbacksFailed, setFallbacksFailed] = useState(false)
@@ -2152,13 +2271,13 @@ export function AdminAuditPage() {
       }
     }
   }
-  const loadFallbacks = async (f = fallbackFilter, refreshDetails = false) => {
-    const mine = ++fallbackGen.current
-    setFallbacksLoading(true)
-    try {
-      const q = fallbackQueryParams(f)
-      const res = await api<AdminScreenFallbacksResponse>('GET', '/api/admin/screen-fallbacks' + (q.toString() ? '?' + q : ''))
-      if (mine !== fallbackGen.current) return
+  const fallbacksRef = useRef<AdminScreenFallbacksResponse | null>(null)
+  const fallbackFilterRef = useRef<FallbackFilter>(EMPTY_FALLBACK_FILTER)
+  fallbackFilterRef.current = fallbackFilter
+  const fallbackRefreshDetailsRef = useRef(false)
+  const fallbacksCtlRef = useRef<LoadRetryController | null>(null)
+  const applyFallbacksResponse = (res: AdminScreenFallbacksResponse, refreshDetails: boolean) => {
+      fallbacksRef.current = res
       setFallbacks(res)
       setFallbackFilterMeta({ agents: res.agents ?? [], by_rule: res.by_rule ?? {} })
       setFallbacksFailed(false)
@@ -2213,18 +2332,23 @@ export function AdminAuditPage() {
           void loadFallbackDetail(h, true)
         }
       }
-    } catch {
-      if (mine !== fallbackGen.current) return
-      setFallbacksFailed(true)
-    } finally {
-      if (mine === fallbackGen.current) setFallbacksLoading(false)
-    }
+  }
+  const applyFallbacksResponseRef = useRef(applyFallbacksResponse)
+  applyFallbacksResponseRef.current = applyFallbacksResponse
+  const loadFallbacks = (f = fallbackFilterRef.current, refreshDetails = false) => {
+    fallbackFilterRef.current = f
+    fallbackRefreshDetailsRef.current = refreshDetails
+    setFallbacksFailed(false)
+    fallbacksCtlRef.current?.reset()
+    fallbacksCtlRef.current?.trigger({ force: true })
   }
   const narrowFallbacks = (next: FallbackFilter) => {
+    fallbackFilterRef.current = next
+    fallbacksRef.current = null
     setFallbackFilter(next)
     setFallbacks(null)
     setFallbacksFailed(false)
-    void loadFallbacks(next)
+    loadFallbacks(next)
   }
   const selectFallback = (hash: string | null) => {
     setSelFallbackSync(hash)
@@ -2252,12 +2376,14 @@ export function AdminAuditPage() {
     setFallbackDetailFailed({})
     setFallbackDetailLoading({})
     setFallbackFilterMeta({ agents: [], by_rule: {} })
+    fallbacksRef.current = null
     setFallbacks(null)
     setFallbacksFailed(false)
     setConfirmClearFallbacks(false)
+    fallbackFilterRef.current = EMPTY_FALLBACK_FILTER
     setFallbackFilter(EMPTY_FALLBACK_FILTER)
     toast(t('admin.fallbacks.cleared'))
-    await loadFallbacks(EMPTY_FALLBACK_FILTER, true)
+    loadFallbacks(EMPTY_FALLBACK_FILTER, true)
   }
   const exportFallbackJson = async (r: ScreenFallbackSummary) => {
     if (exportingFallbackHash !== null) return
@@ -2288,8 +2414,44 @@ export function AdminAuditPage() {
     }
   }
   useEffect(() => {
-    if (auditTab === 'fallbacks') void loadFallbacks()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (auditTab !== 'fallbacks') return
+    let mine = 0
+    let reqRefreshDetails = false
+    const ctl = createLoadRetryController<AdminScreenFallbacksResponse>({
+      load: (signal) => {
+        mine = ++fallbackGen.current
+        reqRefreshDetails = fallbackRefreshDetailsRef.current
+        fallbackRefreshDetailsRef.current = false
+        setFallbacksLoading(true)
+        const q = fallbackQueryParams(fallbackFilterRef.current)
+        return api<AdminScreenFallbacksResponse>('GET', '/api/admin/screen-fallbacks' + (q.toString() ? '?' + q : ''), undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+        })
+      },
+      hasData: () => fallbacksRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (mine !== fallbackGen.current) return
+        if (!res || typeof res !== 'object' || !Array.isArray(res.records)) throw new Error('invalid fallbacks payload')
+        applyFallbacksResponseRef.current(res, reqRefreshDetails)
+      },
+      onError: () => {
+        if (mine === fallbackGen.current) setFallbacksFailed(true)
+      },
+      onSettled: () => {
+        if (mine === fallbackGen.current) setFallbacksLoading(false)
+      },
+    })
+    fallbacksCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (fallbacksCtlRef.current === ctl) fallbacksCtlRef.current = null
+    }
   }, [auditTab])
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
   const [failed, setFailed] = useState(false)
@@ -2304,13 +2466,39 @@ export function AdminAuditPage() {
     return { ...EMPTY_AUDIT_FILTER, user: Number.isInteger(rawUser) && rawUser > 0 ? rawUser : 0 }
   })
   const [users, setUsers] = useState<AdminUser[]>([])
+  const auditUsersLoadedRef = useRef(false)
   useEffect(() => {
-    api<AdminUser[]>('GET', '/api/admin/users').then(setUsers, () => {})
+    const ctl = createLoadRetryController<AdminUser[]>({
+      load: (signal) => api<AdminUser[]>('GET', '/api/admin/users', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => auditUsersLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid users payload')
+        auditUsersLoadedRef.current = true
+        setUsers(list)
+      },
+      onError: () => {},
+    })
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => unbind()
   }, [])
   const busy = useRef(false)
   const gen = useRef(0)
-  const load = async (before?: number, f = filter) => {
-    if (before && busy.current) return
+  const entriesRef = useRef<AuditEntry[] | null>(null)
+  const filterRef = useRef<AuditFilter>(filter)
+  filterRef.current = filter
+  const auditCtlRef = useRef<LoadRetryController | null>(null)
+  const load = async (before?: number, f = filterRef.current) => {
+    if (!before) {
+      filterRef.current = f
+      setFailed(false)
+      auditCtlRef.current?.reset()
+      auditCtlRef.current?.trigger({ force: true })
+      return
+    }
+    if (busy.current) return
     busy.current = true
     setLoading(true)
     const mine = ++gen.current
@@ -2319,16 +2507,15 @@ export function AdminAuditPage() {
       const rows = await api<AuditEntry[]>('GET', '/api/admin/audit' + (q.toString() ? '?' + q : ''))
       if (mine !== gen.current) return
       setEntries((prev) => {
-        if (!before || !prev) return rows
-        const seen = new Set(prev.map((e) => e.id))
-        return [...prev, ...rows.filter((e) => !seen.has(e.id))]
+        const next = !prev ? rows : [...prev, ...rows.filter((e) => !new Set(prev.map((x) => x.id)).has(e.id))]
+        entriesRef.current = next
+        return next
       })
       setMore(rows.length === 100)
       setFailed(false)
     } catch (e) {
       if (mine !== gen.current) return
-      if (before) toast(errorText(e), true)
-      else setFailed(true)
+      toast(errorText(e), true)
     } finally {
       if (mine === gen.current) {
         busy.current = false
@@ -2337,6 +2524,8 @@ export function AdminAuditPage() {
     }
   }
   const narrow = (f: AuditFilter) => {
+    filterRef.current = f
+    entriesRef.current = null
     setFilter(f)
     setEntries(null)
     setFailed(false)
@@ -2386,8 +2575,47 @@ export function AdminAuditPage() {
     }
   }
   useEffect(() => {
-    load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let mine = 0
+    const ctl = createLoadRetryController<AuditEntry[]>({
+      load: (signal) => {
+        mine = ++gen.current
+        busy.current = true
+        setLoading(true)
+        const q = auditQueryParams(filterRef.current)
+        return api<AuditEntry[]>('GET', '/api/admin/audit' + (q.toString() ? '?' + q : ''), undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+        })
+      },
+      hasData: () => entriesRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (rows) => {
+        if (mine !== gen.current) return
+        if (!Array.isArray(rows)) throw new Error('invalid audit payload')
+        entriesRef.current = rows
+        setEntries(rows)
+        setMore(rows.length === 100)
+        setFailed(false)
+      },
+      onError: () => {
+        if (mine === gen.current) setFailed(true)
+      },
+      onSettled: () => {
+        if (mine === gen.current) {
+          busy.current = false
+          setLoading(false)
+        }
+      },
+    })
+    auditCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (auditCtlRef.current === ctl) auditCtlRef.current = null
+    }
   }, [])
   const hosts = useMemo(() => sessionHosts(entries ?? []), [entries])
   const desk = useDeskPages()

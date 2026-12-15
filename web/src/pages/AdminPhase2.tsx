@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
 import {
   api,
+  authGen,
   errorText,
+  onAuthChange,
   type AdminSecurityPolicy,
   type AdminSession,
   type AdminUser,
   type AdminUserDetail,
   type SavedPasswordImpact,
 } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, formatList, t } from '../i18n'
 import { useSession } from '../app'
 import { navigate } from '../router'
@@ -55,23 +58,48 @@ export function DeleteUserDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
+  const detailRef = useRef<AdminUserDetail | null>(initialDetail ?? null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
+
   const fetchDetail = useCallback(() => {
     setLoading(true)
     setLoadFailed(false)
-    api<AdminUserDetail>('GET', '/api/admin/users/' + user.id)
-      .then((d) => {
-        setDetail(d)
-        setLoading(false)
-      })
-      .catch(() => {
-        setLoadFailed(true)
-        setLoading(false)
-      })
-  }, [user.id])
+    ctlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
-    if (!initialDetail) fetchDetail()
-  }, [initialDetail, fetchDetail])
+    if (initialDetail) {
+      detailRef.current = initialDetail
+      return
+    }
+    detailRef.current = null
+    setLoading(true)
+    setLoadFailed(false)
+    const ctl = createLoadRetryController<AdminUserDetail>({
+      load: (signal) => api<AdminUserDetail>('GET', '/api/admin/users/' + user.id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => detailRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (d) => {
+        if (!d || typeof d !== 'object' || typeof d.id !== 'number') throw new Error('invalid user detail payload')
+        detailRef.current = d
+        setDetail(d)
+        setLoadFailed(false)
+        setLoading(false)
+      },
+      onError: () => {
+        setLoadFailed(true)
+        setLoading(false)
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [initialDetail, user.id])
 
   const name = user.display_name || user.username
   const matched = typed.trim() === user.username
@@ -117,7 +145,7 @@ export function DeleteUserDialog({
         <p className="lead">{t('admin.deleteLead')}</p>
         {loading ? (
           <p className="hint">{t('common.loading')}</p>
-        ) : loadFailed ? (
+        ) : loadFailed && detail === null ? (
           <LoadError onRetry={fetchDetail} />
         ) : (
           <ul className="admin-impact-list">
@@ -269,25 +297,42 @@ export function SecurityPolicyRows({
     }
   }, [onDialog])
 
+  const policyRef = useRef<AdminSecurityPolicy | null>(null)
+  const onPolicyChangeRef = useRef(onPolicyChange)
+  onPolicyChangeRef.current = onPolicyChange
+  const ctlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
     setFailed(false)
-    return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
-      .then((p) => {
-        if (!mountedRef.current) return null
-        setPolicy(p)
-        onPolicyChange?.(p)
-        return p
-      })
-      .catch(() => {
-        if (!mountedRef.current) return null
-        setFailed(true)
-        return null
-      })
-  }, [onPolicyChange])
+    ctlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    const ctl = createLoadRetryController<AdminSecurityPolicy>({
+      load: (signal) => api<AdminSecurityPolicy>('GET', '/api/admin/security-policy', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => policyRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (p) => {
+        if (!mountedRef.current) return
+        if (!p || typeof p !== 'object') throw new Error('invalid security policy payload')
+        policyRef.current = p
+        setPolicy(p)
+        setFailed(false)
+        onPolicyChangeRef.current?.(p)
+      },
+      onError: () => {
+        if (mountedRef.current) setFailed(true)
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   const setRequireTotp = async (next: boolean) => {
     if (!policy || busy || policy.require_totp === next) return
@@ -329,10 +374,16 @@ export function SecurityPolicyRows({
       return
     }
     setBusy(true)
-    const fresh = await load()
+    const fresh = await api<AdminSecurityPolicy>('GET', '/api/admin/security-policy').catch(() => null)
     if (!mountedRef.current) return
     setBusy(false)
-    if (!fresh) return
+    if (!fresh) {
+      toast(t('common.loadFailed'), true)
+      return
+    }
+    policyRef.current = fresh
+    setPolicy(fresh)
+    onPolicyChange?.(fresh)
     const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
     onDialog(
       <ForbidPasswordConfirmDialog
@@ -352,7 +403,7 @@ export function SecurityPolicyRows({
     )
   }
 
-  if (failed) {
+  if (failed && policy === null) {
     return (
       <div className="admin-sys-item admin-sys-sec-state">
         <LoadError onRetry={() => void load()} />
@@ -436,22 +487,36 @@ export function SecurityPolicyPanel({
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
 
+  const policyRef = useRef<AdminSecurityPolicy | null>(null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
     setFailed(false)
-    return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
-      .then((p) => {
-        setPolicy(p)
-        return p
-      })
-      .catch(() => {
-        setFailed(true)
-        return null
-      })
+    ctlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    const ctl = createLoadRetryController<AdminSecurityPolicy>({
+      load: (signal) => api<AdminSecurityPolicy>('GET', '/api/admin/security-policy', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => policyRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (p) => {
+        if (!p || typeof p !== 'object') throw new Error('invalid security policy payload')
+        policyRef.current = p
+        setPolicy(p)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   const setRequireTotp = async (next: boolean) => {
     if (!policy || busy || policy.require_totp === next) return
@@ -492,9 +557,14 @@ export function SecurityPolicyPanel({
     }
     // Fetch fresh impact numbers right before opening the confirmation dialog.
     setBusy(true)
-    const fresh = await load()
+    const fresh = await api<AdminSecurityPolicy>('GET', '/api/admin/security-policy').catch(() => null)
     setBusy(false)
-    if (!fresh) return
+    if (!fresh) {
+      toast(t('common.loadFailed'), true)
+      return
+    }
+    policyRef.current = fresh
+    setPolicy(fresh)
     const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
     onDialog(
       <ForbidPasswordConfirmDialog
@@ -518,7 +588,7 @@ export function SecurityPolicyPanel({
         <Lock size={16} aria-hidden="true" />
         <h2 id="admin-security-title">{t('admin.security.title')}</h2>
       </div>
-      {failed ? (
+      {failed && !policy ? (
         <div className={desk ? 'admin-desk-body' : undefined}>
           <LoadError onRetry={() => void load()} />
         </div>
@@ -670,19 +740,40 @@ export function UserDetailAside({
 }) {
   const { boot } = useSession()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
+  const detailRef = useRef<AdminUserDetail | null>(null)
   const [failed, setFailed] = useState(false)
+  const ctlRef = useRef<LoadRetryController | null>(null)
 
   const load = useCallback(() => {
     setFailed(false)
-    api<AdminUserDetail>('GET', '/api/admin/users/' + user.id)
-      .then(setDetail)
-      .catch(() => setFailed(true))
-  }, [user.id])
+    ctlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
+    detailRef.current = null
     setDetail(null)
-    load()
-  }, [load, refreshKey])
+    setFailed(false)
+    const ctl = createLoadRetryController<AdminUserDetail>({
+      load: (signal) => api<AdminUserDetail>('GET', '/api/admin/users/' + user.id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => detailRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (d) => {
+        if (!d || typeof d !== 'object' || typeof d.id !== 'number') throw new Error('invalid user detail payload')
+        detailRef.current = d
+        setDetail(d)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [user.id, refreshKey])
 
   const hostsMap = sessionHosts(detail?.recent_audit ?? [])
   const displayName = detail?.display_name || user.display_name || user.username
@@ -716,7 +807,7 @@ export function UserDetailAside({
         </div>
       </div>
 
-      {failed ? (
+      {failed && detail === null ? (
         <div className="admin-aside-pad">
           <LoadError onRetry={load} />
         </div>
@@ -869,27 +960,51 @@ export function AdminUserDetailPage({ id }: { id: number }) {
   const { me, boot } = useSession()
   const toast = useToast()
   const [detail, setDetail] = useState<AdminUserDetail | null>(null)
+  const detailRef = useRef<AdminUserDetail | null>(null)
   const [notFound, setNotFound] = useState(false)
   const [failed, setFailed] = useState(false)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
 
   const load = useCallback(() => {
     setFailed(false)
     setNotFound(false)
-    api<AdminUserDetail>('GET', '/api/admin/users/' + id)
-      .then(setDetail)
-      .catch((err) => {
+    ctlRef.current?.retryNow()
+  }, [])
+
+  useEffect(() => {
+    detailRef.current = null
+    setDetail(null)
+    setFailed(false)
+    setNotFound(false)
+    const ctl = createLoadRetryController<AdminUserDetail>({
+      load: (signal) => api<AdminUserDetail>('GET', '/api/admin/users/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => detailRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (d) => {
+        if (!d || typeof d !== 'object' || typeof d.id !== 'number') throw new Error('invalid user detail payload')
+        detailRef.current = d
+        setDetail(d)
+        setFailed(false)
+        setNotFound(false)
+      },
+      onError: ({ error: err }) => {
         if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 404) {
           setNotFound(true)
         } else {
           setFailed(true)
         }
-      })
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
   }, [id])
-
-  useEffect(() => {
-    load()
-  }, [load])
 
   const confirmEndSession = (s: AdminSession) => {
     const copy = adminEndSessionCopy(s)
@@ -939,7 +1054,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
 
       {notFound ? (
         <p className="hint">{t('admin.detail.notFound')}</p>
-      ) : failed ? (
+      ) : failed && detail === null ? (
         <LoadError onRetry={load} />
       ) : !detail ? (
         <p className="loading">{t('common.loading')}</p>

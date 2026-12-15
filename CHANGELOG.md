@@ -93,6 +93,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- The remaining pages and settings sections—including the terminal tabs view, host diagnostics, all admin lists and system settings, personal settings sections, access tokens, two-step verification, and subscriptions—now automatically recover after transient initial load failures without clicking Retry, stop retrying on 401/403/404 errors, and keep existing content visible if a later refresh fails.
 - The agent list no longer reloads every second while an agent is working just because the spinning indicator at the start of its title changes frame; real title, status, or prefix changes still update the list immediately.
 - **Rewind here** (Claude Code) and forking from a turn (Codex) now work on every kind of message: ones with pictures anywhere in them or nothing but pictures, pasted content, tags, several paragraphs, very long text, and messages in a long conversation whose beginning is no longer loaded.
   - Before choosing, Corral checks that the agent's own list is on the message you picked, by its text and its place in the list. If it cannot be sure, it stops and says why instead of rewinding to another message. The same words sent several times ("continue") are told apart by their place.

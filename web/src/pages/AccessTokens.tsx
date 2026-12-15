@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { KeyRound, Plus } from 'lucide-react'
 import {
   api,
+  authGen,
   errorText,
+  onAuthChange,
   type CreatedPersonalAccessToken,
   type PersonalAccessToken,
   type TokenScope,
 } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useSession } from '../app'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, useToast } from '../components/ui'
 import { formatDateTime, t } from '../i18n'
@@ -143,23 +146,40 @@ export function AccessTokensSubpage() {
   const enabled = boot?.personal_access_tokens !== false
 
   const [tokens, setTokens] = useState<PersonalAccessToken[] | null>(null)
+  const tokensRef = useRef<PersonalAccessToken[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [justCreated, setJustCreated] = useState<CreatedPersonalAccessToken | null>(null)
   const [revoking, setRevoking] = useState<PersonalAccessToken | null>(null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
 
   const load = useCallback(() => {
-    api<PersonalAccessToken[]>('GET', '/api/me/tokens')
-      .then((list) => {
-        setTokens(list)
-        setFailed(false)
-      })
-      .catch(() => setFailed(true))
+    setFailed(false)
+    ctlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    load()
-  }, [load])
+    const ctl = createLoadRetryController<PersonalAccessToken[]>({
+      load: (signal) => api<PersonalAccessToken[]>('GET', '/api/me/tokens', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => tokensRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid tokens payload')
+        tokensRef.current = list
+        setTokens(list)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   const gate = canCreateToken(tokens, enabled)
   const activeCount = tokens ? countActiveTokens(tokens) : 0
@@ -183,7 +203,8 @@ export function AccessTokensSubpage() {
       {!enabled && <p className="tokens-notice">{t('tokens.disabledNotice')}</p>}
       {enabled && gate.reasonKey && <p className="tokens-notice">{t(gate.reasonKey)}</p>}
 
-      {failed ? (
+      {failed && tokens !== null && <LoadError onRetry={load} />}
+      {failed && tokens === null ? (
         <LoadError onRetry={load} />
       ) : tokens === null ? (
         <p className="loading">{t('common.loading')}</p>

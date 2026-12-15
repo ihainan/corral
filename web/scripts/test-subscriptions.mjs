@@ -817,7 +817,36 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       }
     }
     export const api = (...args) => globalThis.__SUBS_TEST_API__(...args)
+    export const authGen = () => 0
     export const errorText = (e) => e?.message || String(e)
+    export const onAuthChange = () => () => {}
+  `)
+  const loadRetryStubUrl = toModUrl(`
+    export const bindLoadRetryBrowserEvents = (ctl) => () => ctl.cancel()
+    export const createLoadRetryController = (opts) => {
+      let ac = null
+      const run = () => {
+        ac?.abort()
+        ac = new AbortController()
+        Promise.resolve(opts.load(ac.signal)).then(
+          (d) => opts.onSuccess(d),
+          (e) => opts.onError({ error: e, initial: !opts.hasData(), retrying: false }),
+        )
+      }
+      return {
+        trigger: run,
+        retryNow: run,
+        onVisibilityChange: () => {},
+        onOnline: () => {},
+        markLoaded: () => {},
+        reset: () => { ac?.abort(); ac = null },
+        cancel: () => { ac?.abort(); ac = null },
+        nextPollDelay: (ms) => ms,
+        isAutoRetrying: () => false,
+        isFatalStopped: () => false,
+        isInFlight: () => false,
+      }
+    }
   `)
   const connectStubUrl = toModUrl(`export const useConnect = () => ({ connect: () => {}, busyHost: null, dialogs: null })`)
   const routerStubUrl = toModUrl(`export const navigate = () => {}`)
@@ -866,6 +895,13 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     useMemo(fn) {
       return fn()
     },
+    useRef(init) {
+      const i = sIdx++
+      if (i >= hookStates.length) {
+        hookStates.push({ current: init })
+      }
+      return hookStates[i]
+    },
     useEffect(fn, deps) {
       hookEffects.push({ fn, deps })
     },
@@ -877,10 +913,11 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   const pageUrl = loadTsMod(
     '../src/pages/Subscriptions.tsx',
     {
-      "import { useCallback, useEffect, useId, useMemo, useState } from 'react'":
-        'const { useCallback, useEffect, useId, useMemo, useState } = globalThis.__SUBS_HOOKS__',
+      "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+        'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
       "'lucide-react'": `'${iconsStubUrl}'`,
       "'../api'": `'${apiStubUrl}'`,
+      "'../loadRetry'": `'${loadRetryStubUrl}'`,
       "'../connect'": `'${connectStubUrl}'`,
       "'../i18n'": `'${i18nUrl}'`,
       "'../router'": `'${routerStubUrl}'`,

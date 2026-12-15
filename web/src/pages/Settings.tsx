@@ -69,7 +69,8 @@ import {
   XCircle,
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
-import { api, ApiError, authGen, errorText, type Me, type PersonalAccessToken } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
@@ -138,7 +139,7 @@ import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
-import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { applyTranslateConfig, fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionModelsPayload,
@@ -276,37 +277,58 @@ type PushView = PushState | 'loading' | 'load-failed' | 'unregistered'
 
 function usePushInfo() {
   const [info, setInfo] = useState<PushInfo | null>(null)
+  const infoRef = useRef<PushInfo | null>(null)
   const [view, setView] = useState<PushView>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const ctlRef = useRef<LoadRetryController | null>(null)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(() => {
     setError('')
-    let i: PushInfo
-    try {
-      i = await api<PushInfo>('GET', '/api/push')
-    } catch {
-      setView('load-failed')
-      return
-    }
-    setInfo(i)
-    if (!i.enabled) {
-      setView('off')
-      return
-    }
-    const st = await pushState().catch((): PushState => 'unsupported')
-    // A subscription that exists in the browser but not on the server for
-    // this account would never deliver, so confirm it before saying "on".
-    if (st === 'on' && !(await syncPush())) {
-      setView('unregistered')
-      return
-    }
-    setView(st)
+    ctlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    let alive = true
+    const ctl = createLoadRetryController<PushInfo>({
+      load: (signal) => api<PushInfo>('GET', '/api/push', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => infoRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (i) => {
+        if (!i || typeof i !== 'object' || typeof i.enabled !== 'boolean') throw new Error('invalid push payload')
+        infoRef.current = i
+        setInfo(i)
+        if (!i.enabled) {
+          setView('off')
+          return
+        }
+        void pushState()
+          .catch((): PushState => 'unsupported')
+          .then(async (st) => {
+            if (!alive) return
+            // A subscription that exists in the browser but not on the server for
+            // this account would never deliver, so confirm it before saying "on".
+            if (st === 'on' && !(await syncPush())) {
+              if (alive) setView('unregistered')
+              return
+            }
+            if (alive) setView(st)
+          })
+      },
+      onError: ({ initial }) => {
+        if (initial) setView('load-failed')
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      alive = false
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   const run = useCallback(async (fn: () => Promise<unknown>, failText: string) => {
     if (busy) return
@@ -386,7 +408,7 @@ type ImmediateTranslatePatch = {
 
 function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const toast = useToast()
-  const { config, refresh } = useTranslateConfig()
+  const { config, refresh } = useTranslateConfig({ autoFetch: false })
   const [enabled, setEnabled] = useState<boolean>(() => Boolean(config?.enabled))
   const [mode, setMode] = useState<TranslateMode>(() => (config?.mode === 'summarize' ? 'summarize' : 'translate'))
   const [targetLang, setTargetLang] = useState<string>(() => config?.target_lang || 'zh-CN')
@@ -469,9 +491,25 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
 
   useEffect(() => onDirty(connDirty), [connDirty, onDirty])
   useEffect(() => () => onDirty(false), [onDirty])
+  const translateLoadedRef = useRef(config !== null)
+  translateLoadedRef.current = config !== null
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    const ctl = createLoadRetryController<TranslateConfig>({
+      load: (signal) => api<TranslateConfig>('GET', '/api/me/translate', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => translateLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (c) => {
+        if (!c || typeof c !== 'object') throw new Error('invalid translate payload')
+        translateLoadedRef.current = true
+        applyTranslateConfig(c)
+      },
+      onError: () => {},
+    })
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => unbind()
+  }, [])
   useEffect(() => () => queueRef.current?.reset(), [])
 
   useEffect(() => {
@@ -736,16 +774,38 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setDraftSource(merged.draftSource)
   }, [])
 
+  const configRef = useRef<UserSpeechConfig | null>(null)
+  configRef.current = config
+  const applyConfigRef = useRef(applyConfig)
+  applyConfigRef.current = applyConfig
+  const speechCtlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
     setFailed(false)
-    api<UserSpeechConfig>('GET', '/api/speech/user-connection')
-      .then((res) => applyConfig(res))
-      .catch(() => setFailed(true))
-  }, [applyConfig])
+    speechCtlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
-    load()
-  }, [load])
+    const ctl = createLoadRetryController<UserSpeechConfig>({
+      load: (signal) => api<UserSpeechConfig>('GET', '/api/speech/user-connection', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => configRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object') throw new Error('invalid speech payload')
+        configRef.current = res
+        applyConfigRef.current(res)
+      },
+      onError: () => setFailed(true),
+    })
+    speechCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (speechCtlRef.current === ctl) speechCtlRef.current = null
+    }
+  }, [])
 
   const ui = resolveSpeechUiState(config, draftSource)
   const personalConfigured = hasPersonalSpeechConnection(config)
@@ -1145,24 +1205,44 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
   const [deleteAsk, setDeleteAsk] = useState(false)
   const [err, setErr] = useState('')
 
-  const loadConfig = useCallback(async () => {
-    setLoading(true)
+  const savedRef = useRef<WebhookConfigResponse | null>(null)
+  savedRef.current = saved
+  const webhookCtlRef = useRef<LoadRetryController | null>(null)
+
+  const loadConfig = useCallback(() => {
+    if (savedRef.current === null) setLoading(true)
     setLoadFailed(false)
-    try {
-      const cfg = await api<WebhookConfigResponse>('GET', '/api/push/webhook')
-      setSaved(cfg)
-      setForm(createInitialWebhookForm(cfg))
-      setDrafts({})
-    } catch {
-      setLoadFailed(true)
-    } finally {
-      setLoading(false)
-    }
+    webhookCtlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    void loadConfig()
-  }, [loadConfig])
+    const ctl = createLoadRetryController<WebhookConfigResponse>({
+      load: (signal) => api<WebhookConfigResponse>('GET', '/api/push/webhook', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => savedRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (cfg) => {
+        if (!cfg || typeof cfg !== 'object') throw new Error('invalid webhook payload')
+        savedRef.current = cfg
+        setSaved(cfg)
+        setForm(createInitialWebhookForm(cfg))
+        setDrafts({})
+        setLoadFailed(false)
+        setLoading(false)
+      },
+      onError: () => {
+        setLoadFailed(true)
+        setLoading(false)
+      },
+    })
+    webhookCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (webhookCtlRef.current === ctl) webhookCtlRef.current = null
+    }
+  }, [])
 
   const info = push.info
   const origins = saved?.webhook_origins ?? info?.webhook_origins ?? []
@@ -1709,25 +1789,42 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const [testBusy, setTestBusy] = useState(false)
   const timersRef = useRef<number[]>([])
 
-  const loadDeliveries = useCallback(async () => {
+  const deliveriesLoadedRef = useRef(false)
+  const deliveriesCtlRef = useRef<LoadRetryController | null>(null)
+
+  const loadDeliveries = useCallback(() => {
     setLoadFailed(false)
-    try {
-      const res = await api<{ items: PushDeliveryItem[] }>('GET', '/api/push/deliveries')
-      setItems(Array.isArray(res.items) ? res.items : [])
-    } catch {
-      setLoadFailed(true)
-    } finally {
-      setLoading(false)
-    }
+    deliveriesCtlRef.current?.retryNow()
   }, [])
 
   useEffect(() => {
-    void loadDeliveries()
+    const ctl = createLoadRetryController<{ items: PushDeliveryItem[] }>({
+      load: (signal) => api<{ items: PushDeliveryItem[] }>('GET', '/api/push/deliveries', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => deliveriesLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object') throw new Error('invalid deliveries payload')
+        deliveriesLoadedRef.current = true
+        setItems(Array.isArray(res.items) ? res.items : [])
+        setLoadFailed(false)
+        setLoading(false)
+      },
+      onError: () => {
+        setLoadFailed(true)
+        setLoading(false)
+      },
+    })
+    deliveriesCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
     return () => {
+      unbind()
+      if (deliveriesCtlRef.current === ctl) deliveriesCtlRef.current = null
       for (const id of timersRef.current) window.clearTimeout(id)
       timersRef.current = []
     }
-  }, [loadDeliveries])
+  }, [])
 
   const sendTest = async () => {
     if (testBusy) return
@@ -1769,9 +1866,17 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
           </div>
         </div>
 
+        {loadFailed && deliveriesLoadedRef.current && (
+          <div className="setting">
+            <p className="inline-error" role="alert">
+              <span>{t('common.loadFailed')}</span>
+              <button type="button" className="link-btn" onClick={() => void loadDeliveries()}>{t('common.retry')}</button>
+            </p>
+          </div>
+        )}
         {loading ? (
           <div className="setting"><p className="loading">{t('common.loading')}</p></div>
-        ) : loadFailed ? (
+        ) : loadFailed && !deliveriesLoadedRef.current ? (
           <div className="setting">
             <p className="inline-error" role="alert">
               <span>{t('common.loadFailed')}</span>
@@ -4077,15 +4182,36 @@ function SSOSetting() {
   const [asking, setAsking] = useState(false)
   const [err, setErr] = useState(() => new URLSearchParams(location.search).get('sso_error') ?? '')
   const [failed, setFailed] = useState(false)
+  const meRef = useRef<Me | null>(null)
+  const ssoCtlRef = useRef<LoadRetryController | null>(null)
   const load = () => {
     setFailed(false)
-    return api<Me>('GET', '/api/me').then(setMe, () => setFailed(true))
+    ssoCtlRef.current?.retryNow()
   }
   useEffect(() => {
-    void load()
+    const ctl = createLoadRetryController<Me>({
+      load: (signal) => api<Me>('GET', '/api/me', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => meRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (u) => {
+        if (!u || typeof u !== 'object' || typeof u.id !== 'number') throw new Error('invalid me payload')
+        meRef.current = u
+        setMe(u)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ssoCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
     const q = new URLSearchParams(location.search)
     if (q.get('sso') === 'linked') toast(t('sso.linked'))
     if (q.has('sso') || q.has('sso_error')) history.replaceState(history.state, '', location.pathname)
+    return () => {
+      unbind()
+      if (ssoCtlRef.current === ctl) ssoCtlRef.current = null
+    }
   }, [toast])
   const id = me?.sso?.[0]
   const link = async () => {
@@ -4108,7 +4234,7 @@ function SSOSetting() {
   const pwOK = !!me?.has_password && (boot?.local_login === 'all' || !boot?.local_login || (boot.local_login === 'admins' && me?.role === 'admin'))
   const who = id ? id.username_hint || id.email || id.subject : ''
   const host = id ? (() => { try { return new URL(id.issuer).host } catch { return id.issuer } })() : ''
-  if (failed) {
+  if (failed && me === null) {
     return (
       <Setting label={t('sso.row')} icon={<Link2 {...ROW_ICON} />} itemId="sso">
         <LoadError text={t('sso.loadFailed')} onRetry={() => void load()} />

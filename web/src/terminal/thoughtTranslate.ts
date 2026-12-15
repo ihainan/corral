@@ -295,6 +295,18 @@ onClearUserStorage(() => {
   notify()
 })
 
+export function applyTranslateConfig(c: TranslateConfig): void {
+  const seq = ++configReqSeq
+  latestAppliedSeq = seq
+  if (config && connTagOf(config) !== connTagOf(c)) {
+    invalidateConnectionCache()
+  }
+  config = c
+  configLoaded = true
+  configStale = false
+  notify()
+}
+
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {
   if (!force && configLoaded && !configStale) return Promise.resolve(config)
   if (configPromise) return configPromise
@@ -624,11 +636,12 @@ async function sendBatch(
   notify()
 }
 
-export function useTranslateConfig(): { config: TranslateConfig | null; loaded: boolean; refresh: () => Promise<TranslateConfig | null> } {
+export function useTranslateConfig(opts?: { autoFetch?: boolean }): { config: TranslateConfig | null; loaded: boolean; refresh: () => Promise<TranslateConfig | null> } {
   useSyncExternalStore(subscribe, () => storeVer)
+  const autoFetch = opts?.autoFetch !== false
   useEffect(() => {
-    void ensureTranslateConfig()
-  }, [])
+    if (autoFetch) void ensureTranslateConfig()
+  }, [autoFetch])
   return { config, loaded: configLoaded, refresh: refreshTranslateConfig }
 }
 

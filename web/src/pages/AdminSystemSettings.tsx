@@ -17,13 +17,16 @@ import {
 import {
   api,
   ApiError,
+  authGen,
   errorText,
+  onAuthChange,
   type AdminAuxLLMTestResult,
   type AdminSecurityPolicy,
   type AdminSettingItem,
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
 } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, getLang, t } from '../i18n'
 import { ssoErrorText } from './Auth'
 import { PhoneBack, useSession } from '../app'
@@ -1026,19 +1029,59 @@ export function AdminSystemSettingsContent({
     setFailed(false)
   }, [])
 
+  const dataRef = useRef<AdminSystemSettingsResponse | null>(null)
+  dataRef.current = data
+  const policyLoadedRef = useRef(false)
+  const applyResponseRef = useRef(applyResponse)
+  applyResponseRef.current = applyResponse
+  const settingsCtlRef = useRef<LoadRetryController | null>(null)
+  const policyCtlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
     setFailed(false)
-    api<AdminSystemSettingsResponse>('GET', '/api/admin/settings')
-      .then((res) => applyResponse(res))
-      .catch(() => setFailed(true))
-    api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
-      .then((p) => setSecurityPolicy(p))
-      .catch(() => {})
-  }, [applyResponse])
+    settingsCtlRef.current?.retryNow()
+    policyCtlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
-    load()
-  }, [load])
+    const settingsCtl = createLoadRetryController<AdminSystemSettingsResponse>({
+      load: (signal) => api<AdminSystemSettingsResponse>('GET', '/api/admin/settings', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => dataRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object' || !Array.isArray(res.settings)) throw new Error('invalid admin settings payload')
+        dataRef.current = res
+        applyResponseRef.current(res)
+      },
+      onError: () => setFailed(true),
+    })
+    const policyCtl = createLoadRetryController<AdminSecurityPolicy>({
+      load: (signal) => api<AdminSecurityPolicy>('GET', '/api/admin/security-policy', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => policyLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (p) => {
+        if (!p || typeof p !== 'object') throw new Error('invalid security policy payload')
+        policyLoadedRef.current = true
+        setSecurityPolicy(p)
+      },
+      onError: () => {},
+    })
+    settingsCtlRef.current = settingsCtl
+    policyCtlRef.current = policyCtl
+    const cleanups = [
+      bindLoadRetryBrowserEvents(settingsCtl, onAuthChange),
+      bindLoadRetryBrowserEvents(policyCtl, onAuthChange),
+    ]
+    settingsCtl.trigger()
+    policyCtl.trigger()
+    return () => {
+      for (const fn of cleanups) fn()
+      if (settingsCtlRef.current === settingsCtl) settingsCtlRef.current = null
+      if (policyCtlRef.current === policyCtl) policyCtlRef.current = null
+    }
+  }, [])
 
   // Reset per-subpage draft state when switching between subpages or returning home.
   useEffect(() => {
