@@ -103,7 +103,7 @@ async function runUnitChecks() {
 
   // resolveAlertAgentTitle falls back to stable identity when s is stale.
   const apiStub = toDataUrl(`export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {}\n`)
-  const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isInFlight: () => false })\n`)
+  const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); export const isRetryableBootError = () => false\n`)
   const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs' }); export const usePrefs = getPrefs\n`)
   const pushStub = toDataUrl(
     `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`,

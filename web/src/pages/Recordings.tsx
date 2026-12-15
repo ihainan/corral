@@ -67,6 +67,8 @@ type Filter = { host: number; owner: number; span: DaySpan }
 const NO_FILTER: Filter = { host: 0, owner: 0, span: 'all' }
 const sameFilter = (a: Filter, b: Filter) => a.host === b.host && a.owner === b.owner && a.span === b.span
 
+const CAST_TIMEOUT_MS = 120_000
+
 // The list as it was left for a recording (pages-1105 2.2): its pages read,
 // what it was narrowed to, and the one opened, to come back to — this page's
 // life only, and only for the account it was read for. What changed since
@@ -125,7 +127,7 @@ export function RecordingsPage() {
       load: (signal) => {
         const q = query(reqState.current.filter)
         q.set('choices', '1')
-        return api<List>('GET', '/api/recordings?' + q, undefined, { timeoutMs: 15000, signal })
+        return api<List>('GET', '/api/recordings?' + q, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
       },
       hasData: () => listRef.current !== null,
       isHidden: () => document.hidden,
@@ -138,6 +140,7 @@ export function RecordingsPage() {
         setRefreshing(false)
       },
       onSuccess: (l) => {
+        if (!l || typeof l !== 'object' || !Array.isArray(l.recordings)) throw new Error('invalid recordings payload')
         const { keep, filter: f } = reqState.current
         setFailed(false)
         setChoices({ hosts: l.hosts ?? [], owners: l.owners ?? [] })
@@ -166,13 +169,17 @@ export function RecordingsPage() {
           })
       },
       onError: () => {
-        if (!reqState.current.keep) setFailed(true)
+        setFailed(true)
       },
     })
     ctlRef.current = ctl
     const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    const offAuth = onAuthChange(() => {
+      kept = null
+    })
     ctl.trigger()
     return () => {
+      offAuth()
       unbind()
       if (ctlRef.current === ctl) ctlRef.current = null
     }
@@ -355,10 +362,9 @@ export function RecordingsPage() {
               {list.enabled && (admin ? t('rec.leadAdmin') : t('rec.leadMember'))}
             </p>
           )}
-          {failed ? (
-            <LoadError onRetry={() => load()} />
-          ) : list === null ? (
-            <p className="loading">{t('common.loading')}</p>
+          {failed && <LoadError text={list ? t('rec.refreshFailed') : undefined} onRetry={() => load()} />}
+          {list === null ? (
+            !failed && <p className="loading">{t('common.loading')}</p>
           ) : list.recordings.length === 0 && filtered ? (
             <p className="page-none">
               {t('rec.noMatch')}{' '}
@@ -387,7 +393,7 @@ export function RecordingsPage() {
             />
           ) : null}
         </div>
-        {!failed && flat.length > 0 && (
+        {flat.length > 0 && (
           <>
             <table className="desk-table desk-recs" aria-label={t('rec.title')}>
               <thead>
@@ -523,10 +529,9 @@ export function RecordingsPage() {
         </p>
       )}
       {tools}
-      {failed ? (
-        <LoadError onRetry={() => load()} />
-      ) : list === null ? (
-        <p className="loading">{t('common.loading')}</p>
+      {failed && <LoadError text={list ? t('rec.refreshFailed') : undefined} onRetry={() => load()} />}
+      {list === null ? (
+        !failed && <p className="loading">{t('common.loading')}</p>
       ) : list.recordings.length === 0 && filtered ? (
         <p className="page-none">
           {t('rec.noMatch')}{' '}
@@ -746,30 +751,48 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     const ctl = createLoadRetryController<[Recording, string]>({
       load: async (signal) => {
         const castReq = (async () => {
-          let r: Response
-          try {
-            r = await fetch('/api/recordings/' + id + '/cast', { credentials: 'same-origin', signal })
-          } catch {
-            if (signal.aborted) throw new ApiError(0, 'aborted', '')
-            throw new ApiError(0, 'network', t('error.network'))
+          const castCtl = new AbortController()
+          let timedOut = false
+          const castTimer = setTimeout(() => {
+            timedOut = true
+            castCtl.abort()
+          }, CAST_TIMEOUT_MS)
+          const onParentAbort = () => {
+            clearTimeout(castTimer)
+            castCtl.abort()
           }
-          if (!r.ok) {
-            throw new ApiError(
-              r.status,
-              r.status === 429 ? 'rate_limited' : r.status === 404 ? 'not_found' : r.status === 403 ? 'forbidden' : r.status === 401 ? 'unauthorized' : 'internal',
-              t('rec.loadFailed'),
-              undefined,
-              r.headers.get('Retry-After'),
-            )
-          }
+          if (signal.aborted) onParentAbort()
+          signal.addEventListener('abort', onParentAbort, { once: true })
           try {
-            return await r.text()
-          } catch {
-            if (signal.aborted) throw new ApiError(0, 'aborted', '')
-            throw new ApiError(0, 'network', t('error.network'))
+            let r: Response
+            try {
+              r = await fetch('/api/recordings/' + id + '/cast', { credentials: 'same-origin', signal: castCtl.signal })
+            } catch {
+              if (signal.aborted) throw new ApiError(0, 'aborted', '')
+              if (timedOut) throw new ApiError(0, 'network', t('error.network'))
+              throw new ApiError(0, 'network', t('error.network'))
+            }
+            if (!r.ok) {
+              throw new ApiError(
+                r.status,
+                r.status === 429 ? 'rate_limited' : r.status === 404 ? 'not_found' : r.status === 403 ? 'forbidden' : r.status === 401 ? 'unauthorized' : 'internal',
+                t('rec.loadFailed'),
+                undefined,
+                r.headers.get('Retry-After'),
+              )
+            }
+            try {
+              return await r.text()
+            } catch {
+              if (signal.aborted) throw new ApiError(0, 'aborted', '')
+              throw new ApiError(0, 'network', t('error.network'))
+            }
+          } finally {
+            clearTimeout(castTimer)
+            signal.removeEventListener('abort', onParentAbort)
           }
         })()
-        return Promise.all([api<Recording>('GET', '/api/recordings/' + id, undefined, { timeoutMs: 15000, signal }), castReq])
+        return Promise.all([api<Recording>('GET', '/api/recordings/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }), castReq])
       },
       hasData: () => castRef.current !== null,
       isHidden: () => document.hidden,
@@ -781,6 +804,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
         setReloading(false)
       },
       onSuccess: ([m, text]) => {
+        if (!m || typeof m !== 'object' || typeof m.id !== 'string') throw new Error('invalid recording metadata')
         const parsed = parseCast(text)
         castRef.current = parsed
         setMeta(m)

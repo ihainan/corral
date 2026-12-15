@@ -8,7 +8,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, SquareTerminal, X } from 'lucide-react'
-import { api, ApiError, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
+import { api, ApiError, authGen, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
@@ -667,9 +667,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         .catch(() => {})
       return
     }
+    const gen = authGen()
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
-        if (!guard.acceptFetch(seq)) return
+        if (!guard.acceptFetch(seq) || gen !== authGen()) return
         noteSessions(list)
         const s = list.find((x) => x.id === id)
         if (s) {
@@ -2963,12 +2964,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const loadSessions = () => {
     setSessionsFailed(false)
     setSessions(null)
+    const gen = authGen()
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((l) => {
+        if (gen !== authGen()) return
         noteSessions(l)
         setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
-      .catch(() => setSessionsFailed(true))
+      .catch(() => {
+        if (gen === authGen()) setSessionsFailed(true)
+      })
   }
   // A phone's way between sessions (no tab bar there): each with what its
   // agents are at, and the ways the tab bar offers — the agents page, a new

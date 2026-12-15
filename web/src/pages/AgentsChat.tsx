@@ -1086,11 +1086,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!active || sessions === null || !needsEmptyHosts) return
     let loaded = false
     const ctl = createLoadRetryController<Host[]>({
-      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => loaded,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid hosts payload')
         loaded = true
         setEmptyHosts(list)
         setEmptyHostsLoaded(true)

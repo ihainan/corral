@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, authGen, isActiveSessionState, onAuthChange, type Host, type OpenChoice, type SessionInfo, type SharedSession } from '../api'
-import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, isRetryableBootError, type LoadRetryController } from '../loadRetry'
 import { joinClause, joinLabel, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { Confirm, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
@@ -116,6 +116,9 @@ export function HostsPage() {
   hostsRef.current = hosts
   const sessLoadedRef = useRef(false)
   const sharedLoadedRef = useRef(false)
+  const sessFatalRef = useRef(false)
+  const sharedFatalRef = useRef(false)
+  const refreshAbortRef = useRef<AbortController | null>(null)
   const hostsCtlRef = useRef<LoadRetryController | null>(null)
   const sessionsCtlRef = useRef<LoadRetryController | null>(null)
   const sharedCtlRef = useRef<LoadRetryController | null>(null)
@@ -124,58 +127,79 @@ export function HostsPage() {
   const runRefreshSessionsOnce = useCallback(() => {
     const gen = authGen()
     const ours = () => alive.current && gen === authGen()
+    refreshAbortRef.current?.abort()
+    const reqCtl = new AbortController()
+    refreshAbortRef.current = reqCtl
     const tasks: Promise<unknown>[] = []
-    // While initial load is still in automatic backoff retry, let its controller drive recovery.
-    if (sharedLoadedRef.current || !sharedCtlRef.current?.isAutoRetrying()) {
-      if (sharedCtlRef.current && !sharedLoadedRef.current) {
-        sharedCtlRef.current.trigger()
-      } else {
+    // While initial load is still in automatic backoff retry or stopped on a
+    // non-retryable error (403/404), do not fire periodic background refreshes.
+    if (sharedLoadedRef.current) {
+      if (!sharedFatalRef.current) {
         tasks.push(
-          api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000 })
+          api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal: reqCtl.signal, noEarlyRetry: true })
             .then((l) => {
-              if (!ours()) return
+              if (!ours() || reqCtl.signal.aborted) return
+              if (!Array.isArray(l)) throw new Error('invalid shared payload')
               sharedLoadedRef.current = true
+              sharedFatalRef.current = false
               setShared(l)
               setSharedFailed(false)
             })
-            .catch(() => {
-              if (!ours()) return
+            .catch((e) => {
+              if (!ours() || reqCtl.signal.aborted) return
+              if (!isRetryableBootError(e)) sharedFatalRef.current = true
               setSharedFailed(true)
             }),
         )
       }
+    } else if (sharedCtlRef.current && !sharedCtlRef.current.isAutoRetrying() && !sharedCtlRef.current.isFatalStopped()) {
+      sharedCtlRef.current.trigger()
     }
-    if (sessLoadedRef.current || !sessionsCtlRef.current?.isAutoRetrying()) {
-      if (sessionsCtlRef.current && !sessLoadedRef.current) {
-        sessionsCtlRef.current.trigger()
-      } else {
+    if (sessLoadedRef.current) {
+      if (!sessFatalRef.current) {
         // (Told to the navigation too: its count of agents waiting is this list's.)
         tasks.push(
-          api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 })
+          api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal: reqCtl.signal, noEarlyRetry: true })
             .then((x) => {
-              if (!ours()) return
+              if (!ours() || reqCtl.signal.aborted) return
+              if (!Array.isArray(x)) throw new Error('invalid sessions payload')
               sessLoadedRef.current = true
+              sessFatalRef.current = false
               setSessions(x)
               setSessLoaded(true)
               setSessFailed(false)
               noteSessions(x)
             })
-            .catch(() => {
-              if (!ours()) return
+            .catch((e) => {
+              if (!ours() || reqCtl.signal.aborted) return
+              if (!isRetryableBootError(e)) sessFatalRef.current = true
               setSessFailed(true)
               noteSessions(null)
             }),
         )
       }
+    } else if (sessionsCtlRef.current && !sessionsCtlRef.current.isAutoRetrying() && !sessionsCtlRef.current.isFatalStopped()) {
+      sessionsCtlRef.current.trigger()
     }
-    return Promise.allSettled(tasks).then(() => undefined)
+    return Promise.allSettled(tasks).then(() => {
+      if (refreshAbortRef.current === reqCtl) refreshAbortRef.current = null
+    })
   }, [])
   useEffect(() => {
     alive.current = true
     const r = createSerializedRefresher(runRefreshSessionsOnce)
     sessionsRefresher.current = r
+    const offAuth = onAuthChange(() => {
+      refreshAbortRef.current?.abort()
+      refreshAbortRef.current = null
+      sessFatalRef.current = false
+      sharedFatalRef.current = false
+    })
     return () => {
       alive.current = false
+      offAuth()
+      refreshAbortRef.current?.abort()
+      refreshAbortRef.current = null
       r.stop()
       if (sessionsRefresher.current === r) sessionsRefresher.current = null
     }
@@ -187,6 +211,8 @@ export function HostsPage() {
     return sessionsRefresher.current.trigger()
   }, [runRefreshSessionsOnce])
   const load = useCallback(() => {
+    sessFatalRef.current = false
+    sharedFatalRef.current = false
     hostsCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
     if (!sessLoadedRef.current) sessionsCtlRef.current?.retryNow()
     if (!sharedLoadedRef.current) sharedCtlRef.current?.retryNow()
@@ -196,6 +222,8 @@ export function HostsPage() {
     hostsCtlRef.current?.retryNow()
   }, [])
   const retrySessions = useCallback(() => {
+    sessFatalRef.current = false
+    sharedFatalRef.current = false
     if (!sessLoadedRef.current) sessionsCtlRef.current?.retryNow()
     if (!sharedLoadedRef.current) sharedCtlRef.current?.retryNow()
     if (sessLoadedRef.current || sharedLoadedRef.current) void refreshSessions()
@@ -213,12 +241,13 @@ export function HostsPage() {
     const hostsCtl = createLoadRetryController<Host[]>({
       load: (signal) => {
         hintSeq = installHintSyncSeq()
-        return api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal })
+        return api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
       },
       hasData: () => hostsRef.current !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (h) => {
+        if (!Array.isArray(h)) throw new Error('invalid hosts payload')
         const synced = h.map((item) => ({
           ...item,
           install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
@@ -233,12 +262,14 @@ export function HostsPage() {
       },
     })
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
-      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => sessLoadedRef.current,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (x) => {
+        if (!Array.isArray(x)) throw new Error('invalid sessions payload')
         sessLoadedRef.current = true
+        sessFatalRef.current = false
         setSessions(x)
         setSessLoaded(true)
         setSessFailed(false)
@@ -250,12 +281,14 @@ export function HostsPage() {
       },
     })
     const sharedCtl = createLoadRetryController<SharedSession[]>({
-      load: (signal) => api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => sharedLoadedRef.current,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (l) => {
+        if (!Array.isArray(l)) throw new Error('invalid shared payload')
         sharedLoadedRef.current = true
+        sharedFatalRef.current = false
         setShared(l)
         setSharedFailed(false)
       },

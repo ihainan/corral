@@ -289,13 +289,11 @@ func (s *Server) verifyOpenCodeSessionLive(ctx context.Context, sess *term.Sessi
 			return errOpenCodeSessionUnverified
 		}
 		if l.paneOther {
-			s.revokeTmuxPaneState(sess, pane)
-			s.nudgeTmuxWatch(sess)
+			s.revokeTmuxPaneMoved(sess, pane)
 			return errPaneForbidden
 		}
 		if l.paneMissing {
-			s.revokeTmuxPaneState(sess, pane)
-			s.nudgeTmuxWatch(sess)
+			s.revokeTmuxPaneMoved(sess, pane)
 			return errPaneMissing
 		}
 		if l.tmuxPID == "" {

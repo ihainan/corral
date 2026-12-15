@@ -510,7 +510,6 @@ func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapsh
 		evSeq = w.BeforeSnapshotEventSeq()
 		hasEvSeq = true
 	}
-	began := w.now()
 	snap, err := c.Snapshot(ctx)
 	if err != nil {
 		return nil, &watchError{step: stepSnapshot, err: err}
@@ -520,7 +519,7 @@ func (w *Watcher) refresh(ctx context.Context, awaitSlot time.Duration) (*Snapsh
 	snap.HasEventSeq = hasEvSeq
 	w.mu.Lock()
 	prev := w.last
-	w.last, w.lastAt = snap, began
+	w.last, w.lastAt = snap, time.Now()
 	w.mu.Unlock()
 	if prev != nil && w.onTrans != nil {
 		before := map[string]string{}

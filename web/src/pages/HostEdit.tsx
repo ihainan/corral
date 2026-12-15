@@ -9,7 +9,7 @@ import { navigate } from '../router'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
-import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
+import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
@@ -115,6 +115,9 @@ export function HostEditPage({ id }: { id?: number }) {
   const formRev = useRef(0)
 
   const keysLoadedRef = useRef(false)
+  const localAddedKeysRef = useRef<KeyCred[]>([])
+  const credentialIdRef = useRef<number | null>(null)
+  credentialIdRef.current = credentialId
   const hostsRef = useRef<Host[] | null>(null)
   hostsRef.current = hosts
   const keysCtlRef = useRef<LoadRetryController | null>(null)
@@ -163,13 +166,14 @@ export function HostEditPage({ id }: { id?: number }) {
     const cleanups: (() => void)[] = []
     keysLoadedRef.current = false
     const keysCtl = createLoadRetryController<KeyCred[]>({
-      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => keysLoadedRef.current,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid keys payload')
         keysLoadedRef.current = true
-        setKeys(list)
+        setKeys((prev) => mergeHostKeys(list, prev, localAddedKeysRef.current, credentialIdRef.current))
         setKeysFailed(false)
       },
       onError: () => {
@@ -181,11 +185,12 @@ export function HostEditPage({ id }: { id?: number }) {
     keysCtl.trigger()
 
     const hostsCtl = createLoadRetryController<Host[]>({
-      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => hostsRef.current !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid hosts payload')
         hostsRef.current = list
         setHosts(list)
         setHostsFailed(false)
@@ -221,12 +226,15 @@ export function HostEditPage({ id }: { id?: number }) {
     const hostCtl = createLoadRetryController<Host>({
       load: (signal) => {
         hintSeq = installHintSyncSeq()
-        return api<Host>('GET', '/api/hosts/' + id, undefined, { timeoutMs: 15000, signal })
+        return api<Host>('GET', '/api/hosts/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
       },
       hasData: () => loadedRef.current,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
-      onSuccess: (h) => fill(h, hintSeq),
+      onSuccess: (h) => {
+        if (!h || typeof h !== 'object' || typeof h.id !== 'number') throw new Error('invalid host payload')
+        fill(h, hintSeq)
+      },
       onError: ({ error: e }) => {
         setHostLoadError(errorText(e))
       },
@@ -237,11 +245,12 @@ export function HostEditPage({ id }: { id?: number }) {
 
     let sessLoaded = false
     const sessCtl = createLoadRetryController<SessionInfo[]>({
-      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => sessLoaded,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid sessions payload')
         sessLoaded = true
         const running = list.filter((s) => s.host_id === id && isActiveSessionState(s.state))
         setHasActiveSession(running.length > 0)
@@ -281,7 +290,8 @@ export function HostEditPage({ id }: { id?: number }) {
     setGenerating(true)
     try {
       const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(name), mode: 'generate' })
-      setKeys((ks) => [...ks, k])
+      localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
+      setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
       setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
       formRev.current++ // (now, not after the render: a check answering meanwhile is of the key before)
       setCredentialId(k.id)
@@ -692,6 +702,7 @@ export function HostEditPage({ id }: { id?: number }) {
       }
     })
     if (succeededIds.size > 0) {
+      localAddedKeysRef.current = localAddedKeysRef.current.filter((k) => !succeededIds.has(k.id))
       setKeys((ks) => ks.filter((k) => !succeededIds.has(k.id)))
       setGeneratedKeyIds((ids) => ids.filter((kid) => !succeededIds.has(kid)))
     }
@@ -1078,6 +1089,7 @@ export function HostEditPage({ id }: { id?: number }) {
         <ImportDialog
           onClose={() => setImporting(false)}
           onDone={(k) => {
+            localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
             formRev.current++
             setCredentialId(k.id)
@@ -1121,6 +1133,7 @@ export function HostEditPage({ id }: { id?: number }) {
             ...(editing && version !== undefined ? { version } : {}),
           })}
           onKeyCreated={(k) => {
+            localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
             setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
           }}

@@ -45,11 +45,12 @@ export function KeysPage() {
 
   useEffect(() => {
     const keysCtl = createLoadRetryController<KeyCred[]>({
-      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => keysRef.current !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (k) => {
+        if (!Array.isArray(k)) throw new Error('invalid keys payload')
         keysRef.current = k
         setKeys(k)
         setFailed(false)
@@ -59,11 +60,12 @@ export function KeysPage() {
       },
     })
     const hostsCtl = createLoadRetryController<Host[]>({
-      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal }),
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => hostsRef.current !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
       onSuccess: (h) => {
+        if (!Array.isArray(h)) throw new Error('invalid hosts payload')
         hostsRef.current = h
         setHosts(h)
         setHostsFailed(false)

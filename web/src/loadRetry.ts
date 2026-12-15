@@ -11,6 +11,8 @@ import {
   isRetryableBootError,
 } from './bootRetry'
 
+export { isRetryableBootError }
+
 export const LOAD_RETRY_SILENT_DELAYS_MS: readonly number[] = [500, 1500, 4000]
 export const LOAD_RETRY_MAX_MS = 30_000
 export const LOAD_RETRY_JITTER = BOOT_RETRY_JITTER
@@ -56,9 +58,11 @@ export interface LoadRetryController {
   retryNow: () => void
   onVisibilityChange: () => void
   onOnline: () => void
+  markLoaded: () => void
   reset: () => void
   cancel: () => void
   isAutoRetrying: () => boolean
+  isFatalStopped: () => boolean
   isInFlight: () => boolean
 }
 
@@ -113,6 +117,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let attempt = 0
   let autoRetrying = false
   let errorRevealed = false
+  let fatalStopped = false
   let startGen = opts.getAuthGen ? opts.getAuthGen() : 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let activeCtl: AbortController | null = null
@@ -139,6 +144,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     if (disposed) return
     disposed = true
     autoRetrying = false
+    fatalStopped = false
     queued = false
     seq++
     clearRetryTimer()
@@ -152,6 +158,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       return
     }
     clearRetryTimer()
+    abortActive()
     inFlight = true
     const mySeq = ++seq
     const ctl = new AbortController()
@@ -159,18 +166,35 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     opts.onStart?.()
     opts.load(ctl.signal).then(
       (data) => {
-        if (disposed || mySeq !== seq) return
+        if (disposed || mySeq !== seq) {
+          ctl.abort()
+          return
+        }
         if (authChanged()) {
+          ctl.abort()
           cancel()
           return
         }
         inFlight = false
         activeCtl = null
         autoRetrying = false
+        fatalStopped = false
         attempt = 0
         errorRevealed = false
         clearRetryTimer()
-        opts.onSuccess(data)
+        try {
+          opts.onSuccess(data)
+        } catch (err) {
+          const initial = !opts.hasData()
+          if (initial) {
+            fatalStopped = true
+            errorRevealed = true
+          }
+          queued = false
+          opts.onError({ error: err, initial, retrying: false })
+          opts.onSettled?.()
+          return
+        }
         opts.onSettled?.()
         if (queued && !disposed) {
           queued = false
@@ -178,6 +202,9 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         }
       },
       (err) => {
+        // Abort the attempt's signal immediately so sibling requests in a
+        // Promise.all (e.g. /cast when metadata fails) do not stay in flight.
+        ctl.abort()
         if (disposed || mySeq !== seq) return
         if (authChanged()) {
           cancel()
@@ -186,24 +213,38 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         inFlight = false
         activeCtl = null
         if (isBootAbortError(err)) return
+        const hadQueued = queued
         queued = false
         if (opts.hasData()) {
           // Already have content: preserve existing content and report refresh error immediately.
           autoRetrying = false
           attempt = 0
           errorRevealed = false
+          if (!isRetryableBootError(err)) {
+            fatalStopped = true
+          }
           clearRetryTimer()
           opts.onError({ error: err, initial: false, retrying: false })
           opts.onSettled?.()
+          if (hadQueued && !disposed && !fatalStopped) {
+            runAttempt()
+          }
           return
         }
         if (!isRetryableBootError(err)) {
-          // 401/403/404/400/500 etc.: surface immediately and never auto-retry.
+          // 401/403/404/400/500 etc.: surface immediately and stop auto-polling until user action or auth change.
           autoRetrying = false
+          fatalStopped = true
           clearRetryTimer()
           errorRevealed = true
           opts.onError({ error: err, initial: true, retrying: false })
           opts.onSettled?.()
+          return
+        }
+        if (hadQueued && !disposed) {
+          clearRetryTimer()
+          opts.onSettled?.()
+          runAttempt()
           return
         }
         autoRetrying = true
@@ -225,9 +266,14 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         if (!disposed && !opts.isHidden() && !opts.hasData()) {
           retryTimer = setTimer(() => {
             retryTimer = null
-            if (!disposed && !opts.isHidden() && !opts.hasData()) {
-              runAttempt()
+            if (disposed || opts.isHidden()) return
+            if (opts.hasData()) {
+              autoRetrying = false
+              attempt = 0
+              errorRevealed = false
+              return
             }
+            runAttempt()
           }, delay)
         }
       },
@@ -241,6 +287,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
+      if (fatalStopped && !triggerOpts?.force) return
+      if (triggerOpts?.force) fatalStopped = false
       // Do not let periodic polls cut short an active initial backoff schedule.
       if (!opts.hasData() && autoRetrying && !triggerOpts?.force) return
       if (inFlight) {
@@ -256,6 +304,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
+      fatalStopped = false
       clearRetryTimer()
       if (!opts.hasData() && errorRevealed) {
         // Keep the error visible if this manual retry also fails, while restarting post-reveal backoff.
@@ -273,7 +322,15 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         clearRetryTimer()
         return
       }
-      if (autoRetrying && !inFlight && !opts.hasData()) {
+      if (opts.hasData()) {
+        autoRetrying = false
+        attempt = 0
+        errorRevealed = false
+        clearRetryTimer()
+        return
+      }
+      if (fatalStopped) return
+      if (autoRetrying && !inFlight) {
         clearRetryTimer()
         runAttempt()
       }
@@ -284,10 +341,29 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
-      if (autoRetrying && !inFlight && !opts.hasData()) {
+      if (opts.hasData()) {
+        autoRetrying = false
+        attempt = 0
+        errorRevealed = false
+        clearRetryTimer()
+        return
+      }
+      if (fatalStopped) return
+      if (autoRetrying && !inFlight) {
         clearRetryTimer()
         runAttempt()
       }
+    },
+    markLoaded() {
+      if (disposed) return
+      seq++
+      queued = false
+      attempt = 0
+      autoRetrying = false
+      errorRevealed = false
+      fatalStopped = false
+      clearRetryTimer()
+      abortActive()
     },
     reset() {
       if (disposed) return
@@ -296,12 +372,14 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       attempt = 0
       autoRetrying = false
       errorRevealed = false
+      fatalStopped = false
       if (opts.getAuthGen) startGen = opts.getAuthGen()
       clearRetryTimer()
       abortActive()
     },
     cancel,
     isAutoRetrying: () => autoRetrying,
+    isFatalStopped: () => fatalStopped,
     isInFlight: () => inFlight,
   }
 }

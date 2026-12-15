@@ -59,7 +59,14 @@ const agentsUrl = toDataUrl(
   transpile(
     readSrc('../src/terminal/agents.ts')
       .replace("import { useEffect, useState } from 'react'", 'const useEffect = () => {}; const useState = (v) => [typeof v === "function" ? v() : v, () => {}]')
-      .replace("import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'", 'const api = () => Promise.resolve([])')
+      .replace(
+        "import { api, authGen, onAuthChange, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'",
+        'const api = () => Promise.resolve([]); const authGen = () => 1; const onAuthChange = () => () => {}',
+      )
+      .replace(
+        "import { bindLoadRetryBrowserEvents, createLoadRetryController, isRetryableBootError } from '../loadRetry'",
+        'const bindLoadRetryBrowserEvents = () => () => {}; const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); const isRetryableBootError = () => false',
+      )
       .replace("import { getPrefs, usePrefs } from '../prefs'", 'const getPrefs = () => ({ notifySubagents: "needs" }); const usePrefs = getPrefs')
       .replace(
         "import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'",

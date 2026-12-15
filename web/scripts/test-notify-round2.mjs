@@ -208,7 +208,7 @@ async function runUnitRepros() {
     )
 
     const apiStub = toDataUrl(`export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {}\n`)
-    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isInFlight: () => false })\n`)
+    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); export const isRetryableBootError = () => false\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs' }); export const usePrefs = getPrefs\n`)
     const pushStub = toDataUrl(
       `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`,
@@ -1102,7 +1102,7 @@ async function runUnitRepros() {
   await check('Review3 #4 (P3): resolveAlertAgentTitle prefers live moved tmux pane over historical exited row on original session', async () => {
     const reactStub = toDataUrl(`export const useEffect = () => {}; export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}]\n`)
     const apiStub = toDataUrl(`export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {}\n`)
-    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isInFlight: () => false })\n`)
+    const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); export const isRetryableBootError = () => false\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs', notifyNeeds: true }); export const usePrefs = getPrefs\n`)
     const pushStub = toDataUrl(`export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`)
     const pushLogicStub = toDataUrl(`export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })\n`)
