@@ -3,7 +3,7 @@ import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
-import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
+import { effortName, t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
@@ -4944,18 +4944,6 @@ export function named(o: ModelOpt): [string, string] {
   const word = o.label.split(/\s+/)[0]
   return head && !head.includes('\n') && word && head.toLowerCase().startsWith(word.toLowerCase()) ? [head, desc.slice(at + separator![0].length)] : [o.label, desc]
 }
-const effortName = (e: string) =>
-  e === 'default'
-    ? t('convo.effort.default')
-    : e === 'off'
-      ? t('convo.effort.off')
-      : e === 'none'
-        ? t('convo.effort.none')
-        : e === 'minimal'
-          ? t('convo.effort.minimal')
-          : (EFFORTS as readonly string[]).includes(e)
-            ? t(`convo.effort.${e}` as I18nKey)
-            : e
 
 // What the session runs with, under the composer: its permission mode on
 // the left (a tap: a menu of them); its branch, model and how

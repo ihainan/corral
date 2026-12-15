@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,6 +265,124 @@ func TestAPINewAgentRejectsInvalidModel(t *testing.T) {
 	mustStatus(t, r, http.StatusBadRequest, "reject model with resume")
 }
 
+func TestAgentEffortValidationAndLaunchArgs(t *testing.T) {
+	// Valid efforts for claude and codex (including unknown lowercase levels like ultra/persistent).
+	for _, kind := range []string{"claude", "codex"} {
+		for _, eff := range []string{"", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"} {
+			if !agentEffortOK(kind, eff) {
+				t.Errorf("agentEffortOK(%q, %q) = false, want true", kind, eff)
+			}
+		}
+	}
+	// Rejected characters / lengths / unsupported agent kinds.
+	badEfforts := []string{"HIGH", "high;id", "high low", "123", "x-high", "a_b", `"high"`, strings.Repeat("a", 33)}
+	for _, bad := range badEfforts {
+		for _, kind := range []string{"claude", "codex"} {
+			if agentEffortOK(kind, bad) {
+				t.Errorf("agentEffortOK(%q, %q) = true, want false", kind, bad)
+			}
+		}
+	}
+	for _, kind := range []string{"devin", "agy", "opencode", "terminal", "pi"} {
+		if agentEffortOK(kind, "high") {
+			t.Errorf("agentEffortOK(%q, \"high\") = true, want false", kind)
+		}
+	}
+
+	// Claude: effort alone (model follows host config) and model + effort, on both herdr and tmux.
+	claudeCases := []struct {
+		how      agentStart
+		wantArgs []string
+		wantSub  []string
+	}{
+		{
+			how:      agentStart{effort: "high"},
+			wantArgs: []string{"--effort", "high"},
+			wantSub:  []string{"'--effort' 'high'"},
+		},
+		{
+			how:      agentStart{model: "opus", effort: "max"},
+			wantArgs: []string{"--model", "opus", "--effort", "max"},
+			wantSub:  []string{"'--model' 'opus'", "'--effort' 'max'"},
+		},
+	}
+	for _, tc := range claudeCases {
+		got := agentArgs("claude", tc.how)
+		if len(got) >= 2 && got[0] == "--settings" {
+			got = got[2:]
+		}
+		if strings.Join(got, "|") != strings.Join(tc.wantArgs, "|") {
+			t.Fatalf("claude agentArgs(%+v) = %q, want %q", tc.how, got, tc.wantArgs)
+		}
+		hcmd := agentStartCmd("/run/h.sock", "w1:p1", "proj", "claude", tc.how)
+		tcmd := agentTmuxCmd("sess", "/work", "claude", "", tc.how)
+		for _, sub := range tc.wantSub {
+			if !strings.Contains(hcmd, sub) {
+				t.Fatalf("claude herdr cmd missing %s: %s", sub, hcmd)
+			}
+		}
+		if !strings.Contains(tcmd, "--effort") || !strings.Contains(tcmd, tc.how.effort) {
+			t.Fatalf("claude tmux cmd missing effort: %s", tcmd)
+		}
+	}
+
+	// Codex: -c model_reasoning_effort="<level>" (including unknown level "ultra"), on both herdr and tmux.
+	codexCases := []struct {
+		how      agentStart
+		wantArgs []string
+	}{
+		{
+			how:      agentStart{effort: "ultra"},
+			wantArgs: []string{"-c", `model_reasoning_effort="ultra"`},
+		},
+		{
+			how:      agentStart{model: "gpt-6.3-astra", effort: "persistent"},
+			wantArgs: []string{"--model", "gpt-6.3-astra", "-c", `model_reasoning_effort="persistent"`},
+		},
+	}
+	for _, tc := range codexCases {
+		got := agentArgs("codex", tc.how)
+		if strings.Join(got, "|") != strings.Join(tc.wantArgs, "|") {
+			t.Fatalf("codex agentArgs(%+v) = %q, want %q", tc.how, got, tc.wantArgs)
+		}
+		hcmd := agentStartCmd("/run/h.sock", "w1:p1", "proj", "codex", tc.how)
+		wantQuoted := `'-c' 'model_reasoning_effort="` + tc.how.effort + `"'`
+		if !strings.Contains(hcmd, wantQuoted) {
+			t.Fatalf("codex herdr cmd missing %s: %s", wantQuoted, hcmd)
+		}
+		tcmd := agentTmuxCmd("sess", "/work", "codex", "", tc.how)
+		if !strings.Contains(tcmd, `model_reasoning_effort="`+tc.how.effort+`"`) {
+			t.Fatalf("codex tmux cmd missing reasoning effort: %s", tcmd)
+		}
+	}
+
+	// Unsafe effort or unsupported kind never leaks into agentArgs.
+	if args := agentArgs("codex", agentStart{effort: `high";rm -rf /`}); len(args) != 0 {
+		t.Fatalf("unsafe effort leaked into codex agentArgs: %q", args)
+	}
+	if args := agentArgs("devin", agentStart{effort: "high"}); len(args) != 0 {
+		t.Fatalf("devin must not emit effort flag: %q", args)
+	}
+
+	// API rejects invalid_effort with 400.
+	h := newHarness(t)
+	a := h.member(h.admin(), "alice")
+	for i, payload := range []map[string]any{
+		{"dir": "/tmp", "kind": "claude", "effort": "HIGH", "key": "effortbad1"},
+		{"dir": "/tmp", "kind": "codex", "effort": "high;id", "key": "effortbad2"},
+		{"dir": "/tmp", "kind": "opencode", "effort": "high", "key": "effortbad3"},
+		{"dir": "/tmp", "kind": "devin", "effort": "high", "key": "effortbad4"},
+		{"dir": "/tmp", "kind": "agy", "effort": "high", "key": "effortbad5"},
+		{"dir": "/tmp", "kind": "claude", "resume": "0b5d3f0e-1c1a-4f7e-9d1e-2a3b4c5d6e7f", "effort": "high", "key": "effortbad6"},
+	} {
+		r := a.do("POST", "/api/sessions/nonexistent/agents", payload)
+		mustStatus(t, r, http.StatusBadRequest, "reject invalid effort case "+strconv.Itoa(i))
+		if r.json()["error"] != "invalid_effort" {
+			t.Fatalf("case %d error=%v, want invalid_effort", i, r.json()["error"])
+		}
+	}
+}
+
 func TestCachedAgentModelsAllKinds(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -309,10 +428,11 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 		t.Fatalf("opencode cached models = %+v", gotOC)
 	}
 
-	// Seed Agy cache in SQLite.
+	// Seed Agy cache in SQLite with multiple effort variants -> grouped into 1 choice.
 	agyRaw, _ := marshalAgyGroups([]agyModelGroup{{
 		baseID: "gemini-4-neon", display: "Gemini 4 Neon",
 		variants: []agyModelVariant{
+			{id: "gemini-4-neon-low", display: "Gemini 4 Neon (Low)", effort: "low"},
 			{id: "gemini-4-neon-high", display: "Gemini 4 Neon (High)", effort: "high"},
 		},
 	}})
@@ -320,11 +440,11 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotAgy := h.srv.cachedAgentModels(ctx, hostID, "agy")
-	if len(gotAgy) != 1 || gotAgy[0].Value != "gemini-4-neon-high" {
+	if len(gotAgy) != 1 || gotAgy[0].Value != "gemini-4-neon-high" || gotAgy[0].Label != "Gemini 4 Neon" || gotAgy[0].DefaultEffort != "high" || len(gotAgy[0].Efforts) != 2 {
 		t.Fatalf("agy cached models = %+v", gotAgy)
 	}
 
-	// Seed Devin cache in SQLite.
+	// Seed Devin cache in SQLite -> 1 grouped choice with 2 efforts, not flattened.
 	dvRaw, _ := json.Marshal(devinModelCatalog{
 		Source: "cache",
 		Groups: []devinModelGroup{{
@@ -339,8 +459,12 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotDevin := h.srv.cachedAgentModels(ctx, hostID, "devin")
-	if len(gotDevin) != 2 || gotDevin[0].Value != "swe-2-high" || gotDevin[1].Value != "swe-2-medium" {
+	if len(gotDevin) != 1 || gotDevin[0].Value != "swe-2-high" || gotDevin[0].Label != "SWE-2" || gotDevin[0].DefaultEffort != "high" || len(gotDevin[0].Efforts) != 2 {
 		t.Fatalf("devin cached models = %+v", gotDevin)
+	}
+	if gotDevin[0].Efforts[0].Level != "medium" || gotDevin[0].Efforts[0].Value != "swe-2-medium" ||
+		gotDevin[0].Efforts[1].Level != "high" || gotDevin[0].Efforts[1].Value != "swe-2-high" {
+		t.Fatalf("devin cached efforts = %+v", gotDevin[0].Efforts)
 	}
 }
 
@@ -472,6 +596,15 @@ func TestFallbackAgentModels(t *testing.T) {
 		if _, ok := wantClaude[m.Value]; ok {
 			wantClaude[m.Value] = true
 		}
+		if m.Value == "haiku" {
+			if len(m.Efforts) != 0 {
+				t.Errorf("fallback claude haiku must have no efforts, got %+v", m.Efforts)
+			}
+		} else {
+			if len(m.Efforts) != len(effortLevels) {
+				t.Errorf("fallback claude %q efforts = %+v, want %d levels", m.Value, m.Efforts, len(effortLevels))
+			}
+		}
 	}
 	for k, seen := range wantClaude {
 		if !seen {
@@ -592,13 +725,32 @@ func TestInferModelProvider(t *testing.T) {
 
 func TestParseCodexModelsCacheLenient(t *testing.T) {
 	// Stale (>12h) cache with supported_in_api=false is rejected by live TUI parser,
-	// but leniently parsed for New Agent startup suggestions.
+	// but leniently parsed for New Agent startup suggestions, including
+	// supported_reasoning_levels (with unknown levels preserved) and default_reasoning_level.
 	stale := []byte(`{
 		"fetched_at": "2025-01-01T00:00:00Z",
 		"models": [
-			{"slug":"gpt-5.3-codex","display_name":"GPT-5.3 Codex","description":"Flagship","visibility":"list","priority":2,"supported_in_api":false},
+			{
+				"slug":"gpt-5.3-codex",
+				"display_name":"GPT-5.3 Codex",
+				"description":"Flagship",
+				"visibility":"list",
+				"priority":2,
+				"supported_in_api":false,
+				"default_reasoning_level":"medium",
+				"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}]
+			},
 			{"slug":"hidden-model","display_name":"Hidden","visibility":"hide","priority":0},
-			{"slug":"gpt-5.4","display_name":"GPT-5.4","description":"Fast","visibility":"list","priority":1,"supported_in_api":true}
+			{
+				"slug":"gpt-5.4",
+				"display_name":"GPT-5.4",
+				"description":"Fast",
+				"visibility":"list",
+				"priority":1,
+				"supported_in_api":true,
+				"default_reasoning_level":"high",
+				"supported_reasoning_levels":["low","high"]
+			}
 		]
 	}`)
 	opts, _, ok := parseCodexModelsCacheLenient(stale)
@@ -607,6 +759,16 @@ func TestParseCodexModelsCacheLenient(t *testing.T) {
 	}
 	if opts[0].Slug != "gpt-5.4" || opts[1].Slug != "gpt-5.3-codex" {
 		t.Fatalf("priority order mismatch: %+v", opts)
+	}
+	if opts[0].DefaultEffort != "high" || strings.Join(opts[0].Efforts, ",") != "low,high" {
+		t.Fatalf("gpt-5.4 efforts mismatch: %+v", opts[0])
+	}
+	if opts[1].DefaultEffort != "medium" || strings.Join(opts[1].Efforts, ",") != "low,medium,high,ultra,persistent" {
+		t.Fatalf("gpt-5.3-codex efforts mismatch: %+v", opts[1])
+	}
+	choices := codexChoicesFromOpts(opts)
+	if len(choices) != 2 || choices[1].DefaultEffort != "medium" || len(choices[1].Efforts) != 5 || choices[1].Efforts[3].Level != "ultra" || choices[1].Efforts[4].Level != "persistent" {
+		t.Fatalf("codexChoicesFromOpts efforts mismatch: %+v", choices)
 	}
 }
 

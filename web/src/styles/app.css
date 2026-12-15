@@ -1121,6 +1121,55 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   animation: pop 0.14s var(--ease);
 }
+.listbox-select-pop.is-searchable {
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+.listbox-select-scroll {
+  flex: 1 1 auto; min-height: 0;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 4px;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+}
+.listbox-select-search {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-3);
+}
+.listbox-select-search:focus-within { border-bottom-color: var(--accent); }
+.listbox-select-search input {
+  flex: 1 1 auto; min-width: 0;
+  border: 0; background: none; color: var(--fg);
+  font: inherit; font-size: var(--fs-ui); line-height: var(--lh-ui);
+  outline: none;
+}
+.listbox-select-search input:focus-visible { outline: none; box-shadow: none; }
+.listbox-select-search input::placeholder { color: var(--fg-3); }
+.listbox-select-sheet .listbox-select-search {
+  margin: -4px -8px 4px; padding: 8px 12px;
+}
+.listbox-select-group {
+  flex: none;
+  padding: 6px 10px 2px;
+  color: var(--fg-3);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  user-select: none;
+}
+.listbox-select-group.has-sep {
+  position: relative; margin-top: 6px; padding-top: 8px;
+}
+.listbox-select-group.has-sep::before {
+  content: ''; position: absolute; top: 0; left: 8px; right: 8px;
+  height: 1px; background: var(--line); pointer-events: none;
+}
+.listbox-select-empty {
+  padding: 16px 12px; text-align: center;
+  color: var(--fg-3); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+/* (The row it is on is shown by its own ground; a ring round the whole list said nothing more.) */
+.listbox-select-list.is-sheet:focus, .listbox-select-list.is-sheet:focus-visible { outline: none; box-shadow: none; }
 .listbox-select-list.is-sheet {
   display: flex; flex-direction: column; gap: 2px;
   margin: -4px -8px 0; max-height: min(56vh, 420px);

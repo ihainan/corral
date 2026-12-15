@@ -292,14 +292,14 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, authGen = () => 0, errorText = (e) => String(e);\n')
     .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
-    .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e, formatShortDate = (ms) => String(ms), t = (k) => k;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => children, Menu = ({ button }) => button(false, () => {}), useToast = () => () => {};\n')
     .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
     .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p });\n')
     .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
-    .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+    .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
     .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
     .replace(/^import \{[^}]*SessionOptionRow[^}]*\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = () => null;\n')
     .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => s.host_name || "";\n')
@@ -309,7 +309,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatShortDir, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
@@ -416,6 +416,101 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   const secondTree = renderOnce(props)
   const radioGroup = findEl(secondTree, (n) => n.props?.role === 'radiogroup' && n.props?.className === 'new-agent-kinds')
   assert.ok(radioGroup, 'expected card radiogroup after switching from missing-host branch to available session')
+}
+
+// 9. Effort validation, cache staleness, OpenCode prefix grouping, host config matching,
+//    and launch parameter resolution.
+{
+  const p = globalThis.__naPolicy
+  assert.equal(p.isValidStartupEffort('claude', 'high'), true)
+  assert.equal(p.isValidStartupEffort('codex', 'ultra'), true)
+  assert.equal(p.isValidStartupEffort('codex', 'persistent'), true)
+  assert.equal(p.isValidStartupEffort('claude', ''), true)
+  assert.equal(p.isValidStartupEffort('claude', 'HIGH'), false)
+  assert.equal(p.isValidStartupEffort('codex', 'high;id'), false)
+  assert.equal(p.isValidStartupEffort('devin', 'high'), false)
+  assert.equal(p.isValidStartupEffort('agy', 'high'), false)
+  assert.equal(p.isValidStartupEffort('opencode', 'high'), false)
+
+  const nowMs = Date.now()
+  assert.equal(p.isAgentModelCacheStale({ stale: true }, nowMs), true)
+  assert.equal(p.isAgentModelCacheStale({ stale: false }, nowMs), false)
+  assert.equal(p.isAgentModelCacheStale({ cached_at: Math.floor((nowMs - 13 * 3600 * 1000) / 1000) }, nowMs), true)
+  assert.equal(p.isAgentModelCacheStale({ cached_at: Math.floor((nowMs - 2 * 3600 * 1000) / 1000) }, nowMs), false)
+
+  assert.deepEqual(p.openCodeGroupInfo('opencode-go/kimi-k2.5'), { key: 'opencode-go', title: 'OpenCode Go', shortName: 'kimi-k2.5' })
+  assert.deepEqual(p.openCodeGroupInfo('opencode/big-pickle'), { key: 'opencode', title: 'OpenCode Zen', shortName: 'big-pickle' })
+  assert.equal(p.openCodeDisplayModelName({ value: 'opencode-go/kimi-k2.5', label: 'opencode-go/kimi-k2.5' }), 'kimi-k2.5')
+  assert.equal(p.openCodeDisplayModelName({ value: 'opencode-go/kimi-k2.5', label: 'Kimi K2.5' }), 'Kimi K2.5')
+
+  const claudeChoices = [
+    { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
+    { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }] },
+    { value: 'haiku', label: 'Haiku 5.5' },
+  ]
+  assert.equal(p.matchHostConfigModel(claudeChoices, 'sonnet')?.choice.label, 'Sonnet 5.5')
+  assert.equal(p.matchHostConfigModel(claudeChoices, 'claude-sonnet-5-5')?.choice.label, 'Sonnet 5.5')
+
+  // Haiku has no effort -> disabled with 'unsupported'.
+  const haikuEff = p.resolveEffortState({ kind: 'claude', modelChoice: 'haiku', isCustom: false, cachedModels: claudeChoices })
+  assert.equal(haikuEff.visible, true)
+  assert.equal(haikuEff.disabled, true)
+  assert.equal(haikuEff.disabledReason, 'unsupported')
+
+  // OpenCode hides effort picker completely.
+  const ocEff = p.resolveEffortState({ kind: 'opencode', modelChoice: '', isCustom: false, cachedModels: [] })
+  assert.equal(ocEff.visible, false)
+
+  // Custom model: Claude/Codex show generic efforts; Devin/Agy hide effort picker.
+  assert.equal(p.resolveEffortState({ kind: 'claude', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, true)
+  assert.equal(p.resolveEffortState({ kind: 'codex', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, true)
+  assert.equal(p.resolveEffortState({ kind: 'devin', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, false)
+  assert.equal(p.resolveEffortState({ kind: 'agy', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, false)
+
+  // Devin host config matching vs unmatched.
+  const devinChoices = [
+    {
+      value: 'swe-2.1-medium',
+      label: 'SWE-2.1',
+      default_effort: 'medium',
+      aliases: ['swe-2.1'],
+      efforts: [
+        { level: 'low', value: 'swe-2.1-low' },
+        { level: 'medium', value: 'swe-2.1-medium' },
+        { level: 'high', value: 'swe-2.1-high' },
+      ],
+    },
+  ]
+  const dvMatched = p.resolveEffortState({ kind: 'devin', modelChoice: '', isCustom: false, cachedModels: devinChoices, hostModelRaw: 'swe-2.1-medium' })
+  assert.equal(dvMatched.visible, true)
+  assert.equal(dvMatched.disabled, false)
+  assert.equal(dvMatched.defaultEffort, 'medium')
+  const dvUnmatched = p.resolveEffortState({ kind: 'devin', modelChoice: '', isCustom: false, cachedModels: devinChoices, hostModelRaw: 'unknown-model' })
+  assert.equal(dvUnmatched.visible, true)
+  assert.equal(dvUnmatched.disabled, true)
+  assert.equal(dvUnmatched.disabledReason, 'unmatched_host')
+
+  // Launch params: Claude/Codex send effort alone when following host config; Devin/Agy map effort to variant slug.
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'claude', modelChoice: '', customModel: '', effortChoice: 'high', isCustom: false, cachedModels: claudeChoices }),
+    { model: '', effort: 'high' },
+  )
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'codex', modelChoice: '', customModel: '', effortChoice: 'ultra', isCustom: false, cachedModels: [] }),
+    { model: '', effort: 'ultra' },
+  )
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'devin', modelChoice: '', customModel: '', effortChoice: 'high', isCustom: false, cachedModels: devinChoices, hostModelRaw: 'swe-2.1' }),
+    { model: 'swe-2.1-high', effort: '' },
+  )
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'devin', modelChoice: 'swe-2.1-medium', customModel: '', effortChoice: 'low', isCustom: false, cachedModels: devinChoices }),
+    { model: 'swe-2.1-low', effort: '' },
+  )
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'devin', modelChoice: 'swe-2.1-medium', customModel: '', effortChoice: '', isCustom: false, cachedModels: devinChoices }),
+    { model: 'swe-2.1-medium', effort: '' },
+  )
 }
 
 console.log('new agent policy tests: ok')
