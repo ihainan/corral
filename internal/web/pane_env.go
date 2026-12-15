@@ -888,6 +888,9 @@ func (s *Server) readPaneEnviron(ctx context.Context, sess *term.Session, pane s
 		} else if discoveredID != "" && !sess.SetTmuxSessionID(discoveredID) {
 			return 0, "", nil, "session_mismatch", false, nil
 		}
+		if reason == "pane_not_in_session" && pane != "" {
+			s.revokeTmuxPaneMoved(sess, pane)
+		}
 		return pid, procName, vars, reason, truncated, nil
 
 	default:

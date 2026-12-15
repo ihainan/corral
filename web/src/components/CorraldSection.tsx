@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { TriangleAlert } from 'lucide-react'
 import { ApiError, errorText } from '../api'
 import {
+  acquireHostCorraldFirstLoad,
   cancelHostCorrald,
   getHostCorrald,
   installHostCorrald,
@@ -11,6 +12,7 @@ import {
   removeHostCorrald,
   resumeHostCorrald,
   retryHostCorrald,
+  subscribeHostCorrald,
   triggerCorraldHintsCheck,
   triggerCorraldNoticesCheck,
   updateHostCorrald,
@@ -100,12 +102,12 @@ export function CorraldSection({
   removeOpenRef.current = removeOpen
 
   const applyStatus = useCallback(
-    (next: CorraldStatus | null) => {
+    (next: CorraldStatus | null, publish = true) => {
       if (next === null) {
         setAvailable(false)
         setStatus(null)
         onRunningChange?.(false)
-        publishHostCorrald(hostId, null, true)
+        if (publish) publishHostCorrald(hostId, null, true)
         return
       }
       const prev = prevRef.current
@@ -113,7 +115,7 @@ export function CorraldSection({
       setAvailable(true)
       setStatus(next)
       onRunningChange?.(isCorraldEffectivelyRunning(next))
-      publishHostCorrald(hostId, next, false)
+      if (publish) publishHostCorrald(hostId, next, false)
 
       const tr = detectCorraldTransition(prev, next)
       if (!tr) return
@@ -164,6 +166,9 @@ export function CorraldSection({
     [hostId, hostName, toast, onRunningChange],
   )
 
+  const applyStatusRef = useRef(applyStatus)
+  applyStatusRef.current = applyStatus
+
   const refresh = useCallback(
     async (signal?: AbortSignal): Promise<CorraldStatus | null> => {
       try {
@@ -180,15 +185,19 @@ export function CorraldSection({
   )
 
   useEffect(() => {
-    prevRef.current = null
     // What is already known of this host stays shown while it is asked again: cleared, the card would flash.
     const known = readCachedCorrald(hostId)
-    setStatus(known && !known.unavailable ? known.status : null)
+    const knownStatus = known && !known.unavailable ? known.status : null
+    prevRef.current = knownStatus
+    setStatus(knownStatus)
     setAvailable(known ? !known.unavailable : null)
-    const ctl = new AbortController()
-    void refresh(ctl.signal)
-    return () => ctl.abort()
-  }, [hostId, refresh])
+    const unsub = subscribeHostCorrald(hostId, (s) => applyStatusRef.current(s, false))
+    const release = acquireHostCorraldFirstLoad(hostId, { refreshIfCached: true })
+    return () => {
+      unsub()
+      release()
+    }
+  }, [hostId])
 
   const shouldPoll = shouldPollCorrald(status)
   useEffect(() => {

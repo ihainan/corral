@@ -10,7 +10,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
+import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, sessionsUpdateSeq, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -236,6 +236,7 @@ export function TerminalTabs({ current }: { current: string }) {
     const at = Date.now()
     const inst = instanceRef.current // (the gateway's run as known when the list was asked for: see keepTabs)
     const signedIn = authGen() // (and whose: a list of another sign-in is kept as no one's)
+    const reqSeq = sessionsUpdateSeq()
     let readAtGw = 0
     let respInst: string | null = null
     api<SessionInfo[]>('GET', '/api/sessions', undefined, {
@@ -246,7 +247,7 @@ export function TerminalTabs({ current }: { current: string }) {
     })
       .then((l) => {
         // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
-        if (authGen() === signedIn) noteSessions(l, readAtGw)
+        if (authGen() === signedIn && !noteSessions(l, readAtGw)) return
         const running = l.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
         const next = inPlace(running)
         markRead(next, readAtGw)
@@ -258,7 +259,7 @@ export function TerminalTabs({ current }: { current: string }) {
       // (The tabs stay as they were; the next poll tries again. The counts are said to be of before.)
       .catch((e) => {
         if (authGen() === signedIn) {
-          noteSessions(null)
+          noteSessions(null, 0, reqSeq)
           setInitialError(errorText(e))
         }
       })

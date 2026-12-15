@@ -409,13 +409,14 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneOther {
-			s.revokeTmuxPaneState(sess, b.Pane)
-			s.nudgeTmuxWatch(sess)
+			s.revokeTmuxPaneMoved(sess, b.Pane)
 			reason = "pane_not_in_session"
 			writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
 			return
 		}
-		if !(sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing) {
+		if sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing {
+			s.revokeTmuxPaneMoved(sess, b.Pane)
+		} else {
 			front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
 		}
 		break

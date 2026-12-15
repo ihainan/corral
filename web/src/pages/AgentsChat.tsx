@@ -7,6 +7,7 @@ import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKe
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -1083,18 +1084,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const needsEmptyHosts = entries.length === 0 || !hasMuxSession
   useEffect(() => {
     if (!active || sessions === null || !needsEmptyHosts) return
-    let alive = true
-    void api<Host[]>('GET', '/api/hosts')
-      .then((list) => {
-        if (alive) {
-          setEmptyHosts(list)
-          setEmptyHostsLoaded(true)
-        }
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
+    let loaded = false
+    const ctl = createLoadRetryController<Host[]>({
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => loaded,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid hosts payload')
+        loaded = true
+        setEmptyHosts(list)
+        setEmptyHostsLoaded(true)
+      },
+      onError: () => {},
+    })
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return unbind
   }, [active, sessions === null, needsEmptyHosts])
   const herdrReadyHosts = useMemo(() => pickHerdrReadyHosts(emptyHosts), [emptyHosts])
   const installHerdrTarget = useMemo(() => pickInstallHerdrTarget(emptyHosts, sessions), [emptyHosts, sessions])

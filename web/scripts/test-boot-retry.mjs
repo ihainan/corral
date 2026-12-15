@@ -716,15 +716,25 @@ async function runBrowserTests() {
     sessionsFailCount: 0,
     hostsFailCount: 0,
     sharedFailCount: 0,
+    postBootSessionsFailCount: 0,
+    postBootHostsFailCount: 0,
+    postBootSharedFailCount: 0,
+    hostsHandler: null,
+    sessionsHandler: null,
+    sharedHandler: null,
   }
   const stats = {
     bootstrapReqs: 0,
     bootstrapTimestamps: [],
     bootstrapInFlight: 0,
     bootstrapMaxInFlight: 0,
+    bootstrapSucceeded: false,
     sessionsReqs: 0,
     hostsReqs: 0,
     sharedReqs: 0,
+    postBootSessionsReqs: 0,
+    postBootHostsReqs: 0,
+    postBootSharedReqs: 0,
     openHolders: [],
   }
   const resetStats = () => {
@@ -740,9 +750,14 @@ async function runBrowserTests() {
     stats.bootstrapTimestamps = []
     stats.bootstrapInFlight = 0
     stats.bootstrapMaxInFlight = 0
+    stats.bootstrapSucceeded = false
     stats.sessionsReqs = 0
     stats.hostsReqs = 0
     stats.sharedReqs = 0
+    stats.postBootSessionsReqs = 0
+    stats.postBootHostsReqs = 0
+    stats.postBootSharedReqs = 0
+    stats.corraldReqsByHost = {}
   }
 
   let leftUrl = '' // the page openScenario() last navigated away from
@@ -773,19 +788,34 @@ async function runBrowserTests() {
         }
         res.on('close', done)
         res.on('finish', done)
+        const origEnd = res.end.bind(res)
+        res.end = (...args) => {
+          if (res.statusCode >= 200 && res.statusCode < 300) stats.bootstrapSucceeded = true
+          return origEnd(...args)
+        }
         return scenario.bootstrapHandler(req, res, stats.bootstrapReqs)
       }
       if (p.startsWith('/api/')) {
         if (p === '/api/sessions') {
           stats.sessionsReqs++
-          if (stats.sessionsReqs <= scenario.sessionsFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootSessionsReqs++
+          if (scenario.sessionsHandler) return scenario.sessionsHandler(req, res, stats)
+          if (stats.sessionsReqs <= (scenario.sessionsFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootSessionsReqs <= (scenario.postBootSessionsFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [])
         }
         if (p === '/api/hosts') {
           stats.hostsReqs++
-          if (stats.hostsReqs <= scenario.hostsFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootHostsReqs++
+          if (scenario.hostsHandler) return scenario.hostsHandler(req, res, stats)
+          if (stats.hostsReqs <= (scenario.hostsFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootHostsReqs <= (scenario.postBootHostsFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [
@@ -807,11 +837,63 @@ async function runBrowserTests() {
               version: 1,
               host_key_trusted: true,
             },
+            {
+              id: 2,
+              name: 'prod-box-02',
+              address: '10.0.0.12',
+              port: 22,
+              username: 'alice',
+              auth: 'key',
+              credential_id: 1,
+              jump_host_id: null,
+              persistence: 'herdr',
+              tmux_session: '',
+              herdr_session: '',
+              created_at: 1700000001,
+              updated_at: 1700000001,
+              last_connected_at: 0,
+              version: 1,
+              host_key_trusted: true,
+            },
           ])
+        }
+        const hostCorraldMatch = /^\/api\/hosts\/(\d+)\/corrald$/.exec(p)
+        if (hostCorraldMatch) {
+          const hid = Number(hostCorraldMatch[1])
+          stats.corraldReqsByHost[hid] = (stats.corraldReqsByHost[hid] || 0) + 1
+          if (scenario.corraldHandler) return scenario.corraldHandler(req, res, hid, stats.corraldReqsByHost[hid])
+          return sendJson(res, { error: 'not_found' }, 404)
+        }
+        const hostByIdMatch = /^\/api\/hosts\/(\d+)$/.exec(p)
+        if (hostByIdMatch) {
+          const hid = Number(hostByIdMatch[1])
+          return sendJson(res, {
+            id: hid,
+            name: hid === 2 ? 'prod-box-02' : 'prod-box-01',
+            address: hid === 2 ? '10.0.0.12' : '10.0.0.11',
+            port: 22,
+            username: 'alice',
+            auth: 'key',
+            credential_id: 1,
+            jump_host_id: null,
+            persistence: 'herdr',
+            tmux_session: '',
+            herdr_session: '',
+            created_at: 1700000000 + hid,
+            updated_at: 1700000000 + hid,
+            last_connected_at: 0,
+            version: 1,
+            host_key_trusted: true,
+          })
         }
         if (p === '/api/shared') {
           stats.sharedReqs++
-          if (stats.sharedReqs <= scenario.sharedFailCount) {
+          if (stats.bootstrapSucceeded) stats.postBootSharedReqs++
+          if (scenario.sharedHandler) return scenario.sharedHandler(req, res, stats)
+          if (stats.sharedReqs <= (scenario.sharedFailCount || 0)) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          if (stats.bootstrapSucceeded && stats.postBootSharedReqs <= (scenario.postBootSharedFailCount || 0)) {
             return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
           }
           return sendJson(res, [])
@@ -1102,6 +1184,118 @@ async function runBrowserTests() {
       assert.equal(hasInlineError, false, 'S4 HostsPage must not stay stuck in error state after early requests failed')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S4 (4 consecutive failures + askEarly siblings -> clean recovery): ok')
+    })
+
+    // -----------------------------------------------------------------------
+    // Scenario 4b: Forced post-bootstrap 503 on first /api/hosts, /api/sessions,
+    //              and /api/shared -> silent retry recovers with zero error bar
+    //              ever shown and bounded request counts.
+    // -----------------------------------------------------------------------
+    await runScenario(async () => {
+      const dest = '/?q=prod-post503#hosts-s4b'
+      scenario = {
+        bootstrapHandler: (req, res, n) => {
+          if (n === 1) return sendJson(res, { error: 'restarting' }, 503)
+          sendJson(res, bootPayload())
+        },
+        postBootHostsFailCount: 1,
+        postBootSessionsFailCount: 1,
+        postBootSharedFailCount: 1,
+      }
+      const observeErrorsInit = `
+        window.__corralLoadRetry = { silentDelaysMs: [120, 240, 480], maxDelayMs: 1200 };
+        window.__everSawErrorBar = false;
+        const checkErr = () => {
+          if (document.querySelector('.inline-error, .hosts-stale-bar')) {
+            window.__everSawErrorBar = true;
+          }
+        };
+        const obs = new MutationObserver(checkErr);
+        window.addEventListener('DOMContentLoaded', () => {
+          checkErr();
+          obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+        });
+      `
+      await openScenario(dest, { baseMs: 100, maxMs: 300, revealErrorMs: 3000 }, observeErrorsInit)
+      await waitFor(`document.body.innerText.includes('prod-box-01')`, 'S4b HostsPage rendered host after post-bootstrap 503', 8000)
+      // Wait briefly to confirm sessions/shared also settled cleanly without storms
+      await waitCondition(
+        () => stats.postBootHostsReqs >= 2 && stats.postBootSessionsReqs >= 2 && stats.postBootSharedReqs >= 2,
+        'S4b all three post-bootstrap endpoints retried and succeeded',
+        5000,
+      )
+      const everSawErrorBar = await evalJS(`window.__everSawErrorBar || !!document.querySelector('.inline-error, .hosts-stale-bar')`)
+      assert.equal(everSawErrorBar, false, 'S4b single post-bootstrap 503 must recover silently without showing any error bar')
+      assert.ok(stats.postBootHostsReqs >= 2 && stats.postBootHostsReqs <= 4, `S4b hosts reqs bounded (got ${stats.postBootHostsReqs})`)
+      assert.ok(stats.postBootSessionsReqs >= 2 && stats.postBootSessionsReqs <= 4, `S4b sessions reqs bounded (got ${stats.postBootSessionsReqs})`)
+      assert.ok(stats.postBootSharedReqs >= 2 && stats.postBootSharedReqs <= 4, `S4b shared reqs bounded (got ${stats.postBootSharedReqs})`)
+      await assertNoReloadAndSingleBoot(dest)
+      console.log(`S4b (forced post-bootstrap 503 -> silent recovery, reqs=${stats.postBootHostsReqs}/${stats.postBootSessionsReqs}/${stats.postBootSharedReqs}): ok`)
+    })
+
+    // -----------------------------------------------------------------------
+    // Scenario 4c: Continuous N failures on /api/hosts -> error bar appears
+    //              after silent retries, then service recovers -> error bar
+    //              disappears automatically without clicking Retry; bounded reqs.
+    // -----------------------------------------------------------------------
+    await runScenario(async () => {
+      const dest = '/?q=prod-recover#hosts-s4c'
+      let allowHosts = false
+      scenario = {
+        bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+        hostsHandler: (_req, res) => {
+          if (!allowHosts) {
+            return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          }
+          return sendJson(res, [
+            {
+              id: 1,
+              name: 'prod-box-01',
+              address: '10.0.0.11',
+              port: 22,
+              username: 'alice',
+              auth: 'key',
+              credential_id: 1,
+              jump_host_id: null,
+              persistence: 'herdr',
+              tmux_session: '',
+              herdr_session: '',
+              created_at: 1700000000,
+              updated_at: 1700000000,
+              last_connected_at: 0,
+              version: 1,
+              host_key_trusted: true,
+            },
+          ])
+        },
+      }
+      const cfgInit = `
+        window.__corralLoadRetry = { silentDelaysMs: [80, 150, 250], maxDelayMs: 600 };
+      `
+      await openScenario(dest, { baseMs: 100, maxMs: 300, revealErrorMs: 3000 }, cfgInit)
+      // Wait for error bar to appear after silent retries exhaust (1 initial + 3 silent = 4 failures)
+      await waitFor(`!!document.querySelector('.inline-error')`, 'S4c error bar shown after silent retries exhausted', 8000)
+      assert.ok(
+        stats.postBootHostsReqs >= 4,
+        `S4c must complete 3 silent retries before showing error (postBootHostsReqs=${stats.postBootHostsReqs})`,
+      )
+      const reqsAtReveal = stats.postBootHostsReqs
+      // Wait for at least one post-reveal automatic retry while still failing
+      await waitCondition(() => stats.postBootHostsReqs > reqsAtReveal, 'S4c keeps auto-retrying after error is shown', 5000)
+      // Now let the server recover — DO NOT click Retry!
+      allowHosts = true
+      await waitFor(
+        `document.body.innerText.includes('prod-box-01') && !document.querySelector('.inline-error')`,
+        'S4c error bar disappears automatically after recovery without clicking',
+        8000,
+      )
+      await new Promise((r) => setTimeout(r, 300))
+      assert.ok(
+        stats.postBootHostsReqs >= 5 && stats.postBootHostsReqs <= 12,
+        `S4c hosts requests must stay bounded (no retry storm), got ${stats.postBootHostsReqs}`,
+      )
+      await assertNoReloadAndSingleBoot(dest)
+      console.log(`S4c (continuous 503 -> error shown -> auto-recovered without click, reqs=${stats.postBootHostsReqs}): ok`)
     })
 
     // -----------------------------------------------------------------------
@@ -1421,6 +1615,189 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2, 'S13 must issue exactly one fresh replacement request')
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log(`S13 (hung askEarly aborted on foreground resume in ${elapsedMs}ms): ok`)
+    })
+
+    // -----------------------------------------------------------------------
+    // Scenario 14: Host-component (corrald) first-load recovery in status bar
+    //              and host card, unavailable single-request, and late former-host answer
+    // -----------------------------------------------------------------------
+    const makeAgentSessions = () => [
+      {
+        id: 'sess-1',
+        host_id: 1,
+        host_name: 'prod-box-01',
+        state: 'running',
+        persistence: 'herdr',
+        herdr_session: 'main',
+        created_at: 1700000010,
+        viewers: 1,
+        cols: 80,
+        rows: 24,
+        title: 'box-1',
+        watching: 0,
+        meta: {
+          t: 'herdr',
+          session: 'main',
+          workspaces: [{ id: 'w1', label: 'w1', agents: [{ pane_id: 'p1', agent: 'claude', status: 'idle', title: 'agent-host-1', cwd: '/w', round: 1 }] }],
+        },
+      },
+      {
+        id: 'sess-2',
+        host_id: 2,
+        host_name: 'prod-box-02',
+        state: 'running',
+        persistence: 'herdr',
+        herdr_session: 'main-2',
+        created_at: 1700000020,
+        viewers: 1,
+        cols: 80,
+        rows: 24,
+        title: 'box-2',
+        watching: 0,
+        meta: {
+          t: 'herdr',
+          session: 'main-2',
+          workspaces: [{ id: 'w2', label: 'w2', agents: [{ pane_id: 'p2', agent: 'claude', status: 'idle', title: 'agent-host-2', cwd: '/w', round: 1 }] }],
+        },
+      },
+    ]
+    const fastLoadRetryInit = `window.__corralLoadRetry = { silentDelaysMs: [60, 100, 160], maxDelayMs: 300, jitter: 0 };`
+    const updatingCorrald = {
+      state: 'updating',
+      version: '0.2.0',
+      latest_version: '0.3.0',
+      installed: true,
+      op: { id: 'op-1', kind: 'update', state: 'running', step: 'downloading' },
+    }
+    const runningCorrald = {
+      state: 'running',
+      version: '0.3.0',
+      latest_version: '0.3.0',
+      installed: true,
+    }
+
+    // S14a: Status bar item retries after two 503s and shows updating state without reload (errors stay silent)
+    await runScenario(async () => {
+      const dest = '/agents?s=sess-1&pane=p1&case=s14a'
+      scenario = {
+        bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+        sessionsHandler: (_req, res) => sendJson(res, makeAgentSessions()),
+        corraldHandler: (_req, res, hid, n) => {
+          if (hid === 1 && n <= 2) return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          if (hid === 1) return sendJson(res, updatingCorrald)
+          return sendJson(res, { error: 'not_found' }, 404)
+        },
+      }
+      await openScenario(dest, {}, fastLoadRetryInit)
+      await waitFor(`!!document.querySelector('.wb-status-corrald')`, 'S14a status bar corrald updating item after two 503s', 5000)
+      assert.ok((stats.corraldReqsByHost[1] || 0) >= 3, `S14a must retry after two 503s, got ${stats.corraldReqsByHost[1]}`)
+      const toastCount = await evalJS(`document.querySelectorAll('.toast.err').length`)
+      assert.equal(toastCount, 0, 'S14a status bar retry errors must stay silent')
+      const navInfo = await evalJS(`({
+        pathname: location.pathname,
+        bootSuccess: window.__bootSuccessCount,
+        navCount: performance.getEntriesByType('navigation').length,
+      })`)
+      assert.equal(navInfo.pathname, '/agents', 'S14a must stay on /agents')
+      assert.equal(navInfo.bootSuccess, 1, 'S14a bootstrap must succeed once')
+      assert.equal(navInfo.navCount, 1, 'S14a must not reload page')
+      assert.deepEqual(pageErrors, [], 'S14a no uncaught page exceptions')
+      console.log(`S14a (corrald status bar 503x2 -> updating appears without reload, reqs=${stats.corraldReqsByHost[1]}): ok`)
+    })
+
+    // S14b: Host card (CorraldSection) retries after two 503s and appears without reload
+    await runScenario(async () => {
+      const dest = '/hosts/1/edit?tab=tools&case=s14b#corrald'
+      scenario = {
+        bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+        corraldHandler: (_req, res, hid, n) => {
+          if (hid === 1 && n <= 2) return sendJson(res, { error: 'restarting', message: 'restarting' }, 503)
+          if (hid === 1) return sendJson(res, runningCorrald)
+          return sendJson(res, { error: 'not_found' }, 404)
+        },
+      }
+      await openScenario(dest, {}, fastLoadRetryInit)
+      await waitFor(`!!document.querySelector('#corrald')`, 'S14b host card #corrald after two 503s', 5000)
+      await new Promise((r) => setTimeout(r, 350))
+      assert.equal(stats.corraldReqsByHost[1], 3, `S14b host card must stop after 3rd attempt succeeds, got ${stats.corraldReqsByHost[1]}`)
+      const navInfo = await evalJS(`({
+        pathname: location.pathname,
+        hash: location.hash,
+        bootSuccess: window.__bootSuccessCount,
+        navCount: performance.getEntriesByType('navigation').length,
+      })`)
+      assert.equal(navInfo.pathname, '/hosts/1/edit', 'S14b must stay on /hosts/1/edit')
+      assert.equal(navInfo.hash, '#corrald', 'S14b must keep #corrald hash')
+      assert.equal(navInfo.bootSuccess, 1, 'S14b bootstrap must succeed once')
+      assert.equal(navInfo.navCount, 1, 'S14b must not reload page')
+      assert.deepEqual(pageErrors, [], 'S14b no uncaught page exceptions')
+      console.log('S14b (corrald host card 503x2 -> appears without reload, reqs=3): ok')
+    })
+
+    // S14c: Unavailable (404 / 403 / null) makes exactly one request and never retries
+    for (const [label, dest, status, body] of [
+      ['404-statusbar', '/agents?s=sess-1&pane=p1&case=s14c-404', 404, { error: 'not_found' }],
+      ['403-hostcard', '/hosts/1/edit?tab=tools&case=s14c-403', 403, { error: 'forbidden' }],
+      ['null-hostcard', '/hosts/1/edit?tab=tools&case=s14c-null', 200, null],
+    ]) {
+      await runScenario(async () => {
+        scenario = {
+          bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+          sessionsHandler: (_req, res) => sendJson(res, makeAgentSessions()),
+          corraldHandler: (_req, res) => sendJson(res, body, status),
+        }
+        await openScenario(dest, {}, fastLoadRetryInit)
+        await waitCondition(() => (stats.corraldReqsByHost[1] || 0) >= 1, `S14c-${label} first corrald request`, 5000)
+        await new Promise((r) => setTimeout(r, 500))
+        assert.equal(stats.corraldReqsByHost[1], 1, `S14c-${label} unavailable must make exactly 1 request, got ${stats.corraldReqsByHost[1]}`)
+        const shown = await evalJS(`!!document.querySelector('.wb-status-corrald, #corrald')`)
+        assert.equal(shown, false, `S14c-${label} unavailable must not show status bar item or host card`)
+        console.log(`S14c-${label} (unavailable -> exactly 1 request): ok`)
+      })
+    }
+
+    // S14d: Late answer for former host (host 1) after switching to host 2 shows nothing for host 2
+    await runScenario(async () => {
+      const dest = '/agents?s=sess-1&pane=p1&case=s14d'
+      let host1Res = null
+      let host1Closed = false
+      scenario = {
+        bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),
+        sessionsHandler: (_req, res) => sendJson(res, makeAgentSessions()),
+        corraldHandler: (_req, res, hid) => {
+          if (hid === 1) {
+            host1Res = res
+            res.on('close', () => {
+              host1Closed = true
+            })
+            stats.openHolders.push(() => res.destroy())
+            return // hold host 1 response until after host switches to 2
+          }
+          return sendJson(res, { error: 'not_found' }, 404)
+        },
+      }
+      await openScenario(dest, {}, fastLoadRetryInit)
+      await waitCondition(() => host1Res !== null, 'S14d host 1 corrald request in flight', 5000)
+      // Switch to agent on host 2 inside the SPA (no page reload)
+      await evalJS(`(() => {
+        const rows = [...document.querySelectorAll('.agent-row, [data-agent-key], button, a')];
+        const hit = rows.find((el) => (el.textContent || '').includes('agent-host-2'));
+        if (!hit) throw new Error('agent-host-2 row not found');
+        hit.click();
+      })()`)
+      await waitCondition(() => (stats.corraldReqsByHost[2] || 0) >= 1, 'S14d host 2 corrald request issued after switching', 5000)
+      // Attempt to deliver the late answer for host 1 (even if not yet closed)
+      if (host1Res && !host1Res.writableEnded && !host1Closed) {
+        try {
+          sendJson(host1Res, updatingCorrald)
+        } catch {
+          /* already aborted */
+        }
+      }
+      await new Promise((r) => setTimeout(r, 350))
+      const shown = await evalJS(`!!document.querySelector('.wb-status-corrald')`)
+      assert.equal(shown, false, 'S14d late answer for former host 1 must not show status bar item for host 2')
+      console.log('S14d (late answer for former host shows nothing for new host): ok')
     })
 
     // -----------------------------------------------------------------------

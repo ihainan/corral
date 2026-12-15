@@ -8,7 +8,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, SquareTerminal, X } from 'lucide-react'
-import { api, ApiError, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
+import { api, ApiError, authGen, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
@@ -65,7 +65,7 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { countSummaryAgents, noteSessions, paneName, sessionAgents, waitingAgents } from '../terminal/agents'
+import { countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
@@ -667,10 +667,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         .catch(() => {})
       return
     }
-    api<SessionInfo[]>('GET', '/api/sessions')
+    const gen = authGen()
+    let at = 0
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, { onResponse: (r) => (at = readAt(r)) })
       .then((list) => {
-        if (!guard.acceptFetch(seq)) return
-        noteSessions(list)
+        if (!guard.acceptFetch(seq) || gen !== authGen()) return
+        noteSessions(list, at)
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
@@ -2960,15 +2962,37 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [ended, status, end, watch, gatewayStopped, adminEnded, goneByRestart, info?.persistence, info?.mux_session, savedChoiceKind])
   const endText = endBanner ? t(endBanner.textKey, endBanner.textParams) : ''
 
+  const sessionsMenuSeq = useRef(0)
+  const sessionsMenuCtl = useRef<AbortController | null>(null)
+  useEffect(
+    () => () => {
+      sessionsMenuSeq.current++
+      sessionsMenuCtl.current?.abort()
+      sessionsMenuCtl.current = null
+    },
+    [],
+  )
   const loadSessions = () => {
+    const seq = ++sessionsMenuSeq.current
+    sessionsMenuCtl.current?.abort()
+    const ctl = new AbortController()
+    sessionsMenuCtl.current = ctl
     setSessionsFailed(false)
     setSessions(null)
-    api<SessionInfo[]>('GET', '/api/sessions')
+    const gen = authGen()
+    let at = 0
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, { signal: ctl.signal, onResponse: (r) => (at = readAt(r)) })
       .then((l) => {
-        noteSessions(l)
+        if (seq !== sessionsMenuSeq.current || gen !== authGen() || ctl.signal.aborted) return
+        noteSessions(l, at)
         setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
-      .catch(() => setSessionsFailed(true))
+      .catch(() => {
+        if (seq === sessionsMenuSeq.current && gen === authGen() && !ctl.signal.aborted) setSessionsFailed(true)
+      })
+      .finally(() => {
+        if (sessionsMenuCtl.current === ctl) sessionsMenuCtl.current = null
+      })
   }
   // A phone's way between sessions (no tab bar there): each with what its
   // agents are at, and the ways the tab bar offers — the agents page, a new

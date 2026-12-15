@@ -391,3 +391,36 @@ export function pickSessionForHostFiles<S extends Pick<SessionInfo, 'id' | 'host
   }
   return fallback
 }
+
+// Merges a late /api/credentials response with locally generated or imported
+// keys and the currently selected credentialId so a retry finishing in the
+// background never drops a key the user just created or chose.
+export function mergeHostKeys<K extends { id: number }>(
+  fetched: readonly K[],
+  current: readonly K[],
+  localAdded: readonly K[],
+  selectedId: number | null,
+): K[] {
+  const seen = new Set<number>()
+  const out: K[] = []
+  for (const k of fetched) {
+    if (!seen.has(k.id)) {
+      seen.add(k.id)
+      out.push(k)
+    }
+  }
+  for (const k of localAdded) {
+    if (!seen.has(k.id)) {
+      seen.add(k.id)
+      out.push(k)
+    }
+  }
+  if (selectedId !== null && !seen.has(selectedId)) {
+    const sel = current.find((k) => k.id === selectedId)
+    if (sel) {
+      seen.add(sel.id)
+      out.push(sel)
+    }
+  }
+  return out
+}

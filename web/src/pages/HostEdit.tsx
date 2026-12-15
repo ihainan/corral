@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, isActiveSessionState, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
@@ -8,7 +9,7 @@ import { navigate, onNavigate } from '../router'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
-import { hasDuplicateHostName, hostDisambiguationText, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
+import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
@@ -26,6 +27,9 @@ export function HostEditPage({ id }: { id?: number }) {
   const toast = useToast()
   const editing = id !== undefined
   const [loaded, setLoaded] = useState(!editing)
+  const [hostLoadError, setHostLoadError] = useState('')
+  const loadedRef = useRef(!editing)
+  loadedRef.current = loaded
   const [name, setName] = useState('')
   const [address, setAddress] = useState('')
   const [port, setPort] = useState('22')
@@ -121,12 +125,20 @@ export function HostEditPage({ id }: { id?: number }) {
   // count is of another form, dropped, and nothing saved on it.)
   const formRev = useRef(0)
 
+  const keysLoadedRef = useRef(false)
+  const localAddedKeysRef = useRef<KeyCred[]>([])
+  const credentialIdRef = useRef<number | null>(null)
+  credentialIdRef.current = credentialId
+  const hostsRef = useRef<Host[] | null>(null)
+  hostsRef.current = hosts
+  const keysCtlRef = useRef<LoadRetryController | null>(null)
+  const hostsCtlRef = useRef<LoadRetryController | null>(null)
+  const hostCtlRef = useRef<LoadRetryController | null>(null)
+
   // The user's hosts, for the jump host choice.
   const loadHosts = useCallback(() => {
     setHostsFailed(false)
-    api<Host[]>('GET', '/api/hosts')
-      .then(setHosts)
-      .catch(() => setHostsFailed(true))
+    hostsCtlRef.current?.retryNow()
   }, [])
 
   const fill = useCallback((h: Host, hintSeq?: number) => {
@@ -151,18 +163,57 @@ export function HostEditPage({ id }: { id?: number }) {
     setInstallHintsMuted(muted)
     setSavedHost(h)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null, tmuxSocket: h.tmux_socket ?? '' }
+    loadedRef.current = true
+    setHostLoadError('')
     setLoaded(true)
   }, [])
 
-  const loadKeys = () => {
+  const loadKeys = useCallback(() => {
     setKeysFailed(false)
-    api<KeyCred[]>('GET', '/api/credentials')
-      .then(setKeys)
-      .catch(() => setKeysFailed(true))
-  }
+    keysCtlRef.current?.retryNow()
+  }, [])
+
   useEffect(() => {
-    loadKeys()
-    loadHosts()
+    const cleanups: (() => void)[] = []
+    keysLoadedRef.current = false
+    const keysCtl = createLoadRetryController<KeyCred[]>({
+      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => keysLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid keys payload')
+        keysLoadedRef.current = true
+        setKeys((prev) => mergeHostKeys(list, prev, localAddedKeysRef.current, credentialIdRef.current))
+        setKeysFailed(false)
+      },
+      onError: () => {
+        setKeysFailed(true)
+      },
+    })
+    keysCtlRef.current = keysCtl
+    cleanups.push(bindLoadRetryBrowserEvents(keysCtl, onAuthChange))
+    keysCtl.trigger()
+
+    const hostsCtl = createLoadRetryController<Host[]>({
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => hostsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid hosts payload')
+        hostsRef.current = list
+        setHosts(list)
+        setHostsFailed(false)
+      },
+      onError: () => {
+        setHostsFailed(true)
+      },
+    })
+    hostsCtlRef.current = hostsCtl
+    cleanups.push(bindLoadRetryBrowserEvents(hostsCtl, onAuthChange))
+    hostsCtl.trigger()
+
     if (!editing) {
       if (typeof window !== 'undefined') {
         const keyParam = new URLSearchParams(window.location.search).get('key')
@@ -172,23 +223,62 @@ export function HostEditPage({ id }: { id?: number }) {
           setCredentialId(parsedKey)
         }
       }
-      return
+      return () => {
+        for (const fn of cleanups) fn()
+        if (keysCtlRef.current === keysCtl) keysCtlRef.current = null
+        if (hostsCtlRef.current === hostsCtl) hostsCtlRef.current = null
+      }
     }
-    const hintSeq = installHintSyncSeq()
-    api<Host>('GET', '/api/hosts/' + id)
-      .then((h) => fill(h, hintSeq))
-      .catch((e) => {
-        toast(errorText(e), true)
-        navigate('/', true)
-      })
-    api<SessionInfo[]>('GET', '/api/sessions')
-      .then((list) => {
+
+    loadedRef.current = false
+    setLoaded(false)
+    setHostLoadError('')
+    let hintSeq = installHintSyncSeq()
+    const hostCtl = createLoadRetryController<Host>({
+      load: (signal) => {
+        hintSeq = installHintSyncSeq()
+        return api<Host>('GET', '/api/hosts/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
+      hasData: () => loadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (h) => {
+        if (!h || typeof h !== 'object' || typeof h.id !== 'number') throw new Error('invalid host payload')
+        fill(h, hintSeq)
+      },
+      onError: ({ error: e }) => {
+        setHostLoadError(errorText(e))
+      },
+    })
+    hostCtlRef.current = hostCtl
+    cleanups.push(bindLoadRetryBrowserEvents(hostCtl, onAuthChange))
+    hostCtl.trigger()
+
+    let sessLoaded = false
+    const sessCtl = createLoadRetryController<SessionInfo[]>({
+      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => sessLoaded,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (list) => {
+        if (!Array.isArray(list)) throw new Error('invalid sessions payload')
+        sessLoaded = true
         const running = list.filter((s) => s.host_id === id && isActiveSessionState(s.state))
         setHasActiveSession(running.length > 0)
         setHasRunningAgents(running.some((s) => sessionHasAgents(s, sessionAgents(s))))
-      })
-      .catch(() => {})
-  }, [editing, id, toast, fill, loadHosts])
+      },
+      onError: () => {},
+    })
+    cleanups.push(bindLoadRetryBrowserEvents(sessCtl, onAuthChange))
+    sessCtl.trigger()
+
+    return () => {
+      for (const fn of cleanups) fn()
+      if (keysCtlRef.current === keysCtl) keysCtlRef.current = null
+      if (hostsCtlRef.current === hostsCtl) hostsCtlRef.current = null
+      if (hostCtlRef.current === hostCtl) hostCtlRef.current = null
+    }
+  }, [editing, id, fill])
 
   const reopen = async () => {
     if (busy) return
@@ -211,7 +301,8 @@ export function HostEditPage({ id }: { id?: number }) {
     setGenerating(true)
     try {
       const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(name), mode: 'generate' })
-      setKeys((ks) => [...ks, k])
+      localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
+      setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
       setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
       formRev.current++ // (now, not after the render: a check answering meanwhile is of the key before)
       setCredentialId(k.id)
@@ -622,6 +713,7 @@ export function HostEditPage({ id }: { id?: number }) {
       }
     })
     if (succeededIds.size > 0) {
+      localAddedKeysRef.current = localAddedKeysRef.current.filter((k) => !succeededIds.has(k.id))
       setKeys((ks) => ks.filter((k) => !succeededIds.has(k.id)))
       setGeneratedKeyIds((ids) => ids.filter((kid) => !succeededIds.has(kid)))
     }
@@ -640,7 +732,21 @@ export function HostEditPage({ id }: { id?: number }) {
     setLeavePrompt(false)
     navigate('/')
   }
-  if (!loaded) return <main className="page page-form"><p className="loading">{t('common.loading')}</p></main>
+  if (!loaded) {
+    return (
+      <main className="page page-form">
+        <div className="page-head">
+          <BackButton onClick={requestLeave} />
+          <h1>{t('host.editTitle')}</h1>
+        </div>
+        {hostLoadError ? (
+          <LoadError text={hostLoadError} onRetry={() => hostCtlRef.current?.retryNow()} />
+        ) : (
+          <p className="loading">{t('common.loading')}</p>
+        )}
+      </main>
+    )
+  }
 
   return (
     <main className="page page-form">
@@ -994,6 +1100,7 @@ export function HostEditPage({ id }: { id?: number }) {
         <ImportDialog
           onClose={() => setImporting(false)}
           onDone={(k) => {
+            localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
             formRev.current++
             setCredentialId(k.id)
@@ -1037,6 +1144,7 @@ export function HostEditPage({ id }: { id?: number }) {
             ...(editing && version !== undefined ? { version } : {}),
           })}
           onKeyCreated={(k) => {
+            localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
             setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
           }}
