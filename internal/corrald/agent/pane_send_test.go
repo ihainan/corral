@@ -1917,8 +1917,15 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 	idleSuggestionScreen := "● Previous reply\n\n" + rule + "\n❯ Try \"explain this codebase\"\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	paletteScreen := "  /compact   Compact conversation\n  /clear     Clear conversation\n"
 	mainPastedScreen := "● Previous reply\n\n" + rule + "\n❯ /compact\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainHintScreen := "● Previous reply\n\n" + rule + "\n❯ /compact [instructions]\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainModifiedScreen := "● Previous reply\n\n" + rule + "\n❯ /clear something else\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainEmptyScreen := "● Previous reply\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
+	longSlice := strings.Repeat("abcdefghij", 21) // 210 chars >= 200, substring of squeezed longCmd
+	mainLongSliceScreen := "● Previous reply\n\n" + rule + "\n❯ " + longSlice + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	questionScreen := "Do you want to run `ls`?\n\n  ❯ 1. Yes\n    2. No\n"
 	subagentScreen := rule + "\n❯ Message @worker…\n" + rule + "\n  ◯ main\n  ● worker  doing work\n"
+	listScreen := rule + "\n❯ \n" + rule + "\n  ❯ ● main\n  ↑/↓ to select · Enter to switch\n"
 	afterEnterScreen := "● Compacted\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 
 	writeSess := func(t *testing.T, home string, pid, start int64, status, wf string) {
@@ -1932,6 +1939,9 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 
 	cases := []struct {
 		name              string
+		gate              string // default "free"
+		msg               string // default "/compact"
+		initStatus        string // default "idle" (use "<empty>" for explicit "")
 		pasteStatus       string
 		pasteWF           string
 		screenAfterPolls  int // 1-based palette poll number when screen transitions (0 = never)
@@ -1939,9 +1949,13 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 		thenAfterPolls    int // a second transition, after nextScreen (0 = none)
 		thenScreen        string
 		tornSessAtPoll    int // the session file is half written at this poll, whole again at the next (0 = never)
+		emptyStatusAtPoll int // session file has valid sessionId but empty status at this poll (0 = never)
+		emptyStatusKeep   bool
 		statusAfterPolls  int // 1-based palette poll number when session status transitions (0 = never)
 		nextStatus        string
 		nextWF            string
+		retryScreen       string        // when non-empty, 1st Enter is dropped and taken() retry sees this screen
+		clockStepPerPoll  time.Duration // advances fake nowFn on every palette poll
 		wantExit          int
 		wantEscapes       int
 		wantEnters        int
@@ -1964,6 +1978,43 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantEscapes:       1,
 			wantEnters:        1,
 			wantPaletteSleeps: 12,
+		},
+		{
+			name:              "greyed_arg_hint_succeeds",
+			screenAfterPolls:  1,
+			nextScreen:        mainHintScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "long_command_200char_slice_succeeds",
+			msg:               longCmd,
+			screenAfterPolls:  1,
+			nextScreen:        mainLongSliceScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "box_modified_by_user_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainModifiedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "box_empty_after_escape_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainEmptyScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
 		},
 		{
 			name:              "dialog_open_waits_for_both_main_and_idle",
@@ -2001,12 +2052,52 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantPaletteSleeps: 5,
 		},
 		{
+			name:              "empty_status_mid_poll_retries_then_succeeds",
+			emptyStatusAtPoll: 2,
+			screenAfterPolls:  4,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 4,
+		},
+		{
+			name:              "empty_status_persists_refuses_16_no_enter",
+			emptyStatusAtPoll: 1,
+			emptyStatusKeep:   true,
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "legacy_empty_status_before_escape_succeeds",
+			initStatus:        "<empty>",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
 			name:              "never_closes_times_out_16_no_enter",
 			screenAfterPolls:  0,
 			wantExit:          16,
 			wantEscapes:       1,
 			wantEnters:        0,
 			wantPaletteSleeps: gatedPaletteIters,
+		},
+		{
+			name:              "slow_screen_reads_hit_3s_deadline_no_enter",
+			screenAfterPolls:  0,
+			clockStepPerPoll:  800 * time.Millisecond,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 4, // 4 × 800ms = 3.2s > 3s deadline
 		},
 		{
 			name:              "approval_prompt_during_wait_5_no_enter",
@@ -2038,14 +2129,97 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantEnters:        0,
 			wantPaletteSleeps: 3,
 		},
+		{
+			name:              "list_during_wait_16_no_enter",
+			screenAfterPolls:  3,
+			nextScreen:        listScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "idle_gate_delay_0_succeeds",
+			gate:              "idle",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "idle_gate_delay_600ms_succeeds",
+			gate:              "idle",
+			screenAfterPolls:  12,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 12,
+		},
+		{
+			name:              "idle_gate_busy_after_paste_refuses_5_no_escape",
+			gate:              "idle",
+			pasteStatus:       "busy",
+			wantExit:          5,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "idle_gate_busy_during_wait_refuses_5_no_enter",
+			gate:              "idle",
+			statusAfterPolls:  3,
+			nextStatus:        "busy",
+			wantExit:          5,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "taken_retry_palette_reopened_no_second_escape_16",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       paletteScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "taken_retry_box_changed_no_second_enter_16",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       mainModifiedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
 	}
 
 	for _, tc := range cases {
+		gate := tc.gate
+		if gate == "" {
+			gate = "free"
+		}
+		msg := tc.msg
+		if msg == "" {
+			msg = "/compact"
+		}
+		initStatus := tc.initStatus
+		if initStatus == "" {
+			initStatus = "idle"
+		} else if initStatus == "<empty>" {
+			initStatus = ""
+		}
+
 		t.Run("herdr/"+tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			uid := uint32(os.Geteuid())
 			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
-			writeSess(t, home, pid, start, "idle", "")
+			writeSess(t, home, pid, start, initStatus, "")
 			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
 			if err != nil {
 				t.Fatal(err)
@@ -2056,13 +2230,21 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			curScreen := idleSuggestionScreen
 			escapes := 0
 			enters := 0
+			readsAfterEnter := 0
 			paletteSleeps := 0
+			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
 			sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
 				mu.Lock()
 				defer mu.Unlock()
 				switch method {
 				case "pane.read":
+					if enters > 0 && tc.retryScreen != "" {
+						readsAfterEnter++
+						if readsAfterEnter >= 12 {
+							curScreen = tc.retryScreen
+						}
+					}
 					return map[string]any{"read": map[string]any{"text": curScreen}}, nil
 				case "pane.send_text":
 					curScreen = paletteScreen
@@ -2078,7 +2260,9 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 							escapes++
 						case "enter":
 							enters++
-							curScreen = afterEnterScreen
+							if tc.retryScreen == "" {
+								curScreen = afterEnterScreen
+							}
 						}
 					}
 					return map[string]any{"ok": true}, nil
@@ -2088,15 +2272,28 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
 			ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
 			ps.SetRuntimeDirForTest(t.TempDir())
+			ps.nowFn = func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return fakeNow
+			}
 			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
 				mu.Lock()
 				defer mu.Unlock()
 				if escapes > 0 && d == gatedPaletteStep {
 					paletteSleeps++
+					if tc.clockStepPerPoll > 0 {
+						fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+					}
 					if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
 						_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
 					} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
-						writeSess(t, home, pid, start, "idle", "")
+						writeSess(t, home, pid, start, initStatus, "")
+					}
+					if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
+						writeSess(t, home, pid, start, "", "")
+					} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
+						writeSess(t, home, pid, start, initStatus, "")
 					}
 					if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
 						writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
@@ -2111,7 +2308,6 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 				return nil
 			}
 
-			msg := "/compact"
 			res := ps.Send(context.Background(), proto.PaneSendParams{
 				OpID:    proto.NewOpID(time.Now()),
 				Mode:    "herdr",
@@ -2122,7 +2318,7 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 				SID:     sid,
 				LenSpec: strconv.Itoa(len(msg)),
 				Text:    []byte(msg),
-				Gate:    "free",
+				Gate:    gate,
 			})
 			mu.Lock()
 			gotEsc, gotEnt, gotSleeps := escapes, enters, paletteSleeps
@@ -2140,7 +2336,7 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			uid := uint32(os.Geteuid())
 			const fakeTTY = "/dev/pts/99"
 			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "tmux", "%1", sid, fakeTTY)
-			writeSess(t, home, pid, start, "idle", "")
+			writeSess(t, home, pid, start, initStatus, "")
 			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
 			if err != nil {
 				t.Fatal(err)
@@ -2160,10 +2356,15 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			screenFile := filepath.Join(stateDir, "screen.txt")
 			paletteFile := filepath.Join(stateDir, "palette.txt")
 			afterFile := filepath.Join(stateDir, "after.txt")
+			retryFile := filepath.Join(stateDir, "retry.txt")
+			enterCountFile := filepath.Join(stateDir, "enter_reads")
 			keysLog := filepath.Join(stateDir, "keys.log")
 			_ = os.WriteFile(screenFile, []byte(idleSuggestionScreen), 0o600)
 			_ = os.WriteFile(paletteFile, []byte(paletteScreen), 0o600)
 			_ = os.WriteFile(afterFile, []byte(afterEnterScreen), 0o600)
+			if tc.retryScreen != "" {
+				_ = os.WriteFile(retryFile, []byte(tc.retryScreen), 0o600)
+			}
 
 			fakeTmux := filepath.Join(binDir, "tmux")
 			tmuxSrc := filepath.Join(stateDir, "tmux_fake.go")
@@ -2172,6 +2373,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 func main() {
@@ -2193,6 +2395,18 @@ func main() {
 			fmt.Println("s1")
 		}
 	case "capture-pane":
+		if _, err := os.Stat(%q); err == nil {
+			if raw, rerr := os.ReadFile(%q); rerr == nil && strings.Contains(string(raw), "Enter\n") {
+				cntBytes, _ := os.ReadFile(%q)
+				cnt, _ := strconv.Atoi(strings.TrimSpace(string(cntBytes)))
+				cnt++
+				_ = os.WriteFile(%q, []byte(strconv.Itoa(cnt)), 0o600)
+				if cnt >= 12 {
+					b, _ := os.ReadFile(%q)
+					_ = os.WriteFile(%q, b, 0o600)
+				}
+			}
+		}
 		b, _ := os.ReadFile(%q)
 		os.Stdout.Write(b)
 	case "load-buffer":
@@ -2208,12 +2422,14 @@ func main() {
 			f.Close()
 		}
 		if key == "Enter" {
-			b, _ := os.ReadFile(%q)
-			_ = os.WriteFile(%q, b, 0o600)
+			if _, err := os.Stat(%q); err != nil {
+				b, _ := os.ReadFile(%q)
+				_ = os.WriteFile(%q, b, 0o600)
+			}
 		}
 	}
 }
-`, fakeTTY, screenFile, paletteFile, screenFile, keysLog, afterFile, screenFile)
+`, fakeTTY, retryFile, keysLog, enterCountFile, enterCountFile, retryFile, screenFile, screenFile, paletteFile, screenFile, keysLog, retryFile, afterFile, screenFile)
 			if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2226,6 +2442,8 @@ func main() {
 			tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
 			ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
 			ps.SetRuntimeDirForTest(t.TempDir())
+			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+			ps.nowFn = func() time.Time { return fakeNow }
 			paletteSleeps := 0
 			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
 				if d == gatedPastePause && tc.pasteStatus != "" {
@@ -2234,10 +2452,18 @@ func main() {
 				if d == gatedPaletteStep {
 					if raw, rerr := os.ReadFile(keysLog); rerr == nil && strings.Contains(string(raw), "Escape") {
 						paletteSleeps++
+						if tc.clockStepPerPoll > 0 {
+							fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+						}
 						if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
 							_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
 						} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
-							writeSess(t, home, pid, start, "idle", "")
+							writeSess(t, home, pid, start, initStatus, "")
+						}
+						if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
+							writeSess(t, home, pid, start, "", "")
+						} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
+							writeSess(t, home, pid, start, initStatus, "")
 						}
 						if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
 							writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
@@ -2253,7 +2479,6 @@ func main() {
 				return nil
 			}
 
-			msg := "/compact"
 			res := ps.Send(context.Background(), proto.PaneSendParams{
 				OpID:      proto.NewOpID(time.Now()),
 				Mode:      "tmux",
@@ -2266,7 +2491,7 @@ func main() {
 				SID:       sid,
 				LenSpec:   strconv.Itoa(len(msg)),
 				Text:      []byte(msg),
-				Gate:      "free",
+				Gate:      gate,
 			})
 			rawKeys, _ := os.ReadFile(keysLog)
 			gotEsc := strings.Count(string(rawKeys), "Escape\n")

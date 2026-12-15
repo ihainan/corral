@@ -802,6 +802,18 @@ const (
 		"────────────────────────────────────────────────────────\n" +
 		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 
+	claudeMainSlashPastedScreen = "● Previous reply\n\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"❯ /compact\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+	claudeMainSlashHintScreen = "● Previous reply\n\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"❯ /compact [instructions]\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
 	claudeSubagentScreen = "────────────────────────────────────────────────────────\n" +
 		"❯ Message @worker…\n" +
 		"────────────────────────────────────────────────────────\n" +
@@ -1002,7 +1014,7 @@ func TestConvoGatedTmuxParityClaude(t *testing.T) {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleScreen, "")
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
-		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, "free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact", 0)
 
@@ -1011,7 +1023,7 @@ func TestConvoGatedTmuxParityClaude(t *testing.T) {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleScreen, "")
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
-		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("600"), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, "free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact", 0)
@@ -2085,17 +2097,17 @@ func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
 		return raw[idx+len(endMarker):]
 	}
 
-	assertPaletteCase := func(name string, setup func(), wantExit int, wantPostPaste []byte) {
+	assertPaletteGateCase := func(name, gate string, setup func(), wantExit int, wantPostPaste []byte) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			setup()
 			h.resetInputLog()
-			shExit, shOut := h.runShell("free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
+			shExit, shOut := h.runShell(gate, h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
 			shIn := h.readInputLog()
 
 			setup()
 			h.resetInputLog()
-			goExit, goOut := h.runGo("free", h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
+			goExit, goOut := h.runGo(gate, h.session, h.paneID, h.agentPID, h.agentStart, sid, "8", nil, 0, "/compact")
 			goIn := h.readInputLogMatching(shIn)
 
 			if shExit != wantExit || goExit != wantExit {
@@ -2113,12 +2125,16 @@ func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
 			}
 		})
 	}
+	assertPaletteCase := func(name string, setup func(), wantExit int, wantPostPaste []byte) {
+		t.Helper()
+		assertPaletteGateCase(name, "free", setup, wantExit, wantPostPaste)
+	}
 
 	assertPaletteCase("delay_0ms_succeeds", func() {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleSuggestionScreen, "")
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
-		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, 0, []byte("\x1b\r"))
 
@@ -2126,10 +2142,25 @@ func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleSuggestionScreen, "")
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
-		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("600"), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, 0, []byte("\x1b\r"))
+
+	assertPaletteCase("greyed_arg_hint_succeeds", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashHintScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	assertPaletteCase("box_modified_after_escape_refuses_16_no_enter", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainPastedScreen), 0o600)
+	}, 16, []byte("\x1b"))
 
 	assertPaletteCase("never_closes_refuses_16_no_enter", func() {
 		h.setClaudeSession(sid, "idle", "")
@@ -2157,6 +2188,34 @@ func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeQuestionScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("200"), 0o600)
 	}, 16, []byte("\x1b"))
+
+	assertPaletteGateCase("idle_gate_delay_0ms_succeeds", "idle", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	assertPaletteGateCase("idle_gate_delay_600ms_succeeds", "idle", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashPastedScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.delay_ms"), []byte("600"), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	busySessJSON := fmt.Sprintf(
+		`{"pid":%d,"sessionId":%q,"procStart":"%d","status":"busy","waitingFor":""}`,
+		h.agentPID, sid, h.agentStart,
+	)
+	assertPaletteGateCase("idle_gate_busy_after_paste_refuses_5_no_escape", "idle", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.status_json"), []byte(busySessJSON), 0o600)
+	}, 5, []byte(""))
 }
 
 // TestConvoGatedHerdrPaletteWaitParity cross-validates the shell (convoGated
@@ -2237,11 +2296,16 @@ time.sleep(60)`, paneID, sockPath))
 	var recorded []recordedHerdrRPC
 	screen := ""
 	nextAfterPaste := ""
+	nextAfterPasteStatus := ""
+	nextAfterPasteWF := ""
 	nextAfterEsc := ""
 	nextAfterEscDelay := time.Duration(0)
 	nextAfterEscStatus := ""
 	nextAfterEscWF := ""
 	nextAfterEnter := ""
+	retryAfterEnterScreen := ""
+	enterSeen := false
+	readsAfterEnter := 0
 	runGen := 0
 
 	ln, err := net.Listen("unix", sockPath)
@@ -2318,11 +2382,22 @@ time.sleep(60)`, paneID, sockPath))
 				var resp map[string]any
 				switch req.Method {
 				case "pane.read":
+					if enterSeen && retryAfterEnterScreen != "" {
+						readsAfterEnter++
+						if readsAfterEnter >= 12 {
+							screen = retryAfterEnterScreen
+						}
+					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
 				case "pane.send_text":
 					if nextAfterPaste != "" {
 						screen = nextAfterPaste
 						nextAfterPaste = ""
+					}
+					if nextAfterPasteStatus != "" {
+						setSess(nextAfterPasteStatus, nextAfterPasteWF)
+						nextAfterPasteStatus = ""
+						nextAfterPasteWF = ""
 					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
 				case "pane.send_keys":
@@ -2361,9 +2436,12 @@ time.sleep(60)`, paneID, sockPath))
 							}
 						}
 					}
-					if len(keys) == 1 && keys[0] == "enter" && nextAfterEnter != "" {
-						screen = nextAfterEnter
-						nextAfterEnter = ""
+					if len(keys) == 1 && keys[0] == "enter" {
+						enterSeen = true
+						if nextAfterEnter != "" {
+							screen = nextAfterEnter
+							nextAfterEnter = ""
+						}
 					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
 				default:
@@ -2465,16 +2543,21 @@ if sub == "read":
 		return out
 	}
 
-	runCase := func(name string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
+	runGateCase := func(name, gate string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			// 1. Shell script run.
 			mu.Lock()
 			runGen++
 			recorded = nil
+			nextAfterPasteStatus = ""
+			nextAfterPasteWF = ""
+			retryAfterEnterScreen = ""
+			enterSeen = false
+			readsAfterEnter = 0
 			mu.Unlock()
 			setup()
-			cmdStr := convoGated("free", "herdr", "", paneID, sockPath, pid, start, sid, "8", nil, 0)
+			cmdStr := convoGated(gate, "herdr", "", paneID, sockPath, pid, start, sid, "8", nil, 0)
 			c := exec.Command("sh", "-c", cmdStr)
 			c.Env = append(os.Environ(), "HOME="+home, "PATH="+shimDir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+home)
 			c.Stdin = strings.NewReader("/compact")
@@ -2496,6 +2579,11 @@ if sub == "read":
 			mu.Lock()
 			runGen++
 			recorded = nil
+			nextAfterPasteStatus = ""
+			nextAfterPasteWF = ""
+			retryAfterEnterScreen = ""
+			enterSeen = false
+			readsAfterEnter = 0
 			mu.Unlock()
 			setup()
 			goRes := sender.Send(context.Background(), proto.PaneSendParams{
@@ -2508,7 +2596,7 @@ if sub == "read":
 				SID:     sid,
 				LenSpec: "8",
 				Text:    []byte("/compact"),
-				Gate:    "free",
+				Gate:    gate,
 			})
 			mu.Lock()
 			goWrites := writeRPCsOnly(recorded)
@@ -2528,6 +2616,10 @@ if sub == "read":
 			}
 		})
 	}
+	runCase := func(name string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
+		t.Helper()
+		runGateCase(name, "free", setup, wantExit, wantWrites)
+	}
 
 	pasteRPC := recordedHerdrRPC{Method: "pane.send_text", Params: map[string]any{"pane_id": paneID, "text": "\x1b[200~/compact\x1b[201~"}}
 	escRPC := recordedHerdrRPC{Method: "pane.send_keys", Params: map[string]any{"pane_id": paneID, "keys": []any{"esc"}}}
@@ -2538,7 +2630,7 @@ if sub == "read":
 		mu.Lock()
 		screen = claudeMainIdleSuggestionScreen
 		nextAfterPaste = claudePaletteScreen
-		nextAfterEsc = claudeMainPastedScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
 		nextAfterEscDelay = 0
 		nextAfterEscStatus = ""
 		nextAfterEscWF = ""
@@ -2551,13 +2643,39 @@ if sub == "read":
 		mu.Lock()
 		screen = claudeMainIdleSuggestionScreen
 		nextAfterPaste = claudePaletteScreen
-		nextAfterEsc = claudeMainPastedScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
 		nextAfterEscDelay = 600 * time.Millisecond
 		nextAfterEscStatus = ""
 		nextAfterEscWF = ""
 		nextAfterEnter = claudeMainIdleScreen
 		mu.Unlock()
 	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("greyed_arg_hint_succeeds", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashHintScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("box_modified_after_escape_refuses_16_no_enter", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC})
 
 	runCase("never_closes_refuses_16_no_enter", func() {
 		setSess("idle", "")
@@ -2597,4 +2715,73 @@ if sub == "read":
 		nextAfterEnter = ""
 		mu.Unlock()
 	}, 16, []recordedHerdrRPC{pasteRPC, escRPC})
+
+	runGateCase("idle_gate_delay_0ms_succeeds", "idle", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runGateCase("idle_gate_delay_600ms_succeeds", "idle", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 600 * time.Millisecond
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runGateCase("idle_gate_busy_after_paste_refuses_5_no_escape", "idle", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterPasteStatus = "busy"
+		nextAfterPasteWF = ""
+		nextAfterEsc = ""
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 5, []recordedHerdrRPC{pasteRPC})
+
+	runCase("taken_retry_palette_reopened_no_second_escape_16", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		retryAfterEnterScreen = claudePaletteScreen
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("taken_retry_box_changed_no_second_enter_16", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		retryAfterEnterScreen = claudeMainPastedScreen
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
 }

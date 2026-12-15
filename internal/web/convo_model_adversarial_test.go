@@ -241,20 +241,26 @@ func TestPickerEnterGate(t *testing.T) {
 				continue
 			}
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				log := filepath.Join(t.TempDir(), "keys")
+				dir := t.TempDir()
+				log := filepath.Join(dir, "keys")
+				wantFile := filepath.Join(dir, "want")
+				_ = os.WriteFile(wantFile, []byte("/model"), 0o600)
+				afterEscScreen := "────────────────────────\n❯ /model\n────────────────────────\n  ⏵⏵ auto mode on\n"
 				stubs := `
 kind=claude cx= gate=free cmd1=/ p=p1 sock=sock tsock= escaped=
+f=$CASE_WANT_FILE
 front() { [ "$CASE_FRONT" = true ]; }
 check_tmux_pane() { [ "$CASE_TMUX_OWNED" = true ]; }
 waiting() { st=$CASE_STATE wf=$CASE_WHY; [ -z "$escaped" ] || { st=idle; wf=; }; }
-owner() { o=$CASE_OWNER os=$CASE_SCREEN; [ -z "$escaped" ] || o=main; }
+owner() { o=$CASE_OWNER os=$CASE_SCREEN; [ -z "$escaped" ] || { o=main; os=$CASE_AFTER_SCREEN; }; }
 owned() { owner 1; [ "$o" = main ] || exit 16; }
+date() { echo 1000; }
 sleep() { :; }
 herdr() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=1; }
 tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=1; }
 `
 				c := exec.Command("sh", "-c", stubs+gate+"\ngate_enter\n")
-				c.Env = append(os.Environ(), "mode="+mode, "CASE_FRONT="+fmt.Sprint(tc.front), "CASE_TMUX_OWNED="+fmt.Sprint(tc.tmuxOwned), "CASE_STATE="+tc.state, "CASE_WHY="+tc.why, "CASE_OWNER="+tc.owner, "CASE_SCREEN="+tc.screen, "CASE_LOG="+log)
+				c.Env = append(os.Environ(), "mode="+mode, "CASE_FRONT="+fmt.Sprint(tc.front), "CASE_TMUX_OWNED="+fmt.Sprint(tc.tmuxOwned), "CASE_STATE="+tc.state, "CASE_WHY="+tc.why, "CASE_OWNER="+tc.owner, "CASE_SCREEN="+tc.screen, "CASE_AFTER_SCREEN="+afterEscScreen, "CASE_WANT_FILE="+wantFile, "CASE_LOG="+log)
 				out, err := c.CombinedOutput()
 				code := 0
 				if err != nil {
@@ -299,45 +305,103 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 	}
 	gate := frontOrExit + script[start:start+end]
 
+	rule := "────────────────────────────────────────────────────────"
 	paletteScr := "    /compact Compact conversation\n    /clear Clear conversation"
+	compactMainScr := rule + "\n❯ /compact\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	hintMainScr := rule + "\n❯ /compact [instructions]\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	modifiedMainScr := rule + "\n❯ /clear something else\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
+	longSliceScr := rule + "\n❯ " + strings.Repeat("abcdefghij", 21) + "\n" + rule + "\n  ⏵⏵ auto mode on\n"
 	questionScr := "Do you want to run ls?\n❯ 1. Yes\n  2. No"
 
 	for _, mode := range []string{"herdr", "tmux"} {
 		for _, tc := range []struct {
-			name        string
-			frontFailAt int // the poll at which the instance check fails once (0 = never)
-			flipAt      int // 1-based poll count when post-Escape state changes (0 = never)
-			nextOwner   string
-			nextState   string
-			nextWhy     string
-			nextScreen  string
-			wantExit    int
-			wantEscapes int
-			wantSleeps  int
+			name            string
+			gate            string // default "free"
+			msg             string // default "/compact"
+			initState       string // default "idle" (use "<empty>" for "")
+			frontFailAt     int    // the poll at which the instance check fails once (0 = never)
+			emptyStateAt    int    // poll at which waiting() returns empty status (0 = never)
+			emptyStateKeep  bool
+			flipAt          int // 1-based poll count when post-Escape state changes (0 = never)
+			nextOwner       string
+			nextState       string
+			nextWhy         string
+			nextScreen      string
+			dateStepPerPoll int // seconds to add to stub date per poll (0 = fixed 1000)
+			secondGatePal   bool
+			wantExit        int
+			wantEscapes     int
+			wantSleeps      int
 		}{
-			{"closes_at_poll_12", 0, 12, "main", "idle", "", ownerMain, 0, 1, 12},
-			{"instance_check_fails_once_then_closes", 2, 5, "main", "idle", "", ownerMain, 0, 1, 5},
-			{"never_closes_times_out_16", 0, 0, "none", "idle", "", paletteScr, 16, 1, 40},
-			{"approval_prompt_aborts_early_5", 0, 3, "none", "waiting", "permission prompt", questionScr, 5, 1, 3},
-			{"question_screen_aborts_early_16", 0, 3, "none", "idle", "", questionScr, 16, 1, 8},
-			{"subagent_aborts_at_once_16", 0, 3, "subagent", "idle", "", "", 16, 1, 3},
+			{name: "closes_at_poll_12", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12},
+			{name: "greyed_arg_hint_succeeds", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: hintMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "long_command_200char_slice_succeeds", msg: longCmd, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: longSliceScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "box_modified_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: modifiedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
+			{name: "instance_check_fails_once_then_closes", frontFailAt: 2, flipAt: 5, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 5},
+			{name: "empty_status_retries_then_succeeds", emptyStateAt: 2, flipAt: 4, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 4},
+			{name: "empty_status_persists_refuses_16", emptyStateAt: 1, emptyStateKeep: true, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
+			{name: "legacy_empty_status_succeeds", initState: "<empty>", flipAt: 1, nextOwner: "main", nextState: "", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "never_closes_times_out_16", flipAt: 0, nextOwner: "none", nextState: "idle", nextScreen: paletteScr, wantExit: 16, wantEscapes: 1, wantSleeps: 40},
+			{name: "clock_exceeds_3s_aborts_16", flipAt: 0, nextOwner: "none", nextState: "idle", nextScreen: paletteScr, dateStepPerPoll: 1, wantExit: 16, wantEscapes: 1, wantSleeps: 4},
+			{name: "approval_prompt_aborts_early_5", flipAt: 3, nextOwner: "none", nextState: "waiting", nextWhy: "permission prompt", nextScreen: questionScr, wantExit: 5, wantEscapes: 1, wantSleeps: 3},
+			{name: "question_screen_aborts_early_16", flipAt: 3, nextOwner: "none", nextState: "idle", nextScreen: questionScr, wantExit: 16, wantEscapes: 1, wantSleeps: 8},
+			{name: "subagent_aborts_at_once_16", flipAt: 3, nextOwner: "subagent", nextState: "idle", nextScreen: "", wantExit: 16, wantEscapes: 1, wantSleeps: 3},
+			{name: "list_aborts_at_once_16", flipAt: 3, nextOwner: "list", nextState: "idle", nextScreen: "", wantExit: 16, wantEscapes: 1, wantSleeps: 3},
+			{name: "idle_gate_closes_at_poll_12", gate: "idle", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12},
+			{name: "idle_gate_busy_refuses_5_no_escape", gate: "idle", initState: "busy", wantExit: 5, wantEscapes: 0, wantSleeps: 0},
+			{name: "second_gate_enter_no_second_escape_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGatePal: true, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				dir := t.TempDir()
 				keysLog := filepath.Join(dir, "keys")
 				sleepsLog := filepath.Join(dir, "sleeps")
+				wantFile := filepath.Join(dir, "want")
+				msg := tc.msg
+				if msg == "" {
+					msg = "/compact"
+				}
+				_ = os.WriteFile(wantFile, []byte(msg), 0o600)
+				gateName := tc.gate
+				if gateName == "" {
+					gateName = "free"
+				}
+				initState := tc.initState
+				if initState == "" {
+					initState = "idle"
+				} else if initState == "<empty>" {
+					initState = ""
+				}
+				tailCall := "\ngate_enter\n"
+				if tc.secondGatePal {
+					tailCall = "\ngate_enter\nsecond_call=1\ngate_enter\n"
+				}
 				stubs := `
-kind=claude cx= gate=free cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0
+kind=claude cx= cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0 second_call=0
+gate=$CASE_GATE
+f=$CASE_WANT_FILE
 front() { [ "$CASE_FRONT_FAILS_AT" = 0 ] || [ "$polls" != "$CASE_FRONT_FAILS_AT" ]; }
 check_tmux_pane() { return 0; }
+date() { echo $((1000 + polls * CASE_DATE_STEP)); }
 waiting() {
+  if [ "$escaped" -gt 0 ] && [ "$CASE_EMPTY_STATE_AT" -gt 0 ]; then
+    if [ "$CASE_EMPTY_STATE_KEEP" = true ] && [ "$polls" -ge "$CASE_EMPTY_STATE_AT" ]; then
+      st= wf=; return 0
+    elif [ "$polls" = "$CASE_EMPTY_STATE_AT" ]; then
+      st= wf=; return 0
+    fi
+  fi
   if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
     st=$CASE_NEXT_STATE wf=$CASE_NEXT_WHY
   else
-    st=idle wf=
+    st=$CASE_INIT_STATE wf=
   fi
 }
 owner() {
+  if [ "$second_call" = 1 ]; then
+    o=none os=$CASE_INIT_SCREEN
+    return 0
+  fi
   if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
     o=$CASE_NEXT_OWNER os=$CASE_NEXT_SCREEN
   else
@@ -349,12 +413,18 @@ sleep() { polls=$((polls + 1)); printf '%s\n' "$1" >>"$CASE_SLEEPS"; }
 herdr() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 `
-				c := exec.Command("sh", "-c", stubs+gate+"\ngate_enter\n")
+				c := exec.Command("sh", "-c", stubs+gate+tailCall)
 				c.Env = append(os.Environ(),
 					"mode="+mode,
+					"CASE_GATE="+gateName,
+					"CASE_WANT_FILE="+wantFile,
+					"CASE_INIT_STATE="+initState,
 					"CASE_INIT_SCREEN="+paletteScr,
 					"CASE_FLIP_AT="+strconv.Itoa(tc.flipAt),
 					"CASE_FRONT_FAILS_AT="+strconv.Itoa(tc.frontFailAt),
+					"CASE_EMPTY_STATE_AT="+strconv.Itoa(tc.emptyStateAt),
+					"CASE_EMPTY_STATE_KEEP="+fmt.Sprint(tc.emptyStateKeep),
+					"CASE_DATE_STEP="+strconv.Itoa(tc.dateStepPerPoll),
 					"CASE_NEXT_OWNER="+tc.nextOwner,
 					"CASE_NEXT_STATE="+tc.nextState,
 					"CASE_NEXT_WHY="+tc.nextWhy,

@@ -6334,14 +6334,22 @@ gate_enter() {
   # leaves the words typed where they are. Pressed only where the box is
   # not to be seen and the screen holds a list of commands — nothing else
   # of Claude Code's is ever answered this way.
-  if [ "$kind" = claude ] && [ -z "$cx" ] && [ "$gate" = free ] && [ "$cmd1" = / ]; then
+  if [ "$kind" = claude ] && [ -z "$cx" ] && { [ "$gate" = free ] || [ "$gate" = idle ]; } && [ "$cmd1" = / ] && [ "${_pesc:-0}" = 0 ]; then
     front_or_exit 16
     waiting
-    case $st:$wf in
-      title-unread:*|waiting:*)
-        # Its own palette may be a dialog; a question must stay unanswered.
-        [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
-    esac
+    if [ "$gate" = idle ]; then
+      case $st:$wf in
+        idle:*|'waiting:dialog open') ;;
+        *) exit 5 ;;
+      esac
+    else
+      case $st:$wf in
+        title-unread:*|waiting:*)
+          # Its own palette may be a dialog; a question must stay unanswered.
+          [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+      esac
+    fi
+    _pst=$st
     owner 1
     if [ "$o" = none ] && [ -n "$os" ] &&
       printf '%s\n' "$os" | awk 'PALETTEAWK'; then
@@ -6349,6 +6357,8 @@ gate_enter() {
         check_tmux_pane || exit 22
         case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
+      _pesc=1
+      [ -n "$_pst" ] && _phadst=1
       # (About 2 s at most; by the clock too, a look at a slow host being slow.
       # 300 ms of frames not known are let by: one may be half drawn.)
       _pn=0 _po=0 _pt=$(date +%s)
@@ -6363,16 +6373,38 @@ gate_enter() {
           *) _po=$((_po + 1)); [ "$_po" -lt 6 ] || exit 16; continue ;;
         esac
         waiting
-        case $st:$wf in
-          title-unread:*|waiting:*)
-            [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
-        esac
-        owner 1
-        if [ "$o" = main ]; then
-          [ "$st" = waiting ] || break
+        if [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
+          _po=$((_po + 1))
+          [ "$_po" -lt 6 ] || exit 16
           continue
         fi
-        [ "$o" = none ] || break
+        if [ "$gate" = idle ]; then
+          case $st:$wf in
+            idle:*|'waiting:dialog open') ;;
+            *) exit 5 ;;
+          esac
+        else
+          case $st:$wf in
+            title-unread:*|waiting:*)
+              [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+          esac
+        fi
+        owner 1
+        if [ "$o" = main ]; then
+          if ! palette_box_ok; then
+            _po=$((_po + 1))
+            [ "$_po" -lt 6 ] || exit 16
+            continue
+          fi
+          _po=0
+          if [ "$gate" = idle ]; then
+            [ "$st" = idle ] && break
+          else
+            [ "$st" = waiting ] || break
+          fi
+          continue
+        fi
+        [ "$o" = none ] || exit 16
         if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
           _po=0
           continue
@@ -6389,8 +6421,33 @@ gate_enter() {
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
+  if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
+    exit 16
+  fi
   owned 1 1
+  if [ "${_pesc:-0}" = 1 ]; then
+    palette_box_ok || exit 16
+  fi
   return 0
+}
+_pesc=0 _phadst=0
+palette_box_ok() {
+  [ -n "${f:-}" ] && [ -f "$f" ] || return 1
+  _pbx=$(printf '%s\n' "$os" | awk 'BOXAWK') || return 1
+  [ -n "$_pbx" ] || return 1
+  _pbs=$(printf '%s' "$_pbx" | awk 'SQUEEZEAWK')
+  _pbw=$(awk 'SQUEEZEAWK' "$f")
+  [ -n "$_pbs" ] && [ -n "$_pbw" ] || return 1
+  { printf '%s\n' "$_pbw"; printf '%s\n' "$_pbs"; } | awk '
+    NR == 1 { want = $0; next }
+    NR == 2 { box = $0 }
+    END {
+      if (want == "" || box == "") exit 1
+      if (index(box, want) == 1) exit 0
+      if (length(box) >= 200 && index(want, box) > 0) exit 0
+      exit 1
+    }
+  '
 }
 # A message to Claude Code, sent for sure (11-15). A path to a picture in
 # what is pasted, it reads that file before it puts anything in its box

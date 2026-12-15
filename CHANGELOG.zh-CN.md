@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:8005a3aa208e -->
+<!-- i18n-source: CHANGELOG.md sha256:aa743081e7bc -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -81,7 +81,7 @@
 
 ### 修复
 
-- 在较慢的主机上向 Claude Code 发送斜杠命令（如 `/compact`）时，若补全面板在按 `Escape` 后超过 300 毫秒才关闭，不再把命令留在输入框里不发送：`corrald` 与 SSH 受控发送脚本（覆盖 `tmux` 与 `herdr`）现均只发一次 `Escape` 并每 50 毫秒轮询确认（最多约 2 秒），面板关闭且焦点回到主输入框后立即继续发送；等待期间若出现审批、提问或其他状态则立即拒绝且不发回车。
+- 在较慢的主机上向 Claude Code 发送斜杠命令（包括菜单里的 `/compact` 等 `gate=idle` 命令）时，若补全面板在按 `Escape` 后超过 300 毫秒才关闭，不再把命令留在输入框里不发送：`corrald` 与 SSH 受控发送脚本（覆盖 `tmux` 与 `herdr`）现均在单次发送中最多按一次 `Escape`，并每 50 毫秒轮询确认（最多 40 次且不超过 3 秒实际耗时），确认面板已关闭、焦点回到主输入框且输入框里仍是待发命令（兼容末尾灰色参数提示或长文本的 ≥ 200 字符片段）后再按回车；若输入框内容被改动，或等待期间出现审批、提问或其他输入对象，则立即拒绝且不发回车。
 - 主机组件更新失败、旧版本恢复运行时，收到失败结果后立即重连的客户端不再被当作旧连接一起断开。`corrald` 现在先断开旧连接，再重新接受新连接。
 - 修复网关重启或部署后点击通知（或打开智能体深链接）「无反应」并静默落回上次打开智能体的问题：
   - **重启恢复与浏览器抢先重连均保留原会话编号且录屏不冲突**：`term.Manager.Start` 现支持在启动恢复（同时检查 `Running` 与 `Reconnecting` 活跃会话以避免与 SSH 重连并发产生重复终端）及浏览器抢先重连（`openTmux` 含仅传 `session_id` 请求及 `openHerdr`，均同时校验 `restoreFresh` 与 `DetachTimeout`）阶段沿用 `store.OpenTab` 中已持久化的 32 位十六进制随机 `SessionID`，使恢复后的 `herdr` 与 `tmux` 会话编号保持不变（通知链接、`/t/<id>` 终端链接、通知撤回/替换 tag 以及持久化审批回执均可跨重启继续有效）。通过 `0055_open_tabs_identity.sql` 在 `open_tabs` 原子持久化远端实例身份（`remote_id` 与 `remote_server`，对未记录身份的升级前旧记录安全失败），当远端同名会话被销毁重建（`tmux` 的 `#{session_id}` 变化或服务 PID 重启，或 `herdr` 目录/套接字变化）或发生编号冲突时分配新的随机编号；同时每段会话录屏改用独立随机 ID 并单独记录所属 `session_id`（`0056_recordings_session_id.sql`），避免复用原会话编号后触发录屏主键或 `.cast.gz` 文件冲突而丢失后续录屏。注意：`0055_open_tabs_identity.sql` 与 `0056_recordings_session_id.sql` 迁移会在启动时新增列，升级后若需回滚到更早版本，须先恢复升级前的数据库备份。

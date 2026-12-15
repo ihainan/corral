@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -27,16 +28,17 @@ const (
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
-	gatedPastePause    = 300 * time.Millisecond
-	gatedKeyPause      = 300 * time.Millisecond
-	gatedPaletteStep   = 50 * time.Millisecond
-	gatedPaletteIters  = 40
-	gatedPaletteOdd    = 6 // unrecognized frames in a row (300 ms) before giving up: one may be a redraw in progress
-	gatedScreenPause   = 700 * time.Millisecond
-	gatedPollStep      = 100 * time.Millisecond
-	gatedPastedIters   = 47
-	gatedTakenWaitIter = 30
-	gatedTakenChkIter  = 10
+	gatedPastePause     = 300 * time.Millisecond
+	gatedKeyPause       = 300 * time.Millisecond
+	gatedPaletteStep    = 50 * time.Millisecond
+	gatedPaletteIters   = 40
+	gatedPaletteTimeout = 3 * time.Second
+	gatedPaletteOdd     = 6 // unrecognized frames in a row (300 ms) before giving up: one may be a redraw in progress
+	gatedScreenPause    = 700 * time.Millisecond
+	gatedPollStep       = 100 * time.Millisecond
+	gatedPastedIters    = 47
+	gatedTakenWaitIter  = 30
+	gatedTakenChkIter   = 10
 )
 
 var (
@@ -59,6 +61,7 @@ type PaneSender struct {
 	stateRunDir        string
 	lockDirsOverridden bool
 	sleepFn            func(ctx context.Context, d time.Duration) error
+	nowFn              func() time.Time
 	lockTimeout        time.Duration
 
 	bufSeq atomic.Uint64
@@ -91,6 +94,7 @@ func NewPaneSender(loc *Locator, val *PathValidator, tmux *TmuxExecutor, herdr *
 		systemRunDir: fmt.Sprintf("/run/user/%d", uid),
 		stateRunDir:  stateRunDir,
 		sleepFn:      contextSleep,
+		nowFn:        time.Now,
 		lockTimeout:  defaultPaneLockTimeout,
 		paneLocks:    make(map[string]*paneLockSlot),
 	}
@@ -416,8 +420,10 @@ type gatedRun struct {
 	b0 string
 	b1 string
 
-	typing    bool
-	paneMoved bool
+	typing           bool
+	paneMoved        bool
+	paletteEscaped   bool
+	paletteHadStatus bool
 
 	// Semantic gate and refusal evidence state.
 	curSem             *convo.PromptSemantic
@@ -584,6 +590,38 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 
 func (r *gatedRun) sleep(d time.Duration) bool {
 	return r.ps.sleepFn(r.ctx, d) == nil
+}
+
+func (r *gatedRun) now() time.Time {
+	if r.ps != nil && r.ps.nowFn != nil {
+		return r.ps.nowFn()
+	}
+	return time.Now()
+}
+
+// paletteBoxMatches checks that the input box in r.osStr still holds the
+// command we pasted (used only after Escape dismissed a slash-command palette):
+// squeezed box text starts with squeezed target text (allowing trailing greyed
+// argument hints such as "/compact [instructions]"), or for very long prompts
+// that scroll in the box, squeezed box text is a substring of the target text
+// with at least 200 characters.
+func (r *gatedRun) paletteBoxMatches() bool {
+	if r.ls.isKeys || len(r.p.Text) == 0 {
+		return false
+	}
+	bx, ok := claudeBoxText(r.osStr)
+	if !ok || bx == "" {
+		return false
+	}
+	boxSq := claudeBoxSqueeze(bx)
+	wantSq := claudeBoxSqueeze(string(r.p.Text))
+	if boxSq == "" || wantSq == "" {
+		return false
+	}
+	if strings.HasPrefix(boxSq, wantSq) {
+		return true
+	}
+	return utf8.RuneCountInString(boxSq) >= 200 && strings.Contains(wantSq, boxSq)
 }
 
 func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
@@ -1309,7 +1347,7 @@ func (r *gatedRun) pasted() {
 }
 
 func (r *gatedRun) gateEnter() int {
-	if r.kind == "claude" && !r.pg.cx && r.pg.gate == "free" && r.cmd1 == '/' {
+	if r.kind == "claude" && !r.pg.cx && (r.pg.gate == "free" || r.pg.gate == "idle") && r.cmd1 == '/' && !r.paletteEscaped {
 		if !r.front() {
 			if r.paneMoved {
 				return exitTmuxPaneMoved
@@ -1320,11 +1358,16 @@ func (r *gatedRun) gateEnter() int {
 		if r.paneMoved {
 			return exitTmuxPaneMoved
 		}
-		if r.st == "title-unread" || r.st == "waiting" {
+		if r.pg.gate == "idle" {
+			if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
+				return 5
+			}
+		} else if r.st == "title-unread" || r.st == "waiting" {
 			if !(r.st == "waiting" && r.wf == "dialog open") {
 				return 5
 			}
 		}
+		hadStatus := r.st != ""
 		r.owner(true)
 		if r.paneMoved {
 			return exitTmuxPaneMoved
@@ -1342,11 +1385,15 @@ func (r *gatedRun) gateEnter() int {
 					return 6
 				}
 			}
-			// Poll up to ~2s (40 × 50ms) until the palette closes and focus
-			// returns to "main". Never resend Escape; abort at once if it has
+			r.paletteEscaped = true
+			r.paletteHadStatus = hadStatus
+			// Poll up to ~2s (40 × 50ms) and at most 3s wall-clock until the
+			// palette closes, focus returns to "main", and the input box still
+			// holds our command. Never resend Escape; abort at once if it has
 			// come to wait for an answer or another owner has the focus.
 			odd := 0
-			for n := 0; n < gatedPaletteIters; n++ {
+			started := r.now()
+			for n := 0; n < gatedPaletteIters && r.now().Sub(started) <= gatedPaletteTimeout; n++ {
 				if !r.sleep(gatedPaletteStep) {
 					return 6
 				}
@@ -1365,7 +1412,17 @@ func (r *gatedRun) gateEnter() int {
 				if r.paneMoved {
 					return exitTmuxPaneMoved
 				}
-				if r.st == "title-unread" || r.st == "waiting" {
+				if hadStatus && r.st == "" {
+					if odd++; odd >= gatedPaletteOdd {
+						return 16
+					}
+					continue
+				}
+				if r.pg.gate == "idle" {
+					if r.st != "idle" && !(r.st == "waiting" && r.wf == "dialog open") {
+						return 5
+					}
+				} else if r.st == "title-unread" || r.st == "waiting" {
 					if !(r.st == "waiting" && r.wf == "dialog open") {
 						return 5
 					}
@@ -1375,13 +1432,24 @@ func (r *gatedRun) gateEnter() int {
 					return exitTmuxPaneMoved
 				}
 				if r.oVal == "main" {
-					if r.st != "waiting" {
+					if !r.paletteBoxMatches() {
+						if odd++; odd >= gatedPaletteOdd {
+							return 16
+						}
+						continue
+					}
+					odd = 0
+					if r.pg.gate == "idle" {
+						if r.st == "idle" {
+							break
+						}
+					} else if r.st != "waiting" {
 						break
 					}
 					continue
 				}
 				if r.oVal != "none" {
-					break
+					return 16
 				}
 				if r.osStr != "" && claudePalette(r.osStr) {
 					odd = 0
@@ -1420,7 +1488,16 @@ func (r *gatedRun) gateEnter() int {
 			}
 		}
 	}
-	return r.owned(true, true)
+	if r.paletteEscaped && r.paletteHadStatus && r.st == "" {
+		return 16
+	}
+	if code := r.owned(true, true); code != 0 {
+		return code
+	}
+	if r.paletteEscaped && !r.paletteBoxMatches() {
+		return 16
+	}
+	return 0
 }
 
 func (r *gatedRun) taken() int {
