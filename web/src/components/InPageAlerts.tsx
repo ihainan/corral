@@ -74,6 +74,9 @@ export function isSameAlertTarget(currentHref: string, targetUrl: string): boole
       if (cur.searchParams.get('s') === ts && paneMatches) return true
       const curStable = parseStableSessionIdentity(cur.searchParams)
       const tgtStable = parseStableSessionIdentity(tgt.searchParams)
+      // For tmux, never deduplicate across different Corral session IDs unless
+      // both URLs carry matching tmux server identity (tmux_sock / tmux_pid).
+      if (tgtStable?.mux === 'tmux' && !(tgtStable.tmuxSock || tgtStable.tmuxPid)) return false
       if (sameStableSessionIdentity(curStable, tgtStable) && paneMatches) return true
       return false
     }

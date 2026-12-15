@@ -148,29 +148,89 @@ export interface StableSessionIdentity {
   host: number
   mux: MuxKind
   muxSession: string
+  tmuxSock?: string
+  tmuxPid?: string
+  tmuxSid?: string
 }
 
 export function normalizeMuxSessionName(mux: MuxKind, name?: string | null): string {
-  const trimmed = (name ?? '').trim()
   if (mux === 'herdr') {
+    const trimmed = (name ?? '').trim()
     return trimmed === '' || trimmed === 'default' ? 'default' : trimmed
   }
-  return trimmed
+  // Tmux session names may validly have leading, trailing, or only spaces: preserve verbatim.
+  return name ?? ''
+}
+
+type TmuxIdentitySession = Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session' | 'tmux_session_id' | 'tmux_socket' | 'meta'>
+
+function tmuxIdentityOf(s: Partial<TmuxIdentitySession> | null | undefined) {
+  const meta = s?.meta?.t === 'tmux' ? s.meta : undefined
+  const sockPath = meta?.socket_path || ''
+  const sockCfg = s?.tmux_socket || ''
+  const sock = sockPath || sockCfg
+  const pid = meta?.server_pid || ''
+  const sid = s?.tmux_session_id || meta?.session_id || ''
+  return { sockPath, sockCfg, sock, pid, sid }
+}
+
+export function tmuxServerMatches(
+  s: Partial<TmuxIdentitySession>,
+  wantSock?: string,
+  wantPid?: string,
+): boolean {
+  if (!wantSock && !wantPid) return true
+  const { sockPath, sockCfg, pid } = tmuxIdentityOf(s)
+  if (wantPid) {
+    if (pid) {
+      if (pid !== wantPid) return false
+    } else if (!wantSock) {
+      return false
+    }
+  }
+  if (wantSock) {
+    if (wantSock.startsWith('/')) {
+      if (sockPath) return sockPath === wantSock
+      return sockCfg === wantSock
+    }
+    if (sockCfg) return sockCfg === wantSock
+    if (sockPath) return sockPath === wantSock || sockPath.endsWith('/' + wantSock)
+    return false
+  }
+  return true
+}
+
+export function sessionsShareTmuxServer(
+  a: Partial<TmuxIdentitySession>,
+  b: Partial<TmuxIdentitySession>,
+): boolean {
+  if (a.persistence !== 'tmux' || b.persistence !== 'tmux') return false
+  if (!a.host_id || a.host_id !== b.host_id) return false
+  const ia = tmuxIdentityOf(a)
+  const ib = tmuxIdentityOf(b)
+  if (ia.pid && ib.pid && ia.pid !== ib.pid) return false
+  if (ia.sockPath && ib.sockPath && ia.sockPath !== ib.sockPath) return false
+  if (ia.pid && ib.pid) return true
+  if (ia.sockPath && ib.sockPath) return true
+  return false
 }
 
 export function agentAddressParams(opts: {
   s: string
   pane?: string
   inst?: string
-  session?: Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session'> | null
+  session?: Partial<TmuxIdentitySession> | null
   host?: number
   mux?: MuxKind
   muxSession?: string
+  tmuxSock?: string
+  tmuxPid?: string
+  tmuxSid?: string
 }): URLSearchParams {
   const q = new URLSearchParams({ s: opts.s })
   if (opts.pane) q.set('pane', opts.pane)
   const host = opts.host ?? opts.session?.host_id
-  const mux = opts.mux ?? sessionMuxKind(opts.session)
+  const mux = opts.mux ?? (opts.session?.persistence === 'herdr' || opts.session?.persistence === 'tmux' ? opts.session.persistence : undefined)
   const rawMuxSession = opts.muxSession ?? opts.session?.mux_session
   if (typeof host === 'number' && Number.isInteger(host) && host > 0 && (mux === 'herdr' || mux === 'tmux')) {
     const norm = normalizeMuxSessionName(mux, rawMuxSession)
@@ -178,6 +238,15 @@ export function agentAddressParams(opts: {
       q.set('host', String(host))
       q.set('mux', mux)
       if (norm) q.set('mux_session', norm)
+      if (mux === 'tmux') {
+        const ti = tmuxIdentityOf(opts.session)
+        const tmuxSock = opts.tmuxSock ?? ti.sock
+        const tmuxPid = opts.tmuxPid ?? ti.pid
+        const tmuxSid = opts.tmuxSid ?? ti.sid
+        if (tmuxSock) q.set('tmux_sock', tmuxSock)
+        if (tmuxPid) q.set('tmux_pid', tmuxPid)
+        if (tmuxSid) q.set('tmux_sid', tmuxSid)
+      }
     }
   }
   if (opts.inst) q.set('inst', opts.inst)
@@ -198,19 +267,39 @@ export function parseStableSessionIdentity(q: URLSearchParams): StableSessionIde
   if (!host || !mux) return undefined
   const muxSession = normalizeMuxSessionName(mux, rawMuxSession)
   if (mux === 'tmux' && !muxSession) return undefined
+  if (mux === 'tmux') {
+    const tmuxSock = q.get('tmux_sock') || undefined
+    const tmuxPid = q.get('tmux_pid') || undefined
+    const tmuxSid = q.get('tmux_sid') || undefined
+    return {
+      host,
+      mux,
+      muxSession,
+      ...(tmuxSock ? { tmuxSock } : {}),
+      ...(tmuxPid ? { tmuxPid } : {}),
+      ...(tmuxSid ? { tmuxSid } : {}),
+    }
+  }
   return { host, mux, muxSession }
 }
 
 export function sessionMatchesStableIdentity(
-  s: Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session'>,
+  s: Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session'> & Partial<Pick<SessionInfo, 'tmux_session_id' | 'tmux_socket' | 'meta'>>,
   id: Partial<StableSessionIdentity> | undefined,
 ): boolean {
   if (!id || !id.host || !id.mux) return false
   if (s.host_id !== id.host) return false
   if (s.persistence !== id.mux) return false
+  if (id.mux === 'tmux') {
+    if ((id.tmuxSock || id.tmuxPid) && !tmuxServerMatches(s, id.tmuxSock, id.tmuxPid)) return false
+    const { sid } = tmuxIdentityOf(s)
+    if (id.tmuxSid && sid) return sid === id.tmuxSid
+    const want = normalizeMuxSessionName('tmux', id.muxSession)
+    if (!want) return false
+    return normalizeMuxSessionName('tmux', s.mux_session) === want
+  }
   const want = normalizeMuxSessionName(id.mux, id.muxSession)
   const got = normalizeMuxSessionName(id.mux, s.mux_session)
-  if (id.mux === 'tmux' && !want) return false
   return got === want
 }
 
@@ -219,5 +308,181 @@ export function sameStableSessionIdentity(
   b: StableSessionIdentity | undefined,
 ): boolean {
   if (!a || !b) return false
-  return a.host === b.host && a.mux === b.mux && a.muxSession === b.muxSession
+  if (a.host !== b.host || a.mux !== b.mux) return false
+  if (a.mux === 'tmux') {
+    // Two tmux servers on the same host can share session names; only consider
+    // two different Corral session IDs the same target when both carry
+    // non-empty, matching tmux server identity (socket path and/or server PID).
+    const aHasSrv = !!(a.tmuxSock || a.tmuxPid)
+    const bHasSrv = !!(b.tmuxSock || b.tmuxPid)
+    if (!aHasSrv || !bHasSrv) return false
+    if (a.tmuxPid && b.tmuxPid && a.tmuxPid !== b.tmuxPid) return false
+    if (a.tmuxSock && b.tmuxSock && a.tmuxSock !== b.tmuxSock) return false
+    const sharedAxis = (!!a.tmuxPid && !!b.tmuxPid) || (!!a.tmuxSock && !!b.tmuxSock)
+    if (!sharedAxis) return false
+    if (a.tmuxSid && b.tmuxSid) return a.tmuxSid === b.tmuxSid
+    return a.muxSession === b.muxSession
+  }
+  return a.muxSession === b.muxSession
+}
+
+export interface DeepLinkEntryLike<S extends SessionInfo = SessionInfo> {
+  key: string
+  s?: S
+  session?: S
+  pane?: string
+  row?: { a?: { exited?: boolean } }
+}
+
+export interface DeepLinkPickLike {
+  s?: string
+  pane?: string
+  stable?: Partial<StableSessionIdentity>
+  host?: number
+  mux?: MuxKind
+  muxSession?: string
+  tmuxSock?: string
+  tmuxPid?: string
+  tmuxSid?: string
+}
+
+function uniqueEntryByKey<E extends DeepLinkEntryLike>(
+  list: E[],
+  preferLive: boolean,
+): E | undefined {
+  const dedupe = (arr: E[]) => {
+    const byKey = new Map<string, E>()
+    for (const e of arr) {
+      if (!byKey.has(e.key)) byKey.set(e.key, e)
+    }
+    return [...byKey.values()]
+  }
+  if (preferLive) {
+    const live = dedupe(list.filter((e) => !e.row?.a?.exited))
+    if (live.length === 1) return live[0]
+    if (live.length > 1) return undefined
+  }
+  const all = dedupe(list)
+  return all.length === 1 ? all[0] : undefined
+}
+
+// Resolve an agent deep link strictly and deterministically:
+// 1. Direct Corral session ID match (including moved tmux panes on the same
+//    tmux server when the original session's live summary no longer has pane).
+// 2. Stable identity fallback (host + mux + mux_session + tmux server identity),
+//    requiring a unique match (never guessing when two tmux servers collide).
+// 3. Same-tmux-server moved-pane fallback when a tmux pane moved to another
+//    session on the same server (socket_path / server_pid).
+export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEntryLike<S>>(
+  entries: ReadonlyArray<E>,
+  sessions: ReadonlyArray<S>,
+  pick: DeepLinkPickLike,
+  opts?: { exitedAgentsOn?: boolean; tmuxKey?: (s: S) => string },
+): E | undefined {
+  const preferLive = !!opts?.exitedAgentsOn
+  const sessOf = (e: E): S => (e.s ?? e.session) as S
+  const stable: Partial<StableSessionIdentity> | undefined =
+    pick.stable ??
+    (pick.host && pick.mux
+      ? {
+          host: pick.host,
+          mux: pick.mux,
+          muxSession: pick.muxSession,
+          tmuxSock: pick.tmuxSock,
+          tmuxPid: pick.tmuxPid,
+          tmuxSid: pick.tmuxSid,
+        }
+      : undefined)
+
+  const matchInSessions = (candSessions: S[], pane: string | undefined): E | undefined => {
+    if (!candSessions.length) return undefined
+    const ids = new Set(candSessions.map((x) => x.id))
+    if (pane) {
+      const byPane = entries.filter((e) => ids.has(sessOf(e).id) && (e.pane ?? '') === pane)
+      if (byPane.length) return uniqueEntryByKey(byPane, preferLive)
+      const byKey: E[] = []
+      for (const ss of candSessions) {
+        if (ss.persistence === 'tmux' || ss.persistence === 'herdr') {
+          const k = agentKey(ss, pane)
+          for (const e of entries) {
+            if (e.key === k) byKey.push(e)
+          }
+        }
+      }
+      return uniqueEntryByKey(byKey, preferLive)
+    }
+    const focused = entries.filter((e) => {
+      const es = sessOf(e)
+      return ids.has(es.id) && (es.meta?.t === 'herdr' || es.meta?.t === 'tmux') && e.pane === es.meta.focused_pane
+    })
+    if (focused.length) return uniqueEntryByKey(focused, preferLive)
+    const anyPane = entries.filter((e) => ids.has(sessOf(e).id))
+    if (anyPane.length) return uniqueEntryByKey(anyPane, preferLive)
+    if (opts?.tmuxKey) {
+      const byTmux: E[] = []
+      for (const ss of candSessions) {
+        if (ss.persistence === 'tmux') {
+          const k = opts.tmuxKey(ss)
+          for (const e of entries) {
+            if (!e.pane && e.key === k) byTmux.push(e)
+          }
+        }
+      }
+      return uniqueEntryByKey(byTmux, preferLive)
+    }
+    return undefined
+  }
+
+  const directSession = pick.s ? sessions.find((x) => x.id === pick.s) : undefined
+  if (directSession) {
+    const directHit = matchInSessions([directSession], pick.pane)
+    if (directHit) return directHit
+    // P2-7: Pane moved to another tmux session on the SAME tmux server.
+    // Only search peers once the direct session has a live non-lost tmux summary.
+    if (pick.pane && directSession.persistence === 'tmux' && directSession.meta?.t === 'tmux' && !directSession.meta.lost) {
+      const sameServer = sessions.filter((x) => x.id !== directSession.id && sessionsShareTmuxServer(directSession, x))
+      const movedHit = matchInSessions(sameServer, pick.pane)
+      if (movedHit) return movedHit
+    }
+    return undefined
+  }
+
+  if (!stable?.host || !stable.mux) return undefined
+  const matchedSessions = sessions.filter((x) => sessionMatchesStableIdentity(x, stable))
+  if (matchedSessions.length) {
+    // Fail closed if a legacy tmux link without server identity matches
+    // multiple distinct tmux sessions/servers on the same host.
+    if (stable.mux === 'tmux' && !stable.tmuxSock && !stable.tmuxPid) {
+      const distinctGroups = new Set(matchedSessions.map((x) => sessionGroupKey(x)))
+      if (distinctGroups.size > 1) return undefined
+    }
+    const stableHit = matchInSessions(matchedSessions, pick.pane)
+    if (stableHit) return stableHit
+    // P2-7: Pane moved across sessions on the same tmux server (while s also changed).
+    if (pick.pane && stable.mux === 'tmux') {
+      const allLiveSummary = matchedSessions.every((x) => x.meta?.t === 'tmux' && !x.meta.lost)
+      if (allLiveSummary) {
+        const sameServer = sessions.filter(
+          (x) =>
+            x.persistence === 'tmux' &&
+            x.host_id === stable.host &&
+            (matchedSessions.some((m) => sessionsShareTmuxServer(m, x)) ||
+              (!!(stable.tmuxSock || stable.tmuxPid) && tmuxServerMatches(x, stable.tmuxSock, stable.tmuxPid))),
+        )
+        const movedHit = matchInSessions(sameServer, pick.pane)
+        if (movedHit) return movedHit
+      }
+    }
+    return undefined
+  }
+
+  // P2-7: Original tmux session was closed after moving its pane to another
+  // session on the same tmux server (identified by tmuxSock / tmuxPid).
+  if (pick.pane && stable.mux === 'tmux' && (stable.tmuxSock || stable.tmuxPid)) {
+    const sameServer = sessions.filter(
+      (x) => x.persistence === 'tmux' && x.host_id === stable.host && tmuxServerMatches(x, stable.tmuxSock, stable.tmuxPid),
+    )
+    return matchInSessions(sameServer, pick.pane)
+  }
+  return undefined
 }

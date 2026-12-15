@@ -112,6 +112,9 @@ export interface ConvoPeerInfo {
   host_name?: string
   persistence?: string
   mux_session?: string
+  tmux_socket?: string
+  tmux_server_pid?: string
+  tmux_session_id?: string
   display_name?: string
   workspace?: string
 }
@@ -137,6 +140,13 @@ export function sanitizePeerText(s?: string): string {
   return s.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '').trim()
 }
 
+// Strip control/BiDi chars while preserving leading/trailing/whitespace-only
+// tmux session names (tmux permits spaces verbatim in session names).
+function sanitizeTmuxPeerName(s?: string): string {
+  if (!s) return ''
+  return s.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
+}
+
 // Canonical lookup key matching Go peerMapKey(pid, start).
 export function peerRefKey(pid?: number, start?: number): string {
   if (!pid || !start || !Number.isFinite(pid) || !Number.isFinite(start) || pid <= 0 || start <= 0) return ''
@@ -148,7 +158,14 @@ export function peerRefKey(pid?: number, start?: number): string {
 export function peerHref(
   sessionId: string,
   pane?: string,
-  identity?: { hostId?: number; persistence?: string; muxSession?: string },
+  identity?: {
+    hostId?: number
+    persistence?: string
+    muxSession?: string
+    tmuxSocket?: string
+    tmuxServerPid?: string
+    tmuxSessionId?: string
+  },
 ): string {
   const sid = sanitizePeerText(sessionId)
   if (!sid) return ''
@@ -162,12 +179,20 @@ export function peerHref(
     identity.hostId > 0 &&
     (identity.persistence === 'herdr' || identity.persistence === 'tmux')
   ) {
-    const raw = sanitizePeerText(identity.muxSession)
+    const raw = identity.persistence === 'tmux' ? sanitizeTmuxPeerName(identity.muxSession) : sanitizePeerText(identity.muxSession)
     const norm = identity.persistence === 'herdr' && (!raw || raw === 'default') ? 'default' : raw
     if (identity.persistence === 'herdr' || norm) {
       q.set('host', String(identity.hostId))
       q.set('mux', identity.persistence)
       if (norm) q.set('mux_session', norm)
+      if (identity.persistence === 'tmux') {
+        const sock = sanitizePeerText(identity.tmuxSocket)
+        const pid = sanitizePeerText(identity.tmuxServerPid)
+        const tsid = sanitizePeerText(identity.tmuxSessionId)
+        if (sock) q.set('tmux_sock', sock)
+        if (pid) q.set('tmux_pid', pid)
+        if (tsid) q.set('tmux_sid', tsid)
+      }
     }
   }
   return '/agents?' + q.toString()
@@ -224,6 +249,9 @@ export function resolvePeerSender(input: {
         hostId: info.host_id,
         persistence: info.persistence,
         muxSession: info.mux_session,
+        tmuxSocket: info.tmux_socket,
+        tmuxServerPid: info.tmux_server_pid,
+        tmuxSessionId: info.tmux_session_id,
       })
     : ''
   if (!name || !sessionId || !href) {

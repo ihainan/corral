@@ -254,6 +254,31 @@ func sanitizePeerLabel(s string, maxRunes int) string {
 	return s
 }
 
+// sanitizeTmuxPeerSession strips control/BiDi characters while preserving
+// leading, trailing, or whitespace-only tmux session names up to tmux's
+// 256-byte limit (matching validTmuxSessionName).
+func sanitizeTmuxPeerSession(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
+	if len(s) > 256 {
+		// Truncate cleanly at a UTF-8 rune boundary <= 256 bytes.
+		var b strings.Builder
+		b.Grow(256)
+		for _, r := range s {
+			if b.Len()+len(string(r)) > 256 {
+				break
+			}
+			b.WriteRune(r)
+		}
+		s = b.String()
+	}
+	return s
+}
+
 var (
 	peerLaunchCmdRe = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
 	peerHomeDirRe   = regexp.MustCompile(`^(?:/home/[^/]+|/Users/[^/]+|/root)$`)
@@ -644,18 +669,25 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 				info := sess.Info()
 				title := peerTitleFromTmux(l.tmuxTitle, info.DisplayName, info.MuxSession, p.agent, p.cwd)
 				if title != "" {
+					tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
+					if tmuxPID == "" {
+						tmuxPID = l.tmuxPID
+					}
 					slot = &livePaneSlot{
 						has: true,
 						id:  peerProcID{pid: p.pid, start: p.start},
 						entry: livePeerEntry{
 							info: convo.PeerInfo{
-								SessionID:   sess.ID,
-								HostID:      sess.HostID,
-								Title:       title,
-								HostName:    sanitizePeerLabel(info.HostName, 120),
-								Persistence: "tmux",
-								MuxSession:  sanitizePeerLabel(info.MuxSession, 120),
-								DisplayName: sanitizePeerLabel(info.DisplayName, 120),
+								SessionID:     sess.ID,
+								HostID:        sess.HostID,
+								Title:         title,
+								HostName:      sanitizePeerLabel(info.HostName, 120),
+								Persistence:   "tmux",
+								MuxSession:    sanitizeTmuxPeerSession(info.MuxSession),
+								TmuxSocket:    tmuxSock,
+								TmuxServerPID: tmuxPID,
+								TmuxSessionID: tmuxSID,
+								DisplayName:   sanitizePeerLabel(info.DisplayName, 120),
 							},
 							program:  p.agent,
 							agentSID: p.sid,

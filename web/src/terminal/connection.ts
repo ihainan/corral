@@ -110,6 +110,7 @@ export class TermConnection {
   private ws: WebSocket | null = null
   private gen = 0 // increases with every socket; callbacks from older sockets are ignored
   private offset: number | null = null // next byte we expect; null until the first hello
+  private epoch: string | null = null // buffer incarnation token from server hello; changes on restart even if session ID is preserved
   private attempt = 0
   private timer: number | undefined
   private pingTimer: number | undefined
@@ -368,13 +369,33 @@ export class TermConnection {
     }
   }
 
+  // Reopen a terminal connection in place (e.g. after a clean gateway restart
+  // that restored the remote mux session under the exact same session ID).
+  reopen() {
+    if (this.closed) return
+    this.ended = false
+    this.full = false
+    this.offset = null
+    this.epoch = null
+    this.connGen = null
+    this.hostReconnecting = false
+    this.attempt = 0
+    this.handshakeFails = 0
+    this.setWsProxyWarned(false)
+    this.setStatus('connecting')
+    this.open()
+  }
+
   private open() {
     if (this.closed || this.ended || this.full) return
     clearTimeout(this.timer)
     this.drop()
     const gen = this.gen
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const q = `?viewer=${this.viewer}` + (this.offset !== null ? `&offset=${this.offset}` : '')
+    const q =
+      `?viewer=${this.viewer}` +
+      (this.offset !== null ? `&offset=${this.offset}` : '') +
+      (this.offset !== null && this.epoch ? `&epoch=${encodeURIComponent(this.epoch)}` : '')
     const path = this.watch ? `/api/shared/${this.id}/ws` : `/api/sessions/${this.id}/ws`
     const ws = new WebSocket(`${proto}//${location.host}${path}${q}`)
     ws.binaryType = 'arraybuffer'
@@ -407,11 +428,14 @@ export class TermConnection {
           this.handshakeFails = 0
           this.setWsProxyWarned(false)
           this.backlog = true
-          if ((m.reset || this.offset === null) && !this.h.onReset(typeof m.modes === 'string' ? m.modes : '')) {
+          const serverEpoch = typeof m.epoch === 'string' && m.epoch ? m.epoch : null
+          const epochChanged = this.epoch !== null && serverEpoch !== null && serverEpoch !== this.epoch
+          if ((m.reset || this.offset === null || epochChanged) && !this.h.onReset(typeof m.modes === 'string' ? m.modes : '')) {
             this.drop()
             this.scheduleReconnect(1000)
             return
           }
+          this.epoch = serverEpoch
           this.offset = m.offset
           if (typeof m.pane_target === 'string') {
             this.paneTarget = m.pane_target

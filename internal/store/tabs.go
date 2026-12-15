@@ -23,8 +23,10 @@ type OpenTab struct {
 	HerdrDefault bool   // herdr's default session, as its discovery told it
 	HostConfig   string // the host's settings it was opened with (web.hostConfig)
 	Cols, Rows   int
-	IdleSince    int64 // unix seconds since nobody of its owner looked at it; 0 while one does
-	AliveAt      int64 // unix seconds it was last known to run
+	IdleSince    int64  // unix seconds since nobody of its owner looked at it; 0 while one does
+	AliveAt      int64  // unix seconds it was last known to run
+	RemoteID     string // bound remote instance ID (tmux #{session_id} e.g. "$0", or herdr session_dir)
+	RemoteServer string // bound remote server identity (tmux socket_path#server_pid, or herdr socket_path)
 }
 
 // LoginRule is what makes a login valid now (the auth service's policy, as
@@ -58,12 +60,12 @@ var (
 	ErrHostChanged = errors.New("the host's settings changed")
 )
 
-const tabCols = `session_id, owner_id, host_id, kind, name, herdr_default, host_config, cols, rows, idle_since, alive_at`
+const tabCols = `session_id, owner_id, host_id, kind, name, herdr_default, host_config, cols, rows, idle_since, alive_at, remote_id, remote_server`
 
 func scanTab(row interface{ Scan(...any) error }) (*OpenTab, error) {
 	t := &OpenTab{}
 	var def int
-	if err := row.Scan(&t.SessionID, &t.OwnerID, &t.HostID, &t.Kind, &t.Name, &def, &t.HostConfig, &t.Cols, &t.Rows, &t.IdleSince, &t.AliveAt); err != nil {
+	if err := row.Scan(&t.SessionID, &t.OwnerID, &t.HostID, &t.Kind, &t.Name, &def, &t.HostConfig, &t.Cols, &t.Rows, &t.IdleSince, &t.AliveAt, &t.RemoteID, &t.RemoteServer); err != nil {
 		return nil, notFound(err)
 	}
 	t.HerdrDefault = def != 0
@@ -71,8 +73,8 @@ func scanTab(row interface{ Scan(...any) error }) (*OpenTab, error) {
 }
 
 func insertTab(ctx context.Context, tx *sql.Tx, t *OpenTab) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO open_tabs (`+tabCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.SessionID, t.OwnerID, t.HostID, t.Kind, t.Name, boolInt(t.HerdrDefault), t.HostConfig, t.Cols, t.Rows, t.IdleSince, t.AliveAt)
+	_, err := tx.ExecContext(ctx, `INSERT INTO open_tabs (`+tabCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.SessionID, t.OwnerID, t.HostID, t.Kind, t.Name, boolInt(t.HerdrDefault), t.HostConfig, t.Cols, t.Rows, t.IdleSince, t.AliveAt, t.RemoteID, t.RemoteServer)
 	return err
 }
 
@@ -167,6 +169,14 @@ func (s *Store) OpenTabByID(ctx context.Context, ownerID int64, id string) (*Ope
 	return scanTab(s.db.QueryRowContext(ctx, `SELECT `+tabCols+` FROM open_tabs WHERE session_id = ? AND owner_id = ?`, id, ownerID))
 }
 
+// OpenTabByLogical returns the most recent persisted record matching a user's
+// host, multiplexer kind, session name, and host configuration.
+func (s *Store) OpenTabByLogical(ctx context.Context, ownerID, hostID int64, kind, name, hostConfig string) (*OpenTab, error) {
+	return scanTab(s.db.QueryRowContext(ctx,
+		`SELECT `+tabCols+` FROM open_tabs WHERE owner_id = ? AND host_id = ? AND kind = ? AND name = ? AND host_config = ? ORDER BY alive_at DESC LIMIT 1`,
+		ownerID, hostID, kind, name, hostConfig))
+}
+
 // OpenTabs is every record, the newest known to run first, at most limit.
 func (s *Store) OpenTabs(ctx context.Context, limit int) ([]*OpenTab, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+tabCols+` FROM open_tabs ORDER BY alive_at DESC LIMIT ?`, limit)
@@ -195,6 +205,22 @@ func (s *Store) DeleteTab(ctx context.Context, ownerID int64, id string) error {
 // remote tmux rename-session) so gateway restart restores the new name.
 func (s *Store) RenameTab(ctx context.Context, ownerID int64, id, name string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE open_tabs SET name = ? WHERE session_id = ? AND owner_id = ?`, name, id, ownerID)
+	return err
+}
+
+// UpdateTabRemoteIdentity persists the bound remote multiplexer instance ID
+// and server identity for an open tab, keeping existing non-empty values when
+// an argument is empty.
+func (s *Store) UpdateTabRemoteIdentity(ctx context.Context, ownerID int64, id, remoteID, remoteServer string) error {
+	if remoteID == "" && remoteServer == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE open_tabs SET
+			remote_id = CASE WHEN ? != '' THEN ? ELSE remote_id END,
+			remote_server = CASE WHEN ? != '' THEN ? ELSE remote_server END
+		 WHERE session_id = ? AND owner_id = ?`,
+		remoteID, remoteID, remoteServer, remoteServer, id, ownerID)
 	return err
 }
 
@@ -256,11 +282,13 @@ func (s *Store) ClearTabs(ctx context.Context) error {
 
 // TabState is what is known of a running session now, to keep.
 type TabState struct {
-	SessionID  string
-	OwnerID    int64
-	AliveAt    int64
-	IdleSince  int64
-	Cols, Rows int
+	SessionID    string
+	OwnerID      int64
+	AliveAt      int64
+	IdleSince    int64
+	Cols, Rows   int
+	RemoteID     string
+	RemoteServer string
 }
 
 // KeepTabs records sessions as still running (alive_at, idle_since, size),
@@ -283,8 +311,14 @@ func (s *Store) keepTabs(ctx context.Context, states []TabState) error {
 	}
 	defer tx.Rollback()
 	for _, st := range states {
-		if _, err := tx.ExecContext(ctx, `UPDATE open_tabs SET alive_at = ?, idle_since = ?, cols = ?, rows = ? WHERE session_id = ? AND owner_id = ?`,
-			st.AliveAt, st.IdleSince, st.Cols, st.Rows, st.SessionID, st.OwnerID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE open_tabs SET
+			alive_at = ?, idle_since = ?, cols = ?, rows = ?,
+			remote_id = CASE WHEN ? != '' THEN ? ELSE remote_id END,
+			remote_server = CASE WHEN ? != '' THEN ? ELSE remote_server END
+		 WHERE session_id = ? AND owner_id = ?`,
+			st.AliveAt, st.IdleSince, st.Cols, st.Rows,
+			st.RemoteID, st.RemoteID, st.RemoteServer, st.RemoteServer,
+			st.SessionID, st.OwnerID); err != nil {
 			return err
 		}
 	}

@@ -279,11 +279,13 @@ export function TerminalTabs({ current }: { current: string }) {
     let kept = readKept(userRef.current)
     reopening.current = true
     try {
-      // (The gateway's run asked again only when tabs went, as their ids say:
-      // a restart, or closed. Not by name: another device opening them again
-      // after a restart gives new ids, of a run this page has not seen. review488)
+      // (The gateway's run asked again when tabs went OR when X-Corral-Instance
+      // changed — a restart that preserves session IDs leaves gone=false, so we
+      // must still refresh kept.instance or the first manual close after deploy
+      // would be mistaken for a restart-lost tab and reopened.)
       const gone = !!kept && kept.tabs.some((k) => !running.some((s) => s.id === k.id))
-      const b = gone || !instanceRef.current || userRef.current === undefined ? await probeBootstrap() : { instance: instanceRef.current, user: { id: userRef.current } }
+      const instanceChanged = !!inst && !!instanceRef.current && inst !== instanceRef.current
+      const b = gone || instanceChanged || !instanceRef.current || userRef.current === undefined ? await probeBootstrap() : { instance: instanceRef.current, user: { id: userRef.current } }
       if (!b?.instance || !b.user || authGen() !== signedIn) return
       instanceRef.current = b.instance
       if (userRef.current !== b.user.id) {

@@ -1302,22 +1302,21 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		t.Fatalf("mintLaunchToken: %v", err)
 	}
 
-	// Simulate gateway restart, then a browser takes over the Herdr session
-	// before StartRestore runs, minting a brand-new web session ID.
+	// Simulate gateway restart where the persisted open_tabs record was cleared
+	// (e.g. stale/expired or explicit close) so reopening the Herdr session
+	// genuinely mints a brand-new web session ID.
 	h.restart()
-	kept := h.kept()
+	if err := h.store.ClearTabs(context.Background()); err != nil {
+		t.Fatalf("ClearTabs: %v", err)
+	}
 	reopenResp := admin.do("POST", "/api/sessions", map[string]any{
 		"host_id": hostID,
 		"open":    map[string]any{"kind": "herdr", "name": ""},
 	})
-	mustStatus(t, reopenResp, 201, "browser takeover herdr session")
+	mustStatus(t, reopenResp, 201, "reopen herdr session with new id")
 	newSessID := reopenResp.json()["id"].(string)
 	if newSessID == "" || newSessID == oldSessID {
-		t.Fatalf("expected browser takeover to mint a new web session id, old=%q new=%q", oldSessID, newSessID)
-	}
-	h.restoreNow(kept)
-	if got := h.restored()["default"]; got != "" {
-		t.Fatalf("taken-over herdr restore outcome = %q, want empty (gone)", got)
+		t.Fatalf("expected reopen after cleared open_tabs to mint a new web session id, old=%q new=%q", oldSessID, newSessID)
 	}
 	reopenedSess, err := h.srv.terms.Get(adminID, newSessID)
 	if err != nil {

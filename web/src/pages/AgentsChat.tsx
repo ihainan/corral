@@ -118,7 +118,7 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, buildAgentAddress, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
+import { agentKey, buildAgentAddress, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, resolveAgentDeepLink, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
@@ -286,6 +286,9 @@ const chatAddress = (
     host?: number
     mux?: MuxKind
     muxSession?: string
+    tmuxSock?: string
+    tmuxPid?: string
+    tmuxSid?: string
   },
   enabled = isExitedAgentsEnabled(),
   sessionFallback?: SessionInfo,
@@ -300,6 +303,9 @@ const chatAddress = (
     host: e.host,
     mux: e.mux,
     muxSession: e.muxSession,
+    tmuxSock: e.tmuxSock,
+    tmuxPid: e.tmuxPid,
+    tmuxSid: e.tmuxSid,
   })
 }
 const PASTE_LINES = 12
@@ -366,7 +372,32 @@ type Pick = {
   host?: number
   mux?: MuxKind
   muxSession?: string
+  tmuxSock?: string
+  tmuxPid?: string
+  tmuxSid?: string
   explicit?: boolean
+}
+
+const sessionStablePickFields = (s: SessionInfo | undefined): Partial<Pick> => {
+  const mux = sessionMuxKind(s)
+  if (!s || !mux) return {}
+  const muxSession = normalizeMuxSessionName(mux, s.mux_session)
+  if (mux === 'tmux' && !muxSession) return {}
+  if (mux === 'tmux') {
+    const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+    const tmuxSock = meta?.socket_path || s.tmux_socket || undefined
+    const tmuxPid = meta?.server_pid || undefined
+    const tmuxSid = s.tmux_session_id || meta?.session_id || undefined
+    return {
+      host: s.host_id,
+      mux,
+      muxSession,
+      ...(tmuxSock ? { tmuxSock } : {}),
+      ...(tmuxPid ? { tmuxPid } : {}),
+      ...(tmuxSid ? { tmuxSid } : {}),
+    }
+  }
+  return { host: s.host_id, mux, muxSession }
 }
 
 const hasUrlAgentTarget = (q: URLSearchParams): boolean => !!(q.get('s')?.trim() || parseStableSessionIdentity(q))
@@ -410,13 +441,23 @@ function readPick(fallback: Pick | null | 'last' = 'last', exitedEnabled = isExi
       const savedMux: MuxKind | undefined = p.mux === 'herdr' || p.mux === 'tmux' ? p.mux : undefined
       const savedHost = typeof p.host === 'number' && Number.isSafeInteger(p.host) && p.host > 0 ? p.host : undefined
       const savedMuxSession = savedMux && typeof p.muxSession === 'string' ? normalizeMuxSessionName(savedMux, p.muxSession) : undefined
+      const savedTmuxSock = savedMux === 'tmux' && typeof p.tmuxSock === 'string' && p.tmuxSock ? p.tmuxSock : undefined
+      const savedTmuxPid = savedMux === 'tmux' && typeof p.tmuxPid === 'string' && p.tmuxPid ? p.tmuxPid : undefined
+      const savedTmuxSid = savedMux === 'tmux' && typeof p.tmuxSid === 'string' && p.tmuxSid ? p.tmuxSid : undefined
       return {
         s: p.s,
         pane: typeof p.pane === 'string' ? p.pane : undefined,
         key: typeof p.key === 'string' ? p.key : undefined,
         ...(savedInst ? { inst: savedInst } : {}),
         ...(savedHost && savedMux && (savedMux === 'herdr' || savedMuxSession)
-          ? { host: savedHost, mux: savedMux, muxSession: savedMuxSession }
+          ? {
+              host: savedHost,
+              mux: savedMux,
+              muxSession: savedMuxSession,
+              ...(savedTmuxSock ? { tmuxSock: savedTmuxSock } : {}),
+              ...(savedTmuxPid ? { tmuxPid: savedTmuxPid } : {}),
+              ...(savedTmuxSid ? { tmuxSid: savedTmuxSid } : {}),
+            }
           : {}),
       }
     }
@@ -708,6 +749,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
   const [pick, setPick] = useState<Pick | null>(() => init.current!.initialPick)
+  const pickRef = useRef(pick)
+  pickRef.current = pick
   // The entry key of the one picked last (an address names only its session and pane).
   const pickKey = useRef<Pick | null>(pick?.key ? pick : null)
   const keyOf = (p: Pick) => (pickKey.current && pickKey.current.s === p.s && (pickKey.current.pane ?? '') === (p.pane ?? '') ? pickKey.current.key : p.key)
@@ -829,51 +872,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     !directSession && pick?.host && pick?.mux && sessions
       ? sessions.filter((x) => sessionMatchesStableIdentity(x, pick))
       : []
-  const stableMatchedEntry = (() => {
-    if (!pick || !stableSessions.length) return undefined
-    const stableIds = new Set(stableSessions.map((x) => x.id))
-    if (pick.pane) {
-      return (
-        (exitedAgentsOn
-          ? entries.find((e) => stableIds.has(e.s.id) && (e.pane ?? '') === pick.pane && !e.row?.a.exited)
-          : undefined) ??
-        entries.find((e) => stableIds.has(e.s.id) && (e.pane ?? '') === pick.pane) ??
-        stableSessions
-          .map((ss) => entries.find((e) => e.key === agentKey(ss, pick.pane!)))
-          .find((e): e is Entry => !!e)
-      )
-    }
-    return (
-      entries.find((e) => stableIds.has(e.s.id) && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.pane === e.s.meta.focused_pane) ??
-      entries.find((e) => stableIds.has(e.s.id)) ??
-      stableSessions
-        .filter((ss) => ss.persistence === 'tmux')
-        .map((ss) => entries.find((e) => !e.pane && e.key === tmuxKey(ss)))
-        .find((e): e is Entry => !!e)
-    )
-  })()
-  const pickedSession = directSession ?? stableMatchedEntry?.s ?? stableSessions[0]
+  const stableAmbiguous =
+    pick?.mux === 'tmux' &&
+    !pick.tmuxSock &&
+    !pick.tmuxPid &&
+    new Set(stableSessions.map((x) => sessionGroupKey(x))).size > 1
+  const resolvedDeepLink =
+    pick && !(exitedAgentsOn && pick.inst)
+      ? resolveAgentDeepLink(entries, sessions ?? [], pick, { exitedAgentsOn, tmuxKey })
+      : undefined
   const picked = pick
     ? (exitedAgentsOn && pick.key ? entries.find((e) => e.key === pick.key) : undefined) ??
       (exitedAgentsOn && pick.inst
         ? entries.find((e) => e.row?.a.instance_id === pick.inst && (e.s.id === pick.s || e.s.standalone_exited)) ??
           entries.find((e) => e.row?.a.instance_id === pick.inst)
         : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pick.s
-        ? (exitedAgentsOn
-            ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '') && !e.row?.a.exited)
-            : undefined) ?? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? ''))
-        : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && directSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(directSession, pick.pane!)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && directSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(directSession)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && directSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(directSession, pick.pane!)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pick.s && pick.pane === undefined
-        ? entries.find((e) => e.s.id === pick.s && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.pane === e.s.meta.focused_pane) ??
-          entries.find((e) => e.s.id === pick.s)
-        : undefined) ??
-      (!(exitedAgentsOn && pick.inst) ? stableMatchedEntry : undefined) ??
-      (!pickedSession && keyOf(pick) ? entries.find((e) => e.key === keyOf(pick)) : undefined)
+      resolvedDeepLink ??
+      (!directSession && !stableSessions.length && keyOf(pick) ? entries.find((e) => e.key === keyOf(pick)) : undefined)
     : undefined
+  const pickedSession = picked?.s ?? directSession ?? (!stableAmbiguous ? stableSessions[0] : undefined)
   // One picked that is not in the list for a moment, as herdr's summary of
   // its session is not there or not current, stays shown as last seen; one
   // a current summary no longer has (its pane closed) does not.
@@ -942,11 +959,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     const liveEntry = entriesRef.current.find((e) => e.key === tab.key) ?? entriesRef.current.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? ''))
     const liveSess = liveEntry?.s ?? sessions?.find((x) => x.id === tab.s)
-    const mux = sessionMuxKind(liveSess)
-    const muxSession = mux ? normalizeMuxSessionName(mux, liveSess?.mux_session) : undefined
     const p: Pick = {
       ...tabPick(tab),
-      ...(liveSess && mux && (mux === 'herdr' || muxSession) ? { host: liveSess.host_id, mux, muxSession } : {}),
+      ...sessionStablePickFields(liveSess),
     }
     setPick(p)
     pickKey.current = p
@@ -1001,14 +1016,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     }
     const inst = entryInst(e, exitedAgentsOn)
-    const mux = sessionMuxKind(e.s)
-    const muxSession = mux ? normalizeMuxSessionName(mux, e.s.mux_session) : undefined
     const nextPick: Pick = {
       s: e.s.id,
       pane: e.pane,
       key: e.key,
       ...(inst ? { inst } : {}),
-      ...(mux && (mux === 'herdr' || muxSession) ? { host: e.s.host_id, mux, muxSession } : {}),
+      ...sessionStablePickFields(e.s),
     }
     setPick(nextPick)
     pickKey.current = nextPick
@@ -1203,6 +1216,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     fromRemoteUpdate.current = true
     lastSharedSig.current = sharedWorkspaceSignature(user, incoming)
     putWorkspace(merged)
+    if (pickRef.current?.explicit) return
     const nextFront = getFocusedTab(merged)
     if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
       syncPickToTab(nextFront)
@@ -1664,14 +1678,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return choose(cur)
     }
     named.current = false
-    const mux = sessionMuxKind(cur.s)
-    const muxSession = mux ? normalizeMuxSessionName(mux, cur.s.mux_session) : undefined
     const kept: Pick = {
       s: cur.s.id,
       pane: cur.pane,
       key: cur.key,
       ...(curInst ? { inst: curInst } : {}),
-      ...(mux && (mux === 'herdr' || muxSession) ? { host: cur.s.host_id, mux, muxSession } : {}),
+      ...sessionStablePickFields(cur.s),
     }
     if (pick.explicit) {
       setPick(kept)
@@ -4774,21 +4786,24 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     [entries, rows, all],
   )
   const openPeer = useCallback(
-    (sessionId: string, pane: string | undefined, how?: PeerPickHow) => {
-      const sess = all.find((x) => x.id === sessionId)
-      const target =
-        entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '') && !e.row?.a.exited) ??
-        entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '')) ??
-        ((sess?.persistence === 'herdr' || sess?.persistence === 'tmux') && pane ? entries.find((e) => e.key === agentKey(sess, pane)) : undefined) ??
-        (sess?.persistence === 'tmux' && !pane ? entries.find((e) => !e.pane && e.key === tmuxKey(sess)) : undefined)
+    (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => {
+      let stable: ReturnType<typeof parseStableSessionIdentity>
+      if (href) {
+        try {
+          stable = parseStableSessionIdentity(new URL(href, 'https://corral.local').searchParams)
+        } catch {
+          /* ignore */
+        }
+      }
+      const target = resolveAgentDeepLink(entries, all, { s: sessionId, pane, stable }, { exitedAgentsOn: true, tmuxKey })
       if (target) {
         onPick(target, how)
         return
       }
-      const href = peerHref(sessionId, pane)
-      if (!href) return
-      if (how === 'tab') window.open(href, '_blank', 'noopener')
-      else window.location.assign(href)
+      const fallbackHref = href || peerHref(sessionId, pane)
+      if (!fallbackHref) return
+      if (how === 'tab') window.open(fallbackHref, '_blank', 'noopener')
+      else window.location.assign(fallbackHref)
     },
     [all, entries, onPick],
   )

@@ -523,7 +523,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		input := make(chan *inputItem, inputQueue)
 		pumps := &sync.WaitGroup{}
 		s := &Session{
-			ID: sessionID, OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
+			ID: sessionID, BufEpoch: newID()[:16], OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
 			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
 			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,

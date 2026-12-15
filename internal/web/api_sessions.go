@@ -444,6 +444,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		opts.Persistence = store.PersistNone
 		opts.NoMux = !autoHC.Unknown
 	case openTmux:
+		var resolvedID, resolvedPID, resolvedSock string
 		if choice.SessionID != "" && choice.Name != "" {
 			// Verify the session ID still refers to the exact session name shown
 			// in the picker (prevents stale picker entries from attaching to a
@@ -463,7 +464,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				}
 				return
 			}
-			resolvedID, _, _, actualName := parseTmuxSessionIdentityWithName(string(vRes.Out))
+			var actualName string
+			resolvedID, resolvedPID, resolvedSock, actualName = parseTmuxSessionIdentityWithName(string(vRes.Out))
 			if vErr != nil || resolvedID != choice.SessionID || actualName != choice.Name {
 				extra := map[string]any{}
 				if !explicitSock {
@@ -493,6 +495,29 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			}
 		}
 		opts.Persistence, opts.TmuxSession, opts.TmuxSessionID, opts.TmuxSocket = store.PersistTmux, choice.Name, choice.SessionID, targetSock
+		// If a browser reconnect/reopen beats StartRestore after a gateway restart,
+		// inherit the fresh persisted SessionID when the same remote tmux instance
+		// is still running, so old /t/<id> links and approval_receipts stay valid.
+		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistTmux, choice.Name, sessionCfg); err == nil && prevTab != nil && time.Since(time.Unix(prevTab.AliveAt, 0)) <= restoreFresh {
+			if _, gerr := s.terms.Get(u.ID, prevTab.SessionID); errors.Is(gerr, term.ErrNotFound) {
+				var there bool
+				var probedID, probedServer string
+				var merr error
+				if choice.SessionID != "" {
+					there = true
+					probedID = resolvedID
+					probedServer = formatTmuxRemoteServer(resolvedSock, resolvedPID)
+				} else {
+					there, _, probedID, probedServer, merr = muxRunning(ctx, client, targetSock, prevTab)
+				}
+				if merr == nil && there && remoteIdentityMatches(store.PersistTmux, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
+					opts.SessionID = prevTab.SessionID
+					if opts.TmuxSessionID == "" && probedID != "" {
+						opts.TmuxSessionID = probedID
+					}
+				}
+			}
+		}
 	case openTmuxNew:
 		// Named after all the sessions there are: a name taken would attach
 		// to that session instead of starting a new one. Do not downgrade
@@ -533,6 +558,17 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		opts.Persistence, opts.HerdrSession = store.PersistHerdr, choice.Name
 		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, sshCfg, store.PersistHerdr, herdrDisplayKey(choice.Name)); err == nil {
 			opts.DisplayName = dn
+		}
+		tabName := choice.Name
+		if tabName == "" {
+			tabName = "default"
+		}
+		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistHerdr, tabName, sessionCfg); err == nil && prevTab != nil && time.Since(time.Unix(prevTab.AliveAt, 0)) <= restoreFresh {
+			if _, gerr := s.terms.Get(u.ID, prevTab.SessionID); errors.Is(gerr, term.ErrNotFound) {
+				if there, _, probedID, probedServer, merr := muxRunning(ctx, client, "", prevTab); merr == nil && there && remoteIdentityMatches(store.PersistHerdr, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
+					opts.SessionID = prevTab.SessionID
+				}
+			}
 		}
 	case openHerdrNew:
 		// Named after all its sessions, as for tmux. Do not downgrade based on
@@ -1046,13 +1082,16 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 		resolvedID, serverPID, socketPath, actualName := parseTmuxSessionIdentityWithName(string(res.Out))
 		if resolvedID != "" {
 			sess.SetTmuxIdentity(resolvedID, serverPID, socketPath)
-			if actualName != "" && actualName != sess.CurrentTmuxSession() {
-				sess.SetTmuxSession(actualName)
-				if s.store != nil {
-					tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if s.store != nil {
+				tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				_ = s.store.UpdateTabRemoteIdentity(tctx, sess.OwnerID, sess.ID, resolvedID, formatTmuxRemoteServer(socketPath, serverPID))
+				if actualName != "" && actualName != sess.CurrentTmuxSession() {
+					sess.SetTmuxSession(actualName)
 					_ = s.store.RenameTab(tctx, sess.OwnerID, sess.ID, actualName)
-					tcancel()
 				}
+				tcancel()
+			} else if actualName != "" && actualName != sess.CurrentTmuxSession() {
+				sess.SetTmuxSession(actualName)
 			}
 		}
 		return
@@ -2323,6 +2362,14 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			offset, have = n, true
 		}
 	}
+	// If the session has a buffer incarnation token (always set by Manager.Start),
+	// only resume from the client's byte offset when the client's epoch matches.
+	// When a gateway restarts and preserves SessionID, the fresh ring buffer starts
+	// at offset 0 with a new BufEpoch, so stale pre-restart offsets force a full reset.
+	if have && sess.BufEpoch != "" && r.URL.Query().Get("epoch") != sess.BufEpoch {
+		have = false
+		offset = 0
+	}
 	if _, err := s.auth.LoginExpiry(r.Context(), hash); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
@@ -2524,6 +2571,9 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 
 	ev0 := sub.InitEvent
 	hello := map[string]any{"t": "hello", "offset": start, "reset": reset, "state": ev0.State, "conn_gen": ev0.ConnGen, "version": Version, "instance": instance}
+	if sess.BufEpoch != "" {
+		hello["epoch"] = sess.BufEpoch
+	}
 	if watcher == 0 {
 		hello["pane_target"] = paneTargetOfSession(sess)
 		hello["fg_input_seq"] = sess.ForegroundInputSeq()

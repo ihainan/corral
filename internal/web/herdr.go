@@ -2641,6 +2641,11 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if si.Running && ((herdrName == "" && si.Default) || si.Name == herdrName) {
 				socket = si.SocketPath
 				sess.SetHerdrIdentity(si.SocketPath, si.SessionDir)
+				if s.store != nil && (si.SessionDir != "" || si.SocketPath != "") {
+					tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+					_ = s.store.UpdateTabRemoteIdentity(tctx, sess.OwnerID, sess.ID, si.SessionDir, si.SocketPath)
+					tcancel()
+				}
 			}
 		}
 		if socket != "" {

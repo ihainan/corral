@@ -3153,10 +3153,12 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	sessID := ""
 	var parentHostID int64
 	parentMux, parentMuxSession := "", ""
+	parentTmuxSock, parentTmuxPID, parentTmuxSID := "", "", ""
 	if parentSess != nil {
 		sessID = parentSess.ID
 		parentHostID = parentSess.HostID
 		parentMux, parentMuxSession = parentSess.MuxSnapshot()
+		parentTmuxSock, parentTmuxPID, parentTmuxSID = tmuxAlertIdentity(parentSess)
 	}
 	al := &waitAlert{
 		tag:             tag,
@@ -3167,6 +3169,9 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		hostID:          parentHostID,
 		mux:             parentMux,
 		muxSession:      parentMuxSession,
+		tmuxSock:        parentTmuxSock,
+		tmuxPID:         parentTmuxPID,
+		tmuxSID:         parentTmuxSID,
 		taskEn:          who.taskEn,
 		taskZh:          who.taskZh,
 		ctxEn:           who.ctxEn,

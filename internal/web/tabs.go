@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ihainan/corral/internal/store"
@@ -21,6 +22,79 @@ import (
 // gateway that is killed, not stopped).
 const tabHeartbeat = 10 * time.Minute
 
+func formatTmuxRemoteServer(socketPath, serverPID string) string {
+	switch {
+	case socketPath != "" && serverPID != "":
+		return socketPath + "#" + serverPID
+	case serverPID != "":
+		return serverPID
+	default:
+		return socketPath
+	}
+}
+
+func splitTmuxRemoteServer(v string) (socketPath, serverPID string) {
+	if v == "" {
+		return "", ""
+	}
+	if i := strings.LastIndexByte(v, '#'); i >= 0 {
+		return v[:i], v[i+1:]
+	}
+	if isDigits(v) {
+		return "", v
+	}
+	return v, ""
+}
+
+func sessionRemoteIdentity(sess *term.Session) (remoteID, remoteServer string) {
+	if sess == nil {
+		return "", ""
+	}
+	switch sess.CurrentPersistence() {
+	case store.PersistTmux:
+		pid, sock := sess.CurrentTmuxServerIdentity()
+		return sess.CurrentTmuxSessionID(), formatTmuxRemoteServer(sock, pid)
+	case store.PersistHerdr:
+		sock, dir := sess.CurrentHerdrIdentity()
+		return dir, sock
+	default:
+		return "", ""
+	}
+}
+
+// remoteIdentityMatches verifies that a probed remote mux session is the same
+// remote instance that was previously persisted in open_tabs. Empty stored
+// fields (from pre-migration rows or minimal stand-in mocks) remain permissive;
+// once non-empty remote identity fields are persisted, any mismatch or missing
+// probed field fails closed so a recreated session mints a fresh Corral ID.
+func remoteIdentityMatches(kind, storedID, storedServer, probedID, probedServer string) bool {
+	if storedID != "" {
+		if probedID == "" || probedID != storedID {
+			return false
+		}
+	}
+	if storedServer != "" {
+		if probedServer == "" {
+			return false
+		}
+		if kind == store.PersistTmux {
+			sSock, sPID := splitTmuxRemoteServer(storedServer)
+			pSock, pPID := splitTmuxRemoteServer(probedServer)
+			if sPID != "" && (pPID == "" || pPID != sPID) {
+				return false
+			}
+			if sSock != "" && (pSock == "" || pSock != sSock) {
+				return false
+			}
+			return true
+		}
+		if probedServer != storedServer {
+			return false
+		}
+	}
+	return true
+}
+
 // tabOf is the record of a session just set up.
 func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 	kind, name := sess.CurrentPersistence(), sess.Info().MuxSession
@@ -33,8 +107,10 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 	if !snap.IdleSince.IsZero() {
 		idle = snap.IdleSince.Unix()
 	}
+	remoteID, remoteServer := sessionRemoteIdentity(sess)
 	return &store.OpenTab{SessionID: sess.ID, OwnerID: owner, HostID: host, Kind: kind, Name: name, HerdrDefault: def,
-		HostConfig: cfg, Cols: snap.Cols, Rows: snap.Rows, IdleSince: idle, AliveAt: time.Now().Unix()}
+		HostConfig: cfg, Cols: snap.Cols, Rows: snap.Rows, IdleSince: idle, AliveAt: time.Now().Unix(),
+		RemoteID: remoteID, RemoteServer: remoteServer}
 }
 
 // registerOpened is the Register of a session a person opens (tmux or
@@ -125,7 +201,8 @@ func (s *Server) tabEnded(sess *term.Session) {
 		if idle.IsZero() {
 			idle = snap.EndedAt
 		}
-		err = s.store.KeepTabs(ctx, []store.TabState{{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: snap.EndedAt.Unix(), IdleSince: idle.Unix(), Cols: snap.Cols, Rows: snap.Rows}})
+		remoteID, remoteServer := sessionRemoteIdentity(sess)
+		err = s.store.KeepTabs(ctx, []store.TabState{{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: snap.EndedAt.Unix(), IdleSince: idle.Unix(), Cols: snap.Cols, Rows: snap.Rows, RemoteID: remoteID, RemoteServer: remoteServer}})
 	} else {
 		err = s.store.DeleteTab(ctx, sess.OwnerID, sess.ID)
 	}
@@ -176,7 +253,8 @@ func (s *Server) keepRunningTabs(ctx context.Context) {
 		if !snap.IdleSince.IsZero() {
 			idle = snap.IdleSince.Unix()
 		}
-		states = append(states, store.TabState{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: now, IdleSince: idle, Cols: snap.Cols, Rows: snap.Rows})
+		remoteID, remoteServer := sessionRemoteIdentity(sess)
+		states = append(states, store.TabState{SessionID: sess.ID, OwnerID: sess.OwnerID, AliveAt: now, IdleSince: idle, Cols: snap.Cols, Rows: snap.Rows, RemoteID: remoteID, RemoteServer: remoteServer})
 	}
 	if err := s.store.KeepTabs(ctx, states); err != nil && ctx.Err() == nil {
 		s.log.Warn("open tabs: running sessions not recorded", "err", err)

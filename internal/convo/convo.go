@@ -151,15 +151,18 @@ type PeerRef struct {
 // PeerInfo identifies a currently-online Corral agent session/pane matched from
 // the latest locate scan for a peer process on the same host.
 type PeerInfo struct {
-	SessionID   string `json:"session_id"`
-	Pane        string `json:"pane,omitempty"`
-	HostID      int64  `json:"host_id,omitempty"`
-	Title       string `json:"title"`
-	HostName    string `json:"host_name,omitempty"`
-	Persistence string `json:"persistence,omitempty"`
-	MuxSession  string `json:"mux_session,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
-	Workspace   string `json:"workspace,omitempty"`
+	SessionID     string `json:"session_id"`
+	Pane          string `json:"pane,omitempty"`
+	HostID        int64  `json:"host_id,omitempty"`
+	Title         string `json:"title"`
+	HostName      string `json:"host_name,omitempty"`
+	Persistence   string `json:"persistence,omitempty"`
+	MuxSession    string `json:"mux_session,omitempty"`
+	TmuxSocket    string `json:"tmux_socket,omitempty"`
+	TmuxServerPID string `json:"tmux_server_pid,omitempty"`
+	TmuxSessionID string `json:"tmux_session_id,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Workspace     string `json:"workspace,omitempty"`
 }
 
 // PeerRefs returns all unique verified (PID, Start) peer references present in

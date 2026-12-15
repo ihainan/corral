@@ -2699,8 +2699,31 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   const hostIdForReconnect = watch ? 0 : info?.host_id ?? Number(local.get('corral.sessHost.' + id) || 0)
   hostRef.current = hostIdForReconnect
-  // (A tab in the back opened again stays in the back: its new session shows up as a tab.)
-  const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => activeRef.current && navigate('/t/' + s.id, true))
+  // Reopen the existing Terminal view in place when a gateway restart restored
+  // the remote mux session under the exact same session ID (for both active and
+  // background tabs); otherwise navigate active tabs to the new session ID.
+  const reopenInPlace = (s: SessionInfo) => {
+    setEnd(null)
+    setGoneByRestart(false)
+    setProbing(false)
+    setAutoIn(null)
+    setAutoWaiting(false)
+    autoTried.current = false
+    autoWaitingRef.current = ''
+    setConnecting(false)
+    setAsked(false)
+    setHostReconnect(null)
+    setInfo(s)
+    loadInfoRef.current()
+    connRef.current?.reopen()
+  }
+  const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => {
+    if (s.id === id) {
+      reopenInPlace(s)
+      return
+    }
+    if (activeRef.current) navigate('/t/' + s.id, true)
+  })
   // Closed as the gateway stopped (internal/term: ReasonShutdown) or ended by an administrator (ReasonAdminEnded).
   const gatewayStopped = end?.state === 'closed' && end.reason === 'server shutting down'
   const adminEnded = end?.state === 'closed' && end.reason === 'ended by administrator'

@@ -37,3 +37,37 @@ func TestAgentAddressWithStableIdentity(t *testing.T) {
 		t.Fatalf("alert = %q, want %q", got, want)
 	}
 }
+
+// P1-2 + P3-9: Tmux deep links carry tmux server identity (socket path /
+// server PID / immutable session_id) and preserve leading/trailing whitespace
+// in valid tmux session names without trimming.
+func TestAgentAddressTmuxServerIdentityAndWhitespaceName(t *testing.T) {
+	tmuxSess := &term.Session{
+		ID:             "deadbeef",
+		HostID:         12,
+		Persistence:    store.PersistTmux,
+		TmuxSession:    " work ",
+		TmuxSessionID:  "$4",
+		TmuxServerPID:  "4242",
+		TmuxSocketPath: "/tmp/tmux-1000/alt",
+		TmuxSocket:     "alt",
+	}
+	got := agentAddressForSession(tmuxSess, "%3")
+	want := "/agents?s=deadbeef&pane=%253&host=12&mux=tmux&mux_session=+work+&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=4242&tmux_sid=%244"
+	if got != want {
+		t.Fatalf("tmux address = %q, want %q", got, want)
+	}
+
+	// Whitespace-only tmux session name (" ") is valid in tmux and must not be dropped.
+	wsSess := &term.Session{
+		ID:          "cafebabe",
+		HostID:      12,
+		Persistence: store.PersistTmux,
+		TmuxSession: " ",
+	}
+	gotWS := agentAddressForSession(wsSess, "%1")
+	wantWS := "/agents?s=cafebabe&pane=%251&host=12&mux=tmux&mux_session=+"
+	if gotWS != wantWS {
+		t.Fatalf("whitespace-only tmux address = %q, want %q", gotWS, wantWS)
+	}
+}
