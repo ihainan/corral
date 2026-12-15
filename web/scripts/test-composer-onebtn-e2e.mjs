@@ -468,11 +468,14 @@ try {
   const openChat = async ({ agent, working, withBgCmd = false, lang = 'zh-CN', theme = 'light', width = 1440, height = 900, mobile = false }) => {
     await setState({ agent, working, withBgCmd, lang, theme, clearRequests: true })
     await setViewport(width, height, mobile, theme)
-    await evalJson(`try { localStorage.clear(); } catch {}`)
+    // Mark the outgoing document, so its button cannot satisfy the wait below.
+    await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
     await cdp('Page.navigate', { url: `${baseUrl}/agents?s=sess-onebtn&pane=w1%3Ap1` })
     await waitFor(
-      `document.querySelector('.composer-input') && document.querySelectorAll('.composer-send').length > 0`,
-      `${agent} working=${working} ${width}x${height}: composer mounted`,
+      // Until the conversation has loaded the composer is disabled and, with an
+      // empty draft, hides its tool row (and the button in it).
+      `!window.__outgoing && document.querySelector('.composer:not(.is-disabled) .composer-send')?.getBoundingClientRect().width > 0`,
+      `${agent} working=${working} ${width}x${height}: composer ready`,
     )
     // Clear any persisted draft from previous run cleanly
     await setDraft('')
@@ -520,6 +523,30 @@ try {
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' })
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1 })
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1 })
+  }
+
+  // Switch the button by changing the draft, then click it with the mouse. The
+  // round trips can outlast the 250ms guard on a loaded machine, so a click that
+  // landed too late proves nothing and the switch is tried again.
+  const switchAndClickEarly = async (from, to) => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await setDraft(from)
+      await sleep(300) // settle past the guard of this first switch
+      await clearRequests()
+      await evalJson(`(() => {
+        window.__clickAt = null;
+        document.addEventListener('click', () => { window.__clickAt = performance.now() }, { capture: true, once: true });
+        window.__switchAt = performance.now();
+      })()`)
+      await setDraft(to)
+      const st = await inspectComposerButtons()
+      await mouseClickCenter(st.rect, 'left')
+      const took = await evalJson('window.__clickAt === null ? null : window.__clickAt - window.__switchAt')
+      assert.notEqual(took, null, 'the click must reach the page')
+      if (took < 240) return st
+      await sleep(300)
+    }
+    throw new Error('this machine never clicked within 250ms of the switch')
   }
 
   const pressKey = async (key, code, vk, modifiers = 0, text) => {
@@ -777,15 +804,9 @@ try {
   // =========================================================================
   {
     await openChat({ agent: 'claude', working: true, lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false })
-    await setDraft('About to clear draft')
-    await sleep(300) // settle past initial switch guard
-    await clearRequests()
-
     // Switch Queue -> Stop by clearing draft, then immediately mouse-click Stop (< 250ms)
-    await setDraft('')
-    const stStop = await inspectComposerButtons()
+    const stStop = await switchAndClickEarly('About to clear draft', '')
     assert.equal(stStop.isStop, true, 'must be Stop immediately after clearing draft')
-    await mouseClickCenter(stStop.rect, 'left')
     await sleep(80)
     assert.equal((await getRequests()).length, 0, 'pointer click within 250ms after Queue->Stop switch must be ignored')
 
@@ -796,11 +817,8 @@ try {
     assert.equal((await getRequests()).some((r) => r.kind === 'stop'), true, 'pointer click after 250ms must trigger stop')
 
     // Reverse direction: Stop -> Queue, immediate pointer click ignored, after 250ms sends
-    await clearRequests()
-    await setDraft('Quick switch to queue')
-    const stQueue = await inspectComposerButtons()
+    const stQueue = await switchAndClickEarly('', 'Quick switch to queue')
     assert.equal(stQueue.isStop, false, 'must be Queue immediately after typing draft')
-    await mouseClickCenter(stQueue.rect, 'left')
     await sleep(80)
     assert.equal((await getRequests()).length, 0, 'pointer click within 250ms after Stop->Queue switch must be ignored')
     await sleep(220)
