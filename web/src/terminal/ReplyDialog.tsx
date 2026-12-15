@@ -1431,7 +1431,7 @@ export function InlineReply({
   useEffect(() => {
     if (!shownLive || !target.live || !screen || !active) return
     if (readNoticeDialog(screen.text.split('\n'))) return
-    reportScreenFallback(target.agent, screen.text)
+    reportScreenFallback(target.agent, screen.text, target.live.sid)
   }, [shownLive, target.live, target.agent, screen, active])
   useAnswerKeys(
     active && !structured && !shownLive && !settlingAsk,

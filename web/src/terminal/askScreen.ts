@@ -1324,13 +1324,23 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       }
       inCont = false
     }
-    const keys = after.slice(last + 1).filter((l) => !isBlankLine(l) && !isRuleLine(l) && !isBoxLine(l) && !isScrollHint(l))
-    if (whole(opts) && keys.length === 1 && cxFootRe.test(keys[0])) {
+    const keys: { idx: number; line: string }[] = []
+    for (let i = last + 1; i < after.length; i++) {
+      const l = after[i]
+      if (!isBlankLine(l) && !isRuleLine(l) && !isBoxLine(l) && !isScrollHint(l)) {
+        keys.push({ idx: cx + 1 + i, line: l })
+      }
+    }
+    if (whole(opts) && keys.length === 1 && cxFootRe.test(keys[0].line)) {
       return { screen: { kind: 'plan', options: opts } }
     }
     return {
       screen: { kind: 'unknown' },
-      reason: { rule: 'codex_plan_bad_tail', lineIndex: cx + 1 + last + 1, lineText: keys[0] ?? lines[cx] },
+      reason: {
+        rule: 'codex_plan_bad_tail',
+        lineIndex: keys[0] ? keys[0].idx : cx,
+        lineText: keys[0] ? keys[0].line : lines[cx],
+      },
     }
   }
   // (A plan's question, the last one on the screen, its menu last. Scope the

@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, Plus, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord } from '../api'
+import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminScreenFallbacksResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord, type ScreenFallbackDetail, type ScreenFallbackSummary } from '../api'
 import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
-import { formatDateTime, formatParen, joinLabel, t } from '../i18n'
+import { formatDateTime, formatParen, hasKey, joinLabel, t } from '../i18n'
 import { AdminBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
-import { navigate } from '../router'
+import { navigate, onNavigate } from '../router'
+import { onOpenRequest } from '../notifyopen'
 import { saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
@@ -1919,15 +1920,46 @@ function auditQueryParams(f: AuditFilter, before?: number): URLSearchParams {
   return q
 }
 
-type AdminAuditTab = 'audit' | 'refusals'
+type AdminAuditTab = 'audit' | 'refusals' | 'fallbacks'
 
 function initialAdminAuditTab(): AdminAuditTab {
   try {
-    if (new URLSearchParams(location.search).get('tab') === 'refusals') return 'refusals'
+    const tab = new URLSearchParams(location.search).get('tab')
+    if (tab === 'refusals') return 'refusals'
+    if (tab === 'fallbacks') return 'fallbacks'
   } catch {
     // ignore
   }
   return 'audit'
+}
+
+interface FallbackFilter {
+  agent: string
+  rule: string
+}
+
+const EMPTY_FALLBACK_FILTER: FallbackFilter = { agent: '', rule: '' }
+
+function fallbackQueryParams(f: FallbackFilter): URLSearchParams {
+  const q = new URLSearchParams()
+  if (f.agent) q.set('agent', f.agent)
+  if (f.rule) q.set('rule', f.rule)
+  return q
+}
+
+function fallbackRuleLabel(rule: string): string {
+  const key = `admin.fallbacks.rule.${rule}`
+  if (hasKey(key)) return t(key as Parameters<typeof t>[0])
+  return t('admin.fallbacks.rule.other')
+}
+
+function formatFallbackAgent(r: Pick<ScreenFallbackSummary, 'agent' | 'agent_version'>): string {
+  if (!r.agent) return '—'
+  return r.agent_version ? `${r.agent} ${r.agent_version}` : r.agent
+}
+
+function sortFallbackCounts(counts: Record<string, number> | undefined): [string, number][] {
+  return Object.entries(counts ?? {}).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]))
 }
 
 function formatRefusalStage(r: ReplyRefusalRecord): string {
@@ -1976,6 +2008,34 @@ function formatRefusalSize(r: ReplyRefusalRecord): string {
 export function AdminAuditPage() {
   const toast = useToast()
   const [auditTab, setAuditTab] = useState<AdminAuditTab>(initialAdminAuditTab)
+  const lastUrlTabRef = useRef<AdminAuditTab>(initialAdminAuditTab())
+  const switchAuditTab = (next: AdminAuditTab) => {
+    setAuditTab(next)
+    lastUrlTabRef.current = next
+    const q = new URLSearchParams(location.search)
+    if (next === 'audit') q.delete('tab')
+    else q.set('tab', next)
+    const qs = q.toString()
+    const target = location.pathname + (qs ? '?' + qs : '') + location.hash
+    if (target !== location.pathname + location.search + location.hash) {
+      navigate(target, true, history.state ?? null)
+    }
+  }
+  useEffect(() => {
+    const syncTabFromUrl = () => {
+      const next = initialAdminAuditTab()
+      if (next !== lastUrlTabRef.current) {
+        lastUrlTabRef.current = next
+        setAuditTab(next)
+      }
+    }
+    const offNav = onNavigate(syncTabFromUrl)
+    const offOpen = onOpenRequest(syncTabFromUrl)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [])
   const [refusals, setRefusals] = useState<AdminReplyRefusalsResponse | null>(null)
   const [refusalsFailed, setRefusalsFailed] = useState(false)
   const [refusalsLoading, setRefusalsLoading] = useState(false)
@@ -2042,6 +2102,193 @@ export function AdminAuditPage() {
   }
   useEffect(() => {
     if (auditTab === 'refusals') void loadRefusals()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditTab])
+  const [fallbacks, setFallbacks] = useState<AdminScreenFallbacksResponse | null>(null)
+  const [fallbacksFailed, setFallbacksFailed] = useState(false)
+  const [fallbacksLoading, setFallbacksLoading] = useState(false)
+  const [selFallback, setSelFallback] = useState<string | null>(null)
+  const selFallbackRef = useRef<string | null>(null)
+  const setSelFallbackSync = (hash: string | null) => {
+    selFallbackRef.current = hash
+    setSelFallback(hash)
+  }
+  const [openFallbacks, setOpenFallbacks] = useState<string[]>([])
+  const openFallbacksRef = useRef<string[]>([])
+  const [fallbackFilter, setFallbackFilter] = useState<FallbackFilter>(EMPTY_FALLBACK_FILTER)
+  const [fallbackFilterMeta, setFallbackFilterMeta] = useState<{ agents: string[]; by_rule: Record<string, number> }>({ agents: [], by_rule: {} })
+  const [fallbackDetailsMap, setFallbackDetailsMap] = useState<Record<string, ScreenFallbackDetail>>({})
+  const fallbackDetailsMapRef = useRef<Record<string, ScreenFallbackDetail>>({})
+  const prevFallbackSummaryRef = useRef<Map<string, { last_seen_at: string; hit_count: number }>>(new Map())
+  const fallbackRuleSelectRef = useRef<HTMLSelectElement>(null)
+  const lastFocusedRuleChipRef = useRef<string | null>(null)
+  const [fallbackDetailLoading, setFallbackDetailLoading] = useState<Record<string, boolean>>({})
+  const [fallbackDetailFailed, setFallbackDetailFailed] = useState<Record<string, boolean>>({})
+  const [confirmClearFallbacks, setConfirmClearFallbacks] = useState(false)
+  const [exportingFallbackHash, setExportingFallbackHash] = useState<string | null>(null)
+  const fallbackGen = useRef(0)
+  const fallbackDetailEpoch = useRef(0)
+  const fallbackDetailGen = useRef<Record<string, number>>({})
+  const loadFallbackDetail = async (hash: string, force = false) => {
+    if (!hash) return
+    if (!force && fallbackDetailsMapRef.current[hash] && !fallbackDetailFailed[hash]) return
+    const epoch = fallbackDetailEpoch.current
+    const mine = (fallbackDetailGen.current[hash] ?? 0) + 1
+    fallbackDetailGen.current[hash] = mine
+    setFallbackDetailLoading((prev) => ({ ...prev, [hash]: true }))
+    setFallbackDetailFailed((prev) => ({ ...prev, [hash]: false }))
+    try {
+      const det = await api<ScreenFallbackDetail>('GET', `/api/admin/screen-fallbacks/${encodeURIComponent(hash)}`)
+      if (fallbackDetailEpoch.current !== epoch || fallbackDetailGen.current[hash] !== mine) return
+      fallbackDetailsMapRef.current = { ...fallbackDetailsMapRef.current, [hash]: det }
+      setFallbackDetailsMap((prev) => ({ ...prev, [hash]: det }))
+      setFallbackDetailFailed((prev) => ({ ...prev, [hash]: false }))
+    } catch {
+      if (fallbackDetailEpoch.current !== epoch || fallbackDetailGen.current[hash] !== mine) return
+      setFallbackDetailFailed((prev) => ({ ...prev, [hash]: true }))
+    } finally {
+      if (fallbackDetailEpoch.current === epoch && fallbackDetailGen.current[hash] === mine) {
+        setFallbackDetailLoading((prev) => ({ ...prev, [hash]: false }))
+      }
+    }
+  }
+  const loadFallbacks = async (f = fallbackFilter, refreshDetails = false) => {
+    const mine = ++fallbackGen.current
+    setFallbacksLoading(true)
+    try {
+      const q = fallbackQueryParams(f)
+      const res = await api<AdminScreenFallbacksResponse>('GET', '/api/admin/screen-fallbacks' + (q.toString() ? '?' + q : ''))
+      if (mine !== fallbackGen.current) return
+      setFallbacks(res)
+      setFallbackFilterMeta({ agents: res.agents ?? [], by_rule: res.by_rule ?? {} })
+      setFallbacksFailed(false)
+
+      // Always bump the detail epoch on list replacement so stale in-flight
+      // detail responses from an older list version are discarded.
+      fallbackDetailEpoch.current += 1
+      const presentByHash = new Map(res.records.map((x) => [x.shape_hash, x]))
+      const latestSel = selFallbackRef.current && presentByHash.has(selFallbackRef.current) ? selFallbackRef.current : null
+      if (selFallbackRef.current !== latestSel) setSelFallbackSync(latestSel)
+      const keptOpen = openFallbacksRef.current.filter((h) => presentByHash.has(h))
+      if (keptOpen.length !== openFallbacksRef.current.length) {
+        openFallbacksRef.current = keptOpen
+        setOpenFallbacks(keptOpen)
+      }
+
+      const staleHashes = new Set<string>()
+      const nextDetails: Record<string, ScreenFallbackDetail> = refreshDetails ? {} : { ...fallbackDetailsMapRef.current }
+      for (const rec of res.records) {
+        const cached = nextDetails[rec.shape_hash]
+        const prevSum = prevFallbackSummaryRef.current.get(rec.shape_hash)
+        const changed =
+          refreshDetails ||
+          (cached !== undefined && (cached.last_seen_at !== rec.last_seen_at || cached.hit_count !== rec.hit_count)) ||
+          (prevSum !== undefined && (prevSum.last_seen_at !== rec.last_seen_at || prevSum.hit_count !== rec.hit_count))
+        if (changed) {
+          staleHashes.add(rec.shape_hash)
+          delete nextDetails[rec.shape_hash]
+        }
+        prevFallbackSummaryRef.current.set(rec.shape_hash, {
+          last_seen_at: rec.last_seen_at,
+          hit_count: rec.hit_count,
+        })
+      }
+      fallbackDetailsMapRef.current = nextDetails
+      setFallbackDetailsMap(nextDetails)
+      setFallbackDetailLoading({})
+      if (refreshDetails) {
+        setFallbackDetailFailed({})
+      } else if (staleHashes.size > 0) {
+        setFallbackDetailFailed((prev) => {
+          const next = { ...prev }
+          for (const h of staleHashes) delete next[h]
+          return next
+        })
+      }
+
+      const visible = new Set<string>(keptOpen)
+      if (latestSel) visible.add(latestSel)
+      for (const h of visible) {
+        if (refreshDetails || staleHashes.has(h) || !nextDetails[h]) {
+          void loadFallbackDetail(h, true)
+        }
+      }
+    } catch {
+      if (mine !== fallbackGen.current) return
+      setFallbacksFailed(true)
+    } finally {
+      if (mine === fallbackGen.current) setFallbacksLoading(false)
+    }
+  }
+  const narrowFallbacks = (next: FallbackFilter) => {
+    setFallbackFilter(next)
+    setFallbacks(null)
+    setFallbacksFailed(false)
+    void loadFallbacks(next)
+  }
+  const selectFallback = (hash: string | null) => {
+    setSelFallbackSync(hash)
+    if (hash) void loadFallbackDetail(hash)
+  }
+  const toggleFallbackOpen = (hash: string, isOpen: boolean) => {
+    const cur = openFallbacksRef.current
+    const has = cur.includes(hash)
+    if (isOpen !== has) {
+      const next = isOpen ? [...cur, hash] : cur.filter((x) => x !== hash)
+      openFallbacksRef.current = next
+      setOpenFallbacks(next)
+    }
+    if (isOpen) void loadFallbackDetail(hash)
+  }
+  const clearAllFallbacks = async () => {
+    await api('DELETE', '/api/admin/screen-fallbacks')
+    fallbackDetailEpoch.current += 1
+    setSelFallbackSync(null)
+    openFallbacksRef.current = []
+    setOpenFallbacks([])
+    fallbackDetailsMapRef.current = {}
+    prevFallbackSummaryRef.current.clear()
+    setFallbackDetailsMap({})
+    setFallbackDetailFailed({})
+    setFallbackDetailLoading({})
+    setFallbackFilterMeta({ agents: [], by_rule: {} })
+    setFallbacks(null)
+    setFallbacksFailed(false)
+    setConfirmClearFallbacks(false)
+    setFallbackFilter(EMPTY_FALLBACK_FILTER)
+    toast(t('admin.fallbacks.cleared'))
+    await loadFallbacks(EMPTY_FALLBACK_FILTER, true)
+  }
+  const exportFallbackJson = async (r: ScreenFallbackSummary) => {
+    if (exportingFallbackHash !== null) return
+    setExportingFallbackHash(r.shape_hash)
+    const sentAt = authGen()
+    try {
+      const res = await fetch(`/api/admin/screen-fallbacks/${encodeURIComponent(r.shape_hash)}/export`, { credentials: 'same-origin' })
+      if (!res.ok) {
+        if (res.status === 401) unauthorized(sentAt)
+        toast(t('admin.fallbacks.exportFailed'), true)
+        return
+      }
+      const disp = res.headers.get('Content-Disposition') ?? ''
+      const m = /filename="([^"]+)"/.exec(disp)
+      const name = m ? m[1] : `screen-fallback-${r.agent || 'unknown'}-${r.rule || 'other'}-${r.shape_hash}.json`
+      const blob = await res.blob()
+      const saved = await saveFile(name, blob)
+      if (saved.how === 'cancelled') return
+      if (saved.how === 'failed') {
+        toast(t('admin.fallbacks.exportFailed'), true)
+        return
+      }
+      toast(t('admin.fallbacks.exportDone', { name: saved.how === 'saved' ? saved.as : name }))
+    } catch {
+      toast(t('admin.fallbacks.exportFailed'), true)
+    } finally {
+      setExportingFallbackHash(null)
+    }
+  }
+  useEffect(() => {
+    if (auditTab === 'fallbacks') void loadFallbacks()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auditTab])
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
@@ -2146,26 +2393,43 @@ export function AdminAuditPage() {
   const desk = useDeskPages()
   const [sel, setSel] = useState<number | null>(null)
   const pageEl = useRef<HTMLElement>(null)
+  const activeTabRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [auditTab, fallbacks?.total, refusals?.total])
   const auditTabsBar = (isDesk: boolean) => (
     <div className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'} role="tablist" aria-label={t('admin.audit')}>
       <button
+        ref={auditTab === 'audit' ? activeTabRef : undefined}
         type="button"
         role="tab"
         aria-selected={auditTab === 'audit'}
         className={'admin-users-tab' + (auditTab === 'audit' ? ' is-active' : '')}
-        onClick={() => setAuditTab('audit')}
+        onClick={() => switchAuditTab('audit')}
       >
         <span>{t('admin.auditTabLog')}</span>
       </button>
       <button
+        ref={auditTab === 'refusals' ? activeTabRef : undefined}
         type="button"
         role="tab"
         aria-selected={auditTab === 'refusals'}
         className={'admin-users-tab' + (auditTab === 'refusals' ? ' is-active' : '')}
-        onClick={() => setAuditTab('refusals')}
+        onClick={() => switchAuditTab('refusals')}
       >
         <span>{t('admin.auditTabRefusals')}</span>
         {refusals && <span className="admin-users-tab-n tnum">{refusals.total ?? refusals.records.length}</span>}
+      </button>
+      <button
+        ref={auditTab === 'fallbacks' ? activeTabRef : undefined}
+        type="button"
+        role="tab"
+        aria-selected={auditTab === 'fallbacks'}
+        className={'admin-users-tab' + (auditTab === 'fallbacks' ? ' is-active' : '')}
+        onClick={() => switchAuditTab('fallbacks')}
+      >
+        <span>{t('admin.auditTabFallbacks')}</span>
+        {fallbacks && <span className="admin-users-tab-n tnum">{fallbacks.total ?? fallbacks.records.length}</span>}
       </button>
     </div>
   )
@@ -2298,7 +2562,7 @@ export function AdminAuditPage() {
             <button
               key={k}
               type="button"
-              className={'admin-sys-badge tnum refusal-chip' + (active ? ' is-active' : '')}
+              className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
               aria-pressed={active}
               onClick={() => narrowRefusals({ ...refusalFilter, reason: active ? '' : k })}
             >
@@ -2316,6 +2580,220 @@ export function AdminAuditPage() {
       danger
       onClose={() => setConfirmClearRefusals(false)}
       onConfirm={clearAllRefusals}
+    />
+  ) : null
+  const fallbackFiltered = fallbackFilter.agent !== '' || fallbackFilter.rule !== ''
+  const fallbackRuleEntries = useMemo(
+    () => sortFallbackCounts(fallbacks?.by_rule ?? fallbackFilterMeta.by_rule),
+    [fallbacks, fallbackFilterMeta],
+  )
+  useEffect(() => {
+    const focused = lastFocusedRuleChipRef.current
+    if (!focused) return
+    if (!fallbackRuleEntries.some(([k]) => k === focused)) {
+      lastFocusedRuleChipRef.current = null
+      if (!document.activeElement || document.activeElement === document.body) {
+        fallbackRuleSelectRef.current?.focus()
+      }
+    }
+  }, [fallbackRuleEntries])
+  const fallbackAgentOptions = useMemo(() => {
+    const base = fallbacks?.agents ?? fallbackFilterMeta.agents
+    if (fallbackFilter.agent && !base.includes(fallbackFilter.agent)) {
+      return [...base, fallbackFilter.agent]
+    }
+    return base
+  }, [fallbacks, fallbackFilterMeta, fallbackFilter.agent])
+  const fallbackUserLabel = (r: ScreenFallbackSummary): string => {
+    if (!r.last_user_id) return '—'
+    const u = users.find((x) => x.id === r.last_user_id)
+    return u ? formatParen(`#${r.last_user_id}`, u.username) : `#${r.last_user_id}`
+  }
+  const fallbackMetaList = (r: ScreenFallbackSummary): [string, string, boolean?, boolean?][] => [
+    [t('admin.fallbacks.agent'), formatFallbackAgent(r)],
+    [t('admin.fallbacks.ruleCode'), r.rule || '—', true],
+    [t('admin.fallbacks.hits'), String(r.hit_count)],
+    [t('admin.fallbacks.users'), r.user_count > 0 ? String(r.user_count) : '—'],
+    [t('admin.fallbacks.lines'), r.lines > 0 ? String(r.lines) : '—'],
+    [t('admin.fallbacks.failLine'), r.fail_line >= 0 ? `#${r.fail_line + 1}` : '—'],
+    [t('admin.fallbacks.shapeHash'), r.shape_hash, true, true],
+    [t('admin.fallbacks.lastUser'), fallbackUserLabel(r), false, true],
+    [t('admin.fallbacks.lastHost'), r.last_host_name || (r.last_host_id ? `#${r.last_host_id}` : '—'), false, true],
+    [t('admin.fallbacks.firstSeen'), formatDateTime(Date.parse(r.first_seen_at)), false, true],
+    [t('admin.fallbacks.lastSeen'), formatDateTime(Date.parse(r.last_seen_at)), false, true],
+  ]
+  const fallbackDetailSections = (summary: ScreenFallbackSummary) => {
+    const hash = summary.shape_hash
+    const det = fallbackDetailsMap[hash]
+    const isDetLoading = !!fallbackDetailLoading[hash]
+    const isDetFailed = !!fallbackDetailFailed[hash]
+    const shapes = det?.shapes ?? []
+    const rawFailIdx = det ? det.fail_index : summary.fail_index
+    const failIdx = typeof rawFailIdx === 'number' && Number.isInteger(rawFailIdx) && rawFailIdx >= 0 && rawFailIdx < shapes.length ? rawFailIdx : -1
+    const daily = det?.daily ?? []
+    const maxDaily = daily.reduce((m, d) => (d.count > m ? d.count : m), 0)
+    const activeDays = daily.filter((d) => d.count > 0)
+    return (
+      <>
+        <div className="refusal-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={exportingFallbackHash !== null}
+            onClick={() => void exportFallbackJson(summary)}
+          >
+            <Download size={14} />
+            {exportingFallbackHash === hash ? t('admin.fallbacks.exporting') : t('admin.fallbacks.exportJson')}
+          </button>
+        </div>
+        {isDetFailed && !det ? (
+          <div className="fallback-section">
+            <LoadError onRetry={() => void loadFallbackDetail(hash, true)} />
+          </div>
+        ) : isDetLoading && !det ? (
+          <p className="loading fallback-section">{t('common.loading')}</p>
+        ) : det ? (
+          <>
+            <section className="fallback-section">
+              <h3 className="fallback-section-title">{t('admin.fallbacks.failShape')}</h3>
+              <pre className="mono fallback-fail-pre" tabIndex={0} role="region" aria-label={t('admin.fallbacks.failShape')}>
+                {det.fail_shape || '—'}
+              </pre>
+            </section>
+            <section className="fallback-section">
+              <div className="fallback-section-head">
+                <h3 className="fallback-section-title">{t('admin.fallbacks.screenShape')}</h3>
+                {failIdx >= 0 && (
+                  <span className="fallback-fail-tag tnum">
+                    {t('admin.fallbacks.failBadge')} #{failIdx + 1}
+                  </span>
+                )}
+              </div>
+              {shapes.length > 0 ? (
+                <div className="fallback-screen-box" tabIndex={0} role="region" aria-label={t('admin.fallbacks.screenShape')}>
+                  <div className="fallback-screen-lines">
+                    {shapes.map((line, i) => {
+                      const isFail = i === failIdx
+                      return (
+                        <div
+                          key={`${hash}-line-${i}`}
+                          className={'fallback-screen-line' + (isFail ? ' is-fail' : '')}
+                          data-fail-line={isFail ? 'true' : undefined}
+                        >
+                          <span className="fallback-screen-num tnum">{i + 1}</span>
+                          <span className="fallback-screen-text mono">{line || ' '}</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <p className="hint">—</p>
+              )}
+            </section>
+            <section className="fallback-section">
+              <h3 className="fallback-section-title">{t('admin.fallbacks.dailyTitle')}</h3>
+              <div className="fallback-daily-chart" role="img" aria-label={t('admin.fallbacks.dailyTitle')}>
+                {daily.map((d) => {
+                  const pct = maxDaily > 0 && d.count > 0 ? Math.max(12, Math.round((d.count / maxDaily) * 100)) : 0
+                  return (
+                    <div key={d.day} className="fallback-daily-col" title={`${d.day}: ${d.count}`}>
+                      <div className="fallback-daily-track">
+                        {pct > 0 && <div className="fallback-daily-bar" style={{ height: `${pct}%` }} />}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              {daily.length > 0 && (
+                <div className="fallback-daily-axis tnum">
+                  <span>{daily[0].day.slice(5)}</span>
+                  <span>{daily[daily.length - 1].day.slice(5)}</span>
+                </div>
+              )}
+              {activeDays.length > 0 ? (
+                <ul className="fallback-daily-list">
+                  {[...activeDays].reverse().map((d) => (
+                    <li key={d.day}>
+                      <span className="tnum">{d.day}</span>
+                      <span className="tnum fallback-daily-count">{d.count}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="hint">{t('admin.fallbacks.dailyEmpty')}</p>
+              )}
+            </section>
+          </>
+        ) : null}
+      </>
+    )
+  }
+  const fallbackFilterControls = (
+    <>
+      <select
+        className="select"
+        value={fallbackFilter.agent}
+        onChange={(e) => narrowFallbacks({ ...fallbackFilter, agent: e.target.value })}
+        aria-label={t('admin.fallbacks.filterAgent')}
+      >
+        <option value="">{t('admin.fallbacks.allAgents')}</option>
+        {fallbackAgentOptions.map((a) => (
+          <option key={a} value={a}>
+            {a}
+          </option>
+        ))}
+      </select>
+      <select
+        ref={fallbackRuleSelectRef}
+        className="select"
+        value={fallbackFilter.rule}
+        onChange={(e) => narrowFallbacks({ ...fallbackFilter, rule: e.target.value })}
+        aria-label={t('admin.fallbacks.filterReason')}
+      >
+        <option value="">{t('admin.fallbacks.allReasons')}</option>
+        {fallbackRuleEntries.map(([k]) => (
+          <option key={k} value={k}>
+            {fallbackRuleLabel(k)}
+          </option>
+        ))}
+      </select>
+    </>
+  )
+  const fallbackRuleChips = fallbackRuleEntries.length > 0 && (
+    <div className="page-tools refusal-chips">
+      {fallbackRuleEntries.map(([k, n]) => {
+        const active = fallbackFilter.rule === k
+        const label = fallbackRuleLabel(k)
+        return (
+          <button
+            key={k}
+            type="button"
+            className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
+            aria-pressed={active}
+            title={`${label} (${k})`}
+            onFocus={() => {
+              lastFocusedRuleChipRef.current = k
+            }}
+            onBlur={(e) => {
+              if (e.relatedTarget) lastFocusedRuleChipRef.current = null
+            }}
+            onClick={() => narrowFallbacks({ ...fallbackFilter, rule: active ? '' : k })}
+          >
+            {label} · {n}
+          </button>
+        )
+      })}
+    </div>
+  )
+  const clearFallbacksDialog = confirmClearFallbacks ? (
+    <Confirm
+      title={t('admin.fallbacks.clearTitle')}
+      body={t('admin.fallbacks.clearBody')}
+      confirm={t('admin.fallbacks.clear')}
+      danger
+      onClose={() => setConfirmClearFallbacks(false)}
+      onConfirm={clearAllFallbacks}
     />
   ) : null
   const filters = (
@@ -2483,6 +2961,172 @@ export function AdminAuditPage() {
             </div>
           )}
           {clearRefusalsDialog}
+        </main>
+      )
+    }
+    if (auditTab === 'fallbacks') {
+      const recs = fallbacks?.records ?? []
+      const atFb = recs.findIndex((x) => x.shape_hash === selFallback)
+      const chosenFb = atFb >= 0 ? recs[atFb] : null
+      const days = fallbacks?.retention_days ?? 90
+      const goFb = (i: number) => {
+        const rec = recs[Math.max(0, Math.min(recs.length - 1, i))]
+        if (!rec) return
+        selectFallback(rec.shape_hash)
+        pageEl.current?.querySelector<HTMLElement>(`tr[data-shape="${rec.shape_hash}"]`)?.focus()
+      }
+      return (
+        <main className="page page-desk" ref={pageEl}>
+          <div className="desk-bar audit-desk-bar">
+            <AdminBack size={16} />
+            <h1>{t('admin.auditTabFallbacks')}</h1>
+            <div className="spacer" />
+            <div className="desk-filters">{fallbackFilterControls}</div>
+            <button type="button" className="btn desk-btn" disabled={fallbacksLoading} onClick={() => void loadFallbacks(fallbackFilter, true)}>
+              <RotateCw size={15} />
+              {t('admin.fallbacks.refresh')}
+            </button>
+            <button
+              type="button"
+              className="btn desk-btn"
+              disabled={fallbacksLoading || !fallbacks || (fallbacks.total ?? recs.length) === 0}
+              onClick={() => setConfirmClearFallbacks(true)}
+            >
+              <Trash2 size={15} />
+              {t('admin.fallbacks.clear')}
+            </button>
+          </div>
+          {auditTabsBar(true)}
+          <div className="desk-body">
+            {fallbacks && (
+              <p className="hint">
+                {t('admin.fallbacks.hint', { max: fallbacks.max_records, days })}
+              </p>
+            )}
+            {fallbackRuleChips}
+            {fallbacksFailed && fallbacks !== null && (
+              <LoadError onRetry={() => void loadFallbacks(fallbackFilter, true)} />
+            )}
+            {fallbacks === null && fallbacksFailed ? (
+              <LoadError onRetry={() => void loadFallbacks(fallbackFilter)} />
+            ) : fallbacks === null ? (
+              <p className="loading">{t('common.loading')}</p>
+            ) : recs.length === 0 && fallbackFiltered ? (
+              <p className="page-none">
+                {t('audit.noMatch')}{' '}
+                <button type="button" className="link-btn" onClick={() => narrowFallbacks(EMPTY_FALLBACK_FILTER)}>
+                  {t('common.clearFilters')}
+                </button>
+              </p>
+            ) : recs.length === 0 ? (
+              <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.fallbacks.empty')} body={t('admin.fallbacks.emptyBody')} />
+            ) : null}
+          </div>
+          {recs.length > 0 && (
+            <div className="desk-split">
+              <div className="desk-split-main">
+                <table className="desk-table desk-audit desk-fallbacks">
+                  <thead>
+                    <tr>
+                      <th className="desk-col-fb-agent">{t('admin.fallbacks.agent')}</th>
+                      <th className="desk-col-fb-reason">{t('admin.fallbacks.reason')}</th>
+                      <th className="desk-col-fb-hits">{t('admin.fallbacks.hits')}</th>
+                      <th className="desk-col-fb-time">{t('admin.fallbacks.firstSeen')}</th>
+                      <th className="desk-col-fb-time">{t('admin.fallbacks.lastSeen')}</th>
+                    </tr>
+                  </thead>
+                  <tbody
+                    onKeyDown={(ev) => {
+                      if ((ev.target as HTMLElement).tagName !== 'TR') return
+                      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+                        ev.preventDefault()
+                        const from = atFb >= 0 ? atFb : recs.findIndex((x) => x.shape_hash === (ev.target as HTMLElement).closest('tr')?.dataset.shape)
+                        goFb(from < 0 ? 0 : from + (ev.key === 'ArrowDown' ? 1 : -1))
+                      } else if (ev.key === 'Escape' && selFallback !== null) {
+                        ev.preventDefault()
+                        setSelFallbackSync(null)
+                      }
+                    }}
+                  >
+                    {recs.map((r) => {
+                      const on = r.shape_hash === selFallback
+                      const agentText = formatFallbackAgent(r)
+                      const reasonText = fallbackRuleLabel(r.rule)
+                      const firstText = formatDateTime(Date.parse(r.first_seen_at))
+                      const lastText = formatDateTime(Date.parse(r.last_seen_at))
+                      return (
+                        <tr
+                          key={r.shape_hash}
+                          data-shape={r.shape_hash}
+                          className={on ? 'is-sel' : undefined}
+                          aria-selected={on}
+                          tabIndex={on || (atFb < 0 && r.shape_hash === recs[0].shape_hash) ? 0 : -1}
+                          onClick={() => selectFallback(r.shape_hash)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === 'Enter' || ev.key === ' ') {
+                              ev.preventDefault()
+                              selectFallback(r.shape_hash)
+                            }
+                          }}
+                        >
+                          <td>
+                            <span className="desk-ellipsis" title={agentText}>
+                              {agentText}
+                            </span>
+                          </td>
+                          <td>
+                            <span className="desk-ellipsis" title={`${reasonText} (${r.rule})`}>
+                              {reasonText}
+                            </span>
+                          </td>
+                          <td className="tnum">{r.hit_count}</td>
+                          <td className="tnum desk-dim">
+                            <span className="desk-ellipsis" title={firstText}>
+                              {firstText}
+                            </span>
+                          </td>
+                          <td className="tnum desk-dim">
+                            <span className="desk-ellipsis" title={lastText}>
+                              {lastText}
+                            </span>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {chosenFb && (
+                <aside className="desk-aside fallback-aside" aria-label={t('admin.fallbacks.entry')}>
+                  <div className="desk-aside-head">
+                    <h2 title={fallbackRuleLabel(chosenFb.rule)}>{fallbackRuleLabel(chosenFb.rule)}</h2>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => {
+                        pageEl.current?.querySelector<HTMLElement>(`tr[data-shape="${chosenFb.shape_hash}"]`)?.focus()
+                        setSelFallbackSync(null)
+                      }}
+                      aria-label={t('common.close')}
+                      title={t('common.close')}
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                  {fallbackDetailSections(chosenFb)}
+                  <dl className="desk-aside-list fallback-meta-grid">
+                    {fallbackMetaList(chosenFb).map(([k, v, isMono, isWide]) => (
+                      <div key={k} className={isWide ? 'is-wide' : undefined}>
+                        <dt>{k}</dt>
+                        <dd className={isMono ? 'mono' : undefined}>{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </aside>
+              )}
+            </div>
+          )}
+          {clearFallbacksDialog}
         </main>
       )
     }
@@ -2703,6 +3347,105 @@ export function AdminAuditPage() {
           </div>
         )}
         {clearRefusalsDialog}
+      </main>
+    )
+  }
+  if (auditTab === 'fallbacks') {
+    const recs = fallbacks?.records ?? []
+    const days = fallbacks?.retention_days ?? 90
+    return (
+      <main className="page">
+        <div className="page-head">
+          <AdminBack />
+          <h1>{t('admin.auditTabFallbacks')}</h1>
+          <div className="spacer" />
+          <div className="refusal-head-actions">
+            <button
+              type="button"
+              className="btn btn-sm refusal-head-btn"
+              disabled={fallbacksLoading}
+              aria-label={t('admin.fallbacks.refresh')}
+              title={t('admin.fallbacks.refresh')}
+              onClick={() => void loadFallbacks(fallbackFilter, true)}
+            >
+              <RotateCw size={15} />
+              <span className="refusal-head-label">{t('admin.fallbacks.refresh')}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm refusal-head-btn"
+              disabled={fallbacksLoading || !fallbacks || (fallbacks.total ?? recs.length) === 0}
+              aria-label={t('admin.fallbacks.clear')}
+              title={t('admin.fallbacks.clear')}
+              onClick={() => setConfirmClearFallbacks(true)}
+            >
+              <Trash2 size={15} />
+              <span className="refusal-head-label">{t('admin.fallbacks.clear')}</span>
+            </button>
+          </div>
+        </div>
+        {auditTabsBar(false)}
+        <div className="page-tools audit-tools">{fallbackFilterControls}</div>
+        {fallbacks && (
+          <p className="hint">
+            {t('admin.fallbacks.hint', { max: fallbacks.max_records, days })}
+          </p>
+        )}
+        {fallbackRuleChips}
+        {fallbacksFailed && fallbacks !== null && (
+          <LoadError onRetry={() => void loadFallbacks(fallbackFilter, true)} />
+        )}
+        {fallbacks === null && fallbacksFailed ? (
+          <LoadError onRetry={() => void loadFallbacks(fallbackFilter)} />
+        ) : fallbacks === null ? (
+          <p className="loading">{t('common.loading')}</p>
+        ) : recs.length === 0 && fallbackFiltered ? (
+          <p className="page-none">
+            {t('audit.noMatch')}{' '}
+            <button type="button" className="link-btn" onClick={() => narrowFallbacks(EMPTY_FALLBACK_FILTER)}>
+              {t('common.clearFilters')}
+            </button>
+          </p>
+        ) : recs.length === 0 ? (
+          <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.fallbacks.empty')} body={t('admin.fallbacks.emptyBody')} />
+        ) : (
+          <div className="audit-list refusal-list fallback-list">
+            {recs.map((r) => (
+              <details
+                className="audit-item fallback-item"
+                key={r.shape_hash}
+                data-shape={r.shape_hash}
+                open={openFallbacks.includes(r.shape_hash)}
+                onToggle={(e) => {
+                  toggleFallbackOpen(r.shape_hash, e.currentTarget.open)
+                }}
+              >
+                <summary>
+                  <span className="top">
+                    <span className="action">{fallbackRuleLabel(r.rule)}</span>
+                    <span className="row-meta tnum fallback-hit-meta">{r.hit_count}</span>
+                    <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
+                  </span>
+                  <span className="hint">
+                    {formatFallbackAgent(r) + ' · ' + formatDateTime(Date.parse(r.first_seen_at)) + ' → ' + formatDateTime(Date.parse(r.last_seen_at))}
+                  </span>
+                </summary>
+                <div className="audit-item-body">
+                  {fallbackDetailSections(r)}
+                  <dl className="audit-mobile-dl fallback-meta-grid">
+                    {fallbackMetaList(r).map(([k, v, isMono, isWide]) => (
+                      <div key={k} className={isWide ? 'is-wide' : undefined}>
+                        <dt>{k}</dt>
+                        <dd className={isMono ? 'mono' : undefined}>{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              </details>
+            ))}
+          </div>
+        )}
+        {clearFallbacksDialog}
       </main>
     )
   }

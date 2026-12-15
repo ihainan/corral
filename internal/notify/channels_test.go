@@ -513,6 +513,13 @@ func TestApplyTitleOnlyStripsCommandsCodeQuestionsAndPaths(t *testing.T) {
 	if failOut.Title != "Stopped with an error: Devin" || failOut.TitleZh != "出错停止：Devin" || failOut.Body != "Devin stopped with an error." || failOut.BodyZh != "Devin 出错停止。" {
 		t.Fatalf("failed title-only = %+v", failOut)
 	}
+	diagOut := ApplyTitleOnly(Note{Title: "Answer card refused (prod-1)", TitleZh: "回答卡片被拒（prod-1）", Body: "#1: prompt mismatch", BodyZh: "第 1 次：提示不一致", Agent: "claude", Kind: "diagnostic"})
+	if diagOut.Title != "Diagnostic alert: Claude Code" || diagOut.TitleZh != "诊断提醒：Claude Code" || diagOut.Body != "Claude Code reported a diagnostic alert." || diagOut.BodyZh != "Claude Code 有新的诊断提醒。" {
+		t.Fatalf("diagnostic title-only = %+v", diagOut)
+	}
+	if strings.Contains(diagOut.Title, "Stopped with an error") || strings.Contains(diagOut.TitleZh, "出错停止") {
+		t.Fatalf("diagnostic title-only must never render as error stop: %+v", diagOut)
+	}
 
 	// Rate-limit summary must NEVER leak task names or Targets under title-only.
 	summary := buildSummaryNote([]SummaryItem{
