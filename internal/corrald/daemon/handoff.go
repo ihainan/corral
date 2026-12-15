@@ -361,6 +361,12 @@ func (s *Server) dispatchHandoff(ctx context.Context, conn *Conn, req proto.Requ
 		// SharedLock -> OpLock; any restore error marks rollback_failed.
 		restoreErr := restoreCutoverBackup(s.layout, backup, v1Meta)
 
+		// Rule 2 & Round-4 #5: Disconnect all existing clients (other than the
+		// caller, which still gets its reply) while accepting is still paused:
+		// every connection is then one from before the rollback. Doing it after
+		// accepting resumes or after the reply also closed clients that had
+		// just reconnected, with an EOF instead of an answer.
+		s.closeAllConnsExcept(conn)
 		s.resumeAccept()
 		s.stateMu.Lock()
 		s.handoffActive = false
@@ -381,14 +387,12 @@ func (s *Server) dispatchHandoff(ctx context.Context, conn *Conn, req proto.Requ
 			fullReason = fmt.Sprintf("%s (rollback_failed: %v)", reason, restoreErr)
 		}
 
-		// Rule 2 & Round-4 #5: Enqueue error reply and disconnect all existing
-		// clients BEFORE writing failed.json or logging so blocked disk/log I/O
-		// can never keep stale clients attached after epoch rotation.
+		// Reply BEFORE writing failed.json or logging, so blocked disk/log I/O
+		// can never hold back the caller or keep it attached.
 		conn.enqueueResponse(req.ID, nil, &proto.RPCError{
 			Code:    errCode,
 			Message: fullReason,
 		})
-		s.closeAllConnsExcept(conn)
 		go func(c *Conn) {
 			time.Sleep(30 * time.Millisecond)
 			c.Close()
