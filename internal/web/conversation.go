@@ -3058,6 +3058,12 @@ func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
 	if st := s.convos.peek(key); st != nil {
 		st.mu.Lock()
 		oldLog = revokeConvoStateLocked(st)
+		// Forget leaf-locked log caches under st.mu so a concurrent caller
+		// racing on revokeTmuxPaneState cannot return before revocation finishes.
+		if oldLog != "" {
+			images.forget(sess.ID, oldLog)
+			s.subScans.forget(sess.ID, oldLog)
+		}
 		st.mu.Unlock()
 	}
 	s.revokeDerivedPaneCaches(sess, key, pane, oldLog)
@@ -3076,6 +3082,27 @@ func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
 			}
 		}
 	}
+}
+
+// invalidateTmuxHost bumps host scan generations once per missing/moved pane. Safe under st.mu.
+func (s *Server) invalidateTmuxHost(sess *term.Session, pane string) {
+	if s == nil || sess == nil || sess.CurrentPersistence() != store.PersistTmux {
+		return
+	}
+	if s.convoScans.invalidate(sess, pane) {
+		s.tmuxWatch.invalidate(sess.ID)
+		return
+	}
+	s.tmuxWatch.nudge(sess.ID)
+}
+
+// revokeTmuxPaneMoved revokes pane state, invalidates host scans once, and nudges the watcher.
+func (s *Server) revokeTmuxPaneMoved(sess *term.Session, pane string) {
+	if s == nil || sess == nil {
+		return
+	}
+	s.revokeTmuxPaneState(sess, pane)
+	s.invalidateTmuxHost(sess, pane)
 }
 
 // verifyTmuxPaneAccess confirms pane currently belongs to sess's bound tmux
@@ -3127,6 +3154,7 @@ func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane
 		return convoLocated{}, errPaneUnverified
 	}
 	id := s.ensureTmuxTarget(ctx, sess)
+	liveGen := s.convoScans.currentGen(sess)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	chkRes, chkErr := sshx.Exec(cctx, sess.Client(), tmuxCheckPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, pane), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -3135,17 +3163,18 @@ func (s *Server) checkTmuxPaneLive(ctx context.Context, sess *term.Session, pane
 	}
 	chk := parseConvoLocate(string(chkRes.Out))
 	if chk.paneOther {
-		s.revokeTmuxPaneState(sess, pane)
-		s.nudgeTmuxWatch(sess)
+		s.revokeTmuxPaneMoved(sess, pane)
 		return chk, errPaneForbidden
 	}
 	if chk.paneMissing {
-		s.revokeTmuxPaneState(sess, pane)
-		s.nudgeTmuxWatch(sess)
+		s.revokeTmuxPaneMoved(sess, pane)
 		return chk, errPaneMissing
 	}
 	if !allowUnverified && chk.tmuxActive != pane && chk.paneTTY == "" {
 		return chk, errPaneUnverified
+	}
+	if pane != "" && (chk.tmuxActive == pane || chk.paneTTY != "") {
+		s.convoScans.clearInvalidPane(sess, liveGen, pane)
 	}
 	return chk, nil
 }
@@ -3998,19 +4027,109 @@ func (s *Server) logConvoReadWarn(sess *term.Session, pane, agent, stage string,
 // shared by all who ask meanwhile. By connection and the command whole (its
 // mode and tmux session in it). Keys are not pressed by one: sending
 // scans again, on its own.
+type convoScanGenKey struct {
+	ownerID int64
+	hostID  int64
+	hostCfg string
+	sessID  string
+}
+
+func convoScanHostGenKey(sess *term.Session) convoScanGenKey {
+	if sess == nil {
+		return convoScanGenKey{}
+	}
+	if sess.OwnerID != 0 && sess.HostID != 0 {
+		return convoScanGenKey{ownerID: sess.OwnerID, hostID: sess.HostID}
+	}
+	if sess.OwnerID != 0 || sess.HostID != 0 || sess.HostConfig != "" {
+		return convoScanGenKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostCfg: sess.HostConfig}
+	}
+	return convoScanGenKey{sessID: sess.ID}
+}
+
 type convoScans struct {
-	mu   sync.Mutex
-	m    map[string]*convoScan
-	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
-	now  func() time.Time      // optional clock override for tests
+	mu           sync.Mutex
+	m            map[string]*convoScan
+	last         map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
+	gen          map[convoScanGenKey]uint64
+	invalidPanes map[string]map[string]bool // sessID -> panes already invalidated until seen live again
+	now          func() time.Time           // optional clock override for tests
+}
+
+func (c *convoScans) currentGen(sess *term.Session) uint64 {
+	if c == nil || sess == nil {
+		return 0
+	}
+	gk := convoScanHostGenKey(sess)
+	c.mu.Lock()
+	g := c.gen[gk]
+	c.mu.Unlock()
+	return g
+}
+
+// invalidate advances the host generation once per missing/moved (session, pane).
+func (c *convoScans) invalidate(sess *term.Session, pane string) bool {
+	if c == nil || sess == nil {
+		return false
+	}
+	gk := convoScanHostGenKey(sess)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pane != "" {
+		if c.invalidPanes[sess.ID][pane] {
+			return false
+		}
+		if c.invalidPanes == nil || (len(c.invalidPanes) >= 256 && c.invalidPanes[sess.ID] == nil) {
+			c.invalidPanes = map[string]map[string]bool{}
+		}
+		if len(c.invalidPanes[sess.ID]) == 0 || len(c.invalidPanes[sess.ID]) >= 64 {
+			c.invalidPanes[sess.ID] = map[string]bool{}
+		}
+		c.invalidPanes[sess.ID][pane] = true
+	}
+	if c.gen == nil {
+		c.gen = map[convoScanGenKey]uint64{}
+	}
+	c.gen[gk]++
+	curGen := c.gen[gk]
+	for k, e := range c.m {
+		if e.genKey != gk || e.gen == curGen {
+			continue
+		}
+		select {
+		case <-e.done:
+			delete(c.m, k)
+		default:
+		}
+	}
+	for k, e := range c.last {
+		if e.genKey == gk && e.gen != curGen {
+			delete(c.last, k)
+		}
+	}
+	return true
+}
+
+func (c *convoScans) clearInvalidPane(sess *term.Session, scanGen uint64, pane string) {
+	if c != nil && sess != nil {
+		c.mu.Lock()
+		if pane == "" {
+			delete(c.invalidPanes, sess.ID)
+		} else if c.gen[convoScanHostGenKey(sess)] == scanGen {
+			delete(c.invalidPanes[sess.ID], pane)
+		}
+		c.mu.Unlock()
+	}
 }
 
 type convoScan struct {
-	done  chan struct{} // closed once made
-	out   []byte
-	err   error
-	at    time.Time // when it was made
-	began time.Time // when it began: what it found is of then or after
+	done   chan struct{} // closed once made
+	out    []byte
+	err    error
+	at     time.Time // when it was made
+	began  time.Time // when it began: what it found is of then or after
+	genKey convoScanGenKey
+	gen    uint64
 }
 
 // convoScanShared: how long a scan stands for the other panes.
@@ -4039,16 +4158,21 @@ func convoScanKey(sess *term.Session, cmd string) (key, sessKey string) {
 // seed inserts a completed scan output (e.g. from tmuxHostWatcher) into the
 // shared host scan cache so concurrent/subsequent locateConvo calls reuse the
 // same /proc snapshot without re-scanning the host.
-func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began time.Time) {
+func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began time.Time, scanGen uint64) {
 	if c == nil || sess == nil || len(out) == 0 {
 		return
 	}
 	key, _ := convoScanKey(sess, cmd)
+	gk := convoScanHostGenKey(sess)
 	cp := append([]byte(nil), out...)
 	done := make(chan struct{})
 	close(done)
-	e := &convoScan{done: done, out: cp, at: at, began: began}
+	e := &convoScan{done: done, out: cp, at: at, began: began, genKey: gk, gen: scanGen}
 	c.mu.Lock()
+	if c.gen[gk] != scanGen {
+		c.mu.Unlock()
+		return
+	}
 	if c.m == nil {
 		c.m = map[string]*convoScan{}
 	}
@@ -4060,13 +4184,13 @@ func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began 
 	} else {
 		select {
 		case <-prev.done:
-			if !prev.began.After(began) {
+			if prev.gen != scanGen || !prev.began.After(began) {
 				c.m[key] = e
 			}
 		default:
 		}
 	}
-	if prev := c.last[key]; prev == nil || !prev.began.After(began) {
+	if prev := c.last[key]; prev == nil || prev.gen != scanGen || !prev.began.After(began) {
 		c.last[key] = e
 	}
 	c.mu.Unlock()
@@ -4076,6 +4200,7 @@ func (c *convoScans) seed(sess *term.Session, cmd string, out []byte, at, began 
 // after after, if one finished within convoScanKept. It never starts a scan.
 func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool) {
 	key, _ := convoScanKey(sess, cmd)
+	gk := convoScanHostGenKey(sess)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -4083,7 +4208,7 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 		now = c.now()
 	}
 	e := c.last[key]
-	if e == nil || now.Sub(e.at) > convoScanKept || !e.began.After(after) {
+	if e == nil || e.gen != c.gen[gk] || now.Sub(e.at) > convoScanKept || !e.began.After(after) {
 		return nil, time.Time{}, time.Time{}, false
 	}
 	return e.out, e.at, e.began, true
@@ -4093,107 +4218,133 @@ func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) 
 // scan is available and the caller's rate-limit gate declines starting one.
 var errScanRateLimited = errors.New("conversation scan rate-limited")
 
+// errScanInvalidated is returned if an in-flight scan is invalidated again on
+// the single redo attempt.
+var errScanInvalidated = errors.New("conversation scan invalidated")
+
 // runWithGate gives the output of the scan cmd on sess's host, when it was made
 // and when it began: one made within convoScanShared, or the one under
 // way, else a new one (not bound to the asking request: others may be
 // waiting on it).
 func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
 	key, sessKey := convoScanKey(sess, cmd)
-	c.mu.Lock()
-	nowFn := c.now
-	now := time.Now()
-	if nowFn != nil {
-		now = nowFn()
-	}
-	if c.m == nil {
-		c.m = map[string]*convoScan{}
-	}
-	if c.last == nil {
-		c.last = map[string]*convoScan{}
-	}
-	for k, e := range c.last {
-		if now.Sub(e.at) > convoScanKept {
-			delete(c.last, k)
+	gk := convoScanHostGenKey(sess)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.mu.Lock()
+		nowFn := c.now
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
 		}
-	}
-	for k, e := range c.m {
-		select {
-		case <-e.done:
-			if now.Sub(e.at) > convoScanShared {
-				delete(c.m, k)
+		if c.m == nil {
+			c.m = map[string]*convoScan{}
+		}
+		if c.last == nil {
+			c.last = map[string]*convoScan{}
+		}
+		for k, e := range c.last {
+			if now.Sub(e.at) > convoScanKept {
+				delete(c.last, k)
 			}
-		default:
 		}
-	}
-	e, ok := c.m[key]
-	if !ok && key != sessKey {
-		e, ok = c.m[sessKey]
-	}
-	wasInFlight := false
-	if ok {
-		select {
-		case <-e.done:
-			if e.err != nil {
-				ok = false // (failed: made again)
+		for k, e := range c.m {
+			select {
+			case <-e.done:
+				if now.Sub(e.at) > convoScanShared {
+					delete(c.m, k)
+				}
+			default:
 			}
-		default:
-			wasInFlight = true
 		}
-		if !e.began.After(after) {
-			ok = false // (begun before what it must tell of: made again)
+		curGen := c.gen[gk]
+		e, ok := c.m[key]
+		if !ok && key != sessKey {
+			e, ok = c.m[sessKey]
 		}
-	}
-	shared := ok
-	if !ok {
-		if canStart != nil && !canStart() {
-			c.mu.Unlock()
-			return nil, time.Time{}, time.Time{}, false, false, errScanRateLimited
+		wasInFlight := false
+		if ok {
+			if e.gen != curGen {
+				ok = false
+			} else {
+				select {
+				case <-e.done:
+					if e.err != nil {
+						ok = false // (failed: made again)
+					}
+				default:
+					wasInFlight = true
+				}
+				if !e.began.After(after) {
+					ok = false // (begun before what it must tell of: made again)
+				}
+			}
 		}
-		// (Made beside: the one who asked first, gone, does not wait on it
-		// either; it is there for the next.)
-		began := now
-		if !after.IsZero() && !began.After(after) {
-			began = after.Add(time.Nanosecond)
-		}
-		e = &convoScan{done: make(chan struct{}), began: began}
-		c.m[key] = e
-		if key != sessKey {
-			delete(c.m, sessKey)
-		}
-		go func() {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-			defer cancel()
-			if tryAlt != nil {
-				if out, ok := tryAlt(sctx); ok {
-					e.out, e.err = out, nil
+		shared := ok
+		if !ok {
+			if canStart != nil && !canStart() {
+				c.mu.Unlock()
+				return nil, time.Time{}, time.Time{}, false, false, errScanRateLimited
+			}
+			// (Made beside: the one who asked first, gone, does not wait on it
+			// either; it is there for the next.)
+			began := now
+			if !after.IsZero() && !began.After(after) {
+				began = after.Add(time.Nanosecond)
+			}
+			e = &convoScan{done: make(chan struct{}), began: began, genKey: gk, gen: curGen}
+			c.m[key] = e
+			if key != sessKey {
+				delete(c.m, sessKey)
+			}
+			go func(e *convoScan) {
+				sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+				defer cancel()
+				if tryAlt != nil {
+					if out, ok := tryAlt(sctx); ok {
+						e.out, e.err = out, nil
+					} else {
+						e.out, e.err = sshx.Output(sctx, sess.Client(), cmd, convoLocateMax)
+					}
 				} else {
 					e.out, e.err = sshx.Output(sctx, sess.Client(), cmd, convoLocateMax)
 				}
-			} else {
-				e.out, e.err = sshx.Output(sctx, sess.Client(), cmd, convoLocateMax)
-			}
-			if nowFn != nil {
-				e.at = nowFn()
-			} else {
-				e.at = time.Now()
-			}
-			if e.err == nil {
+				if nowFn != nil {
+					e.at = nowFn()
+				} else {
+					e.at = time.Now()
+				}
 				c.mu.Lock()
-				if prev := c.last[key]; prev == nil || e.began.After(prev.began) {
-					c.last[key] = e
+				if e.err == nil && c.gen[gk] == e.gen {
+					if prev := c.last[key]; prev == nil || prev.gen != e.gen || e.began.After(prev.began) {
+						c.last[key] = e
+					}
+				} else if c.m[key] == e {
+					delete(c.m, key)
 				}
 				c.mu.Unlock()
+				close(e.done)
+			}(e)
+		}
+		c.mu.Unlock()
+		select {
+		case <-e.done:
+			if e.err == nil {
+				c.mu.Lock()
+				stale := c.gen[gk] != e.gen
+				c.mu.Unlock()
+				if stale {
+					if attempt == 0 {
+						continue
+					}
+					return nil, time.Time{}, time.Time{}, shared, wasInFlight, errScanInvalidated
+				}
 			}
-			close(e.done)
-		}()
+			return e.out, e.at, e.began, shared, wasInFlight, e.err
+		case <-ctx.Done():
+			return nil, time.Time{}, time.Time{}, shared, wasInFlight, ctx.Err()
+		}
 	}
-	c.mu.Unlock()
-	select {
-	case <-e.done:
-		return e.out, e.at, e.began, shared, wasInFlight, e.err
-	case <-ctx.Done():
-		return nil, time.Time{}, time.Time{}, shared, wasInFlight, ctx.Err()
-	}
+	return nil, time.Time{}, time.Time{}, false, false, errScanInvalidated
 }
 
 // relocateLater checks again what the pane runs (locateConvo), beside the
@@ -4379,6 +4530,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	} else if !cooldownShared && hasHP && sess.CurrentPersistence() == "herdr" && pane != "" && socket != "" && isOpenCodeAgent(hp.Agent) {
 		ocOnly = true
 	}
+	locateGen := s.convoScans.currentGen(sess)
 	if !cooldownShared && !fastHit && sess.CurrentPersistence() == "tmux" && pane != "" && !hasScanAfter && after.IsZero() {
 		if rp, rl, rat, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheForbidden {
 			oldLog := revokeConvoStateLocked(st)
@@ -4550,7 +4702,13 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	default:
 		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
 			oldLog := revokeConvoStateLocked(st)
+			if oldLog != "" {
+				images.forget(sess.ID, oldLog)
+				s.subScans.forget(sess.ID, oldLog)
+			}
 			s.revokeDerivedPaneCaches(sess, convoStateKey(sess, pane), pane, oldLog)
+			s.looks.forget(sess.ID, pane)
+			s.invalidateTmuxHost(sess, pane)
 			return errPaneForbidden
 		}
 		in := pane // (herdr: the pane asked of; tmux: pane asked of, or active pane when omitted)
@@ -4564,7 +4722,12 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			}
 		}
 		var p *convoProc
-		if !(sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing) {
+		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing {
+			s.invalidateTmuxHost(sess, pane)
+		} else {
+			if sess.CurrentPersistence() == "tmux" && pane != "" && (l.paneTTY != "" || l.tmuxActive == pane) {
+				s.convoScans.clearInvalidPane(sess, locateGen, pane)
+			}
 			p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, tty, s.herdrWantSID(sess, pane))
 		}
 		claudeActiveMiss := false
@@ -7535,10 +7698,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			s.convoRelocNow(sess, b.Pane)
 		}
 		if reason == "pane_moved" || reason == "pane_not_in_session" {
-			s.revokeTmuxPaneState(sess, b.Pane)
-			if sess.CurrentPersistence() == "tmux" {
-				s.nudgeTmuxWatch(sess)
-			}
+			s.revokeTmuxPaneMoved(sess, b.Pane)
 		}
 		if outcome == "typed" && sess.CurrentPersistence() == "tmux" {
 			switch what {
@@ -7902,7 +8062,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			// as reading chooses it): a Claude Code started inside it since, or a
 			// restart, is not the one the press was asked for.
 			tty := l.paneTTY // (tmux: the pane's terminal, active or not)
-			if !(sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing) {
+			if sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing {
+				s.revokeTmuxPaneMoved(sess, b.Pane)
+			} else {
 				front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, tty, wantSID)
 			}
 			// A Codex whose log its daemon keeps: the session this gateway gave

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { ChevronLeft, Download, Film, Maximize2, MoreHorizontal, Pause, Play, RotateCw, Trash2 } from 'lucide-react'
-import { api, authGen, errorText, type Recording } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Recording } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, formatParen, formatTimeOfDay, joinLabel, t } from '../i18n'
 import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
@@ -66,6 +67,8 @@ type Filter = { host: number; owner: number; span: DaySpan }
 const NO_FILTER: Filter = { host: 0, owner: 0, span: 'all' }
 const sameFilter = (a: Filter, b: Filter) => a.host === b.host && a.owner === b.owner && a.span === b.span
 
+const CAST_TIMEOUT_MS = 120_000
+
 // The list as it was left for a recording (pages-1105 2.2): its pages read,
 // what it was narrowed to, and the one opened, to come back to — this page's
 // life only, and only for the account it was read for. What changed since
@@ -112,18 +115,35 @@ export function RecordingsPage() {
   // Each reading of the list its own number: one for an older filter, or an
   // older page of one, is dropped when it comes.
   const seq = useRef(0)
-  // keep: what was read before stays below the first page (coming back);
-  // otherwise the list starts again from the first page (refresh, a filter, a delete).
-  const load = (keep = false, f = filter) => {
-    const n = ++seq.current
-    setFailed(false)
-    setRefreshing(true)
-    setLoadingMore(false) // (a page asked for before is dropped when it comes: nothing waits on it)
-    const q = query(f)
-    q.set('choices', '1')
-    api<List>('GET', '/api/recordings?' + q)
-      .then((l) => {
-        if (n !== seq.current) return
+  const loadMoreCtl = useRef<AbortController | null>(null)
+  const reqState = useRef<{ keep: boolean; filter: Filter }>({ keep: !!back, filter: back?.filter ?? NO_FILTER })
+  const ctlRef = useRef<LoadRetryController | null>(null)
+  // (Kept as it is now, whenever it changes: what leaving finds.)
+  const opened = useRef(back?.opened ?? '')
+  const listRef = useRef(list)
+  listRef.current = list
+
+  useEffect(() => {
+    const ctl = createLoadRetryController<List>({
+      load: (signal) => {
+        const q = query(reqState.current.filter)
+        q.set('choices', '1')
+        return api<List>('GET', '/api/recordings?' + q, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
+      hasData: () => listRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onStart: () => {
+        setRefreshing(true)
+        setLoadingMore(false)
+      },
+      onSettled: () => {
+        setRefreshing(false)
+      },
+      onSuccess: (l) => {
+        if (!l || typeof l !== 'object' || !Array.isArray(l.recordings)) throw new Error('invalid recordings payload')
+        const { keep, filter: f } = reqState.current
+        setFailed(false)
         setChoices({ hosts: l.hosts ?? [], owners: l.owners ?? [] })
         const full = l.recordings.length === PAGE
         // (A span of days is today's, read again: what was kept may be of
@@ -132,8 +152,12 @@ export function RecordingsPage() {
         const from = spanFrom(f.span)
         const prev = listRef.current ? listRef.current.recordings.filter((r) => r.started_at >= from) : []
         const merged = keep && listRef.current ? overKept(l.recordings, prev, !full) : null
-        if (merged && merged !== l.recordings) setList({ ...l, recordings: merged })
-        else {
+        if (merged && merged !== l.recordings) {
+          const next = { ...l, recordings: merged }
+          listRef.current = next
+          setList(next)
+        } else {
+          listRef.current = l
           setList(l)
           setMore(full)
         }
@@ -144,22 +168,62 @@ export function RecordingsPage() {
             row?.scrollIntoView({ block: 'center' })
             if (row?.tagName === 'TR' && (!document.activeElement || document.activeElement === document.body)) row.focus({ preventScroll: true }) // (the keys back on it: review of UI 12)
           })
-      })
-      .catch(() => n === seq.current && !keep && setFailed(true))
-      .finally(() => n === seq.current && setRefreshing(false))
+      },
+      onError: () => {
+        setFailed(true)
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    const offAuth = onAuthChange(() => {
+      seq.current++
+      loadMoreCtl.current?.abort()
+      loadMoreCtl.current = null
+      kept = null
+    })
+    ctl.trigger()
+    return () => {
+      seq.current++
+      loadMoreCtl.current?.abort()
+      loadMoreCtl.current = null
+      offAuth()
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // keep: what was read before stays below the first page (coming back);
+  // otherwise the list starts again from the first page (refresh, a filter, a delete).
+  const load = (keep = false, f = filter, resetForFilter = false) => {
+    seq.current++
+    loadMoreCtl.current?.abort()
+    loadMoreCtl.current = null
+    reqState.current = { keep, filter: f }
+    setLoadingMore(false) // (a page asked for before is dropped when it comes: nothing waits on it)
+    const ctl = ctlRef.current
+    if (!ctl) return
+    if (resetForFilter) {
+      setFailed(false)
+      ctl.reset()
+      ctl.trigger({ force: true })
+    } else if (listRef.current === null) {
+      ctl.retryNow()
+    } else {
+      setFailed(false)
+      ctl.reset()
+      ctl.trigger({ force: true })
+    }
   }
   const narrow = (f: Filter) => {
     if (sameFilter(f, filter)) return
     setFilter(f)
+    listRef.current = null
     setList(null)
     setMore(false)
     setLoadingMore(false) // (an older filter's page still coming holds nothing up)
-    load(false, f)
+    load(false, f, true)
   }
-  // (Kept as it is now, whenever it changes: what leaving finds.)
-  const opened = useRef(back?.opened ?? '')
-  const listRef = useRef(list)
-  listRef.current = list
   useEffect(() => {
     if (list) kept = { gen: authGen(), filter, list, more, opened: opened.current, choices }
   }, [list, more, filter, choices])
@@ -175,14 +239,18 @@ export function RecordingsPage() {
     // (Not while the list is read again: its older pages would follow the old one's last — review a5cd0ee.)
     if (!list || loadingMore || refreshing) return
     const n = seq.current
+    const gen = authGen()
+    loadMoreCtl.current?.abort()
+    const ctl = new AbortController()
+    loadMoreCtl.current = ctl
     const last = list.recordings[list.recordings.length - 1]
     setLoadingMore(true)
     try {
       const q = query(filter)
       q.set('before', String(last.started_at))
       q.set('after_id', last.id)
-      const l = await api<List>('GET', '/api/recordings?' + q)
-      if (n !== seq.current) return
+      const l = await api<List>('GET', '/api/recordings?' + q, undefined, { signal: ctl.signal })
+      if (n !== seq.current || gen !== authGen() || ctl.signal.aborted) return
       setList((prev) => {
         if (!prev) return l
         const seen = new Set(prev.recordings.map((r) => r.id))
@@ -190,12 +258,12 @@ export function RecordingsPage() {
       })
       setMore(l.recordings.length === PAGE)
     } catch (e) {
-      if (n === seq.current) toast(errorText(e), true)
+      if (n === seq.current && gen === authGen() && !ctl.signal.aborted) toast(errorText(e), true)
     } finally {
-      if (n === seq.current) setLoadingMore(false)
+      if (loadMoreCtl.current === ctl) loadMoreCtl.current = null
+      if (n === seq.current && gen === authGen() && !ctl.signal.aborted) setLoadingMore(false)
     }
   }
-  useEffect(() => load(!!back), [])
   const filtered = !sameFilter(filter, NO_FILTER)
   // (The choices offered: those there are recordings of, and the one chosen
   // even if none is left of it now.)
@@ -308,10 +376,9 @@ export function RecordingsPage() {
               {list.enabled && (admin ? t('rec.leadAdmin') : t('rec.leadMember'))}
             </p>
           )}
-          {failed ? (
-            <LoadError onRetry={() => load()} />
-          ) : list === null ? (
-            <p className="loading">{t('common.loading')}</p>
+          {failed && <LoadError text={list ? t('rec.refreshFailed') : undefined} onRetry={() => load()} />}
+          {list === null ? (
+            !failed && <p className="loading">{t('common.loading')}</p>
           ) : list.recordings.length === 0 && filtered ? (
             <p className="page-none">
               {t('rec.noMatch')}{' '}
@@ -340,7 +407,7 @@ export function RecordingsPage() {
             />
           ) : null}
         </div>
-        {!failed && flat.length > 0 && (
+        {flat.length > 0 && (
           <>
             <table className="desk-table desk-recs" aria-label={t('rec.title')}>
               <thead>
@@ -476,10 +543,9 @@ export function RecordingsPage() {
         </p>
       )}
       {tools}
-      {failed ? (
-        <LoadError onRetry={() => load()} />
-      ) : list === null ? (
-        <p className="loading">{t('common.loading')}</p>
+      {failed && <LoadError text={list ? t('rec.refreshFailed') : undefined} onRetry={() => load()} />}
+      {list === null ? (
+        !failed && <p className="loading">{t('common.loading')}</p>
       ) : list.recordings.length === 0 && filtered ? (
         <p className="page-none">
           {t('rec.noMatch')}{' '}
@@ -680,41 +746,112 @@ export function RecordingPlayerPage({ id }: { id: string }) {
   const scheme = termScheme()
 
   const toast = useToast()
-  const loading = useRef<AbortController | null>(null)
+  const toastRef = useRef(toast)
+  toastRef.current = toast
+  const castRef = useRef<Cast | null>(null)
+  castRef.current = cast
+  const againRef = useRef(false)
+  const playerCtlRef = useRef<LoadRetryController | null>(null)
   // again: what is shown stays, and play where it stands, if this fails
   // (the newest of one still recorded — pages-1105 2.2).
   const [reloading, setReloading] = useState(false)
-  const load = (again = false) => {
-    if (!again) setError('')
-    else setReloading(true)
-    loading.current?.abort()
-    const abort = new AbortController()
-    loading.current = abort
-    Promise.all([
-      api<Recording>('GET', '/api/recordings/' + id, undefined, { signal: abort.signal }),
-      fetch('/api/recordings/' + id + '/cast', { credentials: 'same-origin', signal: abort.signal }).then((r) => {
-        if (!r.ok) throw new Error(String(r.status))
-        return r.text()
-      }),
-    ])
-      .then(([m, text]) => {
-        if (abort.signal.aborted) return
-        setMeta(m)
-        setCast(parseCast(text))
-      })
-      .catch((e) => {
-        if (abort.signal.aborted) return
-        const text = e instanceof Error && /^\d+$/.test(e.message) ? t('rec.loadFailed') : errorText(e)
-        if (again) toast(text, true)
-        else setError(text)
-      })
-      .finally(() => !abort.signal.aborted && setReloading(false))
-  }
+
   useEffect(() => {
-    load()
-    return () => loading.current?.abort() // also a retry's
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    castRef.current = null
+    setMeta(null)
+    setCast(null)
+    setError('')
+    againRef.current = false
+    const ctl = createLoadRetryController<[Recording, string]>({
+      load: async (signal) => {
+        const castReq = (async () => {
+          const castCtl = new AbortController()
+          let timedOut = false
+          const castTimer = setTimeout(() => {
+            timedOut = true
+            castCtl.abort()
+          }, CAST_TIMEOUT_MS)
+          const onParentAbort = () => {
+            clearTimeout(castTimer)
+            castCtl.abort()
+          }
+          if (signal.aborted) onParentAbort()
+          signal.addEventListener('abort', onParentAbort, { once: true })
+          try {
+            let r: Response
+            try {
+              r = await fetch('/api/recordings/' + id + '/cast', { credentials: 'same-origin', signal: castCtl.signal })
+            } catch {
+              if (signal.aborted) throw new ApiError(0, 'aborted', '')
+              if (timedOut) throw new ApiError(0, 'network', t('error.network'))
+              throw new ApiError(0, 'network', t('error.network'))
+            }
+            if (!r.ok) {
+              throw new ApiError(
+                r.status,
+                r.status === 429 ? 'rate_limited' : r.status === 404 ? 'not_found' : r.status === 403 ? 'forbidden' : r.status === 401 ? 'unauthorized' : 'internal',
+                t('rec.loadFailed'),
+                undefined,
+                r.headers.get('Retry-After'),
+              )
+            }
+            try {
+              return await r.text()
+            } catch {
+              if (signal.aborted) throw new ApiError(0, 'aborted', '')
+              throw new ApiError(0, 'network', t('error.network'))
+            }
+          } finally {
+            clearTimeout(castTimer)
+            signal.removeEventListener('abort', onParentAbort)
+          }
+        })()
+        return Promise.all([api<Recording>('GET', '/api/recordings/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }), castReq])
+      },
+      hasData: () => castRef.current !== null,
+      isHidden: () => document.hidden,
+      selfRetry: false,
+      getAuthGen: authGen,
+      onStart: () => {
+        if (againRef.current) setReloading(true)
+      },
+      onSettled: () => {
+        setReloading(false)
+      },
+      onSuccess: ([m, text]) => {
+        if (!m || typeof m !== 'object' || typeof m.id !== 'string') throw new Error('invalid recording metadata')
+        const parsed = parseCast(text)
+        castRef.current = parsed
+        setMeta(m)
+        setCast(parsed)
+        setError('')
+      },
+      onError: ({ error: e }) => {
+        const text = e instanceof ApiError && e.status >= 400 && e.message === t('rec.loadFailed') ? t('rec.loadFailed') : errorText(e)
+        if (againRef.current) toastRef.current(text, true)
+        else setError(text)
+      },
+    })
+    playerCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (playerCtlRef.current === ctl) playerCtlRef.current = null
+    }
   }, [id])
+
+  const load = (again = false) => {
+    againRef.current = again
+    const ctl = playerCtlRef.current
+    if (!ctl) return
+    if (again) {
+      ctl.reset()
+      ctl.trigger({ force: true })
+    } else {
+      ctl.retryNow()
+    }
+  }
   // A full-screen page like the terminal: the document behind does not scroll.
   useEffect(() => holdTermMode(), [])
   useEffect(() => {

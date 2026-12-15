@@ -2535,6 +2535,7 @@ type tmuxHostWatcher struct {
 	firstFailAt   time.Time
 	lastSnapAt    time.Time
 	lastSnapBegan time.Time
+	snapGen       uint64 // monotonic generation incremented on confirmed pane move/disappearance
 	lastPanes     []tmuxPaneRecord
 	lastLocated   convoLocated
 	// Shared physical-pane round counter so multiple Corral sessions attached
@@ -3125,6 +3126,33 @@ func (w *tmuxHostWatcher) nudge() {
 	select {
 	case w.nudgeCh <- struct{}{}:
 	default:
+	}
+}
+
+// invalidate advances snapGen, clears the cached snapshot, and nudges the
+// watcher. Any in-flight scan started at an earlier generation is discarded
+// when it finishes so stale pre-move data is never published.
+func (w *tmuxHostWatcher) invalidate() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.snapGen++
+	w.lastSnapAt = time.Time{}
+	w.lastSnapBegan = time.Time{}
+	w.mu.Unlock()
+	w.nudge()
+}
+
+func (m *tmuxWatchManager) invalidate(sessID string) {
+	if m == nil || sessID == "" {
+		return
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w != nil {
+		w.invalidate()
 	}
 }
 
@@ -4611,7 +4639,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		return
 	}
 	began := w.mgr.now()
+	var convoGen uint64
+	if w.mgr != nil && w.mgr.s != nil && sampleSess != nil {
+		convoGen = w.mgr.s.convoScans.currentGen(sampleSess)
+	}
 	w.mu.Lock()
+	beganGen := w.snapGen
 	beganInputSeqs := make(map[string]uint64, len(w.sessions))
 	for id, ws := range w.sessions {
 		if ws.sess != nil {
@@ -4720,7 +4753,14 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 	w.mu.Lock()
 	prevNonEmpty := len(w.lastPanes) > 0
+	staleEarly := w.snapGen != beganGen
 	w.mu.Unlock()
+	if staleEarly {
+		// An invalidation arrived after this scan started: drop the pre-move
+		// result without seeding convoScans or publishing a snapshot; the
+		// invalidation's nudge triggers the next scan.
+		return
+	}
 	if len(panes) == 0 && (prevNonEmpty || strings.TrimSpace(located.tmuxPanesRaw) != "") {
 		// Truncated/corrupted/empty list-panes after a non-empty snapshot must
 		// NOT be treated as a valid empty snapshot (no false gone/retractions).
@@ -4733,9 +4773,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	// cache without ever touching exit files).
 	if w.mgr != nil && w.mgr.s != nil && sampleSess != nil {
 		cacheCmd := convoLocateTmuxAllWithSocketAndExits(sock, exitsOn)
-		w.mgr.s.convoScans.seed(sampleSess, cacheCmd, out, now, began)
+		w.mgr.s.convoScans.seed(sampleSess, cacheCmd, out, now, began, convoGen)
 		if cfgSock := sampleSess.CurrentTmuxSocket(); cfgSock != sock {
-			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocketAndExits(cfgSock, exitsOn), out, now, began)
+			w.mgr.s.convoScans.seed(sampleSess, convoLocateTmuxAllWithSocketAndExits(cfgSock, exitsOn), out, now, began, convoGen)
 		}
 		for _, proc := range located.procs {
 			if proc.agent == "opencode" && proc.ocService {
@@ -4928,6 +4968,10 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 
 	w.mu.Lock()
+	if w.snapGen != beganGen {
+		w.mu.Unlock()
+		return
+	}
 	// Re-validate every preloaded session pointer under w.mu (N1): a session
 	// removed or replaced while w.mu was unlocked is skipped safely.
 	for _, pr := range preloaded {
@@ -5465,6 +5509,12 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		if w.mgr != nil && w.mgr.s != nil {
+			srv, sock := sess.CurrentTmuxServerIdentity()
+			for _, p := range panes {
+				if sid := sess.CurrentTmuxSessionID(); sid != "" && p.PaneID != "" && p.SessionID == sid && (srv == "" || p.ServerPID == srv) && (sock == "" || p.SocketPath == sock) {
+					w.mgr.s.convoScans.clearInvalidPane(sess, convoGen, p.PaneID)
+				}
+			}
 			for _, p := range it.relocPanes {
 				w.mgr.s.convoRelocNow(sess, p)
 			}
@@ -5557,6 +5607,7 @@ func (s *Server) stopTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.remove(sess)
+	s.convoScans.clearInvalidPane(sess, 0, "")
 }
 
 func (s *Server) nudgeTmuxWatch(sess *term.Session) {

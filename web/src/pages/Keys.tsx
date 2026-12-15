@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Host, type KeyCred } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
@@ -24,22 +25,67 @@ export function KeysPage() {
   const [open, setOpen] = useState<number | null>(null)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
 
-  const load = () => {
-    api<KeyCred[]>('GET', '/api/credentials')
-      .then((k) => {
+  const keysRef = useRef<KeyCred[] | null>(null)
+  keysRef.current = keys
+  const hostsRef = useRef<Host[] | null>(null)
+  hostsRef.current = hosts
+  const keysCtlRef = useRef<LoadRetryController | null>(null)
+  const hostsCtlRef = useRef<LoadRetryController | null>(null)
+
+  const load = useCallback(() => {
+    keysCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+    hostsCtlRef.current?.trigger({ force: true, queueIfInFlight: true })
+  }, [])
+  const retryKeys = useCallback(() => {
+    keysCtlRef.current?.retryNow()
+  }, [])
+  const retryHosts = useCallback(() => {
+    hostsCtlRef.current?.retryNow()
+  }, [])
+
+  useEffect(() => {
+    const keysCtl = createLoadRetryController<KeyCred[]>({
+      load: (signal) => api<KeyCred[]>('GET', '/api/credentials', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => keysRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (k) => {
+        if (!Array.isArray(k)) throw new Error('invalid keys payload')
+        keysRef.current = k
         setKeys(k)
         setFailed(false)
-      })
-      .catch(() => setFailed(true))
-    api<Host[]>('GET', '/api/hosts')
-      .then((h) => {
+      },
+      onError: () => {
+        setFailed(true)
+      },
+    })
+    const hostsCtl = createLoadRetryController<Host[]>({
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => hostsRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (h) => {
+        if (!Array.isArray(h)) throw new Error('invalid hosts payload')
+        hostsRef.current = h
         setHosts(h)
         setHostsFailed(false)
-      })
-      .catch(() => setHostsFailed(true))
-  }
-  useEffect(() => {
-    load()
+      },
+      onError: () => {
+        setHostsFailed(true)
+      },
+    })
+    keysCtlRef.current = keysCtl
+    hostsCtlRef.current = hostsCtl
+    const unbindKeys = bindLoadRetryBrowserEvents(keysCtl, onAuthChange)
+    const unbindHosts = bindLoadRetryBrowserEvents(hostsCtl, onAuthChange)
+    keysCtl.trigger()
+    hostsCtl.trigger()
+    return () => {
+      unbindKeys()
+      unbindHosts()
+      if (keysCtlRef.current === keysCtl) keysCtlRef.current = null
+      if (hostsCtlRef.current === hostsCtl) hostsCtlRef.current = null
+    }
   }, [])
 
   const usedBy = (id: number) => (hosts ?? []).filter((h) => h.auth === 'key' && h.credential_id === id)
@@ -149,7 +195,7 @@ export function KeysPage() {
 
         <div className="hosts-wrap">
           <p className="lead keys-intro">{t('keys.intro')}</p>
-          {failed && <LoadError onRetry={load} />}
+          {failed && <LoadError onRetry={retryKeys} />}
           {keys === null && !failed && <p className="loading">{t('common.loading')}</p>}
           {keys && keys.length === 0 && (
             <EmptyState
@@ -264,7 +310,7 @@ export function KeysPage() {
                                 {hostsFailed ? (
                                   <>
                                     {t('keys.usedByFailed')}{' '}
-                                    <button type="button" className="link-btn" onClick={load}>
+                                    <button type="button" className="link-btn" onClick={retryHosts}>
                                       {t('common.retry')}
                                     </button>
                                   </>

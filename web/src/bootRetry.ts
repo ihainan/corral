@@ -81,7 +81,7 @@ export function parseRetryAfterMs(
   return Math.min(Math.max(0, dateMs - nowMs), maxMs)
 }
 
-function extractRetryAfterMs(err: unknown, nowMs: number, maxMs: number): number | null {
+export function extractRetryAfterMs(err: unknown, nowMs: number, maxMs: number): number | null {
   if (!isBootErrorLike(err)) return null
   if (err.status !== 429 && err.status !== 503) return null
   const fromHeader = parseRetryAfterMs(err.retryAfter, nowMs, maxMs)
