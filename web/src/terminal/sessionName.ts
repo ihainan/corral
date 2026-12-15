@@ -349,6 +349,7 @@ export interface DeepLinkPickLike {
 function uniqueEntryByKey<E extends DeepLinkEntryLike>(
   list: E[],
   preferLive: boolean,
+  liveOnly = false,
 ): E | undefined {
   const dedupe = (arr: E[]) => {
     const byKey = new Map<string, E>()
@@ -357,10 +358,10 @@ function uniqueEntryByKey<E extends DeepLinkEntryLike>(
     }
     return [...byKey.values()]
   }
-  if (preferLive) {
+  if (preferLive || liveOnly) {
     const live = dedupe(list.filter((e) => !e.row?.a?.exited))
     if (live.length === 1) return live[0]
-    if (live.length > 1) return undefined
+    if (live.length > 1 || liveOnly) return undefined
   }
   const all = dedupe(list)
   return all.length === 1 ? all[0] : undefined
@@ -368,7 +369,8 @@ function uniqueEntryByKey<E extends DeepLinkEntryLike>(
 
 // Resolve an agent deep link strictly and deterministically:
 // 1. Direct Corral session ID match (including moved tmux panes on the same
-//    tmux server when the original session's live summary no longer has pane).
+//    tmux server when the original session's live summary no longer has a live
+//    entry for pane — preferring a live moved pane over historical exited rows).
 // 2. Stable identity fallback (host + mux + mux_session + tmux server identity),
 //    requiring a unique match (never guessing when two tmux servers collide).
 // 3. Same-tmux-server moved-pane fallback when a tmux pane moved to another
@@ -394,12 +396,17 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
         }
       : undefined)
 
-  const matchInSessions = (candSessions: S[], pane: string | undefined): E | undefined => {
+  const matchInSessions = (candSessions: S[], pane: string | undefined, liveOnly = false): E | undefined => {
     if (!candSessions.length) return undefined
     const ids = new Set(candSessions.map((x) => x.id))
     if (pane) {
       const byPane = entries.filter((e) => ids.has(sessOf(e).id) && (e.pane ?? '') === pane)
-      if (byPane.length) return uniqueEntryByKey(byPane, preferLive)
+      if (byPane.length) {
+        const hit = uniqueEntryByKey(byPane, preferLive, liveOnly)
+        if (hit) return hit
+        // When liveOnly is requested and byPane only contained exited rows, keep searching by key/caller fallback.
+        if (!liveOnly) return undefined
+      }
       const byKey: E[] = []
       for (const ss of candSessions) {
         if (ss.persistence === 'tmux' || ss.persistence === 'herdr') {
@@ -409,40 +416,48 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
           }
         }
       }
-      return uniqueEntryByKey(byKey, preferLive)
+      return uniqueEntryByKey(byKey, preferLive, liveOnly)
     }
     const focused = entries.filter((e) => {
       const es = sessOf(e)
       return ids.has(es.id) && (es.meta?.t === 'herdr' || es.meta?.t === 'tmux') && e.pane === es.meta.focused_pane
     })
-    if (focused.length) return uniqueEntryByKey(focused, preferLive)
+    if (focused.length) return uniqueEntryByKey(focused, preferLive, liveOnly)
     const anyPane = entries.filter((e) => ids.has(sessOf(e).id))
-    if (anyPane.length) return uniqueEntryByKey(anyPane, preferLive)
+    if (anyPane.length) return uniqueEntryByKey(anyPane, preferLive, liveOnly)
     if (opts?.tmuxKey) {
       const byTmux: E[] = []
       for (const ss of candSessions) {
         if (ss.persistence === 'tmux') {
           const k = opts.tmuxKey(ss)
           for (const e of entries) {
-            if (!e.pane && e.key === k) byTmux.push(e)
+            if (!e.pane && e.key === k) {
+              // Never match an entry from a different tmux server even if a legacy tmuxKey collides.
+              const es = sessOf(e)
+              if (ids.has(es.id) || sessionsShareTmuxServer(ss, es)) byTmux.push(e)
+            }
           }
         }
       }
-      return uniqueEntryByKey(byTmux, preferLive)
+      return uniqueEntryByKey(byTmux, preferLive, liveOnly)
     }
     return undefined
   }
 
   const directSession = pick.s ? sessions.find((x) => x.id === pick.s) : undefined
   if (directSession) {
-    const directHit = matchInSessions([directSession], pick.pane)
-    if (directHit) return directHit
-    // P2-7: Pane moved to another tmux session on the SAME tmux server.
-    // Only search peers once the direct session has a live non-lost tmux summary.
+    const directLiveHit = matchInSessions([directSession], pick.pane, preferLive && !!pick.pane)
+    if (directLiveHit) return directLiveHit
+    // P2-7 + P2-8: Pane moved to another tmux session on the SAME tmux server.
+    // Prefer a live moved pane on the same tmux server before falling back to a
+    // historical exited row on directSession (only once directSession has a live summary).
     if (pick.pane && directSession.persistence === 'tmux' && directSession.meta?.t === 'tmux' && !directSession.meta.lost) {
       const sameServer = sessions.filter((x) => x.id !== directSession.id && sessionsShareTmuxServer(directSession, x))
-      const movedHit = matchInSessions(sameServer, pick.pane)
-      if (movedHit) return movedHit
+      const movedLiveHit = matchInSessions(sameServer, pick.pane, preferLive)
+      if (movedLiveHit) return movedLiveHit
+    }
+    if (preferLive && pick.pane) {
+      return matchInSessions([directSession], pick.pane, false)
     }
     return undefined
   }
@@ -456,9 +471,9 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
       const distinctGroups = new Set(matchedSessions.map((x) => sessionGroupKey(x)))
       if (distinctGroups.size > 1) return undefined
     }
-    const stableHit = matchInSessions(matchedSessions, pick.pane)
-    if (stableHit) return stableHit
-    // P2-7: Pane moved across sessions on the same tmux server (while s also changed).
+    const stableLiveHit = matchInSessions(matchedSessions, pick.pane, preferLive && !!pick.pane)
+    if (stableLiveHit) return stableLiveHit
+    // P2-7 + P2-8: Pane moved across sessions on the same tmux server (while s also changed).
     if (pick.pane && stable.mux === 'tmux') {
       const allLiveSummary = matchedSessions.every((x) => x.meta?.t === 'tmux' && !x.meta.lost)
       if (allLiveSummary) {
@@ -469,9 +484,12 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
             (matchedSessions.some((m) => sessionsShareTmuxServer(m, x)) ||
               (!!(stable.tmuxSock || stable.tmuxPid) && tmuxServerMatches(x, stable.tmuxSock, stable.tmuxPid))),
         )
-        const movedHit = matchInSessions(sameServer, pick.pane)
+        const movedHit = matchInSessions(sameServer, pick.pane, preferLive)
         if (movedHit) return movedHit
       }
+    }
+    if (preferLive && pick.pane) {
+      return matchInSessions(matchedSessions, pick.pane, false)
     }
     return undefined
   }
@@ -482,7 +500,7 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
     const sameServer = sessions.filter(
       (x) => x.persistence === 'tmux' && x.host_id === stable.host && tmuxServerMatches(x, stable.tmuxSock, stable.tmuxPid),
     )
-    return matchInSessions(sameServer, pick.pane)
+    return matchInSessions(sameServer, pick.pane, preferLive)
   }
   return undefined
 }

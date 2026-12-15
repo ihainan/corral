@@ -1940,16 +1940,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active])
 
-  // An ended session: dim it, stop the cursor, close the composer.
+  // An ended session: dim it, stop the cursor, close the composer; restore cursor
+  // and desktop focus when reopened in place after a gateway restart.
   useEffect(() => {
-    if (!ended) return
     const term = termRef.current
-    if (term) {
-      term.options.cursorBlink = false
-      term.options.cursorInactiveStyle = 'none'
-      term.blur()
+    if (ended) {
+      if (term) {
+        term.options.cursorBlink = false
+        term.options.cursorInactiveStyle = 'none'
+        term.blur()
+      }
+      setComposer(false)
+    } else if (term) {
+      term.options.cursorBlink = true
+      term.options.cursorInactiveStyle = 'outline'
+      if (!isTouch && activeRef.current) term.focus()
     }
-    setComposer(false)
   }, [ended])
 
   // Follow the visual viewport so the key bar sits right above the soft

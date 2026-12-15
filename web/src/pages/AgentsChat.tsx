@@ -1755,6 +1755,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         (was.host ?? 0) === (p.host ?? 0) &&
         (was.mux ?? '') === (p.mux ?? '') &&
         (was.muxSession ?? '') === (p.muxSession ?? '') &&
+        (was.tmuxSock ?? '') === (p.tmuxSock ?? '') &&
+        (was.tmuxPid ?? '') === (p.tmuxPid ?? '') &&
+        (was.tmuxSid ?? '') === (p.tmuxSid ?? '') &&
         !!was.explicit === !!p.explicit
           ? was
           : p,

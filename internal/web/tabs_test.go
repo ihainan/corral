@@ -786,3 +786,199 @@ func TestRestoreRecreatedRemoteSessionGetsNewID(t *testing.T) {
 		t.Fatalf("restarted tmux server (pid 1001 -> 2002) erroneously inherited Corral SessionID %q: %+v", recreatedID, afterSrv)
 	}
 }
+
+// P2-2 (backend): GET /api/sessions must return X-Corral-Instance matching the
+// running gateway instance so TerminalTabs detects a deploy even when every
+// session restored under its preserved SessionID before the next poll.
+func TestListSessionsReturnsInstanceHeader(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	getSessionsInst := func() string {
+		req, err := http.NewRequest("GET", h.ts.URL+"/api/sessions", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Cookie", h.srv.cookieName()+"="+admin.cookie)
+		res, err := h.ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			t.Fatalf("GET /api/sessions status = %d, want 200", res.StatusCode)
+		}
+		return res.Header.Get("X-Corral-Instance")
+	}
+	boot1 := admin.do("GET", "/api/bootstrap", nil).json()["instance"].(string)
+	if got := getSessionsInst(); got == "" || got != boot1 {
+		t.Fatalf("GET /api/sessions X-Corral-Instance = %q, want %q", got, boot1)
+	}
+	// Simulate a new gateway process instance value (package var instance is per-process).
+	prevInst := instance
+	t.Cleanup(func() { instance = prevInst })
+	instance = "restarted-instance-2"
+	boot2 := admin.do("GET", "/api/bootstrap", nil).json()["instance"].(string)
+	if got := getSessionsInst(); got == "" || got != boot2 || got == boot1 {
+		t.Fatalf("after restart X-Corral-Instance = %q, want %q (different from %q)", got, boot2, boot1)
+	}
+}
+
+// P2-4: If a browser already restored a persisted session and that session
+// entered StateReconnecting before StartRestore reaches the same record,
+// restoreOne must recognize the active StateReconnecting session and NOT
+// spawn a duplicate terminal under a second ID.
+func TestRestoreSkipsSessionCurrentlyReconnecting(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	_, id := pickerHost(t, h, admin, true, "password")
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "initial tmux work")
+	origID := r.json()["id"].(string)
+	ownerID := h.tabs()[0].OwnerID
+
+	h.restart()
+	kept := h.kept()
+
+	// Browser takes over before StartRestore runs, preserving origID.
+	reopen := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, reopen, 201, "browser takeover")
+	sess, err := h.terms.Get(ownerID, origID)
+	if err != nil {
+		t.Fatalf("terms.Get(%q): %v", origID, err)
+	}
+	if !sess.EnterReconnecting(time.Now(), 1, time.Now().Add(time.Minute).Unix()) {
+		t.Fatalf("EnterReconnecting returned false")
+	}
+
+	// Now StartRestore runs while origID is in StateReconnecting.
+	h.restoreNow(kept)
+
+	list := h.terms.List(ownerID)
+	if len(list) != 1 || list[0].ID != origID {
+		t.Fatalf("expected single active session %q while reconnecting, got %+v", origID, list)
+	}
+}
+
+// P2-5: A pre-0055 open_tabs row with empty remote_id/remote_server cannot prove
+// the remote session was not destroyed and recreated during upgrade, so when
+// the remote mux reports an instance identity, restore must mint a fresh ID
+// (and persist the probed remote identity on the new row).
+func TestRestoreLegacyEmptyRemoteIdentityMintsNewID(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hostID, setState := statefulTmuxHost(t, h, admin)
+
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "open tmux work")
+	origTab := h.tabs()[0]
+	h.restart()
+
+	// Replace with an empty-remote-identity row (simulating a pre-0055 DB upgrade).
+	legacyTab := *origTab
+	legacyTab.RemoteID = ""
+	legacyTab.RemoteServer = ""
+	if err := h.store.ReplaceTab(context.Background(), origTab.SessionID, &legacyTab, h.srv.auth.LoginRule(), func(*store.Host) bool { return true }); err != nil {
+		t.Fatalf("ReplaceTab legacy: %v", err)
+	}
+
+	// Remote session was recreated during upgrade ($0 -> $9).
+	setState("$9", "1001", "/tmp/tmux-stateful/default", "UPGRADE-RECREATED")
+	h.restoreNow(h.kept())
+
+	after := h.tabs()
+	if len(after) != 1 {
+		t.Fatalf("tabs after legacy restore = %+v, want 1", after)
+	}
+	if after[0].SessionID == origTab.SessionID {
+		t.Fatalf("legacy empty-identity row erroneously inherited old SessionID %q across upgrade", origTab.SessionID)
+	}
+	if after[0].RemoteID != "$9" || after[0].RemoteServer == "" {
+		t.Fatalf("restored row missing persisted remote identity: %+v", after[0])
+	}
+}
+
+// P2-6: Browser takeover before StartRestore must respect DetachTimeout just
+// like StartRestore: if the persisted tab's IdleSince exceeded DetachTimeout,
+// reopening must mint a fresh SessionID rather than inheriting the expired one.
+func TestBrowserTakeoverRespectsDetachTimeout(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	_, id := pickerHost(t, h, admin, true, "password")
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "initial tmux work")
+	origTab := h.tabs()[0]
+
+	h.restart()
+	// AliveAt stays fresh (within 1h restoreFresh), but IdleSince is older than DetachTimeout.
+	expiredIdle := time.Now().Add(-h.srv.sysSettings.DetachTimeout() - 5*time.Minute).Unix()
+	if err := h.store.KeepTabs(context.Background(), []store.TabState{{
+		SessionID:    origTab.SessionID,
+		OwnerID:      origTab.OwnerID,
+		AliveAt:      time.Now().Unix(),
+		IdleSince:    expiredIdle,
+		Cols:         80,
+		Rows:         24,
+		RemoteID:     origTab.RemoteID,
+		RemoteServer: origTab.RemoteServer,
+	}}); err != nil {
+		t.Fatalf("KeepTabs expired idle: %v", err)
+	}
+
+	reopen := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, reopen, 201, "reopen after idle timeout")
+	gotID := reopen.json()["id"].(string)
+	if gotID == origTab.SessionID {
+		t.Fatalf("browser takeover inherited idle-expired SessionID %q (should mint fresh ID)", origTab.SessionID)
+	}
+}
+
+// P2-10: Opening an existing tmux session with only session_id (omitting name)
+// before StartRestore must resolve the tmux session name, preserve the persisted
+// SessionID, and avoid leaving an empty-name open_tabs row.
+func TestBrowserTakeoverByTmuxSessionIDOnlyPreservesSessionID(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	_, id := pickerHost(t, h, admin, true, "password")
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "initial tmux work")
+	origID := r.json()["id"].(string)
+
+	h.restart()
+	kept := h.kept()
+
+	// Reopen with ONLY session_id="$0" and empty name.
+	reopen := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "session_id": "$0"},
+	})
+	mustStatus(t, reopen, 201, "browser takeover by tmux session_id only")
+	if gotID := reopen.json()["id"].(string); gotID != origID {
+		t.Fatalf("session_id-only open minted %q, want preserved %q", gotID, origID)
+	}
+	if gotMux := reopen.json()["mux_session"].(string); gotMux != "work" {
+		t.Fatalf("session_id-only open mux_session = %q, want %q", gotMux, "work")
+	}
+	h.restoreNow(kept)
+	tabs := h.tabs()
+	if len(tabs) != 1 || tabs[0].SessionID != origID || tabs[0].Name != "work" {
+		t.Fatalf("tabs after session_id-only takeover = %+v, want single work tab %q", tabs, origID)
+	}
+}

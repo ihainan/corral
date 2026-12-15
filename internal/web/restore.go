@@ -242,7 +242,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		drop("skipped:idle")
 		return
 	}
-	for _, rs := range s.terms.Running(t.OwnerID, t.HostID) {
+	for _, rs := range s.terms.Active(t.OwnerID, t.HostID) {
 		if rs.ID == t.SessionID {
 			out.outcome = "gone" // (this gateway's own: recorded after the records were read)
 			return

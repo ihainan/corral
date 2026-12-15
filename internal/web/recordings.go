@@ -9,6 +9,8 @@ package web
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"mime"
@@ -28,6 +30,14 @@ import (
 
 var recordingIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
+func newRecordingID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
+}
+
 func (s *Server) recordingsDir() string { return filepath.Join(s.cfg.DataDir, "recordings") }
 
 func (s *Server) recordingPath(id string) string {
@@ -37,11 +47,12 @@ func (s *Server) recordingPath(id string) string {
 // recState tracks the recordings being made, so shutdown waits for them and
 // pruning tells finished-but-unrecorded ones from live ones.
 type recState struct {
-	mu     sync.Mutex
-	active map[string]bool
-	wg     sync.WaitGroup
-	stop   chan struct{}
-	done   chan struct{}
+	mu        sync.Mutex
+	active    map[string]bool
+	bySession map[string]map[string]struct{}
+	wg        sync.WaitGroup
+	stop      chan struct{}
+	done      chan struct{}
 }
 
 // startRecordings closes recordings left open (by a gateway that stopped
@@ -51,11 +62,34 @@ func (s *Server) startRecordings() error {
 	if err := os.MkdirAll(s.recordingsDir(), 0o700); err != nil {
 		return err
 	}
-	s.rec = &recState{active: map[string]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
+	s.rec = &recState{
+		active:    map[string]bool{},
+		bySession: map[string]map[string]struct{}{},
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
 	s.finishStale()
 	s.terms.NewRecorder = s.newRecorder
 	go s.pruneRecordings()
 	return nil
+}
+
+// activeRecordingIDsForSessions returns every currently active recording ID
+// associated with any of the given Corral session IDs (including in-flight
+// segments whose SQLite row has not yet been committed).
+func (s *Server) activeRecordingIDsForSessions(sessionIDs []string) []string {
+	if s.rec == nil || len(sessionIDs) == 0 {
+		return nil
+	}
+	s.rec.mu.Lock()
+	defer s.rec.mu.Unlock()
+	var out []string
+	for _, sid := range sessionIDs {
+		for rid := range s.rec.bySession[sid] {
+			out = append(out, rid)
+		}
+	}
+	return out
 }
 
 // stopRecordings waits (briefly) for recordings being written to complete,
@@ -128,12 +162,17 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 	if !s.sysSettings.Recording() || !recordingIDRE.MatchString(sess.ID) {
 		return nil
 	}
+	recID := newRecordingID()
 	info := sess.Info()
 	initialSessionName := recordingSessionName(info)
 	started := time.Now().Unix()
 	created := false
 	s.rec.mu.Lock()
-	s.rec.active[sess.ID] = true
+	s.rec.active[recID] = true
+	if s.rec.bySession[sess.ID] == nil {
+		s.rec.bySession[sess.ID] = map[string]struct{}{}
+	}
+	s.rec.bySession[sess.ID][recID] = struct{}{}
 	s.rec.wg.Add(1)
 	s.rec.mu.Unlock()
 	open := func() (io.WriteCloser, error) {
@@ -147,14 +186,17 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 		if latestName == "" {
 			latestName = initialSessionName
 		}
-		row := &store.Recording{ID: sess.ID, OwnerID: sess.OwnerID, OwnerName: owner, HostID: sess.HostID, HostName: sess.HostName, SessionName: latestName, StartedAt: started}
+		row := &store.Recording{
+			ID: recID, SessionID: sess.ID, OwnerID: sess.OwnerID, OwnerName: owner,
+			HostID: sess.HostID, HostName: sess.HostName, SessionName: latestName, StartedAt: started,
+		}
 		if err := s.store.CreateRecording(ctx, row); err != nil {
 			return nil, err
 		}
 		created = true
-		f, err := os.OpenFile(s.recordingPath(sess.ID), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(s.recordingPath(recID), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
-			_ = s.store.DeleteRecording(ctx, sess.ID)
+			_ = s.store.DeleteRecording(ctx, recID)
 			created = false
 		}
 		return f, err
@@ -162,33 +204,39 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 	done := func(res record.Result) {
 		defer func() {
 			s.rec.mu.Lock()
-			delete(s.rec.active, sess.ID)
+			delete(s.rec.active, recID)
+			if m := s.rec.bySession[sess.ID]; m != nil {
+				delete(m, recID)
+				if len(m) == 0 {
+					delete(s.rec.bySession, sess.ID)
+				}
+			}
 			s.rec.mu.Unlock()
 			s.rec.wg.Done()
 		}()
 		if !created {
-			s.log.Error("cannot record session", "session", sess.ID, "err", res.Err)
+			s.log.Error("cannot record session", "recording", recID, "session", sess.ID, "err", res.Err)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = s.store.Audit(ctx, &sess.OwnerID, "", "recording.failed", sess.HostName, "", map[string]any{"session": sess.ID})
+			_ = s.store.Audit(ctx, &sess.OwnerID, "", "recording.failed", sess.HostName, "", map[string]any{"recording": recID, "session": sess.ID})
 			return
 		}
 		if res.Err != nil {
-			s.log.Error("recording write failed", "session", sess.ID, "err", res.Err)
+			s.log.Error("recording write failed", "recording", recID, "session", sess.ID, "err", res.Err)
 		}
 		finalName := recordingSessionName(sess.Info())
 		// A few tries; one that never succeeds is caught by finishStale.
 		for i := 0; i < 3; i++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if finalName != "" && finalName != initialSessionName {
-				_ = s.store.UpdateRecordingSessionName(ctx, sess.ID, finalName)
+				_ = s.store.UpdateRecordingSessionName(ctx, recID, finalName)
 			}
-			err := s.store.FinishRecording(ctx, sess.ID, res.Bytes, res.Truncated || res.Err != nil, res.Gaps)
+			err := s.store.FinishRecording(ctx, recID, res.Bytes, res.Truncated || res.Err != nil, res.Gaps)
 			cancel()
 			if err == nil {
 				return
 			}
-			s.log.Error("cannot finish recording", "session", sess.ID, "err", err)
+			s.log.Error("cannot finish recording", "recording", recID, "session", sess.ID, "err", err)
 			time.Sleep(time.Duration(i+1) * time.Second)
 		}
 	}

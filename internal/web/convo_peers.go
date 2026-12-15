@@ -679,6 +679,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 						entry: livePeerEntry{
 							info: convo.PeerInfo{
 								SessionID:     sess.ID,
+								Pane:          sanitizePeerLabel(l.tmuxActive, 64),
 								HostID:        sess.HostID,
 								Title:         title,
 								HostName:      sanitizePeerLabel(info.HostName, 120),

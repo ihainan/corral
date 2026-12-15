@@ -1193,6 +1193,17 @@ func TestPermissionHerdrTokenSurvivesGatewayRestore(t *testing.T) {
 		t.Fatalf("mintLaunchToken: %v", err)
 	}
 
+	// Wait for watchHerdr to discover and persist the remote herdr identity on open_tabs
+	// before simulating a gateway restart (matching normal runtime after initial attach).
+	initDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(initDeadline) {
+		tabs := h.tabs()
+		if len(tabs) == 1 && tabs[0].RemoteID == herdrDir && tabs[0].RemoteServer == herdrSock {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	// Simulate full gateway restart + tab restoration: restored Herdr tab keeps its pre-restart Corral web session ID.
 	h.restart()
 	h.restoreNow(h.kept())

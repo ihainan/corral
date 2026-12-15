@@ -169,8 +169,42 @@ async function runUnitRepros() {
 
   // --- P1-2: InPageAlerts dedup & resolveAlertAgentTitle across two tmux servers ---
   await check('P1-2: InPageAlerts does not dedupe two tmux servers and resolveAlertAgentTitle fails closed on ambiguity', async () => {
+    // Call real isSameAlertTarget from InPageAlerts.tsx (behaviorally verify tmux server disambiguation)
     const alertsSrc = readSrc('../src/components/InPageAlerts.tsx')
-    assert.match(alertsSrc, /tmuxSock|tmux_sock/, 'InPageAlerts must check tmux server identity before deduping across session IDs')
+    const alertsAst = ts.createSourceFile('InPageAlerts.tsx', alertsSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const isSameFn = alertsAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'isSameAlertTarget')
+    assert.ok(isSameFn, 'expected exported isSameAlertTarget in InPageAlerts.tsx')
+    const isSameAlertTarget = new Function(
+      'env',
+      `with (env) {\n${transpile(isSameFn.getText(alertsAst).replace(/^export\s+/, ''))}\nreturn isSameAlertTarget\n}`,
+    )({
+      parseStableSessionIdentity: sn.parseStableSessionIdentity,
+      sameStableSessionIdentity: sn.sameStableSessionIdentity,
+    })
+    assert.equal(
+      isSameAlertTarget(
+        'https://corral.local/agents?s=1111&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Fdefault&tmux_pid=1001',
+        '/agents?s=2222&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002',
+      ),
+      false,
+      'InPageAlerts must not dedupe alerts from two different tmux servers',
+    )
+    assert.equal(
+      isSameAlertTarget(
+        'https://corral.local/agents?s=1111&pane=%251&host=5&mux=tmux&mux_session=dev',
+        '/agents?s=2222&pane=%251&host=5&mux=tmux&mux_session=dev',
+      ),
+      false,
+      'InPageAlerts must not dedupe legacy tmux alerts without server identity across different session IDs',
+    )
+    assert.equal(
+      isSameAlertTarget(
+        'https://corral.local/agents?s=1111&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002',
+        '/agents?s=2222&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002',
+      ),
+      true,
+      'InPageAlerts should dedupe alerts targeting the exact same tmux server + session + pane',
+    )
 
     const apiStub = toDataUrl(`export const api = async () => []\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs' }); export const usePrefs = getPrefs\n`)
@@ -318,39 +352,500 @@ async function runUnitRepros() {
     assert.equal(hitDiff, undefined, 'must not match pane %3 on a different tmux server')
   })
 
-  // --- P1-1 & P2-4: TerminalConnection reopen() and epoch resume ---
-  await check('P1-1 + P2-4: TerminalConnection supports reopen() after server shutting down and tracks WS epoch', async () => {
-    const connSrc = readSrc('../src/terminal/connection.ts')
-    assert.match(connSrc, /\breopen\s*\(/, 'TerminalConnection must expose reopen()')
-    assert.match(connSrc, /epoch/, 'TerminalConnection must track buffer epoch and pass &epoch=')
-
-    const termSrc = readSrc('../src/pages/Terminal.tsx')
-    assert.match(termSrc, /reopen\s*\(/, 'Terminal.tsx must reopen in place when reconnected session preserves the same ID')
-  })
-
-  // --- P2-5: TerminalTabs keepTabs probes bootstrap when X-Corral-Instance changes ---
-  await check('P2-5: TerminalTabs keepTabs updates kept.instance when instance changes even if session IDs stayed the same', async () => {
-    const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
-    assert.match(
-      tabsSrc,
-      /inst\s*!==\s*instanceRef\.current/,
-      'keepTabs must detect X-Corral-Instance change even when gone === false',
+  // --- P2-3 + P1-1 (REAL TermConnection): reopen() + epoch mismatch drops queued input ---
+  await check('P1-1 + P2-3 + P2-4: TermConnection reopen() and epoch change discards queued input even with matching byte length', async () => {
+    const leaveStub = toDataUrl(`export const allowLeave = () => {}; export const isActiveTerminalStatus = () => true; export const setLeaveGuardTerminal = () => {}\n`)
+    const storageStub = toDataUrl(`export const clearUserStorage = () => {}; export const setStorageUser = () => {}\n`)
+    const connUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/connection.ts'))
+        .replace(/from\s+['"]\.\.\/leaveGuard['"]/, `from '${leaveStub}'`)
+        .replace(/from\s+['"]\.\.\/storage['"]/, `from '${storageStub}'`),
     )
+    const sockets = []
+    class FakeWS {
+      static CONNECTING = 0
+      static OPEN = 1
+      static CLOSING = 2
+      static CLOSED = 3
+      constructor(url) {
+        this.url = url
+        this.readyState = FakeWS.OPEN
+        this.sent = []
+        sockets.push(this)
+      }
+      send(data) {
+        this.sent.push(data)
+      }
+      close() {
+        this.readyState = FakeWS.CLOSED
+      }
+      emitText(obj) {
+        this.onmessage?.({ data: JSON.stringify(obj) })
+      }
+      emitBinary(offset, str) {
+        const bytes = Buffer.from(str, 'utf8')
+        const buf = Buffer.alloc(8 + bytes.length)
+        buf.writeBigUInt64BE(BigInt(offset), 0)
+        bytes.copy(buf, 8)
+        this.onmessage?.({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) })
+      }
+      emitClose(code = 1006) {
+        this.readyState = FakeWS.CLOSED
+        this.onclose?.({ code })
+      }
+    }
+    const prevGlobals = {
+      WebSocket: globalThis.WebSocket,
+      window: globalThis.window,
+      document: globalThis.document,
+      location: globalThis.location,
+      navigator: globalThis.navigator,
+    }
+    globalThis.WebSocket = FakeWS
+    const timers = []
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout: (fn) => {
+        timers.push(fn)
+        return timers.length
+      },
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+    }
+    globalThis.document = {
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    globalThis.location = { protocol: 'http:', host: '127.0.0.1' }
+    globalThis.navigator = { onLine: true }
+    try {
+      const { TermConnection } = await import(connUrl)
+      const resets = []
+      const rejected = []
+      let ended = null
+      const conn = new TermConnection('aaaa1111aaaa1111aaaa1111aaaa1111', {
+        onReset: (modes) => {
+          resets.push(modes)
+          return true
+        },
+        onData: () => true,
+        onStatus: () => {},
+        onEnd: (e) => {
+          ended = e
+        },
+        onInputRejected: (reason) => rejected.push(reason),
+      })
+      const ws1 = sockets[0]
+      ws1.emitText({ t: 'hello', reset: true, offset: 0, epoch: 'epoch-1', conn_gen: 1, state: 'running', pane_target: 'tmux:1:s:$0:%1' })
+      ws1.emitBinary(0, 'old123')
+      ws1.emitText({ t: 'live', pane_target: 'tmux:1:s:$0:%1' })
+
+      // Drop socket abruptly and queue input while disconnected at offset=6, conn_gen=1.
+      ws1.emitClose(1006)
+      assert.equal(conn.send('rm -rf /\n'), 'queued')
+
+      // Fire the scheduled reconnect timer -> opens WS #2 with a NEW epoch ('epoch-2'),
+      // same conn_gen=1, same pane_target, and DIFFERENT 6-byte output ('new456') so offset ends at 6 again.
+      const reconnectFn = timers.pop()
+      assert.equal(typeof reconnectFn, 'function', 'expected scheduleReconnect timer')
+      reconnectFn()
+      const ws2 = sockets[1]
+      assert.ok(ws2.url.includes('offset=6') && ws2.url.includes('epoch=epoch-1'), `WS #2 should carry offset+epoch, got ${ws2.url}`)
+      ws2.emitText({ t: 'hello', reset: true, offset: 0, epoch: 'epoch-2', conn_gen: 1, state: 'running', pane_target: 'tmux:1:s:$0:%1' })
+      ws2.emitBinary(0, 'new456')
+      ws2.emitText({ t: 'live', pane_target: 'tmux:1:s:$0:%1' })
+
+      const sentQueued = ws2.sent.filter((x) => typeof x !== 'string' || x.includes('queued_input'))
+      assert.equal(sentQueued.length, 0, `P2-3: queued input from old epoch must NOT be sent after epoch change, sent=${JSON.stringify(ws2.sent)}`)
+      assert.ok(rejected.length >= 1, 'P2-3: expected onInputRejected when discarding stale-epoch queued input')
+
+      // Clean shutdown followed by reopen(): WS #3 must open without stale offset/epoch.
+      ws2.emitText({ t: 'state', state: 'closed', reason: 'server shutting down' })
+      assert.equal(ended?.reason, 'server shutting down')
+      conn.reopen()
+      const ws3 = sockets[2]
+      assert.ok(ws3, 'P1-1: reopen() must open a new WebSocket')
+      assert.ok(!ws3.url.includes('offset=') && !ws3.url.includes('epoch='), `reopen() WS #3 must reset offset/epoch, got ${ws3.url}`)
+      conn.dispose()
+    } finally {
+      Object.assign(globalThis, prevGlobals)
+    }
   })
 
-  // --- P2-8: AgentsChat fromOther storage sync respects explicit deep link ---
-  await check('P2-8: AgentsChat cross-window storage sync does not override explicit deep link', async () => {
-    const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
-    assert.match(chatSrc, /pickRef\.current\?\.explicit/, 'fromOther must not clobber an explicit deep link')
+  // --- P2-2 (REAL TerminalTabs keepTabs + load): deploy with preserved IDs + first manual close ---
+  await check('P2-2: TerminalTabs keepTabs uses X-Corral-Instance from GET /api/sessions and does not reopen first manually closed tab', async () => {
+    const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+    const tabsAst = ts.createSourceFile('TerminalTabs.tsx', tabsSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const compFn = tabsAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'TerminalTabs')
+    assert.ok(compFn && compFn.body)
+    const findVarInit = (stmts, name) => {
+      for (const st of stmts) {
+        if (!ts.isVariableStatement(st)) continue
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer) return d.initializer.getText(tabsAst)
+        }
+      }
+      return null
+    }
+    const loadInit = findVarInit(compFn.body.statements, 'load')
+    const keepTabsInit = findVarInit(compFn.body.statements, 'keepTabs')
+    assert.ok(loadInit && keepTabsInit, 'expected load and keepTabs in TerminalTabs.tsx')
+    const js = transpile(`const load = ${loadInit}\nconst keepTabs = ${keepTabsInit}`)
+
+    const S1 = { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work' }
+    let serverInst = 'inst-1'
+    let serverList = [S1]
+    let keptStore = null
+    const postCalls = []
+    let keepPromise = Promise.resolve()
+
+    const env = {
+      useCallback: (fn) => fn,
+      loading: { current: 'no' },
+      instanceRef: { current: null },
+      userRef: { current: undefined },
+      userGen: { current: -1 },
+      reopening: { current: false },
+      endedAt: { current: new Map() },
+      loadRef: { current: () => {} },
+      authGen: () => 1,
+      readAt: () => 1000,
+      noteSessions: () => {},
+      isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      inPlace: (x) => x,
+      markRead: () => {},
+      setSessions: () => {},
+      setInitialError: () => {},
+      setListAt: () => {},
+      errorText: (e) => String(e),
+      readKept: () => keptStore,
+      writeKept: (v) => {
+        keptStore = v
+      },
+      keptOpen: (k, running) => running.some((s) => s.host_id === k.host_id && s.mux_session === k.open.name),
+      choiceOf: (s) => ({ kind: s.persistence, name: s.mux_session }),
+      estimateSize: () => ({ cols: 80, rows: 24 }),
+      KEPT_FRESH: 3600_000,
+      toast: () => {},
+      t: (k) => k,
+      probeBootstrap: async () => ({ instance: serverInst, user: { id: 1 } }),
+      api: async (method, path, body, opts) => {
+        if (method === 'GET' && path === '/api/sessions') {
+          opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Instance': serverInst }) })
+          return serverList
+        }
+        if (method === 'POST' && path === '/api/sessions') {
+          postCalls.push(body)
+          return S1
+        }
+        return {}
+      },
+    }
+    const { load, keepTabs } = new Function('env', `with (env) {\n${js}\nreturn { load, keepTabs }\n}`)(env)
+    env.loadRef.current = () => load()
+    const runPoll = async () => {
+      load()
+      await new Promise((r) => setTimeout(r, 60))
+      await keepPromise
+    }
+    // Poll 1: initial run on inst-1 with S1 running.
+    await runPoll()
+    assert.equal(keptStore?.instance, 'inst-1')
+    assert.equal(keptStore?.tabs?.length, 1)
+
+    // Gateway deploys -> inst-2, and S1 restored with the EXACT SAME ID before Poll 2.
+    serverInst = 'inst-2'
+    serverList = [S1]
+    await runPoll()
+    assert.equal(keptStore?.instance, 'inst-2', 'P2-2: Poll 2 must refresh kept.instance to inst-2 even though S1 ID did not change')
+
+    // User manually closes S1 on inst-2 -> Poll 3 sees empty list.
+    serverList = []
+    await runPoll()
+    assert.equal(postCalls.length, 0, `P2-2: manually closed tab after deploy must NOT be reopened, got POST calls: ${JSON.stringify(postCalls)}`)
+    assert.ok(typeof keepTabs === 'function')
   })
 
-  // --- P3-10: Peer link click preserves full href / stable identity ---
-  await check('P3-10: Conversation.tsx and AgentsChat.tsx preserve full peer href on normal click', async () => {
-    const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-    assert.match(convoSrc, /onOpenPeer\([^)]*resolved\.href/, 'Conversation must pass resolved.href to onOpenPeer')
+  // --- P2-7 (Round 3 #7): no-pane link across two empty tmux servers on same host ---
+  await check('P2-7 (no-pane): tmuxKey and resolveAgentDeepLink distinguish two empty tmux servers with same session name', async () => {
+    const prefsStub = toDataUrl(`export const setChromeColor = () => {}\n`)
+    const chatSendUrl = toDataUrl(
+      transpile(readSrc('../src/terminal/chatSend.ts')).replace(/from\s+['"]\.\.\/prefs['"]/, `from '${prefsStub}'`),
+    )
+    const { tmuxKey } = await import(chatSendUrl)
+    const s1 = {
+      id: '11111111111111111111111111111111',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '1001', socket_path: '/tmp/tmux-1000/default', workspaces: [] },
+    }
+    const s2 = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: 'alt',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '2002', socket_path: '/tmp/tmux-1000/alt', workspaces: [] },
+    }
+    assert.notEqual(tmuxKey(s1), tmuxKey(s2), 'P2-7: tmuxKey must distinguish two tmux servers with same session name')
+    // Deduplicate like AgentsChat.tsx others loop:
+    const seen = new Set()
+    const entries = []
+    for (const s of [s1, s2]) {
+      if (seen.has(tmuxKey(s))) continue
+      seen.add(tmuxKey(s))
+      entries.push({ key: tmuxKey(s), s })
+    }
+    assert.equal(entries.length, 2, 'both empty tmux servers must remain separate entries')
+    const hit = sn.resolveAgentDeepLink(
+      entries,
+      [s1, s2],
+      {
+        s: 'old00000000000000000000000000000',
+        stable: { host: 5, mux: 'tmux', muxSession: 'dev', tmuxSock: '/tmp/tmux-1000/alt', tmuxPid: '2002', tmuxSid: '$0' },
+      },
+      { tmuxKey },
+    )
+    assert.equal(hit?.s.id, s2.id, 'P2-7: no-pane deep link targeting PID 2002 must return s2, not s1')
+  })
+
+  // --- P2-8 (Round 3 #8): moved tmux pane vs historical exited row on original session ---
+  await check('P2-8 (moved pane + exited row): resolveAgentDeepLink prefers live moved pane on same tmux server over historical exited row', async () => {
+    const sDev = {
+      id: '11111111111111111111111111111111',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '1001', socket_path: '/tmp/tmux-1000/default', workspaces: [] },
+    }
+    const sOps = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'ops',
+      tmux_session_id: '$1',
+      tmux_socket: '',
+      meta: { t: 'tmux', session_id: '$1', server_pid: '1001', socket_path: '/tmp/tmux-1000/default', workspaces: [] },
+    }
+    const entries = [
+      { key: `exited-row|${sn.agentKey(sDev, '%1')}|inst_old`, s: sDev, pane: '%1', row: { a: { exited: true, instance_id: 'inst_old' } } },
+      { key: sn.agentKey(sOps, '%1'), s: sOps, pane: '%1', row: { a: { exited: false } } },
+    ]
+    const stable = { host: 5, mux: 'tmux', muxSession: 'dev', tmuxSock: '/tmp/tmux-1000/default', tmuxPid: '1001', tmuxSid: '$0' }
+    // Case A: original session ID still valid.
+    const hitDirect = sn.resolveAgentDeepLink(entries, [sDev, sOps], { s: sDev.id, pane: '%1', stable }, { exitedAgentsOn: true })
+    assert.equal(hitDirect?.s.id, sOps.id, 'Case A (direct ID): must select live moved pane in ops, not historical exited row in dev')
+    assert.equal(hitDirect?.row?.a?.exited, false)
+    // Case B: original session ID stale (fallback via stable identity).
+    const hitStale = sn.resolveAgentDeepLink(entries, [sDev, sOps], { s: 'stale-old-id', pane: '%1', stable }, { exitedAgentsOn: true })
+    assert.equal(hitStale?.s.id, sOps.id, 'Case B (stale ID): must select live moved pane in ops, not historical exited row in dev')
+    assert.equal(hitStale?.row?.a?.exited, false)
+  })
+
+  // --- P2-9: tmux peer link targets exact sender pane even when focus moved ---
+  await check('P2-9: tmux peer link includes sender pane and does not follow changed focused_pane', async () => {
+    const sDev = {
+      id: '22222222222222222222222222222222',
+      host_id: 5,
+      persistence: 'tmux',
+      mux_session: 'dev',
+      tmux_session_id: '$0',
+      tmux_socket: '',
+      meta: { t: 'tmux', session_id: '$0', server_pid: '1001', socket_path: '/tmp/tmux-1000/default', focused_pane: '%2', workspaces: [] },
+    }
+    const resolved = ps.resolvePeerSender({
+      from: 'uds:/tmp/p.sock',
+      peerPid: 100,
+      peerStart: 200,
+      peers: {
+        '100:200': {
+          session_id: 'old-session-id',
+          pane: '%1',
+          title: 'sender-agent',
+          host_id: 5,
+          persistence: 'tmux',
+          mux_session: 'dev',
+          tmux_socket: '/tmp/tmux-1000/default',
+          tmux_server_pid: '1001',
+          tmux_session_id: '$0',
+        },
+      },
+    })
+    assert.equal(resolved.kind, 'live')
+    const q = new URL(resolved.href, 'https://corral.local').searchParams
+    assert.equal(q.get('pane'), '%1')
+    const entries = [
+      { key: sn.agentKey(sDev, '%1'), s: sDev, pane: '%1' },
+      { key: sn.agentKey(sDev, '%2'), s: sDev, pane: '%2' },
+    ]
+    const hit = sn.resolveAgentDeepLink(entries, [sDev], {
+      s: resolved.sessionId,
+      pane: resolved.pane,
+      stable: sn.parseStableSessionIdentity(q),
+    })
+    assert.equal(hit?.pane, '%1', 'P2-9: must open sender pane %1, not currently focused pane %2')
+  })
+
+  // --- Round 2 #8 (REAL fromOther) + P3-10 (REAL openPeer) + P3-12 (REAL follow equality) ---
+  await check('P2-8 (storage) + P3-10 (openPeer) + P3-12 (follow pick equality): behavioral checks on real AgentsChat.tsx functions', async () => {
     const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
-    assert.match(chatSrc, /const openPeer\s*=\s*useCallback\(\s*\(sessionId: string,\s*pane: string \| undefined,\s*how\?: PeerPickHow,\s*href\?: string\)/, 'AgentsChat openPeer must accept and use full peer href')
-    assert.match(chatSrc, /const fallbackHref\s*=\s*href \|\| peerHref\(sessionId, pane\)/, 'AgentsChat openPeer fallback must use full href')
+    const chatAst = ts.createSourceFile('AgentsChat.tsx', chatSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const agentsFn = chatAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'AgentsChat')
+    assert.ok(agentsFn && agentsFn.body)
+
+    // 1. Extract real `fromOther.current = ...` statement and execute it.
+    let fromOtherStmt = null
+    let followDecl = null
+    for (const st of agentsFn.body.statements) {
+      const txt = st.getText(chatAst)
+      if (!fromOtherStmt && txt.startsWith('fromOther.current =')) fromOtherStmt = txt
+      if (!followDecl && txt.includes('const follow = () =>') && txt.includes('setPick((was) =>')) {
+        const visit = (n) => {
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === 'follow' && n.initializer) {
+            followDecl = n.initializer.getText(chatAst)
+          }
+          ts.forEachChild(n, visit)
+        }
+        visit(st)
+      }
+    }
+    assert.ok(fromOtherStmt, 'expected fromOther.current assignment in AgentsChat.tsx')
+    assert.ok(followDecl, 'expected follow handler in AgentsChat.tsx')
+
+    // Run real fromOther.current: must NOT call syncPickToTab when pickRef.current.explicit is true.
+    let syncedTabs = []
+    const fromOther = { current: null }
+    const pickRef = { current: { s: 'gone-id', explicit: true } }
+    new Function('env', `with (env) {\n${transpile(fromOtherStmt)}\n}`)({
+      fromOther,
+      pickRef,
+      workspaceRef: { current: { focusedGroupId: 'g1', groups: [{ id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1' }], front: 't1' }] } },
+      getFocusedTab: (w) => w.groups[0].tabs[0],
+      mergeRemoteWorkspace: (_cur, inc) => inc,
+      fromRemoteUpdate: { current: false },
+      lastSharedSig: { current: null },
+      sharedWorkspaceSignature: () => 'sig',
+      user: 1,
+      putWorkspace: () => {},
+      syncPickToTab: (tab) => syncedTabs.push(tab),
+    })
+    const incomingWs = { focusedGroupId: 'g1', groups: [{ id: 'g1', tabs: [{ id: 't2', key: 'B', s: 's2' }], front: 't2' }] }
+    fromOther.current(incomingWs)
+    assert.equal(syncedTabs.length, 0, 'P2-8: fromOther must not call syncPickToTab while explicit deep link is active')
+    pickRef.current = { s: 's1', explicit: false }
+    fromOther.current(incomingWs)
+    assert.equal(syncedTabs.length, 1, 'P2-8: fromOther must still sync normally when pick is not explicit')
+
+    // 2. Run real `follow` handler for P3-12: changing ONLY tmux_pid/tmux_sock/tmux_sid must update pick!
+    let curPick = { s: 'old', pane: '%1', host: 5, mux: 'tmux', muxSession: 'dev', tmuxSock: '/tmp/tmux-1000/default', tmuxPid: '1001', tmuxSid: '$0', explicit: true }
+    let curSearch = '?s=old&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002&tmux_sid=%241'
+    const followFn = new Function('env', `with (env) {\n${transpile('const _fn = ' + followDecl)}\nreturn _fn\n}`)({
+      internalNav: { current: false },
+      location: { pathname: '/agents', get search() { return curSearch } },
+      hasUrlAgentTarget: (q) => !!(q.get('s') || sn.parseStableSessionIdentity(q)),
+      named: { current: false },
+      setNeedsJump: () => {},
+      frontPick: () => null,
+      exitedAgentsOn: false,
+      readPick: () => ({
+        s: 'old',
+        pane: '%1',
+        ...sn.parseStableSessionIdentity(new URLSearchParams(curSearch)),
+        explicit: true,
+      }),
+      setPick: (updater) => {
+        curPick = typeof updater === 'function' ? updater(curPick) : updater
+      },
+      setGaveUp: () => {},
+      stack: false,
+      setScreen: () => {},
+    })
+    followFn()
+    assert.equal(curPick.tmuxPid, '2002', 'P3-12: follow must update pick when only tmux_pid/tmux_sock/tmux_sid changed')
+    assert.equal(curPick.tmuxSock, '/tmp/tmux-1000/alt')
+    assert.equal(curPick.tmuxSid, '$1')
+
+    // 3. Extract real `openPeer` from AgentsChat.tsx and run both in-list recovery and full-href fallback!
+    let openPeerInit = null
+    const visitPeer = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === 'openPeer' && n.initializer) {
+        openPeerInit = n.initializer.getText(chatAst)
+      }
+      ts.forEachChild(n, visitPeer)
+    }
+    visitPeer(chatAst)
+    assert.ok(openPeerInit, 'expected openPeer in AgentsChat.tsx')
+    const pickedTargets = []
+    const assignedUrls = []
+    const sLive = { id: 'live-sess', host_id: 5, persistence: 'tmux', mux_session: 'dev', tmux_session_id: '$0', meta: { t: 'tmux', session_id: '$0', server_pid: '2002', socket_path: '/tmp/tmux-1000/alt', workspaces: [] } }
+    const liveEntry = { key: sn.agentKey(sLive, '%1'), s: sLive, pane: '%1' }
+    const makeOpenPeer = (entries, all) =>
+      new Function('env', `with (env) {\n${transpile('const _fn = ' + openPeerInit)}\nreturn _fn\n}`)({
+        useCallback: (fn) => fn,
+        parseStableSessionIdentity: sn.parseStableSessionIdentity,
+        resolveAgentDeepLink: sn.resolveAgentDeepLink,
+        tmuxKey: (s) => `${s.host_id}|tmux|${s.mux_session}`,
+        peerHref: ps.peerHref,
+        entries,
+        all,
+        onPick: (t, how) => pickedTargets.push({ t, how }),
+        window: { open: (u) => assignedUrls.push(u), location: { assign: (u) => assignedUrls.push(u) } },
+      })
+    const fullHref = '/agents?s=stale-id&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002&tmux_sid=%240'
+    makeOpenPeer([liveEntry], [sLive])('stale-id', '%1', undefined, fullHref)
+    assert.equal(pickedTargets.length, 1, 'P3-10: openPeer must resolve stale peer ID via stable identity in href')
+    assert.equal(pickedTargets[0].t.s.id, 'live-sess')
+    makeOpenPeer([], [])('stale-id', '%1', undefined, fullHref)
+    assert.equal(assignedUrls[0], fullHref, 'P3-10: openPeer fallback navigation must keep full href with stable identity')
+  })
+
+  // --- P3-11 (REAL Terminal.tsx ended cursor effect) ---
+  await check('P3-11: Terminal.tsx restores cursorBlink, cursorInactiveStyle, and desktop focus when ended flips back to false', async () => {
+    const termSrc = readSrc('../src/pages/Terminal.tsx')
+    const termAst = ts.createSourceFile('Terminal.tsx', termSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    let endedEffectBody = null
+    const visit = (n) => {
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'useEffect' && n.arguments.length === 2) {
+        const txt = n.getText(termAst)
+        if (txt.includes('cursorInactiveStyle') && txt.includes('[ended]')) {
+          endedEffectBody = n.arguments[0].getText(termAst)
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(termAst)
+    assert.ok(endedEffectBody, 'expected ended cursor useEffect in Terminal.tsx')
+    const calls = { blur: 0, focus: 0 }
+    const term = {
+      options: { cursorBlink: true, cursorInactiveStyle: 'outline' },
+      blur: () => calls.blur++,
+      focus: () => calls.focus++,
+    }
+    const runEffect = (endedVal) =>
+      new Function('env', `with (env) {\n${transpile('const _fn = ' + endedEffectBody)}\nreturn _fn()\n}`)({
+        ended: endedVal,
+        termRef: { current: term },
+        activeRef: { current: true },
+        isTouch: false,
+        setComposer: () => {},
+      })
+    runEffect(true)
+    assert.equal(term.options.cursorBlink, false)
+    assert.equal(term.options.cursorInactiveStyle, 'none')
+    assert.equal(calls.blur, 1)
+    runEffect(false)
+    assert.equal(term.options.cursorBlink, true, 'P3-11: cursorBlink must be restored when ended becomes false')
+    assert.equal(term.options.cursorInactiveStyle, 'outline', 'P3-11: cursorInactiveStyle must be restored when ended becomes false')
+    assert.equal(calls.focus, 1, 'P3-11: desktop terminal must refocus when reopened in place while active')
   })
 }
 

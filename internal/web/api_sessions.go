@@ -74,7 +74,10 @@ func failureReason(err error) string {
 func (s *Server) apiListSessions(w http.ResponseWriter, r *http.Request) {
 	// When it was read, by the clock alerts are numbered by (Note.Seq): the
 	// page tells the app icon's count with it, ordered with the alerts'.
+	// X-Corral-Instance lets TerminalTabs notice a gateway restart even when
+	// every session restored under its preserved SessionID before the poll.
 	w.Header().Set("X-Corral-Now", strconv.FormatInt(time.Now().UnixMicro(), 10))
+	w.Header().Set("X-Corral-Instance", instance)
 	writeJSONCompressed(w, r, http.StatusOK, s.terms.List(currentUser(r).ID))
 }
 
@@ -386,6 +389,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		return tok
 	}
+	var probedRemoteID, probedRemoteServer string
 	switch choice.Kind {
 	case openAutoNew:
 		tmuxSessionCfg := withTmuxConfig(sshCfg, store.PersistTmux, targetSock)
@@ -445,10 +449,10 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		opts.NoMux = !autoHC.Unknown
 	case openTmux:
 		var resolvedID, resolvedPID, resolvedSock string
-		if choice.SessionID != "" && choice.Name != "" {
-			// Verify the session ID still refers to the exact session name shown
-			// in the picker (prevents stale picker entries from attaching to a
-			// reused $N after server restart or socket change).
+		if choice.SessionID != "" {
+			// Verify the session ID still exists and resolves to the expected name
+			// (or discover the canonical name when only session_id was supplied,
+			// preventing stale picker entries and empty-name open_tabs collisions).
 			vctx, vcancel := context.WithTimeout(ctx, probeTimeout)
 			vRes, vErr := sshx.Exec(vctx, client, tmuxResolveSessionByIDCommandWithSocket(choice.SessionID, targetSock), 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			vcancel()
@@ -466,7 +470,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			}
 			var actualName string
 			resolvedID, resolvedPID, resolvedSock, actualName = parseTmuxSessionIdentityWithName(string(vRes.Out))
-			if vErr != nil || resolvedID != choice.SessionID || actualName != choice.Name {
+			nameMismatch := (choice.Name != "" && actualName != choice.Name) || (choice.Name == "" && !validTmuxSessionName(actualName))
+			if vErr != nil || resolvedID != choice.SessionID || nameMismatch {
 				extra := map[string]any{}
 				if !explicitSock {
 					probeStartedAt := time.Now()
@@ -493,12 +498,17 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				writeErrorExtra(w, http.StatusConflict, "session_list_changed", "the tmux session list has changed; please pick again", extra)
 				return
 			}
+			if choice.Name == "" {
+				choice.Name = actualName
+			}
+			probedRemoteID = resolvedID
+			probedRemoteServer = formatTmuxRemoteServer(resolvedSock, resolvedPID)
 		}
 		opts.Persistence, opts.TmuxSession, opts.TmuxSessionID, opts.TmuxSocket = store.PersistTmux, choice.Name, choice.SessionID, targetSock
 		// If a browser reconnect/reopen beats StartRestore after a gateway restart,
-		// inherit the fresh persisted SessionID when the same remote tmux instance
-		// is still running, so old /t/<id> links and approval_receipts stay valid.
-		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistTmux, choice.Name, sessionCfg); err == nil && prevTab != nil && time.Since(time.Unix(prevTab.AliveAt, 0)) <= restoreFresh {
+		// inherit the persisted SessionID when still within both restoreFresh and
+		// DetachTimeout and when the same remote tmux instance is still running.
+		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistTmux, choice.Name, sessionCfg); err == nil && tabWithinRestoreWindow(prevTab, time.Now(), s.sysSettings.DetachTimeout()) {
 			if _, gerr := s.terms.Get(u.ID, prevTab.SessionID); errors.Is(gerr, term.ErrNotFound) {
 				var there bool
 				var probedID, probedServer string
@@ -510,10 +520,14 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				} else {
 					there, _, probedID, probedServer, merr = muxRunning(ctx, client, targetSock, prevTab)
 				}
-				if merr == nil && there && remoteIdentityMatches(store.PersistTmux, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
-					opts.SessionID = prevTab.SessionID
-					if opts.TmuxSessionID == "" && probedID != "" {
-						opts.TmuxSessionID = probedID
+				if merr == nil && there {
+					probedRemoteID = probedID
+					probedRemoteServer = probedServer
+					if remoteIdentityMatches(store.PersistTmux, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
+						opts.SessionID = prevTab.SessionID
+						if opts.TmuxSessionID == "" && probedID != "" {
+							opts.TmuxSessionID = probedID
+						}
 					}
 				}
 			}
@@ -563,10 +577,14 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		if tabName == "" {
 			tabName = "default"
 		}
-		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistHerdr, tabName, sessionCfg); err == nil && prevTab != nil && time.Since(time.Unix(prevTab.AliveAt, 0)) <= restoreFresh {
+		if prevTab, err := s.store.OpenTabByLogical(ctx, u.ID, h.ID, store.PersistHerdr, tabName, sessionCfg); err == nil && tabWithinRestoreWindow(prevTab, time.Now(), s.sysSettings.DetachTimeout()) {
 			if _, gerr := s.terms.Get(u.ID, prevTab.SessionID); errors.Is(gerr, term.ErrNotFound) {
-				if there, _, probedID, probedServer, merr := muxRunning(ctx, client, "", prevTab); merr == nil && there && remoteIdentityMatches(store.PersistHerdr, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
-					opts.SessionID = prevTab.SessionID
+				if there, _, probedID, probedServer, merr := muxRunning(ctx, client, "", prevTab); merr == nil && there {
+					probedRemoteID = probedID
+					probedRemoteServer = probedServer
+					if remoteIdentityMatches(store.PersistHerdr, prevTab.RemoteID, prevTab.RemoteServer, probedID, probedServer) {
+						opts.SessionID = prevTab.SessionID
+					}
 				}
 			}
 		}
@@ -623,7 +641,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	defer res.Release() // no-op once Start took it
 	if opts.Persistence != store.PersistNone {
 		// Kept, to be opened again after a restart (see tabs.go).
-		opts.Register = s.registerOpened(u.ID, h.ID, sessionCfg, loginHash(r), explicitSock)
+		opts.Register = s.registerOpened(u.ID, h.ID, sessionCfg, loginHash(r), explicitSock, probedRemoteID, probedRemoteServer)
 		opts.OnFallback = s.onSessionFallback
 		if opts.AutoFallback && opts.FallbackTmuxSession != "" {
 			opts.OnFallbackTmux = s.onSessionFallbackTmux(h)

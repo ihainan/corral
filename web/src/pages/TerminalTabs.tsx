@@ -237,7 +237,13 @@ export function TerminalTabs({ current }: { current: string }) {
     const inst = instanceRef.current // (the gateway's run as known when the list was asked for: see keepTabs)
     const signedIn = authGen() // (and whose: a list of another sign-in is kept as no one's)
     let readAtGw = 0
-    api<SessionInfo[]>('GET', '/api/sessions', undefined, { onResponse: (r) => (readAtGw = readAt(r)) })
+    let respInst: string | null = null
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+      onResponse: (r) => {
+        readAtGw = readAt(r)
+        respInst = r.headers.get('X-Corral-Instance')
+      },
+    })
       .then((l) => {
         // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
         if (authGen() === signedIn) noteSessions(l, readAtGw)
@@ -247,7 +253,7 @@ export function TerminalTabs({ current }: { current: string }) {
         setSessions(next)
         setInitialError('')
         setListAt(at)
-        void keepTabs(running, inst, signedIn)
+        void keepTabs(running, respInst || inst, signedIn)
       })
       // (The tabs stay as they were; the next poll tries again. The counts are said to be of before.)
       .catch((e) => {

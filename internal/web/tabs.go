@@ -63,28 +63,34 @@ func sessionRemoteIdentity(sess *term.Session) (remoteID, remoteServer string) {
 }
 
 // remoteIdentityMatches verifies that a probed remote mux session is the same
-// remote instance that was previously persisted in open_tabs. Empty stored
-// fields (from pre-migration rows or minimal stand-in mocks) remain permissive;
-// once non-empty remote identity fields are persisted, any mismatch or missing
-// probed field fails closed so a recreated session mints a fresh Corral ID.
+// remote instance that was previously persisted in open_tabs. Whenever either
+// side carries an instance ID or server identity, both sides must be non-empty
+// and match (failing closed on pre-0055 legacy rows with empty remote_id /
+// remote_server so a session recreated during upgrade never inherits an old ID).
+// Only when both stored and probed fields are empty (e.g. minimal stand-in
+// mocks that emit no instance identity) does it treat them as matching.
 func remoteIdentityMatches(kind, storedID, storedServer, probedID, probedServer string) bool {
-	if storedID != "" {
-		if probedID == "" || probedID != storedID {
+	if storedID != "" || probedID != "" {
+		if storedID == "" || probedID == "" || probedID != storedID {
 			return false
 		}
 	}
-	if storedServer != "" {
-		if probedServer == "" {
+	if storedServer != "" || probedServer != "" {
+		if storedServer == "" || probedServer == "" {
 			return false
 		}
 		if kind == store.PersistTmux {
 			sSock, sPID := splitTmuxRemoteServer(storedServer)
 			pSock, pPID := splitTmuxRemoteServer(probedServer)
-			if sPID != "" && (pPID == "" || pPID != sPID) {
-				return false
+			if sPID != "" || pPID != "" {
+				if sPID == "" || pPID == "" || pPID != sPID {
+					return false
+				}
 			}
-			if sSock != "" && (pSock == "" || pSock != sSock) {
-				return false
+			if sSock != "" || pSock != "" {
+				if sSock == "" || pSock == "" || pSock != sSock {
+					return false
+				}
 			}
 			return true
 		}
@@ -93,6 +99,23 @@ func remoteIdentityMatches(kind, storedID, storedServer, probedID, probedServer 
 		}
 	}
 	return true
+}
+
+// tabWithinRestoreWindow reports whether a persisted open_tabs record is still
+// within both the gateway restart freshness window (restoreFresh) and the
+// configured idle detach timeout.
+func tabWithinRestoreWindow(t *store.OpenTab, now time.Time, detachTimeout time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if now.Sub(time.Unix(t.AliveAt, 0)) > restoreFresh {
+		return false
+	}
+	idle := time.Unix(t.IdleSince, 0)
+	if t.IdleSince == 0 {
+		idle = time.Unix(t.AliveAt, 0)
+	}
+	return now.Sub(idle) <= detachTimeout
 }
 
 // tabOf is the record of a session just set up.
@@ -119,7 +142,7 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 // and while the host is as it was dialed (changed: refused too).
 // The database failing otherwise: opened all the same, not kept (it is not
 // opened again after a restart; the browser still does).
-func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSocket bool) func(context.Context, *term.Session) error {
+func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSocket bool, remoteID, remoteServer string) func(context.Context, *term.Session) error {
 	return func(ctx context.Context, sess *term.Session) error {
 		p := sess.CurrentPersistence()
 		if p != store.PersistTmux && p != store.PersistHerdr {
@@ -129,7 +152,14 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string, explicitSo
 		if scfg := sess.CurrentHostConfig(); scfg != "" {
 			actualCfg = scfg
 		}
-		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, actualCfg), login, s.auth.LoginRule(),
+		rec := tabOf(sess, owner, host, actualCfg)
+		if remoteID != "" && rec.RemoteID == "" {
+			rec.RemoteID = remoteID
+		}
+		if remoteServer != "" && rec.RemoteServer == "" {
+			rec.RemoteServer = remoteServer
+		}
+		err := s.store.RegisterTab(ctx, rec, login, s.auth.LoginRule(),
 			func(h *store.Host) bool {
 				if explicitSocket && p == store.PersistTmux {
 					return hostConfig(h) == baseHostConfig(actualCfg)

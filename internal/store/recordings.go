@@ -4,6 +4,7 @@ import "context"
 
 type Recording struct {
 	ID          string `json:"id"`
+	SessionID   string `json:"session_id,omitempty"`
 	OwnerID     int64  `json:"owner_id"`
 	OwnerName   string `json:"owner_name"`
 	HostID      int64  `json:"host_id"`
@@ -16,11 +17,11 @@ type Recording struct {
 	Gaps        bool   `json:"gaps"`
 }
 
-const recordingCols = `id, owner_id, owner_name, host_id, host_name, session_name, started_at, ended_at, bytes, truncated, gaps`
+const recordingCols = `id, session_id, owner_id, owner_name, host_id, host_name, session_name, started_at, ended_at, bytes, truncated, gaps`
 
 func scanRecording(row interface{ Scan(...any) error }) (*Recording, error) {
 	r := &Recording{}
-	err := row.Scan(&r.ID, &r.OwnerID, &r.OwnerName, &r.HostID, &r.HostName, &r.SessionName, &r.StartedAt, &r.EndedAt, &r.Bytes, &r.Truncated, &r.Gaps)
+	err := row.Scan(&r.ID, &r.SessionID, &r.OwnerID, &r.OwnerName, &r.HostID, &r.HostName, &r.SessionName, &r.StartedAt, &r.EndedAt, &r.Bytes, &r.Truncated, &r.Gaps)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -28,8 +29,12 @@ func scanRecording(row interface{ Scan(...any) error }) (*Recording, error) {
 }
 
 func (s *Store) CreateRecording(ctx context.Context, r *Recording) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO recordings (`+recordingCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
-		r.ID, r.OwnerID, r.OwnerName, r.HostID, r.HostName, r.SessionName, r.StartedAt)
+	sid := r.SessionID
+	if sid == "" {
+		sid = r.ID
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO recordings (`+recordingCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
+		r.ID, sid, r.OwnerID, r.OwnerName, r.HostID, r.HostName, r.SessionName, r.StartedAt)
 	return err
 }
 
@@ -46,6 +51,12 @@ func (s *Store) FinishRecording(ctx context.Context, id string, bytes int64, tru
 
 func (s *Store) RecordingByID(ctx context.Context, id string) (*Recording, error) {
 	return scanRecording(s.db.QueryRowContext(ctx, `SELECT `+recordingCols+` FROM recordings WHERE id = ?`, id))
+}
+
+// LatestRecordingBySession returns the most recently started recording segment
+// associated with a Corral session ID.
+func (s *Store) LatestRecordingBySession(ctx context.Context, sessionID string) (*Recording, error) {
+	return scanRecording(s.db.QueryRowContext(ctx, `SELECT `+recordingCols+` FROM recordings WHERE session_id = ? ORDER BY started_at DESC, id DESC LIMIT 1`, sessionID))
 }
 
 // RecordingFilter narrows a list of recordings: one owner's (0: everyone's),

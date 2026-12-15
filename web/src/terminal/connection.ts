@@ -123,8 +123,8 @@ export class TermConnection {
   // null = server did not advertise pane tracking; "" = mux pane unknown/lost;
   // "none" = plain shell; "herdr:..." / "tmux:..." = specific active pane.
   private paneTarget: string | null = null
-  // Input typed while disconnected, with the output position, SSH generation, and active pane it was typed at.
-  private queue: { at: number; data: Uint8Array<ArrayBuffer>; offset: number | null; connGen: number | null; paneTarget: string | null }[] = []
+  // Input typed while disconnected, with the output position, buffer epoch, SSH generation, and active pane it was typed at.
+  private queue: { at: number; data: Uint8Array<ArrayBuffer>; offset: number | null; epoch: string | null; connGen: number | null; paneTarget: string | null }[] = []
   private size: { cols: number; rows: number } | null = null
   private backlog = false
   private full = false
@@ -255,7 +255,7 @@ export class TermConnection {
       this.h.onDropped?.()
       return 'dropped'
     }
-    this.queue.push({ at: now, data: bytes, offset: this.offset, connGen: this.connGen, paneTarget: this.paneTarget })
+    this.queue.push({ at: now, data: bytes, offset: this.offset, epoch: this.epoch, connGen: this.connGen, paneTarget: this.paneTarget })
     return 'queued'
   }
 
@@ -429,11 +429,14 @@ export class TermConnection {
           this.setWsProxyWarned(false)
           this.backlog = true
           const serverEpoch = typeof m.epoch === 'string' && m.epoch ? m.epoch : null
-          const epochChanged = this.epoch !== null && serverEpoch !== null && serverEpoch !== this.epoch
+          const epochChanged = this.epoch !== null && serverEpoch !== this.epoch
           if ((m.reset || this.offset === null || epochChanged) && !this.h.onReset(typeof m.modes === 'string' ? m.modes : '')) {
             this.drop()
             this.scheduleReconnect(1000)
             return
+          }
+          if (epochChanged) {
+            this.discardQueueForReconnect('stale_generation')
           }
           this.epoch = serverEpoch
           this.offset = m.offset
@@ -684,6 +687,11 @@ export class TermConnection {
     if (this.queue.length === 0) return
     if (this.hostReconnecting) {
       this.discardQueueForReconnect('reconnecting')
+      return
+    }
+    const staleEpoch = this.epoch !== null && this.queue.some((q) => q.epoch !== null && q.epoch !== this.epoch)
+    if (staleEpoch) {
+      this.discardQueueForReconnect('stale_generation')
       return
     }
     const staleGen = this.connGen !== null && this.queue.some((q) => q.connGen !== null && q.connGen !== this.connGen)
