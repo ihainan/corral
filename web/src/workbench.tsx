@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, Command, Film, Gauge, KeyRound, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
 import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
@@ -298,8 +298,42 @@ export function StatusBar({ children }: { children?: ReactNode }) {
   // first, or kept those of before — review of 11-23.)
   const [list, setList] = useState<{ at: DOMRect; items: MenuItem[]; note: string } | null>(null)
   const btn = useRef<HTMLButtonElement>(null)
+  const leftRef = useRef<HTMLDivElement>(null)
   const trigger = useCallback(() => btn.current, [])
   const close = useCallback(() => setList(null), [])
+
+  // Mark every visible left-side status item after the first with data-wb-sep
+  // so 1px vertical dividers appear strictly between visible items (never before
+  // the first, never after the last, and never stranded when portals or optional
+  // items mount/unmount or hide).
+  useLayoutEffect(() => {
+    const left = leftRef.current
+    if (!left) return
+    const sync = () => {
+      const nodes = [...left.querySelectorAll<HTMLElement>('.wb-status-item, .convo-runs.in-status > .convo-runs-item')]
+      const barShown = left.getClientRects().length > 0
+      let seen = false
+      for (const el of nodes) {
+        const cs = getComputedStyle(el)
+        const visible = cs.display !== 'none' && cs.visibility !== 'hidden' && !el.hidden && (!barShown || el.getClientRects().length > 0)
+        if (visible && seen) {
+          if (!el.hasAttribute('data-wb-sep')) el.setAttribute('data-wb-sep', '')
+        } else {
+          if (el.hasAttribute('data-wb-sep')) el.removeAttribute('data-wb-sep')
+        }
+        if (visible) seen = true
+      }
+    }
+    sync()
+    const mo = new MutationObserver(sync)
+    mo.observe(left, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    ro?.observe(left)
+    return () => {
+      mo.disconnect()
+      ro?.disconnect()
+    }
+  }, [children])
   const items = (): MenuItem[] => {
     const { waiting, working } = countedAgents()
     const item = (r: (typeof waiting)[number], i: number, first: boolean): MenuItem => {
@@ -316,7 +350,7 @@ export function StatusBar({ children }: { children?: ReactNode }) {
   }
   return (
     <footer className="wb-status" aria-label={t('wb.status')}>
-      <div className="wb-status-left">{children}</div>
+      <div className="wb-status-left" ref={leftRef}>{children}</div>
       <span className="wb-status-gap" />
       {parts.length > 0 && (
         <button
@@ -337,7 +371,7 @@ export function StatusBar({ children }: { children?: ReactNode }) {
 }
 
 // One item of the status bar's left: a mark, words, a title saying more.
-export function StatusItem({ children, title, mark, onClick, tone, className }: { children: ReactNode; title?: string; mark?: 'on' | 'off' | 'trouble'; onClick?: () => void; tone?: 'danger' | 'warn'; className?: string }) {
+export function StatusItem({ children, title, ariaLabel, mark, onClick, tone, className }: { children: ReactNode; title?: string; ariaLabel?: string; mark?: 'on' | 'off' | 'trouble'; onClick?: () => void; tone?: 'danger' | 'warn'; className?: string }) {
   const cls = 'wb-status-item' + (tone ? ' is-' + tone : '') + (className ? ' ' + className : '')
   const body = (
     <>
@@ -346,11 +380,11 @@ export function StatusItem({ children, title, mark, onClick, tone, className }: 
     </>
   )
   return onClick ? (
-    <button type="button" className={cls + ' is-btn'} title={title} onClick={onClick}>
+    <button type="button" className={cls + ' is-btn'} title={title} aria-label={ariaLabel} onClick={onClick}>
       {body}
     </button>
   ) : (
-    <span className={cls} title={title}>
+    <span className={cls} title={title} aria-label={ariaLabel}>
       {body}
     </span>
   )

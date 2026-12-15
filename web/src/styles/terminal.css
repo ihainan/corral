@@ -15,7 +15,7 @@ html.term-mode body { position: fixed; inset: 0; }
 /* The workbench's rail and status bar (app.css) in the scheme's colours, and
    room kept for them (760 and up: workbench.tsx). */
 .term-root {
-  --wb-chrome: var(--term-chrome); --wb-line: var(--term-line); --wb-hover: var(--term-hover); --wb-active: var(--term-row-current);
+  --wb-chrome: var(--term-chrome); --wb-line: var(--term-line); --wb-line-strong: var(--term-line-strong, var(--term-panel-border, var(--term-line))); --wb-hover: var(--term-hover); --wb-active: var(--term-row-current);
   --wb-fg: var(--term-fg); --wb-fg-2: var(--term-fg-2); --wb-fg-3: var(--term-fg-3);
   --wb-warn: var(--term-warn-text); --wb-ok: var(--term-ok-text); --wb-danger: var(--term-danger-text);
   --wb-focus: inset 0 0 0 2px var(--term-accent-text); --wb-accent: var(--term-accent-text); --wb-accent-soft: var(--term-accent-soft);
@@ -1571,11 +1571,11 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs.in-head .convo-runs-side-name { display: none; } /* (its icon and its title say it: the header has little room) */
 .convo-runs.in-head .convo-runs-pop.convo-modes { right: 0; left: auto; }
 /* (On the status bar, the pane in front's: its mode, model, context as the bar's items, their menus opening upwards.) */
-.convo-runs.in-status { flex: none; position: relative; margin: 0; min-height: 0; gap: 14px; font: inherit; color: inherit; }
-.convo-runs.in-status .convo-runs-item { height: 22px; padding: 0 6px; margin: 0 -6px; color: inherit; font: inherit; }
+.convo-runs.in-status { display: contents; font: inherit; color: inherit; }
+.convo-runs.in-status .convo-runs-item { flex: none; position: relative; height: 22px; padding: 0 var(--wb-btn-bleed, 6px); margin: 0 calc(var(--wb-btn-bleed, 6px) * -1); color: inherit; font: inherit; overflow: visible; }
 @media (pointer: coarse) { .convo-runs.in-status .convo-runs-item { height: 44px; } } /* (the bar 44 high there: app.css --wb-status) */
-.convo-runs.in-status > :last-child { margin-right: 0; } /* (its hover's tint not cut by the bar's edge) */
-.convo-runs.in-status .convo-runs-goal { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; } /* (its row does not shrink: what is past the bar's room is cut at its end, nothing over another) */
+.convo-runs.in-status .convo-runs-goal { display: inline-flex; align-items: center; max-width: 200px; overflow: visible; }
+.convo-runs.in-status .convo-runs-goal-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-runs.in-status .convo-runs-pop { position: fixed; top: auto; right: auto; width: 320px; max-width: calc(100vw - 24px); } /* (left and bottom: set as it opens, see Runs' fit) */
 .convo-runs.in-status .convo-runs-pop.convo-modes { width: 300px; }
 .convo-gauge.is-full .convo-gauge-fill { stroke: var(--term-warn-text); }
@@ -2165,7 +2165,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .convo-subbatch-dot.is-running { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
   .convo-subbatch-dot.is-failed { border-radius: 0; transform: rotate(45deg); }
 }
-@media (pointer: coarse) { .convo-work-head, .convo-step-head { padding: 8px 0; } }
+@media (pointer: coarse), (max-width: 640px) { .convo-work-head, .convo-step-head { min-height: 44px; padding: 12px 0; } }
 .convo-work-head:hover, .convo-step-head:hover { color: var(--term-fg); }
 /* (A run with nothing yet to open: a line, not a button.) */
 .convo-work-head.is-static, .convo-work-head.is-static:hover { cursor: default; color: var(--term-fg-2); }
@@ -2182,7 +2182,10 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-step-ic { flex: none; align-self: flex-start; margin-top: calc((var(--lh-sub) - 16px) / 2); color: var(--term-fg-way); }
 .convo-work-head:hover > .convo-step-ic, .convo-step-head:hover > .convo-step-ic { color: var(--term-fg-2); }
 /* (What it is in outranks the pointer over it: after the hover, as strong.) */
-.convo-work-head.is-live > .convo-step-ic { color: var(--term-fg); }
+.convo-work-head.is-live > .convo-step-ic, .convo-step-head.is-live > .convo-step-ic { color: var(--term-fg); }
+.convo-step-head.is-live.is-asking > .convo-step-ic { color: var(--term-accent-text); }
+.convo-step-running, .convo-step-queued, .convo-step-unfinished, .convo-step-waiting { flex: none; margin-left: 8px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-way); white-space: nowrap; }
+.convo-step-waiting { color: var(--term-accent-text); }
 .convo-work-head.is-failed > .convo-step-ic, .convo-step.is-error > .convo-step-head > .convo-step-ic { color: color-mix(in srgb, var(--term-danger-text) 70%, transparent); }
 /* A run's fold mark after its words (the kind comes first): a box the line's
    height, so it centres on the line and not on a baseline. Shown where a
@@ -2197,6 +2200,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-work-text { min-width: 0; }
 .convo-failed { flex: none; margin-left: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-danger-text); white-space: nowrap; }
 .convo-work-body { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 2px 24px; }
+.convo-work-body.is-solo { padding: 0; }
 .convo-step { display: flex; flex-direction: column; min-width: 0; }
 .convo-step-head { width: 100%; }
 /* (The verb: of the line's words, not a column of its own down the run — regular, inheriting hover.) */
@@ -2273,9 +2277,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (11-15: the band was grey to black, barely seen on a word as short as
    "Working": now the accent, and the line's mark breathes with it — while
    the band runs only, so no more paints than it.) */
-.convo-work-head.is-live .convo-step-ic { color: var(--term-accent-text); }
-.convo-work-head.is-live:has(.convo-shimmer[data-run]) .convo-step-ic { animation: convo-breathe 1.1s ease-in-out infinite alternate; }
-.term-root.inactive .convo-work-head.is-live .convo-step-ic { animation-play-state: paused; }
+.convo-work-head.is-live .convo-step-ic, .convo-step-head.is-live .convo-step-ic { color: var(--term-accent-text); }
+.convo-work-head.is-live:has(.convo-shimmer[data-run]) .convo-step-ic, .convo-step-head.is-live:has(.convo-shimmer[data-run]) .convo-step-ic { animation: convo-breathe 1.1s ease-in-out infinite alternate; }
+.term-root.inactive .convo-work-head.is-live .convo-step-ic, .term-root.inactive .convo-step-head.is-live .convo-step-ic { animation-play-state: paused; }
 @keyframes convo-breathe { from { opacity: 1; } to { opacity: 0.3; } }
 /* (A tab of the page sent to the back is hidden, not out of view: no observer says so.) */
 .term-root.inactive .convo-shimmer { animation-play-state: paused !important; }
@@ -6631,6 +6635,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 
 /* Running status bar above the composer (Alma Batch 2 — Goal B) */
 .convo-runbar {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -6740,6 +6745,23 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-variant-numeric: tabular-nums;
+}
+.convo-runbar-queued {
+  color: var(--term-fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+}
+.convo-runbar-queued-short {
+  display: none;
+}
+@container (max-width: 480px) {
+  .convo-runbar-queued-full { display: none; }
+  .convo-runbar-queued-short { display: inline; }
+}
+@media (max-width: 640px) {
+  .convo-runbar-queued-full { display: none; }
+  .convo-runbar-queued-short { display: inline; }
 }
 .convo-runbar-detail {
   display: flex;

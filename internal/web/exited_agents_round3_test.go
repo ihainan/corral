@@ -44,7 +44,7 @@ func TestRound3_N1_ScanOnceConcurrentRemoveNoNilDerefAndPanicRecovery(t *testing
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-n1", "10.3.1.1")
-		now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+		now := exitedTestNow()
 		h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 		sA := &term.Session{ID: "tmux-n1-a", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "A", HostConfig: "cfg-n1"}
@@ -218,7 +218,7 @@ func TestRound3_ProcessBasedIdentitySingleRecordAcrossWatchersRestartAndMove(t *
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-n10", "10.3.2.2")
-		now := time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC)
+		now := exitedTestNow()
 
 		tr1 := newTmuxSessionTracker()
 		tr1.exitedAgentsEnabled = true
@@ -259,7 +259,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-n9", "10.3.9.1")
-		now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+		now := exitedTestNow()
 		h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 		tok := "cn9fail1111111111"
@@ -322,7 +322,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-n14", "10.3.14.1")
-		now := time.Date(2026, 12, 15, 11, 5, 0, 0, time.UTC)
+		now := exitedTestNow()
 
 		tok := "cn14persist111111"
 		h.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
@@ -366,7 +366,7 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 	t.Run("late_explicit_exit_0_downgrades_inferred_exit_unknown_#11", func(t *testing.T) {
 		tr := newTmuxSessionTracker()
 		tr.exitedAgentsEnabled = true
-		now := time.Date(2026, 12, 15, 11, 10, 0, 0, time.UTC)
+		now := exitedTestNow()
 		pane := tmuxPaneRecord{ServerPID: "888", ServerStart: "1700000000", SocketPath: "/tmp/s", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%0", PanePID: 500, PaneTTY: "/dev/pts/1", CurrentCmd: "codex"}
 		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo", wrote: now.UnixMilli()}
 		tr.applyScanFull("dev", "$0", "888", "/tmp/s", []tmuxPaneRecord{pane}, map[string]*convoProc{tmuxPaneMatchKey("888", "%0"): &proc}, nil, now.UnixMilli(), now, nil, nil, nil, nil)
@@ -565,7 +565,7 @@ func TestRound3_TargetedInvariants(t *testing.T) {
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-r21-sum", "10.3.21.1")
-		base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		base := exitedTestNow()
 
 		tr := newTmuxSessionTracker()
 		tr.exitedAgentsEnabled = true

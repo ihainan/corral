@@ -356,7 +356,7 @@ const i18nSrc = readSrc('../src/i18n.ts')
 // --- 064: single disconnect notice overlaid without shrinking terminal ---
 {
   assert.match(terminalSrc, /className=\{'term-body'[\s\S]*term-paused is-overlay/)
-  assert.match(terminalSrc, /statusClass !== 's-open' && !paused && <span>\{statusText\}<\/span>/)
+  assert.match(terminalSrc, /statusClass !== 's-open' && !paused && <StatusItem><span className="wb-status-label">\{statusText\}<\/span><\/StatusItem>/)
   assert.match(termCss, /\.term-paused\.is-overlay\s*\{[^}]*position:\s*absolute/)
 }
 

@@ -371,7 +371,7 @@ func TestRound4_FlagOffMatchesMainBaselineComprehensive(t *testing.T) {
 	me := h.admin()
 	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 	hid := mustCreateTestHost(t, me, "dev-off-base", "10.4.0.1")
-	now := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 	sess := &term.Session{ID: "tmux-off-base-1", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "dev", HostConfig: "cfg-off"}
@@ -450,7 +450,7 @@ func TestRound4_UnknownExitDistinguishesIdleVsWorkingAndPending(t *testing.T) {
 	}
 
 	// 2. tmux: idle pane disappears -> normal; working pane disappears -> exit_unknown.
-	now := time.Date(2026, 12, 15, 7, 10, 0, 0, time.UTC)
+	now := exitedTestNow()
 	tr := newTmuxSessionTracker()
 	tr.exitedAgentsEnabled = true
 	pIdle := tmuxPaneRecord{ServerPID: "100", SocketPath: "/tmp/s", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%1", PanePID: 10, PaneTTY: "/dev/pts/1", CurrentCmd: "codex"}

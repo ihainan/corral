@@ -442,6 +442,8 @@ type Tool struct {
 	MoreFiles int        `json:"more_files,omitempty"`
 
 	Done        bool   `json:"done,omitempty"`
+	Running     bool   `json:"running,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
 	Error       bool   `json:"error,omitempty"`
 	Rejected    bool   `json:"rejected,omitempty"`
 	Result      string `json:"result,omitempty"`

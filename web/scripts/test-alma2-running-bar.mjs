@@ -2,7 +2,33 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeElapsedMs, findCurrentTurnStartTs, formatElapsedClock, isPureLiveWorkItem, resolveActiveTurnStart, resolveRunningBarInfo, resolveRunningBarTokensText, shouldShowRunningBar, shouldSuppressHeaderWorkingStatus, shouldSuppressInlineLiveWork } from '../src/terminal/runningStatusBar.ts'
+import ts from 'typescript-api'
+
+function loadTs(relPath, stubs = {}) {
+  const full = fileURLToPath(new URL(relPath, import.meta.url))
+  const src = fs.readFileSync(full, 'utf8')
+  let out = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  for (const [spec, url] of Object.entries(stubs)) {
+    out = out.replaceAll(`'${spec}'`, `'${url}'`).replaceAll(`"${spec}"`, `"${url}"`)
+  }
+  return 'data:text/javascript;base64,' + Buffer.from(out).toString('base64')
+}
+
+const activeStepUrl = loadTs('../src/terminal/activeStep.ts')
+const {
+  computeElapsedMs,
+  findCurrentTurnStartTs,
+  formatElapsedClock,
+  isPureLiveWorkItem,
+  resolveActiveTurnStart,
+  resolveRunningBarInfo,
+  resolveRunningBarTokensText,
+  shouldShowRunningBar,
+  shouldSuppressHeaderWorkingStatus,
+  shouldSuppressInlineLiveWork,
+} = await import(loadTs('../src/terminal/runningStatusBar.ts', { './activeStep': activeStepUrl }))
 
 const toolName = (n) => n
 const partTime = (p) => p.ts
