@@ -4,6 +4,7 @@ import { t } from '../i18n'
 import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
 import { lookAt, useObjectURL } from './picture'
+import { ATTACH_FILE_LABEL_RE } from './rewindFiles'
 
 // Files put up from a composer: a label in the draft (sent as the path),
 // and over the box a chip each — its picture small, its name, its whole
@@ -31,7 +32,7 @@ export function labelName(name: string): string {
 // (11-13: a file's label is its number alone, its name on its card — "[文件 4]"; one of
 // before, with its name, still known in a draft kept since. A picture's, "[图片 3]", as
 // the pasted picture's was: words typed so are no file lost.)
-export const ATTACH_LABEL = /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+(?:-[0-9a-z]+)?\]/g
+export const ATTACH_LABEL = ATTACH_FILE_LABEL_RE
 
 
 // (A picture pasted is named "image.png" by the browser, every one alike:

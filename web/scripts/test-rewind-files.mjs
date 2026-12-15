@@ -267,11 +267,20 @@ assert.equal(mergeResendDraft('[文件 1-abc] 看文件 ', '[文件 1-abc] 看�
 assert.equal(mergeResendDraft('备注\n[文件 1-abc] 看文件', '[文件 1-abc] 看文件'), '备注\n[文件 1-abc] 看文件')
 assert.equal(mergeResendDraft('apple', 'a'), 'apple\na')
 assert.equal(mergeResendDraft('other draft', '[文件 1-abc] 看文件'), 'other draft\n[文件 1-abc] 看文件')
-// Round 3 item 9: preserve leading indentation (do not silently drop indented code).
+// Round 3 item 9 + Round 4 item 5: preserve leading indentation, strip trailing blank lines,
+// and deduplicate ALL generated zh-CN / en attachment labels ([图片 1-xxx], [Picture 1-xxx], [文件 …], [File …]).
 assert.equal(mergeResendDraft('return value', '    return value'), 'return value\n    return value')
 assert.equal(mergeResendDraft('    return value', 'return value'), '    return value\nreturn value')
 assert.equal(mergeResendDraft('    return value', '    return value'), '    return value')
 assert.equal(mergeResendDraft('fn()\n    return value\nend', '    return value'), 'fn()\n    return value\nend')
+// Trailing newline on raw message must not cause duplicate append when user adds another line.
+assert.equal(mergeResendDraft('[图片 1-abc123] 说明\n补充', '[图片 1-abc123] 说明\n'), '[图片 1-abc123] 说明\n补充')
+assert.equal(mergeResendDraft('说明\n补充', '说明\n'), '说明\n补充')
+assert.equal(mergeResendDraft('return value', '    return value\n'), 'return value\n    return value\n')
+// Generated [图片 1-xxx] and [Picture 1-xxx] labels must not be duplicated.
+assert.equal(mergeResendDraft('[图片 1-abc123] 已有草稿', '[图片 1-abc123] 新内容'), '[图片 1-abc123] 已有草稿\n新内容')
+assert.equal(mergeResendDraft('[Picture 1-abc123] existing', '[Picture 1-abc123] extra'), '[Picture 1-abc123] existing\nextra')
+assert.equal(mergeResendDraft('[Picture 1-abc123] existing', '[Picture 1-abc123] '), '[Picture 1-abc123] existing')
 // Trailing space on uploaded attachment label must not break matching or duplicate the attachment.
 assert.equal(mergeResendDraft('[文件 1-abc] \n补充说明', '[文件 1-abc] '), '[文件 1-abc] \n补充说明')
 assert.equal(mergeResendDraft('[文件 1-abc] \n补充说明', '[文件 1-abc]'), '[文件 1-abc] \n补充说明')
@@ -280,6 +289,11 @@ assert.equal(mergeResendDraft('[图片 #1-abc: a.png] 补充说明', '[图片 #1
 assert.equal(mergeResendDraft('[图片 #1-abc: a.png] 已有草稿', '[图片 #1-abc: a.png] 新内容'), '[图片 #1-abc: a.png] 已有草稿\n新内容')
 // Uncertain substring match must append rather than silently drop.
 assert.equal(mergeResendDraft('hello world', 'hello'), 'hello world\nhello')
+// Single source of truth: attach.tsx must reuse the label pattern from rewindFiles.ts (no duplicate regex).
+{
+  const attachSrc = readFileSync(fileURLToPath(new URL('../src/terminal/attach.tsx', import.meta.url)), 'utf8')
+  assert.match(attachSrc, /from '\.\/rewindFiles'/, 'attach.tsx must reuse attachment label pattern from rewindFiles.ts')
+}
 
 // Both target_mismatch and confirm_mismatch explain manual terminal fallback (Esc twice),
 // and missingImages copy mentions host removal or replacement.

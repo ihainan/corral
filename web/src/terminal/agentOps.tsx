@@ -55,7 +55,7 @@ export function ForkDialog({
   dir: string
   name: string
   check?: () => string // (asked again as it is sent: why not now, or '')
-  onDone: (pane: string, first: string, opened?: SessionInfo, rewound?: boolean, named?: boolean, rw?: CodexRewind) => void // (rw: as counted when sent) // (opened: from a tmux session, the terminal opened on the copy's own; rewound: false where a Codex's rewind was not seen to end there)
+  onDone: (pane: string, first: string, opened?: SessionInfo, rewound?: boolean, named?: boolean, rw?: CodexRewind, rewoundCleared?: boolean) => void // (rw: as counted when sent) // (opened: from a tmux session, the terminal opened on the copy's own; rewound: false where a Codex's rewind was not seen to end there)
   onViewList?: () => void
   onClose: () => void
 }) {
@@ -97,13 +97,14 @@ export function ForkDialog({
     else setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
   }
   const finishFork = async (
-    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean },
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; rewound_cleared?: boolean; named?: boolean },
     rw?: CodexRewind,
     opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
   ) => {
     setUncertainRec(null)
     setDupConfirmRec(null)
-    const said = opts?.fromDupCheck ? '' : first.trim()
+    const leftInTerm = !!rw && r.rewound_cleared === false
+    const said = opts?.fromDupCheck || leftInTerm ? '' : first.trim()
     if (r.tmux) {
       // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)
       let opened: SessionInfo
@@ -120,10 +121,10 @@ export function ForkDialog({
         setCheckingUncertain(false)
         return
       }
-      onDone('', said, opened, r.rewound, r.named, rw)
+      onDone('', said, opened, r.rewound, r.named, rw, r.rewound_cleared)
       return
     }
-    onDone(r.pane ?? '', said, undefined, r.rewound, r.named, rw)
+    onDone(r.pane ?? '', said, undefined, r.rewound, r.named, rw, r.rewound_cleared)
   }
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
     if (busy || !rec.key) return
@@ -209,7 +210,7 @@ export function ForkDialog({
     }
     const reqKey = keyOf(JSON.stringify(body))
     try {
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; rewound_cleared?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       await finishFork(r, rw)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'recent_uncertain') {

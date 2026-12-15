@@ -129,6 +129,7 @@ type newAgentRun struct {
 	codexAfterState   int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
 	codexAfterCh      chan struct{} // closed when codexAfterState becomes 2
 	rewound           bool          // guarded by newAgents.mu once run.done closes
+	rewoundCleared    bool          // guarded by newAgents.mu once run.done closes
 	named             bool          // guarded by newAgents.mu once run.done closes
 }
 
@@ -639,8 +640,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			ok = ok && tmuxCopyCodex(ctx, &tp, how.resume)
 			s.codexForkAfter(ctx, out2, tp, ok, how, label, dir)
 			rwDone, _ := out2["rewound"].(bool)
+			clDone, _ := out2["rewound_cleared"].(bool)
 			nmDone, _ := out2["named"].(bool)
-			s.newAgents.setCodexAfterResult(run, rwDone, nmDone)
+			s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
@@ -846,8 +848,9 @@ startedOK:
 		hp, found := s.herdrRewindPaneOf(ctx, sess, socket, pane, how.resume)
 		s.codexForkAfter(ctx, out, hp, found, how, label, dir)
 		rwDone, _ := out["rewound"].(bool)
+		clDone, _ := out["rewound_cleared"].(bool)
 		nmDone, _ := out["named"].(bool)
-		s.newAgents.setCodexAfterResult(run, rwDone, nmDone)
+		s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 	}
 	if kind == "devin" && how.resume == "" && how.prompt != "" {
 		sent := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
@@ -1894,13 +1897,14 @@ func (a *newAgents) markDefiniteFail(r *newAgentRun) {
 	r.definiteFail = true
 }
 
-func (a *newAgents) setCodexAfterResult(r *newAgentRun, rewound, named bool) {
+func (a *newAgents) setCodexAfterResult(r *newAgentRun, rewound, cleared, named bool) {
 	if r == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r.rewound = rewound
+	r.rewoundCleared = cleared
 	r.named = named
 	r.codexAfterState = 2
 }

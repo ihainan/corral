@@ -809,7 +809,7 @@ func claudeRewindCheckImagesSh(paths []string) string {
 		b.WriteByte(' ')
 		b.WriteString(sshx.QuoteShell(p))
 	}
-	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then m=$(stat -L -c '%Y' \"$p\" 2>/dev/null || stat -L -f '%m' \"$p\" 2>/dev/null || true); case \"$m\" in ''|*[!0-9]*) printf '0\\n' ;; *) printf '1 %s\\n' \"$m\" ;; esac; else printf '0\\n'; fi; done\n")
+	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then mt=$(stat -L -c '%Y' \"$p\" 2>/dev/null || stat -L -f '%m' \"$p\" 2>/dev/null || true); if [ -L \"$p\" ]; then ml=$(stat -c '%Y' \"$p\" 2>/dev/null || stat -f '%m' \"$p\" 2>/dev/null || true); else ml=$mt; fi; case \"$mt:$ml\" in ''|*:|:*|*[!0-9:]*) printf '0\\n' ;; *) printf '1 %s %s\\n' \"$mt\" \"$ml\" ;; esac; else printf '0\\n'; fi; done\n")
 	return b.String()
 }
 
@@ -825,14 +825,18 @@ func parseRewindCheckImagesOut(out []byte, paths []string, msgTime time.Time) []
 	var existing []string
 	for i, line := range lines {
 		fields := strings.Fields(line)
-		if len(fields) != 2 || fields[0] != "1" {
+		if (len(fields) != 2 && len(fields) != 3) || fields[0] != "1" {
 			continue
 		}
-		sec, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil || sec <= 0 {
-			continue
+		ok := true
+		for _, raw := range fields[1:] {
+			sec, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || sec <= 0 || time.Unix(sec, 0).UTC().After(cutoff) {
+				ok = false
+				break
+			}
 		}
-		if time.Unix(sec, 0).UTC().After(cutoff) {
+		if !ok {
 			continue
 		}
 		existing = append(existing, paths[i])

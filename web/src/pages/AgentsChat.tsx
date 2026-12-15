@@ -8128,7 +8128,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         dir={forking.dir}
         name={forking.name}
         check={forking.at ? undefined : stillAtRest(forking.key)}
-        onDone={(pane, first, opened, rewound, named, rw) => {
+        onDone={(pane, first, opened, rewound, named, rw, rewoundCleared) => {
           const f = forking
           setForking(null)
           onStarted(opened ?? f.s, pane, first, undefined, {
@@ -8145,6 +8145,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             rewindAlike: sent?.alike,
             rewindClear: sent?.clear,
             rewound,
+            rewoundCleared,
             named,
           })) {
             toast(t(notice.key), notice.error)

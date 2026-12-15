@@ -103,6 +103,9 @@ assert.equal(shouldPreserveNewAgentKey({ code: 'bad_folder' }), false, 'bad_fold
 
   const t6 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: false, rewindClear: true, rewound: true, named: true })
   assert.deepEqual(t6, [], 'confirmed clean rewind shows no warning toast')
+
+  const t7 = resolveCodexForkToasts({ kind: 'codex', rewindRequested: true, rewindAlike: false, rewindClear: true, rewound: true, rewoundCleared: false, named: true })
+  assert.deepEqual(t7, [{ key: 'fork.leftInTerminal', error: false }], 'rewound=true with rewoundCleared=false must show leftInTerminal even when clear was requested')
 }
 
 // 2. Reconciliation: slow response (in_progress -> found) jumps straight to new pane

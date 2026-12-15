@@ -398,24 +398,25 @@ func TestClaudeRewindRound3AwkNumericStringComparisons(t *testing.T) {
 func TestCodexRewindRound3BlankLineContentNotFooter(t *testing.T) {
 	// 1) Pure-text target "继续", no footer, user appended blank line + [Image #1].
 	scrWithImg := "› 继续\n\n  [Image #1]\n"
-	if codexInputHolds(scrWithImg, []rune(squeeze("继续")), 0) {
-		t.Fatalf("codexInputHolds FALSELY ignored blank-line [Image #1] as footer")
+	if codexInputExactForClear(scrWithImg, "继续", 0, true, "") {
+		t.Fatalf("codexInputExactForClear FALSELY ignored blank-line [Image #1] as footer")
 	}
 	// 2) Pure-text target "继续", no footer, user appended blank line + extra text.
 	scrWithExtra := "› 继续\n\n  新增段落\n"
-	if codexInputHolds(scrWithExtra, []rune(squeeze("继续")), 0) {
-		t.Fatalf("codexInputHolds FALSELY ignored blank-line extra text as footer")
+	if codexInputExactForClear(scrWithExtra, "继续", 0, true, "") {
+		t.Fatalf("codexInputExactForClear FALSELY ignored blank-line extra text as footer")
 	}
 	// 3) Pure-text target "继续", no footer, user appended blank line + duplicate text.
 	scrWithDup := "› 继续\n\n  继续\n"
-	if codexInputHolds(scrWithDup, []rune(squeeze("继续")), 0) {
-		t.Fatalf("codexInputHolds FALSELY ignored blank-line repeated text as footer")
+	if codexInputExactForClear(scrWithDup, "继续", 0, true, "") {
+		t.Fatalf("codexInputExactForClear FALSELY ignored blank-line repeated text as footer")
 	}
 	// 3b) Genuine multi-paragraph target without footer MUST still succeed!
-	if !codexInputHoldsWithStatus("› 第一段\n\n  第二段\n", "第一段\n\n第二段", []rune(squeeze("第一段")), 0, "") {
-		t.Fatalf("codexInputHoldsWithStatus rejected genuine multi-paragraph target without footer")
+	if !codexInputExactForClear("› 第一段\n\n  第二段\n", "第一段\n\n第二段", 0, true, "") {
+		t.Fatalf("codexInputExactForClear rejected genuine multi-paragraph target without footer")
 	}
-	// 4) Full codexRewind flow: must NEVER send Ctrl+C when blank-line [Image #1] appears.
+	// 4) Full codexRewind flow: must NEVER send Ctrl+C when blank-line [Image #1] appears
+	//    (rewind itself landed -> rewound=true, cleared=false).
 	fp := &fakeCodexRewindPane{
 		screens: []string{
 			"› Ask Codex to do anything\n\n  ? for shortcuts\n",
@@ -426,8 +427,8 @@ func TestCodexRewindRound3BlankLineContentNotFooter(t *testing.T) {
 	}
 	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if codexRewind(rctx, fp, 1, "继续", 0, true, true) {
-		t.Fatalf("codexRewind FALSELY succeeded and cleared input when blank-line [Image #1] was present")
+	if rewound, cleared := codexRewind(rctx, fp, 1, "继续", 0, true, true); !rewound || cleared {
+		t.Fatalf("codexRewind got rewound=%v cleared=%v, want true,false when blank-line [Image #1] was present", rewound, cleared)
 	}
 	for _, k := range fp.sentKeys {
 		if k == "ctrl+c" {
@@ -616,8 +617,7 @@ func TestClaudeRewindRound3SymlinkImageMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Case 2: Symlink mtime is NEW (newTime), while target file is UNCHANGED (oldTime).
-	// Must be ACCEPTED!
+	// Case 2: Both symlink mtime and target file mtime are OLD (<= msgTime) -> ACCEPTED.
 	targetStable := filepath.Join(dir, "stable.png")
 	if err := os.WriteFile(targetStable, []byte("orig-png"), 0o600); err != nil {
 		t.Fatal(err)
@@ -629,7 +629,7 @@ func TestClaudeRewindRound3SymlinkImageMtime(t *testing.T) {
 	if err := os.Symlink(targetStable, linkStable); err != nil {
 		t.Fatal(err)
 	}
-	_ = exec.Command("touch", "-h", "-d", "@"+fmt.Sprint(newTime.Unix()), linkStable).Run()
+	_ = exec.Command("touch", "-h", "-d", "@"+fmt.Sprint(oldTime.Unix()), linkStable).Run()
 
 	paths := []string{linkReplaced, linkStable}
 	out, err := exec.Command(shPath, "-c", claudeRewindCheckImagesSh(paths)).CombinedOutput()
@@ -641,17 +641,12 @@ func TestClaudeRewindRound3SymlinkImageMtime(t *testing.T) {
 		t.Fatalf("parseRewindCheckImagesOut = %q, want [%q] (out=%q)", got, linkStable, string(out))
 	}
 
-	// Case 3: Verify BSD fallback uses `stat -L -f '%m'`.
+	// Case 3: Verify BSD fallback uses `stat -L -f '%m'` (target) and `stat -f '%m'` (link).
 	fakeBin := t.TempDir()
 	fakeStat := filepath.Join(fakeBin, "stat")
 	bsdScript := "#!/bin/sh\n" +
-		"saw_L=0; saw_f=0\n" +
-		"for a in \"$@\"; do\n" +
-		"  [ \"$a\" = \"-L\" ] && saw_L=1\n" +
-		"  [ \"$a\" = \"-c\" ] && exit 1\n" +
-		"  [ \"$a\" = \"-f\" ] && saw_f=1\n" +
-		"done\n" +
-		"if [ \"$saw_L\" = 1 ] && [ \"$saw_f\" = 1 ]; then printf '%s\\n' '" + fmt.Sprint(oldTime.Unix()) + "'; exit 0; fi\n" +
+		"if [ \"$1\" = '-L' ] && [ \"$2\" = '-f' ] && [ \"$3\" = '%m' ]; then printf '%s\\n' '" + fmt.Sprint(oldTime.Unix()) + "'; exit 0; fi\n" +
+		"if [ \"$1\" = '-f' ] && [ \"$2\" = '%m' ]; then printf '%s\\n' '" + fmt.Sprint(oldTime.Unix()) + "'; exit 0; fi\n" +
 		"exit 1\n"
 	if err := os.WriteFile(fakeStat, []byte(bsdScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -676,16 +671,16 @@ func TestClaudeRewindRound3SymlinkImageMtime(t *testing.T) {
 //     returning true with the message left in the terminal input box.
 func TestCodexRewindRound3OmittedAtImagesAndLiteralToken(t *testing.T) {
 	// 1) Pure text containing literal "[Image #1]" MUST succeed.
-	if !codexInputHolds("› 请保留 [Image #1] 原文\n\n  ? for shortcuts\n", []rune(squeeze("请保留 [Image #1] 原文")), 0) {
+	if !codexInputExactForClear("› 请保留 [Image #1] 原文\n\n  ? for shortcuts\n", "请保留 [Image #1] 原文", 0, true, "") {
 		t.Fatalf("pure-text message with literal [Image #1] was rejected")
 	}
 	// Extra image token beyond literal count MUST still be rejected.
-	if codexInputHolds("› 请保留 [Image #1] 原文 [Image #2]\n\n  ? for shortcuts\n", []rune(squeeze("请保留 [Image #1] 原文")), 0) {
+	if codexInputExactForClear("› 请保留 [Image #1] 原文 [Image #2]\n\n  ? for shortcuts\n", "请保留 [Image #1] 原文", 0, true, "") {
 		t.Fatalf("extra [Image #2] beyond literal [Image #1] was falsely accepted")
 	}
 
 	// 2) Omitted at_images (old frontend) on an image-bearing message:
-	// MUST return true (rewound=true) AND MUST NOT send ctrl+c even when clear=true!
+	// MUST return rewound=true, cleared=false AND MUST NOT send ctrl+c even when clear=true!
 	fp := &fakeCodexRewindPane{
 		screens: []string{
 			"› Ask Codex to do anything\n\n  ? for shortcuts\n",
@@ -694,8 +689,10 @@ func TestCodexRewindRound3OmittedAtImagesAndLiteralToken(t *testing.T) {
 			"› [Image #1] 两张图\n\n  ? for shortcuts\n",
 		},
 	}
-	if !codexRewind(context.Background(), fp, 1, "两张图", 0, false, true) {
-		t.Fatalf("old frontend omitting at_images falsely failed on image-bearing rewind")
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if rewound, cleared := codexRewind(rctx, fp, 1, "两张图", 0, false, true); !rewound || cleared {
+		t.Fatalf("old frontend omitting at_images: rewound=%v cleared=%v, want true,false", rewound, cleared)
 	}
 	for _, k := range fp.sentKeys {
 		if k == "ctrl+c" {
