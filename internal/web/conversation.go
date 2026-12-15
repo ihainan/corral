@@ -6690,6 +6690,29 @@ reply_check_digit() {
   esac
   rm -f "$lk"; lk=
 }
+# (Before the Ctrl+U that follows a Ctrl+E: the caret moved and no word changed.)
+reply_check_same() {
+  if [ "$mode" = tmux ]; then
+    tmux_cap
+  else
+    lk=$(mktemp) || exit 10
+    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2" "$lk"; lk2=; lk=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+  *)
+    d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+  esac
+}
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
@@ -6728,11 +6751,7 @@ if [ "$mode" = tmux ]; then
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
         if [ "$dv_moved" = 1 ]; then
-          case $gate:$k in
-          reply:*:C-u|reply:*:ctrl+u)
-            _cur_d=$(capture | steady | sha256)
-            [ "$_cur_d" = "${gate#reply:}" ] || exit 10 ;;
-          esac
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
         fi
         check_claude_inst
         check_tmux_pane || exit 22
@@ -6836,11 +6855,7 @@ else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
         if [ "$dv_moved" = 1 ]; then
-          case $gate:$k in
-          reply:*:C-u|reply:*:ctrl+u)
-            _cur_d=$(capture | steady | sha256)
-            [ "$_cur_d" = "${gate#reply:}" ] || exit 10 ;;
-          esac
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
         fi
         check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
