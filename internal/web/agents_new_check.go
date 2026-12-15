@@ -22,6 +22,9 @@ func herdrPaneMatchesKind(p herdr.Pane, kind string) bool {
 		return false
 	}
 	got := strings.ToLower(strings.TrimSpace(p.Agent))
+	if want == "terminal" {
+		return got == "" || got == "terminal"
+	}
 	return got == want
 }
 
@@ -182,13 +185,16 @@ func (s *Server) liveSnapshotForNewAgentCheck(ctx context.Context, sess *term.Se
 }
 
 // checkTmuxSessionLive verifies over SSH whether a previously created tmux
-// session still exists on the host. Returns "found", "gone", or "uncertain".
-func (s *Server) checkTmuxSessionLive(ctx context.Context, sess *term.Session, tmuxName, tmuxSID, tmuxSock string) string {
+// session (and, when paneID is non-empty for in_session launches, that exact
+// pane) still exists on the host. Returns "found", "gone", or "uncertain".
+func (s *Server) checkTmuxSessionLive(ctx context.Context, sess *term.Session, tmuxName, tmuxSID, tmuxSock, paneID string) string {
 	if sess == nil || sess.Client() == nil {
 		return "uncertain"
 	}
 	var cmd string
 	switch {
+	case paneID != "" && tmuxPaneLiveIDRE.MatchString(paneID):
+		cmd = tmuxResolvePaneInSessionCommandWithSocket(paneID, tmuxSID, tmuxName, tmuxSock)
 	case tmuxSID != "" && tmuxSessionIDRE.MatchString(tmuxSID):
 		cmd = tmuxResolveSessionByIDCommandWithSocket(tmuxSID, tmuxSock)
 	case tmuxName != "" && validTmuxSessionName(tmuxName):
@@ -255,12 +261,19 @@ func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Sess
 		tmuxName, _ := out["tmux"].(string)
 		tmuxSID, _ := out["tmux_session_id"].(string)
 		tmuxSock, _ := out["tmux_socket"].(string)
-		switch s.checkTmuxSessionLive(ctx, sess, tmuxName, tmuxSID, tmuxSock) {
+		paneID, _ := out["pane"].(string)
+		if paneID == "" {
+			paneID = run.pane
+		}
+		switch s.checkTmuxSessionLive(ctx, sess, tmuxName, tmuxSID, tmuxSock, paneID) {
 		case "gone":
 			s.newAgents.clearUncertainForRun(who, run)
 			res := map[string]any{"tmux": tmuxName}
 			if tmuxSID != "" {
 				res["tmux_session_id"] = tmuxSID
+			}
+			if paneID != "" {
+				res["pane"] = paneID
 			}
 			return "gone", res
 		case "found":

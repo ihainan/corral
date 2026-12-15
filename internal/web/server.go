@@ -158,6 +158,7 @@ type Server struct {
 	subscriptionRefreshFn    func(ctx context.Context, ownerID int64, provider, accountKey string) (quotaInfo, string, error) // test hook; nil uses real SSH refresh
 	turns                    turnIndexes                                                                                      // the person's turns in those logs, for the page's panel of them (convo_turns.go)
 	newAgents                newAgents                                                                                        // agents being started from the conversation page
+	agentLaunchMeta          agentLaunchMetaCache                                                                             // short-lived inferred models & preflight cache per (owner, host, session, dir)
 	exitedAgents             exitedAgentManager                                                                               // bounded, persisted exited-agent records keyed by instance ID
 	claudeLists              sessionLists                                                                                     // Claude Code's sessions of a folder, as last listed
 	histLocks                histLocks                                                                                        // one reading of a session's input history at a time
@@ -324,6 +325,7 @@ func New(d Deps) *Server {
 		s.onSessionEndedForCorrald(sess)
 		s.codexPerms.forgetSession(s, sess.ID)
 		s.newAgents.forgetSession(sess.ID)
+		s.agentLaunchMeta.invalidateSession(sess.ID)
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
@@ -533,6 +535,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
+	s.handle("POST /api/sessions/{id}/agents/preflight", SignedIn, s.apiPreflightNewAgent)
+	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)
 	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)
 	s.handle("GET /api/sessions/{id}/claude-sessions", SignedIn, s.apiClaudeSessions)

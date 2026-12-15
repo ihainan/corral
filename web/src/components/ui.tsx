@@ -143,17 +143,22 @@ export function useLayer() {
 // pinFocus: optional selector for a single control that Tab/Shift+Tab must
 // keep focus pinned to (e.g. command palette's combobox, where list items are
 // navigated with Arrow keys instead of Tab).
+// initialFocus: optional selector for the control to focus on open WITHOUT
+// pinning Tab/Shift+Tab (so keyboard users can still Tab to footer actions).
 export function useFocusTrap<T extends HTMLElement>(
   onClose: () => void,
   pinFocus?: string,
   returnFocus?: () => HTMLElement | null,
   fallbackFocus?: () => HTMLElement | null,
+  initialFocus?: string,
 ) {
   const ref = useRef<T>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
   const pinRef = useRef(pinFocus)
   pinRef.current = pinFocus
+  const initialRef = useRef(initialFocus)
+  initialRef.current = initialFocus
   const returnFocusRef = useRef(returnFocus)
   returnFocusRef.current = returnFocus
   const fallbackFocusRef = useRef(fallbackFocus)
@@ -183,6 +188,7 @@ export function useFocusTrap<T extends HTMLElement>(
     const allFocusables = focusables()
     const first =
       (pinRef.current ? root?.querySelector<HTMLElement>(pinRef.current) : null) ??
+      (initialRef.current ? root?.querySelector<HTMLElement>(initialRef.current) : null) ??
       (skipInputs ? null : root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`)) ??
       allFocusables.find((el) => el.getAttribute('aria-current') === 'page' && eligibleFocus(el)) ??
       allFocusables.find(eligibleFocus)
@@ -268,7 +274,7 @@ function useModalBackdrop() {
   }, [])
 }
 
-export function Dialog(props: { title: string; onClose: () => void; onGuardedClose?: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; returnFocus?: () => HTMLElement | null; fallbackFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+export function Dialog(props: { title: string; onClose: () => void; onGuardedClose?: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; initialFocus?: string; returnFocus?: () => HTMLElement | null; fallbackFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
   const dismiss = () => {
     if (props.busy) return
     if (props.guard) {
@@ -277,7 +283,7 @@ export function Dialog(props: { title: string; onClose: () => void; onGuardedClo
     }
     props.onClose()
   }
-  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus, props.returnFocus, props.fallbackFocus)
+  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus, props.returnFocus, props.fallbackFocus, props.initialFocus)
   const backDown = useRef(false)
   useModalBackdrop()
   useSheetDrag(ref, props.sheet !== false && !props.busy && (!props.guard || !!props.onGuardedClose), dismiss, !!props.guard)

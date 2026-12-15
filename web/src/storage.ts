@@ -23,6 +23,8 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.tabsKept2',
   'corral.tabOrder2',
   'corral.newAgentDirs',
+  'corral.newAgentDirsByHost',
+  'corral.quickNewTargets.v1',
   'corral.newAgentLastSession',
   'corral.newAgentKindByHost',
   'corral.composerDrafts',
