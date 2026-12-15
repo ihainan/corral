@@ -11,6 +11,7 @@ import {
   isSolidRuleLine,
   isStatusFooterLine,
   isUnindentedSolidPureRule,
+  matchWrappedAskKeyHint,
 } from './screenDecor'
 
 // The menu an agent asks with, as its screen shows it.
@@ -34,6 +35,8 @@ const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|quit|exit|dismiss|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
 const choiceHeadNum = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
+const choiceHeadBase = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s(?:\[[ ✔✓xX]\]\s)?/
+const choiceHeadNumBase = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s/
 const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
@@ -83,11 +86,13 @@ function goesOn(lines: string[], i: number, beside = false, codex = false): bool
     if (head && menuLine.test(lines[j])) {
       const h = head[0].length
       const hNum = choiceHeadNum.exec(lines[j])?.[0].length ?? h
-      if (!head[0].includes('❯') && !head[0].includes('›') && !scrolledRowRe.test(lines[j]) && lead(lines[j]) >= l && hNum > l) {
+      const hBase = choiceHeadBase.exec(lines[j])?.[0].length ?? h
+      const hNumBase = choiceHeadNumBase.exec(lines[j])?.[0].length ?? hNum
+      if (!head[0].includes('❯') && !head[0].includes('›') && !scrolledRowRe.test(lines[j]) && lead(lines[j]) >= l && hNumBase > l) {
         continue
       }
-      if (codex) return l >= hNum
-      return beside ? l >= hNum - 1 && l <= h : l === h || l === hNum
+      if (codex) return l >= hNumBase
+      return beside ? l >= hNumBase - 1 && l <= h : l === h || l === hNum || l === hBase || l === hNumBase
     }
     if (!moreLine.test(lines[j])) return false
   }
@@ -635,6 +640,27 @@ function isAskTabBoundaryAt(lines: string[], idx: number): boolean {
   return false
 }
 
+function isHintPartCandidate(l: string): boolean {
+  const t = l.trim()
+  if (!t || l.includes('❯') || menuLine.test(l) || submitRowRe.test(l) || chatRowRe.test(l)) return false
+  if (isRuleLine(l) || isBoxLine(l) || isScrollHint(l) || isStatusFooterLine(l) || isPreviewCutLine(l)) return false
+  return true
+}
+
+function joinWrappedAskHintEnd(lines: string[], end: number): { start: number; text: string } | null {
+  if (end < 0 || end >= lines.length || !isHintPartCandidate(lines[end])) return null
+  let lo = end
+  const minLo = Math.max(0, end - 5)
+  while (lo > minLo && isHintPartCandidate(lines[lo - 1])) lo--
+  for (let s = lo; s <= end; s++) {
+    const parts: string[] = []
+    for (let i = s; i <= end; i++) parts.push(lines[i].trim())
+    const matched = matchWrappedAskKeyHint(parts)
+    if (matched) return { start: s, text: matched }
+  }
+  return null
+}
+
 function hasCueInTail(lines: string[], start: number, end: number, re: RegExp): boolean {
   for (let i = start; i < end; i++) {
     if (re.test(lines[i])) return true
@@ -649,6 +675,32 @@ function hasCueInTail(lines: string[], start: number, end: number, re: RegExp): 
       const cur = lines[i].trim()
       if (prev && cur && re.test(`${prev} ${cur}`)) return true
     }
+    const wrapped = joinWrappedAskHintEnd(lines, i)
+    if (wrapped && wrapped.start >= start && re.test(wrapped.text)) return true
+  }
+  return false
+}
+
+const narrowConfirmCueRe = /\benter\s+to\s+confirm\b/i
+const checkboxChoiceLineRe = /^[\s│|]*(?:[❯›])?\s*[1-9][.)]\s+\[[ ✔✓xX]\]\s+\S/
+
+// Narrow (<80 col) Claude Code 2.1.347 omits "↑/↓ to navigate" from multi-select
+// footers ("enter to confirm · esc to cancel"). Only treat that footer as an
+// AskUserQuestion cue when real Ask structure exists directly above it so
+// permission, trust, plan, and /model menus are never misclassified.
+function hasNarrowAskConfirmCue(lines: string[], end: number): boolean {
+  const cueStart = Math.max(0, end - 12)
+  if (!hasCueInTail(lines, cueStart, end, narrowConfirmCueRe)) return false
+  const lim = Math.max(0, end - 40)
+  let hasSubmit = false
+  let checkboxOpts = 0
+  for (let i = end - 1; i >= lim; i--) {
+    const l = lines[i]
+    if (/^(?:●|⏺|•|■|⎿)\s/.test(l)) break
+    if (isSingleLineAskTabBar(l) || wrappedAskTabEndFrom(lines, i, end) >= 0) return true
+    if (submitRowRe.test(l)) hasSubmit = true
+    if (checkboxChoiceLineRe.test(l)) checkboxOpts++
+    if (hasSubmit && checkboxOpts >= 2) return true
   }
   return false
 }
@@ -667,13 +719,35 @@ export function footerSupportsDigitKeys(footer: string): boolean {
   return /\b(?:1-[2-9]\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:press\s+)?(?:number|digit)s?\s+(?:to\s+)?(?:select|choose|pick|confirm))\b/i.test(f)
 }
 
+const vimEditHintRe = /ctrl\+g\s+to\s+edit\s+in\s+Vim/i
+
+function hasAskTabAboveMenu(lines: string[], top: number): boolean {
+  if (top <= 0) return false
+  const lim = Math.max(0, top - 24)
+  for (let i = top - 1; i >= lim; i--) {
+    const l = lines[i]
+    if (/^(?:●|⏺|•|■|⎿|❯|›)\s/.test(l) || isRuleLine(l) || isBoxLine(l)) break
+    if (isSingleLineAskTabBar(l) || wrappedAskTabEndFrom(lines, i, top) >= 0) return true
+  }
+  return false
+}
+
 // The menu at the end of the screen's lines, read as a question of Claude
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string, codexScrollBelow = false): { out: Choice[]; top: number; asks: boolean; scrolled: boolean } {
-  if (!codex && hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, describes)) {
+  if (
+    !codex &&
+    (hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, describes) || hasNarrowAskConfirmCue(lines, lines.length))
+  ) {
     const q = readMenu(lines, true, false, false, rawFooter, false)
-    if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next')) return { ...q, asks: true }
+    if (
+      q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next') ||
+      (q.out.length >= 2 &&
+        (hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, vimEditHintRe) || hasAskTabAboveMenu(lines, q.top)))
+    ) {
+      return { ...q, asks: true }
+    }
   }
   const m = readMenu(lines, false, codex, wideLabel, rawFooter, codexScrollBelow)
   if (m.out.length || codex) return { ...m, asks: false }
@@ -735,7 +809,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let hasAskFooter = beside
   if (!codex && !hasAskFooter) {
     const cueStart = Math.max(0, end - 12)
-    if (hasCueInTail(lines, cueStart, end, askFooterCueRe)) {
+    if (hasCueInTail(lines, cueStart, end, askFooterCueRe) || hasNarrowAskConfirmCue(lines, end)) {
       hasAskFooter = true
     } else {
       for (let i = cueStart; i < end; i++) {
@@ -806,6 +880,15 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         footerLimit++
         continue
       }
+      const wrappedAskHint = joinWrappedAskHintEnd(lines, end - 1)
+      if (wrappedAskHint && wrappedAskHint.start < end - 1) {
+        const span = end - wrappedAskHint.start
+        end = wrappedAskHint.start
+        totalSkipped += span
+        footerLimit++
+        hasFooterCue = true
+        continue
+      }
       if (
         end >= 2 &&
         !l.includes('❯') &&
@@ -815,60 +898,34 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       ) {
         const a = lines[end - 2].trim()
         const b = l.trim()
-        if (
-          a &&
-          b &&
-          !isAskKeyHintLine(a) &&
-          !isCompleteFooter(a) &&
-          (isAskKeyHintLine(`${a} ${b}`) || isAskKeyHintLine(`${a}${b}`) || isCompleteFooter(`${a} ${b}`))
-        ) {
+        if (a && b && !isAskKeyHintLine(a) && !isCompleteFooter(a) && isCompleteFooter(`${a} ${b}`)) {
           end -= 2
           totalSkipped += 2
           footerLimit++
           continue
         }
       }
+    }
+    if (!hasAskFooter) {
+      const wrappedHint = joinWrappedAskHintEnd(lines, end - 1)
+      if (wrappedHint && wrappedHint.start < end - 1) {
+        const span = end - wrappedHint.start
+        end = wrappedHint.start
+        totalSkipped += span
+        footerLimit++
+        hasFooterCue = true
+        continue
+      }
       if (
-        end >= 3 &&
+        end >= 2 &&
         !l.includes('❯') &&
         !menuLine.test(l) &&
         !lines[end - 2].includes('❯') &&
-        !menuLine.test(lines[end - 2]) &&
-        !lines[end - 3].includes('❯') &&
-        !menuLine.test(lines[end - 3])
+        !menuLine.test(lines[end - 2])
       ) {
-        const a = lines[end - 3].trim()
-        const b = lines[end - 2].trim()
-        const c = l.trim()
-        if (
-          a &&
-          b &&
-          c &&
-          (isAskKeyHintLine(`${a} ${b} ${c}`) ||
-            isAskKeyHintLine(`${a}${b}${c}`) ||
-            isAskKeyHintLine(`${a} ${b}${c}`) ||
-            isAskKeyHintLine(`${a}${b} ${c}`))
-        ) {
-          end -= 3
-          totalSkipped += 3
-          footerLimit++
-          continue
-        }
-      }
-    }
-    if (
-      !hasAskFooter &&
-      end >= 2 &&
-      !l.includes('❯') &&
-      !menuLine.test(l) &&
-      !lines[end - 2].includes('❯') &&
-      !menuLine.test(lines[end - 2])
-    ) {
-      const prev = lines[end - 2].trim()
-      const cur = l.trim()
-      if (prev && cur) {
-        const joined = `${prev} ${cur}`
-        if (isAskKeyHintLine(joined) || isAskKeyHintLine(`${prev}${cur}`) || (!isAskKeyHintLine(prev) && isCompleteFooter(joined))) {
+        const prev = lines[end - 2].trim()
+        const cur = l.trim()
+        if (prev && cur && !isAskKeyHintLine(prev) && isCompleteFooter(`${prev} ${cur}`)) {
           end -= 2
           totalSkipped += 2
           footerLimit++
@@ -3001,17 +3058,14 @@ function lastFooter(lines: string[]): { end: number } | -1 {
     if (!t) continue
     if (isCompleteFooter(t)) return { end: i + 1 }
     if (lines[i].includes('❯') || menuLine.test(lines[i])) continue
-    // "Enter to select · ↑/↓ to navigate · Esc to" / "cancel", "Enter to select · Tab/Arrow keys to" /
-    // "navigate · Esc to cancel", or "Esc to cancel · ctrl+x r to report" / "unwanted prompt":
+    const wrappedAsk = joinWrappedAskHintEnd(lines, i)
+    if (wrappedAsk && wrappedAsk.start < i) return { end: i + 1 }
+    // "Esc to cancel · ctrl+x r to report" / "unwanted prompt":
     // a footer wrapped onto a second line on a narrow screen.
     if (i > 0 && !lines[i - 1].includes('❯') && !menuLine.test(lines[i - 1])) {
       const prev = lines[i - 1].trim()
       if (prev) {
         const joined = `${prev} ${t}`
-        const joinedTight = `${prev}${t}`
-        if (isAskKeyHintLine(joined) || isAskKeyHintLine(joinedTight)) {
-          if (!isAskKeyHintLine(prev) || /^[·•]/.test(t) || /[·•]$/.test(prev)) return { end: i + 1 }
-        }
         if (
           !isAskKeyHintLine(prev) &&
           isCompleteFooter(joined) &&
@@ -3020,29 +3074,6 @@ function lastFooter(lines: string[]): { end: number } | -1 {
         ) {
           return { end: i + 1 }
         }
-      }
-    }
-    // A 3-line wrapped Claude Code key-hint footer (e.g. "Enter to select · Tab/Arrow keys to" /
-    // "navigate · Tab to switch" / "questions · Esc to cancel").
-    if (
-      i > 1 &&
-      !lines[i - 1].includes('❯') &&
-      !menuLine.test(lines[i - 1]) &&
-      !lines[i - 2].includes('❯') &&
-      !menuLine.test(lines[i - 2])
-    ) {
-      const a = lines[i - 2].trim()
-      const b = lines[i - 1].trim()
-      if (
-        a &&
-        b &&
-        !isAskKeyHintLine(a) &&
-        (isAskKeyHintLine(`${a} ${b} ${t}`) ||
-          isAskKeyHintLine(`${a}${b}${t}`) ||
-          isAskKeyHintLine(`${a} ${b}${t}`) ||
-          isAskKeyHintLine(`${a}${b} ${t}`))
-      ) {
-        return { end: i + 1 }
       }
     }
   }

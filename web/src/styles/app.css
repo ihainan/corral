@@ -1145,6 +1145,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   padding: 16px 12px; text-align: center;
   color: var(--fg-3); font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
+/* (The row it is on is shown by its own ground; a ring round the whole list said nothing more.) */
+.listbox-select-list.is-sheet:focus, .listbox-select-list.is-sheet:focus-visible { outline: none; box-shadow: none; }
 .listbox-select-list.is-sheet {
   display: flex; flex-direction: column; gap: 2px;
   margin: -4px -8px 0; max-height: min(56vh, 420px);

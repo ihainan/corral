@@ -1,0 +1,45 @@
+
+           Claude Code v2.1.335
+ ▐▛███▛█   Opus 5.5
+▝▜██████▀  API Usage Billing
+ ▝▝   ▝▝   ~/project
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────
+←  ☐ Features  ✔ Submit  →
+
+Which features should be on at
+launch?
+
+  1. [ ] Search
+         Full-text search
+  2. [ ] Export
+         CSV export
+❯ 3. [ ] Type something
+     Submit
+────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate ·
+ctrl+g to edit in Vim · Esc to
+cancel

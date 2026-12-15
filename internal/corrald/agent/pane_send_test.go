@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1908,4 +1909,743 @@ func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
 	if resCombo.Exit != 21 || len(typedCombo) != 0 {
 		t.Fatalf("legacy digit combo = (exit=%d, typed=%v), want (21, [])", resCombo.Exit, typedCombo)
 	}
+}
+
+func TestPaneSenderSlashPaletteWait(t *testing.T) {
+	const sid = "11111111-2222-4333-8444-555555555509"
+	rule := strings.Repeat("─", 60)
+	idleSuggestionScreen := "● Previous reply\n\n" + rule + "\n❯ Try \"explain this codebase\"\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	paletteScreen := "  /compact   Compact conversation\n  /clear     Clear conversation\n"
+	mainPastedScreen := "● Previous reply\n\n" + rule + "\n❯ /compact\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainHintScreen := "● Previous reply\n\n" + rule + "\n❯ /compact [instructions]\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainAngleHintScreen := "● Previous reply\n\n" + rule + "\n❯ /model <name>\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainAppendedScreen := "● Previous reply\n\n" + rule + "\n❯ /compact focus on other topic\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainModifiedScreen := "● Previous reply\n\n" + rule + "\n❯ /clear something else\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainEmptyScreen := "● Previous reply\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
+	longSlice := strings.Repeat("abcdefghij", 21) // 210 chars >= 200, substring of squeezed longCmd
+	mainLongSliceScreen := "● Previous reply\n\n" + rule + "\n❯ " + longSlice + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanziLongCmd := "/compact " + strings.Repeat("汉", 240)
+	hanzi67Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 67) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanzi199Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 199) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanzi200Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 200) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	questionScreen := "Do you want to run `ls`?\n\n  ❯ 1. Yes\n    2. No\n"
+	subagentScreen := rule + "\n❯ Message @worker…\n" + rule + "\n  ◯ main\n  ● worker  doing work\n"
+	listScreen := rule + "\n❯ \n" + rule + "\n  ❯ ● main\n  ↑/↓ to select · Enter to switch\n"
+	afterEnterScreen := "● Compacted\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+	writeSess := func(t *testing.T, home string, pid, start int64, status, wf string) {
+		t.Helper()
+		p := filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid))
+		body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"procStart":"%d","status":%q,"waitingFor":%q}`, pid, sid, start, status, wf)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name              string
+		gate              string // default "free"
+		msg               string // default "/compact"
+		initStatus        string // default "idle" (use "<empty>" for explicit "")
+		pasteStatus       string
+		pasteWF           string
+		screenAfterPolls  int // 1-based palette poll number when screen transitions (0 = never)
+		nextScreen        string
+		thenAfterPolls    int // a second transition, after nextScreen (0 = none)
+		thenScreen        string
+		tornSessAtPoll    int // the session file is half written at this poll, whole again at the next (0 = never)
+		emptyStatusAtPoll int // session file has valid sessionId but empty status at this poll (0 = never)
+		emptyStatusKeep   bool
+		statusAfterPolls  int // 1-based palette poll number when session status transitions (0 = never)
+		nextStatus        string
+		nextWF            string
+		retryScreen       string        // when non-empty, 1st Enter is dropped and taken() retry sees this screen
+		clockStepPerPoll  time.Duration // advances fake nowFn on every palette poll
+		wantExit          int
+		wantEscapes       int
+		wantEnters        int
+		wantPaletteSleeps int
+	}{
+		{
+			name:              "delay_0_first_poll_succeeds",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "delay_600ms_12_polls_succeeds",
+			screenAfterPolls:  12,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 12,
+		},
+		{
+			name:              "greyed_arg_hint_succeeds",
+			screenAfterPolls:  1,
+			nextScreen:        mainHintScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "angle_bracket_arg_hint_succeeds",
+			msg:               "/model",
+			screenAfterPolls:  1,
+			nextScreen:        mainAngleHintScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "user_appended_text_after_command_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainAppendedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "long_command_200char_slice_succeeds",
+			msg:               longCmd,
+			screenAfterPolls:  1,
+			nextScreen:        mainLongSliceScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "hanzi_67_slice_refuses_16_no_enter",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi67Screen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "hanzi_199_slice_refuses_16_no_enter",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi199Screen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "hanzi_200_slice_succeeds",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi200Screen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "box_modified_by_user_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainModifiedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "box_empty_after_escape_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainEmptyScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "dialog_open_waits_for_both_main_and_idle",
+			pasteStatus:       "waiting",
+			pasteWF:           "dialog open",
+			screenAfterPolls:  2,
+			nextScreen:        mainPastedScreen,
+			statusAfterPolls:  5,
+			nextStatus:        "idle",
+			nextWF:            "",
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 5,
+		},
+		{
+			name:              "half_drawn_frame_then_main_succeeds",
+			screenAfterPolls:  2,
+			nextScreen:        "\n\n" + rule + "\n",
+			thenAfterPolls:    5,
+			thenScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 5,
+		},
+		{
+			name:              "session_file_half_written_once_then_succeeds",
+			tornSessAtPoll:    2,
+			screenAfterPolls:  5,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 5,
+		},
+		{
+			name:              "empty_status_mid_poll_retries_then_succeeds",
+			emptyStatusAtPoll: 2,
+			screenAfterPolls:  4,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 4,
+		},
+		{
+			name:              "empty_status_persists_refuses_16_no_enter",
+			emptyStatusAtPoll: 1,
+			emptyStatusKeep:   true,
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "legacy_empty_status_before_escape_succeeds",
+			initStatus:        "<empty>",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "empty_before_escape_then_status_then_empty_refuses_16_no_enter",
+			initStatus:        "<empty>",
+			statusAfterPolls:  1,
+			nextStatus:        "waiting",
+			nextWF:            "dialog open",
+			emptyStatusAtPoll: 2,
+			emptyStatusKeep:   true,
+			screenAfterPolls:  2,
+			nextScreen:        mainPastedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 1 + gatedPaletteOdd,
+		},
+		{
+			name:              "never_closes_times_out_16_no_enter",
+			screenAfterPolls:  0,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteIters,
+		},
+		{
+			name:              "slow_screen_reads_hit_3s_deadline_no_enter",
+			screenAfterPolls:  0,
+			clockStepPerPoll:  800 * time.Millisecond,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 4, // 4 × 800ms = 3.2s > 3s deadline
+		},
+		{
+			name:              "approval_prompt_during_wait_5_no_enter",
+			screenAfterPolls:  3,
+			nextScreen:        questionScreen,
+			statusAfterPolls:  3,
+			nextStatus:        "waiting",
+			nextWF:            "permission prompt",
+			wantExit:          5,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "question_screen_only_during_wait_16_no_enter",
+			screenAfterPolls:  3,
+			nextScreen:        questionScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 2 + gatedPaletteOdd,
+		},
+		{
+			name:              "subagent_during_wait_16_no_enter",
+			screenAfterPolls:  3,
+			nextScreen:        subagentScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "list_during_wait_16_no_enter",
+			screenAfterPolls:  3,
+			nextScreen:        listScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "idle_gate_delay_0_succeeds",
+			gate:              "idle",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "idle_gate_delay_600ms_succeeds",
+			gate:              "idle",
+			screenAfterPolls:  12,
+			nextScreen:        mainPastedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 12,
+		},
+		{
+			name:              "idle_gate_busy_after_paste_refuses_5_no_escape",
+			gate:              "idle",
+			pasteStatus:       "busy",
+			wantExit:          5,
+			wantEscapes:       0,
+			wantEnters:        0,
+			wantPaletteSleeps: 0,
+		},
+		{
+			name:              "idle_gate_busy_during_wait_refuses_5_no_enter",
+			gate:              "idle",
+			statusAfterPolls:  3,
+			nextStatus:        "busy",
+			wantExit:          5,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 3,
+		},
+		{
+			name:              "taken_retry_palette_reopened_no_second_escape_16",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       paletteScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "taken_retry_box_changed_treated_as_taken_0",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       mainModifiedScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "taken_retry_box_cleared_treated_as_taken_0",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       mainEmptyScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		gate := tc.gate
+		if gate == "" {
+			gate = "free"
+		}
+		msg := tc.msg
+		if msg == "" {
+			msg = "/compact"
+		}
+		initStatus := tc.initStatus
+		if initStatus == "" {
+			initStatus = "idle"
+		} else if initStatus == "<empty>" {
+			initStatus = ""
+		}
+
+		t.Run("herdr/"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			uid := uint32(os.Geteuid())
+			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+			writeSess(t, home, pid, start, initStatus, "")
+			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			val := NewPathValidator(home, uid, procRoot)
+
+			var mu sync.Mutex
+			curScreen := idleSuggestionScreen
+			escapes := 0
+			enters := 0
+			readsAfterEnter := 0
+			paletteSleeps := 0
+			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+			sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch method {
+				case "pane.read":
+					if enters > 0 && tc.retryScreen != "" {
+						readsAfterEnter++
+						if readsAfterEnter >= 12 {
+							curScreen = tc.retryScreen
+						}
+					}
+					return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+				case "pane.send_text":
+					curScreen = paletteScreen
+					if tc.pasteStatus != "" {
+						writeSess(t, home, pid, start, tc.pasteStatus, tc.pasteWF)
+					}
+					return map[string]any{"ok": true}, nil
+				case "pane.send_keys":
+					keys, _ := params["keys"].([]any)
+					for _, k := range keys {
+						switch fmt.Sprint(k) {
+						case "esc":
+							escapes++
+						case "enter":
+							enters++
+							if tc.retryScreen == "" {
+								curScreen = afterEnterScreen
+							}
+						}
+					}
+					return map[string]any{"ok": true}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			})
+			val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+			ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+			ps.SetRuntimeDirForTest(t.TempDir())
+			ps.nowFn = func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return fakeNow
+			}
+			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if escapes > 0 && d == gatedPaletteStep {
+					paletteSleeps++
+					if tc.clockStepPerPoll > 0 {
+						fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+					}
+					if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
+						_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
+					} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
+						writeSess(t, home, pid, start, initStatus, "")
+					}
+					if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
+						writeSess(t, home, pid, start, "", "")
+					} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
+						writeSess(t, home, pid, start, initStatus, "")
+					}
+					if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
+						writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
+					}
+					if tc.screenAfterPolls > 0 && paletteSleeps == tc.screenAfterPolls {
+						curScreen = tc.nextScreen
+					}
+					if tc.thenAfterPolls > 0 && paletteSleeps == tc.thenAfterPolls {
+						curScreen = tc.thenScreen
+					}
+				}
+				return nil
+			}
+
+			res := ps.Send(context.Background(), proto.PaneSendParams{
+				OpID:    proto.NewOpID(time.Now()),
+				Mode:    "herdr",
+				Pane:    "w1:p1",
+				Socket:  sock,
+				PID:     pid,
+				Start:   start,
+				SID:     sid,
+				LenSpec: strconv.Itoa(len(msg)),
+				Text:    []byte(msg),
+				Gate:    gate,
+			})
+			mu.Lock()
+			gotEsc, gotEnt, gotSleeps := escapes, enters, paletteSleeps
+			mu.Unlock()
+			if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || gotSleeps != tc.wantPaletteSleeps {
+				t.Fatalf("got (exit=%d esc=%d enter=%d paletteSleeps=%d), want (exit=%d esc=%d enter=%d paletteSleeps=%d)",
+					res.Exit, gotEsc, gotEnt, gotSleeps,
+					tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPaletteSleeps)
+			}
+		})
+
+		t.Run("tmux/"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+			uid := uint32(os.Geteuid())
+			const fakeTTY = "/dev/pts/99"
+			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "tmux", "%1", sid, fakeTTY)
+			writeSess(t, home, pid, start, initStatus, "")
+			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			val := NewPathValidator(home, uid, procRoot)
+
+			binDir := filepath.Join(home, ".local", "bin")
+			if err := os.MkdirAll(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+				if err := os.Chmod(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stateDir := t.TempDir()
+			screenFile := filepath.Join(stateDir, "screen.txt")
+			paletteFile := filepath.Join(stateDir, "palette.txt")
+			afterFile := filepath.Join(stateDir, "after.txt")
+			retryFile := filepath.Join(stateDir, "retry.txt")
+			enterCountFile := filepath.Join(stateDir, "enter_reads")
+			keysLog := filepath.Join(stateDir, "keys.log")
+			_ = os.WriteFile(screenFile, []byte(idleSuggestionScreen), 0o600)
+			_ = os.WriteFile(paletteFile, []byte(paletteScreen), 0o600)
+			_ = os.WriteFile(afterFile, []byte(afterEnterScreen), 0o600)
+			if tc.retryScreen != "" {
+				_ = os.WriteFile(retryFile, []byte(tc.retryScreen), 0o600)
+			}
+
+			fakeTmux := filepath.Join(binDir, "tmux")
+			tmuxSrc := filepath.Join(stateDir, "tmux_fake.go")
+			tmuxGo := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+)
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-u" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return
+	}
+	switch args[0] {
+	case "display-message":
+		all := strings.Join(args, " ")
+		if strings.Contains(all, "pane_tty") {
+			fmt.Println(%q)
+		} else if strings.Contains(all, "session_id") {
+			fmt.Println("504 $0 %%1")
+		} else if strings.Contains(all, "session_name") {
+			fmt.Println("s1")
+		}
+	case "capture-pane":
+		if _, err := os.Stat(%q); err == nil {
+			if raw, rerr := os.ReadFile(%q); rerr == nil && strings.Contains(string(raw), "Enter\n") {
+				cntBytes, _ := os.ReadFile(%q)
+				cnt, _ := strconv.Atoi(strings.TrimSpace(string(cntBytes)))
+				cnt++
+				_ = os.WriteFile(%q, []byte(strconv.Itoa(cnt)), 0o600)
+				if cnt >= 12 {
+					b, _ := os.ReadFile(%q)
+					_ = os.WriteFile(%q, b, 0o600)
+				}
+			}
+		}
+		b, _ := os.ReadFile(%q)
+		os.Stdout.Write(b)
+	case "load-buffer":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "paste-buffer":
+		b, _ := os.ReadFile(%q)
+		_ = os.WriteFile(%q, b, 0o600)
+	case "send-keys":
+		key := args[len(args)-1]
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if f != nil {
+			fmt.Fprintln(f, key)
+			f.Close()
+		}
+		if key == "Enter" {
+			if _, err := os.Stat(%q); err != nil {
+				b, _ := os.ReadFile(%q)
+				_ = os.WriteFile(%q, b, 0o600)
+			}
+		}
+	}
+}
+`, fakeTTY, retryFile, keysLog, enterCountFile, enterCountFile, retryFile, screenFile, screenFile, paletteFile, screenFile, keysLog, retryFile, afterFile, screenFile)
+			if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("go", "build", "-o", fakeTmux, tmuxSrc).CombinedOutput(); err != nil {
+				t.Fatalf("build fake tmux: %v %s", err, out)
+			}
+			if err := os.Chmod(fakeTmux, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
+			ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
+			ps.SetRuntimeDirForTest(t.TempDir())
+			fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+			ps.nowFn = func() time.Time { return fakeNow }
+			paletteSleeps := 0
+			ps.sleepFn = func(ctx context.Context, d time.Duration) error {
+				if d == gatedPastePause && tc.pasteStatus != "" {
+					writeSess(t, home, pid, start, tc.pasteStatus, tc.pasteWF)
+				}
+				if d == gatedPaletteStep {
+					if raw, rerr := os.ReadFile(keysLog); rerr == nil && strings.Contains(string(raw), "Escape") {
+						paletteSleeps++
+						if tc.clockStepPerPoll > 0 {
+							fakeNow = fakeNow.Add(tc.clockStepPerPoll)
+						}
+						if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll {
+							_ = os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(`{"pid":`), 0o600)
+						} else if tc.tornSessAtPoll > 0 && paletteSleeps == tc.tornSessAtPoll+1 {
+							writeSess(t, home, pid, start, initStatus, "")
+						}
+						if tc.emptyStatusAtPoll > 0 && paletteSleeps == tc.emptyStatusAtPoll {
+							writeSess(t, home, pid, start, "", "")
+						} else if tc.emptyStatusAtPoll > 0 && !tc.emptyStatusKeep && paletteSleeps == tc.emptyStatusAtPoll+1 {
+							writeSess(t, home, pid, start, initStatus, "")
+						}
+						if tc.statusAfterPolls > 0 && paletteSleeps == tc.statusAfterPolls {
+							writeSess(t, home, pid, start, tc.nextStatus, tc.nextWF)
+						}
+						if tc.screenAfterPolls > 0 && paletteSleeps == tc.screenAfterPolls {
+							_ = os.WriteFile(screenFile, []byte(tc.nextScreen), 0o600)
+						}
+						if tc.thenAfterPolls > 0 && paletteSleeps == tc.thenAfterPolls {
+							_ = os.WriteFile(screenFile, []byte(tc.thenScreen), 0o600)
+						}
+					}
+				}
+				return nil
+			}
+
+			res := ps.Send(context.Background(), proto.PaneSendParams{
+				OpID:      proto.NewOpID(time.Now()),
+				Mode:      "tmux",
+				Session:   "s1",
+				SessionID: "$0",
+				ServerPID: "504",
+				Pane:      "%1",
+				PID:       pid,
+				Start:     start,
+				SID:       sid,
+				LenSpec:   strconv.Itoa(len(msg)),
+				Text:      []byte(msg),
+				Gate:      gate,
+			})
+			rawKeys, _ := os.ReadFile(keysLog)
+			gotEsc := strings.Count(string(rawKeys), "Escape\n")
+			gotEnt := strings.Count(string(rawKeys), "Enter\n")
+			if res.Exit != tc.wantExit || gotEsc != tc.wantEscapes || gotEnt != tc.wantEnters || paletteSleeps != tc.wantPaletteSleeps {
+				t.Fatalf("got (exit=%d esc=%d enter=%d paletteSleeps=%d keys=%q), want (exit=%d esc=%d enter=%d paletteSleeps=%d)",
+					res.Exit, gotEsc, gotEnt, paletteSleeps, string(rawKeys),
+					tc.wantExit, tc.wantEscapes, tc.wantEnters, tc.wantPaletteSleeps)
+			}
+		})
+	}
+
+	// Direct verification of gateEnter(retrying=true) box-change vs mismatch vs unreadable rules.
+	t.Run("taken_retry_gateEnter_box_rules", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+		writeSess(t, home, pid, start, "idle", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		var mu sync.Mutex
+		curScreen := mainEmptyScreen
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			if method == "pane.read" {
+				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+
+		newRun := func(b1 string) *gatedRun {
+			return &gatedRun{
+				ps:             ps,
+				ctx:            context.Background(),
+				p:              proto.PaneSendParams{Mode: "herdr", Pane: "w1:p1", Socket: sock, PID: pid, Start: start, SID: sid, Text: []byte("/compact")},
+				pg:             parseGate("free"),
+				pidStr:         strconv.FormatInt(pid, 10),
+				startStr:       strconv.FormatInt(start, 10),
+				cmd1:           '/',
+				kind:           "claude",
+				b1:             b1,
+				paletteEscaped: true,
+			}
+		}
+
+		// 1. Box cleared ("" != b1="/compact") -> treated as taken (0, true).
+		mu.Lock()
+		curScreen = mainEmptyScreen
+		mu.Unlock()
+		if code, taken := newRun("/compact").gateEnter(true); code != 0 || !taken {
+			t.Fatalf("box cleared on retry = (%d, %v), want (0, true)", code, taken)
+		}
+
+		// 2. Box still equals b1 ("/clear something else") and fails match -> refused (16, false).
+		mu.Lock()
+		curScreen = mainModifiedScreen
+		mu.Unlock()
+		if code, taken := newRun("/clear something else").gateEnter(true); code != 16 || taken {
+			t.Fatalf("box equal to b1 mismatch on retry = (%d, %v), want (16, false)", code, taken)
+		}
+
+		// 3. No box readable on retry -> refused (16, false).
+		mu.Lock()
+		curScreen = paletteScreen
+		mu.Unlock()
+		if code, taken := newRun("/compact").gateEnter(true); code != 16 || taken {
+			t.Fatalf("unreadable box on retry = (%d, %v), want (16, false)", code, taken)
+		}
+	})
 }

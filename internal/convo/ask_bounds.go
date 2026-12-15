@@ -25,7 +25,7 @@ var (
 	boundsNewLoneTab          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
 	boundsOptLine             = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
 	boundsSubmitLn            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
-	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
+	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
@@ -189,6 +189,7 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	}
 	k := n - 1
 	sawAskHint, sawChat := false, false
+	chatCursor, chatLineIdx := 0, -1
 	for k >= 0 {
 		l := lines[k]
 		if boundsBlankLine.MatchString(l) {
@@ -207,52 +208,12 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			}
 			break
 		}
-		if IsAskKeyHintLine(l) {
-			if HasAskNavHint(l) {
+		if startIdx, joined, ok := JoinWrappedAskKeyHint(lines, k); ok {
+			if HasAskNavHint(joined) {
 				sawAskHint = true
 			}
-			k--
+			k = startIdx - 1
 			continue
-		}
-		if k >= 1 && !strings.Contains(l, "❯") && !boundsOptLine.MatchString(l) &&
-			!boundsBlankLine.MatchString(lines[k-1]) && !strings.Contains(lines[k-1], "❯") && !boundsOptLine.MatchString(lines[k-1]) {
-			prev := strings.Trim(lines[k-1], " \t")
-			cur := strings.Trim(l, " \t")
-			if joined := prev + " " + cur; IsAskKeyHintLine(joined) {
-				if HasAskNavHint(joined) {
-					sawAskHint = true
-				}
-				k -= 2
-				continue
-			}
-			if joined := prev + cur; IsAskKeyHintLine(joined) {
-				if HasAskNavHint(joined) {
-					sawAskHint = true
-				}
-				k -= 2
-				continue
-			}
-		}
-		if k >= 2 && !strings.Contains(l, "❯") && !boundsOptLine.MatchString(l) &&
-			!boundsBlankLine.MatchString(lines[k-1]) && !strings.Contains(lines[k-1], "❯") && !boundsOptLine.MatchString(lines[k-1]) &&
-			!boundsBlankLine.MatchString(lines[k-2]) && !strings.Contains(lines[k-2], "❯") && !boundsOptLine.MatchString(lines[k-2]) {
-			p2 := strings.Trim(lines[k-2], " \t")
-			p1 := strings.Trim(lines[k-1], " \t")
-			cur := strings.Trim(l, " \t")
-			matched3 := false
-			for _, joined := range []string{p2 + " " + p1 + " " + cur, p2 + p1 + cur, p2 + " " + p1 + cur, p2 + p1 + " " + cur} {
-				if IsAskKeyHintLine(joined) {
-					if HasAskNavHint(joined) {
-						sawAskHint = true
-					}
-					k -= 3
-					matched3 = true
-					break
-				}
-			}
-			if matched3 {
-				continue
-			}
 		}
 		if IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) {
 			k--
@@ -260,6 +221,10 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 		}
 		if boundsChatLine.MatchString(l) {
 			sawChat = true
+			if strings.Contains(l, "❯") {
+				chatCursor++
+				chatLineIdx = k
+			}
 			k--
 			continue
 		}
@@ -344,8 +309,12 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			}
 		}
 	}
-	if badOpt || optCount < 2 || lastNum != 1 || cursorCount+submitCursor != 1 || firstOpt <= 0 {
+	if badOpt || optCount < 2 || lastNum != 1 || cursorCount+submitCursor+chatCursor != 1 || firstOpt <= 0 {
 		return 0, 0, false
+	}
+	askEnd := end
+	if chatCursor == 1 && chatLineIdx > end {
+		askEnd = chatLineIdx
 	}
 	// (A) Review your answers dialog.
 	if optCount == 2 && opt1Text == "Submit answers" && opt2Text == "Cancel" {
@@ -439,13 +408,13 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	if (hitRule || tabLimit == 0) && firstNonBlank >= 0 && nonBlankCount >= 2 {
 		if boundsMultiTab.MatchString(lines[firstNonBlank]) || boundsLoneTab.MatchString(lines[firstNonBlank]) ||
 			boundsNewMultiTab.MatchString(lines[firstNonBlank]) || boundsNewLoneTab.MatchString(lines[firstNonBlank]) {
-			return firstNonBlank, end, true
+			return firstNonBlank, askEnd, true
 		}
 		if endIdx := boundsWrappedTabEnd(lines, firstNonBlank, firstOpt); endIdx >= 0 {
 			for j := endIdx + 1; j < firstOpt; j++ {
 				l := lines[j]
 				if !boundsBlankLine.MatchString(l) && !IsScrollHint(l) && !IsBoxLine(l) {
-					return firstNonBlank, end, true
+					return firstNonBlank, askEnd, true
 				}
 			}
 		}

@@ -880,3 +880,255 @@ func TestPaneSendSemanticDialogScopeChatHistoryAndFakeMenu(t *testing.T) {
 		t.Fatalf("finished ask followed by assistant reply = %+v, want exit=21 menu_unreadable keysSent=0", resFinished)
 	}
 }
+
+func TestPaneSendReplyGateCtrlUVerifiesCursorOnOwnRow(t *testing.T) {
+	onDraft := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" ☐ Members",
+		"",
+		"│ Once enabled, how far may ordinary members go?",
+		"",
+		"  1. none (Recommended)",
+		"     Only the owner can create scheduled tasks.",
+		"  2. propose",
+		"     Members may propose; the owner confirms with a code.",
+		"❯ 3. draft text",
+		strings.Repeat("─", 80),
+		"  4. Chat about this",
+		"",
+		"Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
+	}, "\n")
+	offDraft := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" ☐ Members",
+		"",
+		"│ Once enabled, how far may ordinary members go?",
+		"",
+		"❯ 1. none (Recommended)",
+		"     Only the owner can create scheduled tasks.",
+		"  2. propose",
+		"     Members may propose; the owner confirms with a code.",
+		"  3. draft text",
+		strings.Repeat("─", 80),
+		"  4. Chat about this",
+		"",
+		"Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
+	}, "\n")
+
+	t.Run("reply_gate_refuses_ctrl_u_when_cursor_not_on_own_row", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return offDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+u"},
+			Gate:    "reply:" + steadyDigest([]byte(offDraft)),
+		})
+		if res.Exit == 0 || res.KeysSent != 0 {
+			t.Fatalf("reply: ctrl+u off own row = %+v, want nonzero exit and keysSent=0", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 0 {
+			t.Fatalf("reply: ctrl+u off own row sent keys = %v, want none", gotSent)
+		}
+	})
+
+	t.Run("reply_gate_allows_ctrl_u_when_cursor_on_own_row", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return onDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now().Add(time.Second)),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+u"},
+			Gate:    "reply:" + steadyDigest([]byte(onDraft)),
+		})
+		if res.Exit != 0 || res.KeysSent != 1 {
+			t.Fatalf("reply: ctrl+u on own row = %+v, want exit=0 keysSent=1", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 1 || gotSent[0] != "ctrl+u" {
+			t.Fatalf("reply: ctrl+u on own row sent keys = %v, want [ctrl+u]", gotSent)
+		}
+	})
+
+	t.Run("reply_gate_refuses_standalone_ctrl_e_with_zero_sends", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return onDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now().Add(2 * time.Second)),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+e"},
+			Gate:    "reply:" + steadyDigest([]byte(onDraft)),
+		})
+		if res.Exit == 0 || res.KeysSent != 0 {
+			t.Fatalf("reply: standalone ctrl+e = %+v, want nonzero exit and keysSent=0", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 0 {
+			t.Fatalf("reply: standalone ctrl+e sent keys = %v, want none", gotSent)
+		}
+	})
+
+	t.Run("sem_gate_ctrl_e_and_multi_ctrl_u_clears_3_line_wrapped_draft", func(t *testing.T) {
+		mk3 := func(lines []string) string {
+			out := []string{
+				strings.Repeat("─", 60),
+				"Ask · Members",
+				"",
+				"│ Once enabled, how far may ordinary members go?",
+				"",
+				"  1. none (Recommended)",
+				"     Only the owner can create scheduled tasks.",
+				"  2. propose",
+				"     Members may propose; the owner confirms with a code.",
+			}
+			if len(lines) == 0 {
+				out = append(out, "❯ 3. Type something else")
+			} else {
+				out = append(out, "❯ 3. "+lines[0])
+				for _, l := range lines[1:] {
+					out = append(out, "     "+l)
+				}
+			}
+			out = append(out, "", "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel")
+			return strings.Join(out, "\n")
+		}
+		s3 := mk3([]string{"first line of wrapped draft", "second line of wrapped draft", "third line of wrapped draft"})
+		s2 := mk3([]string{"first line of wrapped draft", "second line of wrapped draft"})
+		s1 := mk3([]string{"first line of wrapped draft"})
+		s0 := mk3(nil)
+		sem3, ok := convo.ParseClaudePromptSemantic(s3)
+		if !ok {
+			t.Fatal("parse s3 failed")
+		}
+		askLog := `{"type":"assistant","cwd":"/repo","message":{"content":[{"type":"tool_use","id":"toolu_r3_sem_clear","name":"AskUserQuestion","input":{"questions":[{"header":"Members","question":"Once enabled, how far may ordinary members go?","multiSelect":false,"options":[{"label":"none (Recommended)","description":"Only the owner can create scheduled tasks."},{"label":"propose","description":"Members may propose; the owner confirms with a code."}]}]}}]}}` + "\n"
+		env := newSemTestEnv(t, askLog, func(readIdx int, sent []string) string {
+			ctrlUs := 0
+			for _, k := range sent {
+				if k == "ctrl+u" {
+					ctrlUs++
+				}
+			}
+			switch ctrlUs {
+			case 0:
+				return s3
+			case 1:
+				return s2
+			case 2:
+				return s1
+			default:
+				return s0
+			}
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:       proto.NewOpID(time.Now().Add(3 * time.Second)),
+			Mode:       "herdr",
+			Socket:     env.sock,
+			Pane:       "w1:p1",
+			PID:        env.pid,
+			Start:      env.start,
+			SID:        env.sid,
+			LenSpec:    "keys",
+			Keys:       []string{"ctrl+e", "ctrl+u"},
+			Gate:       makeSemGate(sem3, "toolu_r3_sem_clear", ""),
+			LogPath:    env.logPath,
+			PromptKind: string(sem3.Kind),
+		})
+		if res.Exit != 0 || res.KeysSent != 2 {
+			t.Fatalf("sem: [ctrl+e, ctrl+u] = %+v, want exit=0 keysSent=2", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if strings.Join(gotSent, ",") != "ctrl+e,ctrl+u" {
+			t.Fatalf("sent keys = %v, want [ctrl+e ctrl+u]", gotSent)
+		}
+
+		// Multi-ctrl+u batch MUST be rejected before sending any key (using sem2 matching current live screen).
+		sem2, ok := convo.ParseClaudePromptSemantic(s2)
+		if !ok {
+			t.Fatal("parse s2 failed")
+		}
+		resBad := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:       proto.NewOpID(time.Now().Add(3 * time.Second)),
+			Mode:       "herdr",
+			Socket:     env.sock,
+			Pane:       "w1:p1",
+			PID:        env.pid,
+			Start:      env.start,
+			SID:        env.sid,
+			LenSpec:    "keys",
+			Keys:       []string{"ctrl+e", "ctrl+u", "ctrl+u"},
+			Gate:       makeSemGate(sem2, "toolu_r3_sem_clear", ""),
+			LogPath:    env.logPath,
+			PromptKind: string(sem2.Kind),
+		})
+		if resBad.Exit != 21 || resBad.KeysSent != 0 {
+			t.Fatalf("sem: multi-ctrl+u batch = %+v, want exit=21 keysSent=0", resBad)
+		}
+		_ = s1
+		_ = s0
+	})
+
+	t.Run("non_sem_reply_gate_ctrl_e_then_ctrl_u_stops_if_draft_mutates_in_between", func(t *testing.T) {
+		scr1 := onDraft
+		scrMutated := strings.Replace(scr1, "draft text", "draft text extra", 1)
+		if scrMutated == scr1 {
+			t.Fatal("failed to mutate onDraft")
+		}
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			if len(sent) >= 1 {
+				return scrMutated
+			}
+			return scr1
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now().Add(4 * time.Second)),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+e", "ctrl+u"},
+			Gate:    "reply:" + steadyDigest([]byte(scr1)),
+		})
+		if res.Exit != 20 || res.KeysSent != 1 {
+			t.Fatalf("non-sem ctrl+e->mutated->ctrl+u = %+v, want exit=20 keysSent=1", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if strings.Join(gotSent, ",") != "ctrl+e" {
+			t.Fatalf("sent keys = %v, want only [ctrl+e] (must not send ctrl+u after draft mutated)", gotSent)
+		}
+	})
+}

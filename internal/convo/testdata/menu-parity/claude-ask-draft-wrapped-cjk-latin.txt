@@ -1,0 +1,15 @@
+────────────────────────────────────────
+ ☐ Members
+
+│ Once enabled, how far may ordinary members go?
+
+  1. none (Recommended)
+     Only the owner can create scheduled tasks.
+  2. propose
+     Members may propose; the owner confirms with a code.
+❯ 3. 请打开https://example.com/long-end
+     point/v2 测试
+────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel

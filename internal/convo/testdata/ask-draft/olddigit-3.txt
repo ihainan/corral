@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/ccmock/proj
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Members
+
+│ The scheduled task plugin is deployed to the test cluster but not enabled yet: a setting has to be
+│ added to the bot's config secret, and reading the secret was blocked by permissions. Once
+│ enabled, how far may ordinary members go? (After you confirm, run the enable script with the
+│ option; it restarts the bot.)
+
+  1. none (Recommended)
+     Only the owner can create scheduled tasks.
+  2. propose
+     Members may propose; the owner confirms with a code.
+❯ 3. abc
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel
