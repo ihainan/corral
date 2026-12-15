@@ -77,6 +77,7 @@ const declNames = [
   'MAX_REFLOW_RETRIES',
   'resolveOwnRow',
   'rawRowKey',
+  'wrapEquivRaw',
   'answerStateOf',
   'sameAnswerState',
   'pickWithEnter',

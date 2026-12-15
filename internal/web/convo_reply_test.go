@@ -25,6 +25,9 @@ func TestReplyOK(t *testing.T) {
 		{[]string{"1"}, "", ""},
 		{[]string{"down", "enter"}, "", ""},
 		{[]string{"ctrl+u"}, "", ""},
+		{[]string{"ctrl+e", "ctrl+u"}, "", ""},
+		{[]string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u"}, "", ""},
+		{[]string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"}, "", ""},
 		{nil, "用 pnpm", "用 pnpm"},
 		{nil, "use\x1b pnpm\x7f\u009b", "use pnpm"},
 	}
@@ -47,17 +50,23 @@ func TestReplyOK(t *testing.T) {
 		{d, []string{"1"}, "and text", "bad_request"},                  // both
 		{d, nil, "", "bad_request"},                                    // neither
 		{d, []string{"C-c"}, "", "bad_request"},                        // not a key an answer presses
-		{d, []string{"ctrl+u", "enter"}, "", "bad_request"},            // ctrl+u must be sent alone so clearing is verified before next step
-		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},      // too many
-		{d, nil, "line\nbreak", "text_invalid"},                        // multi-line
-		{d, nil, "line\u2028break", "text_invalid"},                    // U+2028 -> \n -> multi-line
-		{d, nil, "line\u2029break", "text_invalid"},                    // U+2029 -> \n -> multi-line
-		{d, nil, "line\vbreak", "text_invalid"},                        // \v -> \n -> multi-line
-		{d, nil, "line\fbreak", "text_invalid"},                        // \f -> \n -> multi-line
-		{d, nil, "line\u0085break", "text_invalid"},                    // NEL -> \n -> multi-line
-		{d, nil, "a\tb", "text_invalid"},                               // tab
-		{d, nil, "\x1b\x00\u009b ", "text_invalid"},                    // blank after normalization
-		{d, nil, strings.Repeat("长", maxReplyText+1), "text_too_long"}, // too long
+		{d, []string{"ctrl+u", "enter"}, "", "bad_request"},            // ctrl+u must not mix with other keys
+		{d, []string{"ctrl+e"}, "", "bad_request"},                     // standalone ctrl+e rejected (has other meaning in permission popups)
+		{d, []string{"ctrl+u", "ctrl+e"}, "", "bad_request"},           // ctrl+e must be first
+		{d, []string{"ctrl+e", "ctrl+e", "ctrl+u"}, "", "bad_request"}, // at most one ctrl+e
+		{d, []string{"ctrl+e", "ctrl+u", "enter"}, "", "bad_request"},  // cannot mix with enter
+		{d, []string{"down", "ctrl+u"}, "", "bad_request"},             // cannot mix with navigation
+		{d, []string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"}, "", "bad_request"}, // > 9 keys
+		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},                                                                            // too many
+		{d, nil, "line\nbreak", "text_invalid"},                                                                                              // multi-line
+		{d, nil, "line\u2028break", "text_invalid"},                                                                                          // U+2028 -> \n -> multi-line
+		{d, nil, "line\u2029break", "text_invalid"},                                                                                          // U+2029 -> \n -> multi-line
+		{d, nil, "line\vbreak", "text_invalid"},                                                                                              // \v -> \n -> multi-line
+		{d, nil, "line\fbreak", "text_invalid"},                                                                                              // \f -> \n -> multi-line
+		{d, nil, "line\u0085break", "text_invalid"},                                                                                          // NEL -> \n -> multi-line
+		{d, nil, "a\tb", "text_invalid"},                                                                                                     // tab
+		{d, nil, "\x1b\x00\u009b ", "text_invalid"},                                                                                          // blank after normalization
+		{d, nil, strings.Repeat("长", maxReplyText+1), "text_too_long"},                                                                       // too long
 	}
 	for _, c := range bad {
 		if replyOK(c.digest, c.keys, c.text) {
@@ -70,10 +79,10 @@ func TestReplyOK(t *testing.T) {
 }
 
 func TestReplyPress(t *testing.T) {
-	if got := strings.Join(replyPress("tmux", []string{"2", "esc", "down", "enter", "ctrl+u"}), " "); got != "2 Escape Down Enter C-u" {
+	if got := strings.Join(replyPress("tmux", []string{"2", "esc", "down", "enter", "ctrl+e", "ctrl+u"}), " "); got != "2 Escape Down Enter C-e C-u" {
 		t.Fatalf("tmux: %s", got)
 	}
-	if got := strings.Join(replyPress("herdr", []string{"2", "esc", "ctrl+u"}), " "); got != "2 esc ctrl+u" {
+	if got := strings.Join(replyPress("herdr", []string{"2", "esc", "ctrl+e", "ctrl+u"}), " "); got != "2 esc ctrl+e ctrl+u" {
 		t.Fatalf("herdr: %s", got)
 	}
 }

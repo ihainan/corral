@@ -53,6 +53,8 @@ export type AskScreen =
       multi: boolean // ticks
       beside: boolean // previews beside: a number only moves the cursor
       submit?: { cursor: boolean; label?: string } // (a choice of many) the line that goes on ("Submit" or "Next")
+      chat?: { cursor: boolean; n?: number } // legacy "4. Chat about this" row when cursor sits on it (after own)
+      newLayout?: boolean // true for Claude Code 2.1.340+ Ask · <Header> / Ask <tabs> layout
       partial?: boolean // header/question or some choices scrolled off (matched against the log only)
     }
   | { kind: 'review'; answers: { question: string; answer: string }[]; incomplete: boolean; compact?: boolean; options: ScreenOption[] }
@@ -62,7 +64,7 @@ export type AskScreen =
 const optionLine = /^\s*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
 const optionHeadRe = /^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+(?:\[(?: |✔)\]\s+)?/
 const scrolledOptLine = /^\s*[↑↓]\s*\d{1,2}\.\s+/
-const chatLine = /^\s*(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
+const chatLine = /^\s*(❯\s*)?(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const arrowTabLine = /^[ \t]*←[ \t]+[☐☒☑✔✓][ \t]+\S.*→[ \t]*$/
@@ -621,6 +623,45 @@ export interface AskScreenFailure {
   lineText: string
 }
 
+// Structural check for narrow 2.1.340+ screens where "↑/↓ to navigate" is
+// omitted and the footer shrinks to "enter to confirm · [ctrl+g … ·] esc to cancel".
+// Only accepts when the active dialog above hintIdx clearly has AskUserQuestion
+// structure (an "Ask · <Header>" / "Ask <tabs> Submit" bar, OR numbered checkbox
+// options with a standalone Submit/Next row) so permission, trust, plan, and
+// /model menus sharing "enter to confirm · esc to cancel" are never misparsed.
+function hasAskStructureAbove(lines: string[], hintIdx: number): boolean {
+  const bar = findTabBar(lines, hintIdx)
+  if (bar && (bar.isNewMulti || newLoneTabLine.test(lines[bar.start]))) return true
+  let hasCheckboxOpt = false
+  let hasSubmitRow = false
+  const floor = Math.max(0, hintIdx - 48)
+  for (let i = hintIdx - 1; i >= floor; i--) {
+    const l = lines[i]
+    if (isUnindentedSolidPureRule(l) || isBoxTopLine(l)) break
+    if (/^\s*(?:❯\s*)?(?:Submit|Next)\s*$/.test(l)) {
+      hasSubmitRow = true
+      continue
+    }
+    const m = optionLine.exec(besideAt(l))
+    if (m && /^\[[ ✔✓xX]\]\s+/.test(m[3])) {
+      hasCheckboxOpt = true
+    }
+  }
+  return hasCheckboxOpt && hasSubmitRow
+}
+
+// Collect the contiguous wrapped footer block starting at i (no hardcoded 2/3-line cap).
+function wrappedHintBlockAt(lines: string[], i: number): string {
+  const parts: string[] = []
+  for (let k = i; k < lines.length && k - i < 8; k++) {
+    const l = lines[k]
+    if (!l || isBlankLine(l) || l.includes('❯') || isRuleLine(l) || isBoxLine(l) || isScrollHint(l) || isStatusFooterLine(l)) break
+    if (optionLine.test(besideAt(l))) break
+    parts.push(l.trim())
+  }
+  return parts.join(' ')
+}
+
 const isQuestionHintAt = (lines: string[], i: number) => {
   const l = lines[i]
   if (!l || l.includes('❯')) return false
@@ -631,11 +672,13 @@ const isQuestionHintAt = (lines: string[], i: number) => {
   ) {
     return false
   }
-  const win = l + ' ' + (lines[i + 1] ?? '') + ' ' + (lines[i + 2] ?? '')
-  return (
-    /(?:Space to toggle|Enter to (?:select|submit))/i.test(win) ||
-    (/Enter to confirm/i.test(win) && /(?:to navigate|to switch)/i.test(win))
-  )
+  const win = wrappedHintBlockAt(lines, i)
+  if (/(?:Space to toggle|Enter to (?:select|submit))/i.test(win)) return true
+  if (/Enter to confirm/i.test(win)) {
+    if (/(?:to navigate|to switch)/i.test(win)) return true
+    if (isAskKeyHintLine(win) && hasAskStructureAbove(lines, i)) return true
+  }
+  return false
 }
 
 function findQuestionHint(lines: string[]): number {
@@ -644,12 +687,14 @@ function findQuestionHint(lines: string[]): number {
   while (hint > 0 && isQuestionHintAt(lines, hint - 1)) hint--
   // If a narrow screen broke the first segment mid-phrase (e.g. "↑/↓ to" / "navigate · space to toggle · esc to cancel"),
   // walk hint back to the first line of the wrapped key-hint bar.
-  for (let back = 1; back <= 2 && hint - back >= 0; back++) {
-    const slice = lines.slice(hint - back, Math.min(lines.length, hint + 2))
-    if (slice.some((l) => !l.trim() || l.includes('❯') || optionLine.test(besideAt(l)))) break
-    const cur = lines.slice(hint - back, hint + 1).map((l) => l.trim())
-    if (isAskKeyHintLine(cur.join(' ')) || isAskKeyHintLine(cur.join(''))) {
-      hint -= back
+  for (let back = 1; back <= 5 && hint - back >= 0; back++) {
+    const start = hint - back
+    if (isBlankLine(lines[start]) || lines[start].includes('❯') || optionLine.test(besideAt(lines[start])) || isRuleLine(lines[start]) || isBoxLine(lines[start]) || isScrollHint(lines[start])) {
+      break
+    }
+    const joined = wrappedHintBlockAt(lines, start)
+    if (isAskKeyHintLine(joined)) {
+      hint = start
       break
     }
   }
@@ -889,6 +934,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
       let optEnd = hint - 1
       let sawFooterScroll = false
       let chatN: number | undefined
+      let chatCursor = false
       let sawChat = false
       let sawChatRule = false
       while (optEnd >= 0) {
@@ -906,9 +952,10 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           optEnd--
           continue
         }
-        if (!l.includes('❯') && chatLine.test(l)) {
+        if (chatLine.test(l)) {
           const cm = chatLine.exec(l)!
-          if (cm[1]) chatN = Number(cm[1])
+          if (cm[1]) chatCursor = true
+          if (cm[2]) chatN = Number(cm[2])
           sawChat = true
           optEnd--
           continue
@@ -1145,14 +1192,16 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                 hasChatGap,
                 screenCols,
               })
-              const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
+              const cursorElsewhere = subCursor || chatCursor
+              const isPartial = top < 0 || !whole(opts, cursorElsewhere) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
               const activeTab = bar ? detectActiveAskTab(rawLines.slice(bar.start, bar.end + 1), bar.tabs, bar.isMulti) : undefined
               const singleHeader = tabs.length === 1 ? tabs[0].label : undefined
               const arrowTab = tabs.length === 1 && !!bar?.arrow ? true : undefined
               const tabWrapped = bar?.wrapped ? true : undefined
+              const chatInfo = chatCursor ? { cursor: true, ...(chatN ? { n: chatN } : {}) } : undefined
 
               if (isPartial) {
-                if (!contiguous(opts, subCursor)) {
+                if (!contiguous(opts, cursorElsewhere)) {
                   bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
                 } else if (top >= 0 && !question) {
                   bestFail = { rule: 'ask_empty_question', lineIndex: top, lineText: lines[top] }
@@ -1175,13 +1224,15 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                       multi,
                       beside: besideNow,
                       ...(submitInfo ? { submit: submitInfo } : {}),
+                      ...(chatInfo ? { chat: chatInfo } : {}),
+                      ...(isNewTab ? { newLayout: true } : {}),
                       partial: true,
                     },
                   }
                 }
               } else if (!question) {
                 bestFail = { rule: 'ask_empty_question', lineIndex: top >= 0 ? top : optEnd, lineText: lines[top >= 0 ? top : optEnd] }
-              } else if (!whole(opts, subCursor)) {
+              } else if (!whole(opts, cursorElsewhere)) {
                 bestFail = { rule: 'ask_non_contiguous_options', lineIndex: optEnd, lineText: lines[optEnd] }
               } else {
                 // (Tabs of one question shown as one: a lone question.)
@@ -1203,6 +1254,8 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                     multi,
                     beside: besideNow,
                     ...(submitInfo ? { submit: submitInfo } : {}),
+                    ...(chatInfo ? { chat: chatInfo } : {}),
+                    ...(isNewTab ? { newLayout: true } : {}),
                   },
                 }
               }

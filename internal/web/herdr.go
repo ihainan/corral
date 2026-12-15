@@ -3570,7 +3570,7 @@ var (
 	// replyKeys are the keys an answer may press: choices, confirming,
 	// cancelling, moving in a list.
 	replyKeys = map[string]bool{"enter": true, "esc": true, "tab": true, "space": true,
-		"up": true, "down": true, "left": true, "right": true, "ctrl+u": true}
+		"up": true, "down": true, "left": true, "right": true, "ctrl+e": true, "ctrl+u": true}
 )
 
 const (
@@ -4598,7 +4598,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		writeErrorExtra(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone", screen)
 		return
 	}
-	if text == "" && keysHasCtrlU(keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+	if text == "" && convo.KeysHaveOwnDraftClear(keys) && s.corraldNeedsOwnDraftUpdate(sess) {
 		writeHerdrReplyRefusal(w, &herdrReplyRefusal{
 			status: http.StatusConflict,
 			code:   "cannot_verify",
@@ -4609,7 +4609,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	isEscOnly := text == "" && len(keys) == 1 && keys[0] == "esc"
-	isSubmitAction := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || keysHasSpace(keys) || keysHasCtrlU(keys)
+	isSubmitAction := text != "" || keysHasEnter(keys) || convo.KeysHaveDigit(keys) || keysHasSpace(keys) || convo.KeysHaveOwnDraftClear(keys)
 	var liveSem *convo.PromptSemantic
 	semParsed := false
 	isNonToolMenu := false
@@ -4628,7 +4628,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				return
 			}
 		}
-		if text == "" && keysHasCtrlU(keys) && (!semParsed || !convo.IsSemanticCursorOnOwnRow(liveSem)) {
+		if text == "" && convo.KeysHaveOwnDraftClear(keys) && (!semParsed || !convo.IsSemanticCursorOnOwnRow(liveSem)) {
 			writeErrorExtra(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering", screen)
 			return
 		}
@@ -5426,7 +5426,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 			return
 		}
-	} else if (keysHasSpace(keys) && (verifiedClaude.required || still != nil || (agentKind == "codex" && (reqInstID != "" || liveCodexCallID != "")))) || keysHasCtrlU(keys) {
+	} else if (keysHasSpace(keys) && (verifiedClaude.required || still != nil || (agentKind == "codex" && (reqInstID != "" || liveCodexCallID != "")))) || convo.KeysHaveOwnDraftClear(keys) {
 		refStage = "before_key"
 		// Re-read the live screen right before sending Space or Ctrl+U and
 		// re-verify the prompt state, cursor position (for Ctrl+U), and bound
@@ -5481,7 +5481,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		spaceChanged := errors.Is(finalErr, convo.ErrMenuChanged)
 		if !spaceChanged {
-			if keysHasCtrlU(keys) {
+			if convo.KeysHaveOwnDraftClear(keys) {
 				liveAfterSem, okAfter := convo.ParseClaudePromptSemantic(afterFull)
 				if !okAfter || !convo.IsSemanticCursorOnOwnRow(liveAfterSem) {
 					spaceChanged = true

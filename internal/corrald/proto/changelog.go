@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-15",
+		Zh: []string{
+			"在卡片上修改 Claude Code 提问里终端中已输入但未提交的草稿时，主机辅助进程会在清空前核对光标仍在草稿行且题目未变，并支持逐行清空多行折行草稿。",
+		},
+		En: []string{
+			"When editing an unsent terminal draft in a Claude Code question card, the host helper now verifies the cursor is still on the draft row for the same question before clearing, and supports clearing wrapped multi-line drafts line by line.",
+		},
+	},
+	{
 		Version: "2026-12-14",
 		Zh: []string{
 			"主机辅助进程在保留旧版本目录和清理重试结果时，遇到时间相同的条目改为按名称或编号确定先后，每次清理保留的内容一致。",

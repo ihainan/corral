@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -54,7 +54,7 @@ registerHooks({
 const { readAskScreen } = await import('../src/terminal/askScreen.ts')
 const { AskPanel, OwnBox, askOn, cardDrafts, pickReview, pickWithEnter, resolveOwnRow, screenCall, submitMulti, toggleTick } = await import('../src/terminal/askCard.tsx')
 const { ApiError } = await import('../src/api.ts')
-const { NotAsShown, cursorRow, ownWords, permissionAmend, questionOwn } = await import('../src/terminal/ownWords.ts')
+const { Filled, NotAsShown, cursorRow, ownWords, permissionAmend, questionOwn } = await import('../src/terminal/ownWords.ts')
 
 const here = dirname(fileURLToPath(import.meta.url))
 const capDir = resolve(here, '..', '..', 'internal', 'convo', 'testdata', 'ask-draft')
@@ -320,14 +320,15 @@ await run('submitEditedDraftSendsCtrlUFirstThenFillThenEnter', async () => {
       },
     }
     await ownWords(target, { text: initialTxt, digest: 'd0' }, questionOwn(3), nextText, () => true)
+    const wantClear = label.includes('wrap') ? ['ctrl+e', 'ctrl+u', 'ctrl+u'] : ['ctrl+e', 'ctrl+u']
     assert.deepEqual(
       ops,
       [
-        { kind: 'reply', keys: ['ctrl+u'] },
+        { kind: 'reply', keys: wantClear },
         { kind: 'fill', text: nextText },
         { kind: 'reply', keys: ['enter'] },
       ],
-      `${label}: must clear with ctrl+u before fill and enter`,
+      `${label}: must clear with ctrl+e + ctrl+u before fill and enter`,
     )
   }
 })
@@ -407,7 +408,7 @@ await run('wrappedDraftDirectSubmitClearsRefillsAndSubmits', async () => {
     assert.deepEqual(
       ops,
       [
-        { kind: 'reply', keys: ['ctrl+u'] },
+        { kind: 'reply', keys: ['ctrl+e', 'ctrl+u', 'ctrl+u'] },
         { kind: 'fill', text: longDraft },
         { kind: 'reply', keys: ['enter'] },
       ],
@@ -462,7 +463,7 @@ await run('multiSelectEditAndClearDraftPreservesOtherTicks', async () => {
   await submitMulti(target, afterOwn, qAfter, { call: multiCall, index: 0 })
   assert.deepEqual(ops, [
     { kind: 'reply', keys: ['down'] },
-    { kind: 'reply', keys: ['ctrl+u'] },
+    { kind: 'reply', keys: ['ctrl+e', 'ctrl+u'] },
     { kind: 'fill', text: 'audit + alerts' },
     { kind: 'reply', keys: ['down'] },
     { kind: 'reply', keys: ['enter'] },
@@ -494,7 +495,8 @@ await run('tabsAndSingle5RenderPrefilledDraftInCard', () => {
       }),
     )
     assert.ok(html.includes(wantDraft), `${file}: rendered AskPanel must pre-fill draft ${wantDraft}`)
-    assert.ok(html.includes('own.terminalDraftHint'), `${file}: rendered AskPanel must include terminal draft hint`)
+    const wantHint = s.newLayout && !s.multi ? 'own.terminalDraftNoteHint' : 'own.terminalDraftHint'
+    assert.ok(html.includes(wantHint), `${file}: rendered AskPanel must include ${wantHint}`)
     if (expectTabs) {
       assert.ok(html.includes('convo-ask-tabs'), `${file}: rendered AskPanel must show question tabs`)
     }
@@ -546,7 +548,7 @@ await run('r2-1-ownWordsPinsInstanceIdAndStopsOnSwap', async () => {
       fill: async (b) => { ops.push({ kind: 'fill', text: b.text, instance_id: b.instance_id }) },
     }
     await assert.rejects(() => ownWords(target, { text: old3, digest: 'd0', instance_id: 'toolu_OLD' }, questionOwn(3), 'new answer'))
-    assert.deepEqual(ops, [{ kind: 'reply', keys: ['ctrl+u'], instance_id: 'toolu_OLD' }], 'must not fill or press enter after instance swap')
+    assert.deepEqual(ops, [{ kind: 'reply', keys: ['ctrl+e', 'ctrl+u'], instance_id: 'toolu_OLD' }], 'must not fill or press enter after instance swap')
   }
 
   // 1c: Instance swapped AFTER fill (before enter) -> zero enters.
@@ -572,7 +574,7 @@ await run('r2-1-ownWordsPinsInstanceIdAndStopsOnSwap', async () => {
     assert.deepEqual(
       ops,
       [
-        { kind: 'reply', keys: ['ctrl+u'], instance_id: 'toolu_OLD' },
+        { kind: 'reply', keys: ['ctrl+e', 'ctrl+u'], instance_id: 'toolu_OLD' },
         { kind: 'fill', text: 'new answer', instance_id: 'toolu_OLD' },
       ],
       'must not press enter after instance swap post-fill, and fill must carry pinned instance_id',
@@ -1022,6 +1024,657 @@ await run('r2-10-singleSelectDraftStartingWithCheckboxNotMulti', () => {
   assert.equal(s.own, 3)
   assert.equal(s.ownDraft, '[ ] checklist item')
   assert.equal(askOn(singleCall, s), 0, 'singleCall must still match single-select draft starting with "[ ] "')
+})
+
+// ---------------------------------------------------------------------------
+// Round 3 tests: realistic Claude Code wrapped-line Ctrl+U / Ctrl+E clearing
+// and new-layout single-select draft note hint.
+// ---------------------------------------------------------------------------
+
+// Simulates real Claude Code 2.1.335 (old) & 2.1.347 (new) AskUserQuestion input:
+// - Draft text wraps visually at `cols` columns (accounting for CJK 2-col width).
+// - Tracks caret index inside `draft`.
+// - On old layout, moving cursor away from row 3 and back puts caret in the
+//   middle of visual line 1 (matching `.brief/real/clear.txt` lines 52-58).
+// - `ctrl+e` moves caret to draft.length without changing text.
+// - `ctrl+u` deletes ONLY from the start of the visual line containing `caret`
+//   up to `caret` (not the entire wrapped draft!); no-op when already empty.
+function makeRealDraftSim({ layout = 'new', multi = false, cols = 60, initialDraft, cursorRowInit = 3, instanceId = 'tu-r3', onBeforeClearBatch }) {
+  const runeW = (ch) => {
+    const cp = ch.codePointAt(0)
+    if (cp >= 0x1100 && ((cp <= 0x115f) || cp === 0x2329 || cp === 0x232a || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x20000 && cp <= 0x3fffd))) return 2
+    return 1
+  }
+  const wrapText = (txt, avail) => {
+    if (!txt) return [{ start: 0, end: 0, text: '' }]
+    const chars = Array.from(txt)
+    // Map codepoint index -> UTF-16 offset
+    const offsets = [0]
+    for (const c of chars) offsets.push(offsets[offsets.length - 1] + c.length)
+    const lines = []
+    let i = 0
+    while (i < chars.length) {
+      let w = 0
+      let j = i
+      let lastSpace = -1
+      while (j < chars.length) {
+        const cw = runeW(chars[j])
+        if (w + cw > avail && j > i) break
+        if (chars[j] === ' ') lastSpace = j
+        w += cw
+        j++
+      }
+      if (j < chars.length && lastSpace > i) {
+        // Word-wrap at space
+        const lineStr = chars.slice(i, lastSpace).join('')
+        lines.push({ start: offsets[i], end: offsets[lastSpace + 1], text: lineStr })
+        i = lastSpace + 1
+      } else {
+        const lineStr = chars.slice(i, j).join('')
+        lines.push({ start: offsets[i], end: offsets[j], text: lineStr })
+        i = j
+      }
+    }
+    return lines
+  }
+
+  let draft = initialDraft
+  let caret = initialDraft.length
+  let curRow = cursorRowInit // 1, 2, 3, or 4 (Submit in multi)
+  let submitted = false
+  let digSeq = 1
+  const avail = cols - (multi ? 9 : 5)
+  const sent = []
+  const rule = '─'.repeat(cols)
+  const placeholder = layout === 'new' ? 'Type something else' : 'Type something.'
+
+  const setCursorRow = (nextRow) => {
+    const prevRow = curRow
+    curRow = nextRow
+    if (prevRow !== 3 && curRow === 3 && draft.length > 0) {
+      if (layout === 'old') {
+        const ls = wrapText(draft, avail)
+        // Old 2.1.335 returns caret to middle of line 1
+        caret = Math.max(1, Math.floor((ls[0]?.end ?? draft.length) / 2))
+      } else {
+        caret = draft.length
+      }
+    }
+  }
+
+  // If initialized on row 3 after simulated BACK on old layout, caller can pass cursorRowInit = 1
+  const render = () => {
+    if (submitted) return '❯ done\n● Answer recorded.'
+    const header = layout === 'new' ? 'Ask · Members' : ' ☐ Members'
+    const c = (n) => (curRow === n ? '❯ ' : '  ')
+    const lines = [rule, header, '', '│ Once enabled, how far may ordinary members go?', '']
+    if (multi) {
+      lines.push(`${c(1)}1. [ ] none (Recommended)`)
+      lines.push('     Only the owner can create scheduled tasks.')
+      lines.push(`${c(2)}2. [ ] propose`)
+      lines.push('     Members may propose; the owner confirms with a code.')
+      if (!draft) {
+        lines.push(`${c(3)}3. [ ] ${placeholder}`)
+      } else {
+        const wrapped = wrapText(draft, avail)
+        lines.push(`${c(3)}3. [✔] ${wrapped[0].text}`)
+        for (let k = 1; k < wrapped.length; k++) lines.push(`         ${wrapped[k].text}`)
+      }
+      lines.push(`${curRow === 4 ? '❯ ' : '  '}Submit`)
+    } else {
+      lines.push(`${c(1)}1. none (Recommended)`)
+      lines.push('     Only the owner can create scheduled tasks.')
+      lines.push(`${c(2)}2. propose`)
+      lines.push('     Members may propose; the owner confirms with a code.')
+      if (!draft) {
+        lines.push(`${c(3)}3. ${placeholder}`)
+      } else {
+        const wrapped = wrapText(draft, avail)
+        lines.push(`${c(3)}3. ${wrapped[0].text}`)
+        for (let k = 1; k < wrapped.length; k++) lines.push(`     ${wrapped[k].text}`)
+      }
+    }
+    if (layout === 'old') {
+      lines.push(rule)
+      lines.push('  4. Chat about this')
+    }
+    lines.push('')
+    lines.push('Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel')
+    return lines.join('\n')
+  }
+
+  let curScreen = () => ({ text: render(), digest: `d${digSeq}`, instance_id: instanceId })
+
+  let clearBatches = 0
+  const target = {
+    key: `real-sim-${layout}-${multi ? 'm' : 's'}`,
+    agent: 'claude',
+    screen: async () => curScreen(),
+    reply: async (b) => {
+      sent.push({ kind: 'keys', keys: [...(b.keys ?? [])], instance_id: b.instance_id })
+      const keys = b.keys ?? []
+      if (keys.includes('ctrl+e') || keys.includes('ctrl+u')) {
+        clearBatches++
+        if (onBeforeClearBatch) {
+          const override = onBeforeClearBatch(clearBatches, { getDraft: () => draft, setDraft: (d) => { draft = d; caret = d.length; digSeq++ } })
+          if (override === 'skip') return
+        }
+      }
+      for (const k of keys) {
+        if (k === 'down') setCursorRow(Math.min(multi ? 4 : 3, curRow + 1))
+        else if (k === 'up') setCursorRow(Math.max(1, curRow - 1))
+        else if (k === 'ctrl+e') {
+          if (curRow === 3) caret = draft.length
+        } else if (k === 'ctrl+u') {
+          if (curRow === 3 && draft.length > 0 && caret > 0) {
+            const wrapped = wrapText(draft, avail)
+            // Find the visual line containing `caret` (prefer line whose end === caret when at exact line end)
+            let lineIdx = wrapped.length - 1
+            for (let li = 0; li < wrapped.length; li++) {
+              if (caret >= wrapped[li].start && caret <= wrapped[li].end) {
+                lineIdx = li
+                if (caret < wrapped[li].end) break
+                // If caret === wrapped[li].end and not the last line, caret is at end of this line if next line doesn't start earlier
+                break
+              }
+            }
+            const ls = wrapped[lineIdx].start
+            draft = draft.slice(0, ls) + draft.slice(caret)
+            caret = ls
+          }
+        } else if (k === 'enter') {
+          if ((multi && curRow === 4) || (!multi && curRow === 3)) submitted = true
+        }
+      }
+      digSeq++
+    },
+    fill: async (b) => {
+      sent.push({ kind: 'fill', text: b.text, instance_id: b.instance_id })
+      if (curRow === 3) {
+        draft = draft.slice(0, caret) + b.text + draft.slice(caret)
+        caret += b.text.length
+      }
+      digSeq++
+    },
+  }
+
+  return {
+    target,
+    sent,
+    getDraft: () => draft,
+    isSubmitted: () => submitted,
+    lineCount: () => wrapText(draft, avail).length,
+    screen: () => curScreen(),
+  }
+}
+
+// R3-1a: 3-line wrapped English draft (2.1.347 new layout, cursor at end) -> replace & submit succeeds.
+await run('r3-1a-wrappedEnglish3LinesNewLayoutEnd', async () => {
+  const longEn = 'all members of the platform team may create scheduled tasks themselves but the owner must be told within one day'
+  const sim = makeRealDraftSim({ layout: 'new', cols: 45, initialDraft: longEn, cursorRowInit: 3 })
+  assert.ok(sim.lineCount() >= 3, `expected >= 3 wrapped lines, got ${sim.lineCount()}`)
+  const now = sim.screen()
+  await ownWords(sim.target, now, questionOwn(3), 'only admins')
+  assert.equal(sim.getDraft(), 'only admins', `draft after replace = ${JSON.stringify(sim.getDraft())}`)
+  assert.equal(sim.isSubmitted(), true)
+  const clearReq = sim.sent.find((x) => x.kind === 'keys' && x.keys.includes('ctrl+u'))
+  assert.ok(clearReq && clearReq.keys[0] === 'ctrl+e', `clear request must start with ctrl+e, got ${JSON.stringify(clearReq)}`)
+})
+
+// R3-1b: 3-line wrapped English draft (2.1.335 old layout, cursor starts on opt 1 -> moves down to row 3
+// landing caret mid-line-1 like real 2.1.335 BACK) -> ctrl+e + ctrl+u clears completely and fills!
+await run('r3-1b-wrappedEnglish3LinesOldLayoutBackMidLine1', async () => {
+  const longEn = 'all members of the platform team may create scheduled tasks themselves but the owner must be told within one day'
+  const sim = makeRealDraftSim({ layout: 'old', cols: 45, initialDraft: longEn, cursorRowInit: 1 })
+  assert.ok(sim.lineCount() >= 3)
+  const now = sim.screen()
+  await ownWords(sim.target, now, questionOwn(3), 'only admins')
+  assert.equal(sim.getDraft(), 'only admins', `old layout mid-line-1 caret must be cleared via ctrl+e + ctrl+u, got ${JSON.stringify(sim.getDraft())}`)
+  assert.equal(sim.isSubmitted(), true)
+})
+
+// R3-1c: 3-line wrapped Chinese (CJK) draft, both cursor at end and cursor away-then-back.
+await run('r3-1c-wrappedChinese3LinesBothCursorModes', async () => {
+  const longZh = '允许所有平台团队成员自行创建定时任务但是必须在一个工作日内通知群主并记录在团队文档中供大家查阅'
+  for (const [layout, cursorRowInit] of [['new', 3], ['old', 1]]) {
+    const sim = makeRealDraftSim({ layout, cols: 38, initialDraft: longZh, cursorRowInit })
+    assert.ok(sim.lineCount() >= 3, `${layout}: expected >= 3 wrapped CJK lines, got ${sim.lineCount()}`)
+    await ownWords(sim.target, sim.screen(), questionOwn(3), '仅管理员可操作')
+    assert.equal(sim.getDraft(), '仅管理员可操作', `${layout} CJK draft must be fully replaced`)
+    assert.equal(sim.isSubmitted(), true)
+  }
+})
+
+// R3-1d: 3-line wrapped URL draft, both cursor at end and cursor away-then-back.
+await run('r3-1d-wrappedURL3LinesBothCursorModes', async () => {
+  const longUrl = 'https://internal.example.com/deployments/staging/clusters/ap-east-1/namespaces/corral-system/secrets/bot-config-v2'
+  for (const [layout, cursorRowInit] of [['new', 3], ['old', 1]]) {
+    const sim = makeRealDraftSim({ layout, cols: 45, initialDraft: longUrl, cursorRowInit })
+    assert.ok(sim.lineCount() >= 3, `${layout}: expected >= 3 wrapped URL lines, got ${sim.lineCount()}`)
+    await ownWords(sim.target, sim.screen(), questionOwn(3), 'https://short.example.com/ok')
+    assert.equal(sim.getDraft(), 'https://short.example.com/ok', `${layout} URL draft must be fully replaced`)
+    assert.equal(sim.isSubmitted(), true)
+  }
+})
+
+// R3-1e: Multi-select 3-line wrapped draft (cursor at end & away-then-back) -> clears, fills, submits.
+await run('r3-1e-multiSelectWrapped3Lines', async () => {
+  const longEn = 'enable audit log exports with automatic weekly rotation and retention alerts for platform operators'
+  for (const [layout, cursorRowInit] of [['new', 3], ['old', 1]]) {
+    const sim = makeRealDraftSim({ layout, multi: true, cols: 46, initialDraft: longEn, cursorRowInit })
+    assert.ok(sim.lineCount() >= 3, `${layout} multi: expected >= 3 wrapped lines, got ${sim.lineCount()}`)
+    const now = sim.screen()
+    const afterFill = await ownWords(sim.target, now, questionOwn(3, { multi: true, submit: false }), 'audit log v2')
+    assert.equal(sim.getDraft(), 'audit log v2', `${layout} multi draft must be fully replaced`)
+    const qAfter = readAskScreen(afterFill.text)
+    assert.equal(qAfter.kind, 'question')
+    await submitMulti(sim.target, afterFill, qAfter)
+    assert.equal(sim.isSubmitted(), true)
+  }
+})
+
+// R3-1f: Very long 10+ line wrapped draft (> 8 lines, requires multiple batches of <= 9 keys each).
+await run('r3-1f-veryLong10LineDraftMultiRoundClear', async () => {
+  const tenLines = Array.from({ length: 12 }, (_, i) => `segment-${String(i + 1).padStart(2, '0')}-abcdefghij-klmnop`).join(' ')
+  const sim = makeRealDraftSim({ layout: 'new', cols: 42, initialDraft: tenLines, cursorRowInit: 3 })
+  assert.ok(sim.lineCount() >= 10, `expected >= 10 wrapped lines, got ${sim.lineCount()}`)
+  await ownWords(sim.target, sim.screen(), questionOwn(3), 'replaced clean')
+  assert.equal(sim.getDraft(), 'replaced clean')
+  assert.equal(sim.isSubmitted(), true)
+  const clearReqs = sim.sent.filter((x) => x.kind === 'keys' && x.keys.includes('ctrl+u'))
+  assert.ok(clearReqs.length >= 2, `expected >= 2 clear rounds for 10+ line draft, got ${clearReqs.length}`)
+  for (const r of clearReqs) {
+    assert.ok(r.keys.length <= 9, `single request must not exceed 9 keys, got ${r.keys.length}`)
+    assert.equal(r.keys[0], 'ctrl+e')
+    assert.ok(r.keys.slice(1).every((k) => k === 'ctrl+u'))
+  }
+})
+
+// R3-1g: User types in terminal mid-clear (after round 1 shortens, draft changes/grows instead of shortening)
+// -> stops immediately with Filled and ZERO further keys sent!
+await run('r3-1g-userTypesMidClearStopsWithZeroFurtherKeys', async () => {
+  const tenLines = Array.from({ length: 12 }, (_, i) => `segment-${String(i + 1).padStart(2, '0')}-abcdefghij-klmnop`).join(' ')
+  let sentAtUserEdit = -1
+  const sim = makeRealDraftSim({
+    layout: 'new',
+    cols: 42,
+    initialDraft: tenLines,
+    cursorRowInit: 3,
+    onBeforeClearBatch: (batchNum, ctx) => {
+      if (batchNum === 2) {
+        // Simulate user typing into the terminal between round 1 and round 2!
+        ctx.setDraft(ctx.getDraft() + ' USER_TYPED_EXTRA')
+        sentAtUserEdit = sim.sent.length
+        return 'skip'
+      }
+    },
+  })
+  // Actually inject user typing RIGHT AFTER round 1's screen is read? Even cleaner:
+  // wrap target.screen so on the read right before round 2, user has typed into the draft.
+  let clearCount = 0
+  let userInjected = false
+  const origReply = sim.target.reply
+  const origScreen = sim.target.screen
+  let simDraftOverride = null
+  const sim2 = makeRealDraftSim({ layout: 'new', cols: 42, initialDraft: tenLines, cursorRowInit: 3 })
+  const wrappedTarget = {
+    ...sim2.target,
+    reply: async (b) => {
+      if (b.keys?.includes('ctrl+u')) clearCount++
+      await sim2.target.reply(b)
+      if (clearCount === 1) {
+        // After round 1 cleared 8 lines, simulate user typing new text in terminal before next poll!
+        await sim2.target.fill({ text: ' USER_NEW_WORDS', instance_id: 'tu-r3' })
+        // Remove the synthetic fill entry from sim2.sent so sim2.sent reflects only ownWords' actions
+        sim2.sent.pop()
+        userInjected = true
+        sentAtUserEdit = sim2.sent.length
+      }
+    },
+  }
+  await assert.rejects(() => ownWords(wrappedTarget, sim2.screen(), questionOwn(3), 'replacement'), Filled)
+  assert.equal(userInjected, true)
+  assert.equal(sim2.sent.length, sentAtUserEdit, `must send ZERO further keys after user typed mid-clear, got ${JSON.stringify(sim2.sent.slice(sentAtUserEdit))}`)
+  assert.equal(sim2.isSubmitted(), false)
+  void sim; void origReply; void origScreen; void simDraftOverride
+})
+
+// R3-1h: Stuck clear (ctrl+e + ctrl+u does not shorten draft at all) -> stops with Filled and ZERO fill/enter keys.
+await run('r3-1h-stuckClearStopsWithFilled', async () => {
+  const sim = makeRealDraftSim({
+    layout: 'new',
+    cols: 45,
+    initialDraft: 'first line of text here and second line of text here and third line of text',
+    cursorRowInit: 3,
+    onBeforeClearBatch: () => 'skip',
+  })
+  await assert.rejects(() => ownWords(sim.target, sim.screen(), questionOwn(3), 'replacement'), Filled)
+  assert.equal(sim.sent.length, 1, `must stop after first non-shortening clear batch, got ${JSON.stringify(sim.sent)}`)
+  assert.equal(sim.isSubmitted(), false)
+})
+
+// R3-2: New layout (2.1.347) sets newLayout=true and shows the note warning on single-select drafts
+// (including old corrald read-only draft), while old layout (2.1.335/337) and multi-select keep the original hint.
+await run('r3-2-newLayoutSingleDraftShowsNoteHint', () => {
+  cardDrafts.clear()
+  const sNew = readAskScreen(cap('single-3.txt'))
+  const sNewTabs = readAskScreen(cap('tabs-3.txt'))
+  const sOld = readAskScreen(cap('old-3.txt'))
+  const sOldTabs = readAskScreen(cap('oldtabs-3.txt'))
+  const sMultiNew = readAskScreen(cap('multi-3.txt'))
+
+  assert.equal(sNew.kind, 'question')
+  assert.equal(sNew.newLayout, true, 'single-3.txt (2.1.347) must set newLayout=true')
+  assert.equal(sNewTabs.kind, 'question')
+  assert.equal(sNewTabs.newLayout, true, 'tabs-3.txt (2.1.347) must set newLayout=true')
+  assert.equal(sOld.kind, 'question')
+  assert.ok(!sOld.newLayout, 'old-3.txt (2.1.337) must NOT set newLayout')
+  assert.equal(sOldTabs.kind, 'question')
+  assert.ok(!sOldTabs.newLayout, 'oldtabs-3.txt (2.1.337) must NOT set newLayout')
+
+  const renderPanel = (shown, call, outdated = false) =>
+    renderToStaticMarkup(
+      React.createElement(AskPanel, {
+        call,
+        index: 0,
+        shown,
+        ownDraftCorraldOutdated: outdated,
+        target: { key: 'k-r3-2', agent: 'claude', screen: async () => ({ text: '', digest: 'd0' }), reply: async () => {}, fill: async () => {} },
+        drive: () => {},
+        busy: false,
+        alive: () => true,
+      }),
+    )
+
+  const htmlNewSingle = renderPanel(sNew, singleCall, false)
+  assert.ok(htmlNewSingle.includes('own.terminalDraftNoteHint'), 'new layout single-select draft must use own.terminalDraftNoteHint')
+  assert.ok(!htmlNewSingle.includes('own.terminalDraftHint'), 'new layout single-select draft must replace old hint')
+
+  const htmlNewSingleOldCorrald = renderPanel(sNew, singleCall, true)
+  assert.ok(htmlNewSingleOldCorrald.includes('own.oldCorraldDraftNote'), 'new layout single-select draft on old corrald must use own.oldCorraldDraftNote')
+
+  const htmlOldSingle = renderPanel(sOld, singleCall, false)
+  assert.ok(htmlOldSingle.includes('own.terminalDraftHint'), 'old layout single-select draft must keep own.terminalDraftHint')
+  assert.ok(!htmlOldSingle.includes('own.terminalDraftNoteHint'), 'old layout must NOT show note hint')
+
+  const htmlOldSingleOldCorrald = renderPanel(sOld, singleCall, true)
+  assert.ok(htmlOldSingleOldCorrald.includes('own.oldCorraldDraft'), 'old layout on old corrald must keep own.oldCorraldDraft')
+  assert.ok(!htmlOldSingleOldCorrald.includes('own.oldCorraldDraftNote'), 'old layout on old corrald must NOT show note hint')
+
+  const htmlMultiNew = renderPanel(sMultiNew, multiCall, false)
+  assert.ok(htmlMultiNew.includes('own.terminalDraftHint'), 'multi-select on new layout must keep own.terminalDraftHint (not single-select note hint)')
+  assert.ok(!htmlMultiNew.includes('own.terminalDraftNoteHint'), 'multi-select must NOT show single-select note hint')
+})
+
+// ---------------------------------------------------------------------------
+// Round 4 tests: narrow-screen corpus (36/46/52/72/100 cols), 3-line footers,
+// Chat-about-this cursor, and wrap-equivalent draft comparison across cursor move.
+// ---------------------------------------------------------------------------
+
+const narrowDir = resolve(here, '..', '..', 'internal', 'convo', 'testdata', 'ask-draft-narrow')
+const narrowCap = (name) => readFileSync(resolve(narrowDir, name), 'utf8')
+
+await run('r4-1-narrowCorpus184FixturesAllParseAsQuestion', () => {
+  const files = readdirSync(narrowDir).filter((f) => f.endsWith('.txt')).sort()
+  assert.ok(files.length >= 150, `expected >= 150 narrow fixtures, got ${files.length}`)
+  const wantLong347 = 'abc all members of the platform team may create scheduled tasks themselves but the owner must be told by message within one working day and may stop any task at once'
+  const wantLong335 = 'all members of the platform team may create scheduled tasks themselves but the owner must be told by message within one working day and may stop any task at onceabc'
+
+  for (const f of files) {
+    const raw = narrowCap(f)
+    const s = readAskScreen(raw)
+    assert.equal(s.kind, 'question', `${f}: expected kind=question, got ${s.kind}`)
+    assert.equal(s.options.length, 3, `${f}: expected 3 options, got ${s.options.length}`)
+    const is347 = f.startsWith('2.1.347-')
+    const isMulti = f.includes('-multi-')
+    assert.equal(s.multi, isMulti, `${f}: multi mismatch`)
+
+    const curOpt = s.options.find((o) => o.cursor)?.n
+    if (f.includes('-0-open')) {
+      assert.equal(curOpt, 1, `${f}: cursor must be on opt 1`)
+    } else if (f.includes('-1-opt2') || f.includes('-4-off-short') || f.includes('-6-off-long')) {
+      assert.equal(curOpt, 2, `${f}: cursor must be on opt 2`)
+    } else if (f.includes('-2-own-empty') || f.includes('-3-own-short') || f.includes('-5-own-long')) {
+      assert.equal(curOpt, 3, `${f}: cursor must be on opt 3`)
+      assert.equal(s.own, 3, `${f}: own must be 3 when cursor is on own row`)
+    } else if (f.includes('-7-after-own')) {
+      assert.equal(curOpt, undefined, `${f}: no regular option should have cursor on 7-after-own`)
+      if (isMulti) {
+        assert.equal(s.submit?.cursor, true, `${f}: multi 7-after-own must have submit.cursor=true`)
+      } else {
+        assert.equal(s.chat?.cursor, true, `${f}: legacy 7-after-own must have chat.cursor=true`)
+      }
+    }
+
+    if (isMulti) {
+      const wantTick3 =
+        f.includes('-3-own-short') || f.includes('-4-off-short') || f.includes('-5-own-long') || f.includes('-6-off-long') || f.includes('-7-after-own')
+      assert.equal(!!s.options[2].ticked, wantTick3, `${f}: opt 3 ticked mismatch`)
+    }
+
+    if (s.own === 3) {
+      if (f.includes('-0-open') || f.includes('-1-opt2') || f.includes('-2-own-empty')) {
+        assert.equal(s.ownDraft, undefined, `${f}: empty draft state must not have ownDraft`)
+      } else if (f.includes('-3-own-short') || f.includes('-4-off-short')) {
+        assert.equal(s.ownDraft, 'abc', `${f}: short ownDraft mismatch`)
+      } else if (f.includes('-5-own-long') || f.includes('-6-off-long') || f.includes('-7-after-own')) {
+        assert.equal(s.ownDraft, is347 ? wantLong347 : wantLong335, `${f}: long ownDraft mismatch`)
+      }
+    }
+    // Never leak wrapped footer words ("esc to" / "cancel") into option labels or drafts
+    for (const o of s.options) {
+      assert.ok(!/\besc to\b|\bcancel\b/i.test(o.label + ' ' + (o.desc ?? '')), `${f}: footer leaked into opt ${o.n}: ${JSON.stringify(o)}`)
+    }
+  }
+})
+
+await run('r4-2-negativeConfirmFooterMenusNotQuestion', () => {
+  const rule = '─'.repeat(52)
+  const cases = [
+    ['permission', [rule, 'Bash command', '  rm -rf /tmp/demo', 'Do you want to proceed?', '❯ 1. Yes', '  2. No', '', '  enter to confirm · esc to cancel'].join('\n')],
+    ['trust', [rule, 'Do you trust the files in this folder?', '❯ 1. Yes, proceed', '  2. No, exit', '', '  enter to confirm · esc to cancel'].join('\n')],
+    ['plan', [rule, 'Ready to code?', 'Would you like to proceed?', '❯ 1. Yes, auto-accept edits', '  2. Manually approve edits', '  3. Tell Claude what to change', '', '  enter to confirm · esc to cancel'].join('\n')],
+    ['model', [rule, 'Select model', '❯ 1. Sonnet', '  2. Opus', '', '  enter to confirm · esc to cancel'].join('\n')],
+  ]
+  for (const [name, raw] of cases) {
+    const s = readAskScreen(raw)
+    assert.notEqual(s.kind, 'question', `negative ${name} with "enter to confirm · esc to cancel" must NOT parse as question`)
+  }
+})
+
+await run('r4-3-narrowWrapShiftDirectSubmitAndReplace', async () => {
+  for (const w of ['36', '46', '52', '72', '100']) {
+    // (a) Single-select: 6-off-long -> down -> 5-own-long (wrap shifts!) -> direct Enter AND replace
+    const sOff = narrowCap(`2.1.347-${w}-single-6-off-long.txt`)
+    const sOn = narrowCap(`2.1.347-${w}-single-5-own-long.txt`)
+    const qOff = readAskScreen(sOff)
+    assert.equal(qOff.kind, 'question', `single ${w} off must parse`)
+    const logRef = { call: singleCall, index: 0 }
+
+    // Direct unmodified submit via pickWithEnter
+    {
+      let cur = sOff
+      let seq = 0
+      const ops = []
+      const target = {
+        key: `r4-s-direct-${w}`,
+        agent: 'claude',
+        screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-wrap' }),
+        reply: async (b) => {
+          ops.push(b.keys)
+          if (b.keys?.every((k) => k === 'down')) cur = sOn
+          else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+        },
+        fill: async () => {},
+      }
+      const res = await pickWithEnter(target, { text: sOff, digest: 'd0', instance_id: 'tu-wrap' }, qOff, 3, logRef)
+      assert.ok(res.text.includes('Recorded.'), `single ${w} direct submit must finish`)
+      assert.deepEqual(ops, [['down'], ['enter']], `single ${w} direct submit keys`)
+    }
+
+    // Replace via ownWords (down -> ctrl+e + ctrl+u's -> fill -> enter)
+    {
+      const emptyOn = narrowCap(`2.1.347-${w}-single-2-own-empty.txt`)
+      const filledOn = emptyOn.replace('Type something else', 'new concise answer')
+      let cur = sOff
+      let seq = 0
+      const ops = []
+      const target = {
+        key: `r4-s-replace-${w}`,
+        agent: 'claude',
+        screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-wrap' }),
+        reply: async (b) => {
+          ops.push({ kind: 'keys', keys: b.keys })
+          if (b.keys?.every((k) => k === 'down')) cur = sOn
+          else if (b.keys?.includes('ctrl+u')) cur = emptyOn
+          else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+        },
+        fill: async (b) => {
+          ops.push({ kind: 'fill', text: b.text })
+          cur = filledOn
+        },
+      }
+      await ownWords(target, { text: sOff, digest: 'd0', instance_id: 'tu-wrap' }, questionOwn(3), 'new concise answer')
+      assert.equal(ops[0].keys.join(','), 'down', `single ${w} replace must move down first`)
+      assert.equal(ops[1].keys[0], 'ctrl+e', `single ${w} replace must clear with ctrl+e+ctrl+u`)
+      assert.equal(ops[ops.length - 1].keys.join(','), 'enter', `single ${w} replace must finish with enter`)
+    }
+
+    // Genuine content drift on 5-own-long MUST still stop with NotAsShown and ZERO further keys!
+    {
+      const tamperedOn = sOn.replace('at once', 'at once X')
+      let cur = sOff
+      let seq = 0
+      const ops = []
+      const target = {
+        key: `r4-s-drift-${w}`,
+        agent: 'claude',
+        screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-wrap' }),
+        reply: async (b) => {
+          ops.push(b.keys)
+          if (b.keys?.every((k) => k === 'down')) cur = tamperedOn
+        },
+        fill: async () => { ops.push(['FILL_SHOULD_NOT_RUN']) },
+      }
+      await assert.rejects(
+        () => ownWords(target, { text: sOff, digest: 'd0', instance_id: 'tu-wrap' }, questionOwn(3), 'new concise answer'),
+        NotAsShown,
+      )
+      assert.deepEqual(ops, [['down']], `single ${w} genuine drift must stop after down with zero clear/fill/enter`)
+    }
+
+    // (b) Multi-select: 6-off-long -> down -> 5-own-long (wrap shifts!) -> replace + submitMulti
+    const mOff = narrowCap(`2.1.347-${w}-multi-6-off-long.txt`)
+    const mOn = narrowCap(`2.1.347-${w}-multi-5-own-long.txt`)
+    const mEmpty = narrowCap(`2.1.347-${w}-multi-2-own-empty.txt`)
+    const mFilled = mEmpty.replace('[ ] Type something else', '[✔] audit v2')
+    const mSub = mFilled.replace('❯ 3. [✔] audit v2', '  3. [✔] audit v2').replace('       Submit', '  ❯    Submit')
+    {
+      let cur = mOff
+      let seq = 0
+      const ops = []
+      const target = {
+        key: `r4-m-replace-${w}`,
+        agent: 'claude',
+        screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-mwrap' }),
+        reply: async (b) => {
+          ops.push({ kind: 'keys', keys: b.keys })
+          if (b.keys?.every((k) => k === 'down')) {
+            if (cur === mOff) cur = mOn
+            else if (cur === mFilled) cur = mSub
+          } else if (b.keys?.includes('ctrl+u')) cur = mEmpty
+          else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+        },
+        fill: async (b) => {
+          ops.push({ kind: 'fill', text: b.text })
+          cur = mFilled
+        },
+      }
+      const afterFill = await ownWords(target, { text: mOff, digest: 'd0', instance_id: 'tu-mwrap' }, questionOwn(3, { multi: true, submit: false }), 'audit v2')
+      const qAfter = readAskScreen(afterFill.text)
+      assert.equal(qAfter.kind, 'question', `multi ${w} after fill must parse`)
+      await submitMulti(target, afterFill, qAfter, { call: multiCall, index: 0 })
+      assert.equal(ops[ops.length - 1].keys.join(','), 'enter', `multi ${w} must finish with enter on Submit`)
+    }
+  }
+})
+
+await run('r4-4-legacyChatAboutThisCursorActions', async () => {
+  const sChat = narrowCap('2.1.335-52-tabs-7-after-own.txt')
+  const sOwn = narrowCap('2.1.335-52-tabs-5-own-long.txt')
+  const sOpt1 = sOwn
+    .replace('  1. none (Recommended)', '❯ 1. none (Recommended)')
+    .replace('❯ 3.  all members', '  3.  all members')
+  const sEmpty = narrowCap('2.1.335-52-tabs-2-own-empty.txt')
+  const sFilled = sEmpty.replace('Type something.', 'custom v2')
+  const qChat = readAskScreen(sChat)
+  assert.equal(qChat.kind, 'question')
+  assert.equal(qChat.chat?.cursor, true)
+  const logRef = { call: tabsCall, index: 0 }
+
+  // (a) Select option 1 from Chat about this -> 3x up -> enter
+  {
+    let cur = sChat
+    let seq = 0
+    const ops = []
+    const target = {
+      key: 'r4-chat-opt1',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-chat' }),
+      reply: async (b) => {
+        ops.push(b.keys)
+        if (b.keys?.join(',') === 'up,up,up') cur = sOpt1
+        else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+      },
+    }
+    await pickWithEnter(target, { text: sChat, digest: 'd0', instance_id: 'tu-chat' }, qChat, 1, logRef)
+    assert.deepEqual(ops, [['up', 'up', 'up'], ['enter']], 'from Chat about this to opt 1 must send 3 ups then enter')
+  }
+
+  // (b) Unmodified direct submit of row 3 from Chat about this -> 1x up -> enter
+  {
+    let cur = sChat
+    let seq = 0
+    const ops = []
+    const target = {
+      key: 'r4-chat-direct',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-chat' }),
+      reply: async (b) => {
+        ops.push(b.keys)
+        if (b.keys?.join(',') === 'up') cur = sOwn
+        else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+      },
+    }
+    await pickWithEnter(target, { text: sChat, digest: 'd0', instance_id: 'tu-chat' }, qChat, 3, logRef)
+    assert.deepEqual(ops, [['up'], ['enter']], 'from Chat about this to row 3 direct submit must send 1 up then enter')
+  }
+
+  // (c) Replace row 3 from Chat about this -> 1x up -> ctrl+e+ctrl+u's -> fill -> enter
+  {
+    let cur = sChat
+    let seq = 0
+    const ops = []
+    const target = {
+      key: 'r4-chat-replace',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-chat' }),
+      reply: async (b) => {
+        ops.push({ kind: 'keys', keys: b.keys })
+        if (b.keys?.join(',') === 'up') cur = sOwn
+        else if (b.keys?.includes('ctrl+u')) cur = sEmpty
+        else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+      },
+      fill: async (b) => {
+        ops.push({ kind: 'fill', text: b.text })
+        cur = sFilled
+      },
+    }
+    await ownWords(target, { text: sChat, digest: 'd0', instance_id: 'tu-chat' }, questionOwn(3), 'custom v2')
+    assert.deepEqual(ops[0], { kind: 'keys', keys: ['up'] }, 'from Chat about this ownWords must move up 1 first')
+    assert.equal(ops[1].keys[0], 'ctrl+e')
+    assert.equal(ops[ops.length - 1].keys.join(','), 'enter')
+  }
 })
 
 if (failures.length) {

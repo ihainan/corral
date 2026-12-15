@@ -439,6 +439,51 @@ function rawRowKey(q: Q, n: number): string | undefined {
   return rows.map((r) => r.trim()).filter(Boolean).join('\n')
 }
 
+// Wrap-equivalent comparison for two '\n'-joined raw row keys: requires every
+// intra-line character to match verbatim and tolerates 0 or 1 space ONLY at
+// visual wrap seams so cursor-width reflow never causes false stops while any
+// genuine edit or mid-line whitespace change still stops.
+function wrapEquivRaw(a: string | undefined, b: string | undefined): boolean {
+  if (a === b) return a !== undefined
+  if (!a || !b) return false
+  const la = a.split('\n').map((s) => s.trim()).filter(Boolean)
+  const lb = b.split('\n').map((s) => s.trim()).filter(Boolean)
+  if (!la.length || !lb.length) return false
+  let ai = 0
+  let ak = 0
+  let bi = 0
+  let bk = 0
+  let aSeam = false
+  let bSeam = false
+  while (ai < la.length && bi < lb.length) {
+    if (la[ai][ak] === lb[bi][bk]) {
+      ak++
+      bk++
+      aSeam = false
+      bSeam = false
+    } else if (aSeam && lb[bi][bk] === ' ') {
+      bk++
+      aSeam = false
+    } else if (bSeam && la[ai][ak] === ' ') {
+      ak++
+      bSeam = false
+    } else {
+      return false
+    }
+    if (ak >= la[ai].length) {
+      ai++
+      ak = 0
+      aSeam = ai < la.length
+    }
+    if (bk >= lb[bi].length) {
+      bi++
+      bk = 0
+      bSeam = bi < lb.length
+    }
+  }
+  return ai === la.length && bi === lb.length
+}
+
 function answerStateOf(q: Q, log?: AskLog): AnswerState {
   const { ownN } = resolveOwnRow(q, log)
   const ticks = new Map<number, boolean>()
@@ -459,7 +504,7 @@ function sameAnswerState(x: Q, expected: AnswerState): boolean {
     const ownOpt = x.options.find((o) => o.n === expected.ownN)
     if (ownOpt) {
       if (expected.ownTicked !== undefined && !!ownOpt.ticked !== expected.ownTicked) return false
-      if (expected.ownRaw !== undefined && rawRowKey(x, expected.ownN) !== expected.ownRaw) return false
+      if (expected.ownRaw !== undefined && !wrapEquivRaw(rawRowKey(x, expected.ownN), expected.ownRaw)) return false
     }
   }
   for (const o of x.options) {
@@ -486,7 +531,7 @@ export async function pickWithEnter(
 ): Promise<Screen> {
   const pin = now.instance_id
   const sameInst = (x: Screen) => !pin || x.instance_id === pin
-  const draftOK = (x: Q) => expectedOwnRaw === undefined || rawRowKey(x, n) === expectedOwnRaw
+  const draftOK = (x: Q) => expectedOwnRaw === undefined || wrapEquivRaw(rawRowKey(x, n), expectedOwnRaw)
   let s = now
   let reflows = 0
   let moves = 0
@@ -508,9 +553,12 @@ export async function pickWithEnter(
   for (;;) {
     const q = at(s)
     if (!sameInst(s) || !sameQ(q, q0, log) || !draftOK(q)) throw new NotAsShown()
-    const cur = q.options.find((o) => o.cursor)?.n
+    const lastN = q.options[q.options.length - 1]?.n ?? q.options.length
+    const submitRow = lastN + 1
+    const chatRow = q.submit ? lastN + 2 : lastN + 1
+    const cur = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : q.chat?.cursor ? chatRow : undefined)
     const { ownN } = resolveOwnRow(q, log)
-    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== ownN && expectedOwnRaw === undefined) {
+    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== ownN && !q.chat?.cursor && !q.submit?.cursor && expectedOwnRaw === undefined) {
       const choice = q.options.find((o) => o.n === n)?.label
       try {
         return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin, choice)
@@ -586,7 +634,8 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     if (!sameInst(s) || !sameQ(q, q0, log) || !sameAnswerState(q, baseState)) throw new NotAsShown()
     const lastN = q.options[q.options.length - 1]?.n
     const submitRow = lastN !== undefined ? lastN + 1 : q.options.length + 1
-    const curRow = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : undefined)
+    const chatRow = q.submit ? submitRow + 1 : submitRow
+    const curRow = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : q.chat?.cursor ? chatRow : undefined)
     const was = q.options.find((p) => p.n === n)
     if (!was) {
       if (!log || moves >= 4) throw new Unsure()
@@ -622,9 +671,9 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     // first so sending a digit never types into the text input.
     const cur = q.options.find((o) => o.cursor)?.n
     const { ownN } = resolveOwnRow(q, log)
-    if ((ownN !== undefined && cur === ownN) || q.submit?.cursor) {
+    if ((ownN !== undefined && cur === ownN) || q.submit?.cursor || q.chat?.cursor) {
       if (moves >= 4) throw new Unsure()
-      const fromRow = q.submit?.cursor ? submitRow : cur!
+      const fromRow = q.chat?.cursor ? chatRow : q.submit?.cursor ? submitRow : cur!
       const d = n - fromRow
       if (d === 0) throw new Unsure()
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
@@ -714,6 +763,28 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
       }
     }
     if (subMoves >= 4) throw new Unsure()
+    if (q.chat?.cursor) {
+      try {
+        s = await step(
+          target,
+          s,
+          ['up'],
+          (x, raw) => sameInst(raw) && sameQ(x, q0, log) && sameAnswerState(x, baseState) && !!x.submit?.cursor,
+          pin,
+          undefined,
+          (raw) => {
+            if (!sameInst(raw)) return true
+            const rx = at(raw)
+            return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
+          },
+        )
+        subMoves++
+        continue
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+    }
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
     const lastN = q.options[q.options.length - 1]?.n ?? q.options.length
@@ -838,7 +909,7 @@ export function AskPanel({
     if (busy) return
     drive((now) => {
       if (!sameQ(at(now), shown, logRef)) throw new Unsure()
-      const direct = !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside
+      const direct = !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside && !shown.chat?.cursor && !shown.submit?.cursor
       return pickWithEnter(withAlive(target, alive), now, shown, n, logRef, direct)
     })
   }
@@ -942,7 +1013,7 @@ export function AskPanel({
             <div className="convo-ask-text convo-ask-own">
               <input className="input" value={ownDraft} readOnly aria-label={t('own.answer')} />
               <p className="convo-ask-hint">
-                {t('own.oldCorraldDraft')}
+                {t(shown.newLayout ? 'own.oldCorraldDraftNote' : 'own.oldCorraldDraft')}
                 <ToTerminal />
               </p>
             </div>
@@ -952,7 +1023,7 @@ export function AskPanel({
               goLabel={t('own.useThis')}
               defaultValue={ownDraft}
               preserveDirtyOnClear
-              hint={ownDraft ? t('own.terminalDraftHint') : undefined}
+              hint={ownDraft ? t(shown.newLayout ? 'own.terminalDraftNoteHint' : 'own.terminalDraftHint') : undefined}
               keep={ownKeep}
               busy={busy}
               onTyped={onTyped}
@@ -975,7 +1046,7 @@ export function AskPanel({
           )
         ) : ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill ? null : (
           <p className="convo-ask-hint">
-            {ownDraft ? t('ask.ownDraftInTerminal', { draft: ownDraft }) : t('ask.ownInTerminal')}
+            {ownDraft ? t(!ask.multi && shown.newLayout ? 'ask.ownDraftInTerminalNote' : 'ask.ownDraftInTerminal', { draft: ownDraft }) : t('ask.ownInTerminal')}
             <ToTerminal />
           </p>
         ))}

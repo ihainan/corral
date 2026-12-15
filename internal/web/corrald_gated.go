@@ -118,8 +118,9 @@ func (s *Server) corraldHasPaneAnswerFeature(sess *term.Session, feature string)
 }
 
 // corraldNeedsOwnDraftUpdate reports whether this session is backed by a
-// connected corrald daemon that lacks FeatureReplyOwnDraft (so ctrl+u must be
-// refused rather than sent to an older daemon without cursor-on-own-row checks).
+// connected corrald daemon that lacks FeatureReplyOwnDraft (so own-draft clear
+// sequences must be refused rather than sent to an older daemon without
+// cursor-on-own-row checks).
 func (s *Server) corraldNeedsOwnDraftUpdate(sess *term.Session) bool {
 	if s == nil || sess == nil || sess.HostID <= 0 {
 		return false
@@ -130,15 +131,6 @@ func (s *Server) corraldNeedsOwnDraftUpdate(sess *term.Session) bool {
 	}
 	hello := cl.LastHello()
 	return hello == nil || !hello.HasFeature(proto.FeatureReplyOwnDraft)
-}
-
-func keysHasCtrlU(keys []string) bool {
-	for _, k := range keys {
-		if k == "ctrl+u" || k == "C-u" || k == "c-u" {
-			return true
-		}
-	}
-	return false
 }
 
 func gatedCapName(gate string) string {
@@ -523,7 +515,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			return finalOut, enterErr
 		}
-		isCtrlUReply := lenSpec == "keys" && isReplyGate(req.Gate) && keysHasCtrlU(req.Keys)
+		isCtrlUReply := lenSpec == "keys" && isReplyGate(req.Gate) && convo.KeysHaveOwnDraftClear(req.Keys)
 		if isCtrlUReply {
 			var steps sync.WaitGroup
 			steps.Add(1)
@@ -653,7 +645,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		return out, err
 	}
 
-	if lenSpec == "keys" && isReplyGate(req.Gate) && keysHasCtrlU(req.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+	if lenSpec == "keys" && isReplyGate(req.Gate) && convo.KeysHaveOwnDraftClear(req.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
 		if req.RefusalOut != nil {
 			*req.RefusalOut = &gatedRefusalMeta{
 				Stage:    "pre_submit",

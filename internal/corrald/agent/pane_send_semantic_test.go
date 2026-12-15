@@ -968,4 +968,107 @@ func TestPaneSendReplyGateCtrlUVerifiesCursorOnOwnRow(t *testing.T) {
 			t.Fatalf("reply: ctrl+u on own row sent keys = %v, want [ctrl+u]", gotSent)
 		}
 	})
+
+	t.Run("reply_gate_refuses_standalone_ctrl_e_with_zero_sends", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return onDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now().Add(2 * time.Second)),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+e"},
+			Gate:    "reply:" + steadyDigest([]byte(onDraft)),
+		})
+		if res.Exit == 0 || res.KeysSent != 0 {
+			t.Fatalf("reply: standalone ctrl+e = %+v, want nonzero exit and keysSent=0", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 0 {
+			t.Fatalf("reply: standalone ctrl+e sent keys = %v, want none", gotSent)
+		}
+	})
+
+	t.Run("sem_gate_ctrl_e_and_multi_ctrl_u_clears_3_line_wrapped_draft", func(t *testing.T) {
+		mk3 := func(lines []string) string {
+			out := []string{
+				strings.Repeat("─", 60),
+				"Ask · Members",
+				"",
+				"│ Once enabled, how far may ordinary members go?",
+				"",
+				"  1. none (Recommended)",
+				"     Only the owner can create scheduled tasks.",
+				"  2. propose",
+				"     Members may propose; the owner confirms with a code.",
+			}
+			if len(lines) == 0 {
+				out = append(out, "❯ 3. Type something else")
+			} else {
+				out = append(out, "❯ 3. "+lines[0])
+				for _, l := range lines[1:] {
+					out = append(out, "     "+l)
+				}
+			}
+			out = append(out, "", "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel")
+			return strings.Join(out, "\n")
+		}
+		s3 := mk3([]string{"first line of wrapped draft", "second line of wrapped draft", "third line of wrapped draft"})
+		s2 := mk3([]string{"first line of wrapped draft", "second line of wrapped draft"})
+		s1 := mk3([]string{"first line of wrapped draft"})
+		s0 := mk3(nil)
+		sem3, ok := convo.ParseClaudePromptSemantic(s3)
+		if !ok {
+			t.Fatal("parse s3 failed")
+		}
+		askLog := `{"type":"assistant","cwd":"/repo","message":{"content":[{"type":"tool_use","id":"toolu_r3_sem_clear","name":"AskUserQuestion","input":{"questions":[{"header":"Members","question":"Once enabled, how far may ordinary members go?","multiSelect":false,"options":[{"label":"none (Recommended)","description":"Only the owner can create scheduled tasks."},{"label":"propose","description":"Members may propose; the owner confirms with a code."}]}]}}]}}` + "\n"
+		env := newSemTestEnv(t, askLog, func(readIdx int, sent []string) string {
+			ctrlUs := 0
+			for _, k := range sent {
+				if k == "ctrl+u" {
+					ctrlUs++
+				}
+			}
+			switch ctrlUs {
+			case 0:
+				return s3
+			case 1:
+				return s2
+			case 2:
+				return s1
+			default:
+				return s0
+			}
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:       proto.NewOpID(time.Now().Add(3 * time.Second)),
+			Mode:       "herdr",
+			Socket:     env.sock,
+			Pane:       "w1:p1",
+			PID:        env.pid,
+			Start:      env.start,
+			SID:        env.sid,
+			LenSpec:    "keys",
+			Keys:       []string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u"},
+			Gate:       makeSemGate(sem3, "toolu_r3_sem_clear", ""),
+			LogPath:    env.logPath,
+			PromptKind: string(sem3.Kind),
+		})
+		if res.Exit != 0 || res.KeysSent != 4 {
+			t.Fatalf("sem: ctrl+e + 3x ctrl+u = %+v, want exit=0 keysSent=4", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if strings.Join(gotSent, ",") != "ctrl+e,ctrl+u,ctrl+u,ctrl+u" {
+			t.Fatalf("sent keys = %v, want [ctrl+e ctrl+u ctrl+u ctrl+u]", gotSent)
+		}
+	})
 }

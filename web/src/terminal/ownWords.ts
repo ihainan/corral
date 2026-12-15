@@ -41,7 +41,7 @@ function activeLines(text: string): string[] {
 export function cursorRow(text: string): { n: number; rest: string; line: string } | null {
   const lines = activeLines(text)
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (SUBMIT_LINE.test(lines[i]) && lines[i].includes('❯')) return null
+    if ((SUBMIT_LINE.test(lines[i]) || CHAT_LINE.test(lines[i])) && lines[i].includes('❯')) return null
     const m = /^\s*❯\s*(\d+)\. (.*)$/.exec(lines[i])
     if (m) return { n: Number(m[1]), rest: m[2].replace(/\s+$/, ''), line: lines[i] }
   }
@@ -75,17 +75,119 @@ function readRowParts(text: string, n: number, requireCursor: boolean): { n: num
   const parts = [rest.trim()]
   let wrapped = false
   for (let j = idx + 1; j < lines.length; j++) {
-    if (!isRowContLine(lines[j])) break
+    if (!isRowContLine(lines[j]) || isWrappedFootStart(lines, j)) break
     parts.push(lines[j].trim())
     wrapped = true
   }
   return { n, rest, parts: parts.filter(Boolean), wrapped, cursor }
 }
 
-function sameRowParts(a: string[] | undefined, b: string[] | undefined): boolean {
-  if (!a || !b || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
+// Wrap-equivalent comparison of visual lines in a row: preserves checkbox ticks
+// and every intra-line character verbatim, allowing 0 or 1 space ONLY at visual
+// line-wrap seams so cursor-width reflow never causes false NotAsShown stops
+// while any real character edit or mid-line space change still stops.
+export function wrapEquivParts(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (!a || !b) return false
+  const norm = (xs: string[]) => {
+    const out = xs.map((s) => s.trim()).filter(Boolean)
+    if (!out.length) return null
+    const m = /^(\[[ ✔✓xX]\])\s*(.*)$/.exec(out[0])
+    let box = ''
+    if (m) {
+      box = m[1]
+      if (m[2]) out[0] = m[2]
+      else out.shift()
+    }
+    return { box, lines: out }
+  }
+  const na = norm(a)
+  const nb = norm(b)
+  if (!na || !nb || na.box !== nb.box) return false
+  const la = na.lines
+  const lb = nb.lines
+  let ai = 0
+  let ak = 0
+  let bi = 0
+  let bk = 0
+  let aSeam = false
+  let bSeam = false
+  while (ai < la.length && bi < lb.length) {
+    if (la[ai][ak] === lb[bi][bk]) {
+      ak++
+      bk++
+      aSeam = false
+      bSeam = false
+    } else if (aSeam && lb[bi][bk] === ' ') {
+      bk++
+      aSeam = false
+    } else if (bSeam && la[ai][ak] === ' ') {
+      ak++
+      bSeam = false
+    } else {
+      return false
+    }
+    if (ak >= la[ai].length) {
+      ai++
+      ak = 0
+      aSeam = ai < la.length
+    }
+    if (bk >= lb[bi].length) {
+      bi++
+      bk = 0
+      bSeam = bi < lb.length
+    }
+  }
+  return ai === la.length && bi === lb.length
+}
+
+function stripOwnParts(parts: string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < parts.length; i++) {
+    let p = parts[i].replace(/\s+$/, '')
+    if (i === 0) p = p.replace(/^\[[ ✔✓xX]\]\s*/, '')
+    if (p) out.push(p)
+  }
+  return out
+}
+
+// Reports whether nextParts is a strictly shorter prefix of prevParts
+// (allowing 0/1 space differences only at wrap seams between visual lines).
+function isStrictShortenedParts(prevParts: string[], nextParts: string[]): boolean {
+  const prev = stripOwnParts(prevParts)
+  const next = stripOwnParts(nextParts)
+  if (!prev.length || !next.length) return false
+  const prevLen = prev.reduce((s, p) => s + p.length, 0)
+  const nextLen = next.reduce((s, p) => s + p.length, 0)
+  if (nextLen >= prevLen) return false
+  let pi = 0
+  let pk = 0
+  let ni = 0
+  let nk = 0
+  while (ni < next.length) {
+    if (nk >= next[ni].length) {
+      ni++
+      nk = 0
+      continue
+    }
+    while (pi < prev.length && pk >= prev[pi].length) {
+      pi++
+      pk = 0
+    }
+    if (pi >= prev.length) return false
+    if (next[ni][nk] === prev[pi][pk]) {
+      nk++
+      pk++
+      continue
+    }
+    if (nk === 0 && ni > 0 && prev[pi][pk] === ' ') {
+      pk++
+      continue
+    }
+    if (pk === 0 && pi > 0 && next[ni][nk] === ' ') {
+      nk++
+      continue
+    }
+    return false
   }
   return true
 }
@@ -114,32 +216,47 @@ export function wrappedPartsMatch(parts: string[], want: string): boolean {
   return pos === want.length
 }
 
-function cursorPos(text: string): { n: number; rest: string; isSubmit?: boolean } | null {
+function cursorPos(text: string): { n: number; rest: string; kind: 'opt' | 'submit' | 'chat' } | null {
   const lines = activeLines(text)
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (CHAT_LINE.test(lines[i]) && lines[i].includes('❯')) {
+      let hasSubmit = false
+      for (let j = i - 1; j >= 0; j--) {
+        if (!lines[j].trim() || isRule(lines[j])) continue
+        if (SUBMIT_LINE.test(lines[j])) {
+          hasSubmit = true
+          continue
+        }
+        const m = OPT_LINE.exec(lines[j])
+        if (m) return { n: Number(m[2]) + (hasSubmit ? 2 : 1), rest: '', kind: 'chat' }
+      }
+      return null
+    }
     if (SUBMIT_LINE.test(lines[i]) && lines[i].includes('❯')) {
       for (let j = i - 1; j >= 0; j--) {
         const m = OPT_LINE.exec(lines[j])
-        if (m) return { n: Number(m[2]) + 1, rest: '', isSubmit: true }
+        if (m) return { n: Number(m[2]) + 1, rest: '', kind: 'submit' }
         if (isRule(lines[j])) break
       }
       return null
     }
   }
-  return cursorRow(text)
+  const cr = cursorRow(text)
+  return cr ? { n: cr.n, rest: cr.rest, kind: 'opt' } : null
 }
 
 function stripRowAndCont(lines: string[], n: number): string[] {
   const row = new RegExp(`^\\s*❯?\\s*${n}\\. `)
   const out: string[] = []
   let skipping = false
-  for (const l of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]
     if (row.test(l)) {
       skipping = true
       continue
     }
     if (skipping) {
-      if (isRowContLine(l)) continue
+      if (isRowContLine(l) && !isWrappedFootStart(lines, i)) continue
       skipping = false
     }
     out.push(l)
@@ -154,7 +271,7 @@ function stripRowAndCont(lines: string[], n: number): string[] {
 // status bars, Tips, and changing footer hints never cause false refusals.
 // For other prompts (plan / permission amend), known footers, live spinners,
 // blinking bullets, and bottom agent-list ages are normalized.
-const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: .*)?)$/i
+const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: (?:[~./\\]|[A-Za-z]:\\)\S.*)?)$/i
 const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions/i
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
 const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
@@ -186,7 +303,7 @@ const GUTTER_LINE = /^[ \t]*│/
 const REVIEW_HD = /^[ \t]*Review your answers[ \t]*$/
 const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
 const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$/
-const CHAT_LINE = /^[ \t]*(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
+const CHAT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
 const BG_MODE = /^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])/
 const BG_FOOTER = /\d+ background (?:task|agent|shell)s?|\d+ local agents?|↓ to manage|ctrl\+o to expand|ctrl\+t to hide/
 const BG_STATUS = /│.*(?:Ctx |\$\d)|(?:Ctx |\$\d).*│/
@@ -197,12 +314,82 @@ const isBoxTopLine = (l: string) => !l.includes('❯') && !l.includes('✂') && 
 const isScrollHint = (l: string) => SCROLL_HINT.test(l.replace(/^[ \t\u00a0]*│[ \t\u00a0]?/, '').trim())
 const isFoot = (l: string): boolean => {
   const t = l.trim()
-  if (!t || t.includes('❯')) return false
-  if (/^ctrl\+g to edit in Vim(?: [·•] .*)?$/i.test(t)) return true
+  if (!t || t.includes('❯') || /^[·•]|[·•]$/.test(t)) return false
+  if (/^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$/i.test(t)) return true
   const parts = t.split(/[·•]/).map((p) => p.trim()).filter(Boolean)
   return parts.length > 0 && parts.every((p) => HINT_SEG.test(p))
 }
 const isBgFooter = (l: string) => !l.includes('❯') && !OPT_LINE.test(l) && (BG_MODE.test(l) || BG_FOOTER.test(l) || BG_STATUS.test(l))
+
+function isFootPartLine(l: string): boolean {
+  const t = l.trim()
+  if (!t || l.includes('❯') || OPT_LINE.test(l) || SUBMIT_LINE.test(l) || CHAT_LINE.test(l)) return false
+  if (isRule(l) || isBoxLine(l) || isScrollHint(l) || SPINNER.test(l) || isBgFooter(l)) return false
+  return true
+}
+
+function matchJoinedFoot(parts: string[]): string | null {
+  if (!parts.length) return null
+  if (parts.length === 1) return isFoot(parts[0]) ? parts[0] : null
+  const sp = parts.join(' ')
+  if (isFoot(sp)) return sp
+  const tight = parts.join('')
+  if (isFoot(tight)) return tight
+  const seams = parts.length - 1
+  if (seams <= 5) {
+    const combos = 1 << seams
+    for (let mask = 1; mask < combos - 1; mask++) {
+      let s = parts[0]
+      for (let i = 0; i < seams; i++) {
+        s += ((mask >> i) & 1 ? ' ' : '') + parts[i + 1]
+      }
+      if (isFoot(s)) return s
+    }
+  }
+  return null
+}
+
+// Match the longest wrapped key-hint block ending at index `end` (up to 6 lines).
+function joinWrappedFootEnd(lines: string[], end: number): { start: number; text: string } | null {
+  if (end < 0 || end >= lines.length || !isFootPartLine(lines[end])) return null
+  let lo = end
+  const minLo = Math.max(0, end - 5)
+  while (lo > minLo && isFootPartLine(lines[lo - 1])) lo--
+  for (let s = lo; s <= end; s++) {
+    const parts: string[] = []
+    for (let i = s; i <= end; i++) parts.push(lines[i].trim())
+    const matched = matchJoinedFoot(parts)
+    if (matched) return { start: s, text: matched }
+  }
+  return null
+}
+
+function isWrappedFootStart(lines: string[], start: number): boolean {
+  if (start < 0 || start >= lines.length || !isFootPartLine(lines[start])) return false
+  if (isFoot(lines[start])) return true
+  const maxEnd = Math.min(lines.length - 1, start + 5)
+  const parts = [lines[start].trim()]
+  for (let e = start + 1; e <= maxEnd; e++) {
+    if (!isFootPartLine(lines[e])) break
+    parts.push(lines[e].trim())
+    if (matchJoinedFoot(parts)) return true
+  }
+  return false
+}
+
+function stripWrappedFootLines(lines: string[]): string[] {
+  const drop = new Array<boolean>(lines.length).fill(false)
+  for (let k = lines.length - 1; k >= 0; ) {
+    const hit = joinWrappedFootEnd(lines, k)
+    if (hit) {
+      for (let i = hit.start; i <= k; i++) drop[i] = true
+      k = hit.start - 1
+    } else {
+      k--
+    }
+  }
+  return lines.filter((_, i) => !drop[i])
+}
 
 function isWrappedTabContOK(s: string): boolean {
   if (!s.trim() || s.includes('❯') || GUTTER_LINE.test(s)) return false
@@ -280,6 +467,8 @@ export function extractAskRegion(text: string): string[] | null {
   let k = n - 1
   let sawAskHint = false
   let sawChat = false
+  let chatCursor = 0
+  let chatLineIdx = -1
   while (k >= 0) {
     const l = lines[k]
     if (!l.trim()) {
@@ -299,51 +488,11 @@ export function extractAskRegion(text: string): string[] | null {
       }
       break
     }
-    if (isFoot(l)) {
-      if (NAV_HINT.test(l)) sawAskHint = true
-      k--
+    const footHit = joinWrappedFootEnd(lines, k)
+    if (footHit) {
+      if (NAV_HINT.test(footHit.text)) sawAskHint = true
+      k = footHit.start - 1
       continue
-    }
-    if (k >= 1 && !l.includes('❯') && !OPT_LINE.test(l) && lines[k - 1].trim() && !lines[k - 1].includes('❯') && !OPT_LINE.test(lines[k - 1])) {
-      const prev = lines[k - 1].trim()
-      const cur = l.trim()
-      const js = prev + ' ' + cur
-      const jt = prev + cur
-      if (isFoot(js)) {
-        if (NAV_HINT.test(js)) sawAskHint = true
-        k -= 2
-        continue
-      }
-      if (isFoot(jt)) {
-        if (NAV_HINT.test(jt)) sawAskHint = true
-        k -= 2
-        continue
-      }
-    }
-    if (
-      k >= 2 &&
-      !l.includes('❯') &&
-      !OPT_LINE.test(l) &&
-      lines[k - 1].trim() &&
-      !lines[k - 1].includes('❯') &&
-      !OPT_LINE.test(lines[k - 1]) &&
-      lines[k - 2].trim() &&
-      !lines[k - 2].includes('❯') &&
-      !OPT_LINE.test(lines[k - 2])
-    ) {
-      const p2 = lines[k - 2].trim()
-      const p1 = lines[k - 1].trim()
-      const cur = l.trim()
-      let matched3 = false
-      for (const joined of [`${p2} ${p1} ${cur}`, `${p2}${p1}${cur}`, `${p2} ${p1}${cur}`, `${p2}${p1} ${cur}`]) {
-        if (isFoot(joined)) {
-          if (NAV_HINT.test(joined)) sawAskHint = true
-          k -= 3
-          matched3 = true
-          break
-        }
-      }
-      if (matched3) continue
     }
     if (isRule(l) || isBoxLine(l) || isScrollHint(l)) {
       k--
@@ -351,6 +500,10 @@ export function extractAskRegion(text: string): string[] | null {
     }
     if (CHAT_LINE.test(l)) {
       sawChat = true
+      if (l.includes('❯')) {
+        chatCursor++
+        chatLineIdx = k
+      }
       k--
       continue
     }
@@ -413,7 +566,8 @@ export function extractAskRegion(text: string): string[] | null {
       }
     }
   }
-  if (badOpt || optCount < 2 || lastNum !== 1 || cursorCount + submitCursor !== 1 || firstOpt <= 0) return null
+  if (badOpt || optCount < 2 || lastNum !== 1 || cursorCount + submitCursor + chatCursor !== 1 || firstOpt <= 0) return null
+  const sliceEnd = chatCursor === 1 && chatLineIdx > end ? chatLineIdx : end
   const tabLimit = Math.max(0, firstOpt - 60)
   let firstNonBlank = -1
   let nonBlankCount = 0
@@ -437,14 +591,14 @@ export function extractAskRegion(text: string): string[] | null {
       NEW_MULTI_TAB.test(lines[firstNonBlank]) ||
       NEW_LONE_TAB.test(lines[firstNonBlank])
     ) {
-      return lines.slice(firstNonBlank, end + 1)
+      return lines.slice(firstNonBlank, sliceEnd + 1)
     }
     const endIdx = wrappedTabEnd(lines, firstNonBlank, firstOpt)
     if (endIdx >= 0) {
       for (let j = endIdx + 1; j < firstOpt; j++) {
         const l = lines[j]
         if (l.trim() && !isScrollHint(l) && !isBoxLine(l)) {
-          return lines.slice(firstNonBlank, end + 1)
+          return lines.slice(firstNonBlank, sliceEnd + 1)
         }
       }
     }
@@ -473,12 +627,16 @@ function stripBottomAgentAges(lines: string[]): string[] {
 export function frame(text: string, n: number): string {
   const region = extractAskRegion(text)
   if (region) {
-    return stripRowAndCont(region, n)
+    let end = region.length
+    while (end > 0 && (!region[end - 1].trim() || CHAT_LINE.test(region[end - 1]) || isRule(region[end - 1]))) {
+      end--
+    }
+    return stripRowAndCont(region.slice(0, end), n)
       .map((l) => l.replace('❯', ' ').replace(/\s+$/, ''))
       .join('\n')
       .trim()
   }
-  const lines = stripBottomAgentAges(text.replace(/\r/g, '').split('\n'))
+  const lines = stripWrappedFootLines(stripBottomAgentAges(text.replace(/\r/g, '').split('\n')))
   return stripRowAndCont(lines, n)
     .filter((l) => !isFoot(l) && !SPINNER.test(l))
     // (Its tool's bullet blinks while it waits; a rule may carry a hint that
@@ -504,7 +662,7 @@ export function wholeRow(text: string, n: number): boolean {
   }
   if (i < 0) return false
   const next = lines[i + 1] ?? ''
-  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || SUBMIT_LINE.test(next) || isLineRule(next) || isFoot(next) || CHAT_LINE.test(next)
+  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || SUBMIT_LINE.test(next) || isLineRule(next) || isFoot(next) || isWrappedFootStart(lines, i + 1) || CHAT_LINE.test(next)
 }
 
 const isLineRule = (l: string) => !l.includes('❯') && !l.includes('✂') && HINT_RULE.test(l)
@@ -594,7 +752,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // (A screen cut short — more of it than the gateway keeps — cannot be told
   // the same: what changed may be in the part cut off; refused at each read — review513.)
   const same = (x: Screen) => sameInst(x) && normFrame(x.text) === base && alive()
-  const sameInitialRow = (x: Screen) => sameRowParts(readRowParts(x.text, r.n, false)?.parts, baseRow.parts)
+  const sameInitialRow = (x: Screen) => wrapEquivParts(readRowParts(x.text, r.n, false)?.parts, baseRow.parts)
   // (From the screen as it is now — the one shown was read a while ago, as
   // the words were being written — where it is still the prompt shown.)
   let s: Screen
@@ -608,19 +766,19 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   for (let guard = 0; guard < 4; guard++) {
     const at = cursorPos(s.text)
     if (!at || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
-    if (!at.isSubmit && at.n === r.n) break
+    if (at.kind === 'opt' && at.n === r.n) break
     const d = r.n - at.n
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = at.n + (d > 0 ? keys.length : -keys.length)
     const from = at.n
-    const fromSub = !!at.isSubmit
+    const fromKind = at.kind
     s = await press(
       target,
       s,
       keys,
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && !cursorPos(x.text)?.isSubmit,
+      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && cursorPos(x.text)?.kind === 'opt',
       () => new NotAsShown(),
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && !!cursorPos(x.text)?.isSubmit === fromSub,
+      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && cursorPos(x.text)?.kind === fromKind,
       pin,
     )
   }
@@ -641,19 +799,51 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     if (!at || at.n !== r.n || !same(s)) throw new NotAsShown()
   }
   // If an unsent draft already sits in the row, verify it STILL matches the
-  // user's clicked snapshot before clearing with Ctrl+U so newer terminal
-  // edits are never overwritten.
+  // user's clicked snapshot before clearing so newer terminal edits are never
+  // overwritten. Real Claude Code clears only the visual line before the caret
+  // on Ctrl+U (and legacy 2.1.33x returns the caret to the middle of line 1),
+  // so each round sends Ctrl+E followed by up to 8 Ctrl+U keys (matching the
+  // visible draft line count, capped by the 9-key request limit) until empty.
   if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
-    if (!sameInitialRow(s)) throw new NotAsShown()
-    s = await press(
-      target,
-      s,
-      r.clearKeys,
-      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest) && wholeRow(x.text, r.n),
-      () => new Filled(),
-      (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n,
-      pin,
-    )
+    let expectedParts = baseRow.parts
+    const MAX_CLEAR_ROUNDS = 12 // 12 * 8 = 96 visual lines (> 1000 CJK chars at 40 cols)
+    for (let round = 0; round < MAX_CLEAR_ROUNDS; round++) {
+      const curRow = readRowParts(s.text, r.n, true)
+      at = cursorRow(s.text)
+      if (!at || at.n !== r.n || !curRow || !same(s)) throw round === 0 ? new NotAsShown() : new Filled()
+      if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
+      if (!wrapEquivParts(curRow.parts, expectedParts)) throw round === 0 ? new NotAsShown() : new Filled()
+      if (round === 0) expectedParts = curRow.parts
+      const nCtrlU = Math.min(8, Math.max(1, curRow.parts.length))
+      const clearBatch = ['ctrl+e', ...Array(nCtrlU).fill('ctrl+u')]
+      try {
+        s = await press(
+          target,
+          s,
+          clearBatch,
+          (x) => {
+            if (!same(x)) return false
+            const cx = cursorRow(x.text)
+            if (!cx || cx.n !== r.n) return false
+            if (r.ready(cx.rest) && wholeRow(x.text, r.n)) return true
+            const rx = readRowParts(x.text, r.n, true)
+            return !!rx && isStrictShortenedParts(expectedParts, rx.parts)
+          },
+          () => new Filled(),
+          (x) => same(x) && cursorRow(x.text)?.n === r.n && wrapEquivParts(readRowParts(x.text, r.n, true)?.parts, expectedParts),
+          pin,
+        )
+      } catch (e) {
+        if (round > 0 && e instanceof NotAsShown) throw new Filled()
+        throw e
+      }
+      at = cursorRow(s.text)
+      if (!at || at.n !== r.n || !same(s)) throw new Filled()
+      if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
+      const nextRow = readRowParts(s.text, r.n, true)
+      if (!nextRow || !isStrictShortenedParts(expectedParts, nextRow.parts)) throw new Filled()
+      expectedParts = nextRow.parts
+    }
     at = cursorRow(s.text)
     if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s)) throw new Filled()
     if (!text.trim() && r.submit === false) return s
@@ -715,7 +905,7 @@ export const questionOwn = (n: number, opts?: { multi?: boolean; submit?: boolea
         n,
         ready: (r) => /^\[ \]\s+Type something(?:\s+else)?\.?$/i.test(r),
         keys: [],
-        clearKeys: ['ctrl+u'],
+        clearKeys: ['ctrl+e', 'ctrl+u'],
         filled: (t) => '[✔] ' + t,
         submit: opts.submit ?? false,
         allowTabToggle: true,
@@ -724,7 +914,7 @@ export const questionOwn = (n: number, opts?: { multi?: boolean; submit?: boolea
         n,
         ready: (r) => /^Type something(?:\s+else)?\.?$/i.test(r),
         keys: [],
-        clearKeys: ['ctrl+u'],
+        clearKeys: ['ctrl+e', 'ctrl+u'],
         filled: (t) => t,
         submit: opts?.submit ?? true,
       }

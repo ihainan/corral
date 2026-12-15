@@ -57,28 +57,32 @@ const (
 )
 
 var (
-	menuSGRRe           = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
-	menuBroadScopeRe    = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
-	menuNumberedRowRe   = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
-	menuScrolledRowRe   = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*(?:[❯›>▶→●◉])?|[❯›>▶→●◉]\s*[↑↓])\s*[1-9][.)]\s+`)
-	menuMoreLineRe      = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
-	menuKeyHintRe       = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|quit|exit|dismiss|navigate|add|submit|interrupt)|[\s·•|])`)
-	menuHintOrBlankRe   = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
-	menuBetweenRuleRe   = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
-	menuCursorFootRe    = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
-	menuCursorRowRe     = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	menuChoiceHeadRe    = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
-	menuChoiceHeadNumRe = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+`)
-	menuDescribesRe     = regexp.MustCompile(`(?i)to navigate|to switch|space to toggle|enter to (?:select|submit)`)
-	menuOwnAnswerRe     = regexp.MustCompile(`(?i)^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$`)
-	menuCheckboxRe      = regexp.MustCompile(`^\[([ ✔✓xX])\]\s+`)
-	menuNumPrefixRe     = regexp.MustCompile(`^[1-9][.)]\s+`)
-	menuAnyNumPrefixRe  = regexp.MustCompile(`^[0-9]+[.)]\s+`)
-	menuBlinkingMarkRe  = regexp.MustCompile(`^([ \t]*)(?:●|⏺)`)
-	menuSpinnerLineRe   = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
-	menuCodexHintRe     = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|\^c|ctrl\+[a-z]|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|select)\b`)
-	menuCodexCleanRe    = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
-	menuASCIIWordRe     = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
+	menuSGRRe               = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+	menuBroadScopeRe        = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
+	menuNumberedRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
+	menuScrolledRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*(?:[❯›>▶→●◉])?|[❯›>▶→●◉]\s*[↑↓])\s*[1-9][.)]\s+`)
+	menuMoreLineRe          = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
+	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|back|quit|exit|dismiss|navigate|add|submit|interrupt)|[\s·•|])`)
+	menuHintOrBlankRe       = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
+	menuBetweenRuleRe       = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
+	menuCursorFootRe        = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
+	menuCursorRowRe         = regexp.MustCompile(`^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$`)
+	menuChoiceHeadRe        = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?`)
+	menuChoiceHeadNumRe     = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+`)
+	menuChoiceHeadBaseRe    = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s(?:\[[ ✔✓xX]\]\s)?`)
+	menuChoiceHeadNumBaseRe = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s`)
+	menuNarrowConfirmCueRe  = regexp.MustCompile(`(?i)\benter\s+to\s+confirm\b`)
+	menuCheckboxChoiceRe    = regexp.MustCompile(`^[\s│|]*(?:[❯›])?\s*[1-9][.)]\s+\[[ ✔✓xX]\]\s+\S`)
+	menuDescribesRe         = regexp.MustCompile(`(?i)to navigate|to switch|space to toggle|enter to (?:select|submit)`)
+	menuOwnAnswerRe         = regexp.MustCompile(`(?i)^(?:(?:\[[ ✔✓xX]\]\s+)?Type something(?:\s+else)?\.?|Chat about this)$`)
+	menuCheckboxRe          = regexp.MustCompile(`^\[([ ✔✓xX])\]\s+`)
+	menuNumPrefixRe         = regexp.MustCompile(`^[1-9][.)]\s+`)
+	menuAnyNumPrefixRe      = regexp.MustCompile(`^[0-9]+[.)]\s+`)
+	menuBlinkingMarkRe      = regexp.MustCompile(`^([ \t]*)(?:●|⏺)`)
+	menuSpinnerLineRe       = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
+	menuCodexHintRe         = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|\^c|ctrl\+[a-z]|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|select)\b`)
+	menuCodexCleanRe        = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
+	menuASCIIWordRe         = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
 
 	// Claude Code AskUserQuestion side-by-side preview box and footer chrome.
 	// Kept in exact parity with web/src/terminal/menu.ts.
@@ -1143,29 +1147,37 @@ func menuGoesOnMode(lines []string, i int, beside, codex bool) bool {
 			if hn := menuChoiceHeadNumRe.FindString(lines[j]); hn != "" {
 				headNumLen = len([]rune(hn))
 			}
+			headBaseLen := headLen
+			if hb := menuChoiceHeadBaseRe.FindString(lines[j]); hb != "" {
+				headBaseLen = len([]rune(hb))
+			}
+			headNumBaseLen := headNumLen
+			if hnb := menuChoiceHeadNumBaseRe.FindString(lines[j]); hnb != "" {
+				headNumBaseLen = len([]rune(hnb))
+			}
 			// If lines[j] is itself an indented numbered continuation line (no
 			// cursor/scroll arrow and deeper than lines[i]'s indent), keep walking
 			// up to the enclosing option row.
 			if !strings.Contains(head, "❯") && !strings.Contains(head, "›") && !menuScrolledRowRe.MatchString(lines[j]) &&
-				menuLead(lines[j]) >= lead && headNumLen > lead {
+				menuLead(lines[j]) >= lead && headNumBaseLen > lead {
 				continue
 			}
 			if codex {
-				return lead >= headNumLen
+				return lead >= headNumBaseLen
 			}
 			dualScrollCursor := (strings.Contains(head, "❯") || strings.Contains(head, "›")) &&
 				(strings.Contains(head, "↑") || strings.Contains(head, "↓"))
 			if beside {
-				minLead := headNumLen - 1
+				minLead := headNumBaseLen - 1
 				if dualScrollCursor {
-					minLead = headNumLen - 3
+					minLead = headNumBaseLen - 3
 				}
 				return lead >= minLead && lead <= headLen
 			}
-			if dualScrollCursor && (lead == headLen-2 || lead == headNumLen-2) {
+			if dualScrollCursor && (lead == headLen-2 || lead == headNumLen-2 || lead == headBaseLen-2 || lead == headNumBaseLen-2) {
 				return true
 			}
-			return lead == headLen || lead == headNumLen
+			return lead == headLen || lead == headNumLen || lead == headBaseLen || lead == headNumBaseLen
 		}
 		if !menuMoreLineRe.MatchString(lines[j]) {
 			return false
@@ -1219,18 +1231,13 @@ func isMenuTrailingLineBelowPreview(lines []string, i int) bool {
 	if i > 0 && menuNotesContRe.MatchString(l) && menuNotesHintRe.MatchString(lines[i-1]) {
 		return true
 	}
+	if _, _, ok := JoinWrappedAskKeyHint(lines, i); ok {
+		return true
+	}
 	if i > 0 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 		!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) {
 		a, b := strings.TrimSpace(lines[i-1]), strings.TrimSpace(l)
-		if menuKeyHintRe.MatchString(a+" "+b) || IsAskKeyHintLine(a+" "+b) || IsAskKeyHintLine(a+b) {
-			return true
-		}
-	}
-	if i > 1 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
-		!strings.Contains(lines[i-1], "❯") && !menuNumberedRowRe.MatchString(lines[i-1]) &&
-		!strings.Contains(lines[i-2], "❯") && !menuNumberedRowRe.MatchString(lines[i-2]) {
-		a, b, c := strings.TrimSpace(lines[i-2]), strings.TrimSpace(lines[i-1]), strings.TrimSpace(l)
-		if a != "" && b != "" && c != "" && (IsAskKeyHintLine(a+" "+b+" "+c) || IsAskKeyHintLine(a+b+c) || IsAskKeyHintLine(a+" "+b+c) || IsAskKeyHintLine(a+b+" "+c)) {
+		if menuKeyHintRe.MatchString(a + " " + b) {
 			return true
 		}
 	}
@@ -1443,6 +1450,51 @@ func menuHasCueInTail(lines []string, start, end int, re *regexp.Regexp) bool {
 				return true
 			}
 		}
+		if st, joined, ok := JoinWrappedAskKeyHint(lines, i); ok && st >= start && re.MatchString(joined) {
+			return true
+		}
+	}
+	return false
+}
+
+// menuHasNarrowAskConfirmCue recognizes narrow (<80 col) Claude Code 2.1.347
+// AskUserQuestion footers ("enter to confirm · esc to cancel") ONLY when genuine
+// Ask structure (an Ask tab bar or >=2 checkbox rows + Submit/Next) appears
+// directly above it, keeping permission/trust/plan//model menus rejected.
+func menuHasNarrowAskConfirmCue(lines []string, end int) bool {
+	if end > len(lines) {
+		end = len(lines)
+	}
+	cueStart := end - 12
+	if cueStart < 0 {
+		cueStart = 0
+	}
+	if !menuHasCueInTail(lines, cueStart, end, menuNarrowConfirmCueRe) {
+		return false
+	}
+	lim := end - 40
+	if lim < 0 {
+		lim = 0
+	}
+	hasSubmit := false
+	checkboxOpts := 0
+	for i := end - 1; i >= lim; i-- {
+		l := lines[i]
+		if strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "• ") || strings.HasPrefix(l, "■ ") || strings.HasPrefix(l, "⎿ ") {
+			break
+		}
+		if isAskTabBarAt(lines, i, end) {
+			return true
+		}
+		if menuSubmitRowRe.MatchString(l) {
+			hasSubmit = true
+		}
+		if menuCheckboxChoiceRe.MatchString(l) {
+			checkboxOpts++
+		}
+		if hasSubmit && checkboxOpts >= 2 {
+			return true
+		}
 	}
 	return false
 }
@@ -1498,7 +1550,7 @@ func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexSc
 		if start < 0 {
 			start = 0
 		}
-		if menuHasCueInTail(lines, start, len(lines), menuDescribesRe) {
+		if menuHasCueInTail(lines, start, len(lines), menuDescribesRe) || menuHasNarrowAskConfirmCue(lines, len(lines)) {
 			if q, ok := parseNumberedChoiceMenu(lines, true, false, false, false, allowScrolledSlice); ok {
 				for _, o := range q.Options {
 					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
@@ -1530,7 +1582,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		if cueStart < 0 {
 			cueStart = 0
 		}
-		if menuHasCueInTail(lines, cueStart, end, menuAskFooterCueRe) {
+		if menuHasCueInTail(lines, cueStart, end, menuAskFooterCueRe) || menuHasNarrowAskConfirmCue(lines, end) {
 			hasAskFooter = true
 		} else {
 			for i := cueStart; i < end; i++ {
@@ -1620,11 +1672,21 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				footerLimit++
 				continue
 			}
+			if st, joined, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
+				if strings.Contains(strings.ToLower(joined), "space to toggle") {
+					hasSpaceToggle = true
+				}
+				hasFooterCue = true
+				span := end - st
+				end = st
+				totalSkipped += span
+				footerLimit++
+				continue
+			}
 			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
 				a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-				if a != "" && b != "" && !IsAskKeyHintLine(a) && !isCompleteMenuFooter(a) &&
-					(IsAskKeyHintLine(a+" "+b) || IsAskKeyHintLine(a+b) || isCompleteMenuFooter(a+" "+b)) {
+				if a != "" && b != "" && !IsAskKeyHintLine(a) && !isCompleteMenuFooter(a) && isCompleteMenuFooter(a+" "+b) {
 					if strings.Contains(strings.ToLower(a+" "+b), "space to toggle") {
 						hasSpaceToggle = true
 					}
@@ -1635,28 +1697,20 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 					continue
 				}
 			}
-			if end >= 3 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
-				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) &&
-				!strings.Contains(lines[end-3], "❯") && !menuNumberedRowRe.MatchString(lines[end-3]) {
-				a, b, c := strings.TrimSpace(lines[end-3]), strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-				if a != "" && b != "" && c != "" && (IsAskKeyHintLine(a+" "+b+" "+c) || IsAskKeyHintLine(a+b+c) || IsAskKeyHintLine(a+" "+b+c) || IsAskKeyHintLine(a+b+" "+c)) {
-					if strings.Contains(strings.ToLower(a+" "+b+" "+c), "space to toggle") {
-						hasSpaceToggle = true
-					}
-					hasFooterCue = true
-					end -= 3
-					totalSkipped += 3
-					footerLimit++
-					continue
-				}
-			}
 		}
-		if !hasAskFooter && end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
-			!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
-			a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-			if a != "" && b != "" {
-				joined := a + " " + b
-				if IsAskKeyHintLine(joined) || IsAskKeyHintLine(a+b) || (!IsAskKeyHintLine(a) && isCompleteMenuFooter(joined)) {
+		if !hasAskFooter {
+			if st, _, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
+				hasFooterCue = true
+				span := end - st
+				end = st
+				totalSkipped += span
+				footerLimit++
+				continue
+			}
+			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
+				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
+				a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
+				if a != "" && b != "" && !IsAskKeyHintLine(a) && isCompleteMenuFooter(a+" "+b) {
 					end -= 2
 					totalSkipped += 2
 					footerLimit++
@@ -2048,7 +2102,8 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				if d := joinOwnDraftRowsWithCols(draftRows, draftIndents, screenCols); !semOwnTypeRe.MatchString(d) {
 					ownDraft = d
 				}
-			} else if isCheckboxMenu && submitIdx >= 0 && hasNewAskTabAbove && lastOpt.Checkbox && lastOpt.Checked && isBare {
+			} else if isCheckboxMenu && submitIdx >= 0 && hasNewAskTabAbove && lastOpt.Checkbox && lastOpt.Checked &&
+				(isBare || ownDraftLooksWrappedPromptOpt(PromptOption{Rows: draftRows, RowIndents: draftIndents}, screenCols)) {
 				ownNum = lastOpt.Number
 				if d := joinOwnDraftRowsWithCols(draftRows, draftIndents, screenCols); !semOwnTypeRe.MatchString(d) {
 					ownDraft = d
@@ -4125,6 +4180,7 @@ func StepSemanticKey(
 		stepModeToggle
 		stepModeTab
 		stepModeClearOwn
+		stepModeClearOwnEnd
 	)
 	mode := stepModeTerminal
 	wantIdx := curSem.SelectedIndex
@@ -4141,6 +4197,11 @@ func StepSemanticKey(
 	}
 
 	switch normKey {
+	case "ctrl+e", "c-e":
+		if !curOnOwn {
+			return curSem, ErrPromptStateChanged
+		}
+		mode = stepModeClearOwnEnd
 	case "ctrl+u", "c-u":
 		if !curOnOwn {
 			return curSem, ErrPromptStateChanged
@@ -4200,7 +4261,7 @@ func StepSemanticKey(
 	// (single-select digit, Esc) OR multi-select digit key: if the cursor moved
 	// onto "Type something" or the prompt changed since initial verification,
 	// sending a digit would type into the text box or act on the wrong prompt.
-	if mode == stepModeTerminal || isDigit || mode == stepModeClearOwn {
+	if mode == stepModeTerminal || isDigit || mode == stepModeClearOwn || mode == stepModeClearOwnEnd {
 		if verifyInstance != nil {
 			if err := verifyInstance(ctx); err != nil {
 				return curSem, err
@@ -4226,7 +4287,7 @@ func StepSemanticKey(
 				return nowSem, ErrPromptStateChanged
 			}
 		}
-		if mode == stepModeClearOwn && !isSemanticOwnOption(nowSem, nowSem.SelectedIndex) {
+		if (mode == stepModeClearOwn || mode == stepModeClearOwnEnd) && !isSemanticOwnOption(nowSem, nowSem.SelectedIndex) {
 			return nowSem, ErrPromptStateChanged
 		}
 	}
@@ -4297,26 +4358,124 @@ func StepSemanticKey(
 			if nextSem.Kind != curSem.Kind || nextSem.Question != curSem.Question {
 				return nextSem, nil
 			}
-		case stepModeClearOwn:
-			if !sameSemanticPromptExceptOwn(curSem, nextSem) {
+		case stepModeClearOwnEnd:
+			if !SameSemanticPromptExceptOwn(curSem, nextSem) {
 				return nextSem, ErrPromptChanged
 			}
 			if nextSem.SelectedIndex == curSem.SelectedIndex &&
 				isSemanticOwnOption(nextSem, nextSem.SelectedIndex) &&
-				nextSem.OwnDraft == "" &&
-				semOwnTypeRe.MatchString(nextSem.Options[nextSem.SelectedIndex].Label) {
+				nextSem.OwnDraft == curSem.OwnDraft {
 				return nextSem, nil
+			}
+		case stepModeClearOwn:
+			if !SameSemanticPromptExceptOwn(curSem, nextSem) {
+				return nextSem, ErrPromptChanged
+			}
+			if nextSem.SelectedIndex == curSem.SelectedIndex &&
+				isSemanticOwnOption(nextSem, nextSem.SelectedIndex) {
+				if nextSem.OwnDraft == "" && semOwnTypeRe.MatchString(nextSem.Options[nextSem.SelectedIndex].Label) {
+					return nextSem, nil
+				}
+				if curSem.OwnDraft != "" && isStrictOwnDraftShorten(curSem.OwnDraft, nextSem.OwnDraft) {
+					return nextSem, nil
+				}
 			}
 		}
 	}
 	return lastSem, ErrStepNotApplied
 }
 
-// sameSemanticPromptExceptOwn reports whether a and b describe the same
+func isOwnDraftCtrlE(k string) bool {
+	l := strings.ToLower(strings.TrimSpace(k))
+	return l == "ctrl+e" || l == "c-e"
+}
+
+func isOwnDraftCtrlU(k string) bool {
+	l := strings.ToLower(strings.TrimSpace(k))
+	return l == "ctrl+u" || l == "c-u"
+}
+
+// KeysHaveOwnDraftClear reports whether keys contain any own-answer draft clear
+// key (ctrl+e / C-e or ctrl+u / C-u).
+func KeysHaveOwnDraftClear(keys []string) bool {
+	for _, k := range keys {
+		if isOwnDraftCtrlE(k) || isOwnDraftCtrlU(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsValidOwnDraftClearKeys reports whether keys form a valid own-answer draft
+// clear sequence: at most one ctrl+e (C-e) first, followed by 1+ ctrl+u (C-u)
+// keys, with total length <= 9 and no other keys. Standalone ctrl+e is rejected.
+func IsValidOwnDraftClearKeys(keys []string) bool {
+	if len(keys) == 0 || len(keys) > 9 {
+		return false
+	}
+	i := 0
+	if isOwnDraftCtrlE(keys[0]) {
+		i = 1
+	}
+	if i >= len(keys) {
+		return false
+	}
+	for ; i < len(keys); i++ {
+		if !isOwnDraftCtrlU(keys[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictOwnDraftShorten(prev, next string) bool {
+	prev = strings.TrimSpace(prev)
+	next = strings.TrimSpace(next)
+	if prev == "" || next == "" {
+		return false
+	}
+	pr := []rune(prev)
+	nr := []rune(next)
+	nonSpace := func(rs []rune) int {
+		n := 0
+		for _, r := range rs {
+			if r != ' ' && r != '\t' {
+				n++
+			}
+		}
+		return n
+	}
+	if nonSpace(nr) >= nonSpace(pr) {
+		return false
+	}
+	pi, ni := 0, 0
+	for ni < len(nr) {
+		if pi >= len(pr) {
+			return false
+		}
+		if nr[ni] == pr[pi] {
+			ni++
+			pi++
+			continue
+		}
+		if pr[pi] == ' ' {
+			pi++
+			continue
+		}
+		if nr[ni] == ' ' {
+			ni++
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// SameSemanticPromptExceptOwn reports whether a and b describe the same
 // AskUserQuestion prompt (kind, tabs, question, and all non-own options and
 // their checkbox ticks), ignoring changes to the own-answer row's draft text
 // and its own checkbox state.
-func sameSemanticPromptExceptOwn(a, b *PromptSemantic) bool {
+func SameSemanticPromptExceptOwn(a, b *PromptSemantic) bool {
 	if a == nil || b == nil || a.Kind != b.Kind || a.HasSubmitTab != b.HasSubmitTab {
 		return false
 	}

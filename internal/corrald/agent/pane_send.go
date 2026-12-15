@@ -1620,6 +1620,11 @@ func (r *gatedRun) sendReplyClearOwn(moved bool, sendClear func(context.Context)
 	if !parsed || !convo.IsSemanticCursorOnOwnRow(sem) {
 		return 20
 	}
+	if moved && r.initialReplyScreen != "" {
+		if initSem, initOK := convo.ParseClaudePromptSemantic(r.initialReplyScreen); !initOK || !convo.SameSemanticPromptExceptOwn(initSem, sem) {
+			return 20
+		}
+	}
 	if err := sendClear(r.ctx); err != nil {
 		if errors.Is(err, errMenuPaneMoved) {
 			return exitTmuxPaneMoved
@@ -1690,7 +1695,10 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				moved = true
 				continue
 			}
-			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "C-u" || k == "ctrl+u") {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveOwnDraftClear(r.p.Keys) {
+				if !convo.IsValidOwnDraftClearKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
 				if code := r.sendReplyClearOwn(moved, func(ctx context.Context) error {
 					if _, ok := r.verifyTmuxOwnership(); !ok {
 						return errMenuPaneMoved
@@ -1883,7 +1891,10 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				moved = true
 				continue
 			}
-			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "C-u" || k == "ctrl+u") {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && convo.KeysHaveOwnDraftClear(r.p.Keys) {
+				if !convo.IsValidOwnDraftClearKeys(r.p.Keys) {
+					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
+				}
 				if code := r.sendReplyClearOwn(moved, func(ctx context.Context) error {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {

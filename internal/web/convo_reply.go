@@ -354,7 +354,7 @@ func replyPress(mode string, keys []string) []string {
 	if mode == "herdr" {
 		return keys
 	}
-	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "ctrl+u": "C-u"}
+	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "ctrl+e": "C-e", "ctrl+u": "C-u"}
 	out := make([]string, len(keys))
 	for i, k := range keys {
 		if t, ok := tmux[k]; ok {
@@ -383,7 +383,6 @@ func validReplyKeys(keys []string) bool {
 		return false
 	}
 	hasDigit := false
-	hasCtrlU := false
 	for _, k := range keys {
 		if !replyKeys[k] {
 			return false
@@ -391,13 +390,16 @@ func validReplyKeys(keys []string) bool {
 		if len(k) == 1 && k[0] >= '0' && k[0] <= '9' {
 			hasDigit = true
 		}
-		if k == "ctrl+u" {
-			hasCtrlU = true
-		}
 	}
-	// Digit keys and ctrl+u (clearing an own-answer draft) must be sent alone
-	// so they cannot be combined with navigation or Enter in one request.
-	if hasDigit || hasCtrlU {
+	// Own-answer draft clear sequences (optional leading ctrl+e followed by 1+
+	// ctrl+u, up to 9 keys) may not mix with other keys; standalone ctrl+e is
+	// rejected because it has a different meaning in permission popups.
+	if convo.KeysHaveOwnDraftClear(keys) {
+		return convo.IsValidOwnDraftClearKeys(keys)
+	}
+	// Digit keys must be sent alone so they cannot be combined with navigation
+	// or Enter in one request.
+	if hasDigit {
 		return len(keys) == 1
 	}
 	if len(keys) <= 4 {

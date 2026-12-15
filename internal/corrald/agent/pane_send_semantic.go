@@ -345,6 +345,9 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 	if curSem == nil {
 		return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", nil)
 	}
+	if convo.KeysHaveOwnDraftClear(r.p.Keys) && !convo.IsValidOwnDraftClearKeys(r.p.Keys) {
+		return r.refusalResult(21, "pre_submit", 0, 0, "bad_request", curSem)
+	}
 
 	errToExitReason := func(err error, sent int) (int, string) {
 		reason := "screen_changed"

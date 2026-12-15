@@ -1,0 +1,45 @@
+
+           Claude Code v2.1.335
+ ▐▛███▛█   Opus 5.5
+▝▜██████▀  API Usage Billing
+ ▝▝   ▝▝   ~/project
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────
+←  ☐ Members  ☐ Region  ✔ Submit  →
+
+│ The scheduled task plugin is
+│ deployed to the test cluster but
+│ not enabled yet: a setting has to
+│ be added to the bot's config
+│ secret, and reading the secret was
+│ blocked by permissions. Once
+│ enabled, how far may ordinary
+│ members go? (After you confirm,
+│ run the enable script with the
+│ option; it restarts the bot.)
+
+❯ 1. none (Recommended)
+     Only the owner can create
+     scheduled tasks.
+  2. propose
+     Members may propose; the owner
+     confirms with a code.
+  3. Type something.
+────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to
+navigate · Esc to cancel

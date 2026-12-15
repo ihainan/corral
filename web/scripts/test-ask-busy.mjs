@@ -125,6 +125,7 @@ function loadAskCardRuntime(hooks) {
     transpileDecl(askCardFile, 'MAX_REFLOW_RETRIES'),
     transpileDecl(askCardFile, 'resolveOwnRow'),
     transpileDecl(askCardFile, 'rawRowKey'),
+    transpileDecl(askCardFile, 'wrapEquivRaw'),
     transpileDecl(askCardFile, 'answerStateOf'),
     transpileDecl(askCardFile, 'sameAnswerState'),
     transpileDecl(askCardFile, 'pickWithEnter'),

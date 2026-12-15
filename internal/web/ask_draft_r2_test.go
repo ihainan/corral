@@ -231,3 +231,102 @@ func TestReplyAskDraftCorraldOwnDraftFeatureGate(t *testing.T) {
 		}
 	})
 }
+
+func TestReplyAskDraftCtrlEAndMultiCtrlU(t *testing.T) {
+	onDraft := makeClaudeAskDraftScreen(true, "draft text")
+	offDraft := makeClaudeAskDraftScreen(false, "draft text")
+
+	oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != "reply_own_draft" {
+			oldFeatures = append(oldFeatures, feat)
+		}
+	}
+
+	t.Run("ssh_ctrl_e_and_ctrl_u_on_own_row_succeeds", func(t *testing.T) {
+		f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r3_ssh_ok"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusOK {
+			t.Fatalf("ssh ctrl+e+ctrl+u status = %d body=%v, want 200 OK", st, resp)
+		}
+		if f.sshSendCalls.Load() != 1 {
+			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("ssh_ctrl_e_and_ctrl_u_off_own_row_refuses_with_zero_sends", func(t *testing.T) {
+		f := newSSHFallbackReplyFixture(t, false, offDraft, makeClaudeAskLogEntry("toolu_r3_ssh_off"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusConflict || resp["error"] != "state_changed" {
+			t.Fatalf("ssh ctrl+e+ctrl+u off own row status = %d body=%v, want 409 state_changed", st, resp)
+		}
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("standalone_ctrl_e_rejected_as_bad_request", func(t *testing.T) {
+		f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r3_bad_ctrle"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"ctrl+e"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusBadRequest {
+			t.Fatalf("standalone ctrl+e status = %d body=%v, want 400 bad_request", st, resp)
+		}
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("old_corrald_refuses_ctrl_e_and_ctrl_u_without_sending", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, onDraft, makeClaudeAskLogEntry("toolu_r3_old_corrald"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		st, resp := f.call("reply", p)
+		extra, _ := resp["extra"].(map[string]any)
+		if st != http.StatusConflict || extra["detail"] != "own_draft_corrald_outdated" {
+			t.Fatalf("old corrald ctrl+e+ctrl+u status = %d body=%v, want 409 own_draft_corrald_outdated", st, resp)
+		}
+		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
+			t.Fatalf("old corrald sent pane=%d ssh=%d, want 0/0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("new_corrald_accepts_ctrl_e_and_ctrl_u_sequence", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), onDraft, makeClaudeAskLogEntry("toolu_r3_new_corrald"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusOK {
+			t.Fatalf("new corrald ctrl+e+ctrl+u status = %d body=%v, want 200 OK", st, resp)
+		}
+		if f.paneSendCalls.Load() != 1 {
+			t.Fatalf("paneSendCalls = %d, want 1", f.paneSendCalls.Load())
+		}
+		f.mu.Lock()
+		gotKeys := append([]string(nil), f.lastPaneSend.Keys...)
+		f.mu.Unlock()
+		if len(gotKeys) != 3 || gotKeys[0] != "C-e" || gotKeys[1] != "C-u" || gotKeys[2] != "C-u" {
+			t.Fatalf("corrald pane.send keys = %v, want [C-e C-u C-u]", gotKeys)
+		}
+	})
+}

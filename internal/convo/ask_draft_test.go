@@ -308,3 +308,128 @@ func TestAskDraftR2WrappedJoinSpaceToggleAndCheckboxDraft(t *testing.T) {
 		}
 	}
 }
+
+func TestAskDraftValidClearKeys(t *testing.T) {
+	valid := [][]string{
+		{"ctrl+u"},
+		{"C-u"},
+		{"ctrl+e", "ctrl+u"},
+		{"C-e", "C-u", "C-u", "C-u"},
+		{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"},
+	}
+	for _, ks := range valid {
+		if !KeysHaveOwnDraftClear(ks) || !IsValidOwnDraftClearKeys(ks) {
+			t.Errorf("keys %v: have=%v valid=%v, want true/true", ks, KeysHaveOwnDraftClear(ks), IsValidOwnDraftClearKeys(ks))
+		}
+	}
+	invalid := [][]string{
+		{"ctrl+e"},
+		{"C-e"},
+		{"ctrl+u", "ctrl+e"},
+		{"ctrl+e", "ctrl+e", "ctrl+u"},
+		{"ctrl+e", "ctrl+u", "enter"},
+		{"down", "ctrl+u"},
+		{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"},
+	}
+	for _, ks := range invalid {
+		if !KeysHaveOwnDraftClear(ks) || IsValidOwnDraftClearKeys(ks) {
+			t.Errorf("keys %v: have=%v valid=%v, want true/false", ks, KeysHaveOwnDraftClear(ks), IsValidOwnDraftClearKeys(ks))
+		}
+	}
+	if KeysHaveOwnDraftClear([]string{"down", "enter"}) {
+		t.Errorf("down+enter must not be flagged as own draft clear")
+	}
+}
+
+func TestAskDraftStepSemanticKeyCtrlEAndWrappedCtrlU(t *testing.T) {
+	oldSched := SemanticStepPollSchedule
+	SemanticStepPollSchedule = []time.Duration{0}
+	defer func() { SemanticStepPollSchedule = oldSched }()
+
+	mkScreen := func(draftLines []string, cursorOnOwn bool) string {
+		c1, c3 := "  ", "❯ "
+		if !cursorOnOwn {
+			c1, c3 = "❯ ", "  "
+		}
+		lines := []string{
+			strings.Repeat("─", 60),
+			"Ask · Members",
+			"",
+			"│ Once enabled, how far may ordinary members go?",
+			"",
+			c1 + "1. none (Recommended)",
+			"     Only the owner can create scheduled tasks.",
+			"  2. propose",
+			"     Members may propose; the owner confirms with a code.",
+		}
+		if len(draftLines) == 0 {
+			lines = append(lines, c3+"3. Type something else")
+		} else {
+			lines = append(lines, c3+"3. "+draftLines[0])
+			for _, cont := range draftLines[1:] {
+				lines = append(lines, "     "+cont)
+			}
+		}
+		lines = append(lines, "", "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel")
+		return strings.Join(lines, "\n")
+	}
+
+	s3 := mkScreen([]string{"first line of wrapped draft", "second line of wrapped draft", "third line of wrapped draft"}, true)
+	s2 := mkScreen([]string{"first line of wrapped draft", "second line of wrapped draft"}, true)
+	s1 := mkScreen([]string{"first line of wrapped draft"}, true)
+	s0 := mkScreen(nil, true)
+	sUserTyped := mkScreen([]string{"first line of wrapped draft", "second line of wrapped draft", "third line of wrapped draft EXTRA"}, true)
+	sOff := mkScreen([]string{"first line"}, false)
+
+	// 1. ctrl+e on own row succeeds even though screen text is unchanged.
+	sem, ok := ParseClaudePromptSemantic(s3)
+	if !ok {
+		t.Fatal("parse s3 failed")
+	}
+	live := s3
+	nextSem, err := StepSemanticKey(context.Background(), sem, "ctrl+e", nil,
+		func(context.Context) (string, error) { return live, nil },
+		func(context.Context) error { return nil },
+	)
+	if err != nil || nextSem == nil {
+		t.Fatalf("StepSemanticKey(ctrl+e) = (%+v, %v), want nil err", nextSem, err)
+	}
+
+	// 2. Line-by-line ctrl+u: 3 lines -> 2 -> 1 -> empty -> extra no-op ctrl+u.
+	cur := nextSem
+	transitions := []string{s2, s1, s0, s0}
+	for i, after := range transitions {
+		cur, err = StepSemanticKey(context.Background(), cur, "ctrl+u", nil,
+			func(context.Context) (string, error) { return live, nil },
+			func(context.Context) error { live = after; return nil },
+		)
+		if err != nil || cur == nil {
+			t.Fatalf("ctrl+u step %d failed: err=%v cur=%+v", i+1, err, cur)
+		}
+	}
+	if cur.OwnDraft != "" {
+		t.Fatalf("after clearing all lines, OwnDraft = %q, want empty", cur.OwnDraft)
+	}
+
+	// 3. ctrl+e off own row MUST refuse with ErrPromptStateChanged and 0 sends.
+	semOff, ok := ParseClaudePromptSemantic(sOff)
+	if !ok {
+		t.Fatal("parse sOff failed")
+	}
+	sent := false
+	if _, err := StepSemanticKey(context.Background(), semOff, "ctrl+e", nil,
+		func(context.Context) (string, error) { return sOff, nil },
+		func(context.Context) error { sent = true; return nil },
+	); !errors.Is(err, ErrPromptStateChanged) || sent {
+		t.Fatalf("ctrl+e off own row: err=%v sent=%v, want ErrPromptStateChanged and sent=false", err, sent)
+	}
+
+	// 4. ctrl+u when user typed extra text (draft grew instead of shortening) -> ErrStepNotApplied.
+	live = s3
+	if _, err := StepSemanticKey(context.Background(), sem, "ctrl+u", nil,
+		func(context.Context) (string, error) { return live, nil },
+		func(context.Context) error { live = sUserTyped; return nil },
+	); !errors.Is(err, ErrStepNotApplied) {
+		t.Fatalf("ctrl+u when draft grew: err=%v, want ErrStepNotApplied", err)
+	}
+}
