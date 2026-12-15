@@ -42,8 +42,13 @@ const convoItemsUrl = loadTs('../src/terminal/convoItems.ts', {
 })
 const convoItems = await import(convoItemsUrl)
 
+const workGroupUrl = loadTs('../src/terminal/workGroup.ts', {
+  './activeStep': activeStepUrl,
+})
 const convoSearchUrl = loadTs('../src/terminal/convoSearch.ts', {
+  './convoItems': convoItemsUrl,
   './shellCard': shellCardUrl,
+  './workGroup': workGroupUrl,
 })
 const convoSearch = await import(convoSearchUrl)
 

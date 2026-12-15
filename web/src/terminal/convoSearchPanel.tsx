@@ -160,7 +160,7 @@ export function ConvoSearchPanel({
       {!!hits?.length && (
         <div className="convo-search-hits" ref={listBox}>
           {hits.map((h, i) => (
-            <button key={h.key + h.field} type="button" className={'convo-search-hit' + (i === at ? ' is-at' : '')} aria-current={i === at || undefined} onClick={() => go(i, true)}>
+            <button key={h.key + ':' + h.field + (h.stepKey ? ':' + h.stepKey : '')} type="button" className={'convo-search-hit' + (i === at ? ' is-at' : '')} aria-current={i === at || undefined} onClick={() => go(i, true)}>
               <span className="convo-search-field">
                 {t(FIELD[h.field] as Parameters<typeof t>[0])}
                 {h.count > 1 ? ' ×' + h.count : ''}

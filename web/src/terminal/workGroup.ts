@@ -1,4 +1,4 @@
-import type { ConvoEntry, ConvoPart, ConvoTool } from './conversation'
+import type { ConvoEntry, ConvoHunk, ConvoPart, ConvoTool, ConvoToolFile } from './conversation'
 import type { Category, Step } from './convoItems'
 import { isTaskToolName } from './activeStep'
 
@@ -6,8 +6,10 @@ export interface VisibleStepEntry {
   step: Step
   /** Stable React key (never bare array index when a step/part/tool id exists). */
   key: string
-  /** Stable key for persisted open/full tool state (matches tool.id when unique). */
+  /** Stable key for persisted open/full tool state (unique within the group). */
   storageKey: string
+  /** True when the tool carried an explicit non-empty tool.id from the log. */
+  hasExplicitToolId: boolean
   /** Deduplicated/merged tool payload when isTool is true. */
   tool?: ConvoTool
   isBusy: boolean
@@ -18,7 +20,8 @@ export interface VisibleStepEntry {
 
 export interface WorkGroupVisibility {
   /** Renderable steps after dropping empty thinking blocks, non-error task-list calls,
-   *  empty notes, unsupported non-rendering parts, and duplicate records of the same tool call. */
+   *  empty notes, unsupported non-rendering parts, and strictly verified duplicate
+   *  records of the same tool call. */
   visibleSteps: VisibleStepEntry[]
   /** Steps rendered inside `.convo-work-body` when expanded. */
   bodySteps: VisibleStepEntry[]
@@ -46,21 +49,95 @@ function isNoteRenderable(e: ConvoEntry): boolean {
   return e.parts.some((p) => !!p.noted || !!p.text?.trim())
 }
 
-// Two tool parts with the same non-empty tool.id are duplicate records of the
-// same call unless they represent distinct split actions (e.g., Codex multi-file
-// apply_patch or code-mode scripts that share an outer call_id across different
-// file paths or commands).
+function sameHunks(a?: readonly ConvoHunk[], b?: readonly ConvoHunk[]): boolean {
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) {
+    const ha = a![i]
+    const hb = b![i]
+    if (ha.old_start !== hb.old_start || ha.new_start !== hb.new_start || ha.lines.length !== hb.lines.length) {
+      return false
+    }
+    for (let j = 0; j < ha.lines.length; j++) {
+      if (ha.lines[j] !== hb.lines[j]) return false
+    }
+  }
+  return true
+}
+
+function sameToolFiles(a?: readonly ConvoToolFile[], b?: readonly ConvoToolFile[]): boolean {
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) {
+    const fa = a![i]
+    const fb = b![i]
+    if (fa.path !== fb.path || (fa.add ?? 0) !== (fb.add ?? 0) || (fa.del ?? 0) !== (fb.del ?? 0)) return false
+    if (!sameHunks(fa.patch, fb.patch)) return false
+  }
+  return true
+}
+
+function compatibleText(a?: string, b?: string): boolean {
+  const ta = (a ?? '').trim()
+  const tb = (b ?? '').trim()
+  return !ta || !tb || ta === tb
+}
+
+function compatibleOptional(a: string | undefined, b: string | undefined): boolean {
+  return a === undefined || b === undefined || a === b
+}
+
+function compatibleHunks(a?: readonly ConvoHunk[], b?: readonly ConvoHunk[]): boolean {
+  if (!a?.length || !b?.length) return true
+  return sameHunks(a, b)
+}
+
+function compatibleFiles(a?: readonly ConvoToolFile[], b?: readonly ConvoToolFile[]): boolean {
+  if (!a?.length || !b?.length) return true
+  return sameToolFiles(a, b)
+}
+
+// Conservative duplicate-record check: ONLY merges when two records are
+// demonstrably snapshots of the exact same single tool invocation (same
+// non-empty id & name, NEITHER carries a call_group, title/detail/patch/old/new/
+// files match or one side is empty, and at least one is a progression from
+// unfinished -> finished or an exact byte-for-byte replay).
+// Whenever in doubt (e.g. Codex code-mode calling apply_patch twice on the
+// same file with the same outer call_id, or distinct multi-file splits), returns
+// false so NO content or diff lines are ever lost.
 export function isDuplicateToolRecord(prev: ConvoTool, next: ConvoTool): boolean {
   const prevId = prev.id?.trim() ?? ''
   const nextId = next.id?.trim() ?? ''
   if (!prevId || prevId !== nextId) return false
   if (prev.name !== next.name) return false
-  const prevDetail = (prev.detail ?? '').trim()
-  const nextDetail = (next.detail ?? '').trim()
-  if (prevDetail && nextDetail && prevDetail !== nextDetail) return false
-  const prevTitle = (prev.title ?? '').trim()
-  const nextTitle = (next.title ?? '').trim()
-  if (prevTitle && nextTitle && prevTitle !== nextTitle && (prev.call_group || next.call_group)) return false
+  // Multi-file splits / grouped invocations must NEVER be collapsed into one row.
+  if (prev.call_group?.trim() || next.call_group?.trim()) return false
+  if (!compatibleText(prev.title, next.title)) return false
+  if (!compatibleText(prev.detail, next.detail)) return false
+  if (!compatibleOptional(prev.old, next.old)) return false
+  if (!compatibleOptional(prev.new, next.new)) return false
+  if (!compatibleHunks(prev.patch, next.patch)) return false
+  if (!compatibleFiles(prev.files, next.files)) return false
+
+  // Progression from an unfinished record to a later snapshot (running or done)
+  // of the exact same call.
+  if (!prev.done) return true
+
+  // Both are already done: ONLY treat as a duplicate replay if every meaningful
+  // payload field is identical (or empty on one side without conflicting edits).
+  if (!next.done) return false
+  if (Boolean(prev.error) !== Boolean(next.error)) return false
+  if (Boolean(prev.rejected) !== Boolean(next.rejected)) return false
+  if (Boolean(prev.same) !== Boolean(next.same)) return false
+  if ((prev.add ?? 0) !== (next.add ?? 0) || (prev.del ?? 0) !== (next.del ?? 0)) return false
+  if ((prev.patch?.length ?? 0) !== (next.patch?.length ?? 0)) return false
+  if ((prev.files?.length ?? 0) !== (next.files?.length ?? 0)) return false
+  if ((prev.old ?? '') !== (next.old ?? '') || (prev.new ?? '') !== (next.new ?? '')) return false
+  if ((prev.title ?? '').trim() !== (next.title ?? '').trim()) return false
+  if ((prev.detail ?? '').trim() !== (next.detail ?? '').trim()) return false
+  if ((prev.result ?? '') !== (next.result ?? '')) return false
   return true
 }
 
@@ -78,7 +155,8 @@ function mergeDuplicateTool(prev: ConvoTool, next: ConvoTool): ConvoTool {
     rejected: next.rejected !== undefined ? next.rejected : prev.rejected,
     result: nextHasRes ? next.result : prevHasRes ? prev.result : (next.result ?? prev.result),
     result_tail: next.result_tail ?? prev.result_tail,
-    patch: next.patch ?? prev.patch,
+    patch: next.patch?.length ? next.patch : prev.patch,
+    files: next.files?.length ? next.files : prev.files,
     old: next.old !== undefined ? next.old : prev.old,
     new: next.new !== undefined ? next.new : prev.new,
     add: next.add !== undefined ? next.add : prev.add,
@@ -106,12 +184,29 @@ function allocateUniqueKey(base: string, used: Set<string>, disambiguator?: stri
   return key
 }
 
+// Scopes persisted ToolRow open/full state to the owning conversation so steps
+// without an explicit tool.id (keyed by seq.part) never collide across sessions,
+// while still remembering open state when switching away and back to the same
+// conversation. When no conversation scope is available, steps lacking an
+// explicit tool.id return '' so they are never written into the shared map.
+export function toolShownStorageKey(
+  scope: string | undefined,
+  stepKey: string,
+  hasExplicitToolId: boolean,
+): string {
+  const k = stepKey.trim()
+  if (!k) return ''
+  const s = scope?.trim() ?? ''
+  if (s) return `${s}\0${k}`
+  return hasExplicitToolId ? k : ''
+}
+
 // Classifies a work group's renderable steps and decides whether it renders as
 // a standalone single ToolRow (solo) or a collapsible group.
 // Rules:
 // - Invisible/non-rendering items (empty thinking blocks, non-error task-list
-//   calls, empty notes, image/non-step parts, and duplicate records of the same
-//   tool call) never turn a single tool into a collapsible group.
+//   calls, empty notes, image/non-step parts, and strictly verified duplicate
+//   records of the same tool call) never turn a single tool into a collapsible group.
 // - Turn liveness (`live`) does NOT block solo rendering: a single visible tool
 //   step renders directly as ToolRow whether the turn is finished, still live
 //   waiting for the next step, waiting for approval, or running without a
@@ -122,7 +217,6 @@ export function collectVisibleWorkSteps(
 ): WorkGroupVisibility {
   const visibleSteps: VisibleStepEntry[] = []
   const usedKeys = new Set<string>()
-  const usedStorageKeys = new Set<string>()
   const toolEntriesById = new Map<string, VisibleStepEntry[]>()
 
   for (let i = 0; i < steps.length; i++) {
@@ -136,6 +230,7 @@ export function collectVisibleWorkSteps(
         step: s,
         key,
         storageKey: key,
+        hasExplicitToolId: false,
         isBusy: false,
         isTool: false,
         isThinking: false,
@@ -159,12 +254,11 @@ export function collectVisibleWorkSteps(
       const pk = opts.partKeyOf?.(s)
       const baseKey = toolId ? `tool:${toolId}` : `tool-part:${pk ?? i}`
       const key = allocateUniqueKey(baseKey, usedKeys, pk ?? (s.tool.detail?.trim() || undefined))
-      const storageBase = toolId || key
-      const storageKey = allocateUniqueKey(storageBase, usedStorageKeys, pk ?? key)
       const entry: VisibleStepEntry = {
         step: s,
         key,
-        storageKey,
+        storageKey: key,
+        hasExplicitToolId: !!toolId,
         tool: s.tool,
         isBusy: s === opts.busy,
         isTool: true,
@@ -188,6 +282,7 @@ export function collectVisibleWorkSteps(
         step: s,
         key,
         storageKey: key,
+        hasExplicitToolId: false,
         isBusy: s === opts.busy,
         isTool: false,
         isThinking: true,
@@ -294,10 +389,6 @@ export function resolveWorkHeaderText(opts: ResolveWorkHeaderOpts): ResolvedWork
     const childSet = new Set(opts.childRowTexts.map(normalizeStepText).filter(Boolean))
     const countSum = activeCats.map((c) => countOf(c, counts.get(c)!)).join(sep)
 
-    // When expanded, switch to count phrasing if:
-    // 1. The header matches any rendered child row text (case/whitespace-insensitive), OR
-    // 2. The summary names only a single command or a single edited file (avoids clipped-title
-    //    or verb-synonym duplication like ZH "改了 app.ts" above "修改 app.ts").
     let useCount = childSet.has(normalizeStepText(collapsedSum))
     if (!useCount && activeCats.length === 1) {
       const onlyCat = activeCats[0]

@@ -14,6 +14,7 @@
 // Optional: pass `--shots-dir=<dir>` to save 390/820/1440 x zh/en x light/dark screenshots.
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { inflateSync } from 'node:zlib'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
@@ -95,8 +96,11 @@ function createMockServer() {
   let theme = 'light'
   let termTheme = 'ui'
   let corraldMode = 'healthy' // 'healthy' | 'degraded' | 'updating'
-  let convoMode = 'mixed' // 'mixed' | 'unfinishedOnly' | 'liveSoloDone' | 'liveSoloThenStep2' | 'round3Gallery'
-  let agentStatus = 'working' // 'working' | 'blocked'
+  let convoMode = 'mixed' // 'mixed' | 'unfinishedOnly' | 'liveSoloDone' | 'liveSoloThenStep2' | 'round3Gallery' | 'r4Waiting' | 'r4Interrupted' | 'r4RunningQueued' | 'r4MultiFileSearch' | 'r4StreamThink1' | 'r4StreamThink2' | 'r4StreamThinkDone' | 'r4NoIdTool' | 'r4CodexGoal'
+  let agentStatus = 'working' // 'working' | 'blocked' | 'done'
+  let bindAgent = 'claude' // 'claude' | 'opencode' | 'codex'
+  let translateEnabled = false
+  let translateCalls = []
   let gen = 1
   let rev = 1
 
@@ -128,12 +132,21 @@ function createMockServer() {
             agents: [
               {
                 pane_id: 'w1:p1',
-                agent: 'claude',
+                agent: bindAgent,
                 status: agentStatus,
                 title: 'Inspect sheet pipeline',
                 since: turnStartMs,
                 cwd: '/srv/corral',
                 session: 'claude-sess-1',
+              },
+              {
+                pane_id: 'w1:p2',
+                agent: 'claude',
+                status: 'done',
+                title: 'Second session pane',
+                since: turnStartMs - 10_000,
+                cwd: '/srv/corral-other',
+                session: 'claude-sess-2',
               },
             ],
           },
@@ -142,7 +155,7 @@ function createMockServer() {
     },
   ]
 
-  const makeConversation = () => {
+  const makeConversation = (pane = 'w1:p1') => {
     const entries = [
       {
         seq: 1,
@@ -153,8 +166,145 @@ function createMockServer() {
         parts: [{ kind: 'text', text: 'Run verification script and inspect sheet.png.' }],
       },
     ]
-    const longOut = Array.from({ length: 24 }, (_, idx) => `chapter-${idx + 1}: rewritten and cross-references updated`).join('\n')
-    if (convoMode === 'liveSoloDone' || convoMode === 'liveSoloThenStep2') {
+    const longOut = Array.from(
+      { length: 36 },
+      (_, idx) => `chapter-${idx + 1}: rewritten and cross-references updated with extra wide verification line payload [section-${idx + 1}-detail-column-overflow-check]`,
+    ).join('\n')
+    if (convoMode === 'r4NoIdTool') {
+      entries.push({
+        seq: 2,
+        rev: 1,
+        id: `a-noid-${pane}`,
+        role: 'assistant',
+        ts: new Date(turnStartMs + 2_000).toISOString(),
+        parts: [
+          {
+            kind: 'tool',
+            tool: {
+              name: 'Bash',
+              title: pane === 'w1:p1' ? 'Pane 1 command without id' : 'Pane 2 command without id',
+              detail: pane === 'w1:p1' ? 'echo pane-one' : 'echo pane-two',
+              done: true,
+              result: pane === 'w1:p1' ? 'pane-one-output' : 'pane-two-output',
+              result_lines: 1,
+            },
+          },
+        ],
+      })
+    } else if (convoMode === 'r4Waiting') {
+      entries.push({
+        seq: 2,
+        rev,
+        id: 'a-wait-oc',
+        role: 'assistant',
+        ts: new Date(turnStartMs + 2_000).toISOString(),
+        parts: [
+          { kind: 'tool', tool: { id: 'oc_b1', name: 'Bash', detail: 'sleep 60', done: false, running: true, started_at: new Date(turnStartMs + 2_000).toISOString() } },
+          { kind: 'tool', tool: { id: 'oc_q1', name: 'AskUserQuestion', detail: 'Which region?', done: false, running: true, started_at: new Date(turnStartMs + 6_000).toISOString(), asks: [{ question: 'Which region?', options: [{ label: 'us-east' }, { label: 'eu-west' }] }] } },
+        ],
+      })
+    } else if (convoMode === 'r4Interrupted') {
+      entries.push(
+        {
+          seq: 2,
+          rev: 1,
+          id: 'a-intr-1',
+          role: 'assistant',
+          ts: new Date(turnStartMs + 2_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'intr_bash', name: 'Bash', detail: 'sleep 999', done: false } },
+          ],
+        },
+        {
+          seq: 3,
+          rev: 1,
+          id: 'n-intr',
+          role: 'note',
+          ts: new Date(turnStartMs + 4_000).toISOString(),
+          parts: [{ kind: 'text', text: '[Request interrupted by user]' }],
+        },
+        {
+          seq: 4,
+          rev: 1,
+          id: 'u-after-intr',
+          role: 'user',
+          ts: new Date(turnStartMs + 6_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Next step please.' }],
+        },
+        {
+          seq: 5,
+          rev: 1,
+          id: 'a-after-intr',
+          role: 'assistant',
+          ts: new Date(turnStartMs + 8_000).toISOString(),
+          parts: [{ kind: 'text', text: 'All set.' }],
+        },
+      )
+    } else if (convoMode === 'r4RunningQueued') {
+      entries.push({
+        seq: 2,
+        rev,
+        id: 'a-rq',
+        role: 'assistant',
+        ts: new Date(turnStartMs + 2_000).toISOString(),
+        parts: [
+          { kind: 'tool', tool: { id: 'rq_done', name: 'Read', detail: '/srv/corral/README.md', done: true, result: 'ok' } },
+          { kind: 'tool', tool: { id: 'rq_run1', name: 'Edit', detail: '/srv/corral/calc.py', done: false, running: true, started_at: new Date(turnStartMs + 3_000).toISOString() } },
+          { kind: 'tool', tool: { id: 'rq_run2', name: 'Bash', detail: 'python3 bench.py', done: false, running: true, started_at: new Date(turnStartMs + 5_000).toISOString() } },
+          { kind: 'tool', tool: { id: 'rq_q1', name: 'Read', detail: '/srv/corral/sheet.png', done: false, running: false } },
+        ],
+      })
+    } else if (convoMode === 'r4MultiFileSearch') {
+      entries.push(
+        {
+          seq: 2,
+          rev: 1,
+          id: 'a-mf',
+          role: 'assistant',
+          ts: new Date(turnStartMs + 2_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'cx', call_group: 'cx', name: 'Edit', detail: 'first.go', done: true, add: 2, del: 1, old: 'a', new: 'b' } },
+            { kind: 'tool', tool: { id: 'cx', call_group: 'cx', name: 'Edit', detail: 'second.go', done: true, add: 3, del: 0, old: 'x', new: 'y' } },
+          ],
+        },
+        {
+          seq: 3,
+          rev: 1,
+          id: 'a-mf-txt',
+          role: 'assistant',
+          ts: new Date(turnStartMs + 4_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Updated both files.' }],
+        },
+      )
+    } else if (convoMode === 'r4StreamThink1' || convoMode === 'r4StreamThink2' || convoMode === 'r4StreamThinkDone') {
+      const thinkText =
+        convoMode === 'r4StreamThink1'
+          ? 'Evaluating the architecture of the streaming pipeline and comparing two storage formats for long conversations.'
+          : 'Evaluating the architecture of the streaming pipeline and comparing two storage formats for long conversations. After reviewing the benchmarks, incremental caching avoids redundant work.'
+      entries.push({
+        seq: 2,
+        rev,
+        id: 'a-think',
+        role: 'assistant',
+        ts: new Date(turnStartMs + 2_000).toISOString(),
+        parts: [
+          { kind: 'tool', tool: { id: 'th_read', name: 'Read', detail: '/srv/corral/arch.md', done: true, result: 'ok' } },
+          { kind: 'thinking', text: thinkText },
+        ],
+      })
+    } else if (convoMode === 'r4CodexGoal') {
+      entries.push({
+        seq: 2,
+        rev: 1,
+        id: 'a-goal',
+        role: 'assistant',
+        ts: new Date(turnStartMs + 2_000).toISOString(),
+        parts: [
+          { kind: 'tool', tool: { id: 'g1', name: 'create_goal', detail: 'Ship release cleanly', done: true, result: 'ok' } },
+          { kind: 'tool', tool: { id: 'g2', name: 'Bash', detail: 'go test ./...', done: false, running: true } },
+        ],
+      })
+    } else if (convoMode === 'liveSoloDone' || convoMode === 'liveSoloThenStep2') {
       const parts = [
         {
           kind: 'tool',
@@ -165,7 +315,7 @@ function createMockServer() {
             detail: 'python3 scripts/rewrite.py --backup',
             done: true,
             result: longOut,
-            result_lines: 24,
+            result_lines: 36,
           },
         },
       ]
@@ -358,14 +508,14 @@ function createMockServer() {
     }
     return {
       available: true,
-      bind: { pane: 'w1:p1', pid: 4200, start: 100, session: 'claude-sess-1', agent: 'claude' },
-      agent_status: agentStatus === 'blocked' ? 'blocked' : 'busy',
-      title: 'Inspect sheet pipeline',
+      bind: { pane, pid: pane === 'w1:p2' ? 4201 : 4200, start: 100, session: pane === 'w1:p2' ? 'claude-sess-2' : 'claude-sess-1', agent: bindAgent },
+      agent_status: agentStatus === 'blocked' ? 'blocked' : agentStatus === 'done' ? 'idle' : 'busy',
+      title: pane === 'w1:p2' ? 'Second session pane' : 'Inspect sheet pipeline',
       gen,
       rev,
       older: false,
       meta: {
-        model: 'claude-opus-4-6',
+        model: bindAgent === 'codex' ? 'gpt-5.4' : 'claude-opus-4-6',
         mode: 'default',
         branch: 'feat/runbar-polish',
         context: 42_000,
@@ -438,9 +588,42 @@ function createMockServer() {
         if (body.corraldMode !== undefined) corraldMode = body.corraldMode
         if (body.convoMode !== undefined) convoMode = body.convoMode
         if (body.agentStatus !== undefined) agentStatus = body.agentStatus
+        if (body.bindAgent !== undefined) bindAgent = body.bindAgent
+        if (body.translateEnabled !== undefined) translateEnabled = body.translateEnabled
+        if (body.resetTranslateCalls) translateCalls = []
         if (!body.keepGen) gen++
         rev++
-        sendJson(res, { ok: true, lang, theme, termTheme, corraldMode, convoMode, agentStatus, gen, rev })
+        sendJson(res, { ok: true, lang, theme, termTheme, corraldMode, convoMode, agentStatus, bindAgent, translateEnabled, translateCalls: translateCalls.length, gen, rev })
+      })
+      return
+    }
+    if (p === '/api/_test/translate-calls' && req.method === 'GET') {
+      return sendJson(res, { calls: translateCalls })
+    }
+    if (p === '/api/me/translate' && req.method === 'GET') {
+      return sendJson(res, {
+        enabled: translateEnabled,
+        default_enabled: false,
+        mode: 'translate',
+        target_lang: 'zh-CN',
+        aux_source: translateEnabled ? 'user' : '',
+        active_source: translateEnabled ? 'user' : 'none',
+        active_model: translateEnabled ? 'gpt-4o-mini' : '',
+        org_aux: { configured: false, allow_user: true },
+        base_url: translateEnabled ? 'https://api.example.com/v1' : '',
+        model: translateEnabled ? 'gpt-4o-mini' : '',
+        has_key: translateEnabled,
+      })
+    }
+    if (p === '/api/translate/thoughts' && req.method === 'POST') {
+      void readBody(req).then((raw) => {
+        const body = JSON.parse(raw || '{}')
+        const items = Array.isArray(body.items) ? body.items : []
+        translateCalls.push({ texts: items.map((x) => x.text), mode: body.mode, target_lang: body.target_lang })
+        sendJson(res, {
+          target_lang: body.target_lang || 'zh-CN',
+          results: items.map((x, idx) => ({ hash: `h${idx}`, status: 'ok', text: `【译】${x.text}` })),
+        })
       })
       return
     }
@@ -469,7 +652,7 @@ function createMockServer() {
     if (p === '/api/hosts/1/bell-hook') return sendJson(res, { installed: false })
     if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, makeSessions())
     if (p === '/api/sessions/sess-runbar') return sendJson(res, makeSessions()[0])
-    if (p === '/api/sessions/sess-runbar/conversation') return sendJson(res, makeConversation())
+    if (p === '/api/sessions/sess-runbar/conversation') return sendJson(res, makeConversation(url.searchParams.get('pane') || 'w1:p1'))
     if (p === '/api/sessions/sess-runbar/conversation/quota') {
       const resetInSec = 5 * 86400 + 2 * 3600 + 20
       return sendJson(res, {
@@ -485,7 +668,13 @@ function createMockServer() {
     if (p === '/api/sessions/sess-runbar/conversation/turns') {
       return sendJson(res, { gen, turns: [], more: false, scanned: 0, size: 0, cut: false, from: 0 })
     }
-    if (p.endsWith('/screen')) return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
+    if (p === '/api/sessions/sess-runbar/conversation/suggestion' && req.method === 'POST') {
+      return sendJson(res, convoMode === 'r4CodexGoal' ? { goal: 'Pursuing goal (141K / 200K)' } : {})
+    }
+    if (p.endsWith('/screen')) {
+      const screenText = convoMode === 'r4CodexGoal' ? 'Pursuing goal (141K / 200K)\n' : ''
+      return sendJson(res, { text: screenText, digest: convoMode === 'r4CodexGoal' ? 'd-goal' : 'd0', cols: 120, rows: 40 })
+    }
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
     if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
     if (p === '/api/corrald/notices') return sendJson(res, { notices: [] })
@@ -624,8 +813,11 @@ try {
       body: JSON.stringify(patch),
     })
   }
-  const openPage = async (urlPath, { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed', agentStatus = 'working' }) => {
-    await setServerState({ lang, theme, termTheme, corraldMode, convoMode, agentStatus })
+  const openPage = async (
+    urlPath,
+    { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed', agentStatus = 'working', bindAgent = 'claude', translateEnabled = false },
+  ) => {
+    await setServerState({ lang, theme, termTheme, corraldMode, convoMode, agentStatus, bindAgent, translateEnabled, resetTranslateCalls: true })
     await setViewport(width, height, mobile)
     // Navigate to about:blank first so localStorage + SPA state reset cleanly.
     const curHref = await evalJson('location.href')
@@ -1055,17 +1247,35 @@ try {
     convoMode: 'liveSoloDone',
   })
   await waitFor('Boolean(document.querySelector(".convo-work.is-solo [data-tool=\'t-rewrite\']"))', 'solo step 820 en')
-  // Expand Step 1 output!
-  await evalJson('document.querySelector("[data-tool=\'t-rewrite\'] > .convo-step-head").click()')
-  await waitFor('Boolean(document.querySelector("[data-tool=\'t-rewrite\'] .convo-step-body"))', 'expanded solo step body')
-  const soloOpenCount = await evalJson(`(() => {
-    const phrase = '重写第 2、3 章并更新章节引用（保留旧版备份）';
-    return (document.body.innerText.match(new RegExp(phrase.replace(/[.*+?^$|()\\[\\]{}\\\\]/g, '\\\\$&'), 'g')) || []).length;
+  // Expand Step 1 output, scroll inner <pre> vertically & horizontally, AND focus Step 1 button!
+  await evalJson(`(() => {
+    const btn = document.querySelector("[data-tool='t-rewrite'] > .convo-step-head");
+    btn.focus();
+    btn.click();
   })()`)
-  assert.equal(soloOpenCount, 1, 'expanded solo step phrase must still appear exactly once')
+  await waitFor('Boolean(document.querySelector("[data-tool=\'t-rewrite\'] .convo-step-body .convo-result"))', 'expanded solo step body')
+  const beforeScroll = await evalJson(`(() => {
+    const pre = document.querySelector("[data-tool='t-rewrite'] .convo-result");
+    const btn = document.querySelector("[data-tool='t-rewrite'] > .convo-step-head");
+    pre.scrollTop = 120;
+    pre.scrollLeft = 40;
+    btn.focus();
+    const phrase = '重写第 2、3 章并更新章节引用（保留旧版备份）';
+    return {
+      count: (document.body.innerText.match(new RegExp(phrase.replace(/[.*+?^$|()\\[\\]{}\\\\]/g, '\\\\$&'), 'g')) || []).length,
+      scrollTop: pre.scrollTop,
+      scrollLeft: pre.scrollLeft,
+      maxScrollTop: pre.scrollHeight - pre.clientHeight,
+      maxScrollLeft: pre.scrollWidth - pre.clientWidth,
+      activeIsStep1Btn: document.activeElement === btn,
+    };
+  })()`)
+  assert.equal(beforeScroll.count, 1, 'expanded solo step phrase must still appear exactly once')
+  assert.ok(beforeScroll.scrollTop >= 60, `inner output <pre> must be scrollable vertically, got scrollTop=${beforeScroll.scrollTop} (max=${beforeScroll.maxScrollTop})`)
+  assert.equal(beforeScroll.activeIsStep1Btn, true, 'Step 1 button must hold keyboard focus before Step 2 arrives')
   await snap('round3-solo-820-en-dark.png')
 
-  // Step 2 arrives while Step 1 output is open!
+  // Step 2 arrives while Step 1 output is open, scrolled inside <pre>, and focused!
   await setServerState({ convoMode: 'liveSoloThenStep2', keepGen: true })
   await evalJson('window.dispatchEvent(new Event("focus"))')
   await waitFor('Boolean(document.querySelector(".convo-work > button.convo-work-head"))', 'solo->group transition (expanded)')
@@ -1073,6 +1283,7 @@ try {
     const head = document.querySelector('.convo-work > button.convo-work-head');
     const step1Head = document.querySelector('[data-tool="t-rewrite"] > .convo-step-head');
     const step1Body = document.querySelector('[data-tool="t-rewrite"] .convo-step-body');
+    const pre = document.querySelector('[data-tool="t-rewrite"] .convo-result');
     const step2 = document.querySelector('[data-tool="t-step2"]');
     return {
       groupExpanded: head?.getAttribute('aria-expanded'),
@@ -1080,12 +1291,18 @@ try {
       step1Expanded: step1Head?.getAttribute('aria-expanded'),
       step1BodyVisible: !!step1Body,
       step2Present: !!step2,
+      scrollTop: pre ? pre.scrollTop : -1,
+      scrollLeft: pre ? pre.scrollLeft : -1,
+      activeIsStep1Btn: document.activeElement === step1Head,
     };
   })()`)
   assert.equal(preserved.groupExpanded, 'true', 'group must stay expanded when Step 2 arrives while Step 1 output was open')
   assert.equal(preserved.step1Expanded, 'true', 'Step 1 must remain expanded when Step 2 arrives')
   assert.equal(preserved.step1BodyVisible, true, 'Step 1 output body must stay visible when Step 2 arrives')
   assert.equal(preserved.step2Present, true, 'Step 2 must be rendered inside expanded group')
+  assert.equal(preserved.scrollTop, beforeScroll.scrollTop, `R4-7: inner output scrollTop must be preserved (${preserved.scrollTop} !== ${beforeScroll.scrollTop})`)
+  assert.equal(preserved.scrollLeft, beforeScroll.scrollLeft, `R4-7: inner output scrollLeft must be preserved (${preserved.scrollLeft} !== ${beforeScroll.scrollLeft})`)
+  assert.equal(preserved.activeIsStep1Btn, true, 'R4-7: keyboard focus must stay on Step 1 button without unmounting')
   assert.equal(preserved.headText, '1 command', `English expanded group header must switch to "1 command", got "${preserved.headText}"`)
   await assertExpandedGroupsNeverRepeatRows('liveSoloThenStep2-en-preserved')
 
@@ -1156,6 +1373,312 @@ try {
       `${cfg.width}/${cfg.lang}: expanded single-edit+thinking header must switch to count wording`,
     )
     await snap(cfg.shot)
+  }
+
+  // =========================================================================
+  // 6. Round 4 E2E checks (Items 2, 3, 5, 6, 8, 9, 10)
+  // =========================================================================
+
+  // R4-2: OpenCode Bash(running, earlier) + AskUserQuestion(running, later) when blocked ->
+  //       group header points to AskUserQuestion ("等你回答：Which region?"), NOT Bash!
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'zh-CN',
+    theme: 'light',
+    convoMode: 'r4Waiting',
+    agentStatus: 'blocked',
+    bindAgent: 'opencode',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-work > button.convo-work-head"))', 'R4-2 opencode waiting work')
+  const waitCheck = await evalJson(`(() => {
+    const head = document.querySelector('.convo-work > button.convo-work-head');
+    head.click();
+    return { headText: head.innerText.trim() };
+  })()`)
+  assert.ok(waitCheck.headText.includes('等你回答') && waitCheck.headText.includes('Which region?'), `R4-2: expected waiting header to point to AskUserQuestion, got: ${waitCheck.headText}`)
+  await waitFor('Boolean(document.querySelector("[data-tool=\'oc_b1\']"))', 'R4-2 expanded Bash row')
+  const waitBody = await evalJson(`(() => ({
+    bashStatus: document.querySelector('[data-tool="oc_b1"] [data-tool-status]')?.getAttribute('data-tool-status'),
+    askInBody: !!document.querySelector('[data-tool="oc_q1"]'),
+  }))()`)
+  assert.equal(waitBody.bashStatus, 'running', 'R4-2: running Bash inside expanded waiting group must show running')
+  assert.equal(waitBody.askInBody, false, 'R4-2: AskUserQuestion already shown in header must not repeat in body')
+
+  // R4-3: Interrupted / old turn unfinished step displays neutral "未完成" / "Not finished", NOT "运行中".
+  for (const [lang, expectText] of [
+    ['zh-CN', '未完成'],
+    ['en', 'Not finished'],
+  ]) {
+    await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+      width: 1440,
+      height: 900,
+      lang,
+      theme: 'light',
+      convoMode: 'r4Interrupted',
+      agentStatus: 'done',
+    })
+    await waitFor('Boolean(document.querySelector("[data-tool=\'intr_bash\']"))', `R4-3 interrupted (${lang})`)
+    const intr = await evalJson(`(() => {
+      const badge = document.querySelector('[data-tool="intr_bash"] [data-tool-status]');
+      return {
+        status: badge?.getAttribute('data-tool-status'),
+        text: badge?.innerText.trim(),
+        hasShimmer: !!document.querySelector('[data-tool="intr_bash"] .convo-shimmer'),
+      };
+    })()`)
+    assert.equal(intr.status, 'unfinished', `R4-3 (${lang}): old unfinished step must have data-tool-status="unfinished"`)
+    assert.equal(intr.text, expectText, `R4-3 (${lang}): expected "${expectText}", got "${intr.text}"`)
+    assert.equal(intr.hasShimmer, false, `R4-3 (${lang}): old unfinished step must have no animation`)
+  }
+
+  // R4-4 & R4-5: Expanded group distinguishes running ("运行中") vs queued ("排队中" / "Queued"),
+  //              matching bottom status bar queuedCount ("另有 1 项等待" / "+1 queued").
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'zh-CN',
+    theme: 'dark',
+    convoMode: 'r4RunningQueued',
+    agentStatus: 'working',
+    bindAgent: 'opencode',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-runbar-desc") && document.querySelector(".convo-work > button.convo-work-head"))', 'R4-5 runbar + work')
+  await evalJson('document.querySelector(".convo-work > button.convo-work-head").click()')
+  await waitFor('Boolean(document.querySelector("[data-tool=\'rq_q1\']"))', 'R4-5 expanded rows')
+  const rqCheck = await evalJson(`(() => {
+    const runbarText = document.querySelector('.convo-runbar').innerText.replace(/\\s+/g, ' ').trim();
+    const statuses = {
+      done: document.querySelector('[data-tool="rq_done"] [data-tool-status]')?.getAttribute('data-tool-status'),
+      run1: document.querySelector('[data-tool="rq_run1"] [data-tool-status]')?.getAttribute('data-tool-status'),
+      run2: document.querySelector('[data-tool="rq_run2"] [data-tool-status]')?.getAttribute('data-tool-status'),
+      q1: document.querySelector('[data-tool="rq_q1"] [data-tool-status]')?.getAttribute('data-tool-status'),
+      q1Text: document.querySelector('[data-tool="rq_q1"] [data-tool-status]')?.innerText.trim(),
+    };
+    const queuedDomCount = document.querySelectorAll('.convo-work-body [data-tool-status="queued"]').length;
+    return { runbarText, statuses, queuedDomCount };
+  })()`)
+  assert.ok(rqCheck.runbarText.includes('另有 1 项等待'), `R4-4: bottom bar must show 1 queued (not 2), got: ${rqCheck.runbarText}`)
+  assert.equal(rqCheck.statuses.run1, 'running', 'R4-5: explicitly running Edit must show running')
+  assert.equal(rqCheck.statuses.run2, 'running', 'R4-5: explicitly running Bash must show running')
+  assert.equal(rqCheck.statuses.q1, 'queued', 'R4-5: pending Read must show queued')
+  assert.equal(rqCheck.statuses.q1Text, '排队中')
+  assert.equal(rqCheck.queuedDomCount, 1, 'R4-5: expanded queued row count must match bottom bar queued count (1)')
+  await snap('round4-running-vs-queued-1440-zh-dark.png')
+
+  // R4-6: Same-ID multi-file search jump opens and highlights the SECOND file ("second.go"),
+  //       leaving the first file ("first.go") collapsed!
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    convoMode: 'r4MultiFileSearch',
+    agentStatus: 'done',
+    bindAgent: 'codex',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-fold, .convo-work > button.convo-work-head"))', 'R4-6 collapsed multi-file work or fold')
+  // Open conversation search via the header More menu -> Search the conversation.
+  await evalJson('document.querySelector(".convo-bar-more").click()')
+  await waitFor('Boolean([...document.querySelectorAll("[role=\'menuitem\']")].find(b => /search the conversation/i.test(b.innerText)))', 'R4-6 search menuitem')
+  await evalJson('[...document.querySelectorAll("[role=\'menuitem\']")].find(b => /search the conversation/i.test(b.innerText)).click()')
+  await waitFor('Boolean(document.querySelector(".convo-search input"))', 'R4-6 search input')
+  await evalJson(`(() => {
+    const input = document.querySelector('.convo-search input');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'second.go');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await waitFor('Boolean(document.querySelector(".convo-search-hit"))', 'R4-6 search hit')
+  await evalJson('document.querySelector(".convo-search-hit").click()')
+  await waitFor('Boolean(document.querySelectorAll(".convo-work-body .convo-step").length === 2)', 'R4-6 group expanded')
+  await evalJson('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))')
+  const searchLanded = await evalJson(`(() => {
+    const steps = [...document.querySelectorAll('.convo-work-body .convo-step')];
+    return steps.map((el) => ({
+      tool: el.getAttribute('data-tool'),
+      stepKey: el.getAttribute('data-step-key'),
+      expanded: el.querySelector(':scope > .convo-step-head')?.getAttribute('aria-expanded'),
+      text: el.querySelector(':scope > .convo-step-head')?.innerText.trim(),
+    }));
+  })()`)
+  assert.equal(searchLanded.length, 2)
+  assert.equal(searchLanded[0].tool, 'cx')
+  assert.equal(searchLanded[1].tool, 'cx')
+  assert.notEqual(searchLanded[0].stepKey, searchLanded[1].stepKey, 'R4-6: same-id files must have distinct data-step-key')
+  assert.equal(searchLanded[0].expanded, 'false', 'R4-6: first.go must remain collapsed')
+  assert.equal(searchLanded[1].expanded, 'true', 'R4-6: second.go must be opened by search jump')
+
+  // R4-8: Live streaming thinking block inside expanded work group triggers ZERO translation
+  //       requests while streaming, and triggers ONCE after the turn completes!
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'zh-CN',
+    theme: 'light',
+    convoMode: 'r4StreamThink1',
+    agentStatus: 'working',
+    bindAgent: 'opencode',
+    translateEnabled: true,
+  })
+  await waitFor('Boolean(document.querySelector(".convo-work > button.convo-work-head"))', 'R4-8 live think work')
+  await evalJson('document.querySelector(".convo-work > button.convo-work-head").click()')
+  await waitFor('Boolean(document.querySelector(".convo-work-body .convo-step.is-thought"))', 'R4-8 expanded thinking row')
+  // Wait briefly + stream a second chunk while still live.
+  await new Promise((r) => setTimeout(r, 250))
+  await setServerState({ convoMode: 'r4StreamThink2', keepGen: true })
+  await evalJson('window.dispatchEvent(new Event("focus"))')
+  await new Promise((r) => setTimeout(r, 350))
+  const callsWhileStreaming = await (await fetch(`${baseUrl}/api/_test/translate-calls`)).json()
+  assert.equal(callsWhileStreaming.calls.length, 0, `R4-8: streaming thinking must NOT trigger translation requests, got ${callsWhileStreaming.calls.length}`)
+  // Finish the turn -> thinking completes and translates ONCE!
+  await setServerState({ convoMode: 'r4StreamThinkDone', agentStatus: 'done', keepGen: true })
+  await evalJson('window.dispatchEvent(new Event("focus"))')
+  await waitFor(
+    'fetch("/api/_test/translate-calls").then(r => r.json()).then(d => d.calls.length >= 1)',
+    'R4-8 post-finish translation call',
+  )
+  const callsAfterDone = await (await fetch(`${baseUrl}/api/_test/translate-calls`)).json()
+  assert.equal(callsAfterDone.calls.length, 1, `R4-8: completed thinking should translate exactly once, got ${callsAfterDone.calls.length}`)
+
+  // R4-9: Missing tool.id expanded state must NOT leak across sessions/panes,
+  //       and MUST be preserved when switching back to the original pane!
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    convoMode: 'r4NoIdTool',
+    agentStatus: 'done',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-head"))', 'R4-9 pane 1 solo')
+  await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head").click()')
+  await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-body"))', 'R4-9 pane 1 expanded')
+  // Switch to pane 2 (same seq=2, part=0, missing tool.id) via sidebar click (in-app navigation, same JS runtime!).
+  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Second session pane"))?.click()')
+  await waitFor('document.body.innerText.includes("Pane 2 command without id")', 'R4-9 pane 2 loaded')
+  const pane2Expanded = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
+  assert.equal(pane2Expanded, 'false', 'R4-9: missing-id tool in pane 2 must NOT inherit expanded state from pane 1')
+  // Switch back to pane 1 -> pane 1's expanded state is still preserved!
+  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Inspect sheet pipeline"))?.click()')
+  await waitFor('document.body.innerText.includes("Pane 1 command without id")', 'R4-9 pane 1 restored')
+  const pane1Restored = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
+  assert.equal(pane1Restored, 'true', 'R4-9: returning to pane 1 must preserve its expanded missing-id tool')
+
+  // R4-10: Codex `.convo-runs-goal` divider is NOT clipped — verified both by computed
+  //        overflow === 'visible' AND actual PNG screenshot pixel sampling at 1440px and 820px!
+  const samplePngShowsDivider = (pngBuf, barRgb) => {
+    // Minimal PNG parser (IHDR + IDAT, 8-bit RGB/RGBA, filter types 0-4) to verify
+    // the captured 1px divider column actually rendered pixels contrasting with barBg!
+    let pos = 8
+    let width = 0
+    let height = 0
+    let colorType = 6
+    const idats = []
+    while (pos < pngBuf.length) {
+      const len = pngBuf.readUInt32BE(pos)
+      const type = pngBuf.toString('ascii', pos + 4, pos + 8)
+      const data = pngBuf.subarray(pos + 8, pos + 8 + len)
+      if (type === 'IHDR') {
+        width = data.readUInt32BE(0)
+        height = data.readUInt32BE(4)
+        colorType = data[9]
+      } else if (type === 'IDAT') {
+        idats.push(data)
+      } else if (type === 'IEND') break
+      pos += 12 + len
+    }
+    const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 4
+    const raw = inflateSync(Buffer.concat(idats))
+    const stride = width * bpp
+    const recon = Buffer.alloc(height * stride)
+    const paeth = (a, b, c) => {
+      const p = a + b - c
+      const pa = Math.abs(p - a)
+      const pb = Math.abs(p - b)
+      const pc = Math.abs(p - c)
+      return pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+    }
+    for (let y = 0; y < height; y++) {
+      const f = raw[y * (stride + 1)]
+      const rowIn = y * (stride + 1) + 1
+      const rowOut = y * stride
+      for (let x = 0; x < stride; x++) {
+        const cur = raw[rowIn + x]
+        const a = x >= bpp ? recon[rowOut + x - bpp] : 0
+        const b = y > 0 ? recon[rowOut - stride + x] : 0
+        const c = x >= bpp && y > 0 ? recon[rowOut - stride + x - bpp] : 0
+        let v = cur
+        if (f === 1) v = (cur + a) & 0xff
+        else if (f === 2) v = (cur + b) & 0xff
+        else if (f === 3) v = (cur + ((a + b) >> 1)) & 0xff
+        else if (f === 4) v = (cur + paeth(a, b, c)) & 0xff
+        recon[rowOut + x] = v
+      }
+    }
+    let diffPixels = 0
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * stride + x * bpp
+        const dr = Math.abs(recon[idx] - barRgb[0])
+        const dg = Math.abs(recon[idx + 1] - barRgb[1])
+        const db = Math.abs(recon[idx + 2] - barRgb[2])
+        if (dr + dg + db >= 12) diffPixels++
+      }
+    }
+    return diffPixels
+  }
+
+  for (const [w, shot] of [
+    [1440, 'round4-codex-goal-sep-1440-dark.png'],
+    [820, 'round4-codex-goal-sep-820-dark.png'],
+  ]) {
+    await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+      width: w,
+      height: 900,
+      lang: 'zh-CN',
+      theme: 'dark',
+      convoMode: 'r4CodexGoal',
+      agentStatus: 'working',
+      bindAgent: 'codex',
+    })
+    await waitFor('Boolean(document.querySelector(".wb-status-left .convo-runs-goal[data-wb-sep]"))', `R4-10 codex goal sep (${w})`)
+    const goalGeom = await evalJson(`(() => {
+      const left = document.querySelector('.wb-status-left');
+      const goal = left.querySelector('.convo-runs-goal');
+      const goalCs = getComputedStyle(goal);
+      const before = getComputedStyle(goal, '::before');
+      const rect = goal.getBoundingClientRect();
+      const sepItems = [...left.querySelectorAll('[data-wb-sep]')].map((el) => {
+        const cs = getComputedStyle(el);
+        return { cls: el.className, overflowX: cs.overflowX, overflowY: cs.overflowY };
+      });
+      const barBg = getComputedStyle(left.closest('.wb-status')).backgroundColor;
+      const m = barBg.match(/\\d+/g).map(Number);
+      return {
+        goalOverflowX: goalCs.overflowX,
+        goalOverflowY: goalCs.overflowY,
+        beforeLeft: parseFloat(before.left),
+        rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+        sepItems,
+        barRgb: [m[0], m[1], m[2]],
+      };
+    })()`)
+    assert.equal(goalGeom.goalOverflowX, 'visible', `R4-10 (${w}): .convo-runs-goal overflowX must be visible`)
+    assert.equal(goalGeom.goalOverflowY, 'visible', `R4-10 (${w}): .convo-runs-goal overflowY must be visible`)
+    for (const item of goalGeom.sepItems) {
+      assert.equal(item.overflowX, 'visible', `R4-10 (${w}): status item "${item.cls}" must not clip its ::before divider`)
+      assert.equal(item.overflowY, 'visible', `R4-10 (${w}): status item "${item.cls}" must not clip its ::before divider`)
+    }
+    const clipX = Math.max(0, Math.floor(goalGeom.rect.left + goalGeom.beforeLeft - 1))
+    const clipY = Math.max(0, Math.floor(goalGeom.rect.top + goalGeom.rect.height / 2 - 5))
+    const { data: clipB64 } = await send('Page.captureScreenshot', {
+      format: 'png',
+      clip: { x: clipX, y: clipY, width: 3, height: 10, scale: 1 },
+    })
+    const diffPx = samplePngShowsDivider(Buffer.from(clipB64, 'base64'), goalGeom.barRgb)
+    assert.ok(diffPx >= 6, `R4-10 (${w}): pixel-level PNG check around .convo-runs-goal::before must show visible divider pixels, got ${diffPx}`)
+    await snap(shot)
   }
 
   console.log('test-runbar-statusbar-e2e: PASS')

@@ -31,9 +31,13 @@ async function main() {
     './rewindFiles': rewindUrl,
     './shellCard': shellCardUrl,
   })
+  const workGroupUrl = loadTs('../src/terminal/workGroup.ts', {
+    './activeStep': activeStepUrl,
+  })
   const convoSearchUrl = loadTs('../src/terminal/convoSearch.ts', {
     './convoItems': convoItemsUrl,
     './shellCard': shellCardUrl,
+    './workGroup': workGroupUrl,
   })
   const convoFoldsUrl = loadTs('../src/terminal/convoFolds.ts', {
     '../i18n': i18nUrl,

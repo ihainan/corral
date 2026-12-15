@@ -1,6 +1,7 @@
-import type { Item } from './convoItems'
+import { getPartKey, type Item } from './convoItems'
 import type { ConvoEntry, ConvoPart } from './conversation'
 import { shellSearchTexts } from './shellCard'
+import { collectVisibleWorkSteps } from './workGroup'
 
 // Searching what of a conversation is read in: the person's messages, what
 // the agent wrote, its thinking, its tools' commands and output, summaries
@@ -16,7 +17,8 @@ export type Field = 'user' | 'answer' | 'text' | 'thinking' | 'tool' | 'output' 
 export interface Hit {
   key: string // the item's (as the page keys it)
   field: Field
-  tool?: string // (a tool's command or output) its id: its card is opened when gone to
+  tool?: string // (a tool's command or output) its raw tool.id (for backwards compatibility)
+  stepKey?: string // unique step key matching data-step-key & Work's storageKey
   count: number
   before: string
   match: string
@@ -30,12 +32,12 @@ const AROUND = 40
 export const itemKey = (it: Item) => (it.kind === 'work' || it.kind === 'answer' || it.kind === 'turnFooter' || it.kind === 'text' || it.kind === 'gone' ? it.key : 'e' + it.e.seq)
 
 const isEntry = (s: ConvoPart | ConvoEntry): s is ConvoEntry => 'seq' in s
-type Text = [Field, string, string?] // (field, text, the tool's id)
+type Text = [Field, string, string?, string?] // (field, text, the tool's raw id, unique stepKey)
 // (Each text as it is, none joined to another: a long one is not copied
 // before it is looked through.)
-const partTexts = (p: ConvoPart, field: Field): Text[] => {
+const partTexts = (p: ConvoPart, field: Field, stepKey?: string): Text[] => {
   const out: Text[] = []
-  const add = (f: Field, s?: string, tool?: string) => s && out.push([f, s, tool])
+  const add = (f: Field, s?: string, tool?: string, sk?: string) => s && out.push([f, s, tool, sk])
   add(p.kind === 'thinking' ? 'thinking' : field, p.text)
   const ev = p.event
   if (ev) for (const s of [ev.text, ev.goal, ev.why]) add(field, s)
@@ -44,8 +46,8 @@ const partTexts = (p: ConvoPart, field: Field): Text[] => {
   if (p.shell) for (const s of [p.shell.out, p.shell.out_tail, p.shell.err]) add('output', s)
   const t = p.tool
   if (t) {
-    for (const s of [t.name, t.title, t.detail, t.plan]) add('tool', s, t.id)
-    for (const s of [t.result, t.result_tail]) add('output', s, t.id)
+    for (const s of [t.name, t.title, t.detail, t.plan]) add('tool', s, t.id, stepKey)
+    for (const s of [t.result, t.result_tail]) add('output', s, t.id, stepKey)
   }
   return out
 }
@@ -69,8 +71,21 @@ export function fieldsOf(it: Item): Text[] {
       return [['text', it.text]]
     case 'answer':
       return [['answer', it.text]]
-    case 'work':
-      return it.steps.flatMap((s) => (isEntry(s) ? s.parts.flatMap((p) => partTexts(p, s.role === 'summary' ? 'summary' : 'note')) : partTexts(s, 'tool')))
+    case 'work': {
+      const vis = collectVisibleWorkSteps(it.steps, {
+        busy: undefined,
+        showBusyInHead: false,
+        live: false,
+        moving: false,
+        partKeyOf: getPartKey,
+      })
+      return vis.visibleSteps.flatMap((entry) => {
+        const s = entry.step
+        if (isEntry(s)) return s.parts.flatMap((p) => partTexts(p, s.role === 'summary' ? 'summary' : 'note'))
+        const part = entry.isTool && entry.tool ? { ...s, tool: entry.tool } : s
+        return partTexts(part, 'tool', entry.key)
+      })
+    }
     case 'turnFooter':
     case 'gone':
       return [] // (footer/taken back: not searched)
@@ -140,14 +155,14 @@ export function search(items: Item[], query: string, done: (hits: Hit[], capped:
         fields = null
         continue
       }
-      const [field, text, tool] = fields[f]
+      const [field, text, tool, stepKey] = fields[f]
       const step = stepThrough(text, re, q.length, at)
       for (const [p, n] of step.found) {
         if (++total > MAX_HITS) return done(hits, true)
         const h = mine.get(field)
         if (h) h.count++
         else {
-          const hit: Hit = { key: itemKey(items[i]), field, tool, count: 1, ...excerpt(text, p, n) }
+          const hit: Hit = { key: itemKey(items[i]), field, tool, stepKey, count: 1, ...excerpt(text, p, n) }
           mine.set(field, hit)
           hits.push(hit)
         }

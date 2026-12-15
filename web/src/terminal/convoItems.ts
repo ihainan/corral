@@ -1,6 +1,6 @@
 import type { ConvoEntry, ConvoEvent, ConvoPart, ConvoTool } from './conversation'
 import { t, type I18nKey } from '../i18n'
-import { isParallelSubagentTool, isTaskToolName, selectActiveStep } from './activeStep'
+import { isParallelSubagentTool, isTaskToolName, selectActiveStep, type SelectActiveStepOpts } from './activeStep'
 import { isEditTool } from './rewindFiles'
 import { pairClaudeShells, type BangCardData } from './shellCard'
 
@@ -210,7 +210,14 @@ export function commandsOnce(entries: ConvoEntry[]): ConvoEntry[] {
   return out ? (out as ConvoEntry[]).filter((_, i) => !dropped.has(i)) : entries
 }
 
-export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
+export interface ItemsOpts {
+  claudeBang?: boolean
+  agent?: string
+  waitingToolId?: string
+  waitingToolName?: string
+}
+
+export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts): Item[] {
   const base = commandsOnce(goalOnce(entriesIn))
   const paired = opts?.claudeBang ? pairClaudeShells(base, moving) : null
   const entries = paired ? paired.entries : base
@@ -260,7 +267,21 @@ export function items(entriesIn: ConvoEntry[], live: boolean, moving: boolean, o
       // running whatever its pane last reported (it is "waiting for you",
       // not "working", while it asks leave to run a command), and a line
       // saying only "3 commands" says nothing of which one that is.
-      out.push({ kind: 'work', key: 'g' + stepKey(run[0]), steps: run, live: on, moving: on && moving, busy: on ? underWay(run) : undefined })
+      out.push({
+        kind: 'work',
+        key: 'g' + stepKey(run[0]),
+        steps: run,
+        live: on,
+        moving: on && moving,
+        busy: on
+          ? underWay(run, {
+              waiting: !moving,
+              agent: opts?.agent,
+              waitingToolId: opts?.waitingToolId,
+              waitingToolName: opts?.waitingToolName,
+            })
+          : undefined,
+      })
       run = []
     }
     for (const s of work) {
@@ -449,8 +470,8 @@ const goneMark = new WeakMap<ConvoEntry, Item>()
 export const isParallelTool = (tl: ConvoTool): boolean => isParallelSubagentTool(tl)
 
 // The step under way: delegated to the single shared activeStep selector.
-export function underWay(steps: Step[]): ConvoPart | undefined {
-  return selectActiveStep(steps).busy
+export function underWay(steps: Step[], opts?: SelectActiveStepOpts): ConvoPart | undefined {
+  return selectActiveStep(steps, opts).busy
 }
 
 export const isNote = (s: Step): s is ConvoEntry => 'role' in s
@@ -659,7 +680,7 @@ export const ms = (ts?: string) => {
 // turns): completed prefix turns whose entries did not change are reused in
 // O(1) without rescanning or recomputing per-turn edits/summaries.
 export interface ItemsCache {
-  compute: (entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }) => Item[]
+  compute: (entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts) => Item[]
 }
 
 const isTurnBoundaryEntry = (e: ConvoEntry): boolean =>
@@ -696,7 +717,7 @@ export function createItemsCache(): ItemsCache {
   }
 
   return {
-    compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: { claudeBang?: boolean }): Item[] {
+    compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts): Item[] {
       const claudeBang = !!opts?.claudeBang
       if (prevEntries.length > 0 && claudeBang === prevClaudeBang && turnEntryIdx.length >= 2) {
         // Find first index where entry reference or revision changed.

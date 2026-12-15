@@ -137,9 +137,12 @@ function resolveActiveTurnSegment(input: {
   list: readonly Item[]
   fallbackStartedAt?: number
   agentSince?: number
+  agent?: string
+  waitingToolId?: string
+  waitingToolName?: string
   partTimeOf: (p: ConvoPart) => string | undefined
 }): ActiveTurnSegment {
-  const { list, fallbackStartedAt = 0, agentSince = 0, partTimeOf } = input
+  const { list, fallbackStartedAt = 0, agentSince = 0, agent, waitingToolId, waitingToolName, partTimeOf } = input
   const parseTs = parseIsoMs
 
   // Walk backwards to locate the start of the active turn/wake segment so a
@@ -200,7 +203,12 @@ function resolveActiveTurnSegment(input: {
         }
       }
       if (!busy) {
-        const picked = selectActiveStep(it.steps)
+        const picked = selectActiveStep(it.steps, {
+          waiting: it.live && !it.moving,
+          agent,
+          waitingToolId,
+          waitingToolName,
+        })
         if (picked.busy?.tool) {
           busy = picked.busy
           queuedCount = picked.queuedCount
@@ -244,6 +252,9 @@ export function resolveRunningBarInfo(input: {
   list: readonly Item[]
   fallbackStartedAt?: number
   agentSince?: number
+  agent?: string
+  waitingToolId?: string
+  waitingToolName?: string
   thinkingLabel: string
   workingLabel: string
   toolDisplayName: (name: string) => string

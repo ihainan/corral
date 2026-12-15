@@ -34,8 +34,13 @@ async function main() {
   const workGroupUrl = loadTs('../src/terminal/workGroup.ts', {
     './activeStep': activeStepUrl,
   })
+  const convoSearchUrl = loadTs('../src/terminal/convoSearch.ts', {
+    './shellCard': shellCardUrl,
+    './workGroup': workGroupUrl,
+    './convoItems': convoItemsUrl,
+  })
 
-  const { items, underWay, partTime, getPartKey, category, verbOf, toolName } = await import(convoItemsUrl)
+  const { items, underWay, partTime, getPartKey, category, verbOf, toolName, edits } = await import(convoItemsUrl)
   const {
     hasCompletedWorkContent,
     isPureLiveWorkItem,
@@ -44,9 +49,13 @@ async function main() {
   } = await import(runningBarUrl)
   const {
     collectVisibleWorkSteps,
+    isDuplicateToolRecord,
     normalizeStepText,
     resolveWorkHeaderText,
+    toolShownStorageKey,
   } = await import(workGroupUrl)
+  const { selectActiveStep, waitKindOfTool } = await import(activeStepUrl)
+  const { fieldsOf, search } = await import(convoSearchUrl)
   const { setLang, t } = await import(i18nUrl)
 
   const resolveBar = (list, fallbackStartedAt = 0) =>
@@ -396,7 +405,9 @@ async function main() {
     assert.equal(info.activePart, underWay(work.steps), 'OpenCode fixture: underWay and running bar must pick same step')
     assert.equal(info.toolLabel, 'Edit')
     assert.equal(info.desc, '/repo/calc.py')
-    assert.equal(info.queuedCount, 2)
+    // Round 4 #4: two explicitly running=true tools (Edit + Bash) and one pending Read ->
+    // only the non-running Read is queued (queuedCount = 1, not 2!).
+    assert.equal(info.queuedCount, 1)
   }
 
   // 7. Single-source-of-truth parity: underWay(work.steps) and resolveRunningBarInfo
@@ -956,7 +967,168 @@ async function main() {
     }
   }
 
-  console.log('test-runbar-active-step: PASS (all scenarios + 5 agent fixtures + Round 3 solo/dedup invariants)')
+  // ===========================================================================
+  // Round 4 regression tests (all 10 review findings — written failing first!)
+  // ===========================================================================
+
+  // R4-1: Deduplication must NEVER drop distinct content (Codex same-id multiple
+  // apply_patch on same file, different patches/old/new, or any call_group set).
+  {
+    const sameFileTwice = [
+      {
+        kind: 'tool',
+        tool: {
+          id: 'code_1',
+          name: 'Edit',
+          detail: 'a.go',
+          done: true,
+          add: 1,
+          del: 0,
+          patch: [{ old_start: 1, new_start: 1, lines: ['+line1'] }],
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          id: 'code_1',
+          name: 'Edit',
+          detail: 'a.go',
+          done: true,
+          add: 1,
+          del: 0,
+          patch: [{ old_start: 10, new_start: 11, lines: ['+line2'] }],
+        },
+      },
+    ]
+    assert.equal(isDuplicateToolRecord(sameFileTwice[0].tool, sameFileTwice[1].tool), false, 'R4-1: distinct patches on same file & id must never merge')
+    const vis = collectVisibleWorkSteps(sameFileTwice, { busy: undefined, showBusyInHead: false, live: false, moving: false })
+    assert.equal(vis.visibleSteps.length, 2, 'R4-1: both apply_patch calls on a.go must remain visible')
+    const sumAdd = vis.visibleSteps.reduce((acc, e) => acc + (e.tool?.add ?? 0), 0)
+    const turnEd = edits(sameFileTwice)
+    assert.equal(sumAdd, turnEd.add, 'R4-1: visible step +add total must equal turn edits summary (+2)')
+
+    // Two calls with non-empty call_group must never be merged even if detail matches.
+    const groupedTwice = [
+      { kind: 'tool', tool: { id: 'cg_id', call_group: 'patch#0', name: 'Edit', detail: 'a.go', done: true, add: 1, del: 0 } },
+      { kind: 'tool', tool: { id: 'cg_id', call_group: 'patch#1', name: 'Edit', detail: 'a.go', done: true, add: 1, del: 0 } },
+    ]
+    assert.equal(isDuplicateToolRecord(groupedTwice[0].tool, groupedTwice[1].tool), false, 'R4-1: tools with call_group must never merge')
+    const visGrouped = collectVisibleWorkSteps(groupedTwice, { busy: undefined, showBusyInHead: false, live: false, moving: false })
+    assert.equal(visGrouped.visibleSteps.length, 2, 'R4-1: grouped edits must stay separate')
+
+    // Two completed calls with same id/name/detail but different old/new must NOT merge.
+    const diffOldNew = [
+      { kind: 'tool', tool: { id: 'ed_1', name: 'Edit', detail: 'a.go', done: true, old: 'foo', new: 'bar', add: 1, del: 1 } },
+      { kind: 'tool', tool: { id: 'ed_1', name: 'Edit', detail: 'a.go', done: true, old: 'baz', new: 'qux', add: 1, del: 1 } },
+    ]
+    assert.equal(isDuplicateToolRecord(diffOldNew[0].tool, diffOldNew[1].tool), false, 'R4-1: different old/new must not merge')
+  }
+
+  // R4-2: Waiting for answer/approval selects the exact same tool as backend across all 5 agents
+  //       (cross-validated via internal/convo/testdata/waiting-step-cases.json).
+  {
+    const fxPath = fileURLToPath(new URL('../../internal/convo/testdata/waiting-step-cases.json', import.meta.url))
+    const fx = JSON.parse(readFileSync(fxPath, 'utf8'))
+    for (const tc of fx.cases) {
+      const list = items(tc.entries, true, false, { agent: tc.agent, waitingToolName: tc.waiting_tool_name })
+      const work = list.find((it) => it.kind === 'work')
+      assert.ok(work, `R4-2/${tc.name}: expected live waiting work item`)
+      assert.equal(work.busy?.tool?.id, tc.expect_id, `R4-2/${tc.name}: work.busy must point to ${tc.expect_id}`)
+      assert.equal(work.busy?.tool?.name, tc.expect_name, `R4-2/${tc.name}: work.busy name mismatch`)
+      assert.equal(waitKindOfTool(work.busy?.tool), tc.expect_wait_kind, `R4-2/${tc.name}: waitKind mismatch`)
+      const picked = selectActiveStep(work.steps, {
+        waiting: true,
+        agent: tc.agent,
+        waitingToolName: tc.waiting_tool_name,
+      })
+      assert.equal(picked.busy?.tool?.id, tc.expect_id, `R4-2/${tc.name}: selectActiveStep(waiting) must match`)
+    }
+  }
+
+  // R4-4 & R4-5: Queued count excludes explicitly running tools, collapses multi-file call_group,
+  //              excludes parallel subagents, and exposes runningParts vs queuedParts matching queuedCount.
+  {
+    // Two explicitly running tools (0 pending) -> queuedCount = 0, both in runningParts.
+    const twoRunning = [
+      { kind: 'tool', tool: { id: 'r1', name: 'Bash', detail: 'make a', done: false, running: true, started_at: '2026-12-15T12:00:01Z' } },
+      { kind: 'tool', tool: { id: 'r2', name: 'Edit', detail: 'b.go', done: false, running: true, started_at: '2026-12-15T12:00:02Z' } },
+    ]
+    const res2Run = selectActiveStep(twoRunning)
+    assert.equal(res2Run.busy?.tool?.id, 'r1')
+    assert.equal(res2Run.queuedCount, 0, 'R4-4: two running=true tools must have queuedCount=0')
+    assert.equal(res2Run.runningParts.has(twoRunning[0]), true, 'R4-5: r1 must be in runningParts')
+    assert.equal(res2Run.runningParts.has(twoRunning[1]), true, 'R4-5: r2 must be in runningParts')
+    assert.equal(res2Run.queuedParts.size, 0, 'R4-5: queuedParts must be empty')
+
+    // Multi-file apply_patch (20 files sharing one call_group) -> queuedCount = 0.
+    const twentyFilePatch = Array.from({ length: 20 }, (_, idx) => ({
+      kind: 'tool',
+      tool: { id: `patch#${idx}`, call_group: 'patch_grp_1', name: 'Edit', detail: `f${idx}.go`, done: false },
+    }))
+    const resPatch = selectActiveStep(twentyFilePatch)
+    assert.equal(resPatch.queuedCount, 0, 'R4-4: 20-file patch sharing call_group must have queuedCount=0')
+    assert.equal(resPatch.queuedParts.size, 0, 'R4-5: all files in active call_group are running, not queued')
+
+    // Running Bash + queued 2-file patch (call_group='p2') + parallel subagent -> queuedCount = 1!
+    const mixedRun = [
+      { kind: 'tool', tool: { id: 'b1', name: 'Bash', detail: 'go test', done: false, running: true } },
+      { kind: 'tool', tool: { id: 'sub1', name: 'Agent', title: 'Audit', done: false } },
+      { kind: 'tool', tool: { id: 'p2#0', call_group: 'p2', name: 'Edit', detail: 'x.go', done: false } },
+      { kind: 'tool', tool: { id: 'p2#1', call_group: 'p2', name: 'Edit', detail: 'y.go', done: false } },
+    ]
+    const resMixed = selectActiveStep(mixedRun)
+    assert.equal(resMixed.busy?.tool?.id, 'b1')
+    assert.equal(resMixed.queuedCount, 1, 'R4-4: queued 2-file patch counts as 1 logical queued call; parallel subagent excluded')
+    assert.equal(resMixed.runningParts.has(mixedRun[0]), true)
+    assert.equal(resMixed.runningParts.has(mixedRun[1]), true, 'R4-5: parallel subagent is running, not queued')
+    assert.equal(resMixed.queuedParts.has(mixedRun[2]), true)
+    assert.equal(resMixed.queuedParts.has(mixedRun[3]), true)
+  }
+
+  // R4-6: Same-ID multi-file search hits carry the exact unique stepKey matching collectVisibleWorkSteps.
+  {
+    const multiFileEntries = [
+      { seq: 1, rev: 1, id: 'u1', role: 'user', parts: [{ kind: 'text', text: 'patch two files' }] },
+      {
+        seq: 2,
+        rev: 2,
+        id: 'a1',
+        role: 'assistant',
+        parts: [
+          { kind: 'tool', tool: { id: 'cx', call_group: 'cx', name: 'Edit', detail: 'first.go', done: true } },
+          { kind: 'tool', tool: { id: 'cx', call_group: 'cx', name: 'Edit', detail: 'second.go', done: true } },
+        ],
+      },
+    ]
+    const list = items(multiFileEntries, false, false)
+    const work = list.find((it) => it.kind === 'work')
+    const vis = collectVisibleWorkSteps(work.steps, { busy: undefined, showBusyInHead: false, live: false, moving: false, partKeyOf: getPartKey })
+    assert.equal(vis.visibleSteps.length, 2)
+    assert.notEqual(vis.visibleSteps[0].key, vis.visibleSteps[1].key)
+
+    let foundHits = []
+    search(list, 'second.go', (hits) => {
+      foundHits = hits
+    })
+    assert.equal(foundHits.length, 1, 'R4-6: search for second.go must find 1 hit')
+    assert.equal(
+      foundHits[0].stepKey,
+      vis.visibleSteps[1].key,
+      `R4-6: hit.stepKey (${foundHits[0].stepKey}) must equal second file's unique key (${vis.visibleSteps[1].key})`,
+    )
+    assert.notEqual(foundHits[0].stepKey, vis.visibleSteps[0].key, 'R4-6: second file hit must not collide with first file key')
+  }
+
+  // R4-9: Missing tool.id storage keys are scoped by conversation so they never leak across sessions.
+  {
+    const keyA = toolShownStorageKey('sess-a:w1:p1', 'tool-part:2.0', false)
+    const keyB = toolShownStorageKey('sess-b:w1:p1', 'tool-part:2.0', false)
+    assert.ok(keyA && keyB, 'R4-9: scoped missing-id tool gets a persisted storage key')
+    assert.notEqual(keyA, keyB, 'R4-9: missing-id tools at same seq.part in two sessions must get distinct storage keys')
+    assert.equal(toolShownStorageKey('', 'tool-part:2.0', false), '', 'R4-9: unscoped missing-id tool must not write to shared map')
+  }
+
+  console.log('test-runbar-active-step: PASS (all scenarios + 5 agent fixtures + Round 3 & Round 4 invariants)')
 }
 
 await main()
