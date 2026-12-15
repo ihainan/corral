@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.347
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/project
+
+
+❯ go
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────
+  Ask · Features
+
+  Which features should be on at launch?
+    1. [ ] Search
+           Full-text search
+    2. [ ] Export
+           CSV export
+    3. [✔] abc all members of the platform team may create scheduled
+           tasks themselves but the owner must be told by message
+           within one working day and may stop any task at once
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel

@@ -418,7 +418,7 @@ function optnum(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*/, "", t); sub(
 function optrest(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
 function optcur(s) { return s ~ /^[ \t]*\342\235\257[ \t]*[0-9][0-9]?\.[ \t]+/ }
 function issubmit(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(Submit|Next)[ \t]*$/ }
-function ischat(s) { return s ~ /^[ \t]*([0-9][0-9]?\.[ \t]+)?Chat about this[ \t]*$/ }
+function ischat(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?([0-9][0-9]?\.[ \t]+)?Chat about this[ \t]*$/ }
 function isrevhead(s) { return s ~ /^[ \t]*Review your answers[ \t]*$/ }
 function isagentrow(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]/ }
 function isagentmain(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
@@ -430,8 +430,9 @@ function ishintseg(p,  lp) {
 function ishint(s,  t, lt, parts, np, i, p, c) {
   t = trimws(s)
   if (t == "" || index(t, "\342\235\257") > 0) return 0
+  if (t ~ /^(\302\267|\342\200\242)/ || t ~ /(\302\267|\342\200\242)$/) return 0
   lt = tolower(t)
-  if (lt == "ctrl+g to edit in vim" || index(lt, "ctrl+g to edit in vim \302\267 ") == 1 || index(lt, "ctrl+g to edit in vim \342\200\242 ") == 1) return 1
+  if (lt ~ /^ctrl\+g to edit in vim( (\302\267|\342\200\242) (~|\.|\/|\\|[a-z]:\\)[^ \t].*)?$/) return 1
   gsub(/\342\200\242/, "\302\267", t)
   np = split(t, parts, "\302\267")
   c = 0
@@ -442,6 +443,42 @@ function ishint(s,  t, lt, parts, np, i, p, c) {
     c++
   }
   return c > 0
+}
+function ishintpart(s) {
+  return !isblank(s) && index(s, "\342\235\257") == 0 && !isopt(s) && !isrule(s) && !isboxline(s) && !isscroll(s) && !isbgfoot(s) && !isspinner(s) && !ischat(s) && !issubmit(s)
+}
+function joinwrappedhint(k,  lo, mn, s, i, sp, tight, seams, combos, m, p, cand) {
+  if (k < 1 || !ishintpart(L[k])) return 0
+  lo = k; mn = k - 5; if (mn < 1) mn = 1
+  while (lo > mn && ishintpart(L[lo - 1])) lo--
+  for (s = lo; s <= k; s++) {
+    if (s == k) {
+      cand = trimws(L[k])
+      if (ishint(cand)) { wh_text = cand; return s }
+      continue
+    }
+    sp = trimws(L[s]); tight = sp
+    for (i = s + 1; i <= k; i++) {
+      sp = sp " " trimws(L[i])
+      tight = tight trimws(L[i])
+    }
+    if (ishint(sp)) { wh_text = sp; return s }
+    if (ishint(tight)) { wh_text = tight; return s }
+    seams = k - s
+    if (seams <= 5) {
+      combos = 1; for (i = 0; i < seams; i++) combos *= 2
+      for (m = 1; m < combos - 1; m++) {
+        cand = trimws(L[s]); p = 1
+        for (i = 0; i < seams; i++) {
+          if (int(m / p) % 2 == 1) cand = cand " " trimws(L[s + 1 + i])
+          else cand = cand trimws(L[s + 1 + i])
+          p *= 2
+        }
+        if (ishint(cand)) { wh_text = cand; return s }
+      }
+    }
+  }
+  return 0
 }
 function isnavhint(s) { return tolower(s) ~ /(enter to (select|confirm|submit)|to navigate|to switch|space to toggle|tab to switch questions)/ }
 function isbgfoot(s) {
@@ -460,7 +497,7 @@ END {
   while (n > 0 && isblank(L[n])) n--
   top = 0; end = 0
   if (n >= 2) {
-    k = n; sawAsk = 0; sawChat = 0
+    k = n; sawAsk = 0; sawChat = 0; chatcur = 0; chatidx = 0
     while (k >= 1) {
       l = L[k]
       if (isblank(l)) { k--; continue }
@@ -470,26 +507,10 @@ END {
         if (m) { k = j; continue }
         break
       }
-      if (ishint(l)) { if (isnavhint(l)) sawAsk = 1; k--; continue }
-      if (k >= 2 && index(l, "\342\235\257") == 0 && !isopt(l) && !isblank(L[k-1]) && index(L[k-1], "\342\235\257") == 0 && !isopt(L[k-1])) {
-        js = trimws(L[k-1]) " " trimws(l)
-        if (ishint(js)) { if (isnavhint(js)) sawAsk = 1; k -= 2; continue }
-        jt = trimws(L[k-1]) trimws(l)
-        if (ishint(jt)) { if (isnavhint(jt)) sawAsk = 1; k -= 2; continue }
-      }
-      if (k >= 3 && index(l, "\342\235\257") == 0 && !isopt(l) && !isblank(L[k-1]) && index(L[k-1], "\342\235\257") == 0 && !isopt(L[k-1]) && !isblank(L[k-2]) && index(L[k-2], "\342\235\257") == 0 && !isopt(L[k-2])) {
-        p2 = trimws(L[k-2]); p1 = trimws(L[k-1]); p0 = trimws(l)
-        j3 = p2 " " p1 " " p0
-        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
-        j3 = p2 p1 p0
-        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
-        j3 = p2 " " p1 p0
-        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
-        j3 = p2 p1 " " p0
-        if (ishint(j3)) { if (isnavhint(j3)) sawAsk = 1; k -= 3; continue }
-      }
+      ws = joinwrappedhint(k)
+      if (ws > 0) { if (isnavhint(wh_text)) sawAsk = 1; k = ws - 1; continue }
       if (isrule(l) || isboxline(l) || isscroll(l)) { k--; continue }
-      if (ischat(l)) { sawChat = 1; k--; continue }
+      if (ischat(l)) { sawChat = 1; if (index(l, "\342\235\257") > 0) { chatcur++; chatidx = k }; k--; continue }
       if (isspinner(l) || isbgfoot(l)) { k--; continue }
       break
     }
@@ -523,7 +544,7 @@ END {
           if (!isindented(L[m])) { bad = 1; break }
         }
       }
-      if (!bad && oc >= 2 && lnum == 1 && ccnt + subcur == 1 && fopt > 1) {
+      if (!bad && oc >= 2 && lnum == 1 && ccnt + subcur + chatcur == 1 && fopt > 1) {
         if (oc == 2 && o1 == "Submit answers" && o2 == "Cancel") {
           rlim = fopt - 60; if (rlim < 1) rlim = 1
           ridx = 0; rcur = 0
@@ -564,12 +585,12 @@ END {
             if (!isblank(l) && !isscroll(l) && !isboxline(l)) { fnb = j; nbc++ }
           }
           if (!acur && (hitrule || tlim == 1) && fnb > 0 && nbc >= 2) {
-            if (ismultitab(L[fnb]) || islonetab(L[fnb]) || isnewmultitab(L[fnb]) || isnewlonetab(L[fnb])) top = fnb
+            if (ismultitab(L[fnb]) || islonetab(L[fnb]) || isnewmultitab(L[fnb]) || isnewlonetab(L[fnb])) { top = fnb; if (chatcur == 1 && chatidx > end) end = chatidx }
             else {
               we = wrappedtabend(fnb, fopt - 1)
               if (we > 0) {
                 for (j = we + 1; j < fopt; j++) {
-                  if (!isblank(L[j]) && !isscroll(L[j]) && !isboxline(L[j])) { top = fnb; break }
+                  if (!isblank(L[j]) && !isscroll(L[j]) && !isboxline(L[j])) { top = fnb; if (chatcur == 1 && chatidx > end) end = chatidx; break }
                 }
               }
             }

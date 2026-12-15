@@ -27,10 +27,12 @@ var defaultChangelog = []ChangelogEntry{
 	{
 		Version: "2026-12-15",
 		Zh: []string{
+			"在卡片上修改 Claude Code 提问里终端中已输入但未提交的草稿时，主机辅助进程会在清空前核对光标仍在草稿行且题目未变，并支持逐行清空多行折行草稿。",
 			"主机组件更新失败、恢复到旧版本时，随后立即重新连接的客户端不再被一并断开。",
 			"发送斜杠命令（包括菜单里的 /compact）并按下 Escape 关闭补全面板后，主机组件改为轮询确认面板已关闭、焦点回到主输入框且输入框里仍是原命令（最多约 2 至 3 秒）再发送回车，不再在固定 300 毫秒后直接放弃；单次发送最多只按一次 Escape，等待期间若输入框内容被改动或出现审批、提问等其他界面会立即停止，绝不误发回车。",
 		},
 		En: []string{
+			"When editing an unsent terminal draft in a Claude Code question card, the host helper now verifies the cursor is still on the draft row for the same question before clearing, and supports clearing wrapped multi-line drafts line by line.",
 			"When a host helper update fails and the old version resumes, a client that reconnects right away is no longer disconnected along with the old connections.",
 			"After sending Escape to close Claude Code's slash-command completion palette (including menu commands such as /compact), the host helper now polls up to 2–3 seconds to confirm the palette has closed, focus is back on the main input, and the input box still holds the command before pressing Enter instead of giving up after a fixed 300 ms wait; Escape is sent at most once per send, and if the input box was modified or an approval/question prompt appears while waiting, it refuses immediately without pressing Enter.",
 		},

@@ -6798,6 +6798,29 @@ reply_check_digit() {
   esac
   rm -f "$lk"; lk=
 }
+# (Before the Ctrl+U that follows a Ctrl+E: the caret moved and no word changed.)
+reply_check_same() {
+  if [ "$mode" = tmux ]; then
+    tmux_cap
+  else
+    lk=$(mktemp) || exit 10
+    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2" "$lk"; lk2=; lk=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+  *)
+    d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+  esac
+}
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
@@ -6811,6 +6834,20 @@ if [ "$mode" = tmux ]; then
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6821,6 +6858,9 @@ if [ "$mode" = tmux ]; then
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
+        fi
         check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
@@ -6879,6 +6919,20 @@ else
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6908,6 +6962,9 @@ else
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in reply:*:C-u|reply:*:ctrl+u|replycd:*:C-u|replycd:*:ctrl+u) reply_check_same ;; esac
+        fi
         check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
@@ -8196,6 +8253,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	switch {
 	case what == "reply":
+		if convo.KeysHaveOwnDraftClear(b.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+			ended.Done()
+			reason = "own_draft_corrald_outdated"
+			writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to edit drafts here, or edit in the terminal", map[string]any{
+				"detail":     "own_draft_corrald_outdated",
+				"message_zh": "这台主机上的组件版本较旧，更新后才能在这里修改草稿；现在可以在终端里修改",
+			})
+			return
+		}
 		useSem := false
 		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
 		cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -8300,10 +8366,25 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(semEntry.sem, instToolName, instToolInput) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
 					ended.Done()
 					reason = "bad_request"
 					writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
+					return
+				}
+				if convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(semEntry.sem) {
+					ended.Done()
+					reason = "state_changed"
+					writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
 					return
 				}
 				if keysHasEnter(b.Keys) {
@@ -8351,7 +8432,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
 					return
 				}
-				if front.agent != "claude" || b.Fill {
+				if front.agent != "claude" {
 					ended.Done()
 					reason = "semantic_unavailable"
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
@@ -8472,7 +8553,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
-			if front.agent == "claude" && !b.Fill {
+			if front.agent == "claude" && (!b.Fill || wantInst != "") {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 					if semEntry.screenText != "" && replyScreenText == "" {
 						replyScreenText = semEntry.screenText
@@ -8579,7 +8660,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			// reply verifies the live screen before sending keys; Enter/Devin
 			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && keysHasSpace(b.Keys))) {
+			if (len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && (keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))))) || (front.agent == "claude" && b.Fill && wantInst != "") {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -8603,11 +8684,18 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				replyScreenText = string(res.Out)
 				replyScreenFromCache = false
-				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
-					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
+				if front.agent == "claude" && ((!b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) {
+					if wantInst == "" && !convo.KeysHaveOwnDraftClear(b.Keys) && isClaudeNonToolMenu(string(res.Out)) {
 						// Recognized non-tool Claude menu (trust, login, update,
 						// exit, /model): no pending tool_use; proceed with menu check.
 					} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+						if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(liveSem) {
+							setFallbackPromptRefusal(liveSem, res.Out)
+							ended.Done()
+							reason = "state_changed"
+							writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
+							return
+						}
 						resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
 						if !ok {
 							return
@@ -8736,10 +8824,20 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
+			if front.agent == "claude" && ((!b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) && verifiedInstance {
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(verifiedLiveSem, semToolName, nil) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
-					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
+					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify)) &&
+					(!convo.KeysHaveOwnDraftClear(b.Keys) || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyOwnDraft))
 				if canUpgradeToSem {
 					semExpected = verifiedLiveSem
 					semLogPath = fallbackLogPath
@@ -8812,6 +8910,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							if expectedLiveSem == nil || !convo.SameSemanticPromptAcrossScroll(expectedLiveSem, finalSem) {
 								return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
 							}
+						}
+						if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(finalSem) {
+							return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
 						}
 						return nil
 					}

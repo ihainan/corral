@@ -586,6 +586,9 @@ func TestHelloFeaturesAndConditionalShutdownCompat(t *testing.T) {
 	if !decodedNew.HasFeature(FeatureConditionalShutdown) {
 		t.Fatalf("new daemon HelloResult must advertise %q, got %v", FeatureConditionalShutdown, decodedNew.Features)
 	}
+	if !decodedNew.HasFeature(FeatureReplyOwnDraft) {
+		t.Fatalf("new daemon HelloResult must advertise %q, got %v", FeatureReplyOwnDraft, decodedNew.Features)
+	}
 
 	// 2. Old daemon JSON without "features" field must decode cleanly and report false.
 	oldJSON := `{"version":"0.3.1","release":1000,"protocol":1,"pid":4242}`
@@ -595,6 +598,9 @@ func TestHelloFeaturesAndConditionalShutdownCompat(t *testing.T) {
 	}
 	if decodedOld.HasFeature(FeatureConditionalShutdown) {
 		t.Fatalf("old daemon without features field must report HasFeature(%q)=false", FeatureConditionalShutdown)
+	}
+	if decodedOld.HasFeature(FeatureReplyOwnDraft) {
+		t.Fatalf("old daemon without features field must report HasFeature(%q)=false", FeatureReplyOwnDraft)
 	}
 	var nilHello *HelloResult
 	if nilHello.HasFeature(FeatureConditionalShutdown) {

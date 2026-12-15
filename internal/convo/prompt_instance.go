@@ -2174,39 +2174,62 @@ func askChatOption(label string) bool {
 	return strings.ToLower(askSpaceKey(label)) == "chat about this"
 }
 
-// askAgentOptions drops the entries Claude Code adds after the agent's
-// choices: in order, one "Type something…", one "Chat about this" and one
-// Submit, each at most once, so a last choice of the agent's that is also
-// called "Type something else" stays.
-func askAgentOptions(opts []PromptOption) []PromptOption {
+// askTrimFooterOptions drops trailing Submit/Next and bare "Chat about this"
+// rows added by Claude Code after the numbered choices (at most once each).
+func askTrimFooterOptions(opts []PromptOption) []PromptOption {
 	got := opts
 	drop := func(is func(PromptOption) bool) {
 		if len(got) > 0 && is(got[len(got)-1]) {
 			got = got[:len(got)-1]
 		}
 	}
-	// (Claude Code's own entries have no description: a choice with one is
-	// the agent's, whatever it is called.)
 	bare := func(o PromptOption) bool { return strings.TrimSpace(o.Description) == "" && len(o.Rows) <= 1 }
 	drop(func(o PromptOption) bool { return o.IsSubmit })
 	drop(func(o PromptOption) bool { return bare(o) && askChatOption(o.Label) })
-	drop(func(o PromptOption) bool { return bare(o) && askTypeOption(o.Label) })
+	drop(func(o PromptOption) bool { return o.IsSubmit })
+	return got
+}
+
+// askAgentOptions drops the entries Claude Code adds after the agent's
+// choices: in order, one "Type something…", one "Chat about this" and one
+// Submit, each at most once, so a last choice of the agent's that is also
+// called "Type something else" stays.
+func askAgentOptions(opts []PromptOption) []PromptOption {
+	got := askTrimFooterOptions(opts)
+	bare := func(o PromptOption) bool { return strings.TrimSpace(o.Description) == "" && len(o.Rows) <= 1 }
+	if len(got) > 0 && bare(got[len(got)-1]) && askTypeOption(got[len(got)-1].Label) {
+		got = got[:len(got)-1]
+	}
 	return got
 }
 
 // askOptionsShown reports whether the choices on the page are want, in order.
-// Claude Code adds its own entries ("Type something else", "Chat about this",
-// Submit) after the agent's choices, so only those at the end are left out: a
-// choice of the agent's that happens to be called "Type something else" is
-// still one of them. Label and description are compared row by row with
-// whitespace flexibility restricted to screen row breaks and strict
-// label/description boundary checks (see askOptionMatches).
-// No choices in the tool_use (older logs, tests) checks nothing.
+// Claude Code adds its own entries ("Type something else" — or an unsent draft
+// typed into that row — "Chat about this", Submit) after the agent's choices,
+// so only those at the end are left out: a choice of the agent's that happens
+// to be called "Type something else" is still one of them. Label and
+// description are compared row by row with whitespace flexibility restricted
+// to screen row breaks and strict label/description boundary checks (see
+// askOptionMatches). No choices in the tool_use (older logs, tests) checks
+// nothing.
 func askOptionsShown(sem *PromptSemantic, want []askToolOption) bool {
 	if len(want) == 0 {
 		return true
 	}
-	got := askAgentOptions(sem.Options)
+	got := askTrimFooterOptions(sem.Options)
+	bare := func(o PromptOption) bool { return strings.TrimSpace(o.Description) == "" && len(o.Rows) <= 1 }
+	if len(got) > 0 {
+		last := got[len(got)-1]
+		wantOwnNum := len(want) + 1
+		isTrailingOwnPos := (len(got) == wantOwnNum && last.Number == wantOwnNum) || (sem.Scrolled && last.Number == wantOwnNum)
+		if isTrailingOwnPos {
+			if sem.OwnNumber == last.Number || (bare(last) && askTypeOption(last.Label)) || ownDraftLooksWrappedPromptOpt(last, sem.ScreenCols) {
+				got = got[:len(got)-1]
+			}
+		} else if !sem.Scrolled && sem.OwnNumber == last.Number && len(got) != len(want) {
+			got = got[:len(got)-1]
+		}
+	}
 	wantSlice := want
 	if len(got) != len(want) {
 		if !sem.Scrolled || len(got) == 0 || len(got) > len(want) {

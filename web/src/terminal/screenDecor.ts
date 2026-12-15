@@ -119,11 +119,32 @@ export const isPreviewCutLine = (l: string): boolean => previewCutRe.test(l)
 
 export const isAskKeyHintLine = (l: string): boolean => {
   const s = l.trim()
-  if (!s || s.includes('❯')) return false
+  if (!s || s.includes('❯') || /^[·•]|[·•]$/.test(s)) return false
   // Plan dialogs may append a plan file path (which can contain spaces) after "ctrl+g to edit in Vim · ".
-  if (/^ctrl\+g to edit in Vim(?: [·•] \S.*)?$/i.test(s)) return true
+  if (/^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$/i.test(s)) return true
   const parts = s.split(/\s*[·•]\s*/).filter(Boolean)
   return parts.length > 0 && parts.every((p) => askHintSegments.some((h) => h.test(p)))
+}
+
+export function matchWrappedAskKeyHint(parts: string[]): string | null {
+  if (!parts.length) return null
+  if (parts.length === 1) return isAskKeyHintLine(parts[0]) ? parts[0] : null
+  const sp = parts.join(' ')
+  if (isAskKeyHintLine(sp)) return sp
+  const tight = parts.join('')
+  if (isAskKeyHintLine(tight)) return tight
+  const seams = parts.length - 1
+  if (seams <= 5) {
+    const combos = 1 << seams
+    for (let mask = 1; mask < combos - 1; mask++) {
+      let s = parts[0]
+      for (let i = 0; i < seams; i++) {
+        s += ((mask >> i) & 1 ? ' ' : '') + parts[i + 1]
+      }
+      if (isAskKeyHintLine(s)) return s
+    }
+  }
+  return null
 }
 
 // Claude Code bottom status bar / mode bar / background-task footer lines
@@ -451,24 +472,35 @@ export interface DecorativeTailResult {
 
 // Checks that every line in a dialog footer (after the last menu option or
 // starting at a key-hint line) is decorative or a known Claude Code status
-// bar row, allowing a single key-hint bar to wrap across up to 3 lines while
+// bar row, joining contiguous wrapped key-hint lines of any length while
 // strictly rejecting any other non-decorative text.
 export function checkDecorativeTail(rest: string[], maxLines = 12): DecorativeTailResult {
   if (rest.length > maxLines) {
     return { ok: false, failOffset: maxLines, failLine: rest[maxLines] }
   }
-  const rem: { idx: number; text: string }[] = []
-  for (let i = 0; i < rest.length; i++) {
-    const l = rest[i]
-    if (isDecorativeLine(l) || isStatusFooterLine(l)) continue
-    rem.push({ idx: i, text: l })
-  }
-  if (rem.length === 0) return { ok: true }
-  if (rem.length <= 3 && rem.every((r) => !r.text.includes('❯') && !numberedOptCheckRe.test(r.text))) {
-    const parts = rem.map((r) => r.text.trim())
-    if (isAskKeyHintLine(parts.join(' ')) || isAskKeyHintLine(parts.join(''))) {
-      return { ok: true }
+  const isNonHintChrome = (l: string) =>
+    isBlankLine(l) || isRuleLine(l) || isBoxLine(l) || isScrollHint(l) || isStatusFooterLine(l)
+  let i = 0
+  while (i < rest.length) {
+    if (isNonHintChrome(rest[i])) {
+      i++
+      continue
+    }
+    const start = i
+    const block: string[] = []
+    while (i < rest.length && !isNonHintChrome(rest[i])) {
+      if (rest[i].includes('❯') || numberedOptCheckRe.test(rest[i])) {
+        return { ok: false, failOffset: i, failLine: rest[i] }
+      }
+      block.push(rest[i].trim())
+      i++
+    }
+    const okJoined =
+      matchWrappedAskKeyHint(block) !== null ||
+      block.every((b) => isAskKeyHintLine(b))
+    if (!okJoined) {
+      return { ok: false, failOffset: start, failLine: rest[start] }
     }
   }
-  return { ok: false, failOffset: rem[0].idx, failLine: rem[0].text }
+  return { ok: true }
 }
