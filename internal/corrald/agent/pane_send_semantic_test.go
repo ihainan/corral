@@ -880,3 +880,92 @@ func TestPaneSendSemanticDialogScopeChatHistoryAndFakeMenu(t *testing.T) {
 		t.Fatalf("finished ask followed by assistant reply = %+v, want exit=21 menu_unreadable keysSent=0", resFinished)
 	}
 }
+
+func TestPaneSendReplyGateCtrlUVerifiesCursorOnOwnRow(t *testing.T) {
+	onDraft := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" ☐ Members",
+		"",
+		"│ Once enabled, how far may ordinary members go?",
+		"",
+		"  1. none (Recommended)",
+		"     Only the owner can create scheduled tasks.",
+		"  2. propose",
+		"     Members may propose; the owner confirms with a code.",
+		"❯ 3. draft text",
+		strings.Repeat("─", 80),
+		"  4. Chat about this",
+		"",
+		"Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
+	}, "\n")
+	offDraft := strings.Join([]string{
+		strings.Repeat("─", 80),
+		" ☐ Members",
+		"",
+		"│ Once enabled, how far may ordinary members go?",
+		"",
+		"❯ 1. none (Recommended)",
+		"     Only the owner can create scheduled tasks.",
+		"  2. propose",
+		"     Members may propose; the owner confirms with a code.",
+		"  3. draft text",
+		strings.Repeat("─", 80),
+		"  4. Chat about this",
+		"",
+		"Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
+	}, "\n")
+
+	t.Run("reply_gate_refuses_ctrl_u_when_cursor_not_on_own_row", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return offDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+u"},
+			Gate:    "reply:" + steadyDigest([]byte(offDraft)),
+		})
+		if res.Exit == 0 || res.KeysSent != 0 {
+			t.Fatalf("reply: ctrl+u off own row = %+v, want nonzero exit and keysSent=0", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 0 {
+			t.Fatalf("reply: ctrl+u off own row sent keys = %v, want none", gotSent)
+		}
+	})
+
+	t.Run("reply_gate_allows_ctrl_u_when_cursor_on_own_row", func(t *testing.T) {
+		env := newSemTestEnv(t, "", func(readIdx int, sent []string) string {
+			return onDraft
+		})
+		res := env.ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now().Add(time.Second)),
+			Mode:    "herdr",
+			Socket:  env.sock,
+			Pane:    "w1:p1",
+			PID:     env.pid,
+			Start:   env.start,
+			SID:     env.sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+u"},
+			Gate:    "reply:" + steadyDigest([]byte(onDraft)),
+		})
+		if res.Exit != 0 || res.KeysSent != 1 {
+			t.Fatalf("reply: ctrl+u on own row = %+v, want exit=0 keysSent=1", res)
+		}
+		env.mu.Lock()
+		gotSent := append([]string(nil), (*env.sent)...)
+		env.mu.Unlock()
+		if len(gotSent) != 1 || gotSent[0] != "ctrl+u" {
+			t.Fatalf("reply: ctrl+u on own row sent keys = %v, want [ctrl+u]", gotSent)
+		}
+	})
+}

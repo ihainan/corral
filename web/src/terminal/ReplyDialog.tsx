@@ -57,6 +57,7 @@ interface Screen {
   log_command?: string
   log_description?: string
   content_mismatch?: boolean
+  own_draft_corrald_outdated?: boolean
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -115,7 +116,7 @@ export interface ReplyTarget {
   reply: (body: { digest: string; choice?: string; instance_id?: string; alive?: () => boolean; once?: boolean } & ({ keys: string[] } | { text: string })) => Promise<unknown>
   // (A text only pasted into a prompt's row that takes words, no Enter:
   // the conversation's only — see ownWords.ts.)
-  fill?: (body: { digest: string; text: string }) => Promise<unknown>
+  fill?: (body: { digest: string; text: string; instance_id?: string }) => Promise<unknown>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
@@ -1564,7 +1565,7 @@ export function InlineReply({
           </p>
         ) : null}
         {state.kind === 'question' && asking ? (
-          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} />
+          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} ownDraftCorraldOutdated={screen.own_draft_corrald_outdated} />
         ) : state.kind === 'review' ? (
           <ReviewPanel shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} alive={stillHere} onAct={act} />
         ) : state.kind === 'plan' && call ? (

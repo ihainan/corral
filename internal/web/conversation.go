@@ -8088,6 +8088,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	switch {
 	case what == "reply":
+		if keysHasCtrlU(b.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+			ended.Done()
+			reason = "own_draft_corrald_outdated"
+			writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to edit drafts here, or edit in the terminal", map[string]any{
+				"detail":     "own_draft_corrald_outdated",
+				"message_zh": "这台主机上的组件版本较旧，更新后才能在这里修改草稿；现在可以在终端里修改",
+			})
+			return
+		}
 		useSem := false
 		semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
 		cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -8198,6 +8207,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
 					return
 				}
+				if keysHasCtrlU(b.Keys) && !convo.IsSemanticCursorOnOwnRow(semEntry.sem) {
+					ended.Done()
+					reason = "state_changed"
+					writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
+					return
+				}
 				if keysHasEnter(b.Keys) {
 					wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
 					if rerr != nil || wantTarget == "" {
@@ -8243,7 +8258,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
 					return
 				}
-				if front.agent != "claude" || b.Fill {
+				if front.agent != "claude" {
 					ended.Done()
 					reason = "semantic_unavailable"
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
@@ -8364,7 +8379,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			var verifiedLiveContentHash string
 			fallbackLogPath := front.log
 			verifiedInstance := false
-			if front.agent == "claude" && !b.Fill {
+			if front.agent == "claude" && (!b.Fill || wantInst != "") {
 				if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
 					if semEntry.screenText != "" && replyScreenText == "" {
 						replyScreenText = semEntry.screenText
@@ -8471,7 +8486,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			// reply verifies the live screen before sending keys; Enter/Devin
 			// replies also carry the resolved target (name + scope) so every
 			// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-			if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && keysHasSpace(b.Keys))) {
+			if (len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && (keysHasSpace(b.Keys) || keysHasCtrlU(b.Keys))))) || (front.agent == "claude" && b.Fill && wantInst != "") {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 				scancel()
@@ -8495,11 +8510,18 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				}
 				replyScreenText = string(res.Out)
 				replyScreenFromCache = false
-				if front.agent == "claude" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) {
-					if wantInst == "" && isClaudeNonToolMenu(string(res.Out)) {
+				if front.agent == "claude" && ((!b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || keysHasCtrlU(b.Keys))) || (b.Fill && wantInst != "")) {
+					if wantInst == "" && !keysHasCtrlU(b.Keys) && isClaudeNonToolMenu(string(res.Out)) {
 						// Recognized non-tool Claude menu (trust, login, update,
 						// exit, /model): no pending tool_use; proceed with menu check.
 					} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
+						if !b.Fill && keysHasCtrlU(b.Keys) && !convo.IsSemanticCursorOnOwnRow(liveSem) {
+							setFallbackPromptRefusal(liveSem, res.Out)
+							ended.Done()
+							reason = "state_changed"
+							writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
+							return
+						}
 						resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
 						if !ok {
 							return
@@ -8628,10 +8650,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
 				return
 			}
-			if front.agent == "claude" && !b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys)) && verifiedInstance {
+			if front.agent == "claude" && ((!b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || keysHasCtrlU(b.Keys))) || (b.Fill && wantInst != "")) && verifiedInstance {
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
-					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify))
+					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify)) &&
+					(!keysHasCtrlU(b.Keys) || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyOwnDraft))
 				if canUpgradeToSem {
 					semExpected = verifiedLiveSem
 					semLogPath = fallbackLogPath
@@ -8704,6 +8727,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 							if expectedLiveSem == nil || !convo.SameSemanticPromptAcrossScroll(expectedLiveSem, finalSem) {
 								return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
 							}
+						}
+						if !b.Fill && keysHasCtrlU(b.Keys) && !convo.IsSemanticCursorOnOwnRow(finalSem) {
+							return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
 						}
 						return nil
 					}

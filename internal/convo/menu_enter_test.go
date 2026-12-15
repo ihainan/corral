@@ -252,6 +252,8 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 		CheckAskOwn       bool     `json:"check_ask_own"`
 		AskOwn            int      `json:"ask_own"`
 		AskOwnDraft       string   `json:"ask_own_draft"`
+		CheckAskMulti     bool     `json:"check_ask_multi"`
+		AskMulti          bool     `json:"ask_multi"`
 	}
 	raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "cases.json"))
 	if err != nil {
@@ -298,6 +300,18 @@ func TestMenuParitySharedFixtures(t *testing.T) {
 				}
 				if sem.OwnNumber != tc.AskOwn || sem.OwnDraft != tc.AskOwnDraft {
 					t.Fatalf("PromptSemantic own = (%d, %q), want (%d, %q)", sem.OwnNumber, sem.OwnDraft, tc.AskOwn, tc.AskOwnDraft)
+				}
+				if tc.CheckAskMulti {
+					hasCb := false
+					for _, o := range sem.Options {
+						if o.Checkbox {
+							hasCb = true
+							break
+						}
+					}
+					if hasCb != tc.AskMulti {
+						t.Fatalf("PromptSemantic multi = %v, want %v", hasCb, tc.AskMulti)
+					}
 				}
 			}
 			if tc.PromptDiffersFrom != "" {

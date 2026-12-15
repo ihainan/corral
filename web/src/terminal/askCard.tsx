@@ -167,7 +167,15 @@ const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<n
 // pin: the prompt instance this answer began on. Every key of one answer is
 // sent for it, so if another prompt (even one that reads the same) has taken
 // its place between two keys, the gateway refuses instead of pressing on.
-async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s: AskScreen) => boolean, pin?: string, choice?: string): Promise<Screen> {
+async function step(
+  target: ReplyTarget,
+  from: Screen,
+  keys: string[],
+  done: (s: AskScreen, raw: Screen) => boolean,
+  pin?: string,
+  choice?: string,
+  abort?: (raw: Screen) => boolean,
+): Promise<Screen> {
   const inst = pin || from.instance_id
   try {
     await target.reply({ digest: from.digest, ...(inst ? { instance_id: inst } : {}), keys, ...(choice ? { choice } : {}) })
@@ -184,7 +192,8 @@ async function step(target: ReplyTarget, from: Screen, keys: string[], done: (s:
     } catch {
       throw new Unsure()
     }
-    if (done(readAskScreen(s.text))) return s
+    if (done(readAskScreen(s.text), s)) return s
+    if (abort?.(s)) throw new NotAsShown()
   }
   throw new Unsure()
 }
@@ -268,6 +277,7 @@ export function askRefusalText(e: ApiError): string {
       else if (detail === 'multiple_candidates') base = t('reply.cannotVerifyMultiple')
       else if (detail === 'log_unreadable') base = t('reply.cannotVerifyLogUnreadable')
       else if (detail === 'instance_not_found') base = t('reply.cannotVerifyNoInstance')
+      else if (detail === 'own_draft_corrald_outdated') base = t('own.oldCorraldDraft')
       else base = t('error.cannot_verify')
       break
     }
@@ -401,14 +411,82 @@ const at = (s: Screen) => readAskScreen(s.text)
 const isScreenChanged = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 409 && e.code === 'screen_changed'
 const MAX_REFLOW_RETRIES = 3
 
+// Single source of truth for locating the own-answer row and its terminal draft:
+// when a session-log question is bound, ONLY option (log.options.length + 1) can
+// be the own row (never misclassifying a real last option as a draft).
+export function resolveOwnRow(q: Q, log?: AskLog): { ownN?: number; ownDraft?: string } {
+  if (log) {
+    const wantOwn = log.call.asks![log.index].options.length + 1
+    if (q.own === wantOwn) return { ownN: wantOwn, ownDraft: q.ownDraft }
+    const last = q.options[q.options.length - 1]
+    if (last && last.n === wantOwn && q.tailDraft !== undefined) return { ownN: wantOwn, ownDraft: q.tailDraft }
+    return {}
+  }
+  return q.own !== undefined ? { ownN: q.own, ownDraft: q.ownDraft } : {}
+}
+
+type AnswerState = {
+  ownN?: number
+  ownTicked?: boolean
+  ownRaw?: string
+  ticks: Map<number, boolean>
+}
+
+function rawRowKey(q: Q, n: number): string | undefined {
+  const o = q.options.find((p) => p.n === n)
+  if (!o) return undefined
+  const rows = o.rows?.length ? o.rows : [o.label, ...(o.desc ? [o.desc] : o.under ? [o.under] : [])]
+  return rows.map((r) => r.trim()).filter(Boolean).join('\n')
+}
+
+function answerStateOf(q: Q, log?: AskLog): AnswerState {
+  const { ownN } = resolveOwnRow(q, log)
+  const ticks = new Map<number, boolean>()
+  for (const o of q.options) {
+    if (o.n !== ownN) ticks.set(o.n, !!o.ticked)
+  }
+  const ownOpt = ownN !== undefined ? q.options.find((o) => o.n === ownN) : undefined
+  return {
+    ownN,
+    ownTicked: ownOpt ? !!ownOpt.ticked : undefined,
+    ownRaw: ownOpt && ownN !== undefined ? rawRowKey(q, ownN) : undefined,
+    ticks,
+  }
+}
+
+function sameAnswerState(x: Q, expected: AnswerState): boolean {
+  if (expected.ownN !== undefined) {
+    const ownOpt = x.options.find((o) => o.n === expected.ownN)
+    if (ownOpt) {
+      if (expected.ownTicked !== undefined && !!ownOpt.ticked !== expected.ownTicked) return false
+      if (expected.ownRaw !== undefined && rawRowKey(x, expected.ownN) !== expected.ownRaw) return false
+    }
+  }
+  for (const o of x.options) {
+    if (o.n === expected.ownN) continue
+    if (expected.ticks.has(o.n) && !!o.ticked !== expected.ticks.get(o.n)) return false
+  }
+  return true
+}
+
 // Moves to choice n (by ↑↓, at most four keys a time), then Enter — or presses
 // digit n directly when directDigit is true and the full lone prompt is shown.
 // On a pre-send 409 screen_changed (e.g. pane resized/reflowed between read and
 // keypress), re-reads the screen, strictly verifies it still shows the exact
-// same question, re-locates the cursor on the reflowed layout, and continues;
-// if the question actually changed or cannot be identified, refuses immediately.
-export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog, directDigit = false): Promise<Screen> {
+// same question, instance, and expected draft, re-locates the cursor on the
+// reflowed layout, and continues; on any drift, refuses immediately.
+export async function pickWithEnter(
+  target: ReplyTarget,
+  now: Screen,
+  q0: Q,
+  n: number,
+  log?: AskLog,
+  directDigit = false,
+  expectedOwnRaw?: string,
+): Promise<Screen> {
   const pin = now.instance_id
+  const sameInst = (x: Screen) => !pin || x.instance_id === pin
+  const draftOK = (x: Q) => expectedOwnRaw === undefined || rawRowKey(x, n) === expectedOwnRaw
   let s = now
   let reflows = 0
   let moves = 0
@@ -422,17 +500,17 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     } catch {
       throw new Unsure()
     }
-    if (!sameQ(at(fresh), q0, log)) return false
+    const fq = at(fresh)
+    if (!sameInst(fresh) || !sameQ(fq, q0, log) || !draftOK(fq)) return false
     s = fresh
     return true
   }
   for (;;) {
     const q = at(s)
-    if (!sameQ(q, q0, log)) throw new Unsure()
+    if (!sameInst(s) || !sameQ(q, q0, log) || !draftOK(q)) throw new NotAsShown()
     const cur = q.options.find((o) => o.cursor)?.n
-    const logOwn = log ? log.call.asks![log.index].options.length + 1 : undefined
-    const ownN = q.own ?? (logOwn !== undefined && q.tailDraft !== undefined && q.options[q.options.length - 1]?.n === logOwn ? logOwn : undefined)
-    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== ownN) {
+    const { ownN } = resolveOwnRow(q, log)
+    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== ownN && expectedOwnRaw === undefined) {
       const choice = q.options.find((o) => o.n === n)?.label
       try {
         return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin, choice)
@@ -455,7 +533,19 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want, pin)
+      s = await step(
+        target,
+        s,
+        keys,
+        (x, raw) => sameInst(raw) && sameQ(x, q0, log) && draftOK(x) && x.options.find((o) => o.cursor)?.n === want,
+        pin,
+        undefined,
+        (raw) => {
+          if (!sameInst(raw)) return true
+          const rx = at(raw)
+          return !sameQ(rx, q0, log) || !draftOK(rx)
+        },
+      )
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -469,6 +559,8 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
 // tick while all other choices remain unchanged.
 export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
   const pin = now.instance_id
+  const sameInst = (x: Screen) => !pin || x.instance_id === pin
+  const baseState = answerStateOf(q0, log)
   let s = now
   let reflows = 0
   let moves = 0
@@ -484,13 +576,14 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     } catch {
       throw new Unsure()
     }
-    if (!sameQ(at(fresh), q0, log)) return false
+    const fq = at(fresh)
+    if (!sameInst(fresh) || !sameQ(fq, q0, log) || !sameAnswerState(fq, baseState)) return false
     s = fresh
     return true
   }
   for (;;) {
     const q = at(s)
-    if (!sameQ(q, q0, log)) throw new Unsure()
+    if (!sameInst(s) || !sameQ(q, q0, log) || !sameAnswerState(q, baseState)) throw new NotAsShown()
     const lastN = q.options[q.options.length - 1]?.n
     const submitRow = lastN !== undefined ? lastN + 1 : q.options.length + 1
     const curRow = q.options.find((o) => o.cursor)?.n ?? (q.submit?.cursor ? submitRow : undefined)
@@ -502,7 +595,19 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
       const targetN = curRow + (d > 0 ? keys.length : -keys.length)
       try {
-        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
+        s = await step(
+          target,
+          s,
+          keys,
+          (x, raw) => sameInst(raw) && sameQ(x, q0, log) && sameAnswerState(x, baseState) && x.options.find((o) => o.cursor)?.n === targetN,
+          pin,
+          undefined,
+          (raw) => {
+            if (!sameInst(raw)) return true
+            const rx = at(raw)
+            return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
+          },
+        )
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
@@ -516,8 +621,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     // on the multi-select "Next"/"Submit" row, move the cursor onto option n
     // first so sending a digit never types into the text input.
     const cur = q.options.find((o) => o.cursor)?.n
-    const logOwn = log ? log.call.asks![log.index].options.length + 1 : undefined
-    const ownN = q.own ?? (logOwn !== undefined && q.tailDraft !== undefined && q.options[q.options.length - 1]?.n === logOwn ? logOwn : undefined)
+    const { ownN } = resolveOwnRow(q, log)
     if ((ownN !== undefined && cur === ownN) || q.submit?.cursor) {
       if (moves >= 4) throw new Unsure()
       const fromRow = q.submit?.cursor ? submitRow : cur!
@@ -526,7 +630,19 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
       const targetN = fromRow + (d > 0 ? keys.length : -keys.length)
       try {
-        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN, pin)
+        s = await step(
+          target,
+          s,
+          keys,
+          (x, raw) => sameInst(raw) && sameQ(x, q0, log) && sameAnswerState(x, baseState) && x.options.find((o) => o.cursor)?.n === targetN,
+          pin,
+          undefined,
+          (raw) => {
+            if (!sameInst(raw)) return true
+            const rx = at(raw)
+            return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
+          },
+        )
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
@@ -541,13 +657,15 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
         target,
         s,
         [String(n)],
-        (x) =>
+        (x, raw) =>
+          sameInst(raw) &&
           sameQ(x, q0, log) &&
           (q.partial || x.partial
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
-            : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
+            : x.options.every((p, i) => p.n === ownN || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
         pin,
         was.label,
+        (raw) => !sameInst(raw),
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -557,8 +675,13 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
 }
 
 // Navigates to the Submit row of a multi-select question and presses Enter.
+// Verifies instance_id, question identity, all visible ticks, and any own-row
+// draft remain identical to the user's clicked snapshot before every step and
+// right before pressing Enter.
 export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?: AskLog): Promise<Screen> {
   const pin = now.instance_id
+  const sameInst = (x: Screen) => !pin || x.instance_id === pin
+  const baseState = answerStateOf(q0, log)
   let s = now
   let reflows = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -571,7 +694,8 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     } catch {
       throw new Unsure()
     }
-    if (!sameQ(at(fresh), q0, log)) return false
+    const fq = at(fresh)
+    if (!sameInst(fresh) || !sameQ(fq, q0, log) || !sameAnswerState(fq, baseState)) return false
     s = fresh
     return true
   }
@@ -580,7 +704,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
   let subMoves = 0
   for (;;) {
     const q = at(s)
-    if (!sameQ(q, q0, log)) throw new Unsure()
+    if (!sameInst(s) || !sameQ(q, q0, log) || !sameAnswerState(q, baseState)) throw new NotAsShown()
     if (q.submit?.cursor) {
       try {
         return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
@@ -599,7 +723,19 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
     const stepN = Math.min(4, left)
     const last = stepN === left
     try {
-      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor), pin)
+      s = await step(
+        target,
+        s,
+        Array(stepN).fill('down'),
+        (x, raw) => sameInst(raw) && sameQ(x, q0, log) && sameAnswerState(x, baseState) && (last ? !!x.submit?.cursor : x.options.find((o) => o.cursor)?.n !== cur || !!x.submit?.cursor),
+        pin,
+        undefined,
+        (raw) => {
+          if (!sameInst(raw)) return true
+          const rx = at(raw)
+          return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
+        },
+      )
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
@@ -609,23 +745,47 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
 }
 
 // lead: what it said before asking, where only its screen shows it (see screenCall).
-export function AskPanel({ call, index, shown, target, drive, busy, alive, lead, onTyped, onAct }: { call: ConvoTool; index: number; shown: Q; target: ReplyTarget; drive: Drive; busy: boolean; alive: () => boolean; lead?: string[]; onTyped?: () => void; onAct?: () => void }) {
+export function AskPanel({
+  call,
+  index,
+  shown,
+  target,
+  drive,
+  busy,
+  alive,
+  lead,
+  onTyped,
+  onAct,
+  ownDraftCorraldOutdated,
+}: {
+  call: ConvoTool
+  index: number
+  shown: Q
+  target: ReplyTarget
+  drive: Drive
+  busy: boolean
+  alive: () => boolean
+  lead?: string[]
+  onTyped?: () => void
+  onAct?: () => void
+  ownDraftCorraldOutdated?: boolean
+}) {
   const ask = call.asks![index]
   // (Ticked state always comes directly from what the terminal screen reports so
   // the card never displays an unsent or stale selection.)
   const ticked = new Set(shown.options.filter((o) => o.ticked).map((o) => o.n))
   const [preview, setPreview] = useState(-1)
   const logRef = call.id?.startsWith('screen:') ? undefined : { call, index }
-  const ownN =
-    shown.own !== undefined && shown.own === ask.options.length + 1
-      ? shown.own
-      : !logRef
-        ? shown.own
-        : shown.tailDraft !== undefined && shown.options[shown.options.length - 1]?.n === ask.options.length + 1
-          ? ask.options.length + 1
-          : undefined
-  const ownDraft = shown.own !== undefined && ownN === shown.own ? shown.ownDraft : ownN !== undefined ? shown.tailDraft : undefined
+  const { ownN, ownDraft } = resolveOwnRow(shown, logRef)
   const ownKeep = call.id ? `${target.key} ${call.id} ${index} own` : undefined
+  const singleOwnDirty = useRef(false)
+  const prevSingleOwnKeep = useRef(ownKeep)
+  useEffect(() => {
+    if (prevSingleOwnKeep.current !== ownKeep) {
+      prevSingleOwnKeep.current = ownKeep
+      singleOwnDirty.current = false
+    }
+  }, [ownKeep])
   const [multiOwnText, setMultiOwnText] = useState(() => (ownKeep && cardDrafts.get(ownKeep)) || ownDraft || '')
   const multiOwnDirty = useRef(false)
   const prevMultiOwnKeep = useRef(ownKeep)
@@ -645,14 +805,26 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
       }
     }
   }, [ownKeep, ownDraft])
+  const draftEditBlocked = !!ownDraft && !!ownDraftCorraldOutdated
+  const multiOwnClean = normalizeInlineText(multiOwnText)
+  const multiOwnInvalid =
+    ask.multi && !draftEditBlocked && ownN !== undefined && !shown.partial && !!target.fill && !!multiOwnClean.trim() && !ownOK(multiOwnClean)
   // Submit a multi-select question while keeping the terminal's own-row draft
   // (and its [✔] tick) and all other checkboxes consistent with the card.
   const submitMultiWithOwn = async (now: Screen, desiredOwn?: string): Promise<Screen> => {
     let s = now
-    if (ask.multi && ownN !== undefined && !shown.partial && target.fill && (ownDraft !== undefined || desiredOwn !== undefined)) {
-      const nextOwn = normalizeInlineText(desiredOwn !== undefined ? desiredOwn : multiOwnText).trim()
+    const qInitial = at(now)
+    if (!sameQ(qInitial, shown, logRef)) throw new NotAsShown()
+    if (ask.multi && !draftEditBlocked && ownN !== undefined && !shown.partial && target.fill && (ownDraft !== undefined || desiredOwn !== undefined)) {
+      const rawNext = desiredOwn !== undefined ? desiredOwn : multiOwnText
+      const cleanNext = normalizeInlineText(rawNext)
+      const nextOwn = cleanNext.trim()
+      if (nextOwn && !ownOK(cleanNext)) {
+        throw new ApiError(400, 'text_too_long', t('own.tooLong'))
+      }
       const curOwn = normalizeInlineText(ownDraft ?? '').trim()
-      if (nextOwn !== curOwn) {
+      const edited = desiredOwn !== undefined ? nextOwn !== curOwn : multiOwnDirty.current && nextOwn !== curOwn
+      if (edited) {
         s = await ownWords(target, s, questionOwn(ownN, { multi: true, submit: false }), nextOwn, alive)
       }
     }
@@ -725,29 +897,39 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
           )
         })}
       </div>
-      {ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill && (
-        <OwnBox
-          label={t('own.answer')}
-          goLabel={t('own.useThis')}
-          defaultValue={ownDraft}
-          hint={t('own.terminalDraftHint')}
-          keep={ownKeep}
-          busy={busy}
-          onTyped={onTyped}
-          onChange={(v) => {
-            multiOwnDirty.current = true
-            setMultiOwnText(v)
-          }}
-          onGo={(text) => drive((now) => submitMultiWithOwn(now, text), { skipCooldown: true })}
-        />
-      )}
+      {ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill &&
+        (draftEditBlocked ? (
+          <div className="convo-ask-text convo-ask-own">
+            <input className="input" value={ownDraft} readOnly aria-label={t('own.answer')} />
+            <p className="convo-ask-hint">
+              {t('own.oldCorraldDraft')}
+              <ToTerminal />
+            </p>
+          </div>
+        ) : (
+          <OwnBox
+            label={t('own.answer')}
+            goLabel={t('own.useThis')}
+            defaultValue={ownDraft}
+            preserveDirtyOnClear
+            hint={t('own.terminalDraftHint')}
+            keep={ownKeep}
+            busy={busy}
+            onTyped={onTyped}
+            onChange={(v) => {
+              multiOwnDirty.current = true
+              setMultiOwnText(v)
+            }}
+            onGo={(text) => drive((now) => submitMultiWithOwn(now, text), { skipCooldown: true })}
+          />
+        ))}
       {ask.multi && (
         <button
           type="button"
           className="btn btn-primary convo-ask-go"
-          disabled={busy}
+          disabled={busy || multiOwnInvalid}
           onClick={() => {
-            if (busy) return
+            if (busy || multiOwnInvalid) return
             drive((now) => submitMultiWithOwn(now), { skipCooldown: true })
           }}
         >
@@ -756,16 +938,41 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
       )}
       {(ownN !== undefined || shown.partial) &&
         (!ask.multi && !shown.partial && ownN !== undefined && target.fill ? (
-          <OwnBox
-            label={t('own.answer')}
-            goLabel={t('own.useThis')}
-            defaultValue={ownDraft}
-            hint={ownDraft ? t('own.terminalDraftHint') : undefined}
-            keep={ownKeep}
-            busy={busy}
-            onTyped={onTyped}
-            onGo={(text) => drive((now) => ownWords(target, now, questionOwn(ownN), text, alive))}
-          />
+          draftEditBlocked ? (
+            <div className="convo-ask-text convo-ask-own">
+              <input className="input" value={ownDraft} readOnly aria-label={t('own.answer')} />
+              <p className="convo-ask-hint">
+                {t('own.oldCorraldDraft')}
+                <ToTerminal />
+              </p>
+            </div>
+          ) : (
+            <OwnBox
+              label={t('own.answer')}
+              goLabel={t('own.useThis')}
+              defaultValue={ownDraft}
+              preserveDirtyOnClear
+              hint={ownDraft ? t('own.terminalDraftHint') : undefined}
+              keep={ownKeep}
+              busy={busy}
+              onTyped={onTyped}
+              onChange={() => {
+                singleOwnDirty.current = true
+              }}
+              onGo={(text) =>
+                drive((now) => {
+                  if (
+                    ownDraft !== undefined &&
+                    !singleOwnDirty.current &&
+                    normalizeInlineText(text).trim() === normalizeInlineText(ownDraft).trim()
+                  ) {
+                    return pickWithEnter(withAlive(target, alive), now, shown, ownN, logRef, false, rawRowKey(shown, ownN))
+                  }
+                  return ownWords(target, now, questionOwn(ownN), text, alive)
+                })
+              }
+            />
+          )
         ) : ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill ? null : (
           <p className="convo-ask-hint">
             {ownDraft ? t('ask.ownDraftInTerminal', { draft: ownDraft }) : t('ask.ownInTerminal')}
@@ -817,6 +1024,7 @@ export function OwnBox({
   keep,
   goLabel,
   defaultValue,
+  preserveDirtyOnClear,
 }: {
   label: string
   busy: boolean
@@ -827,6 +1035,7 @@ export function OwnBox({
   keep?: string
   goLabel?: string
   defaultValue?: string
+  preserveDirtyOnClear?: boolean
 }) {
   const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || defaultValue || '')
   const dirty = useRef(false)
@@ -843,13 +1052,17 @@ export function OwnBox({
     dirty.current = false
     setTextNow((keep && cardDrafts.get(keep)) || defaultValue || '')
   }, [keep])
-  // Sync with parent defaultValue changes (explicit clear or newly detected terminal draft when untouched).
+  // Sync with parent defaultValue changes. External terminal refreshes
+  // (preserveDirtyOnClear) never wipe edits the user already typed in the card,
+  // while preset-option clicks (default) still clear the box.
   const prevDefault = useRef(defaultValue)
   useEffect(() => {
     if (prevDefault.current && !defaultValue) {
-      dirty.current = false
-      setTextNow('')
-      keepDraft(cardDrafts, keep, '')
+      if (!preserveDirtyOnClear || !dirty.current) {
+        dirty.current = false
+        setTextNow('')
+        keepDraft(cardDrafts, keep, '')
+      }
     } else if (defaultValue && prevDefault.current !== defaultValue && !dirty.current && !(keep && cardDrafts.get(keep))) {
       setTextNow(defaultValue)
     }
@@ -979,6 +1192,7 @@ const sameReview = (x: AskScreen, r0: R): x is R =>
 // Re-verifies that answers and option labels stay unchanged before every step.
 export async function pickReview(target: ReplyTarget, now: Screen, n: number, expected?: R): Promise<Screen> {
   const pin = now.instance_id
+  const sameInst = (x: Screen) => !pin || x.instance_id === pin
   const initial = at(now)
   const r0 = expected ?? (initial.kind === 'review' ? initial : null)
   if (!r0 || !sameReview(initial, r0)) throw new Unsure()
@@ -995,13 +1209,13 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     } catch {
       throw new Unsure()
     }
-    if (!sameReview(at(fresh), r0)) return false
+    if (!sameInst(fresh) || !sameReview(at(fresh), r0)) return false
     s = fresh
     return true
   }
   for (;;) {
     const r = at(s)
-    if (!sameReview(r, r0)) throw new Unsure()
+    if (!sameInst(s) || !sameReview(r, r0)) throw new NotAsShown()
     const cur = r.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
     if (cur === n) {
@@ -1017,7 +1231,15 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
     try {
-      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want, pin)
+      s = await step(
+        target,
+        s,
+        keys,
+        (x, raw) => sameInst(raw) && sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want,
+        pin,
+        undefined,
+        (raw) => !sameInst(raw) || !sameReview(at(raw), r0),
+      )
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue

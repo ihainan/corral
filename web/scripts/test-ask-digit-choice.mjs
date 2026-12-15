@@ -75,6 +75,10 @@ const declNames = [
   'at',
   'isScreenChanged',
   'MAX_REFLOW_RETRIES',
+  'resolveOwnRow',
+  'rawRowKey',
+  'answerStateOf',
+  'sameAnswerState',
   'pickWithEnter',
   'toggleTick',
   'Choices',
@@ -103,6 +107,7 @@ const buildEnv = () => {
     OwnBox: () => null,
     ToTerminal: () => null,
     ownWords: async () => null,
+    NotAsShown: class NotAsShown extends Error {},
     planChange: (n) => ({ n }),
     useState(init) {
       const i = idx++

@@ -63,6 +63,9 @@ for (const tc of cases) {
     assert.equal(ask.kind, 'question', `${tc.name}: readAskScreen must parse as question`)
     assert.equal(ask.own ?? 0, tc.ask_own, `${tc.name}: readAskScreen own mismatch`)
     assert.equal(ask.ownDraft ?? '', tc.ask_own_draft, `${tc.name}: readAskScreen ownDraft mismatch`)
+    if (tc.check_ask_multi) {
+      assert.equal(!!ask.multi, !!tc.ask_multi, `${tc.name}: readAskScreen multi mismatch`)
+    }
   }
   if (tc.agent === 'codex') {
     const cm = codexMenu(screen)

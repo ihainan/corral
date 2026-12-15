@@ -1113,12 +1113,35 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
                 .join(' ')
               const hasVimHint = /ctrl\+g\s+to\s+edit\s+in\s+Vim/i.test(footerJoined)
               const screenCols = screenColsFromLines(lines)
-              const multi = opts.some((o) => o.ticked !== undefined)
+              const cbCount = opts.filter((o) => o.ticked !== undefined).length
+              const hasChecked = opts.some((o) => o.ticked === true)
+              const hasSpaceToggle = /space to toggle/i.test(footerJoined)
+              const regularNonOwnCount = opts.filter((o, idx) => !(idx === opts.length - 1 && ownLabel.test(o.label))).length
+              const onlyLastHasCb = cbCount === 1 && opts.length >= 2 && opts[opts.length - 1].ticked !== undefined
+              const isCheckboxMenu =
+                cbCount > 0 &&
+                !onlyLastHasCb &&
+                (!!submitInfo || hasSpaceToggle || (cbCount >= 2 && cbCount >= regularNonOwnCount && (hasChecked || !!bar))) &&
+                (cbCount >= regularNonOwnCount || (cbCount >= 2 && (!!submitInfo || hasSpaceToggle)))
+              if (!isCheckboxMenu && cbCount > 0) {
+                for (const o of opts) {
+                  if (o.ticked !== undefined) {
+                    const box = o.ticked ? '[✔] ' : '[ ] '
+                    o.label = box + o.label
+                    if (o.rows?.length) o.rows[0] = box + o.rows[0]
+                    if (o.rowIndents?.length) o.rowIndents[0] = Math.max(0, o.rowIndents[0] - 4)
+                    delete o.ticked
+                  }
+                }
+              }
+              const multi = isCheckboxMenu
+              const isNewTab = !!bar && (bar.isNewMulti || newLoneTabLine.test(lines[bar.start]))
               const { own, ownDraft, tailDraft } = detectScreenOwn(opts, {
                 hasChatRule,
                 hasVimHint,
                 multi,
                 hasSubmit: !!submitInfo,
+                isNewTab,
                 hasChatGap,
                 screenCols,
               })
@@ -1578,14 +1601,52 @@ export function askOptionMatches(
   return false
 }
 
-// Rejoin a possibly wrapped own-answer draft across its screen rows (CJK joins
-// without an extra space; Latin joins with a single space).
-export function joinOwnDraft(opt: ScreenOption): string {
+// Rejoin a possibly wrapped own-answer draft across its screen rows using the
+// same width-aware rule as Go's joinOwnDraftRowsWithCols:
+//   - Join without a space ONLY when both sides of the seam are CJK (filling
+//     near the wrap margin), OR when the previous line filled the terminal
+//     width and the combined token across the seam exceeds the available line
+//     width (a hard-wrapped URL, long word, or emoji run).
+//   - Otherwise keep a single space (when ambiguous, prefer space because
+//     unmodified pre-filled drafts are submitted directly without retyping).
+export function joinOwnDraft(opt: ScreenOption, screenCols = 0): string {
   const rawRows = opt.rows?.length ? opt.rows : [opt.label, ...(opt.desc ? [opt.desc] : opt.under ? [opt.under] : [])]
-  return rawRows
-    .map((r) => r.trim())
-    .filter(Boolean)
-    .reduce(joinWrapped, '')
+  const hasIndents = !!opt.rowIndents && opt.rowIndents.length === rawRows.length
+  const rows: string[] = []
+  const indents: number[] = []
+  for (let i = 0; i < rawRows.length; i++) {
+    const t = rawRows[i].trim()
+    if (t) {
+      rows.push(t)
+      if (hasIndents) indents.push(opt.rowIndents![i])
+    }
+  }
+  if (!rows.length) return ''
+  let out = rows[0]
+  for (let i = 0; i < rows.length - 1; i++) {
+    const prev = rows[i]
+    const next = rows[i + 1]
+    const prevChars = [...prev]
+    const prevLast = prevChars[prevChars.length - 1] ?? ''
+    const nextFirst = String.fromCodePoint(next.codePointAt(0)!)
+    const bothCJK = cjk.test(prevLast) && cjk.test(nextFirst)
+    let noSpace = false
+    if (bothCJK) {
+      noSpace = screenCols <= 0 || !hasIndents || indents[i] + wrapWidth(prev) + wrapWidth(nextFirst) > screenCols - 4
+    } else if (screenCols > 0 && hasIndents) {
+      const rw = indents[i] + wrapWidth(prev)
+      const avail = screenCols - indents[i]
+      const spPrev = prev.search(/\S+$/)
+      const prevToken = spPrev >= 0 ? prev.slice(spPrev) : prev
+      const spNext = next.search(/\s/)
+      const nextToken = spNext >= 0 ? next.slice(0, spNext) : next
+      if (rw >= screenCols - 2 && avail > 0 && wrapWidth(prevToken) + wrapWidth(nextToken) > avail) {
+        noSpace = true
+      }
+    }
+    out += (noSpace ? '' : ' ') + next
+  }
+  return out
 }
 
 // Reports whether opt's continuation rows (if any) look like a soft-wrapped
@@ -1648,6 +1709,7 @@ function detectScreenOwn(
     hasVimHint: boolean
     multi: boolean
     hasSubmit: boolean
+    isNewTab: boolean
     hasChatGap: boolean
     screenCols: number
   },
@@ -1660,27 +1722,29 @@ function detectScreenOwn(
   if (ownLabel.test(last.label) && isBare) {
     return { own: last.n }
   }
-  // (2) Legacy layout: divider rule directly before "Chat about this" sits right
-  // after the own-answer row (or after Submit on multi-select).
+  // (2) Legacy layout: divider rule directly before numbered "Chat about this"
+  // sits right after the own-answer row (or after Submit on multi-select).
   if (ctx.hasChatRule) {
-    const draft = joinOwnDraft(last)
+    const draft = joinOwnDraft(last, ctx.screenCols)
     return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
   }
   // (3) Footer shows "ctrl+g to edit in Vim" while cursor sits on the last numbered row.
   if (ctx.hasVimHint && last.cursor) {
-    const draft = joinOwnDraft(last)
+    const draft = joinOwnDraft(last, ctx.screenCols)
     return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
   }
-  // (4) Multi-select: ticked checkbox row immediately before "Submit"/"Next".
-  if (ctx.multi && ctx.hasSubmit && last.ticked === true && (isBare || ownDraftLooksWrapped(last, ctx.screenCols))) {
-    const draft = joinOwnDraft(last)
+  // (4) New-style (2.1.340+) multi-select: ticked checkbox row immediately
+  // before "Submit"/"Next" (legacy layouts without a "Chat about this" rule,
+  // e.g. ask-multiselect-space-toggle.txt, may have no own-answer row at all).
+  if (ctx.multi && ctx.hasSubmit && ctx.isNewTab && last.ticked === true && (isBare || ownDraftLooksWrapped(last, ctx.screenCols))) {
+    const draft = joinOwnDraft(last, ctx.screenCols)
     return { own: last.n, ...(draft && !ownLabel.test(draft) ? { ownDraft: draft } : {}) }
   }
   // (5) Screen alone cannot tell, but record a candidate draft on the last row
   // when its wrapping looks like a single-paragraph input so log-assisted
   // matching (askOn) can identify it when the log has last.n - 1 options.
   if (isBare || ownDraftLooksWrapped(last, ctx.screenCols)) {
-    const draft = joinOwnDraft(last)
+    const draft = joinOwnDraft(last, ctx.screenCols)
     if (draft && !ownLabel.test(draft)) {
       return { tailDraft: draft }
     }

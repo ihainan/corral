@@ -117,6 +117,30 @@ func (s *Server) corraldHasPaneAnswerFeature(sess *term.Session, feature string)
 	return hello != nil && hello.HasFeature(feature)
 }
 
+// corraldNeedsOwnDraftUpdate reports whether this session is backed by a
+// connected corrald daemon that lacks FeatureReplyOwnDraft (so ctrl+u must be
+// refused rather than sent to an older daemon without cursor-on-own-row checks).
+func (s *Server) corraldNeedsOwnDraftUpdate(sess *term.Session) bool {
+	if s == nil || sess == nil || sess.HostID <= 0 {
+		return false
+	}
+	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
+	if !ok || cl == nil || cl.Closed() {
+		return false
+	}
+	hello := cl.LastHello()
+	return hello == nil || !hello.HasFeature(proto.FeatureReplyOwnDraft)
+}
+
+func keysHasCtrlU(keys []string) bool {
+	for _, k := range keys {
+		if k == "ctrl+u" || k == "C-u" || k == "c-u" {
+			return true
+		}
+	}
+	return false
+}
+
 func gatedCapName(gate string) string {
 	switch {
 	case strings.HasPrefix(gate, "reply:"),
@@ -499,6 +523,100 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			return finalOut, enterErr
 		}
+		isCtrlUReply := lenSpec == "keys" && isReplyGate(req.Gate) && keysHasCtrlU(req.Keys)
+		if isCtrlUReply {
+			var steps sync.WaitGroup
+			steps.Add(1)
+			defer func() {
+				steps.Done()
+				go func() {
+					steps.Wait()
+					release()
+				}()
+			}()
+			steps.Add(1)
+			scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+			if serr != nil {
+				err := serr
+				if isPaneMovedExit(serr) {
+					err = &sshx.ExitError{Status: exitTmuxPaneMoved}
+				} else {
+					err = &sshx.ExitError{Status: 21}
+				}
+				if req.What != "" {
+					s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+				}
+				return nil, err
+			}
+			freshScreen := scrRes.Out
+			if req.VerifyFinalScreen != nil {
+				if ref := req.VerifyFinalScreen(ctx, freshScreen); ref != nil {
+					if req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(ref.Screen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        "before_key",
+							KeyIndex:     1,
+							Reason:       ref.Reason,
+							KeysSent:     0,
+							PromptRegion: region,
+							ScreenText:   string(ref.Screen),
+						}
+					}
+					err := &sshx.ExitError{Status: ref.Status}
+					if req.What != "" {
+						s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+					}
+					return nil, err
+				}
+			} else {
+				finalSem, parsed := convo.ParseClaudePromptSemantic(string(freshScreen))
+				if !parsed || !convo.IsSemanticCursorOnOwnRow(finalSem) {
+					if req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(freshScreen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        "before_key",
+							KeyIndex:     1,
+							Reason:       "state_changed",
+							KeysSent:     0,
+							PromptRegion: region,
+							ScreenText:   string(freshScreen),
+						}
+					}
+					err := &sshx.ExitError{Status: 10}
+					if req.What != "" {
+						s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+					}
+					return nil, err
+				}
+			}
+			cmd := convoGatedWithTmuxAndInstance(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget, hostInst)
+			steps.Add(1)
+			out, err := execGatedSSH(ctx, cmd, req.Text, steps.Done)
+			var hostExitErr *sshx.ExitError
+			if err != nil && errors.As(err, &hostExitErr) {
+				if hostExitErr.Status == 25 || hostExitErr.Status == 26 {
+					mapped := 10
+					reason := "instance_changed"
+					if hostExitErr.Status == 26 {
+						mapped = 11
+						reason = "instance_not_found"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:    "before_key",
+							KeyIndex: 1,
+							Reason:   reason,
+							KeysSent: 0,
+						}
+					}
+					err = &sshx.ExitError{Status: mapped}
+				}
+			}
+			if req.What != "" {
+				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+			}
+			return out, err
+		}
 		cmd := convoGatedWithTmuxAndInstance(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget, hostInst)
 		out, err := execGatedSSH(ctx, cmd, req.Text, release)
 		var hostExitErr *sshx.ExitError
@@ -533,6 +651,18 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			s.perfGatedVia(req.What, "corrald", t0, err, sess.HostID)
 		}
 		return out, err
+	}
+
+	if lenSpec == "keys" && isReplyGate(req.Gate) && keysHasCtrlU(req.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
+		if req.RefusalOut != nil {
+			*req.RefusalOut = &gatedRefusalMeta{
+				Stage:    "pre_submit",
+				KeyIndex: 1,
+				Reason:   "own_draft_corrald_outdated",
+				KeysSent: 0,
+			}
+		}
+		return corraldDone(nil, &sshx.ExitError{Status: 11})
 	}
 
 	// Whenever the caller requires SSH fallback (ForceSSH) or prepared a

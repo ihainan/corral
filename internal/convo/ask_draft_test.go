@@ -223,3 +223,88 @@ func TestAskDraftStepSemanticKeyCtrlU(t *testing.T) {
 		t.Fatalf("ctrl+u off own row: err=%v sent=%v, want ErrPromptStateChanged and sent=false", err, sent)
 	}
 }
+
+func TestAskDraftR2WrappedJoinSpaceToggleAndCheckboxDraft(t *testing.T) {
+	// R2-5: Long URL filling line width joins without space; CJK+Latin non-full keeps space.
+	url := "https://example.com/deployments/2026/12/15/very-long-release-artifact-name-without-any-spaces/v2.1.347-alpha"
+	line1 := url[:75]
+	line2 := url[75:]
+	urlScreen := strings.Join([]string{
+		strings.Repeat("─", 80),
+		"  Ask · Endpoint",
+		"",
+		"  Which URL should we use?",
+		"    1. Prod",
+		"       Production cluster",
+		"    2. Staging",
+		"       Staging cluster",
+		"  ❯ 3. " + line1,
+		"       " + line2,
+		"",
+		"  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel",
+	}, "\n")
+	semURL, ok := ParseClaudePromptSemantic(urlScreen)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(urlScreen) failed")
+	}
+	if semURL.OwnNumber != 3 || semURL.OwnDraft != url {
+		t.Fatalf("urlScreen: own=(%d, %q), want (3, %q)", semURL.OwnNumber, semURL.OwnDraft, url)
+	}
+
+	cjkLatinScreen := strings.Join([]string{
+		strings.Repeat("─", 80),
+		"  Ask · Note",
+		"",
+		"  Add a note?",
+		"    1. Yes",
+		"    2. No",
+		"  ❯ 3. 请确认以下内容",
+		"       hello world",
+		"",
+		"  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel",
+	}, "\n")
+	semCL, ok := ParseClaudePromptSemantic(cjkLatinScreen)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(cjkLatinScreen) failed")
+	}
+	if semCL.OwnNumber != 3 || semCL.OwnDraft != "请确认以下内容 hello world" {
+		t.Fatalf("cjkLatinScreen: own=(%d, %q), want (3, %q)", semCL.OwnNumber, semCL.OwnDraft, "请确认以下内容 hello world")
+	}
+
+	// R2-8: ask-multiselect-space-toggle.txt with option 3 ticked must NOT be own.
+	spaceRaw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "ask-multiselect-space-toggle.txt"))
+	if err != nil {
+		t.Fatalf("read space-toggle fixture: %v", err)
+	}
+	ticked3 := strings.Replace(string(spaceRaw), "  3. [ ] Telemetry", "  3. [✔] Telemetry", 1)
+	semST, ok := ParseClaudePromptSemantic(ticked3)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(ticked3) failed")
+	}
+	if semST.OwnNumber != 0 || semST.OwnDraft != "" {
+		t.Fatalf("space-toggle ticked 3: own=(%d, %q), want (0, \"\")", semST.OwnNumber, semST.OwnDraft)
+	}
+	pmST, ok := ParseChoiceMenuFor("claude", ticked3)
+	if !ok {
+		t.Fatal("ParseChoiceMenuFor(ticked3) failed")
+	}
+	if pmST.OwnNumber != 0 || pmST.OwnDraft != "" {
+		t.Fatalf("ParsedMenu space-toggle ticked 3: own=(%d, %q), want (0, \"\")", pmST.OwnNumber, pmST.OwnDraft)
+	}
+
+	// R2-10: Single-select draft starting with "[ ] " stays non-checkbox and preserves "[ ] ".
+	s3 := loadAskDraftCap(t, "single-3.txt")
+	cbDraft := strings.Replace(s3, "allow everyone who can talk to the agent to create tasks", "[ ] checklist item", 1)
+	semCB, ok := ParseClaudePromptSemantic(cbDraft)
+	if !ok {
+		t.Fatal("ParseClaudePromptSemantic(cbDraft) failed")
+	}
+	if semCB.OwnNumber != 3 || semCB.OwnDraft != "[ ] checklist item" {
+		t.Fatalf("cbDraft: own=(%d, %q), want (3, %q)", semCB.OwnNumber, semCB.OwnDraft, "[ ] checklist item")
+	}
+	for _, o := range semCB.Options {
+		if o.Checkbox {
+			t.Fatalf("cbDraft must not be parsed as checkbox multi-select: %+v", semCB.Options)
+		}
+	}
+}

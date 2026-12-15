@@ -577,5 +577,69 @@
       "Type something.",
       "Chat about this"
     ]
+  },
+  {
+    "name": "claude-ask-draft-wrapped-url",
+    "agent": "claude",
+    "file": "claude-ask-draft-wrapped-url.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "https://example.com/very/long/path/without/spaces/to/test/wrap/joining",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "https://example.com/very/long/path/without/spaces/to/te",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-draft-wrapped-cjk-latin",
+    "agent": "claude",
+    "file": "claude-ask-draft-wrapped-cjk-latin.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "请打开https://example.com/long-endpoint/v2 测试",
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "请打开https://example.com/long-end",
+      "Chat about this"
+    ]
+  },
+  {
+    "name": "claude-ask-multiselect-real-last-ticked",
+    "agent": "claude",
+    "file": "claude-ask-multiselect-real-last-ticked.txt",
+    "selected": 0,
+    "check_ask_own": true,
+    "ask_own": 0,
+    "ask_own_draft": "",
+    "check_ask_multi": true,
+    "ask_multi": true,
+    "labels": [
+      "[ ] Dark mode",
+      "[✔] Offline cache",
+      "[✔] Telemetry",
+      "Submit"
+    ]
+  },
+  {
+    "name": "claude-ask-single-checkbox-prefix-draft",
+    "agent": "claude",
+    "file": "claude-ask-single-checkbox-prefix-draft.txt",
+    "selected": 2,
+    "check_ask_own": true,
+    "ask_own": 3,
+    "ask_own_draft": "[ ] todo item",
+    "check_ask_multi": true,
+    "ask_multi": false,
+    "labels": [
+      "none (Recommended)",
+      "propose",
+      "[ ] todo item",
+      "Chat about this"
+    ]
   }
 ]

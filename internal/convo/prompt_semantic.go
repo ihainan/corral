@@ -878,7 +878,15 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			break
 		}
 	}
-	isCheckboxMenu := cbCount > 0 &&
+	lastNumIdx := -1
+	for i := len(rows) - 1; i >= 0; i-- {
+		if !rows[i].isSubmit && !rows[i].isChat && rows[i].num > 0 {
+			lastNumIdx = i
+			break
+		}
+	}
+	onlyLastHasCb := cbCount == 1 && numCount >= 2 && lastNumIdx >= 0 && rows[lastNumIdx].checkbox
+	isCheckboxMenu := cbCount > 0 && !onlyLastHasCb &&
 		(submitIdx >= 0 || hasSpaceToggle || (cbCount >= 2 && cbCount >= regularNonOwnCount && (hasChecked || hasAskTabAbove))) &&
 		(cbCount >= regularNonOwnCount || (cbCount >= 2 && (submitIdx >= 0 || hasSpaceToggle)))
 	if isCheckboxMenu {
@@ -1849,15 +1857,16 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 	var tabs []PromptTab
 	var hasSubmit bool
 	var tabWrapped bool
+	var isNewAskTab bool
 	askAgentType := ""
 	for i, tabCand := range cleanHeader {
 		if IsBlankLine(tabCand) || IsScrollHint(tabCand) || IsBoxLine(tabCand) {
 			continue
 		}
-		if t, hs, endIdx, ag, wrapped, _, parsed := parseAskTabBarBlock(cleanHeader, i); parsed {
+		if t, hs, endIdx, ag, wrapped, isNew, parsed := parseAskTabBarBlock(cleanHeader, i); parsed {
 			tabIdx = i
 			tabEnd = endIdx
-			tabs, hasSubmit, tabWrapped = t, hs, wrapped
+			tabs, hasSubmit, tabWrapped, isNewAskTab = t, hs, wrapped, isNew
 			askAgentType = ag
 		}
 		break
@@ -1929,7 +1938,7 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 		if screenCols == 0 {
 			screenCols = promptScreenCols(rawLines)
 		}
-		ownNum, ownDraft := detectSemanticOwn(opts, blk, screenCols)
+		ownNum, ownDraft := detectSemanticOwn(opts, blk, screenCols, isNewAskTab)
 		return &PromptSemantic{
 			Version:            PromptSemanticVersion,
 			Kind:               PromptKindClaudeAsk,
@@ -2616,34 +2625,63 @@ func isOwnDraftCJK(r rune) bool {
 	return (r >= 0x3000 && r <= 0x9FFF) || (r >= 0xFF00 && r <= 0xFFEF)
 }
 
-func joinOwnDraftRows(rawRows []string) string {
-	var out string
-	for _, raw := range rawRows {
+func joinOwnDraftRowsWithCols(rawRows []string, rawIndents []int, screenCols int) string {
+	hasIndents := len(rawIndents) == len(rawRows)
+	var rows []string
+	var indents []int
+	for i, raw := range rawRows {
 		part := strings.TrimSpace(raw)
 		if part == "" {
 			continue
 		}
-		if out == "" {
-			out = part
-			continue
+		rows = append(rows, part)
+		if hasIndents {
+			indents = append(indents, rawIndents[i])
 		}
-		lastRune, _ := utf8.DecodeLastRuneInString(out)
-		firstRune, _ := utf8.DecodeRuneInString(part)
-		if isOwnDraftCJK(lastRune) || isOwnDraftCJK(firstRune) {
-			out += part
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	out := rows[0]
+	for i := 0; i < len(rows)-1; i++ {
+		prev := rows[i]
+		next := rows[i+1]
+		lastRune, _ := utf8.DecodeLastRuneInString(prev)
+		firstRune, _ := utf8.DecodeRuneInString(next)
+		bothCJK := isOwnDraftCJK(lastRune) && isOwnDraftCJK(firstRune)
+		noSpace := false
+		if bothCJK {
+			noSpace = screenCols <= 0 || !hasIndents || indents[i]+wrapWidth(prev)+wrapWidth(string(firstRune)) > screenCols-4
+		} else if screenCols > 0 && hasIndents {
+			rw := indents[i] + wrapWidth(prev)
+			avail := screenCols - indents[i]
+			prevTok := prev
+			if idx := strings.LastIndexFunc(prev, unicode.IsSpace); idx >= 0 {
+				prevTok = prev[idx+1:]
+			}
+			nextTok := next
+			if idx := strings.IndexFunc(next, unicode.IsSpace); idx >= 0 {
+				nextTok = next[:idx]
+			}
+			if rw >= screenCols-2 && avail > 0 && wrapWidth(prevTok)+wrapWidth(nextTok) > avail {
+				noSpace = true
+			}
+		}
+		if noSpace {
+			out += next
 		} else {
-			out += " " + part
+			out += " " + next
 		}
 	}
 	return out
 }
 
-func joinPromptOwnDraft(opt PromptOption) string {
+func joinPromptOwnDraft(opt PromptOption, screenCols int) string {
 	if len(opt.Rows) > 0 {
-		return joinOwnDraftRows(opt.Rows)
+		return joinOwnDraftRowsWithCols(opt.Rows, opt.RowIndents, screenCols)
 	}
 	if strings.TrimSpace(opt.Description) != "" {
-		return joinOwnDraftRows([]string{opt.Label, opt.Description})
+		return joinOwnDraftRowsWithCols([]string{opt.Label, opt.Description}, nil, screenCols)
 	}
 	return strings.TrimSpace(opt.Label)
 }
@@ -2719,7 +2757,7 @@ func ownDraftLooksWrappedPromptOpt(opt PromptOption, screenCols int) bool {
 // detectSemanticOwn identifies the free-text "Type something" row and any
 // draft already typed into it from the screen structure alone, keeping exact
 // parity with web/src/terminal/askScreen.ts detectScreenOwn.
-func detectSemanticOwn(opts []PromptOption, blk promptMenuBlock, screenCols int) (int, string) {
+func detectSemanticOwn(opts []PromptOption, blk promptMenuBlock, screenCols int, isNewAskTab bool) (int, string) {
 	if blk.hasChatGap {
 		return 0, ""
 	}
@@ -2748,9 +2786,9 @@ func detectSemanticOwn(opts []PromptOption, blk promptMenuBlock, screenCols int)
 	if semOwnTypeRe.MatchString(strings.TrimSpace(last.Label)) && isBare {
 		return last.Number, ""
 	}
-	// (2) Legacy layout: divider rule directly before "Chat about this".
+	// (2) Legacy layout: divider rule directly before numbered "Chat about this".
 	if blk.hasChatRule && !blk.hasChatGap {
-		draft := joinPromptOwnDraft(last)
+		draft := joinPromptOwnDraft(last, screenCols)
 		if semOwnTypeRe.MatchString(draft) {
 			draft = ""
 		}
@@ -2758,19 +2796,30 @@ func detectSemanticOwn(opts []PromptOption, blk promptMenuBlock, screenCols int)
 	}
 	// (3) Footer shows "ctrl+g to edit in Vim" while cursor sits on the last numbered row.
 	if blk.hasVimHint && last.Selected {
-		draft := joinPromptOwnDraft(last)
+		draft := joinPromptOwnDraft(last, screenCols)
 		if semOwnTypeRe.MatchString(draft) {
 			draft = ""
 		}
 		return last.Number, draft
 	}
-	// (4) Multi-select: ticked checkbox row immediately before "Submit"/"Next".
-	if blk.hasCheckbox && blk.hasSubmitRow && last.Checkbox && last.Checked && (isBare || ownDraftLooksWrappedPromptOpt(last, screenCols)) {
-		draft := joinPromptOwnDraft(last)
+	// (4) New-style (2.1.340+) multi-select: ticked checkbox row immediately
+	// before "Submit"/"Next".
+	if blk.hasCheckbox && blk.hasSubmitRow && isNewAskTab && last.Checkbox && last.Checked && (isBare || ownDraftLooksWrappedPromptOpt(last, screenCols)) {
+		draft := joinPromptOwnDraft(last, screenCols)
 		if semOwnTypeRe.MatchString(draft) {
 			draft = ""
 		}
 		return last.Number, draft
 	}
 	return 0, ""
+}
+
+// IsSemanticCursorOnOwnRow reports whether sem is a Claude AskUserQuestion
+// prompt whose cursor currently sits on the own-answer / draft row (safe to
+// clear with Ctrl+U).
+func IsSemanticCursorOnOwnRow(sem *PromptSemantic) bool {
+	if sem == nil || sem.Kind != PromptKindClaudeAsk {
+		return false
+	}
+	return isSemanticOwnOption(sem, sem.SelectedIndex)
 }

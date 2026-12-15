@@ -136,11 +136,16 @@ const (
 	// approval and question requests from the local Codex app-server daemon
 	// control socket for Corral-known Codex threads (`codex.watch_threads`).
 	FeatureCodexAppServer = "codex_app_server"
+	// FeatureReplyOwnDraft indicates the daemon enforces cursor-on-own-row
+	// verification before sending ctrl+u / C-u in reply gates and supports the
+	// updated AskUserQuestion draft parsing rules. Gateways refuse ctrl+u on
+	// daemons lacking this feature so older daemons cannot clear unrelated input.
+	FeatureReplyOwnDraft = "reply_own_draft"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeatureReplyOwnDraft}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

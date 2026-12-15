@@ -30,13 +30,18 @@ export type OwnRow = {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const DRAFT_CJK = /[\u3000-\u9fff\uff00-\uffef]/
-const joinDraftWrapped = (a: string, b: string) => (!a ? b : DRAFT_CJK.test(a.slice(-1)) || DRAFT_CJK.test(b[0]) ? a + b : a + ' ' + b)
+
+function activeLines(text: string): string[] {
+  return extractAskRegion(text) ?? text.replace(/\r/g, '').split('\n')
+}
 
 // The row the cursor is on: its number, and the rest of its line.
+// Scoped to the active AskUserQuestion region when present so echoed "❯ N."
+// lines in chat history above the dialog are never mistaken for the cursor.
 export function cursorRow(text: string): { n: number; rest: string; line: string } | null {
-  const lines = text.split('\n')
+  const lines = activeLines(text)
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (SUBMIT_LINE.test(lines[i]) && lines[i].includes('❯')) return null
     const m = /^\s*❯\s*(\d+)\. (.*)$/.exec(lines[i])
     if (m) return { n: Number(m[1]), rest: m[2].replace(/\s+$/, ''), line: lines[i] }
   }
@@ -51,16 +56,18 @@ function isRowContLine(l: string): boolean {
   return /^(?:  |\t)/.test(l)
 }
 
-function cursorRowFull(text: string, n: number): { n: number; rest: string; full: string; wrapped: boolean } | null {
-  const lines = text.replace(/\r/g, '').split('\n')
-  const re = new RegExp(`^\\s*❯\\s*${n}\\. (.*)$`)
+function readRowParts(text: string, n: number, requireCursor: boolean): { n: number; rest: string; parts: string[]; wrapped: boolean; cursor: boolean } | null {
+  const lines = activeLines(text)
+  const re = requireCursor ? new RegExp(`^\\s*(❯)\\s*${n}\\. (.*)$`) : new RegExp(`^\\s*(❯)?\\s*${n}\\. (.*)$`)
   let idx = -1
   let rest = ''
+  let cursor = false
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = re.exec(lines[i])
     if (m) {
       idx = i
-      rest = m[1].replace(/\s+$/, '')
+      cursor = !!m[1]
+      rest = m[2].replace(/\s+$/, '')
       break
     }
   }
@@ -72,14 +79,43 @@ function cursorRowFull(text: string, n: number): { n: number; rest: string; full
     parts.push(lines[j].trim())
     wrapped = true
   }
-  const full = parts.filter(Boolean).reduce(joinDraftWrapped, '')
-  return { n, rest, full, wrapped }
+  return { n, rest, parts: parts.filter(Boolean), wrapped, cursor }
+}
+
+function sameRowParts(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+// Verify wrapped screen rows against expected text: within each row every
+// character must match verbatim; only at row wrap seams may 0 or 1 space
+// separate adjacent parts.
+export function wrappedPartsMatch(parts: string[], want: string): boolean {
+  const clean = parts.map((p) => p.trim()).filter(Boolean)
+  if (!clean.length) return false
+  if (clean.length === 1) return clean[0] === want
+  let pos = 0
+  for (let i = 0; i < clean.length; i++) {
+    const p = clean[i]
+    if (i === 0) {
+      if (!want.startsWith(p, 0)) return false
+      pos = p.length
+    } else if (want.startsWith(p, pos)) {
+      pos += p.length
+    } else if (want[pos] === ' ' && want.startsWith(p, pos + 1)) {
+      pos += 1 + p.length
+    } else {
+      return false
+    }
+  }
+  return pos === want.length
 }
 
 function cursorPos(text: string): { n: number; rest: string; isSubmit?: boolean } | null {
-  const c = cursorRow(text)
-  if (c) return c
-  const lines = text.replace(/\r/g, '').split('\n')
+  const lines = activeLines(text)
   for (let i = lines.length - 1; i >= 0; i--) {
     if (SUBMIT_LINE.test(lines[i]) && lines[i].includes('❯')) {
       for (let j = i - 1; j >= 0; j--) {
@@ -87,10 +123,10 @@ function cursorPos(text: string): { n: number; rest: string; isSubmit?: boolean 
         if (m) return { n: Number(m[2]) + 1, rest: '', isSubmit: true }
         if (isRule(lines[j])) break
       }
-      break
+      return null
     }
   }
-  return null
+  return cursorRow(text)
 }
 
 function stripRowAndCont(lines: string[], n: number): string[] {
@@ -457,7 +493,7 @@ export function frame(text: string, n: number): string {
 // (Claude Code wraps a long row itself, its words going on under it: then the
 // row is not all there, nor sent — review513.)
 export function wholeRow(text: string, n: number): boolean {
-  const lines = text.replace(/\r/g, '').split('\n')
+  const lines = activeLines(text)
   const re = new RegExp(`^\\s*❯\\s*${n}\\. `)
   let i = -1
   for (let k = lines.length - 1; k >= 0; k--) {
@@ -477,12 +513,13 @@ const retryableRefusal = (e: unknown) =>
   e instanceof ApiError && !unknownResult(e) && (e.code === 'screen_changed' || e.status === 429)
 
 // A key's or text's answer, then the screen read again till done says it shows what it was to (3.5 s at most).
-async function after(target: ReplyTarget, done: (text: string) => boolean): Promise<Screen | null> {
+async function after(target: ReplyTarget, done: (s: Screen) => boolean, abort?: (s: Screen) => boolean): Promise<Screen | null> {
   const until = Date.now() + 3500
   for (let i = 0; Date.now() < until; i++) {
     await sleep(i === 0 ? 150 : 250)
     const s = await target.screen()
-    if (!s.cut && done(s.text)) return s
+    if (!s.cut && done(s)) return s
+    if (abort?.(s)) return null
   }
   return null
 }
@@ -494,13 +531,13 @@ const refusal = (e: unknown) => e instanceof ApiError && !unknownResult(e) && [4
 // often not the one a moment later, and the press is refused (nothing
 // pressed). Read again and tried again — a few times — where the prompt is
 // still the one, as the press needs it (pre).)
-async function tries(target: ReplyTarget, from: Screen, pre: (text: string) => boolean, act: (s: Screen) => Promise<unknown>): Promise<void> {
+async function tries(target: ReplyTarget, from: Screen, pre: (s: Screen) => boolean, act: (s: Screen) => Promise<unknown>): Promise<void> {
   // (A screen cut short is not the prompt known: not tried on.)
   let s = from
   for (let i = 0; ; i++) {
     // (Before each try, the first too: the prompt as it is to be, the card
     // still the person's — review515.)
-    if (!pre(s.text)) throw new NotAsShown()
+    if (!pre(s)) throw new NotAsShown()
     try {
       await act(s)
       return
@@ -508,20 +545,28 @@ async function tries(target: ReplyTarget, from: Screen, pre: (text: string) => b
       if (!retryableRefusal(e) || i >= 3) throw e
     }
     s = await target.screen()
-    if (s.cut || !pre(s.text)) throw new NotAsShown()
+    if (s.cut || !pre(s)) throw new NotAsShown()
   }
 }
 
-async function press(target: ReplyTarget, from: Screen, keys: string[], done: (text: string) => boolean, fail: () => Error, pre: (text: string) => boolean): Promise<Screen> {
+async function press(
+  target: ReplyTarget,
+  from: Screen,
+  keys: string[],
+  done: (s: Screen) => boolean,
+  fail: () => Error,
+  pre: (s: Screen) => boolean,
+  pin?: string,
+): Promise<Screen> {
   try {
-    await tries(target, from, pre, (s) => target.reply({ digest: s.digest, ...(s.instance_id ? { instance_id: s.instance_id } : {}), keys }))
+    await tries(target, from, pre, (s) => target.reply({ digest: s.digest, ...(pin ? { instance_id: pin } : {}), keys }))
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown()
     throw fail()
   }
-  const s = await after(target, done).catch(() => null)
+  const s = await after(target, done, pin ? (x) => !!x.instance_id && x.instance_id !== pin : undefined).catch(() => null)
   if (!s) throw fail()
   return s
 }
@@ -537,14 +582,19 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // as before, nothing typed.)
   const target: ReplyTarget = { ...target0, reply: (b) => target0.reply({ ...b, once: true }) }
   if (!target.fill || now.cut) throw new NotAsShown()
+  const pin = now.instance_id
+  const sameInst = (x: Screen) => !pin || x.instance_id === pin
   const normFrame = (t: string) => {
     const f = frame(t, r.n)
     return r.allowTabToggle ? f.replace(/[☐☒☑]/g, '☐').replace(/[ \t]+[✔✓](?=[ \t]{2,}|$)/gm, '') : f
   }
   const base = normFrame(now.text)
+  const baseRow = readRowParts(now.text, r.n, false)
+  if (!baseRow) throw new NotAsShown()
   // (A screen cut short — more of it than the gateway keeps — cannot be told
   // the same: what changed may be in the part cut off; refused at each read — review513.)
-  const same = (t: string) => normFrame(t) === base && alive()
+  const same = (x: Screen) => sameInst(x) && normFrame(x.text) === base && alive()
+  const sameInitialRow = (x: Screen) => sameRowParts(readRowParts(x.text, r.n, false)?.parts, baseRow.parts)
   // (From the screen as it is now — the one shown was read a while ago, as
   // the words were being written — where it is still the prompt shown.)
   let s: Screen
@@ -553,11 +603,11 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   } catch {
     throw new NotAsShown()
   }
-  if (!same(s.text) || s.cut || !alive()) throw new NotAsShown()
+  if (!same(s) || s.cut || !sameInitialRow(s) || !alive()) throw new NotAsShown()
   // (The cursor to it: by ↑↓, four at most a step, each read again.)
   for (let guard = 0; guard < 4; guard++) {
     const at = cursorPos(s.text)
-    if (!at || !same(s.text)) throw new NotAsShown()
+    if (!at || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
     if (!at.isSubmit && at.n === r.n) break
     const d = r.n - at.n
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
@@ -568,42 +618,57 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
       target,
       s,
       keys,
-      (t) => same(t) && cursorPos(t)?.n === want && !cursorPos(t)?.isSubmit,
+      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && !cursorPos(x.text)?.isSubmit,
       () => new NotAsShown(),
-      (t) => same(t) && cursorPos(t)?.n === from && !!cursorPos(t)?.isSubmit === fromSub,
+      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && !!cursorPos(x.text)?.isSubmit === fromSub,
+      pin,
     )
   }
   let at = cursorRow(s.text)
-  if (!at || at.n !== r.n || !same(s.text)) throw new NotAsShown()
+  if (!at || at.n !== r.n || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
   if (r.keys.length) {
     const was = at.rest
-    s = await press(target, s, r.keys, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest), () => new NotAsShown(), (t) => same(t) && cursorRow(t)?.n === r.n && cursorRow(t)!.rest === was)
+    s = await press(
+      target,
+      s,
+      r.keys,
+      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest),
+      () => new NotAsShown(),
+      (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n && cursorRow(x.text)!.rest === was,
+      pin,
+    )
     at = cursorRow(s.text)
-    if (!at || at.n !== r.n || !same(s.text)) throw new NotAsShown()
+    if (!at || at.n !== r.n || !same(s)) throw new NotAsShown()
   }
-  // If an unsent draft already sits in the row, clear it with Ctrl+U first so
-  // new text is never appended to the old draft.
+  // If an unsent draft already sits in the row, verify it STILL matches the
+  // user's clicked snapshot before clearing with Ctrl+U so newer terminal
+  // edits are never overwritten.
   if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
-    const wasFull = cursorRowFull(s.text, r.n)?.full
-    if (wasFull === undefined) throw new NotAsShown()
+    if (!sameInitialRow(s)) throw new NotAsShown()
     s = await press(
       target,
       s,
       r.clearKeys,
-      (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest) && wholeRow(t, r.n),
+      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest) && wholeRow(x.text, r.n),
       () => new Filled(),
-      (t) => same(t) && cursorRowFull(t, r.n)?.full === wasFull,
+      (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n,
+      pin,
     )
     at = cursorRow(s.text)
-    if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s.text)) throw new Filled()
+    if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s)) throw new Filled()
     if (!text.trim() && r.submit === false) return s
   }
-  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s.text)) throw new NotAsShown()
+  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s)) throw new NotAsShown()
   if (!text.trim() && r.submit === false) return s
   // (The words: pasted, no Enter.)
   const fill = target.fill
   try {
-    await tries(target, s, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest) && wholeRow(t, r.n), (x) => fill({ digest: x.digest, text }))
+    await tries(
+      target,
+      s,
+      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest) && wholeRow(x.text, r.n),
+      (x) => fill({ digest: x.digest, text, ...(pin ? { instance_id: pin } : {}) }),
+    )
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
@@ -613,20 +678,21 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   }
   const want = r.filled(text).replace(/\s+$/, '')
   // (The words in the row, all of them — single-line, or wrapped across lines
-  // whose rejoined text matches want verbatim — and the rest as it was: checked
-  // again before each try of Enter too.)
-  const rowOK = (t: string) => {
-    const cf = cursorRowFull(t, r.n)
-    if (!cf || cf.n !== r.n || normFrame(t) !== base) return false
-    if (!cf.wrapped) return cf.rest === want && wholeRow(t, r.n)
-    return cf.full === want && cf.rest.length < want.length
+  // whose parts match want verbatim allowing only 0/1 space at wrap seams —
+  // and the rest as it was: checked again before each try of Enter too.)
+  const rowOK = (x: Screen) => {
+    if (!sameInst(x) || normFrame(x.text) !== base) return false
+    const cf = readRowParts(x.text, r.n, true)
+    if (!cf || cf.n !== r.n) return false
+    if (!cf.wrapped) return cf.rest === want && wholeRow(x.text, r.n)
+    return wrappedPartsMatch(cf.parts, want) && cf.rest.length < want.length
   }
-  const shows = (t: string) => rowOK(t) && alive()
-  const got = await after(target, shows).catch(() => null)
+  const shows = (x: Screen) => rowOK(x) && alive()
+  const got = await after(target, shows, pin ? (x) => !!x.instance_id && x.instance_id !== pin : undefined).catch(() => null)
   if (!got) throw new Filled()
   if (r.submit === false) return got
   try {
-    await tries(target, got, shows, (x) => target.reply({ digest: x.digest, ...(x.instance_id ? { instance_id: x.instance_id } : {}), keys: ['enter'] }))
+    await tries(target, got, shows, (x) => target.reply({ digest: x.digest, ...(pin ? { instance_id: pin } : {}), keys: ['enter'] }))
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new Filled() // (the words there; Enter not pressed)
@@ -634,9 +700,9 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   }
   // (Gone, the row as it was no longer: what Enter did. The card no longer
   // the person's meanwhile says nothing of that: not known — review515.)
-  const done = await after(target, (t) => {
+  const done = await after(target, (x) => {
     if (!alive()) throw new MaybeSent()
-    return !rowOK(t)
+    return !rowOK(x)
   }).catch(() => null)
   if (!done) throw new MaybeSent()
   return done

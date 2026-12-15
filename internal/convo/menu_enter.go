@@ -1685,19 +1685,22 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		return nil, false
 	}
 	type row struct {
-		num       int
-		text      string
-		wrapped   string
-		cont      []string
-		selected  bool
-		submit    bool
-		scrolled  bool
-		truncated bool
+		num         int
+		text        string
+		wrapped     string
+		labelIndent int
+		cont        []string
+		contIndents []int
+		selected    bool
+		submit      bool
+		scrolled    bool
+		truncated   bool
 	}
 	type menuContPart struct {
 		text     string
 		softWrap bool
 		rawCols  int
+		indent   int
 	}
 	var rows []row
 	var more []menuContPart
@@ -1734,7 +1737,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			if menuGoesOnMode(lines, i, beside, codex) {
 				if mm := menuMoreLineRe.FindStringSubmatch(lines[i]); mm != nil {
 					rc := MenuDisplayWidth(strings.TrimRight(lines[i], " \t"))
-					more = append([]menuContPart{{text: mm[1], softWrap: false, rawCols: rc}}, more...)
+					more = append([]menuContPart{{text: mm[1], softWrap: false, rawCols: rc, indent: lineLeadWidth(lines[i])}}, more...)
 				}
 				continue
 			}
@@ -1780,6 +1783,11 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		n, _ := strconv.Atoi(m[2])
 		var joined string
 		var contLines []string
+		var contIndents []int
+		lblIndent := 0
+		if idx := menuNumberedRowRe.FindStringSubmatchIndex(lines[i]); idx != nil && idx[6] >= 0 {
+			lblIndent = wrapWidth(wrapExpandTabs(lines[i][:idx[6]]))
+		}
 		wrappedLines := []string{strings.TrimSpace(m[3])}
 		prevCols := MenuDisplayWidth(strings.TrimRight(lines[i], " \t"))
 		if told && !beside {
@@ -1787,6 +1795,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			for _, part := range more {
 				if t := strings.TrimSpace(part.text); t != "" {
 					contLines = append(contLines, t)
+					contIndents = append(contIndents, part.indent)
 				}
 			}
 		} else if codex {
@@ -1830,7 +1839,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		if scrolled {
 			hasScrollCue = true
 		}
-		rows = append([]row{{num: n, text: text, wrapped: wrapped, cont: contLines, selected: sel, scrolled: scrolled}}, rows...)
+		rows = append([]row{{num: n, text: text, wrapped: wrapped, labelIndent: lblIndent, cont: contLines, contIndents: contIndents, selected: sel, scrolled: scrolled}}, rows...)
 		top = i
 	}
 	if len(rows) < 2 || marked != 1 {
@@ -1843,6 +1852,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	// row for scroll hints (e.g. "↑ 1 more line" or Codex's standalone "↑") or
 	// an AskUserQuestion tab bar.
 	hasAskTabAbove := false
+	hasNewAskTabAbove := false
 	askTabFloor := ActiveDialogFloor(lines, top)
 	for k := top - 1; k >= askTabFloor && top-k <= 20; k-- {
 		clean := stripBoxBorders(lines[k])
@@ -1851,6 +1861,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		}
 		if isAskTabBarLine(clean) {
 			hasAskTabAbove = true
+			if semNewLoneTabRe.MatchString(clean) || semNewMultiTabRe.MatchString(clean) || semNewMultiTabStartRe.MatchString(clean) {
+				hasNewAskTabAbove = true
+			}
 		}
 	}
 	if codex && len(rows) >= 2 {
@@ -1946,10 +1959,23 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	if numCount < 2 {
 		return nil, false
 	}
+	lastNumIdx := -1
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].submit {
+			continue
+		}
+		bare := strings.TrimSpace(menuCheckboxRe.ReplaceAllString(strings.TrimSpace(rows[i].text), ""))
+		if strings.EqualFold(bare, "Chat about this") && len(rows[i].cont) == 0 {
+			continue
+		}
+		lastNumIdx = i
+		break
+	}
+	onlyLastHasCb := checkboxCount == 1 && numCount >= 2 && lastNumIdx >= 0 && menuCheckboxRe.MatchString(rows[lastNumIdx].text)
 	// Mark rows as interactive multi-select checkboxes ONLY when the menu
 	// actually exhibits multi-select checkbox structure (not a single-select
 	// menu whose literal option text happens to begin with "[ ] ").
-	isCheckboxMenu := !codex && checkboxCount > 0 &&
+	isCheckboxMenu := !codex && checkboxCount > 0 && !onlyLastHasCb &&
 		(submitIdx >= 0 || hasSpaceToggle || (checkboxCount >= 2 && checkboxCount >= regularNonOwnCount && (hasChecked || hasAskTabAbove))) &&
 		(checkboxCount >= regularNonOwnCount || (checkboxCount >= 2 && (submitIdx >= 0 || hasSpaceToggle)))
 	if isCheckboxMenu {
@@ -2000,24 +2026,31 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		}
 		if lastIdx >= 0 && opts[lastIdx].Number >= 2 {
 			lastOpt := opts[lastIdx]
-			bareLabel := strings.TrimSpace(menuCheckboxRe.ReplaceAllString(strings.TrimSpace(lastOpt.Label), ""))
+			bareLabel := strings.TrimSpace(lastOpt.Label)
+			firstIndent := rows[lastIdx].labelIndent
+			if isCheckboxMenu && lastOpt.Checkbox {
+				bareLabel = strings.TrimSpace(menuCheckboxRe.ReplaceAllString(bareLabel, ""))
+				firstIndent += 4
+			}
 			isBare := len(rows[lastIdx].cont) == 0
 			draftRows := append([]string{bareLabel}, rows[lastIdx].cont...)
+			draftIndents := append([]int{firstIndent}, rows[lastIdx].contIndents...)
+			screenCols := promptScreenCols(lines)
 			if semOwnTypeRe.MatchString(bareLabel) && isBare {
 				ownNum = lastOpt.Number
 			} else if sawChatRule && !beside {
 				ownNum = lastOpt.Number
-				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+				if d := joinOwnDraftRowsWithCols(draftRows, draftIndents, screenCols); !semOwnTypeRe.MatchString(d) {
 					ownDraft = d
 				}
 			} else if hasVimHint && lastOpt.Selected {
 				ownNum = lastOpt.Number
-				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+				if d := joinOwnDraftRowsWithCols(draftRows, draftIndents, screenCols); !semOwnTypeRe.MatchString(d) {
 					ownDraft = d
 				}
-			} else if isCheckboxMenu && submitIdx >= 0 && lastOpt.Checkbox && lastOpt.Checked && isBare {
+			} else if isCheckboxMenu && submitIdx >= 0 && hasNewAskTabAbove && lastOpt.Checkbox && lastOpt.Checked && isBare {
 				ownNum = lastOpt.Number
-				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+				if d := joinOwnDraftRowsWithCols(draftRows, draftIndents, screenCols); !semOwnTypeRe.MatchString(d) {
 					ownDraft = d
 				}
 			}

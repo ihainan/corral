@@ -101,6 +101,9 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		}
 	}
 	if agent == "claude" {
+		if s.corraldNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_outdated"] = true
+		}
 		if sem, ok := convo.ParseClaudePromptSemanticWithJoined(string(shown), joined); ok {
 			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
 			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{

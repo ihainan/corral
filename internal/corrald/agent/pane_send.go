@@ -1592,6 +1592,43 @@ func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Cont
 	}
 }
 
+func (r *gatedRun) sendReplyClearOwn(moved bool, sendClear func(context.Context) error) int {
+	if !r.front() {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		return 3
+	}
+	raw, ok := r.readPlainScreen(false)
+	if !ok {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		return 21
+	}
+	r.recordScreenEvidence(raw)
+	r.lastPromptRegion, r.lastPromptSummary = extractPromptEvidence(raw)
+	if !moved {
+		if strings.HasPrefix(r.pg.gate, "reply:") && steadyDigest(raw) != strings.TrimPrefix(r.pg.gate, "reply:") {
+			return 10
+		}
+		if strings.HasPrefix(r.pg.gate, "replycd:") && !r.matchesReplyCD(raw) {
+			return 10
+		}
+	}
+	sem, parsed := convo.ParseClaudePromptSemantic(string(raw))
+	if !parsed || !convo.IsSemanticCursorOnOwnRow(sem) {
+		return 20
+	}
+	if err := sendClear(r.ctx); err != nil {
+		if errors.Is(err, errMenuPaneMoved) {
+			return exitTmuxPaneMoved
+		}
+		return 6
+	}
+	return 0
+}
+
 func (r *gatedRun) runTmux() proto.PaneSendResult {
 	if _, ok := r.verifyTmuxOwnership(); !ok {
 		return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
@@ -1642,6 +1679,19 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
 				}
 				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
+					if _, ok := r.verifyTmuxOwnership(); !ok {
+						return errMenuPaneMoved
+					}
+					return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
+				}); code != 0 {
+					return r.refusalResult(code, "before_key", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
+				}
+				keysSent++
+				moved = true
+				continue
+			}
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "C-u" || k == "ctrl+u") {
+				if code := r.sendReplyClearOwn(moved, func(ctx context.Context) error {
 					if _, ok := r.verifyTmuxOwnership(); !ok {
 						return errMenuPaneMoved
 					}
@@ -1825,6 +1875,16 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 					return r.refusalResult(21, "before_key", idx+1, keysSent, "menu_unreadable", nil)
 				}
 				if code := r.sendReplyMenuDigit(r.p.Keys, func(ctx context.Context) error {
+					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
+				}); code != 0 {
+					return r.refusalResult(code, "before_key", idx+1, keysSent, exitCodeToRefusalReason(code), nil)
+				}
+				keysSent++
+				moved = true
+				continue
+			}
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "C-u" || k == "ctrl+u") {
+				if code := r.sendReplyClearOwn(moved, func(ctx context.Context) error {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {
 					return r.refusalResult(code, "before_key", idx+1, keysSent, exitCodeToRefusalReason(code), nil)

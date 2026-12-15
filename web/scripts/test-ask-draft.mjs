@@ -52,8 +52,9 @@ registerHooks({
 })
 
 const { readAskScreen } = await import('../src/terminal/askScreen.ts')
-const { AskPanel, askOn, cardDrafts, pickWithEnter, screenCall, submitMulti, toggleTick } = await import('../src/terminal/askCard.tsx')
-const { ownWords, questionOwn } = await import('../src/terminal/ownWords.ts')
+const { AskPanel, OwnBox, askOn, cardDrafts, pickReview, pickWithEnter, resolveOwnRow, screenCall, submitMulti, toggleTick } = await import('../src/terminal/askCard.tsx')
+const { ApiError } = await import('../src/api.ts')
+const { NotAsShown, cursorRow, ownWords, permissionAmend, questionOwn } = await import('../src/terminal/ownWords.ts')
 
 const here = dirname(fileURLToPath(import.meta.url))
 const capDir = resolve(here, '..', '..', 'internal', 'convo', 'testdata', 'ask-draft')
@@ -498,6 +499,529 @@ await run('tabsAndSingle5RenderPrefilledDraftInCard', () => {
       assert.ok(html.includes('convo-ask-tabs'), `${file}: rendered AskPanel must show question tabs`)
     }
   }
+})
+
+// ==================== Round 2 review regression tests ====================
+
+// R2-1: New prompt replacing old prompt (instance_id changes) MUST stop immediately
+// with ZERO subsequent keys/fills, and fill + reply MUST pin now.instance_id.
+await run('r2-1-ownWordsPinsInstanceIdAndStopsOnSwap', async () => {
+  const old3 = cap('old-3.txt')
+  const cleared = cap('old-0.txt').replace('❯ 1. none', '  1. none').replace('  3. Type something.', '❯ 3. Type something.')
+  const filled = old3.replace('allow everyone who can talk to the agent to create tasks', 'new answer')
+
+  // 1a: Instance swapped before ctrl+u -> zero keys, zero fills.
+  {
+    const ops = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: old3, digest: 'd1', instance_id: 'toolu_NEW' }),
+      reply: async (b) => { ops.push({ kind: 'reply', ...b }) },
+      fill: async (b) => { ops.push({ kind: 'fill', ...b }) },
+    }
+    await assert.rejects(
+      () => ownWords(target, { text: old3, digest: 'd0', instance_id: 'toolu_OLD' }, questionOwn(3), 'new answer'),
+      (e) => e instanceof NotAsShown,
+    )
+    assert.deepEqual(ops, [], 'must send zero keys/fills when instance_id changed before ctrl+u')
+  }
+
+  // 1b: Instance swapped AFTER ctrl+u (before fill) -> zero fills, zero enters.
+  {
+    let cur = old3
+    let curInst = 'toolu_OLD'
+    const ops = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: 'd-' + ops.length, instance_id: curInst }),
+      reply: async (b) => {
+        ops.push({ kind: 'reply', keys: b.keys, instance_id: b.instance_id })
+        if (b.keys?.includes('ctrl+u')) {
+          cur = cleared
+          curInst = 'toolu_NEW'
+        }
+      },
+      fill: async (b) => { ops.push({ kind: 'fill', text: b.text, instance_id: b.instance_id }) },
+    }
+    await assert.rejects(() => ownWords(target, { text: old3, digest: 'd0', instance_id: 'toolu_OLD' }, questionOwn(3), 'new answer'))
+    assert.deepEqual(ops, [{ kind: 'reply', keys: ['ctrl+u'], instance_id: 'toolu_OLD' }], 'must not fill or press enter after instance swap')
+  }
+
+  // 1c: Instance swapped AFTER fill (before enter) -> zero enters.
+  {
+    let cur = old3
+    let curInst = 'toolu_OLD'
+    const ops = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: 'd-' + ops.length, instance_id: curInst }),
+      reply: async (b) => {
+        ops.push({ kind: 'reply', keys: b.keys, instance_id: b.instance_id })
+        if (b.keys?.includes('ctrl+u')) cur = cleared
+      },
+      fill: async (b) => {
+        ops.push({ kind: 'fill', text: b.text, instance_id: b.instance_id })
+        cur = filled
+        curInst = 'toolu_NEW'
+      },
+    }
+    await assert.rejects(() => ownWords(target, { text: old3, digest: 'd0', instance_id: 'toolu_OLD' }, questionOwn(3), 'new answer'))
+    assert.deepEqual(
+      ops,
+      [
+        { kind: 'reply', keys: ['ctrl+u'], instance_id: 'toolu_OLD' },
+        { kind: 'fill', text: 'new answer', instance_id: 'toolu_OLD' },
+      ],
+      'must not press enter after instance swap post-fill, and fill must carry pinned instance_id',
+    )
+  }
+
+  // 1d: permissionAmend also pins instance_id and stops with zero keys on swap.
+  {
+    const perm = [
+      'Bash command',
+      '  ls -la',
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+      'Esc to cancel · Tab to amend',
+    ].join('\n')
+    const ops = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: perm, digest: 'd1', instance_id: 'toolu_PERM_NEW' }),
+      reply: async (b) => { ops.push({ kind: 'reply', ...b }) },
+      fill: async (b) => { ops.push({ kind: 'fill', ...b }) },
+    }
+    await assert.rejects(
+      () => ownWords(target, { text: perm, digest: 'd0', instance_id: 'toolu_PERM_OLD' }, permissionAmend(1, true), 'also check hidden files'),
+      (e) => e instanceof NotAsShown,
+    )
+    assert.deepEqual(ops, [], 'permissionAmend must send zero keys when instance_id changed')
+  }
+})
+
+// R2-2: Terminal draft edited (abc -> abc1) after user clicked card -> MUST stop,
+// MUST NOT send ctrl+u to wipe abc1.
+await run('r2-2-terminalDraftDriftRefusesClear', async () => {
+  const clicked = cap('digit-3.txt') // draft: "abc"
+  const drifted = cap('digit-4.txt') // draft: "abc1"
+  const ops = []
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: drifted, digest: 'd1', instance_id: 'tu-1' }),
+    reply: async (b) => { ops.push({ kind: 'reply', keys: b.keys }) },
+    fill: async (b) => { ops.push({ kind: 'fill', text: b.text }) },
+  }
+  await assert.rejects(
+    () => ownWords(target, { text: clicked, digest: 'd0', instance_id: 'tu-1' }, questionOwn(3), 'from card'),
+    (e) => e instanceof NotAsShown,
+  )
+  assert.deepEqual(ops, [], 'must send ZERO keys when terminal draft changed from abc to abc1')
+})
+
+// R2-3: submitMulti MUST verify ticks + draft + instance_id before every step,
+// after navigation onto Submit, and after 409 reflow; on drift, send ZERO enters.
+await run('r2-3-submitMultiRefusesTickOrDraftOrInstanceDrift', async () => {
+  const m4 = cap('multi-4.txt') // cursor on 2, [ ] Search, [ ] Export, [✔] audit log
+  const onSubmitDriftedTick = m4
+    .replace('    1. [ ] Search', '    1. [✔] Search')
+    .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
+    .replace('       Submit', '  ❯    Submit')
+  const onSubmitDriftedDraft = m4
+    .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
+    .replace('    3. [✔] audit log', '    3. [✔] audit log2')
+    .replace('       Submit', '  ❯    Submit')
+
+  for (const [name, afterDown] of [
+    ['tick-drift', onSubmitDriftedTick],
+    ['draft-drift', onSubmitDriftedDraft],
+  ]) {
+    let cur = m4
+    const sent = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: 'd-' + sent.length, instance_id: 'tu-m' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        if (b.keys?.every((k) => k === 'down')) cur = afterDown
+      },
+    }
+    const q0 = readAskScreen(m4)
+    await assert.rejects(() => submitMulti(target, { text: m4, digest: 'd0', instance_id: 'tu-m' }, q0, { call: multiCall, index: 0 }))
+    assert.deepEqual(sent, [['down', 'down']], `${name}: must NOT press Enter after ${name} on Submit`)
+  }
+
+  // Reflow 409 returning a different instance_id on submitMulti -> zero further keys.
+  {
+    const sent = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: m4, digest: 'd2', instance_id: 'tu-m-NEW' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        throw new ApiError(409, 'screen_changed', 'changed')
+      },
+    }
+    const q0 = readAskScreen(m4)
+    await assert.rejects(() => submitMulti(target, { text: m4, digest: 'd0', instance_id: 'tu-m-OLD' }, q0, { call: multiCall, index: 0 }))
+    assert.deepEqual(sent, [['down', 'down']], 'reflow with changed instance_id must stop without retrying')
+  }
+
+  // pickReview reflow with changed instance_id -> zero further keys.
+  {
+    const rev = [
+      '────────────────────────────────────────',
+      '←  ☒ A  ☒ B  ✔ Submit  →',
+      '',
+      'Review your answers',
+      '  ● Q1?',
+      '    → A1',
+      '❯ 1. Submit answers',
+      '  2. Cancel',
+      'Enter to confirm · Esc to cancel',
+    ].join('\n')
+    const sent = []
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: rev, digest: 'd2', instance_id: 'tu-rev-NEW' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        throw new ApiError(409, 'screen_changed', 'changed')
+      },
+    }
+    await assert.rejects(() => pickReview(target, { text: rev, digest: 'd0', instance_id: 'tu-rev-OLD' }, 1))
+    assert.deepEqual(sent, [['enter']], 'pickReview must not retry after instance_id changed on reflow')
+  }
+})
+
+// R2-4: Chat history "❯ 3. ..." above active Ask dialog must NEVER be mistaken for cursor.
+await run('r2-4-cursorScopedToActiveAskRegion', () => {
+  const withHistory = [
+    '❯ 3. echoed user list item in chat history',
+    '● Sure, let me ask.',
+    '',
+    cap('old-0.txt'),
+  ].join('\n')
+  const cur = cursorRow(withHistory)
+  assert.deepEqual(cur && { n: cur.n }, { n: 1 }, `cursorRow must ignore history ❯ 3. and find real cursor 1, got ${JSON.stringify(cur)}`)
+
+  // Multi-select with Submit selected + history "❯ 3." above -> cursorRow must NOT return 3!
+  const multiSubmit = cap('multi-4.txt')
+    .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
+    .replace('       Submit', '  ❯    Submit')
+  const multiSubmitWithHistory = [
+    '❯ 3. echoed user message',
+    multiSubmit,
+  ].join('\n')
+  assert.equal(cursorRow(multiSubmitWithHistory), null, 'when Submit is selected, cursorRow must not pick up history ❯ 3.')
+})
+
+// R2-5: Wrapped long URL/word/emoji joining & seam-tolerant fill verification.
+await run('r2-5-wrappedUrlAndEmojiJoinAndFillVerify', async () => {
+  const url = 'https://example.com/deployments/2026/12/15/very-long-release-artifact-name-without-any-spaces/v2.1.347-alpha'
+  // 80-col screen: indent 5 -> 75 cols available on line 1, remainder on line 2.
+  const line1 = url.slice(0, 75)
+  const line2 = url.slice(75)
+  const urlScreen = [
+    '─'.repeat(80),
+    '  Ask · Endpoint',
+    '',
+    '  Which URL should we use?',
+    '    1. Prod',
+    '       Production cluster',
+    '    2. Staging',
+    '       Staging cluster',
+    '  ❯ 3. ' + line1,
+    '       ' + line2,
+    '',
+    '  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel',
+  ].join('\n')
+  const sUrl = readAskScreen(urlScreen)
+  assert.equal(sUrl.kind, 'question')
+  assert.equal(sUrl.own, 3)
+  assert.equal(sUrl.ownDraft, url, `long URL filling line width must join without space, got ${JSON.stringify(sUrl.ownDraft)}`)
+
+  // CJK + Latin at non-full wrap seam keeps space (ambiguous -> prefer space).
+  const cjkLatinScreen = [
+    '─'.repeat(80),
+    '  Ask · Note',
+    '',
+    '  Add a note?',
+    '    1. Yes',
+    '    2. No',
+    '  ❯ 3. 请确认以下内容',
+    '       hello world',
+    '',
+    '  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel',
+  ].join('\n')
+  const sCjkLatin = readAskScreen(cjkLatinScreen)
+  assert.equal(sCjkLatin.kind, 'question')
+  assert.equal(sCjkLatin.own, 3)
+  assert.equal(sCjkLatin.ownDraft, '请确认以下内容 hello world', `ambiguous CJK-Latin seam must keep space, got ${JSON.stringify(sCjkLatin.ownDraft)}`)
+
+  // ownWords fill verification: long URL wrapped without space must match want verbatim,
+  // while an intra-line mismatch must still fail!
+  const clearedUrl = urlScreen.replace('  ❯ 3. ' + line1 + '\n       ' + line2, '  ❯ 3. Type something.')
+  let cur = clearedUrl
+  const ops = []
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: cur, digest: 'd-' + ops.length, instance_id: 'tu-url' }),
+    reply: async (b) => {
+      ops.push({ kind: 'reply', keys: b.keys })
+      if (b.keys?.includes('enter')) cur = 'done\n'
+    },
+    fill: async (b) => {
+      ops.push({ kind: 'fill', text: b.text })
+      cur = urlScreen
+    },
+  }
+  await ownWords(target, { text: clearedUrl, digest: 'd0', instance_id: 'tu-url' }, questionOwn(3), url)
+  assert.deepEqual(ops, [{ kind: 'fill', text: url }, { kind: 'reply', keys: ['enter'] }], 'long URL wrap without space must pass fill verification')
+
+  // Unmodified prefilled wrapped URL submitted from AskPanel -> NO ctrl+u, NO fill, direct enter!
+  {
+    const urlCall = {
+      id: 'tu-url-card',
+      name: 'AskUserQuestion',
+      done: false,
+      asks: [
+        {
+          header: 'Endpoint',
+          question: 'Which URL should we use?',
+          multi: false,
+          options: [
+            { label: 'Prod', description: 'Production cluster' },
+            { label: 'Staging', description: 'Staging cluster' },
+          ],
+        },
+      ],
+    }
+    let drivenRun = null
+    let curScr = urlScreen
+    const directOps = []
+    const directTarget = {
+      key: 'k-url-direct',
+      agent: 'claude',
+      screen: async () => ({ text: curScr, digest: 'd-' + directOps.length, instance_id: 'tu-url' }),
+      reply: async (b) => {
+        directOps.push({ kind: 'reply', keys: b.keys, instance_id: b.instance_id })
+        if (b.keys?.includes('enter')) curScr = 'done\n'
+      },
+      fill: async (b) => { directOps.push({ kind: 'fill', text: b.text }) },
+    }
+    await pickWithEnter(directTarget, { text: urlScreen, digest: 'd0', instance_id: 'tu-url' }, sUrl, 3, { call: urlCall, index: 0 }, false, [line1, line2].join('\n'))
+    assert.deepEqual(directOps, [{ kind: 'reply', keys: ['enter'], instance_id: 'tu-url' }], 'unmodified draft submits directly with Enter, zero ctrl+u/fill')
+
+    // If terminal draft changed before Enter on reflow -> zero further keys!
+    const driftedOps = []
+    const driftedTarget = {
+      key: 'k-url-drift',
+      agent: 'claude',
+      screen: async () => ({ text: urlScreen.replace(line2, line2 + '-extra'), digest: 'd2', instance_id: 'tu-url' }),
+      reply: async (b) => {
+        driftedOps.push(b.keys)
+        throw new ApiError(409, 'screen_changed', 'changed')
+      },
+    }
+    await assert.rejects(() =>
+      pickWithEnter(driftedTarget, { text: urlScreen, digest: 'd0', instance_id: 'tu-url' }, sUrl, 3, { call: urlCall, index: 0 }, false, [line1, line2].join('\n')),
+    )
+    assert.deepEqual(driftedOps, [['enter']], 'drifted draft on reflow must not retry enter')
+  }
+})
+
+// R2-6: OwnBox with preserveDirtyOnClear keeps user edits when external defaultValue clears,
+// while preset-click callers without preserveDirtyOnClear still clear.
+await run('r2-6-ownBoxPreserveDirtyOnClear', async () => {
+  cardDrafts.clear()
+  const { default: ReactDomServer } = await import('react-dom/server')
+  void ReactDomServer
+  // Direct source/hook check using a tiny stateful React hook runner on OwnBox
+  const makeRunner = () => {
+    const states = []
+    const refs = []
+    const effects = []
+    let sIdx = 0
+    let rIdx = 0
+    let eIdx = 0
+    const src = readFileSync(resolve(here, '..', 'src', 'terminal', 'askCard.tsx'), 'utf8')
+    const sf = ts.createSourceFile('askCard.tsx', src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const node = sf.statements.find((st) => ts.isFunctionDeclaration(st) && st.name?.text === 'OwnBox')
+    const js = ts.transpileModule(node.getText(sf).replace(/^export\s+/, ''), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+    }).outputText
+    const env = {
+      React,
+      t: (k) => k,
+      cardDrafts,
+      keepDraft: (m, k, v) => { if (!k) return; m.delete(k); if (v) m.set(k, v) },
+      normalizeInlineText: (x) => x,
+      ownOK: (x) => !!x.trim() && [...x].length <= 1000,
+      useState(init) {
+        const i = sIdx++
+        if (i >= states.length) states.push(typeof init === 'function' ? init() : init)
+        return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v }]
+      },
+      useRef(init) {
+        const i = rIdx++
+        if (i >= refs.length) refs.push({ current: init })
+        return refs[i]
+      },
+      useEffect(fn, deps) {
+        const i = eIdx++
+        const prev = effects[i]
+        const changed = !prev || !deps || deps.some((d, k) => !Object.is(d, prev[k]))
+        effects[i] = deps
+        if (changed) fn()
+      },
+    }
+    const OwnBoxFn = new Function('env', `with (env) {\n${js}\nreturn OwnBox\n}`)(env)
+    return (props) => {
+      sIdx = 0; rIdx = 0; eIdx = 0
+      return OwnBoxFn(props)
+    }
+  }
+  const findInput = (el) => {
+    if (!el || typeof el !== 'object') return null
+    if (el.type === 'input') return el
+    const ch = el.props?.children
+    for (const c of Array.isArray(ch) ? ch : [ch]) {
+      const hit = findInput(c)
+      if (hit) return hit
+    }
+    return null
+  }
+  // (a) preserveDirtyOnClear=true: user edits -> terminal refresh clears defaultValue -> user edit preserved!
+  {
+    const runBox = makeRunner()
+    let tree = runBox({ label: 'Custom', busy: false, defaultValue: 'abc', preserveDirtyOnClear: true, keep: 'k-dirty', onGo: () => {} })
+    let inp = findInput(tree)
+    assert.equal(inp.props.value, 'abc')
+    inp.props.onChange({ target: { value: 'my edited draft' } })
+    tree = runBox({ label: 'Custom', busy: false, defaultValue: 'abc', preserveDirtyOnClear: true, keep: 'k-dirty', onGo: () => {} })
+    assert.equal(findInput(tree).props.value, 'my edited draft')
+    // External screen refresh clears defaultValue -> must NOT wipe dirty user edit!
+    runBox({ label: 'Custom', busy: false, defaultValue: '', preserveDirtyOnClear: true, keep: 'k-dirty', onGo: () => {} })
+    tree = runBox({ label: 'Custom', busy: false, defaultValue: '', preserveDirtyOnClear: true, keep: 'k-dirty', onGo: () => {} })
+    assert.equal(findInput(tree).props.value, 'my edited draft', 'dirty user edit must survive external defaultValue clear')
+  }
+  // (b) preserveDirtyOnClear omitted (preset-option click): clearing defaultValue still clears!
+  {
+    const runBox = makeRunner()
+    let tree = runBox({ label: 'Custom', busy: false, defaultValue: 'abc', onGo: () => {} })
+    findInput(tree).props.onChange({ target: { value: 'typed' } })
+    runBox({ label: 'Custom', busy: false, defaultValue: '', onGo: () => {} })
+    tree = runBox({ label: 'Custom', busy: false, defaultValue: '', onGo: () => {} })
+    assert.equal(findInput(tree).props.value, '', 'preset-click callers without preserveDirtyOnClear must still clear')
+  }
+})
+
+// R2-7: Multi-select "Continue" button disables and refuses to send keys when draft exceeds 1000 runes.
+await run('r2-7-multiSelectContinueChecksOwnOKLength', () => {
+  cardDrafts.clear()
+  const m3 = cap('multi-3.txt')
+  const s3 = readAskScreen(m3)
+  const overLimit = 'a'.repeat(1001)
+  const keepKey = 'k-long tu-multi 0 own'
+  cardDrafts.set(keepKey, overLimit)
+  const html = renderToStaticMarkup(
+    React.createElement(AskPanel, {
+      call: multiCall,
+      index: 0,
+      shown: s3,
+      target: { key: 'k-long', agent: 'claude', screen: async () => ({ text: m3, digest: 'd0' }), reply: async () => {}, fill: async () => {} },
+      drive: () => {},
+      busy: false,
+      alive: () => true,
+    }),
+  )
+  assert.ok(html.includes('own.tooLong'), 'must display own.tooLong warning')
+  assert.match(html, /<button[^>]*class="btn btn-primary convo-ask-go"[^>]*disabled=""/, 'Continue button must be disabled when custom draft exceeds 1000 runes')
+})
+
+// R2-8: ask-multiselect-space-toggle.txt with option 3 ticked MUST NOT be treated as a draft,
+// and resolveOwnRow with a 3-option log NEVER treats option 3 as own!
+await run('r2-8-spaceToggleTickedLastOptionIsNotDraft', () => {
+  const spaceToggle = readFileSync(resolve(here, '..', '..', 'testdata', 'screens', 'ask-multiselect-space-toggle.txt'), 'utf8')
+  const ticked3 = spaceToggle.replace('  3. [ ] Telemetry', '  3. [✔] Telemetry')
+  const s = readAskScreen(ticked3)
+  assert.equal(s.kind, 'question')
+  assert.equal(s.multi, true)
+  assert.equal(s.own, undefined, `ticked real option 3 in ask-multiselect-space-toggle.txt must NOT be own, got own=${s.own}`)
+  assert.equal(s.ownDraft, undefined)
+
+  // Log-authoritative check: 3-option log + synthetic screen with own=3 -> resolveOwnRow returns {}!
+  const threeOptCall = {
+    id: 'tu-3opt',
+    name: 'AskUserQuestion',
+    done: false,
+    asks: [{ header: 'Features', question: 'Which features?', multi: true, options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] }],
+  }
+  const fakeScreen = { ...s, own: 3, ownDraft: 'Telemetry' }
+  assert.deepEqual(resolveOwnRow(fakeScreen, { call: threeOptCall, index: 0 }), {}, 'with 3-option log, row 3 must NEVER be treated as own')
+})
+
+// R2-9: Old corrald without reply_own_draft renders clear update notice instead of editable OwnBox when draft exists,
+// and keeps normal OwnBox when no draft exists.
+await run('r2-9-oldCorraldDraftShowsUpdateNoticeNotClearBox', () => {
+  cardDrafts.clear()
+  const sDraft = readAskScreen(cap('old-3.txt'))
+  assert.equal(sDraft.kind, 'question')
+  const htmlWithDraft = renderToStaticMarkup(
+    React.createElement(AskPanel, {
+      call: singleCall,
+      index: 0,
+      shown: sDraft,
+      ownDraftCorraldOutdated: true,
+      target: { key: 'k-oldc', agent: 'claude', screen: async () => ({ text: cap('old-3.txt'), digest: 'd0' }), reply: async () => {}, fill: async () => {} },
+      drive: () => {},
+      busy: false,
+      alive: () => true,
+    }),
+  )
+  assert.ok(htmlWithDraft.includes('allow everyone who can talk to the agent to create tasks'), 'draft text must still be shown')
+  assert.ok(htmlWithDraft.includes('own.oldCorraldDraft'), 'must show old corrald update hint when draft exists')
+  assert.ok(!htmlWithDraft.includes('own.useThis'), 'must not render clear/replace submit button when corrald lacks reply_own_draft')
+
+  const sNoDraft = readAskScreen(cap('old-0.txt'))
+  const htmlNoDraft = renderToStaticMarkup(
+    React.createElement(AskPanel, {
+      call: singleCall,
+      index: 0,
+      shown: sNoDraft,
+      ownDraftCorraldOutdated: true,
+      target: { key: 'k-oldc-0', agent: 'claude', screen: async () => ({ text: cap('old-0.txt'), digest: 'd0' }), reply: async () => {}, fill: async () => {} },
+      drive: () => {},
+      busy: false,
+      alive: () => true,
+    }),
+  )
+  assert.ok(htmlNoDraft.includes('own.useThis'), 'without draft, old corrald must keep normal OwnBox unchanged')
+})
+
+// R2-10: Single-select draft starting with "[ ] " must stay multi=false and keep "[ ] " in ownDraft.
+await run('r2-10-singleSelectDraftStartingWithCheckboxNotMulti', () => {
+  const scr = cap('single-3.txt').replace(
+    'allow everyone who can talk to the agent to create tasks',
+    '[ ] checklist item',
+  )
+  const s = readAskScreen(scr)
+  assert.equal(s.kind, 'question')
+  assert.equal(s.multi, false, 'single-select draft starting with "[ ] " must NOT be classified as multi-select')
+  assert.equal(s.own, 3)
+  assert.equal(s.ownDraft, '[ ] checklist item')
+  assert.equal(askOn(singleCall, s), 0, 'singleCall must still match single-select draft starting with "[ ] "')
 })
 
 if (failures.length) {
