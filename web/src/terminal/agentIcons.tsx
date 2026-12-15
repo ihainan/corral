@@ -6,8 +6,27 @@
 // The marks' paths are from Lobe Icons (https://github.com/lobehub/lobe-icons),
 // MIT License, Copyright (c) 2023 LobeHub. The marks themselves are their
 // owners' trademarks, shown here only to say which program runs.
-import { useId } from 'react'
+import { useId, useMemo } from 'react'
 import { Cpu, SquareTerminal } from 'lucide-react'
+import claudeSvg from '../assets/llm-providers/claude-color.svg?raw'
+import cohereSvg from '../assets/llm-providers/cohere-color.svg?raw'
+import deepseekSvg from '../assets/llm-providers/deepseek-color.svg?raw'
+import devinSvg from '../assets/llm-providers/devin-color.svg?raw'
+import doubaoSvg from '../assets/llm-providers/doubao-color.svg?raw'
+import geminiSvg from '../assets/llm-providers/gemini-color.svg?raw'
+import grokSvg from '../assets/llm-providers/grok.svg?raw'
+import hunyuanSvg from '../assets/llm-providers/hunyuan-color.svg?raw'
+import kimiSvg from '../assets/llm-providers/kimi-color.svg?raw'
+import longcatSvg from '../assets/llm-providers/longcat-color.svg?raw'
+import metaSvg from '../assets/llm-providers/meta-color.svg?raw'
+import minimaxSvg from '../assets/llm-providers/minimax-color.svg?raw'
+import mistralSvg from '../assets/llm-providers/mistral-color.svg?raw'
+import nvidiaSvg from '../assets/llm-providers/nvidia-color.svg?raw'
+import openaiSvg from '../assets/llm-providers/openai.svg?raw'
+import qwenSvg from '../assets/llm-providers/qwen-color.svg?raw'
+import stepfunSvg from '../assets/llm-providers/stepfun-color.svg?raw'
+import xiaomimimoSvg from '../assets/llm-providers/xiaomimimo.svg?raw'
+import zhipuSvg from '../assets/llm-providers/zhipu-color.svg?raw'
 
 // grad: the mark is painted in its maker's colours down its height (their
 // colour icon, where the mono one would be a black blob); color is then
@@ -108,19 +127,126 @@ export function AgentGlyph({ program, size = 16 }: { program: string; size?: num
   )
 }
 
-const OPENAI_MARK: Mark = {
-  name: 'OpenAI',
-  d: 'M22.282 9.821a5.985 5.985 0 00-.516-4.911 6.046 6.046 0 00-6.51-2.9A6.065 6.065 0 004.981 4.182a5.985 5.985 0 00-3.998 2.9 6.046 6.046 0 00.743 7.097 5.98 5.98 0 00.511 4.911 6.051 6.051 0 006.515 2.9A5.985 5.985 0 0013.26 24a6.056 6.056 0 005.772-4.206 5.989 5.989 0 003.998-2.9 6.056 6.056 0 00-.748-7.073zm-9.022 12.608a4.476 4.476 0 01-2.876-1.041l.142-.08 4.778-2.758a.795.795 0 00.393-.681v-6.737l2.02 1.169a.071.071 0 01.038.052v5.583a4.504 4.504 0 01-4.495 4.494zm-9.661-4.125a4.471 4.471 0 01-.535-3.014l.142.085 4.783 2.758a.771.771 0 00.781 0l5.843-3.368v2.332a.08.08 0 01-.033.062L9.74 19.95a4.499 4.499 0 01-6.141-1.646zM2.341 7.896a4.485 4.485 0 012.365-1.973V11.6a.766.766 0 00.388.677l5.814 3.354-2.02 1.169a.076.076 0 01-.071 0l-4.83-2.787a4.504 4.504 0 01-1.646-6.141zm16.596 3.856l-5.833-3.388L15.119 7.2a.076.076 0 01.071 0l4.83 2.791a4.494 4.494 0 01-.676 8.104v-5.677a.79.79 0 00-.407-.667zm2.011-3.023l-.142-.085-4.774-2.782a.776.776 0 00-.785 0L9.409 9.23V6.897a.066.066 0 01.028-.061l4.83-2.787a4.499 4.499 0 016.68 4.66zM8.307 12.863l-2.02-1.164a.08.08 0 01-.038-.057V6.074a4.499 4.499 0 017.376-3.454l-.142.081L8.704 5.459a.795.795 0 00-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z',
+export type ModelFamilyId =
+  | 'claude'
+  | 'openai'
+  | 'gemini'
+  | 'deepseek'
+  | 'kimi'
+  | 'zhipu'
+  | 'qwen'
+  | 'grok'
+  | 'hunyuan'
+  | 'longcat'
+  | 'minimax'
+  | 'mimo'
+  | 'step'
+  | 'meta'
+  | 'nvidia'
+  | 'mistral'
+  | 'doubao'
+  | 'devin'
+  | 'cohere'
+
+export type ModelMark = {
+  id: ModelFamilyId
+  name: string
+  rawSvg: string
+}
+
+const MODEL_MARKS: Record<ModelFamilyId, ModelMark> = {
+  claude: { id: 'claude', name: 'Claude', rawSvg: claudeSvg },
+  openai: { id: 'openai', name: 'OpenAI', rawSvg: openaiSvg },
+  gemini: { id: 'gemini', name: 'Gemini', rawSvg: geminiSvg },
+  deepseek: { id: 'deepseek', name: 'DeepSeek', rawSvg: deepseekSvg },
+  kimi: { id: 'kimi', name: 'Kimi', rawSvg: kimiSvg },
+  zhipu: { id: 'zhipu', name: 'Zhipu', rawSvg: zhipuSvg },
+  qwen: { id: 'qwen', name: 'Qwen', rawSvg: qwenSvg },
+  grok: { id: 'grok', name: 'Grok', rawSvg: grokSvg },
+  hunyuan: { id: 'hunyuan', name: 'Hunyuan', rawSvg: hunyuanSvg },
+  longcat: { id: 'longcat', name: 'LongCat', rawSvg: longcatSvg },
+  minimax: { id: 'minimax', name: 'MiniMax', rawSvg: minimaxSvg },
+  mimo: { id: 'mimo', name: 'MiMo', rawSvg: xiaomimimoSvg },
+  step: { id: 'step', name: 'StepFun', rawSvg: stepfunSvg },
+  meta: { id: 'meta', name: 'Meta', rawSvg: metaSvg },
+  nvidia: { id: 'nvidia', name: 'NVIDIA', rawSvg: nvidiaSvg },
+  mistral: { id: 'mistral', name: 'Mistral', rawSvg: mistralSvg },
+  doubao: { id: 'doubao', name: 'Doubao', rawSvg: doubaoSvg },
+  devin: { id: 'devin', name: 'Devin', rawSvg: devinSvg },
+  cohere: { id: 'cohere', name: 'Cohere', rawSvg: cohereSvg },
+}
+
+const MODEL_FAMILY_RULES: readonly [ModelFamilyId, RegExp][] = [
+  ['claude', /\b(?:claude|opus|opusplan|sonnet|haiku|fable)\d*\b/],
+  ['gemini', /\b(?:gemini|gemma|orchestrator)\d*\b/],
+  ['openai', /\b(?:gpt\d*|codex|openai|chatgpt|o[134])\b/],
+  ['deepseek', /\bdeepseek\d*\b/],
+  ['kimi', /\b(?:kimi\d*|moonshot(?:ai)?)\b/],
+  ['zhipu', /\b(?:glm\d*|chatglm\d*|zhipu(?:ai)?)\b/],
+  ['qwen', /\b(?:qwen\d*|qwq|qvq)\b/],
+  ['grok', /\bgrok\d*\b/],
+  ['hunyuan', /\b(?:hy\d*|hunyuan\d*)\b/],
+  ['longcat', /\blongcat\d*\b/],
+  ['minimax', /\bminimax\d*\b/],
+  ['mimo', /\bmimo\d*\b/],
+  ['step', /\b(?:step\d*|stepfun)\b/],
+  ['meta', /\b(?:muse\d*|llama\d*)\b/],
+  ['nvidia', /\bnemotron\d*\b/],
+  ['mistral', /\b(?:mistral|mixtral|codestral|devstral)\d*\b/],
+  ['doubao', /\b(?:doubao\d*|seed\d*)\b/],
+  ['devin', /\b(?:swe\d*|adaptive|fusion\d*)\b/],
+  ['cohere', /\b(?:cohere|command-?[ar])\b/],
+]
+
+// Strip gateway/provider prefixes like "opencode-go/" or "openrouter/anthropic/"
+// so routing prefixes never participate in model-family matching.
+function stripModelPrefix(raw?: string): string {
+  const s = (raw ?? '').trim()
+  if (!s) return ''
+  return s.replace(/^(?:[^\s/]+\/)+/, '')
+}
+
+function matchModelText(raw?: string): ModelMark | undefined {
+  const stripped = stripModelPrefix(raw)
+  if (!stripped) return undefined
+  const norm = stripped.toLowerCase().replace(/_/g, ' ')
+  for (const [family, re] of MODEL_FAMILY_RULES) {
+    if (re.test(norm)) return MODEL_MARKS[family]
+  }
+  return undefined
+}
+
+function scopeModelSvgIds(raw: string, prefix: string): string {
+  const clean = raw.replace(/<title>[\s\S]*?<\/title>/g, '')
+  const ids = new Set<string>()
+  for (const m of clean.matchAll(/\bid="([^"]+)"/g)) {
+    ids.add(m[1])
+  }
+  if (ids.size === 0) return clean
+  let out = clean
+  for (const id of ids) {
+    const scoped = `${prefix}-${id}`
+    out = out.replaceAll(`id="${id}"`, `id="${scoped}"`).replaceAll(`url(#${id})`, `url(#${scoped})`)
+  }
+  return out
 }
 
 // Which maker's mark a model belongs to, by its display label or id (e.g.
-// "Gemini 4 Neon", "Claude Opus 5.5", "GPT-OSS 120B", "gpt-5.4").
-export function modelMark(model?: string, desc?: string): Mark | undefined {
-  const s = `${model ?? ''} ${desc ?? ''}`.toLowerCase()
-  if (/\b(gemini|orchestrator|gemma)\b/.test(s)) return MARKS.gemini
-  if (/\b(claude|opus|sonnet|haiku|fable)\b/.test(s)) return MARKS.claude
-  if (/\b(gpt|openai|o[134](?:-mini|-pro|-preview)?|codex)\b/.test(s)) return OPENAI_MARK
-  if (/\bqwen\b/.test(s)) return MARKS.qwen
+// "Gemini 4 Neon", "Claude Opus 5.5", "opencode-go/kimi-k2.5", "hy4-flash").
+// Leading provider prefixes ("opencode-go/...") do not participate in matching.
+export function modelMark(model?: string, desc?: string): ModelMark | undefined {
+  const fromModel = matchModelText(model)
+  if (fromModel) return fromModel
+  const d = (desc ?? '').trim()
+  if (!d) return undefined
+  const m = (model ?? '').trim()
+  if (!m || /^default\b/i.test(m)) {
+    const head = d.split(/\s+·\s+/)[0]
+    return matchModelText(head) ?? matchModelText(d)
+  }
+  if (!/\s/.test(d)) {
+    return matchModelText(d)
+  }
   return undefined
 }
 
@@ -128,21 +254,17 @@ export function modelMark(model?: string, desc?: string): Mark | undefined {
 // family is not one of the known ones.
 export function ModelGlyph({ model, desc, size = 14, className = 'convo-model-ic' }: { model?: string; desc?: string; size?: number; className?: string }) {
   const m = modelMark(model, desc)
-  const grad = useId()
-  if (!m) return <Cpu size={size} className={className + ' is-fallback'} aria-hidden="true" />
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  const markup = useMemo(() => (m ? scopeModelSvgIds(m.rawSvg, `mg-${uid}`) : ''), [m, uid])
+  if (!m) return <Cpu size={size} className={className + ' is-fallback'} data-model-family="fallback" aria-hidden="true" />
   return (
-    <svg className={className} viewBox={m.vb ?? '0 0 24 24'} width={size} height={size} fill={m.grad ? `url(#${grad})` : m.color ?? 'currentColor'} fillRule={m.even ? 'evenodd' : undefined} clipRule={m.even ? 'evenodd' : undefined} aria-hidden="true">
-      {m.grad && (
-        <defs>
-          <linearGradient id={grad} x1="0" y1="0" x2="0" y2="1">
-            {m.grad.map((c, i) => (
-              <stop key={c + i} offset={m.grad!.length < 2 ? 0 : i / (m.grad!.length - 1)} stopColor={c} />
-            ))}
-          </linearGradient>
-        </defs>
-      )}
-      <path d={m.d} />
-    </svg>
+    <span
+      className={className + ' is-svg'}
+      style={{ width: size, height: size }}
+      data-model-family={m.id}
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: markup }}
+    />
   )
 }
 

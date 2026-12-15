@@ -94,7 +94,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
     'const api = (...a) => globalThis.__r6.api(...a), ApiError = globalThis.__r6ApiError, authGen = () => globalThis.__r6.authGeneration, errorText = (e) => e?.message || String(e);\n',
   )
   .replace(/^import \{[^}]+\} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = (...a) => globalThis.__r6.createMuxSession(...a);\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e, formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", ...p }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => (m) => globalThis.__r6.toasts.push(m);\n',
@@ -104,7 +104,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__r6Local;\n')
-  .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+  .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{[^}]+\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = () => null;\n')
   .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => [s.host_name, s.display_name || s.mux_session, s.persistence].filter(Boolean).join(" · ");\n')
@@ -116,7 +116,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (dir) => [dir];\n')
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__r6NewAgentPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatShortDir, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__r6NewAgentPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__r6AccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')

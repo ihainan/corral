@@ -48,6 +48,12 @@ var (
 		"agy":      "--model",
 		"devin":    "--model",
 	}
+	// effortKinds: agent kinds that accept a standalone startup effort flag
+	// (--effort for claude, -c model_reasoning_effort="<lvl>" for codex).
+	// Devin and Antigravity select effort via variant model slugs passed to --model.
+	effortKinds   = map[string]bool{"claude": true, "codex": true}
+	agentEffortRe = regexp.MustCompile(`^[a-z]{1,32}$`)
+	reClaudeHaiku = regexp.MustCompile(`(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])`)
 	// worktreeFlag: what starts a kind in a git worktree of its own, which it
 	// makes and manages itself (none for OpenCode).
 	worktreeFlag   = map[string]string{"claude": "-w", "codex": "--worktree"}
@@ -67,6 +73,19 @@ func agentModelOK(kind, model string) bool {
 		return false
 	}
 	return sideModel.MatchString(model)
+}
+
+// agentEffortOK reports whether effort is a safe startup reasoning effort for
+// kind (lowercase ASCII letters, <= 32 chars, only for kinds with a standalone
+// effort flag: claude, codex).
+func agentEffortOK(kind, effort string) bool {
+	if effort == "" {
+		return true
+	}
+	if !effortKinds[kind] {
+		return false
+	}
+	return agentEffortRe.MatchString(effort)
 }
 
 func worktreeBranchOK(b string) bool {
@@ -181,6 +200,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
 		Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 		Model            string `json:"model"`           // (optional startup --model value for new sessions)
+		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex)
 		Key              string `json:"key"`
 		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
 		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
@@ -193,6 +213,11 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimSpace(b.Model)
 	if err == nil && model != "" && (!agentModelOK(b.Kind, model) || b.Resume != "") {
 		writeError(w, http.StatusBadRequest, "invalid_model", "model name contains invalid characters or cannot be used here")
+		return
+	}
+	effort := strings.TrimSpace(b.Effort)
+	if err == nil && effort != "" && (!agentEffortOK(b.Kind, effort) || b.Resume != "") {
+		writeError(w, http.StatusBadRequest, "invalid_effort", "effort level is invalid or not supported for this agent")
 		return
 	}
 	prompt := ""
@@ -342,7 +367,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -381,6 +406,7 @@ type agentStart struct {
 	placement            string // ("workspace" or "split")
 	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 	model                string // (optional validated startup model, passed via modelFlag[kind])
+	effort               string // (optional validated startup effort for claude/codex)
 	key                  string // (idempotency key, reused as spawn evidence_key)
 	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
@@ -951,6 +977,14 @@ func agentArgs(kind string, how agentStart) []string {
 	if how.model != "" && how.resume == "" && agentModelOK(kind, how.model) {
 		if flag := modelFlag[kind]; flag != "" {
 			args = append(args, flag, how.model)
+		}
+	}
+	if how.effort != "" && how.resume == "" && agentEffortOK(kind, how.effort) {
+		switch kind {
+		case "claude":
+			args = append(args, "--effort", how.effort)
+		case "codex":
+			args = append(args, "-c", `model_reasoning_effort="`+how.effort+`"`)
 		}
 	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
@@ -2357,11 +2391,33 @@ func codexHostModelStoreKey(hostID int64) string {
 	return "codex-host:" + strconv.FormatInt(hostID, 10)
 }
 
+type agentModelEffort struct {
+	Level string `json:"level"`
+	Value string `json:"value,omitempty"`
+}
+
 type agentModelChoice struct {
-	Value    string `json:"value"`
-	Label    string `json:"label"`
-	Desc     string `json:"desc,omitempty"`
-	Provider string `json:"provider,omitempty"`
+	Value         string             `json:"value"`
+	Label         string             `json:"label"`
+	Desc          string             `json:"desc,omitempty"`
+	Provider      string             `json:"provider,omitempty"`
+	Efforts       []agentModelEffort `json:"efforts,omitempty"`
+	DefaultEffort string             `json:"default_effort,omitempty"`
+	Aliases       []string           `json:"aliases,omitempty"`
+}
+
+const agentModelStaleAfter = 12 * time.Hour
+
+func claudeModelSupportsEffort(val, label string) bool {
+	return !reClaudeHaiku.MatchString(strings.ToLower(val)) && !reClaudeHaiku.MatchString(strings.ToLower(label))
+}
+
+func claudeEffortChoices() []agentModelEffort {
+	out := make([]agentModelEffort, 0, len(effortLevels))
+	for _, lvl := range effortLevels {
+		out = append(out, agentModelEffort{Level: lvl, Value: lvl})
+	}
+	return out
 }
 
 var (
@@ -2492,6 +2548,9 @@ func fallbackAgentModels(kind string) []agentModelChoice {
 			continue
 		}
 		m.Provider = inferModelProvider(m.Value, m.Label)
+		if kind == "claude" && claudeModelSupportsEffort(m.Value, m.Label) {
+			m.Efforts = claudeEffortChoices()
+		}
 		out = append(out, m)
 	}
 	return out
@@ -2521,11 +2580,13 @@ func parseCodexModelsCacheLenient(raw []byte) ([]modelOpt, time.Time, bool) {
 	var doc struct {
 		FetchedAt string `json:"fetched_at"`
 		Models    []struct {
-			Slug        string `json:"slug"`
-			DisplayName string `json:"display_name"`
-			Description string `json:"description"`
-			Visibility  string `json:"visibility"`
-			Priority    int    `json:"priority"`
+			Slug                     string                `json:"slug"`
+			DisplayName              string                `json:"display_name"`
+			Description              string                `json:"description"`
+			Visibility               string                `json:"visibility"`
+			Priority                 int                   `json:"priority"`
+			SupportedReasoningLevels []codexReasoningLevel `json:"supported_reasoning_levels"`
+			DefaultReasoningLevel    string                `json:"default_reasoning_level"`
 		} `json:"models"`
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil || len(doc.Models) == 0 {
@@ -2557,8 +2618,9 @@ func parseCodexModelsCacheLenient(raw []byte) ([]modelOpt, time.Time, bool) {
 		if label == "" {
 			continue
 		}
+		efforts, defEffort := sanitizeCodexEfforts(m.SupportedReasoningLevels, m.DefaultReasoningLevel)
 		items = append(items, item{
-			opt:      modelOpt{Label: label, Slug: slug, Desc: strings.TrimSpace(m.Description)},
+			opt:      modelOpt{Label: label, Slug: slug, Desc: strings.TrimSpace(m.Description), Efforts: efforts, DefaultEffort: defEffort},
 			priority: m.Priority,
 		})
 	}
@@ -2637,32 +2699,127 @@ func buildAgentModelChoices(kind string, emit func(add func(val, label, desc str
 }
 
 func codexChoicesFromOpts(opts []modelOpt) []agentModelChoice {
-	return buildAgentModelChoices("codex", func(add func(val, label, desc string)) {
-		for _, o := range opts {
-			val := strings.TrimSpace(o.Slug)
-			if val == "" {
-				val = strings.TrimSpace(o.Label)
-			}
-			add(val, o.Label, o.Desc)
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	for _, o := range opts {
+		val := strings.TrimSpace(o.Slug)
+		if val == "" {
+			val = strings.TrimSpace(o.Label)
 		}
-	})
+		if val == "" || seen[val] || !agentModelOK("codex", val) {
+			continue
+		}
+		seen[val] = true
+		label := strings.TrimSpace(o.Label)
+		if label == "" {
+			label = val
+		}
+		var efforts []agentModelEffort
+		seenEff := map[string]bool{}
+		for _, e := range o.Efforts {
+			lvl := strings.ToLower(strings.TrimSpace(e))
+			if lvl == "" || seenEff[lvl] || !agentEffortOK("codex", lvl) {
+				continue
+			}
+			seenEff[lvl] = true
+			efforts = append(efforts, agentModelEffort{Level: lvl, Value: lvl})
+		}
+		defEff := strings.ToLower(strings.TrimSpace(o.DefaultEffort))
+		if defEff != "" && !agentEffortOK("codex", defEff) {
+			defEff = ""
+		}
+		out = append(out, agentModelChoice{
+			Value:         val,
+			Label:         label,
+			Desc:          strings.TrimSpace(o.Desc),
+			Provider:      inferModelProvider(val, label),
+			Efforts:       efforts,
+			DefaultEffort: defEff,
+		})
+	}
+	return out
 }
 
 func devinChoicesFromCatalog(cat devinModelCatalog) []agentModelChoice {
-	return buildAgentModelChoices("devin", func(add func(val, label, desc string)) {
-		for _, g := range cat.Groups {
-			if g.DefaultSlug != "" {
-				add(g.DefaultSlug, g.Name, g.DefaultSlug)
-			}
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	for _, g := range cat.Groups {
+		val := strings.TrimSpace(g.DefaultSlug)
+		if val == "" {
+			val = strings.TrimSpace(g.BaseSlug)
+		}
+		if val == "" && len(g.Variants) > 0 {
+			val = strings.TrimSpace(g.Variants[0].Slug)
+		}
+		if val == "" || !agentModelOK("devin", val) {
+			// Fall back to first valid variant slug if DefaultSlug failed validation.
+			val = ""
 			for _, v := range g.Variants {
-				lbl := g.Name
-				if v.Effort != "" {
-					lbl = g.Name + " · " + v.Effort
+				s := strings.TrimSpace(v.Slug)
+				if s != "" && agentModelOK("devin", s) {
+					val = s
+					break
 				}
-				add(v.Slug, lbl, v.Slug)
 			}
 		}
-	})
+		if val == "" || seen[val] {
+			continue
+		}
+		seen[val] = true
+		label := strings.TrimSpace(g.Name)
+		if label == "" {
+			label = val
+		}
+		var efforts []agentModelEffort
+		seenEff := map[string]bool{}
+		defEff := ""
+		var aliases []string
+		seenAlias := map[string]bool{strings.ToLower(val): true}
+		addAlias := func(a string) {
+			a = strings.TrimSpace(a)
+			if a == "" {
+				return
+			}
+			low := strings.ToLower(a)
+			if seenAlias[low] {
+				return
+			}
+			seenAlias[low] = true
+			aliases = append(aliases, a)
+		}
+		addAlias(g.BaseSlug)
+		for _, v := range g.Variants {
+			vSlug := strings.TrimSpace(v.Slug)
+			if vSlug == "" || !agentModelOK("devin", vSlug) {
+				continue
+			}
+			for _, alt := range v.Alts {
+				addAlias(alt)
+			}
+			lvl := strings.ToLower(strings.TrimSpace(v.Effort))
+			if lvl == "" {
+				continue
+			}
+			if vSlug == val && defEff == "" {
+				defEff = lvl
+			}
+			if seenEff[lvl] {
+				continue
+			}
+			seenEff[lvl] = true
+			efforts = append(efforts, agentModelEffort{Level: lvl, Value: vSlug})
+		}
+		out = append(out, agentModelChoice{
+			Value:         val,
+			Label:         label,
+			Desc:          val,
+			Provider:      inferModelProvider(val, label),
+			Efforts:       efforts,
+			DefaultEffort: defEff,
+			Aliases:       aliases,
+		})
+	}
+	return out
 }
 
 func opencodeChoicesFromModels(models []ocModelItem, provs map[string]bool) []agentModelChoice {
@@ -2671,7 +2828,17 @@ func opencodeChoicesFromModels(models []ocModelItem, provs map[string]bool) []ag
 	}
 	choices := buildAgentModelChoices("opencode", func(add func(val, label, desc string)) {
 		for _, o := range ocModelOpts(models, provs, ocSessionRef{}) {
-			add(o.Label, o.Label, o.Desc)
+			label := o.Label
+			if slash := strings.IndexByte(o.Label, '/'); slash >= 0 && slash+1 < len(o.Label) {
+				prov := o.Label[:slash]
+				short := o.Label[slash+1:]
+				if o.Desc != "" && o.Desc != prov {
+					label = o.Desc
+				} else {
+					label = short
+				}
+			}
+			add(o.Label, label, o.Desc)
 		}
 	})
 	for i := range choices {
@@ -2686,59 +2853,139 @@ func agyChoicesFromGroups(groups []agyModelGroup) []agentModelChoice {
 	if len(groups) == 0 {
 		return []agentModelChoice{}
 	}
-	return buildAgentModelChoices("agy", func(add func(val, label, desc string)) {
-		for _, g := range groups {
-			for _, v := range g.variants {
-				add(v.id, v.display, v.id)
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	for _, g := range groups {
+		var valid []agyModelVariant
+		for _, v := range g.variants {
+			id := strings.TrimSpace(v.id)
+			if id == "" || !agentModelOK("agy", id) {
+				continue
+			}
+			valid = append(valid, agyModelVariant{id: id, display: strings.TrimSpace(v.display), effort: strings.ToLower(strings.TrimSpace(v.effort))})
+		}
+		if len(valid) == 0 {
+			continue
+		}
+		var efforts []agentModelEffort
+		seenEff := map[string]bool{}
+		for _, v := range valid {
+			if v.effort == "" || seenEff[v.effort] {
+				continue
+			}
+			seenEff[v.effort] = true
+			efforts = append(efforts, agentModelEffort{Level: v.effort, Value: v.id})
+		}
+		// Pick group default variant matching conversation picker precedence (high -> medium -> first).
+		def := valid[0]
+		if len(efforts) > 0 {
+			found := false
+			for _, want := range []string{"high", "medium"} {
+				for _, v := range valid {
+					if v.effort == want {
+						def = v
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
 			}
 		}
-	})
+		if seen[def.id] {
+			continue
+		}
+		seen[def.id] = true
+		label := strings.TrimSpace(g.display)
+		if label == "" {
+			label = def.display
+		}
+		if label == "" {
+			label = def.id
+		}
+		desc := strings.TrimSpace(g.baseID)
+		if desc == "" {
+			desc = def.id
+		}
+		var aliases []string
+		if b := strings.TrimSpace(g.baseID); b != "" && !strings.EqualFold(b, def.id) {
+			aliases = []string{b}
+		}
+		out = append(out, agentModelChoice{
+			Value:         def.id,
+			Label:         label,
+			Desc:          desc,
+			Provider:      inferModelProvider(def.id, label),
+			Efforts:       efforts,
+			DefaultEffort: def.effort,
+			Aliases:       aliases,
+		})
+	}
+	return out
 }
 
 // cachedAgentModels returns the last cached model options for (hostID, kind)
 // from in-memory / SQLite caches without issuing any SSH command.
 func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind string) []agentModelChoice {
+	choices, _ := s.cachedAgentModelsWithTime(ctx, hostID, kind)
+	return choices
+}
+
+func (s *Server) cachedAgentModelsWithTime(ctx context.Context, hostID int64, kind string) ([]agentModelChoice, time.Time) {
 	if hostID <= 0 || modelFlag[kind] == "" {
-		return []agentModelChoice{}
+		return []agentModelChoice{}, time.Time{}
 	}
 	out := []agentModelChoice{}
 	seen := map[string]bool{}
-	add := func(val, label, desc string) {
-		val = strings.TrimSpace(val)
-		if val == "" || seen[val] || !agentModelOK(kind, val) {
-			return
-		}
-		seen[val] = true
-		label = strings.TrimSpace(label)
-		if label == "" {
-			label = val
-		}
-		out = append(out, agentModelChoice{
-			Value:    val,
-			Label:    label,
-			Desc:     strings.TrimSpace(desc),
-			Provider: inferModelProvider(val, label),
-		})
-	}
 
 	switch kind {
 	case "claude":
 		if s.store == nil {
-			return out
+			return out, time.Time{}
 		}
-		_, raw, found, err := s.store.ModelList(ctx, claudeHostModelStoreKey(hostID))
+		atUnix, raw, found, err := s.store.ModelList(ctx, claudeHostModelStoreKey(hostID))
 		if err != nil || !found {
-			return out
+			return out, time.Time{}
 		}
 		var opts []modelOpt
 		if json.Unmarshal(raw, &opts) != nil {
-			return out
+			return out, time.Time{}
 		}
 		for _, o := range opts {
-			if arg := claudeModelCLIArg(o); arg != "" {
-				add(arg, o.Label, o.Desc)
+			arg := strings.TrimSpace(claudeModelCLIArg(o))
+			if arg == "" || seen[arg] || !agentModelOK("claude", arg) {
+				continue
 			}
+			seen[arg] = true
+			label := strings.TrimSpace(o.Label)
+			if label == "" {
+				label = arg
+			}
+			var efforts []agentModelEffort
+			if len(o.Efforts) > 0 {
+				for _, e := range o.Efforts {
+					lvl := strings.ToLower(strings.TrimSpace(e))
+					if lvl != "" && agentEffortOK("claude", lvl) {
+						efforts = append(efforts, agentModelEffort{Level: lvl, Value: lvl})
+					}
+				}
+			} else if claudeModelSupportsEffort(arg, label) {
+				efforts = claudeEffortChoices()
+			}
+			out = append(out, agentModelChoice{
+				Value:    arg,
+				Label:    label,
+				Desc:     strings.TrimSpace(o.Desc),
+				Provider: inferModelProvider(arg, label),
+				Efforts:  efforts,
+			})
 		}
+		var at time.Time
+		if atUnix > 0 {
+			at = time.Unix(atUnix, 0)
+		}
+		return out, at
 
 	case "codex":
 		prefix := "codex:" + strconv.FormatInt(hostID, 10) + "\x00"
@@ -2781,23 +3028,28 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 			}
 		}
 		if len(bestChoices) > 0 {
-			return bestChoices
+			return bestChoices, bestAt
 		}
 
 	case "opencode":
 		var models []ocModelItem
 		var provs map[string]bool
+		var at time.Time
 		ocModelCache.mu.Lock()
 		if ent, ok := ocModelCache.m[hostID]; ok && len(ent.models) > 0 {
 			models = append([]ocModelItem(nil), ent.models...)
 			provs = ent.providers
+			at = ent.at
 		}
 		ocModelCache.mu.Unlock()
 		if len(models) == 0 && s.store != nil {
-			if _, raw, found, err := s.store.ModelList(ctx, ocModelStoreKey(hostID)); err == nil && found {
+			if atUnix, raw, found, err := s.store.ModelList(ctx, ocModelStoreKey(hostID)); err == nil && found {
 				var stored storedOCModelCache
 				if json.Unmarshal(raw, &stored) == nil && len(stored.Models) > 0 {
 					models = stored.Models
+					if atUnix > 0 {
+						at = time.Unix(atUnix, 0)
+					}
 					if len(stored.Providers) > 0 {
 						provs = make(map[string]bool, len(stored.Providers))
 						for _, p := range stored.Providers {
@@ -2808,53 +3060,53 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 			}
 		}
 		if len(models) > 0 {
-			return opencodeChoicesFromModels(models, provs)
+			return opencodeChoicesFromModels(models, provs), at
 		}
 
 	case "agy":
 		var groups []agyModelGroup
+		var at time.Time
 		agyModelsCacheMu.Lock()
 		if ent, ok := agyModelsCache[hostID]; ok && len(ent.groups) > 0 {
 			groups = ent.groups
+			at = ent.at
 		}
 		agyModelsCacheMu.Unlock()
 		if len(groups) == 0 && s.store != nil {
-			if _, raw, found, err := s.store.ModelList(ctx, agyModelStoreKey(hostID)); err == nil && found {
+			if atUnix, raw, found, err := s.store.ModelList(ctx, agyModelStoreKey(hostID)); err == nil && found {
 				if parsed, ok := unmarshalAgyGroups(raw); ok {
 					groups = parsed
+					if atUnix > 0 {
+						at = time.Unix(atUnix, 0)
+					}
 				}
 			}
 		}
 		if len(groups) > 0 {
-			return agyChoicesFromGroups(groups)
+			return agyChoicesFromGroups(groups), at
 		}
 
 	case "devin":
 		var cat devinModelCatalog
+		var at time.Time
 		devinModelsCacheMu.Lock()
 		if ent, ok := devinModelsCache[hostID]; ok && len(ent.catalog.Groups) > 0 {
 			cat = ent.catalog
+			at = ent.at
 		}
 		devinModelsCacheMu.Unlock()
 		if len(cat.Groups) == 0 && s.store != nil {
-			if _, raw, found, err := s.store.ModelList(ctx, devinModelStoreKey(hostID)); err == nil && found {
-				_ = json.Unmarshal(raw, &cat)
+			if atUnix, raw, found, err := s.store.ModelList(ctx, devinModelStoreKey(hostID)); err == nil && found {
+				if json.Unmarshal(raw, &cat) == nil && len(cat.Groups) > 0 && atUnix > 0 {
+					at = time.Unix(atUnix, 0)
+				}
 			}
 		}
-		for _, g := range cat.Groups {
-			if g.DefaultSlug != "" {
-				add(g.DefaultSlug, g.Name, g.DefaultSlug)
-			}
-			for _, v := range g.Variants {
-				lbl := g.Name
-				if v.Effort != "" {
-					lbl = g.Name + " · " + v.Effort
-				}
-				add(v.Slug, lbl, v.Slug)
-			}
+		if len(cat.Groups) > 0 {
+			return devinChoicesFromCatalog(cat), at
 		}
 	}
-	return out
+	return out, time.Time{}
 }
 
 const (
@@ -3146,15 +3398,19 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 	var refreshed bool
 	var refreshErr string
 	var models []agentModelChoice
+	var cachedAt time.Time
 	if wantRefresh && canRefresh {
 		if agentKindCanSFTPRefresh(kind) {
 			refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
 		} else if agentKindCanExecRefresh(kind) {
 			refreshed, refreshErr, models = s.refreshAgentModelsViaExec(r.Context(), sess, kind)
 		}
+		if refreshed && len(models) > 0 {
+			cachedAt = time.Now()
+		}
 	}
 	if !refreshed || len(models) == 0 {
-		models = s.cachedAgentModels(r.Context(), sess.HostID, kind)
+		models, cachedAt = s.cachedAgentModelsWithTime(r.Context(), sess.HostID, kind)
 	}
 	source := "detected"
 	if len(models) == 0 {
@@ -3169,6 +3425,10 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 		"models":      models,
 		"source":      source,
 		"can_refresh": canRefresh,
+	}
+	if source == "detected" && !cachedAt.IsZero() {
+		res["cached_at"] = cachedAt.Unix()
+		res["stale"] = !refreshed && time.Since(cachedAt) > agentModelStaleAfter
 	}
 	if wantRefresh {
 		res["refreshed"] = refreshed

@@ -2,9 +2,9 @@
 // Combobox on desktop/tablet portaled inside the active modal dialog when
 // opened inside one, and a bottom-sheet Dialog listbox on touch/narrow phones
 // so soft keyboards and viewport edges never cover the list).
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, Search } from 'lucide-react'
 import { t } from '../i18n'
 import { CLOSE_MENUS, Dialog, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
 import { shouldCloseOnScroll } from './popoverScroll'
@@ -33,18 +33,33 @@ export interface ListboxOption<T extends string = string> {
   title?: string
   /** Optional top divider separating this option from the options above it. */
   separator?: boolean
+  /** Optional group heading shown above this option when a new group starts. */
+  group?: string
+  /** Stable unique identifier for the group (defaults to group when omitted). */
+  groupKey?: string
+  /** Additional searchable text (e.g. provider prefix / slug) matched when searchable is true. */
+  searchText?: string
 }
 
 export interface ListboxSelectProps<T extends string = string> {
   id?: string
   label: string
   labelledBy?: string
+  describedBy?: string
+  title?: string
   value: T
   options: readonly ListboxOption<T>[]
   placeholder?: string
+  /** Optional override for the trigger's displayed content. */
+  triggerContent?: ReactNode
   disabled?: boolean
   invalid?: boolean
   className?: string
+  popClassName?: string
+  popMinWidth?: number
+  searchable?: boolean
+  searchPlaceholder?: string
+  emptyText?: string
   /** Fallback focus target if the trigger unmounts immediately after selection. */
   fallbackFocus?: () => HTMLElement | null
   onChange: (value: T) => void
@@ -67,12 +82,20 @@ export function ListboxSelect<T extends string = string>({
   id,
   label,
   labelledBy,
+  describedBy,
+  title,
   value,
   options,
   placeholder,
+  triggerContent,
   disabled,
   invalid,
   className,
+  popClassName,
+  popMinWidth,
+  searchable,
+  searchPlaceholder,
+  emptyText,
   fallbackFocus,
   onChange,
 }: ListboxSelectProps<T>) {
@@ -87,6 +110,7 @@ export function ListboxSelect<T extends string = string>({
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const sheetListRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const fallbackFocusRef = useRef(fallbackFocus)
   fallbackFocusRef.current = fallbackFocus
 
@@ -94,6 +118,7 @@ export function ListboxSelect<T extends string = string>({
   const [sheet, setSheet] = useState(false)
   const [anchor, setAnchor] = useState<DOMRect | null>(null)
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
   // Track highlighted option by its stable value (never its array index) so
   // live list refreshes cannot silently shift Enter onto a different option.
   const [activeValue, setActiveValue] = useState<T | null>(null)
@@ -115,13 +140,23 @@ export function ListboxSelect<T extends string = string>({
 
   useEffect(() => () => clearTypeahead(), [clearTypeahead])
 
+  const visibleOptions = useMemo(() => {
+    if (!searchable) return options
+    const toks = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (toks.length === 0) return options
+    return options.filter((o) => {
+      const hay = `${o.text} ${o.searchText ?? ''} ${o.group ?? ''}`.toLowerCase()
+      return toks.every((tok) => hay.includes(tok))
+    })
+  }, [options, searchable, searchQuery])
+
   const selectedIdx = options.findIndex((o) => o.value === value)
   const selectedOption = selectedIdx >= 0 ? options[selectedIdx] : null
 
-  const resolvedActiveValue = resolveActiveValue(options, activeValue)
+  const resolvedActiveValue = resolveActiveValue(visibleOptions, activeValue)
   const activeIdx =
     resolvedActiveValue !== null
-      ? options.findIndex((o) => o.value === resolvedActiveValue && !o.disabled)
+      ? visibleOptions.findIndex((o) => o.value === resolvedActiveValue && !o.disabled)
       : -1
 
   // Clear activeValue if the previously highlighted option disappeared or became disabled.
@@ -165,6 +200,7 @@ export function ListboxSelect<T extends string = string>({
       setAnchor(null)
       setPortalTarget(null)
       setActiveValue(null)
+      setSearchQuery('')
       clearTypeahead()
       if (refocus) restoreTriggerOrFallback()
     },
@@ -183,6 +219,7 @@ export function ListboxSelect<T extends string = string>({
           ? selectedIdx
           : findFirstEnabledIndex(options)
       const targetIdx = initialIdx !== undefined && initialIdx >= 0 ? initialIdx : fallbackIdx
+      setSearchQuery('')
       setActiveValue(targetIdx >= 0 && options[targetIdx] && !options[targetIdx].disabled ? options[targetIdx].value : null)
       setSheet(useSheetMode)
       setAnchor(rect)
@@ -210,11 +247,15 @@ export function ListboxSelect<T extends string = string>({
     [close, commitValue],
   )
 
-  // Focus sheet listbox on open and scroll active option into view.
+  // Focus sheet listbox (or desktop search box when searchable) on open and scroll active option into view.
   useEffect(() => {
-    if (!open || !sheet) return
-    sheetListRef.current?.focus({ preventScroll: true })
-  }, [open, sheet])
+    if (!open) return
+    if (sheet) {
+      sheetListRef.current?.focus({ preventScroll: true })
+    } else if (searchable) {
+      requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
+    }
+  }, [open, sheet, searchable])
 
   useEffect(() => {
     if (!open || !sheet || activeIdx < 0) return
@@ -227,8 +268,9 @@ export function ListboxSelect<T extends string = string>({
       const curIdx = applyDirectly
         ? options.findIndex((o) => o.value === committedValueRef.current)
         : activeIdx
+      const pool = applyDirectly ? options : visibleOptions
       const { nextIndex, nextState } = stepTypeahead(
-        options,
+        pool,
         curIdx,
         char,
         typeStateRef.current,
@@ -243,7 +285,7 @@ export function ListboxSelect<T extends string = string>({
       }, TYPEAHEAD_WINDOW_MS)
 
       if (nextIndex >= 0) {
-        const opt = options[nextIndex]
+        const opt = pool[nextIndex]
         if (opt && !opt.disabled) {
           if (applyDirectly) {
             commitValue(opt.value)
@@ -253,40 +295,47 @@ export function ListboxSelect<T extends string = string>({
         }
       }
     },
-    [activeIdx, commitValue, options],
+    [activeIdx, commitValue, options, visibleOptions],
   )
 
   const handleOpenKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLElement>) => {
+    (e: ReactKeyboardEvent<HTMLElement>, fromSearch = false) => {
       if (e.nativeEvent.isComposing) return
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        const nextIdx = findNextEnabledIndex(options, activeIdx, 1)
-        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
+        const nextIdx = findNextEnabledIndex(visibleOptions, activeIdx, 1)
+        setActiveValue(nextIdx >= 0 ? visibleOptions[nextIdx].value : null)
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        const nextIdx = findNextEnabledIndex(options, activeIdx, -1)
-        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
+        const nextIdx = findNextEnabledIndex(visibleOptions, activeIdx, -1)
+        setActiveValue(nextIdx >= 0 ? visibleOptions[nextIdx].value : null)
         return
       }
-      if (e.key === 'Home') {
+      if (!fromSearch && e.key === 'Home') {
         e.preventDefault()
-        const nextIdx = findFirstEnabledIndex(options)
-        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
+        const nextIdx = findFirstEnabledIndex(visibleOptions)
+        setActiveValue(nextIdx >= 0 ? visibleOptions[nextIdx].value : null)
         return
       }
-      if (e.key === 'End') {
+      if (!fromSearch && e.key === 'End') {
         e.preventDefault()
-        const nextIdx = findLastEnabledIndex(options)
-        setActiveValue(nextIdx >= 0 ? options[nextIdx].value : null)
+        const nextIdx = findLastEnabledIndex(visibleOptions)
+        setActiveValue(nextIdx >= 0 ? visibleOptions[nextIdx].value : null)
         return
       }
-      if (e.key === 'Enter' || (e.key === ' ' && !typeStateRef.current.buffer)) {
+      if (e.key === 'Enter' || (!fromSearch && e.key === ' ' && !typeStateRef.current.buffer)) {
         e.preventDefault()
-        if (activeIdx >= 0 && options[activeIdx] && !options[activeIdx].disabled) {
-          commit(options[activeIdx].value)
+        e.stopPropagation()
+        const target =
+          activeIdx >= 0 && visibleOptions[activeIdx] && !visibleOptions[activeIdx].disabled
+            ? visibleOptions[activeIdx]
+            : fromSearch
+              ? visibleOptions.find((o) => !o.disabled)
+              : undefined
+        if (target) {
+          commit(target.value)
         }
         return
       }
@@ -302,12 +351,12 @@ export function ListboxSelect<T extends string = string>({
         if (!sheet) close(false)
         return
       }
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!fromSearch && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault()
         runTypeahead(e.key, false)
       }
     },
-    [activeIdx, close, commit, options, runTypeahead, sheet],
+    [activeIdx, close, commit, runTypeahead, sheet, visibleOptions],
   )
 
   const onTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
@@ -352,37 +401,88 @@ export function ListboxSelect<T extends string = string>({
   const triggerOf = useCallback(() => triggerRef.current, [])
   const fallbackOf = useCallback(() => fallbackFocusRef.current?.() ?? null, [])
 
-  const renderOptions = (inSheet: boolean) =>
-    options.map((opt, idx) => {
+  const renderSearchBar = () =>
+    searchable ? (
+      <div className="listbox-select-search">
+        <Search size={13} aria-hidden="true" />
+        <input
+          ref={searchInputRef}
+          type="search"
+          value={searchQuery}
+          placeholder={searchPlaceholder ?? ''}
+          aria-label={searchPlaceholder || label}
+          aria-controls={listId}
+          aria-activedescendant={activeIdx >= 0 ? optId(activeIdx) : undefined}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          onChange={(e) => {
+            const nextQ = e.target.value
+            setSearchQuery(nextQ)
+            const toks = nextQ.trim().toLowerCase().split(/\s+/).filter(Boolean)
+            if (toks.length > 0) {
+              const first = options.find((o) => {
+                if (o.disabled) return false
+                const hay = `${o.text} ${o.searchText ?? ''} ${o.group ?? ''}`.toLowerCase()
+                return toks.every((tok) => hay.includes(tok))
+              })
+              setActiveValue(first ? first.value : null)
+            }
+          }}
+          onKeyDown={(e) => handleOpenKeyDown(e, true)}
+        />
+      </div>
+    ) : null
+
+  const renderOptions = (inSheet: boolean) => {
+    if (visibleOptions.length === 0) {
+      return emptyText ? <div className="listbox-select-empty">{emptyText}</div> : null
+    }
+    let lastGroupKey: string | undefined
+    return visibleOptions.map((opt, idx) => {
       const isSelected = opt.value === value
       const isActive = idx === activeIdx
+      const gKey = opt.group ? (opt.groupKey ?? opt.group) : undefined
+      const showGroup = !!opt.group && gKey !== lastGroupKey
+      if (opt.group) lastGroupKey = gKey
+      else if (opt.separator) lastGroupKey = undefined
       return (
-        <div
-          key={opt.value}
-          id={optId(idx)}
-          role="option"
-          aria-selected={isSelected}
-          aria-disabled={opt.disabled || undefined}
-          title={opt.title ?? opt.text}
-          className={
-            'listbox-select-opt' +
-            (inSheet ? ' is-sheet' : '') +
-            (isActive ? ' is-active' : '') +
-            (isSelected ? ' is-selected' : '') +
-            (opt.disabled ? ' is-disabled' : '') +
-            (opt.separator && idx > 0 ? ' has-sep' : '')
-          }
-          onMouseDown={(e) => e.preventDefault()}
-          onMouseEnter={() => !opt.disabled && setActiveValue(opt.value)}
-          onClick={() => !opt.disabled && commit(opt.value)}
-        >
-          <span className="listbox-select-opt-body">{opt.render ?? opt.text}</span>
-          <span className="listbox-select-opt-check" aria-hidden="true">
-            {isSelected && <Check size={15} />}
-          </span>
-        </div>
+        <Fragment key={opt.value}>
+          {showGroup && (
+            <div
+              className={'listbox-select-group' + (opt.separator && idx > 0 ? ' has-sep' : '')}
+              role="presentation"
+            >
+              {opt.group}
+            </div>
+          )}
+          <div
+            id={optId(idx)}
+            role="option"
+            aria-selected={isSelected}
+            aria-disabled={opt.disabled || undefined}
+            title={opt.title ?? opt.text}
+            className={
+              'listbox-select-opt' +
+              (inSheet ? ' is-sheet' : '') +
+              (isActive ? ' is-active' : '') +
+              (isSelected ? ' is-selected' : '') +
+              (opt.disabled ? ' is-disabled' : '') +
+              (!showGroup && opt.separator && idx > 0 ? ' has-sep' : '')
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onMouseEnter={() => !opt.disabled && setActiveValue(opt.value)}
+            onClick={() => !opt.disabled && commit(opt.value)}
+          >
+            <span className="listbox-select-opt-body">{opt.render ?? opt.text}</span>
+            <span className="listbox-select-opt-check" aria-hidden="true">
+              {isSelected && <Check size={15} />}
+            </span>
+          </div>
+        </Fragment>
       )
     })
+  }
 
   const effectiveSheet = open ? sheet : useSheetMode
 
@@ -397,16 +497,20 @@ export function ListboxSelect<T extends string = string>({
         aria-haspopup={effectiveSheet ? 'dialog' : 'listbox'}
         aria-expanded={open}
         aria-controls={open ? (sheet ? sheetDialogId : listId) : undefined}
-        aria-activedescendant={open && !sheet && activeIdx >= 0 ? optId(activeIdx) : undefined}
+        aria-activedescendant={open && !sheet && !searchable && activeIdx >= 0 ? optId(activeIdx) : undefined}
         aria-labelledby={labelledBy}
         aria-label={labelledBy ? undefined : label}
+        aria-describedby={describedBy}
         aria-invalid={invalid || undefined}
+        title={title}
         disabled={disabled}
         onClick={() => (open ? close(false) : openMenu())}
         onKeyDown={onTriggerKeyDown}
       >
         <span className="listbox-select-val">
-          {selectedOption ? (
+          {triggerContent !== undefined ? (
+            triggerContent
+          ) : selectedOption ? (
             selectedOption.renderTrigger ?? selectedOption.render ?? selectedOption.text
           ) : (
             <span className="listbox-select-placeholder">{placeholder ?? ''}</span>
@@ -423,11 +527,12 @@ export function ListboxSelect<T extends string = string>({
           onClose={() => close(false)}
           returnFocus={triggerOf}
           fallbackFocus={fallbackOf}
-          className="listbox-select-sheet"
+          className={'listbox-select-sheet' + (popClassName ? ' ' + popClassName : '')}
           dialogProps={{ id: sheetDialogId }}
         >
           <div className="handle" aria-hidden="true" />
           <div className="sheet-heading">{label}</div>
+          {renderSearchBar()}
           <div
             ref={sheetListRef}
             id={listId}
@@ -436,7 +541,7 @@ export function ListboxSelect<T extends string = string>({
             aria-label={label}
             aria-activedescendant={activeIdx >= 0 ? optId(activeIdx) : undefined}
             className="listbox-select-list is-sheet"
-            onKeyDown={handleOpenKeyDown}
+            onKeyDown={(e) => handleOpenKeyDown(e, false)}
           >
             {renderOptions(true)}
           </div>
@@ -453,6 +558,9 @@ export function ListboxSelect<T extends string = string>({
           anchor={anchor}
           portalTarget={portalTarget}
           activeId={activeIdx >= 0 ? optId(activeIdx) : undefined}
+          popMinWidth={popMinWidth}
+          popClassName={popClassName}
+          searchBar={renderSearchBar()}
           trigger={triggerOf}
           onClose={(refocus) => close(refocus)}
         >
@@ -469,6 +577,9 @@ function ListboxPopover({
   anchor,
   portalTarget,
   activeId,
+  popMinWidth,
+  popClassName,
+  searchBar,
   trigger,
   onClose,
   children,
@@ -478,6 +589,9 @@ function ListboxPopover({
   anchor: DOMRect
   portalTarget: HTMLElement | null
   activeId?: string
+  popMinWidth?: number
+  popClassName?: string
+  searchBar?: ReactNode
   trigger: () => HTMLElement | null
   onClose: (refocus: boolean) => void
   children: ReactNode
@@ -519,7 +633,9 @@ function ListboxPopover({
     if (!el || !mountNode) return
     const place = () => {
       const curAnchor = triggerRef.current()?.getBoundingClientRect() ?? anchor
-      const next = computePopoverPosition(curAnchor, el.scrollHeight, readViewport())
+      const next = computePopoverPosition(curAnchor, el.scrollHeight, readViewport(), {
+        minWidth: popMinWidth,
+      })
       setPos((p) =>
         p &&
         p.top === next.top &&
@@ -543,7 +659,7 @@ function ListboxPopover({
       vv?.removeEventListener('resize', place)
       vv?.removeEventListener('scroll', place)
     }
-  }, [anchor, mountNode])
+  }, [anchor, mountNode, popMinWidth])
 
   useEffect(() => {
     if (!activeId) return
@@ -585,18 +701,38 @@ function ListboxPopover({
   }, [])
 
   if (!mountNode) return null
+  if (searchBar) {
+    return createPortal(
+      <div
+        ref={ref}
+        className={'listbox-select-pop is-searchable' + (popClassName ? ' ' + popClassName : '')}
+        data-placement={pos?.placement}
+        style={
+          pos
+            ? { top: pos.top, left: pos.left, width: pos.width, maxHeight: pos.maxHeight }
+            : { top: -9999, left: -9999, width: Math.max(anchor.width, popMinWidth ?? 180) }
+        }
+      >
+        {searchBar}
+        <div id={listId} role="listbox" aria-label={label} className="listbox-select-scroll">
+          {children}
+        </div>
+      </div>,
+      mountNode,
+    )
+  }
   return createPortal(
     <div
       ref={ref}
       id={listId}
       role="listbox"
       aria-label={label}
-      className="listbox-select-pop"
+      className={'listbox-select-pop' + (popClassName ? ' ' + popClassName : '')}
       data-placement={pos?.placement}
       style={
         pos
           ? { top: pos.top, left: pos.left, width: pos.width, maxHeight: pos.maxHeight }
-          : { top: -9999, left: -9999, width: Math.max(anchor.width, 180) }
+          : { top: -9999, left: -9999, width: Math.max(anchor.width, popMinWidth ?? 180) }
       }
     >
       {children}

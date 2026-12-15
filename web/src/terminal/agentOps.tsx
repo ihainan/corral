@@ -103,7 +103,9 @@ export function ForkDialog({
   ) => {
     setUncertainRec(null)
     setDupConfirmRec(null)
-    const leftInTerm = !!rw && r.rewound_cleared === false
+    // The message still waits in the copy's own input: not put in the page's a
+    // second time. Words changed in this dialog are the user's and are kept.
+    const leftInTerm = !!rw && r.rewound_cleared === false && first.trim() === (rewind?.text ?? '').trim()
     const said = opts?.fromDupCheck || leftInTerm ? '' : first.trim()
     if (r.tmux) {
       // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)

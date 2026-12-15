@@ -142,14 +142,15 @@ export function computePopoverPosition(
   anchor: PopoverAnchor,
   contentHeight: number,
   viewport: ViewportRect,
-  opts?: { gap?: number; margin?: number; capHeight?: number },
+  opts?: { gap?: number; margin?: number; capHeight?: number; minWidth?: number },
 ): PopoverPlacement {
   const gap = opts?.gap ?? 6
   const margin = opts?.margin ?? 8
   const capHeight = opts?.capHeight ?? 320
+  const minWidth = opts?.minWidth ?? 180
 
   const maxW = Math.max(120, viewport.width - margin * 2)
-  const width = Math.min(Math.max(anchor.width, 180), maxW)
+  const width = Math.min(Math.max(anchor.width, minWidth), maxW)
   const left = Math.min(
     Math.max(viewport.left + margin, anchor.left),
     viewport.left + viewport.width - width - margin,
