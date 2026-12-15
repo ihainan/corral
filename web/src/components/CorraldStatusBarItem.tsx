@@ -122,20 +122,15 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
   const model = corraldStatusBarModel(status)
   if (!model) return null
 
-  const { labelKey, titleKey, version, firstCap, degradedCaps: caps, degradedCount } = corraldStatusBarTextKeys(model)
-  const label =
-    labelKey === 'corrald.statusBarDegradedCap'
-      ? t(labelKey, { cap: formatCapName(firstCap) })
-      : labelKey === 'corrald.statusBarDegradedCaps'
-        ? t(labelKey, { cap: formatCapName(firstCap), n: degradedCount, more: degradedCount - 1 })
-        : t(labelKey)
+  const { labelKey, titleKey, version, degradedCaps: caps } = corraldStatusBarTextKeys(model)
+  const label = t(labelKey)
   const capsText = caps.length > 0 ? formatList(caps.map(formatCapName)) : ''
   const title =
-    titleKey === 'corrald.statusBarTitleDegradedCaps'
-      ? t(titleKey, { version, caps: capsText })
-      : titleKey === 'corrald.statusBarTitleDegradedCapsNoVer'
+    titleKey === 'corrald.statusBarTitleSlower'
+      ? t(titleKey, { caps: capsText, version })
+      : titleKey === 'corrald.statusBarTitleSlowerNoVer'
         ? t(titleKey, { caps: capsText })
-        : version
+        : titleKey === 'corrald.statusBarTitleUpdating'
           ? t(titleKey, { version })
           : t(titleKey)
 
@@ -145,7 +140,6 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
       onClick={() => navigate(`/hosts/${hostId}/edit?tab=tools#corrald`)}
       title={title}
       ariaLabel={title}
-      tone={model.degraded ? 'warn' : undefined}
     >
       <span className="wb-status-label">{label}</span>
     </StatusItem>

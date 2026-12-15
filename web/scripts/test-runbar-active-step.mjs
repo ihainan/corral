@@ -21,12 +21,16 @@ async function main() {
   })
   const rewindUrl = loadTs('../src/terminal/rewindFiles.ts')
   const shellCardUrl = loadTs('../src/terminal/shellCard.ts')
+  const activeStepUrl = loadTs('../src/terminal/activeStep.ts')
   const convoItemsUrl = loadTs('../src/terminal/convoItems.ts', {
     '../i18n': i18nUrl,
     './rewindFiles': rewindUrl,
     './shellCard': shellCardUrl,
+    './activeStep': activeStepUrl,
   })
-  const runningBarUrl = loadTs('../src/terminal/runningStatusBar.ts')
+  const runningBarUrl = loadTs('../src/terminal/runningStatusBar.ts', {
+    './activeStep': activeStepUrl,
+  })
 
   const { items, underWay, partTime, toolName } = await import(convoItemsUrl)
   const {
@@ -68,6 +72,7 @@ async function main() {
     assert.ok(work, 'expected live work item')
     assert.equal(work.busy?.tool?.id, 'c1', 'convoItems.underWay must pick earliest unfinished tool (Bash)')
     const info = resolveBar(list, Date.parse('2026-12-15T10:00:00Z'))
+    assert.equal(info.activePart, underWay(work.steps), 'underWay and running status bar must select the exact same step')
     assert.equal(info.toolLabel, 'Bash')
     assert.equal(info.desc, 'sleep 120 && echo ok')
     assert.equal(info.queuedCount, 1)
@@ -172,6 +177,7 @@ async function main() {
     assert.ok(work)
     assert.equal(work.busy?.tool?.id, 'sub2', 'parallel subagents keep existing latest-step rule')
     const info = resolveBar(list)
+    assert.equal(info.activePart, underWay(work.steps), 'parallel subagents: underWay and running bar must pick same step')
     assert.equal(info.toolLabel, 'Agent')
     assert.equal(info.desc, 'Audit frontend')
     assert.equal(info.queuedCount, 0, 'parallel subagents are not counted as queued')
@@ -196,6 +202,7 @@ async function main() {
     assert.ok(work)
     assert.equal(work.busy?.kind, 'thinking')
     const info = resolveBar(list)
+    assert.equal(info.activePart, underWay(work.steps), 'thinking only: underWay and running bar must pick same step')
     assert.equal(info.isThinking, true)
     assert.equal(info.toolLabel, 'Thinking')
     assert.equal(info.desc, 'Comparing strategies')
@@ -377,9 +384,71 @@ async function main() {
     const work = list.find((it) => it.kind === 'work')
     assert.equal(work?.busy?.tool?.id, 'oc_run_earlier', 'OpenCode fixture: among running tools, earliest started_at wins')
     const info = resolveBar(list)
+    assert.equal(info.activePart, underWay(work.steps), 'OpenCode fixture: underWay and running bar must pick same step')
     assert.equal(info.toolLabel, 'Edit')
     assert.equal(info.desc, '/repo/calc.py')
     assert.equal(info.queuedCount, 2)
+  }
+
+  // 7. Single-source-of-truth parity: underWay(work.steps) and resolveRunningBarInfo
+  //    select the exact same step even when task-list maintenance calls are interleaved
+  //    with unfinished tools or thinking blocks.
+  {
+    const mixedTaskEntries = [
+      { seq: 1, rev: 1, id: 'p-u1', role: 'user', ts: '2026-12-15T11:00:00Z', parts: [{ kind: 'text', text: 'do work' }] },
+      {
+        seq: 2,
+        rev: 2,
+        id: 'p-a1',
+        role: 'assistant',
+        ts: '2026-12-15T11:00:01Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'todo-1', name: 'TodoWrite', detail: 'update plan', done: false } },
+          { kind: 'tool', tool: { id: 'bash-1', name: 'Bash', detail: 'make test', done: false } },
+          { kind: 'tool', tool: { id: 'task-upd', name: 'TaskUpdate', detail: 'mark step 1', done: false } },
+          { kind: 'tool', tool: { id: 'read-1', name: 'Read', detail: '/repo/out.log', done: false } },
+        ],
+      },
+    ]
+    const list = items(mixedTaskEntries, true, true)
+    const work = list.find((it) => it.kind === 'work')
+    assert.ok(work)
+    const pickedByUnderWay = underWay(work.steps)
+    const info = resolveBar(list)
+    assert.equal(pickedByUnderWay?.tool?.id, 'bash-1', 'task-list calls must be ignored by underWay')
+    assert.equal(info.activePart, pickedByUnderWay, 'underWay and running bar must pick the exact same step')
+    assert.equal(info.queuedCount, 1, 'task-list calls must not inflate queuedCount')
+
+    // Also verify parity when resolveRunningBarInfo falls back to selecting from work.steps
+    // without pre-populated work.busy (simulating fallback path).
+    const listWithoutBusy = list.map((it) => (it.kind === 'work' ? { ...it, busy: undefined } : it))
+    const infoFallback = resolveBar(listWithoutBusy)
+    assert.equal(infoFallback.activePart, pickedByUnderWay, 'running bar fallback must select the exact same step as underWay')
+    assert.equal(infoFallback.queuedCount, 1)
+
+    // Thinking followed by a task-list call: both must still resolve to thinking.
+    const thinkAndTodo = [
+      { seq: 1, rev: 1, id: 't-u1', role: 'user', ts: '2026-12-15T11:05:00Z', parts: [{ kind: 'text', text: 'plan' }] },
+      {
+        seq: 2,
+        rev: 2,
+        id: 't-a1',
+        role: 'assistant',
+        ts: '2026-12-15T11:05:01Z',
+        parts: [
+          { kind: 'thinking', text: 'Evaluating plan\nStep 1' },
+          { kind: 'tool', tool: { id: 'tc-1', name: 'TaskCreate', detail: 'Add task', done: false } },
+        ],
+      },
+    ]
+    const thinkList = items(thinkAndTodo, true, true)
+    const thinkWork = thinkList.find((it) => it.kind === 'work')
+    assert.ok(thinkWork)
+    const thinkBusy = underWay(thinkWork.steps)
+    const thinkInfo = resolveBar(thinkList)
+    assert.equal(thinkBusy?.kind, 'thinking')
+    assert.equal(thinkInfo.activePart, thinkBusy, 'thinking + task call: underWay and running bar must agree')
+    assert.equal(thinkInfo.queuedCount, 0)
   }
 
   console.log('test-runbar-active-step: PASS (all scenarios + 5 agent fixtures)')

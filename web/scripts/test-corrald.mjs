@@ -419,7 +419,6 @@ function baseStatus(overrides = {}) {
   assert.deepEqual(corraldStatusBarModel(baseStatus({ state: 'updating', version: '0.3.1' })), {
     kind: 'updating',
     version: '0.3.1',
-    degraded: false,
     degradedCaps: [],
   })
   assert.deepEqual(
@@ -427,7 +426,6 @@ function baseStatus(overrides = {}) {
     {
       kind: 'degraded',
       version: '0.3.1',
-      degraded: true,
       degradedCaps: ['watch'],
     },
   )
@@ -436,7 +434,6 @@ function baseStatus(overrides = {}) {
     {
       kind: 'degraded',
       version: '0.3.1',
-      degraded: true,
       degradedCaps: ['convo', 'watch'],
     },
   )
@@ -444,71 +441,79 @@ function baseStatus(overrides = {}) {
     assert.equal(corraldStatusBarModel(baseStatus({ state: hidden, version: '0.3.1' })), null, `status bar should hide ${hidden}`)
   }
 
-  // Issue 19: status bar label never includes version; full version and affected caps go into tooltip title.
+  // Issue 19 + Round 2: status bar label never embeds version or misleading "error" wording;
+  // degraded state uses calm "Updates slightly slower" / "状态更新稍慢" and puts SSH fallback
+  // explanation + affected caps + version into tooltip / aria-label.
   const longVer = 'v0.2.0-workbench-20261128-2335-41d32f4'
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: longVer, degraded: false, degradedCaps: [] }), {
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: longVer, degradedCaps: [] }), {
     labelKey: 'corrald.statusBarUpdating',
     titleKey: 'corrald.statusBarTitleUpdating',
     version: longVer,
-    firstCap: '',
     degradedCaps: [],
-    degradedCount: 0,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: '', degraded: false, degradedCaps: [] }), {
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: '', degradedCaps: [] }), {
     labelKey: 'corrald.statusBarUpdating',
     titleKey: 'corrald.statusBarHint',
     version: '',
-    firstCap: '',
     degradedCaps: [],
-    degradedCount: 0,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: ['watch'] }), {
-    labelKey: 'corrald.statusBarDegradedCap',
-    titleKey: 'corrald.statusBarTitleDegradedCaps',
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degradedCaps: ['watch'] }), {
+    labelKey: 'corrald.statusBarSlower',
+    titleKey: 'corrald.statusBarTitleSlower',
     version: longVer,
-    firstCap: 'watch',
     degradedCaps: ['watch'],
-    degradedCount: 1,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: ['convo', 'watch'] }), {
-    labelKey: 'corrald.statusBarDegradedCaps',
-    titleKey: 'corrald.statusBarTitleDegradedCaps',
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degradedCaps: ['convo', 'watch'] }), {
+    labelKey: 'corrald.statusBarSlower',
+    titleKey: 'corrald.statusBarTitleSlower',
     version: longVer,
-    firstCap: 'convo',
     degradedCaps: ['convo', 'watch'],
-    degradedCount: 2,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: '', degraded: true, degradedCaps: ['watch'] }), {
-    labelKey: 'corrald.statusBarDegradedCap',
-    titleKey: 'corrald.statusBarTitleDegradedCapsNoVer',
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: '', degradedCaps: ['watch'] }), {
+    labelKey: 'corrald.statusBarSlower',
+    titleKey: 'corrald.statusBarTitleSlowerNoVer',
     version: '',
-    firstCap: 'watch',
     degradedCaps: ['watch'],
-    degradedCount: 1,
   })
-  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degraded: true, degradedCaps: [] }), {
-    labelKey: 'corrald.statusBarDegraded',
-    titleKey: 'corrald.statusBarTitleDegraded',
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'degraded', version: longVer, degradedCaps: [] }), {
+    labelKey: 'corrald.statusBarSlower',
+    titleKey: 'corrald.statusBarHint',
     version: longVer,
-    firstCap: '',
     degradedCaps: [],
-    degradedCount: 0,
   })
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-  for (const key of ['corrald.statusBar', 'corrald.statusBarUpdating', 'corrald.statusBarDegraded', 'corrald.statusBarDegradedCap', 'corrald.statusBarDegradedCaps']) {
+  for (const key of ['corrald.statusBarUpdating', 'corrald.statusBarSlower']) {
     const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
     assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
     for (const m of matches) {
       assert.equal(m[1].includes('{version}'), false, `${key} label must not embed {version}: ${m[1]}`)
-      assert.doesNotMatch(m[1], /^Helper(?:\b|$)(?!\s+daemon)/i, `${key} English label must use unified 'Helper daemon' terminology, not bare 'Helper': ${m[1]}`)
+      assert.doesNotMatch(m[1], /^Helper(?:\b|$)(?!\s+daemon)/i, `${key} English label must not use bare 'Helper': ${m[1]}`)
     }
   }
-  for (const key of ['corrald.statusBarTitle', 'corrald.statusBarTitleUpdating', 'corrald.statusBarTitleDegraded', 'corrald.statusBarTitleDegradedCaps']) {
+  for (const key of ['corrald.statusBarTitleUpdating', 'corrald.statusBarTitleSlower']) {
     const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
     assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
     for (const m of matches) {
       assert.equal(m[1].includes('{version}'), true, `${key} tooltip must include {version}: ${m[1]}`)
     }
+  }
+  for (const removedKey of [
+    'corrald.statusBar',
+    'corrald.statusBarNoVer',
+    'corrald.statusBarUpdatingNoVer',
+    'corrald.statusBarDegraded',
+    'corrald.statusBarDegradedCap',
+    'corrald.statusBarDegradedCaps',
+    'corrald.statusBarTitle',
+    'corrald.statusBarTitleDegraded',
+    'corrald.statusBarTitleDegradedCaps',
+    'corrald.statusBarTitleDegradedCapsNoVer',
+  ]) {
+    assert.equal(
+      i18nSrc.includes(`'${removedKey}'`),
+      false,
+      `unused i18n key ${removedKey} must be removed`,
+    )
   }
 }
 

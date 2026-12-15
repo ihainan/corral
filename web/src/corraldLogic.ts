@@ -311,26 +311,18 @@ export interface CorraldSectionModel {
 export interface CorraldStatusBarModel {
   kind: 'updating' | 'degraded'
   version: string
-  degraded: boolean
   degradedCaps: string[]
 }
 
 export interface CorraldStatusBarTextKeys {
-  labelKey:
-    | 'corrald.statusBarUpdating'
-    | 'corrald.statusBarDegraded'
-    | 'corrald.statusBarDegradedCap'
-    | 'corrald.statusBarDegradedCaps'
+  labelKey: 'corrald.statusBarUpdating' | 'corrald.statusBarSlower'
   titleKey:
     | 'corrald.statusBarTitleUpdating'
-    | 'corrald.statusBarTitleDegraded'
-    | 'corrald.statusBarTitleDegradedCaps'
-    | 'corrald.statusBarTitleDegradedCapsNoVer'
+    | 'corrald.statusBarTitleSlower'
+    | 'corrald.statusBarTitleSlowerNoVer'
     | 'corrald.statusBarHint'
   version: string
-  firstCap: string
   degradedCaps: string[]
-  degradedCount: number
 }
 
 export type CorraldTransition =
@@ -764,7 +756,7 @@ export function corraldSectionModel(
 export function corraldStatusBarModel(status: CorraldStatus | null | undefined): CorraldStatusBarModel | null {
   if (!status || status.admin_disabled) return null
   if (status.state === 'updating' || (status.op?.kind === 'update' && isOpActive(status.op))) {
-    return { kind: 'updating', version: status.version ?? '', degraded: false, degradedCaps: [] }
+    return { kind: 'updating', version: status.version ?? '', degradedCaps: [] }
   }
   if (status.state === 'running') {
     const caps = degradedCaps(status.caps)
@@ -772,7 +764,6 @@ export function corraldStatusBarModel(status: CorraldStatus | null | undefined):
     return {
       kind: 'degraded',
       version: status.version ?? '',
-      degraded: true,
       degradedCaps: caps,
     }
   }
@@ -780,7 +771,7 @@ export function corraldStatusBarModel(status: CorraldStatus | null | undefined):
 }
 
 // Resolve the compact status-bar label (never embedding the version string)
-// and the hover tooltip (which carries the full version and affected caps when available).
+// and the hover tooltip (which carries affected caps and version when available).
 export function corraldStatusBarTextKeys(model: CorraldStatusBarModel): CorraldStatusBarTextKeys {
   const version = model.version.trim()
   if (model.kind === 'updating') {
@@ -788,35 +779,21 @@ export function corraldStatusBarTextKeys(model: CorraldStatusBarModel): CorraldS
       labelKey: 'corrald.statusBarUpdating',
       titleKey: version ? 'corrald.statusBarTitleUpdating' : 'corrald.statusBarHint',
       version,
-      firstCap: '',
       degradedCaps: [],
-      degradedCount: 0,
     }
   }
   const caps = Array.isArray(model.degradedCaps) ? model.degradedCaps : []
-  const firstCap = caps[0] ?? ''
-  const degradedCount = caps.length
-  const labelKey =
-    degradedCount > 1
-      ? 'corrald.statusBarDegradedCaps'
-      : degradedCount === 1
-        ? 'corrald.statusBarDegradedCap'
-        : 'corrald.statusBarDegraded'
   const titleKey =
-    degradedCount > 0
+    caps.length > 0
       ? version
-        ? 'corrald.statusBarTitleDegradedCaps'
-        : 'corrald.statusBarTitleDegradedCapsNoVer'
-      : version
-        ? 'corrald.statusBarTitleDegraded'
-        : 'corrald.statusBarHint'
+        ? 'corrald.statusBarTitleSlower'
+        : 'corrald.statusBarTitleSlowerNoVer'
+      : 'corrald.statusBarHint'
   return {
-    labelKey,
+    labelKey: 'corrald.statusBarSlower',
     titleKey,
     version,
-    firstCap,
     degradedCaps: caps,
-    degradedCount,
   }
 }
 

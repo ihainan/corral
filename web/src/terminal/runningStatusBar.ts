@@ -1,5 +1,6 @@
 import type { ConvoEntry, ConvoPart, ConvoTool } from './conversation'
 import type { Item } from './convoItems'
+import { isParallelSubagentTool, parseIsoMs, selectActiveStep } from './activeStep'
 
 export interface RunningBarInfo {
   toolLabel: string
@@ -9,6 +10,7 @@ export interface RunningBarInfo {
   isTool: boolean
   isThinking: boolean
   queuedCount: number
+  activePart?: ConvoPart
 }
 
 export function computeElapsedMs(startedAt: number, now: number): number {
@@ -124,43 +126,6 @@ export function findCurrentTurnStartTs(entries: readonly ConvoEntry[]): number {
   return 0
 }
 
-const TASK_TOOL_NAMES = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite'])
-
-function isParallelSubagentTool(tl: ConvoTool): boolean {
-  return tl.name === 'Agent' || tl.name === 'Task'
-}
-
-function parseIsoMs(ts?: string): number {
-  if (!ts) return 0
-  const v = Date.parse(ts)
-  return Number.isFinite(v) && v > 0 ? v : 0
-}
-
-function pickActiveUnfinishedTool(pending: readonly ConvoPart[]): { busy: ConvoPart; queuedCount: number } {
-  if (pending.length === 1) return { busy: pending[0], queuedCount: 0 }
-  const runningOnes = pending.filter((p) => !!p.tool?.running)
-  const pool = runningOnes.length > 0 ? runningOnes : pending
-  const allParallel = pool.every((p) => !!p.tool && isParallelSubagentTool(p.tool))
-  if (allParallel) {
-    const allPendingParallel = pending.every((p) => !!p.tool && isParallelSubagentTool(p.tool))
-    return {
-      busy: pool[pool.length - 1],
-      queuedCount: allPendingParallel ? 0 : pending.length - 1,
-    }
-  }
-  let best = pool[0]
-  let bestTs = parseIsoMs(best.tool?.started_at)
-  for (let i = 1; i < pool.length; i++) {
-    const cand = pool[i]
-    const ts = parseIsoMs(cand.tool?.started_at)
-    if (ts > 0 && (bestTs === 0 || ts < bestTs)) {
-      best = cand
-      bestTs = ts
-    }
-  }
-  return { busy: best, queuedCount: pending.length - 1 }
-}
-
 interface ActiveTurnSegment {
   segStart: number
   busy: ConvoPart | undefined
@@ -235,18 +200,12 @@ function resolveActiveTurnSegment(input: {
         }
       }
       if (!busy) {
-        const pending: ConvoPart[] = []
-        for (const st of it.steps) {
-          if ('kind' in st && st.tool && !st.tool.done && !TASK_TOOL_NAMES.has(st.tool.name)) {
-            pending.push(st)
-          }
-        }
-        if (pending.length > 0) {
-          const picked = pickActiveUnfinishedTool(pending)
+        const picked = selectActiveStep(it.steps)
+        if (picked.busy?.tool) {
           busy = picked.busy
           queuedCount = picked.queuedCount
-        } else if (it.live && it.busy) {
-          busy = it.busy
+        } else if (it.live && (picked.busy || it.busy)) {
+          busy = picked.busy ?? it.busy
           queuedCount = 0
         }
       }
@@ -304,6 +263,7 @@ export function resolveRunningBarInfo(input: {
       isTool: true,
       isThinking: false,
       queuedCount,
+      activePart: busy,
     }
   }
 
@@ -318,6 +278,7 @@ export function resolveRunningBarInfo(input: {
       isTool: false,
       isThinking: true,
       queuedCount: 0,
+      activePart: busy,
     }
   }
 
@@ -329,6 +290,7 @@ export function resolveRunningBarInfo(input: {
     isTool: false,
     isThinking: false,
     queuedCount: 0,
+    activePart: undefined,
   }
 }
 

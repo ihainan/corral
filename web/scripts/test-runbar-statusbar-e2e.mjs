@@ -7,8 +7,9 @@
 //    checked on both AgentsChat and Terminal).
 // 3. Clear status bar quota phrasing (EN "Claude · 38% used this week · resets in 5d 2h",
 //    ZH "Claude · 本周已用 38% · 5 天 2 小时后重置") with progressive omission and full tooltip/aria-label.
-// 4. CorraldStatusBarItem hidden when healthy running, shown when updating/degraded with unified
-//    terminology + affected cap(s), clicking navigates to /hosts/:id/edit?tab=tools#corrald,
+// 4. CorraldStatusBarItem hidden when healthy running, shown when updating ("Helper daemon updating")
+//    or degraded ("Updates slightly slower" / "状态更新稍慢" in plain color, full SSH-fallback explanation
+//    with affected caps and version in title/aria-label); clicking navigates to /hosts/:id/edit?tab=tools#corrald,
 //    scrolls #corrald card into viewport, and focuses it while keeping full host tools info intact.
 // Optional: pass `--shots-dir=<dir>` to save 390/820/1440 x zh/en x light/dark screenshots.
 import assert from 'node:assert/strict'
@@ -522,6 +523,8 @@ try {
       barBg,
       corraldText: corraldEl ? corraldEl.innerText.trim() : null,
       corraldTitle: corraldEl ? corraldEl.getAttribute('title') : null,
+      corraldAria: corraldEl ? corraldEl.getAttribute('aria-label') : null,
+      corraldIsWarn: corraldEl ? corraldEl.classList.contains('is-warn') : false,
       quotaText: quotaBtn ? quotaBtn.innerText.replace(/\\s+/g, ' ').trim() : null,
       quotaTitle: quotaBtn ? quotaBtn.getAttribute('title') : null,
       quotaAria: quotaBtn ? quotaBtn.getAttribute('aria-label') : null,
@@ -665,10 +668,17 @@ try {
       assert.equal(sb.firstHasSep, false)
       assert.equal(sb.sepInsideSession, false)
       assert.equal(sb.sepInsideQuota, false)
+      assert.equal(sb.corraldIsWarn, false, `${cfg.width}/${cfg.lang}/${cfg.theme}: degraded status bar item must use plain color (not warn)`)
       if (cfg.lang === 'zh-CN') {
-        assert.equal(sb.corraldText, '辅助进程异常：对话增量等 2 项')
+        assert.equal(sb.corraldText, '状态更新稍慢')
+        const expectedTip = '对话增量、状态监听暂时改由 SSH 获取，功能照常，更新稍慢。点击查看辅助进程 0.4.2'
+        assert.equal(sb.corraldTitle, expectedTip)
+        assert.equal(sb.corraldAria, expectedTip)
       } else {
-        assert.equal(sb.corraldText, 'Helper daemon issue: Conversation stream (+1)')
+        assert.equal(sb.corraldText, 'Updates slightly slower')
+        const expectedTip = 'Conversation stream, Status watch: using standard SSH for now. Everything works, updates are slightly slower. Open helper daemon 0.4.2'
+        assert.equal(sb.corraldTitle, expectedTip)
+        assert.equal(sb.corraldAria, expectedTip)
       }
       if (cfg.width === 1440) {
         assert.equal(sb.quotaUntilVisible, true)

@@ -29,12 +29,14 @@ globalThis.document = { documentElement: { lang: 'zh-CN' } }
 const i18nUrl = loadTs('../src/i18n.ts')
 const i18n = await import(i18nUrl)
 
+const activeStepUrl = loadTs('../src/terminal/activeStep.ts')
 const rewindFilesUrl = loadTs('../src/terminal/rewindFiles.ts')
 const shellCardUrl = loadTs('../src/terminal/shellCard.ts')
 const shellCard = await import(shellCardUrl)
 
 const convoItemsUrl = loadTs('../src/terminal/convoItems.ts', {
   '../i18n': i18nUrl,
+  './activeStep': activeStepUrl,
   './rewindFiles': rewindFilesUrl,
   './shellCard': shellCardUrl,
 })
