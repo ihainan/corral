@@ -6328,20 +6328,29 @@ waiting() {
 # (Right before the Enter that sends a text: it may have come to wait
 # meanwhile, the text typed. Exit 5: typed, not sent.)
 gate_enter() {
+  _gtaken=0
   # A command typed into Claude Code opens its list of commands, which
   # takes the place of the input box on the screen; the Enter after it
   # would go to that list, not to the box. Escape closes the list and
   # leaves the words typed where they are. Pressed only where the box is
   # not to be seen and the screen holds a list of commands — nothing else
   # of Claude Code's is ever answered this way.
-  if [ "$kind" = claude ] && [ -z "$cx" ] && [ "$gate" = free ] && [ "$cmd1" = / ]; then
+  if [ "$kind" = claude ] && [ -z "$cx" ] && { [ "$gate" = free ] || [ "$gate" = idle ]; } && [ "$cmd1" = / ] && [ "${_pesc:-0}" = 0 ]; then
     front_or_exit 16
     waiting
-    case $st:$wf in
-      title-unread:*|waiting:*)
-        # Its own palette may be a dialog; a question must stay unanswered.
-        [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
-    esac
+    if [ "$gate" = idle ]; then
+      case $st:$wf in
+        idle:*|'waiting:dialog open') ;;
+        *) exit 5 ;;
+      esac
+    else
+      case $st:$wf in
+        title-unread:*|waiting:*)
+          # Its own palette may be a dialog; a question must stay unanswered.
+          [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+      esac
+    fi
+    _pst=$st
     owner 1
     if [ "$o" = none ] && [ -n "$os" ] &&
       printf '%s\n' "$os" | awk 'PALETTEAWK'; then
@@ -6349,7 +6358,63 @@ gate_enter() {
         check_tmux_pane || exit 22
         case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
-      sleep 0.3
+      _pesc=1
+      [ -n "$_pst" ] && _phadst=1
+      # (About 2 s at most; by the clock too, a look at a slow host being slow.
+      # 300 ms of frames not known are let by: one may be half drawn.)
+      _pn=0 _po=0 _pt=$(date +%s)
+      while [ "$_pn" -lt 40 ] && [ $(($(date +%s) - _pt)) -le 3 ]; do
+        if sleep 0.05 2>/dev/null; then _pn=$((_pn + 1)); else sleep 1; _pn=$((_pn + 20)); fi
+        # (Its session file may be read half written: owned, below, looks
+        # once more before anything is pressed.)
+        front
+        case $? in
+          0) ;;
+          22) exit 22 ;;
+          *) _po=$((_po + 1)); [ "$_po" -lt 6 ] || exit 16; continue ;;
+        esac
+        waiting
+        if [ -n "$st" ]; then
+          _phadst=1
+        elif [ "${_phadst:-0}" = 1 ]; then
+          _po=$((_po + 1))
+          [ "$_po" -lt 6 ] || exit 16
+          continue
+        fi
+        if [ "$gate" = idle ]; then
+          case $st:$wf in
+            idle:*|'waiting:dialog open') ;;
+            *) exit 5 ;;
+          esac
+        else
+          case $st:$wf in
+            title-unread:*|waiting:*)
+              [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+          esac
+        fi
+        owner 1
+        if [ "$o" = main ]; then
+          if ! palette_box_ok; then
+            _po=$((_po + 1))
+            [ "$_po" -lt 6 ] || exit 16
+            continue
+          fi
+          _po=0
+          if [ "$gate" = idle ]; then
+            [ "$st" = idle ] && break
+          else
+            [ "$st" = waiting ] || break
+          fi
+          continue
+        fi
+        [ "$o" = none ] || exit 16
+        if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+          _po=0
+          continue
+        fi
+        _po=$((_po + 1))
+        [ "$_po" -lt 6 ] || break
+      done
     fi
   fi
   [ -n "$gate" ] || return 0
@@ -6359,8 +6424,50 @@ gate_enter() {
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
+  if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
+    exit 16
+  fi
   owned 1 1
+  if [ "${_pesc:-0}" = 1 ]; then
+    if ! palette_box_ok; then
+      if [ "${1:-}" = retry ]; then
+        if _pbo=$(printf '%s\n' "$os" | awk 'BOXAWK' && printf x) && [ "$_pbo" != x ]; then
+          _pbx=$(printf '%s' "${_pbo%x}")
+          if [ "$_pbx" != "$b1" ]; then
+            _gtaken=1
+            return 0
+          fi
+        fi
+      fi
+      exit 16
+    fi
+  fi
   return 0
+}
+_pesc=0 _phadst=0 _gtaken=0
+palette_box_ok() {
+  [ -n "${f:-}" ] && [ -f "$f" ] || return 1
+  _pbx=$(printf '%s\n' "$os" | awk 'BOXAWK') || return 1
+  [ -n "$_pbx" ] || return 1
+  _pbs=$(printf '%s' "$_pbx" | awk 'SQUEEZEAWK')
+  _pbw=$(awk 'SQUEEZEAWK' "$f")
+  [ -n "$_pbs" ] && [ -n "$_pbw" ] || return 1
+  { printf '%s\n' "$_pbw"; printf '%s\n' "$_pbs"; } | LC_ALL=C awk '
+    NR == 1 { want = $0; next }
+    NR == 2 { box = $0 }
+    END {
+      if (want == "" || box == "") exit 1
+      if (box == want) exit 0
+      if (index(box, want) == 1) {
+        c = substr(box, length(want) + 1, 1)
+        if (c == "[" || c == "<") exit 0
+      }
+      u = box
+      gsub(/[\200-\277]/, "", u)
+      if (length(u) >= 200 && index(want, box) > 0) exit 0
+      exit 1
+    }
+  '
 }
 # A message to Claude Code, sent for sure (11-15). A path to a picture in
 # what is pasted, it reads that file before it puts anything in its box
@@ -6434,7 +6541,8 @@ taken() {
       fi
     done
     [ "$k" = 2 ] && exit 18
-    gate_enter
+    gate_enter retry
+    [ "${_gtaken:-0}" = 1 ] && return 0
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
       tcmd send-keys -t "$p" Enter 9>&- || exit 18
