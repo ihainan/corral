@@ -308,7 +308,7 @@ func TestReview5_MovePanePreservesInstanceIdentity(t *testing.T) {
 	t.Run("tmux_cross_session_transfer", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 		var scanMu sync.Mutex
-		now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+		now := exitedTestNow()
 		h.srv.tmuxWatch.nowFn = func() time.Time {
 			scanMu.Lock()
 			defer scanMu.Unlock()
@@ -418,7 +418,7 @@ func TestReview6_MarkUnreadIncrementsRoundAndBlocksDelayedSeen(t *testing.T) {
 func TestReview7_ConvoLookDoesNotClearNewCrash(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 	var nowMu sync.Mutex
-	now := time.Date(2026, 12, 14, 15, 30, 0, 0, time.UTC)
+	now := exitedTestNow()
 	h.srv.tmuxWatch.nowFn = func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
@@ -529,7 +529,7 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 	t.Run("late_explicit_upgrades_inferred_#11", func(t *testing.T) {
 		tr := newTmuxSessionTracker()
 		tr.exitedAgentsEnabled = true
-		now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+		now := exitedTestNow()
 		pane := tmuxPaneRecord{ServerPID: "888", SocketPath: "/tmp/s", SessionID: "$0", SessionName: "dev", WindowID: "@0", PaneID: "%0", PanePID: 500, PaneTTY: "/dev/pts/1", CurrentCmd: "codex"}
 		proc := convoProc{pid: 500, start: 100, agent: "codex", tty: "/dev/pts/1", cwd: "/repo"}
 		// Scan 1: idle agent running.
@@ -565,7 +565,7 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-r9", "10.0.9.1")
-		now := time.Date(2026, 12, 14, 16, 10, 0, 0, time.UTC)
+		now := exitedTestNow()
 		h.srv.tmuxWatch.nowFn = func() time.Time { return now }
 
 		tok := "cpend999999999999"
@@ -640,7 +640,7 @@ func TestReview15_RemainOnExitOnDeadPanePersistedAcrossRestart(t *testing.T) {
 	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 	hid := mustCreateTestHost(t, me, "dev-r15", "10.0.15.1")
 	var scanMu sync.Mutex
-	now := time.Date(2026, 12, 14, 16, 20, 0, 0, time.UTC)
+	now := exitedTestNow()
 	h.srv.tmuxWatch.nowFn = func() time.Time {
 		scanMu.Lock()
 		defer scanMu.Unlock()
@@ -858,7 +858,7 @@ func TestReview18_to_22_PersistenceCapsAndCleanup(t *testing.T) {
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-r21", "10.0.21.1")
 
-		base := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
+		base := exitedTestNow()
 		prevNow := exitedNowFn
 		t.Cleanup(func() { exitedNowFn = prevNow })
 
@@ -895,7 +895,7 @@ func TestReview18_to_22_PersistenceCapsAndCleanup(t *testing.T) {
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
 		hid := mustCreateTestHost(t, me, "dev-r22", "10.0.22.1")
-		base := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+		base := exitedTestNow()
 		prevNow := exitedNowFn
 		exitedNowFn = func() time.Time { return base }
 		t.Cleanup(func() { exitedNowFn = prevNow })

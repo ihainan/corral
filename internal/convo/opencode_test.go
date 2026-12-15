@@ -384,3 +384,36 @@ func TestOpenCodeQuestionToolAsksAndOpenTool(t *testing.T) {
 		t.Fatalf("words after the call: want nothing open, got %+v", got)
 	}
 }
+
+func TestOpenCodeToolRunningAndStartedAt(t *testing.T) {
+	c := NewOpenCode()
+	c.Feed([]byte(
+		`{"k":"s","title":"Multi tool","busy":true}` + "\n" +
+			`{"k":"m","id":"msg_00030","c":1793105071000,"u":1793105071000,"o":1,"np":1,"d":"{\"role\":\"user\",\"time\":{\"created\":1793105071000}}"}` + "\n" +
+			`{"k":"p","id":"prt_000300000","m":"msg_00030","c":1793105071000,"u":1793105071000,"d":"{\"type\":\"text\",\"text\":\"run and read\"}"}` + "\n" +
+			`{"k":"m","id":"msg_00031","c":1793105072000,"u":1793105073000,"o":2,"np":2,"d":"{\"role\":\"assistant\",\"time\":{\"created\":1793105072000}}"}` + "\n" +
+			`{"k":"p","id":"prt_000310000","m":"msg_00031","c":1793105072100,"u":1793105072100,"d":"{\"type\":\"tool\",\"tool\":\"read\",\"callID\":\"call_pending\",\"state\":{\"status\":\"pending\",\"input\":{\"filePath\":\"/work/sheet.png\"}}}"}` + "\n" +
+			`{"k":"p","id":"prt_000310001","m":"msg_00031","c":1793105072200,"u":1793105072500,"d":"{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"call_running\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"sleep 60\"},\"time\":{\"start\":1793105072400}}}"}` + "\n",
+	))
+	es := c.Since(0)
+	if len(es) != 2 || len(es[1].Parts) != 2 {
+		t.Fatalf("want 2 entries with 2 tool parts, got %+v", es)
+	}
+	t0 := es[1].Parts[0].Tool
+	t1 := es[1].Parts[1].Tool
+	if t0 == nil || t0.Done || t0.Running || t0.StartedAt != "" {
+		t.Fatalf("pending tool should have Done=false Running=false StartedAt=\"\", got %+v", t0)
+	}
+	if t1 == nil || t1.Done || !t1.Running || t1.StartedAt != ocTime(1793105072400) {
+		t.Fatalf("running tool should have Done=false Running=true StartedAt=%q, got %+v", ocTime(1793105072400), t1)
+	}
+	// Once completed, Running clears while StartedAt remains recorded.
+	c.Feed([]byte(
+		`{"k":"p","id":"prt_000310001","m":"msg_00031","c":1793105072200,"u":1793105073000,"d":"{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"call_running\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"sleep 60\"},\"output\":\"ok\",\"time\":{\"start\":1793105072400,\"end\":1793105072900}}}"}` + "\n",
+	))
+	es = c.Since(0)
+	t1 = es[1].Parts[1].Tool
+	if !t1.Done || t1.Running {
+		t.Fatalf("completed tool should have Done=true Running=false, got %+v", t1)
+	}
+}

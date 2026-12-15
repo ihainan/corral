@@ -5,7 +5,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -336,6 +336,7 @@ window.__renderAlma2 = function(theme, lang, width) {
       '--disable-gpu',
       '--no-sandbox',
       `--user-data-dir=${chromeUserDataDir}`,
+      ...testBrowserFlags,
       '--remote-debugging-port=0',
       'about:blank',
     ],

@@ -38,6 +38,8 @@ export interface ConvoTool {
   files?: ConvoToolFile[]
   more_files?: number
   done?: boolean
+  running?: boolean
+  started_at?: string
   error?: boolean
   rejected?: boolean
   result?: string
@@ -762,10 +764,19 @@ export async function fetchConversationBind(
 // is doing from the list: nothing read for it.
 // at: when it was kept (ms), for one to tell it is older than what it is to say.
 const TAIL = 40
-export function keptEntries(sessionId: string, pane: string | undefined): { entries: ConvoEntry[]; at: number; peers?: Record<string, ConvoPeerInfo> } | null {
+export function keptEntries(
+  sessionId: string,
+  pane: string | undefined,
+): { entries: ConvoEntry[]; at: number; peers?: Record<string, ConvoPeerInfo>; agent?: string; permissionRequest?: ConvoPermissionRequest } | null {
   const k = kept.get(keyOf(sessionId, pane))
   if (!k || !k.tail.length) return null
-  return { entries: k.tail, at: k.at, peers: k.a.peers }
+  return {
+    entries: k.tail,
+    at: k.at,
+    peers: k.a.peers,
+    agent: k.a.bind?.agent,
+    permissionRequest: k.a.permission_request,
+  }
 }
 
 export function keptEndedCmds(sessionId: string, pane: string | undefined): ConvoEndedCmd[] | undefined {

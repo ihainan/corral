@@ -11,6 +11,10 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 )
 
+// exitedTestNow is the base time of the exited-agent tests: the real one, since records and pending launches expire
+// after a day or a week by the real clock. A fixed date passed on the day it was written and failed the day after.
+func exitedTestNow() time.Time { return time.Now().UTC().Truncate(time.Second) }
+
 func intPtr(v int) *int { return &v }
 
 func TestClassifyAgentExit(t *testing.T) {
@@ -246,7 +250,7 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 // retain an in-memory exited record until seen (abnormal) or TTL (normal), and
 // supersede it when a new agent starts in the same pane.
 func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
-	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	prevNow := exitedNowFn
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })
@@ -338,7 +342,7 @@ func TestHerdrExitedAgentRetainedAfterPaneRemoved(t *testing.T) {
 // panes around, prunes normal exits after TTL, keeps abnormal exits until seen,
 // and supersedes the record when a new agent starts in that pane.
 func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
-	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	prevNow := exitedNowFn
 	exitedNowFn = func() time.Time { return now }
 	t.Cleanup(func() { exitedNowFn = prevNow })
@@ -449,7 +453,7 @@ func TestExitedAgentsFlagOffMatchesBaseline9344b4eb(t *testing.T) {
 	}
 
 	// 2. Tmux path with default flag OFF (tr.exitedAgentsEnabled == false).
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	now := exitedTestNow()
 	tr := newTmuxSessionTracker()
 	if tr.exitedAgentsEnabled {
 		t.Fatal("default tmuxSessionTracker must have exitedAgentsEnabled == false")

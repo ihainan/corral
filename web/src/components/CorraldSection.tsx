@@ -7,6 +7,7 @@ import {
   installHostCorrald,
   pauseHostCorrald,
   publishHostCorrald,
+  readCachedCorrald,
   removeHostCorrald,
   resumeHostCorrald,
   retryHostCorrald,
@@ -30,7 +31,7 @@ import {
 import { formatList, formatShortDate, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { local } from '../storage'
 import { isCorraldEffectivelyRunning } from '../terminal/accessHint'
-import { navigate } from '../router'
+import { navigate, onNavigate } from '../router'
 import { copyText, useToast } from './ui'
 import {
   CorraldChangelogDialog,
@@ -72,8 +73,11 @@ export function CorraldSection({
   onRunningChange?: (running: boolean) => void
 }) {
   const toast = useToast()
-  const [status, setStatus] = useState<CorraldStatus | null>(null)
-  const [available, setAvailable] = useState<boolean | null>(null)
+  const initialCache = readCachedCorrald(hostId)
+  const [status, setStatus] = useState<CorraldStatus | null>(() => (initialCache && !initialCache.unavailable ? initialCache.status : null))
+  const [available, setAvailable] = useState<boolean | null>(() => (initialCache ? !initialCache.unavailable : null))
+  const sectionRef = useRef<HTMLDivElement & HTMLElement>(null)
+  const focusedTargetRef = useRef<string>('')
   const [busy, setBusy] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [consentOpen, setConsentOpen] = useState<'enable' | 'rebind' | null>(null)
@@ -177,8 +181,10 @@ export function CorraldSection({
 
   useEffect(() => {
     prevRef.current = null
-    setStatus(null)
-    setAvailable(null)
+    // What is already known of this host stays shown while it is asked again: cleared, the card would flash.
+    const known = readCachedCorrald(hostId)
+    setStatus(known && !known.unavailable ? known.status : null)
+    setAvailable(known ? !known.unavailable : null)
     const ctl = new AbortController()
     void refresh(ctl.signal)
     return () => ctl.abort()
@@ -225,6 +231,31 @@ export function CorraldSection({
       document.removeEventListener('visibilitychange', onVis)
     }
   }, [shouldPoll, refresh])
+
+  const hasSection = available === true && !!status
+  useEffect(() => {
+    if (!hasSection || typeof window === 'undefined') return
+    const tryFocus = () => {
+      const wantFocus =
+        window.location.hash === '#corrald' ||
+        new URLSearchParams(window.location.search).get('focus') === 'corrald'
+      if (!wantFocus) {
+        focusedTargetRef.current = ''
+        return
+      }
+      const token = `${hostId}:${window.location.pathname}${window.location.search}${window.location.hash}`
+      if (focusedTargetRef.current === token) return
+      const el = sectionRef.current
+      if (!el) return
+      focusedTargetRef.current = token
+      requestAnimationFrame(() => {
+        el.scrollIntoView({ behavior: 'auto', block: 'center' })
+        el.focus({ preventScroll: true })
+      })
+    }
+    tryFocus()
+    return onNavigate(tryFocus)
+  }, [hasSection, hostId])
 
   if (available !== true || !status) return null
 
@@ -456,7 +487,7 @@ export function CorraldSection({
 
   const Wrap = embedded ? 'div' : 'section'
   return (
-    <Wrap className={embedded ? 'corrald-embedded' : 'corrald-sec'} aria-labelledby="corrald-sec-title">
+    <Wrap id="corrald" ref={sectionRef} tabIndex={-1} className={embedded ? 'corrald-embedded' : 'corrald-sec'} aria-labelledby="corrald-sec-title">
       {embedded ? <h4 id="corrald-sec-title">{t('corrald.title')}</h4> : <h3 id="corrald-sec-title">{t('corrald.title')}</h3>}
       <div className="corrald-group">
         {model.scopeChange && (

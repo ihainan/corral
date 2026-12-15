@@ -101,6 +101,7 @@ export function chromeVars(s: Scheme): Record<string, string> {
     '--term-panel-border': mix(bg, fg, d ? 0.2 : 0.18),
     '--term-panel-input': bg,
     '--term-line': mix(bg, fg, d ? 0.1 : 0.12),
+    '--term-line-strong': mix(bg, fg, d ? 0.2 : 0.18),
     '--term-key': key,
     '--term-key-active': keyActive,
     '--term-hover': hover,

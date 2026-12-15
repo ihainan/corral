@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -582,6 +582,7 @@ window.__renderUnified = function(mode, theme, lang, variant) {
       '--disable-gpu',
       '--no-sandbox',
       `--user-data-dir=${chromeUserDataDir}`,
+      ...testBrowserFlags,
       '--remote-debugging-port=0',
       'about:blank',
     ],
@@ -663,6 +664,8 @@ window.__renderUnified = function(mode, theme, lang, variant) {
     }
 
     await cdp('Page.enable')
+    // bringToFront returns before a busy browser has given the page focus.
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
     // Full Chromium --headless starts pages unfocused (document.hasFocus() === false),
     // which suppresses focusin dispatch and scroll-on-focus; activate the target first.
     await cdp('Page.bringToFront')

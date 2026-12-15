@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -625,7 +625,7 @@ async function runBrowserTests(bin) {
 
   const proc = spawn(
     bin,
-    ['--headless', '--disable-gpu', '--no-sandbox', `--user-data-dir=${userDataDir}`, '--remote-debugging-port=0', 'about:blank'],
+    ['--headless', '--disable-gpu', '--no-sandbox', `--user-data-dir=${userDataDir}`, ...testBrowserFlags, '--remote-debugging-port=0', 'about:blank'],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
   let stderr = ''

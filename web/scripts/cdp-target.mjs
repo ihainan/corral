@@ -1,3 +1,7 @@
+// Flags every test browser starts with. Google Chrome installs its preset extension into a new profile about five
+// seconds after it starts, and drops every request then in flight (ERR_ABORTED): a page that was loading stayed blank.
+export const testBrowserFlags = ['--disable-extensions']
+
 // Shared by the browser test scripts. Chromium prints "DevTools listening" before
 // its first tab exists; on a slow or busy machine /json/list is still empty at that
 // point, so a single read returns no page target. Poll until one appears.

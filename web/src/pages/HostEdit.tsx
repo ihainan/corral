@@ -4,7 +4,7 @@ import { api, ApiError, errorText, isActiveSessionState, type Host, type HostCap
 import { useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
-import { navigate } from '../router'
+import { navigate, onNavigate } from '../router'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
@@ -47,8 +47,19 @@ export function HostEditPage({ id }: { id?: number }) {
   const [tab, setTab] = useState<'connection' | 'tools'>(() => {
     if (!editing || typeof window === 'undefined') return 'connection'
     const p = new URLSearchParams(window.location.search)
-    return p.get('tab') === 'tools' || p.get('check') === '1' ? 'tools' : 'connection'
+    return p.get('tab') === 'tools' || p.get('check') === '1' || window.location.hash === '#corrald' ? 'tools' : 'connection'
   })
+  useEffect(() => {
+    if (!editing || typeof window === 'undefined') return
+    return onNavigate(() => {
+      const p = new URLSearchParams(window.location.search)
+      if (p.get('tab') === 'tools' || p.get('check') === '1' || window.location.hash === '#corrald') {
+        setTab('tools')
+      } else if (p.get('tab') === 'connection') {
+        setTab('connection')
+      }
+    })
+  }, [editing])
   const [generatedKeyIds, setGeneratedKeyIds] = useState<number[]>([])
   const [installedKeyTargets, setInstalledKeyTargets] = useState<Record<number, string>>({})
   const [leavePrompt, setLeavePrompt] = useState(false)

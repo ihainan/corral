@@ -1,0 +1,173 @@
+{
+  "cases": [
+    {
+      "name": "opencode_bash_then_question",
+      "agent": "opencode",
+      "expect_id": "call_q1",
+      "expect_name": "AskUserQuestion",
+      "expect_wait_kind": "question",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:00:00Z", "parts": [{ "kind": "text", "text": "deploy" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:00:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "call_b1", "name": "Bash", "detail": "sleep 60", "done": false, "running": true, "started_at": "2026-12-15T12:00:01Z" } },
+            { "kind": "tool", "tool": { "id": "call_q1", "name": "AskUserQuestion", "detail": "Which region?", "done": false, "running": true, "started_at": "2026-12-15T12:00:05Z", "asks": [{ "question": "Which region?", "options": [{ "label": "us-east" }, { "label": "eu-west" }] }] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "opencode_bash_then_approval",
+      "agent": "opencode",
+      "expect_id": "call_e2",
+      "expect_name": "Edit",
+      "expect_wait_kind": "approve",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:01:00Z", "parts": [{ "kind": "text", "text": "patch" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:01:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "call_b1", "name": "Bash", "detail": "tail -f app.log", "done": false, "running": true, "started_at": "2026-12-15T12:01:01Z" } },
+            { "kind": "tool", "tool": { "id": "call_e2", "name": "Edit", "detail": "/etc/app.conf", "done": false, "running": false, "started_at": "2026-12-15T12:01:04Z" } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "claude_bash_and_ask_question",
+      "agent": "claude",
+      "expect_id": "toolu_q1",
+      "expect_name": "AskUserQuestion",
+      "expect_wait_kind": "question",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:02:00Z", "parts": [{ "kind": "text", "text": "check" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:02:02Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "toolu_b1", "name": "Bash", "detail": "git status", "done": false } },
+            { "kind": "tool", "tool": { "id": "toolu_q1", "name": "AskUserQuestion", "detail": "Proceed?", "done": false, "asks": [{ "question": "Proceed?", "options": [{ "label": "Yes" }] }] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "claude_edit_and_exit_plan",
+      "agent": "claude",
+      "expect_id": "toolu_p1",
+      "expect_name": "ExitPlanMode",
+      "expect_wait_kind": "plan",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:03:00Z", "parts": [{ "kind": "text", "text": "plan" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:03:02Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "toolu_e1", "name": "Edit", "detail": "plan.md", "done": false } },
+            { "kind": "tool", "tool": { "id": "toolu_p1", "name": "ExitPlanMode", "plan": "# Rollout plan\n1. Build", "done": false } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "codex_running_cmd_and_user_input",
+      "agent": "codex",
+      "expect_id": "req_1",
+      "expect_name": "request_user_input",
+      "expect_wait_kind": "question",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:04:00Z", "parts": [{ "kind": "text", "text": "migrate" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:04:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "cmd_1", "name": "Bash", "detail": "cargo test", "done": false, "running": true, "started_at": "2026-12-15T12:04:01Z" } },
+            { "kind": "tool", "tool": { "id": "req_1", "name": "request_user_input", "detail": "Confirm target DB?", "done": false, "asks": [{ "question": "Confirm target DB?", "options": [{ "label": "staging" }] }] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "codex_running_cmd_and_pending_approval",
+      "agent": "codex",
+      "expect_id": "call_2",
+      "expect_name": "Bash",
+      "expect_wait_kind": "approve",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:05:00Z", "parts": [{ "kind": "text", "text": "clean" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:05:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "cmd_1", "name": "Bash", "detail": "sleep 30", "done": false, "running": true, "started_at": "2026-12-15T12:05:01Z" } },
+            { "kind": "tool", "tool": { "id": "call_2", "name": "Bash", "detail": "rm -rf /tmp/out", "done": false, "running": false } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "agy_bash_and_ask_question",
+      "agent": "agy",
+      "expect_id": "step-2",
+      "expect_name": "AskUserQuestion",
+      "expect_wait_kind": "question",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:06:00Z", "parts": [{ "kind": "text", "text": "ask" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:06:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "step-1", "name": "Bash", "detail": "go test ./...", "done": false } },
+            { "kind": "tool", "tool": { "id": "step-2", "name": "AskUserQuestion", "detail": "Pick mode?", "done": false, "asks": [{ "question": "Pick mode?", "options": [{ "label": "Fast" }] }] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "devin_pending_approval_with_hint",
+      "agent": "devin",
+      "waiting_tool_name": "Bash",
+      "expect_id": "dv_2",
+      "expect_name": "Bash",
+      "expect_wait_kind": "approve",
+      "entries": [
+        { "seq": 1, "rev": 1, "id": "u1", "role": "user", "ts": "2026-12-15T12:07:00Z", "parts": [{ "kind": "text", "text": "deploy" }] },
+        {
+          "seq": 2,
+          "rev": 2,
+          "id": "a1",
+          "role": "assistant",
+          "ts": "2026-12-15T12:07:01Z",
+          "parts": [
+            { "kind": "tool", "tool": { "id": "dv_1", "name": "Read", "detail": "README.md", "done": false } },
+            { "kind": "tool", "tool": { "id": "dv_2", "name": "Bash", "detail": "./deploy.sh", "done": false } }
+          ]
+        }
+      ]
+    }
+  ]
+}

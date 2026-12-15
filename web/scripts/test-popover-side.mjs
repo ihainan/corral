@@ -25,7 +25,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 import { appDist } from './app-dist.mjs'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -582,6 +582,7 @@ const chrome = spawn(
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
+    ...testBrowserFlags,
     '--remote-debugging-port=0',
     `--user-data-dir=${userDataDir}`,
     'about:blank',
@@ -637,6 +638,8 @@ try {
     })
 
   await send('Page.enable')
+  // bringToFront returns before a busy browser has given the page focus.
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true })
   await send('Runtime.enable')
   await send('DOM.enable')
   await send('Page.bringToFront')

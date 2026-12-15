@@ -6336,24 +6336,43 @@ gate_enter() {
   # not to be seen and the screen holds a list of commands — nothing else
   # of Claude Code's is ever answered this way.
   if [ "$kind" = claude ] && [ -z "$cx" ] && { [ "$gate" = free ] || [ "$gate" = idle ]; } && [ "$cmd1" = / ] && [ "${_pesc:-0}" = 0 ]; then
-    front_or_exit 16
-    waiting
-    if [ "$gate" = idle ]; then
-      case $st:$wf in
-        idle:*|'waiting:dialog open') ;;
-        *) exit 5 ;;
-      esac
-    else
-      case $st:$wf in
-        title-unread:*|waiting:*)
-          # Its own palette may be a dialog; a question must stay unanswered.
-          [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
-      esac
-    fi
-    _pst=$st
-    owner 1
-    if [ "$o" = none ] && [ -n "$os" ] &&
-      printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+    # (Re-read up to 6 frames, 50 ms apart, when o=none and not a palette:
+    # the first capture after paste may catch Claude Code mid-redraw.)
+    _pre=0 _pst= _ispal=0
+    while [ "$_pre" -lt 6 ]; do
+      if [ "$_pre" -gt 0 ]; then
+        if sleep 0.05 2>/dev/null; then :; else sleep 1; _pre=5; fi
+      fi
+      _pre=$((_pre + 1))
+      front_or_exit 16
+      waiting
+      if [ "$gate" = idle ]; then
+        case $st:$wf in
+          idle:*|'waiting:dialog open') ;;
+          *) exit 5 ;;
+        esac
+      else
+        case $st:$wf in
+          title-unread:*|waiting:*)
+            # Its own palette may be a dialog; a question must stay unanswered.
+            [ "$st:$wf" = 'waiting:dialog open' ] || exit 5 ;;
+        esac
+      fi
+      if [ -n "$st" ]; then
+        _pst=$st
+      elif [ -n "$_pst" ]; then
+        continue
+      fi
+      owner 1
+      if [ "$o" != none ]; then
+        break
+      fi
+      if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+        _ispal=1
+        break
+      fi
+    done
+    if [ "$_ispal" = 1 ]; then
       if [ "$mode" = tmux ]; then
         check_tmux_pane || exit 22
         case "$tsock" in '') tmux send-keys -t "$p" Escape 9>&- ;; /*) tmux -S "$tsock" send-keys -t "$p" Escape 9>&- ;; *) tmux -L "$tsock" send-keys -t "$p" Escape 9>&- ;; esac || exit 6

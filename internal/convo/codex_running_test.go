@@ -209,3 +209,27 @@ func TestCodexRunningMergeTrims(t *testing.T) {
 		t.Errorf("kept %d", len(after.running))
 	}
 }
+
+func TestCodexCommandExecutionInProgressRunning(t *testing.T) {
+	c := NewCodex()
+	c.Feed([]byte(
+		`{"timestamp":"2026-12-14T10:00:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"check"}}` + "\n" +
+			`{"timestamp":"2026-12-14T10:00:02.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd_1","command":["bash","-lc","sleep 30"],"status":"in_progress","aggregated_output":""}}}` + "\n",
+	))
+	es := c.Since(0)
+	if len(es) != 2 || len(es[1].Parts) != 1 || es[1].Parts[0].Tool == nil {
+		t.Fatalf("expected assistant command tool, got %+v", es)
+	}
+	tl := es[1].Parts[0].Tool
+	if tl.Done || !tl.Running || tl.StartedAt != "2026-12-14T10:00:02.000Z" {
+		t.Fatalf("in_progress command should set Done=false Running=true StartedAt, got %+v", tl)
+	}
+	c.Feed([]byte(
+		`{"timestamp":"2026-12-14T10:00:32.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd_1","command":["bash","-lc","sleep 30"],"status":"completed","exit_code":0,"aggregated_output":"done"}}}` + "\n",
+	))
+	es = c.Since(0)
+	tl = es[1].Parts[0].Tool
+	if !tl.Done || tl.Running {
+		t.Fatalf("completed command should set Done=true Running=false, got %+v", tl)
+	}
+}
