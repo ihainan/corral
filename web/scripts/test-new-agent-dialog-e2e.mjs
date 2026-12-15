@@ -996,6 +996,8 @@ try {
     })
 
   await cdp('Page.enable')
+  // bringToFront returns before a busy browser has given the page focus.
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
   await cdp('Runtime.enable')
   await cdp('DOM.enable')
   await cdp('Network.enable')

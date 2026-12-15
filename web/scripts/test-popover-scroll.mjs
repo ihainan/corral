@@ -535,6 +535,8 @@ createRoot(document.getElementById('root')!).render(<App />)
     }
 
     await cdp('Page.enable')
+    // bringToFront returns before a busy browser has given the page focus.
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
     await cdp('Runtime.enable')
     await setViewport(1440, 900, false)
     await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` })

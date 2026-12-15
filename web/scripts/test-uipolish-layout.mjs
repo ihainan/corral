@@ -2160,6 +2160,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     }
 
     await cdp('Page.enable')
+    // bringToFront returns before a busy browser has given the page focus.
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
     await cdp('Runtime.enable')
     const cpuThrottle = Number(process.env.CORRAL_TEST_CPU_THROTTLE || '0')
     if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {

@@ -637,6 +637,8 @@ try {
     })
 
   await send('Page.enable')
+  // bringToFront returns before a busy browser has given the page focus.
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true })
   await send('Runtime.enable')
   await send('DOM.enable')
   await send('Page.bringToFront')
