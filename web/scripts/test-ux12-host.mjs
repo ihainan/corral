@@ -350,9 +350,11 @@ const hostKeyDlgSrc = readSrc('../src/components/HostKeyDialog.tsx')
   assert.match(hostEditSrc, /new URLSearchParams\(window\.location\.search\)\.get\('key'\)/)
 
   i18n.setLang('zh-CN')
-  assert.match(i18n.t('host.addressPlaceholder'), /alice@example\.com:22/)
+  assert.match(i18n.t('host.addressPlaceholder'), /dev\.example\.com/)
+  assert.doesNotMatch(i18n.t('host.addressPlaceholder'), /@|:22/)
   i18n.setLang('en')
-  assert.match(i18n.t('host.addressPlaceholder'), /alice@example\.com:22/)
+  assert.match(i18n.t('host.addressPlaceholder'), /dev\.example\.com/)
+  assert.doesNotMatch(i18n.t('host.addressPlaceholder'), /@|:22/)
 }
 
 // Verify every new i18n key exists in both zh-CN and en
