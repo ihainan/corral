@@ -564,7 +564,8 @@ html.has-corrald-banner .page:not(.page-desk):not(.page-settings-desktop) { padd
 }
 .btn svg { color: var(--fg-2); }
 .btn:hover { background: var(--bg-hover); text-decoration: none; }
-.btn:disabled { opacity: 0.5; cursor: default; }
+.btn:disabled, .btn[aria-disabled='true'] { opacity: 0.5; cursor: default; }
+.btn[aria-disabled='true']:hover { background: var(--bg); }
 /* (The avatar's picker: a label round its file input, drawn as a button; its focus that of the input in it.) */
 .avatar-pick { cursor: pointer; }
 .avatar-pick.is-busy { opacity: 0.5; cursor: default; pointer-events: none; }

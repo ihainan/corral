@@ -415,7 +415,7 @@ function NewAgentShortcutHost() {
         return
       }
       const termMatch = match('/t/:id', curPath)
-      const termAsk = termMatch ? buildTerminalNewAgentAsk(knownSession(termMatch.id)) : undefined
+      const termAsk = termMatch ? buildTerminalNewAgentAsk(knownSession(termMatch.id), termMatch.id) : undefined
       navigate('/agents', false, null, false, () => askNewAgent(termAsk))
     }
     const offAuth = onAuthChange(() => {

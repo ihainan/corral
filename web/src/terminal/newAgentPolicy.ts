@@ -137,11 +137,16 @@ export function parseRecentDirsByHost(raw: string | null): Record<string, string
   }
 }
 
-export function readRecentDirsForHost(store: KeyValueStore, hostId: number | undefined): string[] {
+export function readOwnedRecentDirsForHost(store: KeyValueStore, hostId: number | undefined): string[] {
   if (!hostId || hostId <= 0) return []
   const map = parseRecentDirsByHost(store.get(RECENT_DIRS_BY_HOST_KEY))
-  const perHost = map[String(hostId)]
-  if (perHost && perHost.length > 0) return perHost
+  return map[String(hostId)] ?? []
+}
+
+export function readRecentDirsForHost(store: KeyValueStore, hostId: number | undefined): string[] {
+  const owned = readOwnedRecentDirsForHost(store, hostId)
+  if (owned.length > 0) return owned
+  if (!hostId || hostId <= 0) return []
   return parseLegacyRecentDirs(store.get(LEGACY_RECENT_DIRS_KEY))
 }
 
@@ -201,9 +206,16 @@ export function computeHostDirs(
   store: KeyValueStore,
   parentDir?: string,
 ): string[] {
-  const recent = readRecentDirsForHost(store, sess?.host_id)
+  const owned = readOwnedRecentDirsForHost(store, sess?.host_id)
   const seen = collectSessionAgentDirs(sess)
-  return [...new Set([...(parentDir ? [parentDir] : []), ...recent, ...seen])].slice(0, 12)
+  // Legacy global dirs (corral.newAgentDirs) have no host ownership: keep them
+  // at the end of the recent-folders menu as manual choices only, never ahead
+  // of this host's own history or running agents.
+  const legacy =
+    sess?.host_id && sess.host_id > 0 && owned.length === 0
+      ? parseLegacyRecentDirs(store.get(LEGACY_RECENT_DIRS_KEY))
+      : []
+  return [...new Set([...(parentDir ? [parentDir] : []), ...owned, ...seen, ...legacy])].slice(0, 12)
 }
 
 export function computeHostDefaultDir(
@@ -211,7 +223,9 @@ export function computeHostDefaultDir(
   store: KeyValueStore,
   parentDir?: string,
 ): string {
-  return parentDir || computeHostDirs(sess, store)[0] || '~/'
+  const owned = readOwnedRecentDirsForHost(store, sess?.host_id)
+  const seen = collectSessionAgentDirs(sess)
+  return parentDir || owned[0] || seen[0] || '~/'
 }
 
 // Mirrors backend agentDir: accepts "~", "~/...", or "/..." up to 4096 bytes
@@ -1071,14 +1085,35 @@ export function dedupeHostDirs(dirs: readonly string[]): string[] {
 
 // Builds a NewAgentDialog ask targeting the active terminal session when
 // Alt+N or the palette's plain "New agent" is invoked from a terminal page.
+// Always preserves terminalSessionId when invoked from /t/:id so the dialog can
+// wait for /api/sessions if session metadata has not arrived yet.
 export function buildTerminalNewAgentAsk(
   sess: { id: string; host_id: number; host_name?: string; persistence?: string } | null | undefined,
-): { hostId?: number; hostName?: string; sessionId?: string; lockHost: false; skipCurrentDir: true } | undefined {
-  if (!sess) return undefined
+  terminalSessionId?: string,
+): {
+  hostId?: number
+  hostName?: string
+  sessionId?: string
+  terminalSessionId?: string
+  lockHost: false
+  skipCurrentDir: true
+} | undefined {
+  const termId = terminalSessionId?.trim() || sess?.id?.trim() || ''
+  if (!sess) {
+    if (!termId) return undefined
+    return { terminalSessionId: termId, lockHost: false, skipCurrentDir: true }
+  }
   const isMux = sess.persistence === 'herdr' || sess.persistence === 'tmux'
   const hostId = sess.host_id > 0 ? sess.host_id : undefined
   const hostName = sess.host_name || undefined
   const sessionId = isMux ? sess.id : undefined
-  if (!hostId && !sessionId) return undefined
-  return { hostId, hostName, sessionId, lockHost: false, skipCurrentDir: true }
+  if (!hostId && !sessionId && !termId) return undefined
+  return {
+    hostId,
+    hostName,
+    sessionId,
+    ...(termId ? { terminalSessionId: termId } : {}),
+    lockHost: false,
+    skipCurrentDir: true,
+  }
 }

@@ -118,6 +118,9 @@ function createMockServerState() {
   let preflightMode = 'ok' // 'ok' | 'missing_dir' | 'missing_agent' | 'all_missing' | 'no_mux'
   let lostSessMode = 'none' // 'none' | 'active' | 'lost'
   let host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH]
+  let host1StaleClaudeUnknown = false
+  let plainShellHost3 = false
+  let extraSessionOnHost1 = false
   let seq = 1
   const requests = []
 
@@ -126,6 +129,9 @@ function createMockServerState() {
     launchInfo: { held: false, arrivals: 0, waiters: [] },
     models: { held: false, arrivals: 0, waiters: [] },
     startAgent: { held: false, arrivals: 0, waiters: [] },
+    sessions: { held: false, arrivals: 0, waiters: [] },
+    hosts: { held: false, arrivals: 0, waiters: [] },
+    probe: { held: false, arrivals: 0, waiters: [] },
   }
   const passGate = (name, run) => {
     const g = gates[name]
@@ -160,8 +166,11 @@ function createMockServerState() {
   }
 
   const makeHosts = () => {
-    const aMap = agentsMapForCount(agentCount)
-    return [
+    const baseMap = agentsMapForCount(agentCount)
+    const aMap = host1StaleClaudeUnknown
+      ? { claude: 'unknown', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing', pi: 'missing' }
+      : baseMap
+    const list = [
       {
         id: 1,
         name: '101',
@@ -176,7 +185,7 @@ function createMockServerState() {
           herdr: preflightMode === 'no_mux' ? 'missing' : 'installed',
           tmux: preflightMode === 'no_mux' ? 'missing' : 'installed',
           agents: aMap,
-          checked_at: nowSec - 10,
+          checked_at: host1StaleClaudeUnknown ? nowSec - 600 : nowSec - 10,
         },
       },
       {
@@ -197,6 +206,26 @@ function createMockServerState() {
         },
       },
     ]
+    if (plainShellHost3) {
+      list.push({
+        id: 3,
+        name: 'plain-only',
+        address: '10.0.0.103',
+        port: 22,
+        username: 'ops',
+        auth: 'key',
+        credential_id: 1,
+        host_key_trusted: true,
+        last_connected_at: nowSec - 20,
+        capabilities: {
+          herdr: 'missing',
+          tmux: 'missing',
+          agents: { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing', pi: 'missing' },
+          checked_at: nowSec - 10,
+        },
+      })
+    }
+    return list
   }
 
   const makeSessions = () => {
@@ -365,6 +394,45 @@ function createMockServerState() {
         },
       })
     }
+    if (plainShellHost3) {
+      list.push({
+        id: 'sess-plain3',
+        host_id: 3,
+        host_name: 'plain-only',
+        state: 'running',
+        persistence: 'none',
+        display_name: 'Plain Shell',
+        created_at: nowSec - 120,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: 'plain-only',
+        meta: null,
+      })
+    }
+    if (extraSessionOnHost1) {
+      list.unshift({
+        id: 'sess-a0',
+        host_id: 1,
+        host_name: '101',
+        state: 'running',
+        persistence: 'herdr',
+        mux_session: 'helper0',
+        display_name: 'Helper0',
+        created_at: nowSec - 2000,
+        viewers: 1,
+        cols: 120,
+        rows: 40,
+        title: '101',
+        meta: {
+          t: 'herdr',
+          session: 'helper0',
+          version: '0.9.5',
+          waiting: 0,
+          workspaces: [],
+        },
+      })
+    }
     return list
   }
 
@@ -415,6 +483,9 @@ function createMockServerState() {
         if (body.preflightMode !== undefined) preflightMode = body.preflightMode
         if (body.lostSessMode !== undefined) lostSessMode = body.lostSessMode
         if (body.host1RecentDirs !== undefined) host1RecentDirs = body.host1RecentDirs
+        if (body.host1StaleClaudeUnknown !== undefined) host1StaleClaudeUnknown = body.host1StaleClaudeUnknown
+        if (body.plainShellHost3 !== undefined) plainShellHost3 = body.plainShellHost3
+        if (body.extraSessionOnHost1 !== undefined) extraSessionOnHost1 = body.extraSessionOnHost1
         if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
         seq++
@@ -466,8 +537,62 @@ function createMockServerState() {
     if (p === '/api/me/webhooks' || p === '/api/me/tokens' || p === '/api/credentials' || p === '/api/shared') {
       return sendJson(res, [])
     }
-    if (p === '/api/hosts') return sendJson(res, makeHosts())
-    if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, makeSessions())
+    if (p === '/api/hosts' && req.method === 'GET') {
+      passGate('hosts', () => sendJson(res, makeHosts()))
+      return
+    }
+    const hostProbeMatch = /^\/api\/hosts\/(\d+)\/probe$/.exec(p)
+    if (hostProbeMatch && req.method === 'POST') {
+      const hostId = Number(hostProbeMatch[1])
+      requests.push({ kind: 'probe-host', hostId })
+      passGate('probe', () => {
+        const baseHost = makeHosts().find((x) => x.id === hostId) || makeHosts()[0]
+        const h =
+          preflightMode === 'all_missing'
+            ? {
+                ...baseHost,
+                capabilities: {
+                  ...baseHost.capabilities,
+                  agents: { claude: 'missing', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing', pi: 'missing' },
+                  checked_at: Math.floor(Date.now() / 1000),
+                },
+              }
+            : baseHost
+        sendJson(res, { ok: true, host: h })
+      })
+      return
+    }
+    if (p === '/api/sessions' && req.method === 'GET') {
+      passGate('sessions', () => sendJson(res, makeSessions()))
+      return
+    }
+    if (p === '/api/sessions' && req.method === 'POST') {
+      void readBody(req).then((raw) => {
+        const body = JSON.parse(raw || '{}')
+        requests.push({ kind: 'create-session', body })
+        const hostId = Number(body.host_id || 1)
+        const hostObj = makeHosts().find((h) => h.id === hostId) || makeHosts()[0]
+        const isTmux = body.open?.kind === 'tmux_new' || body.open?.kind === 'tmux'
+        const muxName = body.open?.name || (isTmux ? 'tmux-new' : 'herdr-new')
+        const createdId = `sess-created-${requests.length}`
+        sendJson(res, {
+          id: createdId,
+          host_id: hostObj.id,
+          host_name: hostObj.name,
+          state: 'running',
+          persistence: isTmux ? 'tmux' : 'herdr',
+          mux_session: muxName,
+          display_name: muxName,
+          created_at: nowSec,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: hostObj.name,
+          meta: { t: isTmux ? 'tmux' : 'herdr', session: muxName, version: '0.9.5', waiting: 0, workspaces: [] },
+        })
+      })
+      return
+    }
 
     const sessMatch = /^\/api\/sessions\/([^/]+)(?:\/(.*))?$/.exec(p)
     if (sessMatch) {
@@ -893,6 +1018,9 @@ try {
     preflightMode = 'ok',
     lostSessMode = 'none',
     host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1StaleClaudeUnknown = false,
+    plainShellHost3 = false,
+    extraSessionOnHost1 = false,
     route = '/agents?s=sess-a2&pane=w2%3Ap1',
     seedStorage = null,
     resetGates = true,
@@ -906,6 +1034,9 @@ try {
       preflightMode,
       lostSessMode,
       host1RecentDirs,
+      host1StaleClaudeUnknown,
+      plainShellHost3,
+      extraSessionOnHost1,
       resetGates,
       clearRequests: true,
     })
@@ -1703,6 +1834,577 @@ try {
   await waitForDialogOpen('no recent dirs hides chevron')
   const hasRecentChevron = await evalJson(`Boolean(document.querySelector('.new-agent-dir-recent'))`)
   assert.equal(hasRecentChevron, false, 'recent dirs chevron must be hidden when no recent dirs exist')
+
+  // =========================================================================
+  // 10.5. Round 3 regression suite (Items 1-6, all gated deterministically)
+  // =========================================================================
+
+  // R3-1a. Direct /t/sess-b while /api/sessions is still pending -> Alt+N -> Enter
+  //        Must NOT lose terminal target or start on Host 1; waits for /api/sessions
+  //        and launches on beta-host sess-b with BETA_DIR.
+  await setState({
+    lang: 'en',
+    theme: 'light',
+    agentCount: 5,
+    preflightMode: 'ok',
+    lostSessMode: 'none',
+    host1RecentDirs: [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1StaleClaudeUnknown: false,
+    plainShellHost3: false,
+    extraSessionOnHost1: false,
+    resetGates: true,
+    clearRequests: true,
+  })
+  await setViewport(1440, 900, false, 'light')
+  await setGate({ name: 'sessions', hold: true, resetArrivals: true })
+  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
+  await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-1a: /t/sess-b mounted while sessions gated')
+  await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-1a: /api/sessions held at server gate')
+  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await waitFor(`!document.activeElement?.closest('.xterm')`, 'R3-1a: focus on terminal bar')
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-1a: Alt+N from /t/sess-b while /api/sessions pending')
+  const r3PendingState = await evalJson(`({
+    path: location.pathname,
+    loadingText: document.querySelector('.new-agent-session-static[aria-busy="true"]')?.textContent || '',
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+  })`)
+  assert.equal(r3PendingState.path, '/agents', 'R3-1a: navigated to /agents')
+  assert.ok(r3PendingState.loadingText.length > 0, `R3-1a: session field must show loading state while sessions pending (${JSON.stringify(r3PendingState)})`)
+  assert.equal(r3PendingState.submitDisabled, true, 'R3-1a: Start button must be disabled while resolving terminal target')
+  // Press Enter immediately while /api/sessions is STILL held -> must NOT launch to Host 1!
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-1a: Enter remembered while terminal target resolves',
+  )
+  const r3ReqsBeforeRelease = (await getRequests()).filter((r) => r.kind === 'start-agent')
+  assert.equal(r3ReqsBeforeRelease.length, 0, 'R3-1a: zero start-agent requests before /api/sessions resolves')
+  await setGate({ name: 'sessions', hold: false })
+  await waitForFn(
+    async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1,
+    'R3-1a: start-agent fired after /api/sessions resolved',
+  )
+  const r3Launch = (await getRequests()).filter((r) => r.kind === 'start-agent')[0]
+  assert.equal(r3Launch.sid, 'sess-b', `R3-1a: must start on sess-b (Host B), NOT Host A (${JSON.stringify(r3Launch)})`)
+  assert.equal(r3Launch.body.dir, BETA_DIR, `R3-1a: must use Host B dir (${JSON.stringify(r3Launch)})`)
+
+  // R3-1b. Plain shell on Host 3 (no herdr/tmux, cannot create) while Host 1 HAS running herdr sessions:
+  //        Alt+N must NOT silently switch to Host 1; shows hostNoSession error and disables Start;
+  //        user can still manually pick Host 1's session in the Session dropdown.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    plainShellHost3: true,
+    route: '/t/sess-plain3',
+  })
+  await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-1b: /t/sess-plain3 mounted')
+  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-1b: Alt+N from plain shell on Host 3')
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-field-err')) && Boolean(document.getElementById('new-agent-session-select'))`,
+    'R3-1b: shows hostNoSession alert and keeps session picker open',
+  )
+  const r3PlainState = await evalJson(`({
+    sessionBtn: document.getElementById('new-agent-session-select')?.textContent || '',
+    errText: document.querySelector('.new-agent-field-err')?.textContent || '',
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+  })`)
+  assert.ok(r3PlainState.errText.includes('plain-only'), `R3-1b: error must mention plain-only host (${JSON.stringify(r3PlainState)})`)
+  assert.equal(r3PlainState.sessionBtn.includes('101'), false, `R3-1b: must NOT auto-select Host 1 (${JSON.stringify(r3PlainState)})`)
+  assert.equal(r3PlainState.submitDisabled, true, 'R3-1b: Start must be disabled when terminal host cannot create mux')
+  // Pressing Enter on card & Ctrl+Enter must send zero requests
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1b: Enter must not launch on another host')
+  // User can manually pick Host 1 Main from the session dropdown
+  await evalJson(`document.getElementById('new-agent-session-select').click()`)
+  await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 1`, 'R3-1b: session listbox opened')
+  await evalJson(`(() => {
+    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main'));
+    if (!opt) throw new Error('Main option not found');
+    opt.click();
+  })()`)
+  await waitFor(
+    `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled`,
+    'R3-1b: manually picking another host clears error and enables Start',
+  )
+  await closeDialogViaEsc('R3-1b')
+
+  // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
+  //        while waiting for preflight must NOT cancel or overwrite frozen Claude start.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    host1StaleClaudeUnknown: true,
+    preflightMode: 'ok',
+  })
+  await setGate({ name: 'hosts', hold: true, resetArrivals: true })
+  await setGate({ name: 'models', hold: true, resetArrivals: true })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-2a: dialog opened with hosts/models/launchInfo gated')
+  await waitFor(
+    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.includes('Claude')`,
+    'R3-2a: initial card is Claude Code',
+  )
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-2a: Start entered busy preflight wait',
+  )
+  await waitForFn(
+    async () => {
+      const g = await getGates()
+      return g.hosts.arrivals >= 1 && g.models.arrivals >= 1 && g.launchInfo.arrivals >= 1
+    },
+    'R3-2a: hosts, models, and launchInfo all held at server gates',
+  )
+  // Release stale /api/hosts (claude=unknown, codex=installed) AND /agent-models while launchInfo is still held!
+  await setGate({ name: 'hosts', hold: false })
+  await setGate({ name: 'models', hold: false })
+  await waitForFn(
+    async () => {
+      const g = await getGates()
+      return g.hosts.pending === 0 && g.models.pending === 0
+    },
+    'R3-2a: hosts and models drained while launchInfo still held',
+  )
+  // Give React a frame to process hosts + models responses
+  await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+  const r3Mid2a = await evalJson(`({
+    checked: document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent || '',
+    busy: document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy'),
+  })`)
+  assert.ok(r3Mid2a.checked.includes('Claude'), `R3-2a: background stale hosts must NOT flip frozen Claude selection (${JSON.stringify(r3Mid2a)})`)
+  assert.equal(r3Mid2a.busy, 'true', `R3-2a: background stale hosts/models must NOT cancel waitingPreflight (${JSON.stringify(r3Mid2a)})`)
+  // Release live preflight (confirms Claude is installed) -> Claude launches!
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitForFn(
+    async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1,
+    'R3-2a: frozen Claude start completed after preflight released',
+  )
+  assert.equal(
+    (await getRequests()).filter((r) => r.kind === 'start-agent')[0].body.kind,
+    'claude',
+    'R3-2a: launched agent must be frozen claude',
+  )
+
+  // R3-2b. Session list refresh changing helper session while creating a new session
+  //        during preflight wait must NOT cancel the pending start.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+  })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-2b: dialog opened for new-session helper refresh')
+  // Wait for initial hosts so "New herdr session" option is available
+  await evalJson(`document.getElementById('new-agent-session-select').click()`)
+  await waitFor(
+    `[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`,
+    'R3-2b: New herdr session option available',
+  )
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await evalJson(`(() => {
+    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr'));
+    opt.click();
+  })()`)
+  await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-2b: new session name input rendered')
+  await evalJson(`(() => {
+    const inp = document.getElementById('new-agent-new-session-name');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'keep-me');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-2b: waitingPreflight active for new session',
+  )
+  await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'R3-2b: launchInfo held at gate')
+  // Trigger an immediate sessions refresh via visibilitychange that inserts sess-a0 ahead of sess-a1 (changing hostHelperSess!)
+  await setState({ extraSessionOnHost1: true })
+  await setGate({ name: 'sessions', hold: false, resetArrivals: true })
+  await evalJson(`document.dispatchEvent(new Event('visibilitychange'))`)
+  await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-2b: /api/sessions refreshed with sess-a0')
+  await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-2b: preflight still waiting (not timed out)')
+  assert.equal(
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy')`),
+    'true',
+    'R3-2b: background session list refresh changing helper session must NOT cancel waitingPreflight',
+  )
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitForFn(
+    async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1,
+    'R3-2b: new session creation and agent start completed after launchInfo release',
+  )
+  const r3bCreates = (await getRequests()).filter((r) => r.kind === 'create-session')
+  assert.equal(r3bCreates.length, 1, 'R3-2b: created one new herdr session')
+  assert.equal(r3bCreates[0].body.open?.name, 'keep-me', 'R3-2b: created session used frozen name keep-me')
+
+  // R3-2c. Preflight confirms frozen Claude is missing while Codex is installed:
+  //        must NOT launch and MUST display a field error under Agent explaining why.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    preflightMode: 'missing_agent',
+  })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-2c: dialog opened for missing_agent preflight stop')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-2c: Start waiting for preflight',
+  )
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    'R3-2c: wait settled after missing_agent preflight',
+  )
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-field-err'))`,
+    'R3-2c: field error shown when frozen agent is confirmed missing by preflight',
+  )
+  const r3cErr = await evalJson(`document.querySelector('.new-agent-field-err')?.textContent || ''`)
+  assert.ok(r3cErr.includes('Claude'), `R3-2c: field error must name blocked Claude agent (${r3cErr})`)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-2c: zero start-agent requests when frozen kind missing')
+  await closeDialogViaEsc('R3-2c')
+
+  // R3-3. Editing newSessionName AND every launch-request editable field during waitingPreflight
+  //       cancels the pending start immediately so stale values are never sent.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+  })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-3: dialog opened for newSessionName edit cancel')
+  await evalJson(`document.getElementById('new-agent-session-select').click()`)
+  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3: New herdr option')
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+  await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-3: new session name input ready')
+  await evalJson(`(() => {
+    const inp = document.getElementById('new-agent-new-session-name');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'old');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-3: waitingPreflight active with newSessionName=old',
+  )
+  // Edit newSessionName from "old" to "new" while waiting -> must cancel!
+  await evalJson(`(() => {
+    const inp = document.getElementById('new-agent-new-session-name');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'new');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    'R3-3: editing newSessionName cancelled waitingPreflight immediately',
+  )
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitForFn(async () => (await getGates()).launchInfo.pending === 0, 'R3-3: launchInfo drained after newSessionName cancel')
+  await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+  assert.equal((await getRequests()).filter((r) => r.kind === 'create-session').length, 0, 'R3-3: cancelled start must not create session with old name')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-3: cancelled start must not start agent')
+  // Now submit with "new" -> must send name "new"!
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await waitForFn(async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1, 'R3-3: second submit launches with new name')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'create-session')[0].body.open?.name, 'new', 'R3-3: created session must use updated name "new"')
+
+  // Exhaustive per-field cancellation check across all editable launch-request fields:
+  const editableCancelFields = [
+    {
+      name: 'dir',
+      edit: async () => {
+        await evalJson(`(() => {
+          const inp = document.getElementById('new-agent-dir-input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '${CUR_CONVO_DIR}/edit');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+      },
+    },
+    {
+      name: 'kind',
+      edit: async () => {
+        await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[1].click()`)
+      },
+    },
+    {
+      name: 'model',
+      edit: async () => {
+        await evalJson(`document.getElementById('new-agent-model-select').click()`)
+        await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'R3-3 model menu')
+        await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((el) => /custom/i.test(el.textContent || '')).click()`)
+      },
+    },
+    {
+      name: 'customModel',
+      setup: async () => {
+        await evalJson(`document.getElementById('new-agent-model-select').click()`)
+        await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'R3-3 customModel setup menu')
+        await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((el) => /custom/i.test(el.textContent || '')).click()`)
+        await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 customModel input')
+      },
+      edit: async () => {
+        await evalJson(`(() => {
+          const inp = document.querySelector('.new-agent-model-custom');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'my-model');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+      },
+    },
+    {
+      name: 'label',
+      setup: async () => {
+        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
+        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for label')
+      },
+      edit: async () => {
+        await evalJson(`(() => {
+          const inp = document.querySelector('#new-agent-more-panel input.input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'custom-lbl');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+      },
+    },
+    {
+      name: 'worktree',
+      setup: async () => {
+        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
+        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktree')
+      },
+      edit: async () => {
+        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
+      },
+    },
+    {
+      name: 'worktreeBranch',
+      setup: async () => {
+        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
+        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktreeBranch')
+        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
+        await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
+      },
+      edit: async () => {
+        await evalJson(`(() => {
+          const inp = document.querySelector('.new-agent-wt-branch input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'feat/x');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+      },
+    },
+    {
+      name: 'first',
+      setup: async () => {
+        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
+        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for first')
+      },
+      edit: async () => {
+        await evalJson(`(() => {
+          const ta = document.querySelector('#new-agent-more-panel textarea.input');
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'hello');
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`)
+      },
+    },
+    {
+      name: 'session',
+      edit: async () => {
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 session listbox')
+        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+      },
+    },
+    {
+      name: 'newSessionHost',
+      setup: async () => {
+        await evalJson(`document.getElementById('new-agent-session-select').click()`)
+        await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3 New herdr for host test')
+        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-new-host-select'))`, 'R3-3 new host select ready')
+      },
+      edit: async () => {
+        await evalJson(`document.getElementById('new-agent-new-host-select').click()`)
+        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 new host listbox')
+        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('beta-host')).click()`)
+      },
+    },
+    {
+      name: 'tab',
+      edit: async () => {
+        await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+      },
+    },
+  ]
+  for (const fieldCase of editableCancelFields) {
+    await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false })
+    await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+    await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+    await waitForDialogOpen(`R3-3 cancel field=${fieldCase.name}`)
+    if (fieldCase.setup) await fieldCase.setup()
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await waitFor(
+      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+      `R3-3 field=${fieldCase.name}: waitingPreflight active`,
+    )
+    await fieldCase.edit()
+    await waitFor(
+      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+      `R3-3 field=${fieldCase.name}: editing field cancelled waitingPreflight`,
+    )
+    await setGate({ name: 'launchInfo', hold: false })
+    await waitForFn(async () => (await getGates()).launchInfo.pending === 0, `R3-3 field=${fieldCase.name}: gate drained`)
+    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    assert.equal(
+      (await getRequests()).filter((r) => r.kind === 'start-agent' || r.kind === 'create-session').length,
+      0,
+      `R3-3 field=${fieldCase.name}: editing field during preflight wait must send zero create/start requests`,
+    )
+  }
+
+  // R3-4. Rapidly editing dir A -> Ax -> A while A's preflight is in-flight, then pressing Start:
+  //       Reused promise must apply not_found result to UI so field error is shown and Start is disabled.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    preflightMode: 'missing_dir',
+  })
+  await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-4: dir A -> Ax -> A in-flight reuse')
+  await waitForFn(async () => (await getGates()).launchInfo.arrivals === 1, 'R3-4: first launchInfo for dir A held at gate')
+  // Rapidly mutate A -> Ax -> A synchronously before 180ms debounce fires
+  await evalJson(`(() => {
+    const inp = document.getElementById('new-agent-dir-input');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const orig = inp.value;
+    setter.call(inp, orig + 'x');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    setter.call(inp, orig);
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  assert.equal((await getGates()).launchInfo.arrivals, 1, 'R3-4: no second launchInfo sent for transient Ax')
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await waitFor(
+    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    'R3-4: Start entered waitingPreflight reusing in-flight promise for A',
+  )
+  await setGate({ name: 'launchInfo', hold: false })
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`,
+    'R3-4: reused in-flight not_found must display field error and disable Start',
+  )
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-4: zero start-agent requests on not_found')
+  await closeDialogViaEsc('R3-4')
+
+  // R3-5. Legacy global corral.newAgentDirs must NOT become Host 2's default dir
+  //       (Host 2 running agent dir BETA_DIR wins), while legacy dir remains at end of recent menu.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    route: '/t/sess-b',
+    seedStorage: {
+      'corral.u.1.newAgentDirs': JSON.stringify(['/srv/legacy-host-a-only']),
+    },
+  })
+  await waitFor(`Boolean(document.querySelector('.term-bar button'))`, 'R3-5: /t/sess-b mounted')
+  await evalJson(`document.querySelector('.term-bar button').focus()`)
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-5: legacy global dir vs Host B default')
+  assert.equal(
+    await evalJson(`document.getElementById('new-agent-dir-input')?.value`),
+    BETA_DIR,
+    'R3-5: Host B default dir must be its own running agent dir, NOT legacy global dir from Host A',
+  )
+  await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`, 'R3-5: recent dir menu opened')
+  const r3RecentLabels = await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim())`)
+  assert.ok(r3RecentLabels[0].includes('beta-service'), `R3-5: Host B dir first in recent menu (${JSON.stringify(r3RecentLabels)})`)
+  assert.ok(r3RecentLabels[r3RecentLabels.length - 1].includes('legacy-host-a-only'), `R3-5: legacy global dir at end of recent menu (${JSON.stringify(r3RecentLabels)})`)
+  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await closeDialogViaEsc('R3-5')
+
+  // R3-6. When all agents are missing, pressing Enter on Re-check keeps focus on Re-check
+  //       via aria-disabled (never disabled, never jumps to .access-tier-copy), deduplicates
+  //       double-Enter during probe, and keeps focus on Re-check after probe completes.
+  await openAgentsPage({
+    lang: 'en',
+    theme: 'light',
+    width: 1440,
+    height: 900,
+    mobile: false,
+    preflightMode: 'all_missing',
+  })
+  await setGate({ name: 'probe', hold: true, resetArrivals: true })
+  await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+  await waitForDialogOpen('R3-6: all_missing recheck focus retention')
+  await waitFor(
+    `Boolean(document.querySelector('.new-agent-none-box')) && Boolean(document.activeElement?.closest('.new-agent-none-box .access-tier-acts'))`,
+    'R3-6: initial focus on Re-check button inside none-box',
+  )
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitForFn(async () => (await getGates()).probe.arrivals === 1, 'R3-6: probe request held at gate')
+  const r3RecheckBusy = await evalJson(`(() => {
+    const btn = document.querySelector('.new-agent-none-box .access-tier-acts button');
+    return {
+      disabled: btn?.disabled,
+      ariaDisabled: btn?.getAttribute('aria-disabled'),
+      ariaBusy: btn?.getAttribute('aria-busy'),
+      isFocused: document.activeElement === btn,
+      isCopyFocused: Boolean(document.activeElement?.classList?.contains('access-tier-copy')),
+      activeTag: document.activeElement?.tagName,
+    };
+  })()`)
+  assert.equal(r3RecheckBusy.disabled, false, `R3-6: Re-check must NOT use disabled during probe (${JSON.stringify(r3RecheckBusy)})`)
+  assert.equal(r3RecheckBusy.ariaDisabled, 'true', `R3-6: Re-check must set aria-disabled=true during probe (${JSON.stringify(r3RecheckBusy)})`)
+  assert.equal(r3RecheckBusy.isFocused, true, `R3-6: focus must stay on Re-check during probe (${JSON.stringify(r3RecheckBusy)})`)
+  assert.equal(r3RecheckBusy.isCopyFocused, false, 'R3-6: focus must NEVER jump to copy-command button')
+  // Pressing Enter a second time while probe is in-flight must NOT fire a duplicate probe
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+  assert.equal((await getGates()).probe.arrivals, 1, 'R3-6: second Enter during probe must be deduplicated')
+  await setGate({ name: 'probe', hold: false })
+  await waitFor(
+    `document.querySelector('.new-agent-none-box .access-tier-acts button')?.getAttribute('aria-disabled') !== 'true'`,
+    'R3-6: probe completed and aria-disabled cleared',
+  )
+  const r3RecheckAfter = await evalJson(`(() => {
+    const btn = document.querySelector('.new-agent-none-box .access-tier-acts button');
+    return {
+      isFocused: document.activeElement === btn,
+      isCopyFocused: Boolean(document.activeElement?.classList?.contains('access-tier-copy')),
+    };
+  })()`)
+  assert.equal(r3RecheckAfter.isFocused, true, `R3-6: focus must remain on Re-check after probe completes (${JSON.stringify(r3RecheckAfter)})`)
+  assert.equal(r3RecheckAfter.isCopyFocused, false, 'R3-6: focus must NOT move to copy button after probe')
+  await closeDialogViaEsc('R3-6')
 
   // =========================================================================
   // 11. Geometry matrix: 390 / 820 / 1440 x zh-CN / en x light / dark x 5 / 4 / 3

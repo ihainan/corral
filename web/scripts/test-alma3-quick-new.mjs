@@ -141,7 +141,9 @@ const policy = await loadTs('../src/terminal/newAgentPolicy.ts')
     policy.dedupeHostDirs(['/home/alice/api', '/home/alice/api/', '~/api', '~/api/', '/srv/work']),
     ['/home/alice/api', '~/api', '/srv/work'],
   )
-  // Item 9: last-used folder on host goes before running agent's folder.
+  // Item 9 & Round 3 Item 5: owned last-used folder on host goes before running
+  // agent's folder; legacy global corral.newAgentDirs never overrides another
+  // host's default folder and stays at the end of the recent menu.
   {
     const mem = new Map()
     const store = { get: (k) => mem.get(k) ?? null, set: (k, v) => mem.set(k, v) }
@@ -154,15 +156,33 @@ const policy = await loadTs('../src/terminal/newAgentPolicy.ts')
     }
     assert.deepEqual(policy.computeHostDirs(sess, store), ['/srv/last-used', '/srv/running-first'])
     assert.equal(policy.computeHostDefaultDir(sess, store), '/srv/last-used')
+
+    store.set(policy.LEGACY_RECENT_DIRS_KEY, JSON.stringify(['/srv/host-a-legacy']))
+    const hostBSess = {
+      id: 's8',
+      host_id: 8,
+      persistence: 'herdr',
+      meta: { t: 'herdr', workspaces: [{ agents: [{ pane_id: 'w2:p1', cwd: '/srv/host-b-running' }] }] },
+    }
+    assert.equal(policy.computeHostDefaultDir(hostBSess, store), '/srv/host-b-running')
+    assert.deepEqual(policy.computeHostDirs(hostBSess, store), ['/srv/host-b-running', '/srv/host-a-legacy'])
+    const hostCEmpty = { id: 's9', host_id: 9, persistence: 'herdr', meta: { t: 'herdr', workspaces: [] } }
+    assert.equal(policy.computeHostDefaultDir(hostCEmpty, store), '~/')
+    assert.deepEqual(policy.computeHostDirs(hostCEmpty, store), ['/srv/host-a-legacy'])
   }
-  // Item 6: buildTerminalNewAgentAsk targets terminal's host & mux session without leaking convo dir.
+  // Item 6 & Round 3 Item 1: buildTerminalNewAgentAsk always preserves terminalSessionId
+  // even when session metadata has not loaded yet.
   assert.deepEqual(
-    policy.buildTerminalNewAgentAsk({ id: 'sess-b', host_id: 2, host_name: 'beta', persistence: 'herdr' }),
-    { hostId: 2, hostName: 'beta', sessionId: 'sess-b', lockHost: false, skipCurrentDir: true },
+    policy.buildTerminalNewAgentAsk({ id: 'sess-b', host_id: 2, host_name: 'beta', persistence: 'herdr' }, 'sess-b'),
+    { hostId: 2, hostName: 'beta', sessionId: 'sess-b', terminalSessionId: 'sess-b', lockHost: false, skipCurrentDir: true },
   )
   assert.deepEqual(
-    policy.buildTerminalNewAgentAsk({ id: 'plain-b', host_id: 2, host_name: 'beta', persistence: 'none' }),
-    { hostId: 2, hostName: 'beta', sessionId: undefined, lockHost: false, skipCurrentDir: true },
+    policy.buildTerminalNewAgentAsk({ id: 'plain-b', host_id: 2, host_name: 'beta', persistence: 'none' }, 'plain-b'),
+    { hostId: 2, hostName: 'beta', sessionId: undefined, terminalSessionId: 'plain-b', lockHost: false, skipCurrentDir: true },
+  )
+  assert.deepEqual(
+    policy.buildTerminalNewAgentAsk(undefined, 'sess-pending'),
+    { terminalSessionId: 'sess-pending', lockHost: false, skipCurrentDir: true },
   )
   // Item 12: dead symbols removed
   assert.equal('NEW_AGENT_ARIA_KEY' in policy, false, 'unused NEW_AGENT_ARIA_KEY must be removed')

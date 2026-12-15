@@ -112,13 +112,20 @@ const agentOrder = await loadTS('../src/terminal/agentOrder.ts')
   assert.equal(policy.computeHostDefaultDir(sess25, store), '/work/tmux-only', 'falls back to running agent folder when host has no recent folders')
   assert.equal(policy.computeHostDefaultDir(sess30, store), '~/')
 
-  // C08 fallback: legacy corral.newAgentDirs is used when a host has no entry yet in corral.newAgentDirsByHost.
+  // C08 fallback: legacy corral.newAgentDirs has no host ownership — it stays
+  // available at the end of the recent-folders menu as a manual choice, but
+  // NEVER becomes a host's default folder (neither ahead of a running agent's
+  // folder nor replacing ~/ when the host has no history of its own).
   store.set(policy.LEGACY_RECENT_DIRS_KEY, JSON.stringify(['/legacy/repo-1', '/legacy/repo-2']))
   assert.deepEqual(policy.readRecentDirsForHost(store, 30), ['/legacy/repo-1', '/legacy/repo-2'])
   assert.deepEqual(policy.readRecentDirsForHost(store, 10), ['/srv/host10-app'])
-  assert.equal(policy.computeHostDefaultDir(sess30, store), '/legacy/repo-1')
+  assert.equal(policy.computeHostDefaultDir(sess25, store), '/work/tmux-only', 'running agent dir on host must beat legacy global dir')
+  assert.deepEqual(policy.computeHostDirs(sess25, store), ['/work/tmux-only', '/legacy/repo-1', '/legacy/repo-2'], 'legacy global dirs belong at the end of recent menu')
+  assert.equal(policy.computeHostDefaultDir(sess30, store), '~/', 'legacy global dir must never be used as default dir for a host without owned history')
+  assert.deepEqual(policy.computeHostDirs(sess30, store), ['/legacy/repo-1', '/legacy/repo-2'], 'legacy global dirs remain selectable in recent menu')
   policy.writeRecentDirForHost(store, 30, '/srv/host30-fresh')
   assert.deepEqual(policy.readRecentDirsForHost(store, 30), ['/srv/host30-fresh'])
+  assert.equal(policy.computeHostDefaultDir(sess30, store), '/srv/host30-fresh')
 
   // C09 path format check
   for (const ok of ['~', '~/', '~/repo', '/srv/app', '/']) {

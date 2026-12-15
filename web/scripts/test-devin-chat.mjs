@@ -39,7 +39,7 @@ assert.match(chatSrc, /convo\.bind\.agent === 'devin'/, 'viaConvo / live fallbac
 
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 assert.equal(/firstField\s*=\s*kind === 'devin'\s*\?\s*null/.test(newAgentSrc), false, 'first message field must be available for Devin')
-assert.match(newAgentSrc, /useKind === 'devin' && !useResume && first\.trim\(\) \? \{ prompt: first\.trim\(\) \}/, 'new Devin must pass initial prompt via startup arg body.prompt')
+assert.match(newAgentSrc, /(?:snap\.)?useKind === 'devin' && !(?:snap\.)?useResume && (?:snap\.useFirst|first)\.trim\(\) \? \{ prompt: (?:snap\.useFirst|first)\.trim\(\) \}/, 'new Devin must pass initial prompt via startup arg body.prompt')
 
 // 2. Sidebar & conversation status reconciliation upgrades Devin waiting -> blocked ("等你").
 const rec = reconcileAgentStatus({

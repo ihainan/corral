@@ -1108,7 +1108,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   useEffect(() => {
     const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
-      if (ask && (ask.hostId || ask.sessionId || ask.dir || ask.kind)) {
+      if (ask && (ask.hostId || ask.sessionId || ask.terminalSessionId || ask.dir || ask.kind)) {
         setNewAgent(ask)
       } else {
         setNewAgent(true)
@@ -3603,15 +3603,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setBroadcastOpen(false)}
         />
       )}
-      {newAgent && sessions && (
+      {newAgent && (sessions || (typeof newAgent === 'object' && 'terminalSessionId' in newAgent && !!newAgent.terminalSessionId)) && (
         <NewAgentDialog
-          sessions={sessions}
+          sessions={sessions ?? []}
+          sessionsLoaded={sessions !== null}
           parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
           currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
+          terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
           initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
           initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
           lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}

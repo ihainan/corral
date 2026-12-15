@@ -326,7 +326,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const openNewAgent = (host?: { id: number; name: string }) => {
         const termMatch = !host ? match('/t/:id', path) : null
         const termSess = termMatch ? (sessions?.find((x) => x.id === termMatch.id) ?? knownSession(termMatch.id)) : null
-        const ask = host ? { hostId: host.id, hostName: host.name } : buildTerminalNewAgentAsk(termSess)
+        const ask = host ? { hostId: host.id, hostName: host.name } : termMatch ? buildTerminalNewAgentAsk(termSess, termMatch.id) : undefined
         if (path === '/agents') {
           askNewAgent(ask)
         } else {
