@@ -162,7 +162,7 @@ function createMockServerState() {
   const makeHosts = () => {
     if (hostsMode === 'empty') return []
     if (hostsMode === 'single') {
-      return [baseHost(101, 'dev-box', '10.0.0.11')]
+      return [baseHost(101, 'app-box', '10.0.0.11')]
     }
     if (hostsMode === 'plain') {
       return [
@@ -176,7 +176,7 @@ function createMockServerState() {
       return [
         baseHost(1, 'prod', '10.0.1.10', { last_connected_at: nowSec - 600 }),
         baseHost(2, 'prod', '10.0.1.20', { last_connected_at: nowSec - 1200 }),
-        baseHost(3, 'dev-box', '10.0.1.30', { last_connected_at: nowSec - 1800 }),
+        baseHost(3, 'app-box', '10.0.1.30', { last_connected_at: nowSec - 1800 }),
       ]
     }
     if (hostsMode === 'many') {
@@ -188,7 +188,7 @@ function createMockServerState() {
     }
     // 'multi' (matches mock look closely)
     return [
-      baseHost(101, 'dev-box', '10.0.0.11', { last_connected_at: nowSec - 120 }),
+      baseHost(101, 'app-box', '10.0.0.11', { last_connected_at: nowSec - 120 }),
       baseHost(230, 'build-box', '10.0.0.12', { last_connected_at: nowSec - 86400 * 10 }),
       baseHost(129, 'staging', '10.0.0.13', { last_connected_at: nowSec - 2400 }),
     ]
@@ -222,7 +222,7 @@ function createMockServerState() {
         {
           id: 'sess-single-1',
           host_id: 101,
-          host_name: 'dev-box',
+          host_name: 'app-box',
           state: 'running',
           persistence: 'herdr',
           mux_session: 'default',
@@ -231,7 +231,7 @@ function createMockServerState() {
           viewers: 1,
           cols: 120,
           rows: 40,
-          title: 'dev-box',
+          title: 'app-box',
           meta: {
             t: 'herdr',
             session: 'default',
@@ -267,7 +267,7 @@ function createMockServerState() {
       {
         id: 'sess-101-1',
         host_id: 101,
-        host_name: 'dev-box',
+        host_name: 'app-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'docs-site',
@@ -288,7 +288,7 @@ function createMockServerState() {
       {
         id: 'sess-101-2',
         host_id: 101,
-        host_name: 'dev-box',
+        host_name: 'app-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'default',
@@ -309,7 +309,7 @@ function createMockServerState() {
       {
         id: 'sess-101-3',
         host_id: 101,
-        host_name: 'dev-box',
+        host_name: 'app-box',
         state: 'running',
         persistence: 'herdr',
         mux_session: 'web-shop-3',
@@ -536,7 +536,7 @@ function createMockServerState() {
     const sessMatch = /^\/api\/sessions\/([^/]+)$/.exec(p)
     if (sessMatch && req.method === 'GET') {
       const s = makeSessions().find((x) => x.id === sessMatch[1])
-      return sendJson(res, s || { id: sessMatch[1], host_id: 101, host_name: 'dev-box', state: 'running', persistence: 'herdr', created_at: nowSec, viewers: 1, cols: 120, rows: 40, title: 'dev-box' })
+      return sendJson(res, s || { id: sessMatch[1], host_id: 101, host_name: 'app-box', state: 'running', persistence: 'herdr', created_at: nowSec, viewers: 1, cols: 120, rows: 40, title: 'app-box' })
     }
     return sendJson(res, {})
   }
@@ -914,7 +914,7 @@ try {
     hint: el.querySelector('.menu-hint')?.textContent ?? null,
   }))`)
   assert.deepEqual(dupItems, [
-    { label: 'dev-box', hint: null },
+    { label: 'app-box', hint: null },
     { label: 'prod', hint: 'dev@10.0.1.10' },
     { label: 'prod', hint: 'dev@10.0.1.20' },
   ])
@@ -925,7 +925,7 @@ try {
   await evalJson(`(() => {
     const inp = document.querySelector('.hosts-search input')
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
-    setter.call(inp, 'dev-box')
+    setter.call(inp, 'app-box')
     inp.dispatchEvent(new Event('input', { bubbles: true }))
   })()`)
   await waitFor('document.querySelectorAll("li[data-host]").length === 0 && document.querySelectorAll("[aria-labelledby=hosts-live-title] .hosts-item").length > 0', 'search filtered hosts while keeping running session match')
