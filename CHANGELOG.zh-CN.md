@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:54368dc2f838 -->
+<!-- i18n-source: CHANGELOG.md sha256:2f600d1e7432 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -69,6 +69,7 @@
 
 ### 修复
 
+- 被升级为 CLI 子智能体（Antigravity、Codex、Claude Code、Devin、OpenCode）的后台命令不再在对话顶栏后台胶囊与输入框上方运行条之间重复显示，也不再在顶栏状态后缀、侧边栏行计数与子项、会话卡片、手机后台面板、详情面板步进器及命令面板中被重复计数：`resolveHeaderBgBadge`、`countUncoveredLiveBgItems`、`isBgBadgeCoveredByRunningStrip`、`reconcileBgSummaryWithRunning`、`summarizeBgTasks`、`splitRowTasks`、`countBgWork` 与 `buildWorkItems` 现统一按同一套已升级任务标识规则比对（原命令 task ID 与升级后的子智能体 ID 任一匹配均视为同一项）。对话顶栏胶囊现仅反映运行条尚未覆盖的后台项：运行中数字仅计未被运行条覆盖的部分（运行条隐藏时全部计入，且不将已结束项计入运行中数字）；当运行中项已全部由运行条覆盖且仅剩已结束待查看项时，胶囊切换为无运行圆点的中性样式「已结束 N」（点击仍打开现有后台列表）；两者均无时不显示胶囊。
 - 下拉菜单、右键菜单与对话图片悬停预览（`ListboxSelect`、`Menu`/`MenuLayer` 弹出层及对话 `PicChip` 悬停卡片）不再被无关元素的滚动事件立即关闭——例如在「新智能体」对话框中聚焦含长路径的目录输入框后点击「在哪个会话里」下拉框时输入框失焦复位 `scrollLeft`，或后台侧栏列表与对话区自动滚动：捕获阶段滚动关闭现仅在文档滚动元素或触发器的严格祖先发生滚动时触发，弹出层自身内部滚动及与触发器无祖先关系的滚动容器不再误关菜单。
 - 运行状态条的计时前不再多出一个孤立的「·」。
 - 修复主机页**正在运行**列表及打开主机时的运行中会话选择器在多个会话共享相同 `created_at` 时间戳（例如重启后同时恢复的会话）或多次刷新时随机重排并持续播放 FLIP 滑动动画的问题：`term.Manager.List`、`term.Manager.SharedWith`、`term.Manager.Running` 与 `term.Manager.trimEnded` 现以会话 ID 作为确定性次级排序键（`sort.SliceStable`），同时全仓为前端主机页运行中列表（`Hosts`）、终端会话切换/滑动（`Terminal`）、智能体列表（`listAgents`）、展开的空闲子项、后台命令与子智能体列表、继续会话搜索、录屏筛选项、端口转发列表、模型/文件/目录选择器、管理后台拒绝原因标签、评审批注及内部缓存淘汰排序统一补齐确定性次级键。
