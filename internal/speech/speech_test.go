@@ -401,16 +401,19 @@ func TestOpenAICompatAdapterSenseVoiceAndErrorMapping(t *testing.T) {
 	t.Run("upstream 402 and 500 error codes", func(t *testing.T) {
 		cases := []struct {
 			status   int
+			body     string
 			wantCode string
 		}{
-			{http.StatusForbidden, CodeProviderAuth},
-			{http.StatusPaymentRequired, CodeProviderQuota},
-			{http.StatusInternalServerError, CodeUpstreamError},
+			{http.StatusForbidden, `{"error":"upstream fail"}`, CodeProviderAuth},
+			{http.StatusPaymentRequired, `{"error":"upstream fail"}`, CodeProviderQuota},
+			{http.StatusTooManyRequests, `{"error":{"code":"insufficient_quota","type":"insufficient_quota"}}`, CodeProviderQuota},
+			{http.StatusTooManyRequests, `{"error":{"code":"rate_limit_exceeded"}}`, CodeUpstreamError},
+			{http.StatusInternalServerError, `{"error":"upstream fail"}`, CodeUpstreamError},
 		}
 		for _, tc := range cases {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(`{"error":"upstream fail"}`))
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			_, err := Transcribe(context.Background(), srv.Client(), Conn{
 				Adapter: AdapterOpenAICompat,
@@ -424,6 +427,9 @@ func TestOpenAICompatAdapterSenseVoiceAndErrorMapping(t *testing.T) {
 			}
 			if ce.Code != tc.wantCode || ce.HTTPStatus != http.StatusBadGateway || ce.UpstreamStatus != tc.status {
 				t.Fatalf("status %d: got %+v, want code %q", tc.status, ce, tc.wantCode)
+			}
+			if tc.wantCode == CodeProviderQuota && !strings.Contains(ce.UserMessage(), "quota") {
+				t.Fatalf("status %d: quota error got user message %q", tc.status, ce.UserMessage())
 			}
 		}
 	})
