@@ -224,16 +224,16 @@ function createMockServer() {
   let seq = 1
 
   const agentSpecs = [
-    { id: 'w1:p1', title: 'Team K8s Cluster Ops', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/corral-work' },
-    { id: 'w1:p2', title: 'Agent Platform Dev', agent: 'claude', status: 'working', cwd: '/home/ihainan/projects/corral-api' },
-    { id: 'w1:p3', title: 'Model Hub Diagnose', agent: 'codex', status: 'idle', cwd: '/home/ihainan/projects/model-hub' },
-    { id: 'w1:p4', title: 'Gateway Latency Trace', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/gateway' },
-    { id: 'w1:p5', title: 'Frontend Menu Alignment', agent: 'codex', status: 'idle', cwd: '/home/ihainan/projects/corral-web' },
-    { id: 'w1:p6', title: 'Billing Quota Audit', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/billing' },
-    { id: 'w1:p7', title: 'Storage Sync Verification', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/storage' },
-    { id: 'w1:p8', title: 'Release Pipeline Checks', agent: 'codex', status: 'idle', cwd: '/home/ihainan/projects/release' },
-    { id: 'w1:p9', title: 'Telemetry Dashboard Fix', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/telemetry' },
-    { id: 'w1:p10', title: 'Auth Session Cleanup', agent: 'claude', status: 'idle', cwd: '/home/ihainan/projects/auth' },
+    { id: 'w1:p1', title: 'Fix login redirect', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/sample-app' },
+    { id: 'w1:p2', title: 'Add export button', agent: 'claude', status: 'working', cwd: '/home/dev/projects/sample-api' },
+    { id: 'w1:p3', title: 'Trace slow query', agent: 'codex', status: 'idle', cwd: '/home/dev/projects/reports' },
+    { id: 'w1:p4', title: 'Update API docs', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/gateway' },
+    { id: 'w1:p5', title: 'Frontend Menu Alignment', agent: 'codex', status: 'idle', cwd: '/home/dev/projects/sample-web' },
+    { id: 'w1:p6', title: 'Review invoice form', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/billing' },
+    { id: 'w1:p7', title: 'Storage Sync Verification', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/storage' },
+    { id: 'w1:p8', title: 'Release Pipeline Checks', agent: 'codex', status: 'idle', cwd: '/home/dev/projects/release' },
+    { id: 'w1:p9', title: 'Telemetry Dashboard Fix', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/telemetry' },
+    { id: 'w1:p10', title: 'Auth Session Cleanup', agent: 'claude', status: 'idle', cwd: '/home/dev/projects/auth' },
   ]
 
   const hosts = [
@@ -242,7 +242,7 @@ function createMockServer() {
       name: 'prod-node-101',
       address: '10.0.0.101',
       port: 22,
-      username: 'ihainan',
+      username: 'dev',
       auth: 'key',
       credential_id: 1,
       host_key_trusted: true,
@@ -259,7 +259,7 @@ function createMockServer() {
       name: 'staging-node-202',
       address: '10.0.0.202',
       port: 22,
-      username: 'ihainan',
+      username: 'dev',
       auth: 'key',
       credential_id: 1,
       host_key_trusted: true,
@@ -511,8 +511,8 @@ function createMockServer() {
             },
           },
           recent_dirs: [
-            '/home/ihainan/projects/corral-work',
-            '/home/ihainan/projects/corral-monorepo-workspace/packages/web/src/components',
+            '/home/dev/projects/sample-app',
+            '/home/dev/projects/sample-monorepo-workspace/packages/web/src/components',
             '/srv/beta-service',
           ],
           preflight: {
@@ -537,7 +537,7 @@ function createMockServer() {
       if (rest === 'agent-modes') return sendJson(res, { modes: ['default', 'plan', 'acceptEdits'] })
       if (rest === 'quota') return sendJson(res, { available: false })
       if (rest === 'git') return sendJson(res, { ok: false })
-      if (rest === 'files') return sendJson(res, { dir: '/home/ihainan/projects/corral-work', entries: [] })
+      if (rest === 'files') return sendJson(res, { dir: '/home/dev/projects/sample-app', entries: [] })
       if (rest === 'bg-commands') return sendJson(res, { commands: [] })
       return sendJson(res, { ok: true })
     }
