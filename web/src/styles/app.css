@@ -400,7 +400,8 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
   flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
   padding: 6px; display: flex; flex-direction: column; gap: 2px; outline: none;
 }
-.quick-new-list:focus-visible .quick-new-row.is-selected { outline: 1px solid var(--accent); outline-offset: -1px; }
+.quick-new-list:focus-visible { outline: none; box-shadow: none; }
+.quick-new-list.is-kbd:focus-visible .quick-new-row.is-selected { outline: 1px solid var(--accent); outline-offset: -1px; }
 .quick-new-item-wrap { display: flex; flex-direction: column; min-width: 0; }
 .quick-new-row {
   width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 0; border-radius: var(--r);

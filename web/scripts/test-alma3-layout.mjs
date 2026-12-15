@@ -622,6 +622,49 @@ async function runBrowserChecks(bin) {
         const uninstalledFilters = [...dlg.querySelectorAll('.quick-new-row.is-uninstalled .quick-new-ic')].map((el) => getComputedStyle(el).filter);
         const blockedFilters = [...dlg.querySelectorAll('.quick-new-row.is-blocked .quick-new-ic')].map((el) => getComputedStyle(el).filter);
         const blockedCount = dlg.querySelectorAll('.quick-new-row.is-blocked').length;
+        const headEl = dlg.querySelector('.quick-new-head');
+        const listEl = dlg.querySelector('.quick-new-list');
+        const alertBox = dlg.querySelector('.quick-new-alert');
+        const accentColor = parseColor(getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()) ||
+          (() => {
+            const probe = document.createElement('span');
+            probe.style.color = 'var(--accent)';
+            dlg.appendChild(probe);
+            const c = parseColor(getComputedStyle(probe).color);
+            probe.remove();
+            return c;
+          })();
+        const isAccentLike = (str) => {
+          if (!str || str === 'none') return false;
+          const matches = [...str.matchAll(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/g)];
+          return matches.some((m) => {
+            const a = m[4] === undefined ? 1 : +m[4];
+            if (a < 0.05 || !accentColor) return false;
+            return Math.abs(+m[1] - accentColor.r) < 40 && Math.abs(+m[2] - accentColor.g) < 40 && Math.abs(+m[3] - accentColor.b) < 40;
+          });
+        };
+        const headStyle = headEl ? getComputedStyle(headEl) : null;
+        const listStyle = listEl ? getComputedStyle(listEl) : null;
+        const alertStyle = alertBox ? getComputedStyle(alertBox) : null;
+        // Check no element or accent-colored border/box-shadow sits between header and list after loading completes
+        const headerListAccentLine =
+          (headStyle && (isAccentLike(headStyle.borderBottomColor) || isAccentLike(headStyle.boxShadow))) ||
+          (alertStyle && (isAccentLike(alertStyle.borderTopColor) || isAccentLike(alertStyle.borderBottomColor) || isAccentLike(alertStyle.boxShadow))) ||
+          (listStyle && (isAccentLike(listStyle.borderTopColor) || isAccentLike(listStyle.boxShadow) || (listStyle.outlineStyle !== 'none' && isAccentLike(listStyle.outlineColor)))) ||
+          false;
+        const shellChildrenBetween = headEl && listEl
+          ? [...dlg.querySelector('.quick-new-shell').children].filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.top >= headEl.getBoundingClientRect().bottom - 1 && r.bottom <= listEl.getBoundingClientRect().top + 1 && el !== alertBox;
+            }).length
+          : 0;
+        const activeEl = document.activeElement;
+        const activeRole = activeEl ? activeEl.getAttribute('role') : null;
+        const activeClass = activeEl ? String(activeEl.className || '') : '';
+        const navFocusVisible = navBtns.some((b) => b.matches(':focus-visible'));
+        const listFocusVisible = !!(listEl && listEl.matches(':focus-visible'));
+        const selectedRowEl = dlg.querySelector('.quick-new-row.is-selected');
+        const selectedRowOutline = selectedRowEl ? getComputedStyle(selectedRowEl).outlineStyle : 'none';
         const composer = document.querySelector('.convo-compose, .composer, .convo-dock');
         const overlayZ = overlay ? Number(getComputedStyle(overlay).zIndex) || 0 : 0;
         const composerZ = composer ? Number(getComputedStyle(composer).zIndex) || 0 : 0;
@@ -663,6 +706,14 @@ async function runBrowserChecks(bin) {
           botInsideDlg: !!(botPt && dlg.contains(botPt)),
           dlgBottom: dr.bottom,
           vpHeight: window.innerHeight,
+          headerListAccentLine,
+          shellChildrenBetween,
+          listBoxShadow: listStyle ? listStyle.boxShadow : '',
+          activeRole,
+          activeClass,
+          navFocusVisible,
+          listFocusVisible,
+          selectedRowOutline,
         };
       })()`)
 
@@ -700,6 +751,11 @@ async function runBrowserChecks(bin) {
     assert.equal(mDesktop.overlayHasScrim, true, 'overlay must have visible backdrop scrim over /agents')
     assert.equal(mDesktop.midInsideDlg, true, 'dialog center must sit on top of /agents')
     assert.equal(mDesktop.botInsideDlg, true, 'dialog bottom must not be obscured')
+    assert.equal(mDesktop.headerListAccentLine, false, 'desktop: no accent border or box-shadow line between header and list')
+    assert.equal(mDesktop.shellChildrenBetween, 0, 'desktop: no stray loading bar between header and list')
+    assert.equal(mDesktop.listBoxShadow, 'none', 'desktop: focused listbox must not draw outer box-shadow')
+    assert.equal(mDesktop.activeRole, 'listbox', 'desktop: initial focus must be on listbox')
+    assert.equal(mDesktop.navFocusVisible, false, 'desktop: prev/next nav button must not show focus ring on open')
 
     // Uninstalled agent (digit 3 = Devin) expands install guide and does NOT launch
     state.launched.length = 0
@@ -719,6 +775,8 @@ async function runBrowserChecks(bin) {
 
     const mMissing = await measureOverlay()
     assert.equal(mMissing.hasAlertHint, true, 'missing dir must show actionable recovery hint below error')
+    assert.equal(mMissing.headerListAccentLine, false, 'missing-dir: no accent border/shadow line between alert and list')
+    assert.equal(mMissing.listBoxShadow, 'none', 'missing-dir: focused listbox must not draw outer box-shadow')
     assert.equal(mMissing.blockedCount, 4, 'installed agents (3) + terminal (1) must be marked .is-blocked when dir is missing')
     for (const f of mMissing.blockedFilters) {
       assert.match(f, /grayscale\(1\)/, `blocked row icon must be grayscaled, got: ${f}`)
@@ -811,26 +869,29 @@ async function runBrowserChecks(bin) {
           await loadAgentsPage(vp, theme, lang)
 
           // Entry point per device class:
-          // - Phone & Tablet: open via real ".list-new-btn" (on tablet 820px, open the switcher drawer first via .convo-side-btn)
+          // - Phone & Tablet: open via real pointer tap on ".list-new-btn" (on tablet 820px, open the switcher drawer first via .convo-side-btn)
           // - Desktop: press Alt+N shortcut
+          const tapSelector = async (sel) => {
+            const pt = await evalJS(`(() => {
+              const el = document.querySelector(${JSON.stringify(sel)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            })()`)
+            if (!pt) return false
+            await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
+            await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
+            return true
+          }
           if (vp.mobile) {
             const hasDirect = await evalJS(`!!document.querySelector('.list-new-btn')`)
             if (!hasDirect) {
-              const openedSide = await evalJS(`(() => {
-                const sb = document.querySelector('.convo-side-btn');
-                if (!sb) return false;
-                sb.click();
-                return true;
-              })()`)
+              const openedSide = await tapSelector('.convo-side-btn')
               assert.equal(openedSide, true, `${vp.name}/${theme}/${lang}: .convo-side-btn must exist when sidebar is collapsed`)
               await waitFor(`!!document.querySelector('.list-new-btn')`, `${vp.name}/${theme}/${lang}: switcher .list-new-btn`)
+              await new Promise((r) => setTimeout(r, 150))
             }
-            const clicked = await evalJS(`(() => {
-              const btn = document.querySelector('.list-new-btn');
-              if (!btn) return false;
-              btn.click();
-              return true;
-            })()`)
+            const clicked = await tapSelector('.list-new-btn')
             assert.equal(clicked, true, `${vp.name}/${theme}/${lang}: real .list-new-btn must exist and open Quick-New`)
           } else {
             await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
@@ -839,6 +900,21 @@ async function runBrowserChecks(bin) {
           await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, `${vp.name}/${theme}/${lang}: models loaded`)
           await new Promise((r) => setTimeout(r, 260)) // allow 200ms rise/fade dialog animation to settle
 
+          // Verify initial focus & zero focus-visible ring on touch/pointer open BEFORE expanding any row
+          const mInit = await measureOverlay()
+          const tag = `${vp.name}/${theme}/${lang}`
+          assert.equal(mInit.activeRole, 'listbox', `${tag}: initial focus must be on listbox, got ${mInit.activeClass}`)
+          assert.equal(mInit.navFocusVisible, false, `${tag}: "<" target button must NOT show focus ring on open`)
+          assert.equal(mInit.headerListAccentLine, false, `${tag}: no accent border/shadow line between header and list`)
+          assert.equal(mInit.shellChildrenBetween, 0, `${tag}: no stray element between header and list`)
+          assert.equal(mInit.listBoxShadow, 'none', `${tag}: listbox must not show outer box-shadow`)
+          if (vp.mobile) {
+            assert.equal(mInit.selectedRowOutline, 'none', `${tag}: touch open must NOT show focus outline on row`)
+            assert.equal(mInit.listFocusVisible, false, `${tag}: pointer/touch open must NOT trigger :focus-visible ring`)
+          } else {
+            assert.equal(mInit.selectedRowOutline, 'solid', `${tag}: keyboard Alt+N open should show focus outline on selected row`)
+          }
+
           // Expand uninstalled Devin on desktop/tablet to show full state; keep compact on mobile so all 6 rows are visible
           if (vp.width >= 820) {
             await evalJS(`document.getElementById('qn-opt-devin')?.click()`)
@@ -846,8 +922,9 @@ async function runBrowserChecks(bin) {
           }
 
           const m = await measureOverlay()
-          const tag = `${vp.name}/${theme}/${lang}`
           assert.equal(m.exists, true, `${tag}: dialog missing`)
+          assert.equal(m.headerListAccentLine, false, `${tag}: no accent border/shadow line between header and list after interaction`)
+          assert.equal(m.listBoxShadow, 'none', `${tag}: listbox must not show outer box-shadow after interaction`)
           assert.equal(m.rowCount, 6, `${tag}: expected 6 rows`)
           assert.equal(m.distinctIcons, 6, `${tag}: distinct agent & terminal icons required`)
           assert.equal(m.dlgOverflowX, false, `${tag}: dialog horizontal overflow`)
@@ -895,23 +972,22 @@ async function runBrowserChecks(bin) {
       ['dark', 'en'],
     ]) {
       await loadAgentsPage(mobileVP, theme, lang, { openConvo: true })
-      // Tap first agent row if list is shown to enter conversation with bottom composer
-      const entered = await evalJS(`(() => {
-        if (document.querySelector('.convo-compose, .composer, textarea')) return true;
-        const row = document.querySelector('.agent-row, [data-pane], .convo-list-row button');
-        if (row) { row.click(); return true; }
-        return false;
-      })()`)
-      if (entered) {
-        await new Promise((r) => setTimeout(r, 300))
-      }
-      // Open Quick-New overlay while conversation + bottom composer are active
+      // Establish real touch/pointer interaction on the conversation (as when a mobile user taps a button)
+      // before opening the overlay so :focus-visible reflects touch modality.
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 195, y: 200, button: 'left', clickCount: 1 })
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 195, y: 200, button: 'left', clickCount: 1 })
+      await new Promise((r) => setTimeout(r, 100))
+      // Open Quick-New overlay while conversation + bottom composer are active (after pointer interaction)
       await evalJS(`window.dispatchEvent(new Event('corral:open-quick-new'))`)
       await waitFor(`!!document.querySelector('.dialog.quick-new')`, `mobile convo ${theme}/${lang}: Quick-New opens`)
       await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, `mobile convo ${theme}/${lang}: models loaded`)
       await new Promise((r) => setTimeout(r, 260)) // allow 200ms sheet rise animation to settle
 
       const mc = await measureOverlay()
+      assert.equal(mc.activeRole, 'listbox', `mobile convo ${theme}/${lang}: initial focus must be on listbox, got ${mc.activeClass}`)
+      assert.equal(mc.navFocusVisible, false, `mobile convo ${theme}/${lang}: "<" button must NOT show focus ring on open`)
+      assert.equal(mc.selectedRowOutline, 'none', `mobile convo ${theme}/${lang}: touch open must NOT show focus ring on row`)
+      assert.equal(mc.headerListAccentLine, false, `mobile convo ${theme}/${lang}: no accent border/shadow line between header and list`)
       assert.equal(mc.midInsideDlg, true, `mobile convo ${theme}/${lang}: sheet center occluded`)
       assert.equal(mc.botInsideDlg, true, `mobile convo ${theme}/${lang}: sheet bottom occluded by composer`)
       assert.ok(mc.overlayZ >= mc.composerZ, `mobile convo ${theme}/${lang}: overlay z-index (${mc.overlayZ}) < composer (${mc.composerZ})`)

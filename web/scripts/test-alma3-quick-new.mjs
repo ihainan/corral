@@ -229,8 +229,10 @@ const policy = await loadTs('../src/terminal/quickNewPolicy.ts')
   assert.match(overlaySrc, /quickNew\.dirBlockedHintSwitch/)
   assert.match(overlaySrc, /quickNew\.dirBlockedHintMore/)
   assert.match(overlaySrc, /is-blocked/)
+  assert.match(overlaySrc, /pinFocus='\[role="listbox"\]'/)
 
   const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  assert.match(appCss, /\.quick-new-list:focus-visible\s*\{[^}]*box-shadow:\s*none/)
   assert.match(appCss, /\.quick-new-row\.is-uninstalled\s+\.quick-new-ic\s*\{[^}]*grayscale\(1\)/)
   assert.match(appCss, /\.quick-new-row\.is-blocked\s+\.quick-new-ic\s*\{[^}]*grayscale\(1\)/)
 }

@@ -239,6 +239,7 @@ export function QuickNewOverlay({
   const phoneSheet = useMedia('(max-width: 599.98px)')
   const coarse = useMedia('(pointer: coarse)')
   const showHints = !coarse || keysInUse()
+  const [kbdNav, setKbdNav] = useState(() => !coarse || keysInUse())
   const { sessions } = useRunningSessions(true, 10000)
   const [hosts, setHosts] = useState<Host[] | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -384,12 +385,16 @@ export function QuickNewOverlay({
     return launchKeyRef.current.key
   }
 
-  // Focus the listbox on desktop mount so ↑↓←→ / 1-9 / Enter work immediately.
+  // Keep initial focus on the listbox across desktop, tablet, and phone so
+  // Dialog's default focus trap never lands on the "<" target-switch button.
+  const focusedListRef = useRef(false)
   useEffect(() => {
-    if (!coarse) {
-      requestAnimationFrame(() => listRef.current?.focus())
+    if (focusedListRef.current || !listRef.current) return
+    focusedListRef.current = true
+    if (document.activeElement !== listRef.current) {
+      listRef.current.focus({ preventScroll: true })
     }
-  }, [coarse])
+  }, [hosts, sessions, targets.length])
 
   const preflightErr = useMemo(
     () => (activeTarget ? preflightMessage(launchInfo?.preflight, activeTarget.dir, selectedId) : ''),
@@ -732,6 +737,9 @@ export function QuickNewOverlay({
   const onOverlayKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (busyItem) return
+    if (!kbdNav && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab')) {
+      setKbdNav(true)
+    }
 
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
@@ -780,6 +788,7 @@ export function QuickNewOverlay({
       busy={!!busyItem}
       sheet={phoneSheet}
       hideTitle
+      pinFocus='[role="listbox"]'
       className="quick-new"
     >
       <div className="quick-new-shell" onKeyDown={onOverlayKeyDown}>
@@ -869,7 +878,7 @@ export function QuickNewOverlay({
         ) : (
           <div
             ref={listRef}
-            className="quick-new-list"
+            className={'quick-new-list' + (kbdNav ? ' is-kbd' : '')}
             role="listbox"
             tabIndex={0}
             aria-label={t('quickNew.agentList')}
