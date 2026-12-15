@@ -309,7 +309,10 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 	paletteScr := "    /compact Compact conversation\n    /clear Clear conversation"
 	compactMainScr := rule + "\n❯ /compact\n" + rule + "\n  ⏵⏵ auto mode on\n"
 	hintMainScr := rule + "\n❯ /compact [instructions]\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	angleHintMainScr := rule + "\n❯ /model <name>\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	appendedMainScr := rule + "\n❯ /compact focus on other topic\n" + rule + "\n  ⏵⏵ auto mode on\n"
 	modifiedMainScr := rule + "\n❯ /clear something else\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	emptyMainScr := rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on\n"
 	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
 	longSliceScr := rule + "\n❯ " + strings.Repeat("abcdefghij", 21) + "\n" + rule + "\n  ⏵⏵ auto mode on\n"
 	questionScr := "Do you want to run ls?\n❯ 1. Yes\n  2. No"
@@ -321,7 +324,10 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 			msg             string // default "/compact"
 			initState       string // default "idle" (use "<empty>" for "")
 			frontFailAt     int    // the poll at which the instance check fails once (0 = never)
-			emptyStateAt    int    // poll at which waiting() returns empty status (0 = never)
+			statusAt        int    // poll at which waiting() transiently reports a non-empty status
+			statusAtState   string
+			statusAtWhy     string
+			emptyStateAt    int // poll at which waiting() returns empty status (0 = never)
 			emptyStateKeep  bool
 			flipAt          int // 1-based poll count when post-Escape state changes (0 = never)
 			nextOwner       string
@@ -330,18 +336,26 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 			nextScreen      string
 			dateStepPerPoll int // seconds to add to stub date per poll (0 = fixed 1000)
 			secondGatePal   bool
+			secondGateRetry bool
+			secondB1        string
+			secondOwner     string
+			secondScreen    string
+			wantGTaken      string // when non-empty, assert stdout equals this
 			wantExit        int
 			wantEscapes     int
 			wantSleeps      int
 		}{
 			{name: "closes_at_poll_12", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12},
 			{name: "greyed_arg_hint_succeeds", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: hintMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "angle_bracket_arg_hint_succeeds", msg: "/model", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: angleHintMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "user_appended_text_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: appendedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
 			{name: "long_command_200char_slice_succeeds", msg: longCmd, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: longSliceScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
 			{name: "box_modified_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: modifiedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
 			{name: "instance_check_fails_once_then_closes", frontFailAt: 2, flipAt: 5, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 5},
 			{name: "empty_status_retries_then_succeeds", emptyStateAt: 2, flipAt: 4, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 4},
 			{name: "empty_status_persists_refuses_16", emptyStateAt: 1, emptyStateKeep: true, flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 6},
 			{name: "legacy_empty_status_succeeds", initState: "<empty>", flipAt: 1, nextOwner: "main", nextState: "", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "empty_before_escape_then_status_then_empty_refuses_16", initState: "<empty>", statusAt: 1, statusAtState: "waiting", statusAtWhy: "dialog open", emptyStateAt: 2, emptyStateKeep: true, flipAt: 2, nextOwner: "main", nextState: "", nextScreen: compactMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 7},
 			{name: "never_closes_times_out_16", flipAt: 0, nextOwner: "none", nextState: "idle", nextScreen: paletteScr, wantExit: 16, wantEscapes: 1, wantSleeps: 40},
 			{name: "clock_exceeds_3s_aborts_16", flipAt: 0, nextOwner: "none", nextState: "idle", nextScreen: paletteScr, dateStepPerPoll: 1, wantExit: 16, wantEscapes: 1, wantSleeps: 4},
 			{name: "approval_prompt_aborts_early_5", flipAt: 3, nextOwner: "none", nextState: "waiting", nextWhy: "permission prompt", nextScreen: questionScr, wantExit: 5, wantEscapes: 1, wantSleeps: 3},
@@ -351,6 +365,9 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 			{name: "idle_gate_closes_at_poll_12", gate: "idle", flipAt: 12, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, wantExit: 0, wantEscapes: 1, wantSleeps: 12},
 			{name: "idle_gate_busy_refuses_5_no_escape", gate: "idle", initState: "busy", wantExit: 5, wantEscapes: 0, wantSleeps: 0},
 			{name: "second_gate_enter_no_second_escape_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGatePal: true, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
+			{name: "taken_retry_box_cleared_sets_gtaken_0", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/compact", secondOwner: "main", secondScreen: emptyMainScr, wantGTaken: "gtaken=1\n", wantExit: 0, wantEscapes: 1, wantSleeps: 1},
+			{name: "taken_retry_box_same_as_b1_mismatch_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/clear something else", secondOwner: "main", secondScreen: modifiedMainScr, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
+			{name: "taken_retry_box_unreadable_refuses_16", flipAt: 1, nextOwner: "main", nextState: "idle", nextScreen: compactMainScr, secondGateRetry: true, secondB1: "/compact", secondOwner: "main", secondScreen: paletteScr, wantExit: 16, wantEscapes: 1, wantSleeps: 1},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -375,15 +392,20 @@ func TestPickerEnterGatePalettePolling(t *testing.T) {
 				tailCall := "\ngate_enter\n"
 				if tc.secondGatePal {
 					tailCall = "\ngate_enter\nsecond_call=1\ngate_enter\n"
+				} else if tc.secondGateRetry {
+					tailCall = "\ngate_enter\nsecond_call=2\nb1=$CASE_SECOND_B1\ngate_enter retry\nprintf 'gtaken=%s\\n' \"$_gtaken\"\n"
 				}
 				stubs := `
-kind=claude cx= cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0 second_call=0
+kind=claude cx= cmd1=/ p=p1 sock=sock tsock= escaped=0 polls=0 second_call=0 b1=
 gate=$CASE_GATE
 f=$CASE_WANT_FILE
 front() { [ "$CASE_FRONT_FAILS_AT" = 0 ] || [ "$polls" != "$CASE_FRONT_FAILS_AT" ]; }
 check_tmux_pane() { return 0; }
 date() { echo $((1000 + polls * CASE_DATE_STEP)); }
 waiting() {
+  if [ "$escaped" -gt 0 ] && [ "$CASE_STATUS_AT" -gt 0 ] && [ "$polls" = "$CASE_STATUS_AT" ]; then
+    st=$CASE_STATUS_AT_STATE wf=$CASE_STATUS_AT_WHY; return 0
+  fi
   if [ "$escaped" -gt 0 ] && [ "$CASE_EMPTY_STATE_AT" -gt 0 ]; then
     if [ "$CASE_EMPTY_STATE_KEEP" = true ] && [ "$polls" -ge "$CASE_EMPTY_STATE_AT" ]; then
       st= wf=; return 0
@@ -400,6 +422,10 @@ waiting() {
 owner() {
   if [ "$second_call" = 1 ]; then
     o=none os=$CASE_INIT_SCREEN
+    return 0
+  fi
+  if [ "$second_call" = 2 ]; then
+    o=$CASE_SECOND_OWNER os=$CASE_SECOND_SCREEN
     return 0
   fi
   if [ "$escaped" -gt 0 ] && [ "$CASE_FLIP_AT" -gt 0 ] && [ "$polls" -ge "$CASE_FLIP_AT" ]; then
@@ -422,6 +448,9 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 					"CASE_INIT_SCREEN="+paletteScr,
 					"CASE_FLIP_AT="+strconv.Itoa(tc.flipAt),
 					"CASE_FRONT_FAILS_AT="+strconv.Itoa(tc.frontFailAt),
+					"CASE_STATUS_AT="+strconv.Itoa(tc.statusAt),
+					"CASE_STATUS_AT_STATE="+tc.statusAtState,
+					"CASE_STATUS_AT_WHY="+tc.statusAtWhy,
 					"CASE_EMPTY_STATE_AT="+strconv.Itoa(tc.emptyStateAt),
 					"CASE_EMPTY_STATE_KEEP="+fmt.Sprint(tc.emptyStateKeep),
 					"CASE_DATE_STEP="+strconv.Itoa(tc.dateStepPerPoll),
@@ -429,6 +458,9 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 					"CASE_NEXT_STATE="+tc.nextState,
 					"CASE_NEXT_WHY="+tc.nextWhy,
 					"CASE_NEXT_SCREEN="+tc.nextScreen,
+					"CASE_SECOND_B1="+tc.secondB1,
+					"CASE_SECOND_OWNER="+tc.secondOwner,
+					"CASE_SECOND_SCREEN="+tc.secondScreen,
 					"CASE_LOG="+keysLog,
 					"CASE_SLEEPS="+sleepsLog,
 				)
@@ -450,7 +482,99 @@ tmux() { printf '%s\n' "$*" >>"$CASE_LOG"; escaped=$((escaped + 1)); }
 						code, gotEscapes, gotSleeps, string(out), string(keysBytes),
 						tc.wantExit, tc.wantEscapes, tc.wantSleeps)
 				}
+				if tc.wantGTaken != "" && string(out) != tc.wantGTaken {
+					t.Fatalf("stdout = %q, want %q", string(out), tc.wantGTaken)
+				}
 			})
 		}
+	}
+}
+
+// TestPaletteBoxOKUTF8CharCountAllAwks runs the exact palette_box_ok shell
+// function from convoGated across gawk, mawk, and busybox awk to verify UTF-8
+// character counting (not byte counting) and strict greyed-hint matching.
+func TestPaletteBoxOKUTF8CharCountAllAwks(t *testing.T) {
+	cmd := convoGatedCommand("free", "herdr", "", "p1", "sock", 1, 1, sidA, 6, nil, 0)
+	raw, err := exec.Command("sh", "-c", `sh() { printf '%s' "$2"; }; `+cmd).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(raw)
+	start := strings.Index(script, "palette_box_ok() {")
+	if start < 0 {
+		t.Fatal("palette_box_ok not found")
+	}
+	end := strings.Index(script[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("palette_box_ok end not found")
+	}
+	fnBody := script[start : start+end+3]
+
+	var awks []struct {
+		name string
+		shim string
+	}
+	for _, name := range []string{"gawk", "mawk", "busybox"} {
+		bin, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if name == "busybox" {
+			awks = append(awks, struct{ name, shim string }{"busybox-awk", fmt.Sprintf("#!/bin/sh\nexec %q awk \"$@\"\n", bin)})
+		} else {
+			awks = append(awks, struct{ name, shim string }{name, fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", bin)})
+		}
+	}
+	if len(awks) == 0 {
+		t.Skip("no gawk/mawk/busybox installed")
+	}
+
+	rule := "────────────────────────────────────────────────────────"
+	boxScreen := func(content string) string {
+		return rule + "\n❯ " + content + "\n" + rule + "\n  ⏵⏵ auto mode on\n"
+	}
+	hanziLong := "/compact " + strings.Repeat("汉", 240)
+
+	cases := []struct {
+		name   string
+		want   string
+		screen string
+		ok     bool
+	}{
+		{"exact_match", "/compact", boxScreen("/compact"), true},
+		{"bracket_hint", "/compact", boxScreen("/compact [instructions]"), true},
+		{"angle_hint", "/model", boxScreen("/model <name>"), true},
+		{"user_appended_rejected", "/compact", boxScreen("/compact focus on other topic"), false},
+		{"hanzi_67_201bytes_rejected", hanziLong, boxScreen(strings.Repeat("汉", 67)), false},
+		{"hanzi_199_597bytes_rejected", hanziLong, boxScreen(strings.Repeat("汉", 199)), false},
+		{"hanzi_200_600bytes_accepted", hanziLong, boxScreen(strings.Repeat("汉", 200)), true},
+	}
+
+	for _, a := range awks {
+		t.Run(a.name, func(t *testing.T) {
+			shimDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(shimDir, "awk"), []byte(a.shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					wantFile := filepath.Join(t.TempDir(), "want")
+					if err := os.WriteFile(wantFile, []byte(tc.want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					c := exec.Command("sh", "-c", fnBody+"\nf=$CASE_WANT_FILE\nos=$CASE_SCREEN\npalette_box_ok\n")
+					c.Env = append(os.Environ(),
+						"PATH="+shimDir+":"+os.Getenv("PATH"),
+						"CASE_WANT_FILE="+wantFile,
+						"CASE_SCREEN="+tc.screen,
+					)
+					out, err := c.CombinedOutput()
+					gotOK := err == nil
+					if gotOK != tc.ok {
+						t.Fatalf("%s/%s: got ok=%v (err=%v out=%q), want %v", a.name, tc.name, gotOK, err, string(out), tc.ok)
+					}
+				})
+			}
+		})
 	}
 }

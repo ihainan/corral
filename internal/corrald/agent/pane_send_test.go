@@ -1918,11 +1918,17 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 	paletteScreen := "  /compact   Compact conversation\n  /clear     Clear conversation\n"
 	mainPastedScreen := "● Previous reply\n\n" + rule + "\n❯ /compact\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	mainHintScreen := "● Previous reply\n\n" + rule + "\n❯ /compact [instructions]\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainAngleHintScreen := "● Previous reply\n\n" + rule + "\n❯ /model <name>\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	mainAppendedScreen := "● Previous reply\n\n" + rule + "\n❯ /compact focus on other topic\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	mainModifiedScreen := "● Previous reply\n\n" + rule + "\n❯ /clear something else\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	mainEmptyScreen := "● Previous reply\n\n" + rule + "\n❯ \n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	longCmd := "/compact " + strings.Repeat("abcdefghij", 26)
 	longSlice := strings.Repeat("abcdefghij", 21) // 210 chars >= 200, substring of squeezed longCmd
 	mainLongSliceScreen := "● Previous reply\n\n" + rule + "\n❯ " + longSlice + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanziLongCmd := "/compact " + strings.Repeat("汉", 240)
+	hanzi67Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 67) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanzi199Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 199) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	hanzi200Screen := "● Previous reply\n\n" + rule + "\n❯ " + strings.Repeat("汉", 200) + "\n" + rule + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 	questionScreen := "Do you want to run `ls`?\n\n  ❯ 1. Yes\n    2. No\n"
 	subagentScreen := rule + "\n❯ Message @worker…\n" + rule + "\n  ◯ main\n  ● worker  doing work\n"
 	listScreen := rule + "\n❯ \n" + rule + "\n  ❯ ● main\n  ↑/↓ to select · Enter to switch\n"
@@ -1989,10 +1995,59 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantPaletteSleeps: 1,
 		},
 		{
+			name:              "angle_bracket_arg_hint_succeeds",
+			msg:               "/model",
+			screenAfterPolls:  1,
+			nextScreen:        mainAngleHintScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "user_appended_text_after_command_refuses_16_no_enter",
+			screenAfterPolls:  1,
+			nextScreen:        mainAppendedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
 			name:              "long_command_200char_slice_succeeds",
 			msg:               longCmd,
 			screenAfterPolls:  1,
 			nextScreen:        mainLongSliceScreen,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "hanzi_67_slice_refuses_16_no_enter",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi67Screen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "hanzi_199_slice_refuses_16_no_enter",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi199Screen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: gatedPaletteOdd,
+		},
+		{
+			name:              "hanzi_200_slice_succeeds",
+			msg:               hanziLongCmd,
+			screenAfterPolls:  1,
+			nextScreen:        hanzi200Screen,
 			wantExit:          0,
 			wantEscapes:       1,
 			wantEnters:        1,
@@ -2081,6 +2136,21 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantEscapes:       1,
 			wantEnters:        1,
 			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "empty_before_escape_then_status_then_empty_refuses_16_no_enter",
+			initStatus:        "<empty>",
+			statusAfterPolls:  1,
+			nextStatus:        "waiting",
+			nextWF:            "dialog open",
+			emptyStatusAtPoll: 2,
+			emptyStatusKeep:   true,
+			screenAfterPolls:  2,
+			nextScreen:        mainPastedScreen,
+			wantExit:          16,
+			wantEscapes:       1,
+			wantEnters:        0,
+			wantPaletteSleeps: 1 + gatedPaletteOdd,
 		},
 		{
 			name:              "never_closes_times_out_16_no_enter",
@@ -2188,11 +2258,21 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantPaletteSleeps: 1,
 		},
 		{
-			name:              "taken_retry_box_changed_no_second_enter_16",
+			name:              "taken_retry_box_changed_treated_as_taken_0",
 			screenAfterPolls:  1,
 			nextScreen:        mainPastedScreen,
 			retryScreen:       mainModifiedScreen,
-			wantExit:          16,
+			wantExit:          0,
+			wantEscapes:       1,
+			wantEnters:        1,
+			wantPaletteSleeps: 1,
+		},
+		{
+			name:              "taken_retry_box_cleared_treated_as_taken_0",
+			screenAfterPolls:  1,
+			nextScreen:        mainPastedScreen,
+			retryScreen:       mainEmptyScreen,
+			wantExit:          0,
 			wantEscapes:       1,
 			wantEnters:        1,
 			wantPaletteSleeps: 1,
@@ -2503,4 +2583,69 @@ func main() {
 			}
 		})
 	}
+
+	// Direct verification of gateEnter(retrying=true) box-change vs mismatch vs unreadable rules.
+	t.Run("taken_retry_gateEnter_box_rules", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+		writeSess(t, home, pid, start, "idle", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		var mu sync.Mutex
+		curScreen := mainEmptyScreen
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			if method == "pane.read" {
+				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+
+		newRun := func(b1 string) *gatedRun {
+			return &gatedRun{
+				ps:             ps,
+				ctx:            context.Background(),
+				p:              proto.PaneSendParams{Mode: "herdr", Pane: "w1:p1", Socket: sock, PID: pid, Start: start, SID: sid, Text: []byte("/compact")},
+				pg:             parseGate("free"),
+				pidStr:         strconv.FormatInt(pid, 10),
+				startStr:       strconv.FormatInt(start, 10),
+				cmd1:           '/',
+				kind:           "claude",
+				b1:             b1,
+				paletteEscaped: true,
+			}
+		}
+
+		// 1. Box cleared ("" != b1="/compact") -> treated as taken (0, true).
+		mu.Lock()
+		curScreen = mainEmptyScreen
+		mu.Unlock()
+		if code, taken := newRun("/compact").gateEnter(true); code != 0 || !taken {
+			t.Fatalf("box cleared on retry = (%d, %v), want (0, true)", code, taken)
+		}
+
+		// 2. Box still equals b1 ("/clear something else") and fails match -> refused (16, false).
+		mu.Lock()
+		curScreen = mainModifiedScreen
+		mu.Unlock()
+		if code, taken := newRun("/clear something else").gateEnter(true); code != 16 || taken {
+			t.Fatalf("box equal to b1 mismatch on retry = (%d, %v), want (16, false)", code, taken)
+		}
+
+		// 3. No box readable on retry -> refused (16, false).
+		mu.Lock()
+		curScreen = paletteScreen
+		mu.Unlock()
+		if code, taken := newRun("/compact").gateEnter(true); code != 16 || taken {
+			t.Fatalf("unreadable box on retry = (%d, %v), want (16, false)", code, taken)
+		}
+	})
 }

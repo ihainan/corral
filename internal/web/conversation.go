@@ -6328,6 +6328,7 @@ waiting() {
 # (Right before the Enter that sends a text: it may have come to wait
 # meanwhile, the text typed. Exit 5: typed, not sent.)
 gate_enter() {
+  _gtaken=0
   # A command typed into Claude Code opens its list of commands, which
   # takes the place of the input box on the screen; the Enter after it
   # would go to that list, not to the box. Escape closes the list and
@@ -6373,7 +6374,9 @@ gate_enter() {
           *) _po=$((_po + 1)); [ "$_po" -lt 6 ] || exit 16; continue ;;
         esac
         waiting
-        if [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
+        if [ -n "$st" ]; then
+          _phadst=1
+        elif [ "${_phadst:-0}" = 1 ]; then
           _po=$((_po + 1))
           [ "$_po" -lt 6 ] || exit 16
           continue
@@ -6426,11 +6429,22 @@ gate_enter() {
   fi
   owned 1 1
   if [ "${_pesc:-0}" = 1 ]; then
-    palette_box_ok || exit 16
+    if ! palette_box_ok; then
+      if [ "${1:-}" = retry ]; then
+        if _pbo=$(printf '%s\n' "$os" | awk 'BOXAWK' && printf x) && [ "$_pbo" != x ]; then
+          _pbx=$(printf '%s' "${_pbo%x}")
+          if [ "$_pbx" != "$b1" ]; then
+            _gtaken=1
+            return 0
+          fi
+        fi
+      fi
+      exit 16
+    fi
   fi
   return 0
 }
-_pesc=0 _phadst=0
+_pesc=0 _phadst=0 _gtaken=0
 palette_box_ok() {
   [ -n "${f:-}" ] && [ -f "$f" ] || return 1
   _pbx=$(printf '%s\n' "$os" | awk 'BOXAWK') || return 1
@@ -6438,13 +6452,19 @@ palette_box_ok() {
   _pbs=$(printf '%s' "$_pbx" | awk 'SQUEEZEAWK')
   _pbw=$(awk 'SQUEEZEAWK' "$f")
   [ -n "$_pbs" ] && [ -n "$_pbw" ] || return 1
-  { printf '%s\n' "$_pbw"; printf '%s\n' "$_pbs"; } | awk '
+  { printf '%s\n' "$_pbw"; printf '%s\n' "$_pbs"; } | LC_ALL=C awk '
     NR == 1 { want = $0; next }
     NR == 2 { box = $0 }
     END {
       if (want == "" || box == "") exit 1
-      if (index(box, want) == 1) exit 0
-      if (length(box) >= 200 && index(want, box) > 0) exit 0
+      if (box == want) exit 0
+      if (index(box, want) == 1) {
+        c = substr(box, length(want) + 1, 1)
+        if (c == "[" || c == "<") exit 0
+      }
+      u = box
+      gsub(/[\200-\277]/, "", u)
+      if (length(u) >= 200 && index(want, box) > 0) exit 0
       exit 1
     }
   '
@@ -6521,7 +6541,8 @@ taken() {
       fi
     done
     [ "$k" = 2 ] && exit 18
-    gate_enter
+    gate_enter retry
+    [ "${_gtaken:-0}" = 1 ] && return 0
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
       tcmd send-keys -t "$p" Enter 9>&- || exit 18

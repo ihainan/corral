@@ -814,6 +814,18 @@ const (
 		"────────────────────────────────────────────────────────\n" +
 		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 
+	claudeMainSlashAngleHintScreen = "● Previous reply\n\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"❯ /compact <instructions>\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+	claudeMainSlashAppendedScreen = "● Previous reply\n\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"❯ /compact focus on other topic\n" +
+		"────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
 	claudeSubagentScreen = "────────────────────────────────────────────────────────\n" +
 		"❯ Message @worker…\n" +
 		"────────────────────────────────────────────────────────\n" +
@@ -2155,6 +2167,21 @@ func TestConvoGatedTmuxPaletteWaitParity(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
 	}, 0, []byte("\x1b\r"))
 
+	assertPaletteCase("angle_bracket_arg_hint_succeeds", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashAngleHintScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_enter.screen"), []byte(claudeMainIdleScreen), 0o600)
+	}, 0, []byte("\x1b\r"))
+
+	assertPaletteCase("user_appended_text_after_escape_refuses_16_no_enter", func() {
+		h.setClaudeSession(sid, "idle", "")
+		h.setScreen(claudeMainIdleSuggestionScreen, "")
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_paste.screen"), []byte(claudePaletteScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(h.stateDir, "on_esc.screen"), []byte(claudeMainSlashAppendedScreen), 0o600)
+	}, 16, []byte("\x1b"))
+
 	assertPaletteCase("box_modified_after_escape_refuses_16_no_enter", func() {
 		h.setClaudeSession(sid, "idle", "")
 		h.setScreen(claudeMainIdleSuggestionScreen, "")
@@ -2543,7 +2570,7 @@ if sub == "read":
 		return out
 	}
 
-	runGateCase := func(name, gate string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
+	runGateReadCase := func(name, gate string, read int, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			// 1. Shell script run.
@@ -2557,7 +2584,7 @@ if sub == "read":
 			readsAfterEnter = 0
 			mu.Unlock()
 			setup()
-			cmdStr := convoGated(gate, "herdr", "", paneID, sockPath, pid, start, sid, "8", nil, 0)
+			cmdStr := convoGated(gate, "herdr", "", paneID, sockPath, pid, start, sid, "8", nil, read)
 			c := exec.Command("sh", "-c", cmdStr)
 			c.Env = append(os.Environ(), "HOME="+home, "PATH="+shimDir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+home)
 			c.Stdin = strings.NewReader("/compact")
@@ -2595,6 +2622,7 @@ if sub == "read":
 				Start:   start,
 				SID:     sid,
 				LenSpec: "8",
+				Read:    read,
 				Text:    []byte("/compact"),
 				Gate:    gate,
 			})
@@ -2608,6 +2636,9 @@ if sub == "read":
 			if !bytes.Equal(shOut, goRes.Out) {
 				t.Fatalf("stdout mismatch: sh=%q go=%q", shOut, goRes.Out)
 			}
+			if read > 0 && wantExit == 0 && len(shOut) == 0 {
+				t.Fatalf("expected non-empty final screen output when read=%d and exit=0", read)
+			}
 			if !reflect.DeepEqual(shWrites, wantWrites) {
 				t.Fatalf("shell write RPCs mismatch:\ngot:  %+v\nwant: %+v", shWrites, wantWrites)
 			}
@@ -2615,6 +2646,10 @@ if sub == "read":
 				t.Fatalf("go write RPCs mismatch:\ngot:  %+v\nwant: %+v", goWrites, wantWrites)
 			}
 		})
+	}
+	runGateCase := func(name, gate string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
+		t.Helper()
+		runGateReadCase(name, gate, 0, setup, wantExit, wantWrites)
 	}
 	runCase := func(name string, setup func(), wantExit int, wantWrites []recordedHerdrRPC) {
 		t.Helper()
@@ -2663,6 +2698,32 @@ if sub == "read":
 		nextAfterEnter = claudeMainIdleScreen
 		mu.Unlock()
 	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("angle_bracket_arg_hint_succeeds", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashAngleHintScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runCase("user_appended_text_after_escape_refuses_16_no_enter", func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashAppendedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		mu.Unlock()
+	}, 16, []recordedHerdrRPC{pasteRPC, escRPC})
 
 	runCase("box_modified_after_escape_refuses_16_no_enter", func() {
 		setSess("idle", "")
@@ -2771,7 +2832,7 @@ if sub == "read":
 		mu.Unlock()
 	}, 16, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
 
-	runCase("taken_retry_box_changed_no_second_enter_16", func() {
+	runGateReadCase("taken_retry_box_changed_treated_as_taken_0", "free", 2, func() {
 		setSess("idle", "")
 		mu.Lock()
 		screen = claudeMainIdleSuggestionScreen
@@ -2783,5 +2844,19 @@ if sub == "read":
 		nextAfterEnter = ""
 		retryAfterEnterScreen = claudeMainPastedScreen
 		mu.Unlock()
-	}, 16, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
+
+	runGateReadCase("taken_retry_box_cleared_treated_as_taken_0", "free", 2, func() {
+		setSess("idle", "")
+		mu.Lock()
+		screen = claudeMainIdleSuggestionScreen
+		nextAfterPaste = claudePaletteScreen
+		nextAfterEsc = claudeMainSlashPastedScreen
+		nextAfterEscDelay = 0
+		nextAfterEscStatus = ""
+		nextAfterEscWF = ""
+		nextAfterEnter = ""
+		retryAfterEnterScreen = claudeMainIdleScreen
+		mu.Unlock()
+	}, 0, []recordedHerdrRPC{pasteRPC, escRPC, enterRPC})
 }
