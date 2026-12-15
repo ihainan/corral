@@ -232,7 +232,27 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
 
 const normCmd = (s?: string) => (s ?? '').replace(/\s+/g, ' ').trim()
 
-const isSyntheticHostCmd = (id: string) => /^(?:monitor|codex|agy)-\d+$/.test(id)
+const isSyntheticHostCmd = (id: string) => /^(?:monitor|codex|agy|env)-\d+$/.test(id)
+
+export interface PromotedTaskLike {
+  kind: string
+  id?: string
+  agent?: string
+  task?: string
+  live?: boolean
+}
+
+// Single source of truth for original background command task IDs promoted to
+// live CLI subagents (Codex, Claude Code, Devin, OpenCode, Antigravity, etc.).
+export function promotedTaskIdsOf(items: readonly PromotedTaskLike[] | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const x of items ?? []) {
+    if (x.live !== false && x.kind === 'agent' && !!x.agent && !!x.task) {
+      out.add(x.task)
+    }
+  }
+  return out
+}
 
 // herdr_bgcmd.go cmdTitle truncates host-scanned commands at 80 runes.
 const HOST_CMD_TITLE_MAX = 80
@@ -330,11 +350,8 @@ export function mergeRowTasks(
   }
   // Track background command task IDs already promoted to CLI subagents so a
   // raw cmd entry from the conversation log never duplicates a promoted CLI row.
-  const promotedTasks = new Set<string>()
+  const promotedTasks = promotedTaskIdsOf(agents)
   const convoAgentIds = new Set<string>()
-  for (const a of agents) {
-    if (a.agent && a.task) promotedTasks.add(a.task)
-  }
   for (const r of convoRunning ?? []) {
     if (r.kind === 'agent') {
       if (r.id) convoAgentIds.add(r.id)
@@ -500,15 +517,25 @@ export function summarizeBgTasks(
   }
   const live: RowTask[] = []
   const ended: RowTask[] = []
+  const kept: RowTask[] = []
+  const promotedTasks = promotedTaskIdsOf(tasks)
   for (const x of tasks ?? []) {
     if (x.live === false) {
       ended.push(x)
-    } else if (x.kind === 'cmd' || x.kind === 'agent') {
+      kept.push(x)
+    } else if (x.kind === 'agent') {
       live.push(x)
+      kept.push(x)
+    } else if (x.kind === 'cmd') {
+      if (x.id && promotedTasks.has(x.id)) continue
+      live.push(x)
+      kept.push(x)
+    } else {
+      kept.push(x)
     }
   }
   return {
-    tasks: tasks?.length ? [...tasks] : undefined,
+    tasks: kept.length ? kept : undefined,
     live,
     ended,
     overflowCount: 0,
@@ -1027,12 +1054,10 @@ export function liveRowCmds(
   },
 ): RowCmds | undefined {
   if (opts?.lost || opts?.blocked || opts?.turnOver === false) return undefined
-  const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false)
+  const promotedIds = promotedTaskIdsOf(mergedTasks)
+  const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false && (!x.id || !promotedIds.has(x.id)))
   const raw = opts?.rawCmds
   const liveIds = new Set(liveCmds.map((x) => x.id))
-  const promotedIds = new Set(
-    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
-  )
   const endedIds = new Set((opts?.endedCmds ?? []).map((e) => e.id).filter(Boolean))
   const rawListIds = new Set((raw?.list ?? []).map((c) => c.task).filter(Boolean))
 
@@ -1080,6 +1105,7 @@ export function buildWorkItems(
   const isSubId = opts?.isSubId ?? (() => true)
   const base = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
   const seen = new Set(base.map((r) => r.id))
+  for (const taskId of promotedTaskIdsOf(base)) seen.add(taskId)
   const baseCmds = base.filter((r) => r.kind === 'cmd')
   const baseCmdIdents = baseCmds.map(runningCmdIdentity)
   const matchedBase = new Set<number>()
@@ -1993,20 +2019,35 @@ export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
 
 export function countBgWork(input: {
   bgN?: number
-  cmds?: { n?: number }
-  tasks?: readonly { kind: string; agent?: string; live?: boolean }[]
+  cmds?: { n?: number; list?: readonly { task?: string }[]; tasks?: readonly string[] }
+  tasks?: readonly { kind: string; id?: string; agent?: string; task?: string; live?: boolean }[]
   bgOverflow?: number
 }): { agents: number; cmds: number; total: number } {
+  const promotedTasks = promotedTaskIdsOf(input.tasks)
   let liveAgents = 0
   let liveCmds = 0
   for (const x of input.tasks ?? []) {
     if (x.live === false) continue
     if (x.kind === 'agent') liveAgents++
-    else if (x.kind === 'cmd') liveCmds++
+    else if (x.kind === 'cmd') {
+      if (x.id && promotedTasks.has(x.id)) continue
+      liveCmds++
+    }
   }
   const agents = Math.max(liveAgents, Math.max(0, input.bgN ?? 0))
   const cmdsFromTasks = liveCmds + Math.max(0, input.bgOverflow ?? 0)
-  const cmds = Math.max(cmdsFromTasks, Math.max(0, input.cmds?.n ?? 0))
+  let rawCmdN = Math.max(0, input.cmds?.n ?? 0)
+  if (rawCmdN > 0 && promotedTasks.size > 0 && (input.cmds?.list?.length || input.cmds?.tasks?.length)) {
+    const seenPromoted = new Set<string>()
+    for (const c of input.cmds?.list ?? []) {
+      if (c.task && promotedTasks.has(c.task)) seenPromoted.add(c.task)
+    }
+    for (const id of input.cmds?.tasks ?? []) {
+      if (id && promotedTasks.has(id)) seenPromoted.add(id)
+    }
+    rawCmdN = Math.max(0, rawCmdN - seenPromoted.size)
+  }
+  const cmds = Math.max(cmdsFromTasks, rawCmdN)
   return { agents, cmds, total: agents + cmds }
 }
 
@@ -2041,19 +2082,113 @@ export function shouldShowRunningStrip(opts: {
   return !opts.termShown && opts.convoStatus === 'ready' && opts.runningCount > 0
 }
 
+// Reconciles a background-task summary with the conversation's promoted CLI
+// subagents (`runningItems`) using the same promotion rule as
+// `conversationRunningItems`: any live plain command whose task ID was upgraded
+// to a CLI subagent is replaced by (or deduplicated against) that promoted CLI
+// subagent so header badge counts, SessionCard, phone background sheet, and
+// running-strip coverage all agree on a single promoted representation.
+export function reconcileBgSummaryWithRunning(
+  bgSummary: AgentBgTasks,
+  runningItems: readonly RunningTaskLike[],
+): AgentBgTasks {
+  if (bgSummary.live.length === 0) return bgSummary
+  const promotedByTask = new Map<string, RowTask[]>()
+  const addPromoted = (taskId: string, item: RowTask) => {
+    const list = promotedByTask.get(taskId) ?? []
+    if (!list.some((x) => x.id === item.id)) list.push(item)
+    promotedByTask.set(taskId, list)
+  }
+  for (const x of bgSummary.live) {
+    if (x.live !== false && x.kind === 'agent' && x.agent && x.task) {
+      addPromoted(x.task, x)
+    }
+  }
+  for (const r of runningItems) {
+    if (r.kind === 'agent' && r.agent && r.task && r.id) {
+      addPromoted(r.task, {
+        kind: 'agent',
+        id: r.id,
+        name: r.what || r.cmd || '',
+        cmd: r.cmd || undefined,
+        since: parseBgStartMs(r.ts),
+        out: r.out || undefined,
+        live: true,
+        agent: r.agent,
+        task: r.task,
+      })
+    }
+  }
+  if (promotedByTask.size === 0) return bgSummary
+
+  const existingAgentIds = new Set<string>()
+  for (const x of bgSummary.live) {
+    if (x.kind === 'agent' && x.id) existingAgentIds.add(x.id)
+  }
+
+  let changed = false
+  const seenAgentIds = new Set<string>()
+  const nextLive: RowTask[] = []
+  for (const x of bgSummary.live) {
+    if (x.kind === 'agent') {
+      if (x.id && seenAgentIds.has(x.id)) {
+        changed = true
+        continue
+      }
+      if (x.id) seenAgentIds.add(x.id)
+      nextLive.push(x)
+      continue
+    }
+    if (x.kind === 'cmd' && x.id) {
+      const promoted = promotedByTask.get(x.id)
+      if (promoted && promoted.length > 0) {
+        changed = true
+        for (const p of promoted) {
+          if (existingAgentIds.has(p.id) || seenAgentIds.has(p.id)) continue
+          seenAgentIds.add(p.id)
+          nextLive.push({
+            ...p,
+            name: x.name || p.name || x.cmd || '',
+            cmd: x.cmd || p.cmd,
+            since: x.since ?? p.since,
+            out: x.out || p.out,
+            live: true,
+            task: x.id,
+          })
+        }
+        continue
+      }
+    }
+    nextLive.push(x)
+  }
+  if (!changed) return bgSummary
+  const countDelta = Math.max(0, bgSummary.count - bgSummary.live.length)
+  const nextTasks = nextLive.length + bgSummary.ended.length > 0 ? [...nextLive, ...bgSummary.ended] : undefined
+  return {
+    tasks: nextTasks,
+    live: nextLive,
+    ended: bgSummary.ended,
+    overflowCount: bgSummary.overflowCount,
+    count: nextLive.length + countDelta,
+  }
+}
+
 // Reports whether every item represented by the header background badge
 // (`bgSummary`: live items, ended inspectable items, and overflow) consists
 // exclusively of running subagents already shown in the visible composer-above
 // running strip (`RunningWork`).
 //
-// Returns false whenever the strip is hidden (e.g. terminal view or session not
-// ready), any overflow or ended item exists, any non-agent item (e.g. background
-// command) is present in either source, or any live subagent in `bgSummary` is
-// absent from `runningItems` (matched by stable id).
+// Applies the same CLI promotion identity rule as `conversationRunningItems`:
+// a live background command upgraded to a CLI subagent (Codex, Claude Code,
+// Devin, OpenCode, Antigravity, etc.) matches by either its subagent ID (`id`)
+// or its original command task ID (`task`). Returns false whenever the strip
+// is hidden (e.g. terminal view or session not ready), any overflow or ended
+// item exists, any unpromoted plain command is present in either source, or
+// any live item in `bgSummary` is absent from `runningItems`.
 export function isBgBadgeCoveredByRunningStrip(opts: {
   runningStripShown: boolean
   bgSummary: Pick<AgentBgTasks, 'live' | 'ended' | 'overflowCount'>
-  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind'>[]
+  runningItems: readonly Pick<RunningTaskLike, 'id' | 'kind' | 'agent' | 'task'>[]
 }): boolean {
   if (!opts.runningStripShown) return false
   if (opts.bgSummary.overflowCount > 0 || opts.bgSummary.ended.length > 0) return false
@@ -2063,7 +2198,18 @@ export function isBgBadgeCoveredByRunningStrip(opts: {
   for (const r of opts.runningItems) {
     if (r.id) stripAgentIds.add(r.id)
   }
-  return opts.bgSummary.live.every((x) => x.kind === 'agent' && !!x.id && stripAgentIds.has(x.id))
+  const stripPromotedTasks = promotedTaskIdsOf(opts.runningItems)
+  return opts.bgSummary.live.every((x) => {
+    if (x.kind === 'agent') {
+      if (x.id && (stripAgentIds.has(x.id) || stripPromotedTasks.has(x.id))) return true
+      if (x.agent && x.task && (stripPromotedTasks.has(x.task) || stripAgentIds.has(x.task))) return true
+      return false
+    }
+    if (x.kind === 'cmd') {
+      return !!x.id && stripPromotedTasks.has(x.id)
+    }
+    return false
+  })
 }
 
 // Single source of truth for whether the conversation header's clickable

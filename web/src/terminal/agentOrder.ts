@@ -174,10 +174,16 @@ export function splitRowTasks(tasks?: readonly RowTask[]): { cliAgents: RowTask[
   const cliAgents: RowTask[] = []
   const bgCmds: RowTask[] = []
   const bgTasks: RowTask[] = []
+  const promotedTasks = new Set<string>()
+  for (const x of tasks ?? []) {
+    if (x.live !== false && x.kind === 'agent' && x.agent && x.task) promotedTasks.add(x.task)
+  }
   for (const x of tasks ?? []) {
     if (x.kind === 'agent' && x.agent) cliAgents.push(x)
-    else if (x.kind === 'cmd') bgCmds.push(x)
-    else bgTasks.push(x)
+    else if (x.kind === 'cmd') {
+      if (x.live !== false && x.id && promotedTasks.has(x.id)) continue
+      bgCmds.push(x)
+    } else bgTasks.push(x)
   }
   return { cliAgents, bgCmds, bgTasks }
 }

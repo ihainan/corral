@@ -15,7 +15,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { shouldCloseOnScroll } from '../components/popoverScroll'
@@ -1023,7 +1023,7 @@ export function ConversationView({
   // What it left running in the background: shared with the sidebar/phone list
   // via resolveAgentBgTasks/summarizeBgTasks so header badge counts, overflow,
   // and entries match the list across working, blocked, and idle states.
-  const bgSummary = useMemo(
+  const rawBgSummary = useMemo(
     () =>
       agent?.bgTasks ??
       (agent
@@ -1036,6 +1036,7 @@ export function ConversationView({
     [agent, convo.status, convo.failing, convo.running, convo.endedCmds, convo.bgCmds],
   )
   const runningItems = useMemo(() => conversationRunningItems(convo.running, agent?.tasks), [convo.running, agent?.tasks])
+  const bgSummary = useMemo(() => reconcileBgSummaryWithRunning(rawBgSummary, runningItems), [rawBgSummary, runningItems])
   const hostCmds = useMemo(
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
     [agent?.cmds, agent?.status, runningItems],
@@ -2447,7 +2448,7 @@ export function ConversationView({
   }
   const barBgNote =
     agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
-      ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: agent.tasks, bgOverflow: agent.bgTasks?.overflowCount }), t, 'convo.status.bg')
+      ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: bgSummary.tasks ?? agent.tasks, bgOverflow: bgSummary.overflowCount }), t, 'convo.status.bg')
       : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
@@ -2605,7 +2606,7 @@ export function ConversationView({
       setDockOpen(true)
     },
     onRunning: (id) => {
-      const taskHit = bgSummary.tasks?.find((x) => x.id === id)
+      const taskHit = bgSummary.tasks?.find((x) => x.id === id || (x.kind === 'agent' && !!x.agent && x.task === id))
       if (taskHit) {
         openBgTask(taskHit)
         return
