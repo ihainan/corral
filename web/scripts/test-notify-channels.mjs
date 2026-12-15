@@ -321,4 +321,39 @@ const settingsNav = await import(settingsNavUrl)
   assert.ok(adminSrc.includes('isWebhookPrefixesKey'), 'AdminSystemSettings renders editable webhook_prefixes setting for admins')
 }
 
+// 6. Round 3 #2: hasAnyWebhookEdits counts non-empty drafts on other channels while ignoring blank switched drafts.
+{
+  assert.equal(typeof logic.hasAnyWebhookEdits, 'function', 'R3 #2: webhookSettingsLogic must export hasAnyWebhookEdits')
+  const savedCfg = {
+    enabled: true,
+    webhook_origins: ['https://hooks.example.com'],
+    channel_allowed: { generic: true, bark: true },
+    configured: false,
+    channel: 'generic',
+    masked_url: '',
+    server_url: '',
+    chat_id: '',
+    has_url: false,
+    has_topic: false,
+    has_secret: false,
+    legacy: false,
+    version: 0,
+  }
+  const blankGeneric = logic.createInitialWebhookForm(savedCfg)
+  const switchedEmpty = logic.switchWebhookChannelDraft(blankGeneric, 'bark', {}, savedCfg)
+  assert.equal(
+    logic.hasAnyWebhookEdits(switchedEmpty.form, switchedEmpty.drafts, savedCfg),
+    false,
+    'R3 #2: switching away from a blank channel must NOT mark form dirty',
+  )
+  const typedGeneric = { ...blankGeneric, url: 'https://hooks.example.com/notify' }
+  const switchedDirty = logic.switchWebhookChannelDraft(typedGeneric, 'bark', {}, savedCfg)
+  assert.equal(logic.isWebhookFormDirty(switchedDirty.form, savedCfg), false, 'current bark tab itself is blank')
+  assert.equal(
+    logic.hasAnyWebhookEdits(switchedDirty.form, switchedDirty.drafts, savedCfg),
+    true,
+    'R3 #2: non-empty draft on another channel MUST count as dirty for leave guard & GET overwrite protection',
+  )
+}
+
 console.log('notify-channels: all assertions passed')

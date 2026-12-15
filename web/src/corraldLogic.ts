@@ -1068,7 +1068,17 @@ export function formatCorraldMergedUpdatedBody(
   nowYear = new Date().getFullYear(),
 ): string {
   const { kept } = dedupeCorraldUpdateNoticesByHost(notices)
-  const latestPerHost = kept.map((item) => item.notice).filter((n) => n.success)
+  const latestByHost = new Map<number, CorraldUpdateNotice>()
+  for (const item of kept) {
+    const n = item.notice
+    if (!n.success) continue
+    const hostKey = n.host_id > 0 ? n.host_id : -n.id
+    const prev = latestByHost.get(hostKey)
+    if (!prev || isNewerUpdateNotice(n, prev)) {
+      latestByHost.set(hostKey, n)
+    }
+  }
+  const latestPerHost = [...latestByHost.values()]
   if (latestPerHost.length <= 1) {
     const one = latestPerHost[0]
     return formatCorraldUpdatedBody(
@@ -1136,6 +1146,27 @@ export function regroupSurvivingCorraldNotices(
   return { successNotices, failureGroups }
 }
 
+export interface MergeCorraldUpdatePoolOptions {
+  windowSec?: number
+  queuedPreservedSeenIds?: readonly (ReadonlySet<number> | undefined)[]
+}
+
+// Keep only the single chronologically newest notice per host from a shown
+// toast before merging so superseded older outcomes (such as an earlier failure
+// on the same host) can never be resurrected when another host updates.
+function latestNoticePerHost(notices: readonly CorraldUpdateNotice[]): CorraldUpdateNotice[] {
+  const byHost = new Map<number, CorraldUpdateNotice>()
+  for (const n of notices) {
+    if (!n || typeof n.id !== 'number') continue
+    const hostKey = n.host_id > 0 ? n.host_id : -n.id
+    const prev = byHost.get(hostKey)
+    if (!prev || isChronologicallyNewerNotice(n, prev)) {
+      byHost.set(hostKey, n)
+    }
+  }
+  return [...byHost.values()]
+}
+
 // Combine incoming unseen notices with any overlapping (same-host within 24h)
 // queued or currently visible toasts so updates for one host replace that host's
 // prior notice without dropping other hosts that shared a merged visible toast.
@@ -1144,13 +1175,20 @@ export function mergeCorraldUpdatePool(
   shownEntries: readonly (readonly CorraldUpdateNotice[])[],
   freshStandard: readonly CorraldUpdateNotice[],
   confirmedSeenIds: ReadonlySet<number>,
-  windowSec = CORRALD_UPDATE_DEDUPE_WINDOW_SEC,
+  windowOrOpts: number | MergeCorraldUpdatePoolOptions = CORRALD_UPDATE_DEDUPE_WINDOW_SEC,
 ): {
   mergedPool: CorraldUpdateNotice[]
   preservedSeenIds: Set<number>
   consumedQueuedIndices: number[]
   consumedShownIndices: number[]
 } {
+  const windowSec =
+    typeof windowOrOpts === 'number'
+      ? windowOrOpts
+      : (windowOrOpts.windowSec ?? CORRALD_UPDATE_DEDUPE_WINDOW_SEC)
+  const queuedPreserved =
+    typeof windowOrOpts === 'number' ? undefined : windowOrOpts.queuedPreservedSeenIds
+
   const overlapsWithin24h = (
     existing: readonly CorraldUpdateNotice[],
     incoming: readonly CorraldUpdateNotice[],
@@ -1173,10 +1211,23 @@ export function mergeCorraldUpdatePool(
     const entry = queuedEntries[i]
     if (!overlapsWithin24h(entry, freshStandard)) continue
     consumedQueuedIndices.push(i)
+    const entryPreserved = queuedPreserved?.[i]
     for (const n of entry) {
-      if (!confirmedSeenIds.has(n.id) && !seenInPool.has(n.id)) {
+      if (seenInPool.has(n.id)) continue
+      if (!confirmedSeenIds.has(n.id)) {
         seenInPool.add(n.id)
         mergedPool.push(n)
+      } else if (entryPreserved?.has(n.id)) {
+        const supersededByFresh =
+          n.host_id > 0 &&
+          freshStandard.some(
+            (newN) => newN.host_id === n.host_id && areNoticesWithinWindow(n, newN, windowSec),
+          )
+        if (!supersededByFresh) {
+          seenInPool.add(n.id)
+          mergedPool.push(n)
+          preservedSeenIds.add(n.id)
+        }
       }
     }
   }
@@ -1189,10 +1240,10 @@ export function mergeCorraldUpdatePool(
   }
 
   for (let i = 0; i < shownEntries.length; i++) {
-    const entry = shownEntries[i]
-    if (!overlapsWithin24h(entry, mergedPool)) continue
+    const latestEntry = latestNoticePerHost(shownEntries[i])
+    if (!overlapsWithin24h(latestEntry, mergedPool)) continue
     consumedShownIndices.push(i)
-    for (const oldN of entry) {
+    for (const oldN of latestEntry) {
       const superseded =
         oldN.host_id > 0 &&
         mergedPool.some(

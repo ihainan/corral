@@ -640,6 +640,7 @@ async function main() {
   const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 
   let activeRule = null // { endpoint, failCount, status, count }
+  let webhookMock = null // R3 #1 stateful webhook mock enforcing notify_channels.go version rules
   let appServer = null
   let proc = null
   let cdp = null
@@ -653,6 +654,77 @@ async function main() {
         res.end(JSON.stringify(obj))
       }
       if (p.startsWith('/api/')) {
+        if (webhookMock && p === '/api/push/webhook') {
+          if (req.method === 'DELETE') {
+            let raw = ''
+            req.on('data', (c) => (raw += c))
+            req.on('end', () => {
+              const body = raw ? JSON.parse(raw) : {}
+              if (webhookMock.hasSaved && typeof body.version === 'number' && body.version !== webhookMock.version) {
+                return sendJson({ error: 'settings_conflict', message: 'settings_conflict' }, 409)
+              }
+              webhookMock.hasSaved = false
+              webhookMock.version = 0
+              webhookMock.failGetAfterDelete = true
+              return sendJson({ ok: true })
+            })
+            return
+          }
+          if (req.method === 'PUT') {
+            let raw = ''
+            req.on('data', (c) => (raw += c))
+            req.on('end', () => {
+              const body = raw ? JSON.parse(raw) : {}
+              webhookMock.lastPutBody = body
+              if (typeof body.version === 'number') {
+                if (body.version === 0 && webhookMock.hasSaved) {
+                  return sendJson({ error: 'settings_conflict', message: 'settings_conflict' }, 409)
+                }
+                if (body.version > 0 && (!webhookMock.hasSaved || webhookMock.version !== body.version)) {
+                  return sendJson({ error: 'settings_conflict', message: 'settings_conflict' }, 409)
+                }
+              }
+              webhookMock.hasSaved = true
+              webhookMock.version = (webhookMock.version || 0) + 1
+              return sendJson({
+                enabled: true,
+                webhook_origins: ['https://hooks.example.com'],
+                channel_allowed: { generic: true },
+                configured: true,
+                channel: body.channel || 'generic',
+                masked_url: body.url || 'https://hooks.example.com/new',
+                server_url: '',
+                chat_id: '',
+                has_url: true,
+                has_topic: false,
+                has_secret: false,
+                legacy: false,
+                version: webhookMock.version,
+              })
+            })
+            return
+          }
+          if (req.method === 'GET') {
+            if (webhookMock.failGetAfterDelete) {
+              return sendJson({ error: 'restarting', message: 'restarting' }, 503)
+            }
+            return sendJson({
+              enabled: true,
+              webhook_origins: ['https://hooks.example.com'],
+              channel_allowed: { generic: true },
+              configured: webhookMock.hasSaved,
+              channel: 'generic',
+              masked_url: webhookMock.hasSaved ? 'https://hooks.example.com/old' : '',
+              server_url: '',
+              chat_id: '',
+              has_url: webhookMock.hasSaved,
+              has_topic: false,
+              has_secret: false,
+              legacy: false,
+              version: webhookMock.hasSaved ? webhookMock.version : 0,
+            })
+          }
+        }
         if (activeRule && p === activeRule.endpoint && req.method === 'GET') {
           activeRule.count++
           if (activeRule.status) {
@@ -836,10 +908,66 @@ async function main() {
       }
     }
 
+    // Round 3 #1: delete webhook -> follow-up GET fails -> immediately save new config without 409 settings_conflict.
+    {
+      activeRule = null
+      webhookMock = { hasSaved: true, version: 5, failGetAfterDelete: false, lastPutBody: null }
+      try {
+        await cdp.send('Page.navigate', { url: 'about:blank' })
+        await sleep(20)
+        await cdp.send('Page.navigate', { url: `${baseUrl}/settings/notifications/webhook` })
+        await waitFor('webhook-initial-saved', () =>
+          cdp.evalJs(`(document.body?.innerText || '').includes('https://hooks.example.com/old')`),
+          2500,
+        )
+        // Click delete button, then confirm in dialog.
+        const openedDel = await cdp.evalJs(`(() => {
+          const btn = Array.from(document.querySelectorAll('button')).find((b) => /清空|清除|删除|Clear|Remove|Delete/.test(b.textContent || ''))
+          if (!btn) return false
+          btn.click()
+          return true
+        })()`)
+        assert.equal(openedDel, true, 'R3 #1: expected webhook delete button')
+        await waitFor('webhook-delete-confirm', () =>
+          cdp.evalJs(`Boolean(document.querySelector('.dialog .btn-danger'))`),
+          2000,
+        )
+        await cdp.evalJs(`document.querySelector('.dialog .btn-danger')?.click()`)
+        await waitFor('webhook-deleted-locally', () => webhookMock.hasSaved === false, 2000)
+
+        // Immediately enter a new URL while follow-up GET keeps failing (503) and save.
+        await cdp.evalJs(`(() => {
+          const inp = document.querySelector('input[type="url"], input[id*="webhook"], input[placeholder*="https://"]')
+          if (!inp) throw new Error('webhook URL input not found')
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(inp, 'https://hooks.example.com/recreated')
+          inp.dispatchEvent(new Event('input', { bubbles: true }))
+        })()`)
+        await waitFor('webhook-save-enabled', () =>
+          cdp.evalJs(`(() => {
+            const btn = document.querySelector('form button[type="submit"]')
+            return Boolean(btn && !btn.disabled)
+          })()`),
+          2000,
+        )
+        await cdp.evalJs(`document.querySelector('form button[type="submit"]')?.click()`)
+        await waitFor('webhook-resaved-ok', () =>
+          cdp.evalJs(`(document.body?.innerText || '').includes('https://hooks.example.com/recreated')`),
+          2500,
+        )
+        assert.equal(webhookMock.lastPutBody?.version, 0, 'R3 #1: immediate PUT after delete must send version 0')
+        assert.equal(webhookMock.hasSaved, true)
+      } catch (err) {
+        failures.push(`round3-#1-webhook-delete-then-save: ${err.message} (lastPut=${JSON.stringify(webhookMock?.lastPutBody)})`)
+      } finally {
+        webhookMock = null
+      }
+    }
+
     if (failures.length > 0) {
       throw new Error(`page-load-retry failures (${failures.length}):\n  - ${failures.join('\n  - ')}`)
     }
-    console.log(`page-load-retry browser tests: all ${RECOVERY_CASES.length} pages x 3 widths + ${NO_RETRY_CASES.length} non-retry + 3 round2 regression cases passed`)
+    console.log(`page-load-retry browser tests: all ${RECOVERY_CASES.length} pages x 3 widths + ${NO_RETRY_CASES.length} non-retry + 4 round2/3 regression cases passed`)
   } finally {
     activeRule = null
     try { cdp?.close() } catch { /* ignore */ }

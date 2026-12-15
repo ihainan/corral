@@ -623,7 +623,7 @@ export function mcpTool(name: string): { server: string; tool: string } | null {
 export const toolName = (name: string) => mcpTool(name)?.tool ?? name
 
 // The word a step's line starts with: what it did, or (live) does.
-export type Verb = Category | 'cmdOut' | 'write' | 'task' | 'taskRead' | 'ask' | 'plan' | 'goal' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'advisor' | 'browser' | 'doc' | 'mcp'
+export type Verb = Category | 'cmdOut' | 'write' | 'task' | 'taskRead' | 'ask' | 'plan' | 'goal' | 'goalRead' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'cronRead' | 'cronDelete' | 'advisor' | 'browser' | 'doc' | 'mcp'
 
 // Single shared tool-name -> verb table covering canonical and raw tool names
 // across Claude Code, Codex, Devin, OpenCode, and Antigravity. Both the step
@@ -645,6 +645,7 @@ export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
 
   // Command output inspection (not starting a command)
   BashOutput: 'cmdOut',
+  TaskOutput: 'cmdOut',
   get_output: 'cmdOut',
 
   // File / directory / image reading
@@ -729,7 +730,7 @@ export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
   // Goals (Codex)
   create_goal: 'goal',
   update_goal: 'goal',
-  get_goal: 'goal',
+  get_goal: 'goalRead',
 
   // Waiting / monitoring
   Monitor: 'wait',
@@ -763,8 +764,8 @@ export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
 
   // Scheduling / cron
   CronCreate: 'cron',
-  CronDelete: 'cron',
-  CronList: 'cron',
+  CronDelete: 'cronDelete',
+  CronList: 'cronRead',
   ScheduleWakeup: 'cron',
   schedule: 'cron',
 
@@ -789,6 +790,7 @@ export const VERB_SAID: Record<Verb, { v: I18nKey; live: I18nKey; ing: I18nKey }
   ask: { v: 'convo.v.ask', live: 'convo.live.ask', ing: 'convo.ing.ask' },
   plan: { v: 'convo.v.plan', live: 'convo.live.plan', ing: 'convo.ing.plan' },
   goal: { v: 'convo.v.goal', live: 'convo.live.goal', ing: 'convo.ing.goal' },
+  goalRead: { v: 'convo.v.goalRead', live: 'convo.live.goalRead', ing: 'convo.ing.goalRead' },
   wait: { v: 'convo.v.wait', live: 'convo.live.wait', ing: 'convo.ing.wait' },
   stop: { v: 'convo.v.stop', live: 'convo.live.stop', ing: 'convo.ing.stop' },
   page: { v: 'convo.v.page', live: 'convo.live.page', ing: 'convo.ing.page' },
@@ -796,6 +798,8 @@ export const VERB_SAID: Record<Verb, { v: I18nKey; live: I18nKey; ing: I18nKey }
   skill: { v: 'convo.v.skill', live: 'convo.live.skill', ing: 'convo.ing.skill' },
   agents: { v: 'convo.v.agents', live: 'convo.live.agents', ing: 'convo.ing.agents' },
   cron: { v: 'convo.v.cron', live: 'convo.live.cron', ing: 'convo.ing.cron' },
+  cronRead: { v: 'convo.v.cronRead', live: 'convo.live.cronRead', ing: 'convo.ing.cronRead' },
+  cronDelete: { v: 'convo.v.cronDelete', live: 'convo.live.cronDelete', ing: 'convo.ing.cronDelete' },
   advisor: { v: 'convo.v.advisor', live: 'convo.live.advisor', ing: 'convo.ing.advisor' },
   browser: { v: 'convo.v.browser', live: 'convo.live.browser', ing: 'convo.ing.browser' },
   doc: { v: 'convo.v.doc', live: 'convo.live.doc', ing: 'convo.ing.doc' },

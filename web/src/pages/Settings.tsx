@@ -119,6 +119,7 @@ import {
   formatWebhookChannelLabel,
   formatWebhookEntrySummary,
   getWebhookChannelMeta,
+  hasAnyWebhookEdits,
   isWebhookChannelOfficialBlocked,
   isWebhookFormDirty,
   resolveChannelFillUrl,
@@ -1297,13 +1298,14 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
   const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
   const formDirty = isWebhookFormDirty(form, saved)
-  hasEditsRef.current = formDirty || Object.keys(drafts).length > 0
+  const anyDirty = hasAnyWebhookEdits(form, drafts, saved)
+  hasEditsRef.current = anyDirty
   const saveBlocked = prefixCheck.checked && !prefixCheck.allowed
   const currentChannelOfficialBlocked = isWebhookChannelOfficialBlocked(form.channel, webhooksEnabled, origins, channelAllowed)
 
   useEffect(() => {
-    onDirty?.(formDirty)
-  }, [formDirty, onDirty])
+    onDirty?.(anyDirty)
+  }, [anyDirty, onDirty])
   useEffect(() => () => onDirty?.(false), [onDirty])
 
   const selectChannel = (ch: WebhookChannel) => {
@@ -1394,7 +1396,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
         has_secret: false,
         has_topic: false,
         legacy: false,
-        version: saved?.version,
+        version: 0,
       }
       savedRef.current = cleared
       setSaved(cleared)

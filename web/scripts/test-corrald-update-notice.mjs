@@ -273,6 +273,192 @@ async function runUnitTests() {
     assert.deepEqual(grouped.mergedSuccess?.ids.slice().sort((x, y) => x - y), [71, 72])
   }
 
+  // 7. Round 3 #5a: visible merged toast where B failed then succeeded; A updates again -> B's old failure must NOT pop back up.
+  {
+    const bFail = { id: 80, host_id: 11, host_name: 'host-b', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: false, created_at: nowSec - 7200 }
+    const bOk = { id: 81, host_id: 11, host_name: 'host-b', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 3600 }
+    const aOk1 = { id: 82, host_id: 10, host_name: 'host-a', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 1800 }
+    // Initial server-ascending batch produces one merged success toast holding [bFail, bOk, aOk1].
+    const g1 = logicMod.groupCorraldUpdateNotices([bFail, bOk, aOk1])
+    assert.equal(g1.failures.length, 0)
+    assert.equal(g1.mergedSuccess?.hostCount, 2)
+    // Shown & confirmed seen; then A updates again (aOk2).
+    const aOk2 = { id: 83, host_id: 10, host_name: 'host-a', old_version: stampVer15, new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 60 }
+    const merged = logicMod.mergeCorraldUpdatePool([], [[bFail, bOk, aOk1]], [aOk2], new Set([80, 81, 82]))
+    assert.ok(!merged.mergedPool.some((n) => n.id === 80), 'R3 #5a: superseded older failure bFail must NOT be carried over from visible toast')
+    assert.ok(!merged.preservedSeenIds.has(80), 'R3 #5a: superseded older failure ID must NOT enter preservedSeenIds')
+    const g2 = logicMod.groupCorraldUpdateNotices(merged.mergedPool)
+    assert.equal(g2.failures.length, 0, 'R3 #5a: B older failure must never resurface')
+    assert.equal(g2.mergedSuccess?.hostCount, 2)
+    assert.deepEqual(g2.mergedSuccess?.ids.slice().sort((x, y) => x - y), [81, 83])
+  }
+
+  // 8. Round 3 #5b: [A1, B1] shown & seen -> A2 queued (carrying B1) -> A3 arrives while A2 still queued -> B1 must NOT be dropped.
+  {
+    const a1 = { id: 90, host_id: 10, host_name: 'host-a', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 3600 }
+    const b1 = { id: 91, host_id: 11, host_name: 'host-b', old_version: 'v0.2.0-0', new_version: stampVer15, new_release: 100, success: true, created_at: nowSec - 3500 }
+    const confirmed = new Set([90, 91])
+
+    const a2 = { id: 92, host_id: 10, host_name: 'host-a', old_version: stampVer15, new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 120 }
+    const step1 = logicMod.mergeCorraldUpdatePool([], [[a1, b1]], [a2], confirmed)
+    assert.ok(step1.preservedSeenIds.has(91))
+
+    // step1's toast is STILL queued (not shown yet) when a3 arrives!
+    const a3 = { id: 93, host_id: 10, host_name: 'host-a', old_version: stampVer16, new_version: stampVer16, new_release: 300, success: true, created_at: nowSec - 30 }
+    const step2 = logicMod.mergeCorraldUpdatePool(
+      [step1.mergedPool],
+      [],
+      [a3],
+      confirmed,
+      { queuedPreservedSeenIds: [step1.preservedSeenIds] },
+    )
+    assert.ok(step2.preservedSeenIds.has(91), 'R3 #5b: B1 must remain in preservedSeenIds across queued re-merge')
+    const g3 = logicMod.groupCorraldUpdateNotices(step2.mergedPool)
+    assert.equal(g3.mergedSuccess?.hostCount, 2, 'R3 #5b: B must NOT be lost when A updates a 3rd time while 2nd is queued')
+    assert.deepEqual(g3.mergedSuccess?.ids.slice().sort((x, y) => x - y), [91, 92, 93])
+  }
+
+  // 9. Round 3 #5c: randomized sequence property test (server-ascending timestamps, random bursts, shows, user closes).
+  {
+    let seed = 0x20261216
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed / 0x100000000
+    }
+    const HOST_IDS = [101, 102, 103, 104]
+    for (let trial = 0; trial < 50; trial++) {
+      let nextId = 1
+      let curTs = nowSec - 10_000
+      const confirmed = new Set()
+      let queued = [] // Array<{ kind, notices, preservedSeenIds }>
+      let shown = []  // Array<{ kind, notices }>
+      // Oracle: active unclosed hosts -> latest notice for that host
+      const expectedByHost = new Map()
+
+      const showSomeQueued = () => {
+        if (queued.length === 0) return
+        const entry = queued.shift()
+        shown.push({ kind: entry.kind, notices: entry.notices })
+        for (const n of entry.notices) confirmed.add(n.id)
+      }
+
+      const closeOneShown = () => {
+        if (shown.length === 0) return
+        const idx = Math.floor(nextRand() * shown.length)
+        const [closed] = shown.splice(idx, 1)
+        const closedHosts = new Set(closed.notices.map((n) => n.host_id))
+        // Remove hosts that are no longer present in any other open toast.
+        for (const h of closedHosts) {
+          const stillOpen =
+            queued.some((e) => e.notices.some((n) => n.host_id === h)) ||
+            shown.some((e) => e.notices.some((n) => n.host_id === h))
+          if (!stillOpen) expectedByHost.delete(h)
+        }
+      }
+
+      for (let step = 0; step < 25; step++) {
+        const action = nextRand()
+        if (action < 0.25 && queued.length > 0) {
+          showSomeQueued()
+        } else if (action < 0.4 && shown.length > 0) {
+          closeOneShown()
+        } else {
+          // Deliver a server-ascending burst of 1..3 notices within 24h window.
+          const burstLen = 1 + Math.floor(nextRand() * 3)
+          const fresh = []
+          for (let k = 0; k < burstLen; k++) {
+            curTs += 10 + Math.floor(nextRand() * 60)
+            const hostId = HOST_IDS[Math.floor(nextRand() * HOST_IDS.length)]
+            const ok = nextRand() < 0.65
+            const n = {
+              id: nextId++,
+              host_id: hostId,
+              host_name: `host-${hostId}`,
+              old_version: stampVer15,
+              new_version: ok ? stampVer16 : stampVer15,
+              new_release: nextId,
+              success: ok,
+              created_at: curTs,
+            }
+            fresh.push(n)
+            expectedByHost.set(hostId, n)
+          }
+
+          const merged = logicMod.mergeCorraldUpdatePool(
+            queued.map((e) => e.notices),
+            shown.map((e) => e.notices),
+            fresh,
+            confirmed,
+            { queuedPreservedSeenIds: queued.map((e) => e.preservedSeenIds) },
+          )
+          const consumedQ = new Set(merged.consumedQueuedIndices)
+          const consumedS = new Set(merged.consumedShownIndices)
+          queued = queued.filter((_, i) => !consumedQ.has(i))
+          shown = shown.filter((_, i) => !consumedS.has(i))
+
+          const grouped = logicMod.groupCorraldUpdateNotices(merged.mergedPool)
+          const byId = new Map(merged.mergedPool.map((n) => [n.id, n]))
+          if (grouped.mergedSuccess && grouped.mergedSuccess.ids.length > 0) {
+            const sNotices = grouped.mergedSuccess.ids.map((id) => byId.get(id)).filter(Boolean)
+            queued.push({ kind: 'success', notices: sNotices, preservedSeenIds: new Set(merged.preservedSeenIds) })
+          }
+          for (const f of grouped.failures) {
+            const cIds = grouped.failureIdsByNoticeId?.[f.id] ?? [f.id]
+            const cNotices = cIds.map((id) => byId.get(id)).filter(Boolean)
+            queued.push({ kind: 'failure', notices: cNotices.length ? cNotices : [f], preservedSeenIds: new Set(merged.preservedSeenIds) })
+          }
+        }
+
+        // Verify invariants across all open (queued + shown) toasts!
+        const actualByHost = new Map()
+        for (const entry of [...shown, ...queued]) {
+          const g = logicMod.groupCorraldUpdateNotices(entry.notices)
+          if (entry.kind === 'success') {
+            assert.equal(g.failures.length, 0, `trial=${trial} step=${step}: success toast must have 0 failures`)
+            const { kept } = logicMod.dedupeCorraldUpdateNoticesByHost(entry.notices)
+            for (const item of kept) {
+              assert.equal(item.notice.success, true)
+              actualByHost.set(item.notice.host_id, item.notice)
+            }
+          } else {
+            assert.equal(g.failures.length, 1, `trial=${trial} step=${step}: failure toast must represent exactly 1 failure`)
+            assert.equal(g.mergedSuccess, null, `trial=${trial} step=${step}: failure toast must not carry success`)
+            actualByHost.set(g.failures[0].host_id, g.failures[0])
+          }
+        }
+        assert.deepEqual(
+          [...actualByHost.keys()].sort((a, b) => a - b),
+          [...expectedByHost.keys()].sort((a, b) => a - b),
+          `trial=${trial} step=${step}: open host set mismatch`,
+        )
+        for (const [hostId, want] of expectedByHost.entries()) {
+          const got = actualByHost.get(hostId)
+          assert.equal(got.id, want.id, `trial=${trial} step=${step} host=${hostId}: expected latest notice id=${want.id}, got ${got.id}`)
+          assert.equal(got.success, want.success, `trial=${trial} step=${step} host=${hostId}: outcome mismatch`)
+        }
+      }
+    }
+  }
+
+  // 10. Round 3 #6: single host updated twice across different days (>24h apart) MUST still show latest build date.
+  {
+    const stampVer14 = `v0.2.0-workbench-${nowYear}1214-080000-00000000`
+    const crossDaySameHost = [
+      { id: 120, host_id: 10, host_name: 'host-a', old_version: 'v0.2.0-0', new_version: stampVer14, new_release: 100, success: true, created_at: nowSec - 172800 },
+      { id: 121, host_id: 10, host_name: 'host-a', old_version: stampVer14, new_version: stampVer16, new_release: 200, success: true, created_at: nowSec - 60 },
+    ]
+    assert.equal(
+      logicMod.formatCorraldMergedUpdatedBody('host-a', crossDaySameHost, stampVer16, 200, 'zh-CN', nowYear),
+      'host-a · 12 月 16 日的版本',
+      'R3 #6: single host with 2 updates >24h apart must still display latest build date in zh-CN',
+    )
+    assert.equal(
+      logicMod.formatCorraldMergedUpdatedBody('host-a', crossDaySameHost, stampVer16, 200, 'en', nowYear),
+      'host-a · Dec 16 build',
+      'R3 #6: single host with 2 updates >24h apart must still display latest build date in en',
+    )
+  }
+
   console.log('corrald-update-notice unit tests: passed')
 }
 

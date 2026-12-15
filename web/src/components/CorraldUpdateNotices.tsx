@@ -641,14 +641,12 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
               shownList.map(([, e]) => e.notices),
               freshStandard,
               confirmedSeenIdsRef.current,
+              { queuedPreservedSeenIds: queuedList.map(([, e]) => e.preservedSeenIds) },
             )
 
           for (const idx of consumedQueuedIndices) {
             const [qKey, entry] = queuedList[idx]
             queuedToastsRef.current.delete(qKey)
-            if (entry.preservedSeenIds) {
-              for (const id of entry.preservedSeenIds) preservedSeenIds.add(id)
-            }
             entry.dismiss()
           }
           for (const idx of consumedShownIndices) {

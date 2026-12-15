@@ -352,12 +352,12 @@ export function SecurityPolicyRows({
 
   const commitPolicy = (next: AdminSecurityPolicy) => {
     policyRef.current = next
-    if (!isManaged) {
+    if (mountedRef.current && !isManaged) {
       setLocalPolicy(next)
       setLocalFailed(false)
       ctlRef.current?.markLoaded()
     }
-    onPolicyChange?.(next)
+    onPolicyChangeRef.current?.(next)
   }
 
   const setRequireTotp = async (next: boolean) => {
@@ -369,10 +369,9 @@ export function SecurityPolicyRows({
     setBusy(true)
     try {
       const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
-      if (!mountedRef.current) return
       commitPolicy(updated)
       patchBoot({ require_totp: updated.require_totp })
-      toast(t('settings.saved'))
+      if (mountedRef.current) toast(t('settings.saved'))
     } catch (e) {
       if (mountedRef.current) toast(errorText(e), true)
     } finally {
@@ -386,10 +385,9 @@ export function SecurityPolicyRows({
       setBusy(true)
       try {
         const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
-        if (!mountedRef.current) return
         commitPolicy(updated)
         patchBoot({ forbid_saved_password: false })
-        toast(t('settings.saved'))
+        if (mountedRef.current) toast(t('settings.saved'))
       } catch (e) {
         if (mountedRef.current) toast(errorText(e), true)
       } finally {
@@ -413,12 +411,12 @@ export function SecurityPolicyRows({
         onClose={() => onDialog(null)}
         onConfirm={async () => {
           const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
-          if (mountedRef.current) {
-            commitPolicy(updated)
-          }
+          commitPolicy(updated)
           patchBoot({ forbid_saved_password: true })
-          const clearedN = updated.cleared?.hosts_cleared ?? 0
-          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          if (mountedRef.current) {
+            const clearedN = updated.cleared?.hosts_cleared ?? 0
+            toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          }
         }}
       />,
     )

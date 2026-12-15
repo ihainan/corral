@@ -226,6 +226,58 @@ async function main() {
       /\.catch\(\(err\) => \{\s*if \(!cancelled && !isLoadRetryNoRetryStatus\(err\)\)/,
       '#11: AdminSystemSettings disk poll must stop on 401/403/404',
     )
+
+    // --- Round 3 #1: Webhook delete resets optimistic saved.version to 0 so immediate PUT does not 409 ---
+    assert.match(
+      settingsSrc,
+      /handleClear[\s\S]*?cleared:\s*WebhookConfigResponse[\s\S]*?version:\s*0\b/,
+      'R3 #1: Webhook handleClear must reset optimistic version to 0 instead of keeping old saved.version',
+    )
+
+    // --- Round 3 #2: Webhook leave guard, desktop/mobile switch, and GET overwrite all use hasAnyWebhookEdits ---
+    assert.match(
+      settingsSrc,
+      /const anyDirty = hasAnyWebhookEdits\(form, drafts, saved\)/,
+      'R3 #2: WebhookSubpage must compute anyDirty via hasAnyWebhookEdits(form, drafts, saved)',
+    )
+    assert.match(
+      settingsSrc,
+      /hasEditsRef\.current = anyDirty[\s\S]*?onDirty\?\.\(anyDirty\)/,
+      'R3 #2: WebhookSubpage must wire both hasEditsRef and onDirty through anyDirty',
+    )
+
+    // --- Round 3 #3: SecurityPolicyRows propagates PUT results to parent & patchBoot even if unmounted ---
+    const secRowsBlock = phase2Src.slice(
+      phase2Src.indexOf('export function SecurityPolicyRows'),
+      phase2Src.indexOf('export function SecurityPolicyPanel'),
+    )
+    assert.match(
+      secRowsBlock,
+      /const commitPolicy =[\s\S]*?if \(mountedRef\.current && !isManaged\)[\s\S]*?onPolicyChangeRef\.current\?\.\(next\)/,
+      'R3 #3: SecurityPolicyRows commitPolicy must call onPolicyChangeRef even when unmounted, skipping only local state',
+    )
+    assert.doesNotMatch(
+      secRowsBlock,
+      /api<AdminSecurityPolicy>\('PUT', '\/api\/admin\/security-policy'[\s\S]{0,120}if \(!mountedRef\.current\) return/,
+      'R3 #3: SecurityPolicyRows PUT handlers must NOT return early on unmount before commitPolicy/patchBoot',
+    )
+    assert.doesNotMatch(
+      secRowsBlock,
+      /api<AdminSecurityPolicy>\('PUT', '\/api\/admin\/security-policy', \{ forbid_saved_password: true \}\)[\s\S]{0,120}if \(mountedRef\.current\) \{\s*commitPolicy\(updated\)/,
+      'R3 #3: ForbidPasswordConfirmDialog onConfirm must call commitPolicy(updated) even when unmounted',
+    )
+
+    // --- Round 3 #4: TwoStep recovery code regeneration updates recovery_left to returned codes length ---
+    assert.match(
+      twoStepSrc,
+      /const changed = \(on: boolean, recoveryLeft\?: number\)/,
+      'R3 #4: TwoStep changed() must accept explicit recoveryLeft count',
+    )
+    assert.match(
+      twoStepSrc,
+      /api<\{ recovery_codes: string\[\] \}>\('POST', '\/api\/me\/totp\/recovery'[\s\S]{0,160}onDone\(Array\.isArray\(r\.recovery_codes\) \? r\.recovery_codes\.length : undefined\)/,
+      'R3 #4: ConfirmDialog recovery must pass newly generated recovery_codes.length to onDone',
+    )
   }
 
   console.log('test-round2-load-retry: all checks passed')

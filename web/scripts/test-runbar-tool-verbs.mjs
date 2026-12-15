@@ -135,10 +135,13 @@ async function runUnitTests() {
     assert.equal(newAgentPol.openCodeGroupInfo('constructor/my-model')?.title, 'constructor', '#16: openCodeGroupInfo(constructor/...) must not return Object.prototype.constructor')
   }
 
-  // #17: Task-reading and command-output-reading tools have dedicated done & progressive labels while category() is unchanged.
+  // #17 & R3 #7: Task-reading, command-output-reading, goal-reading, and cron list/delete tools keep category() unchanged.
   assert.equal(convoItems.category('BashOutput'), 'cmd', '#17: category(BashOutput) must remain cmd')
   assert.equal(convoItems.category('TaskList'), 'other', '#17: category(TaskList) must remain other')
   assert.equal(convoItems.category('TodoRead'), 'other', '#17: category(TodoRead) must remain other')
+  assert.equal(convoItems.category('get_goal'), 'other', 'R3 #7: category(get_goal) must remain other')
+  assert.equal(convoItems.category('CronList'), 'other', 'R3 #7: category(CronList) must remain other')
+  assert.equal(convoItems.category('CronDelete'), 'other', 'R3 #7: category(CronDelete) must remain other')
 
   // Exhaustive matrix across Claude Code, Codex, Devin, OpenCode, and Antigravity:
   // [toolName, doneZh, doneEn, ingZh, ingEn]
@@ -146,6 +149,7 @@ async function runUnitTests() {
     // Claude Code
     ['Bash', '运行', 'Ran', '正在运行', 'Running'],
     ['BashOutput', '查看输出', 'Checked output', '正在查看输出', 'Checking output'],
+    ['TaskOutput', '查看输出', 'Checked output', '正在查看输出', 'Checking output'],
     ['Read', '读取', 'Read', '正在读取', 'Reading'],
     ['LS', '读取', 'Read', '正在读取', 'Reading'],
     ['Edit', '修改', 'Edited', '正在修改', 'Editing'],
@@ -171,14 +175,14 @@ async function runUnitTests() {
     ['Sleep', '等待', 'Waited for', '正在等待', 'Waiting'],
     ['TaskStop', '停止', 'Stopped', '正在停止', 'Stopping'],
     ['KillShell', '停止', 'Stopped', '正在停止', 'Stopping'],
-    ['Artifact', '页面', 'Artifact', '正在处理页面', 'Editing artifact'],
-    ['ArtifactData', '页面', 'Artifact', '正在处理页面', 'Editing artifact'],
+    ['Artifact', '页面', 'Artifact', '正在处理页面', 'Using artifact'],
+    ['ArtifactData', '页面', 'Artifact', '正在处理页面', 'Using artifact'],
     ['SendMessage', '发消息', 'Sent to', '正在发消息', 'Sending'],
     ['Skill', '技能', 'Skill', '正在运行技能', 'Running skill'],
     ['ListAgents', '智能体列表', 'Agents', '正在列出智能体', 'Listing agents'],
     ['CronCreate', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
-    ['CronDelete', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
-    ['CronList', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
+    ['CronDelete', '删除定时任务', 'Removed schedule', '正在删除定时任务', 'Removing schedule'],
+    ['CronList', '查看定时任务', 'Checked schedules', '正在查看定时任务', 'Checking schedules'],
     ['ScheduleWakeup', '定时', 'Scheduled', '正在安排定时', 'Scheduling'],
     ['advisor', '问顾问', 'Asked the advisor', '正在问顾问', 'Asking advisor'],
 
@@ -199,7 +203,7 @@ async function runUnitTests() {
     ['request_user_input_async', '提问', 'Asked', '正在提问', 'Asking'],
     ['create_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
     ['update_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
-    ['get_goal', '目标', 'Goal', '正在推进目标', 'Updating goal'],
+    ['get_goal', '查看目标', 'Checked goal', '正在查看目标', 'Checking goal'],
     ['sleep', '等待', 'Waited for', '正在等待', 'Waiting'],
     ['wait', '等待', 'Waited for', '正在等待', 'Waiting'],
     ['wait_agent', '等待', 'Waited for', '正在等待', 'Waiting'],
@@ -255,7 +259,7 @@ async function runUnitTests() {
 
     // MCP
     ['mcp__playwright__browser_click', '浏览器', 'Browser', '正在操作浏览器', 'Using browser'],
-    ['mcp__notion__get_page', '文档', 'Document', '正在处理文档', 'Updating doc'],
+    ['mcp__notion__get_page', '文档', 'Document', '正在处理文档', 'Working on doc'],
     ['mcp__github__list_issues', '工具', 'Called', '正在调用工具', 'Calling tool'],
 
     // Unknown -> raw tool name unchanged

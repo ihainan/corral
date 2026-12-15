@@ -70,12 +70,12 @@ export function TwoStepSetting() {
       if (ctlRef.current === ctl) ctlRef.current = null
     }
   }, [])
-  const changed = (on: boolean) => {
+  const changed = (on: boolean, recoveryLeft?: number) => {
     if (me) setMe({ ...me, totp: on })
     const prev = statusRef.current
     const optimistic: Status = {
       on,
-      recovery_left: on ? (prev?.recovery_left || 10) : 0,
+      recovery_left: on ? (typeof recoveryLeft === 'number' ? recoveryLeft : (prev?.recovery_left || 10)) : 0,
       required: prev?.required,
     }
     statusRef.current = optimistic
@@ -140,9 +140,9 @@ export function TwoStepSetting() {
           )}
         </div>
       )}
-      {dialog === 'enrol' && <EnrolDialog onClose={() => setDialog(null)} onDone={() => changed(true)} />}
-      {dialog === 'recovery' && <ConfirmDialog kind="recovery" onClose={() => setDialog(null)} onDone={() => changed(true)} />}
-      {dialog === 'disable' && <ConfirmDialog kind="disable" onClose={() => setDialog(null)} onDone={() => changed(false)} />}
+      {dialog === 'enrol' && <EnrolDialog onClose={() => setDialog(null)} onDone={(n) => changed(true, n)} />}
+      {dialog === 'recovery' && <ConfirmDialog kind="recovery" onClose={() => setDialog(null)} onDone={(n) => changed(true, n)} />}
+      {dialog === 'disable' && <ConfirmDialog kind="disable" onClose={() => setDialog(null)} onDone={() => changed(false, 0)} />}
     </div>
   )
 }
@@ -198,7 +198,7 @@ function RecoveryCodes({ codes, leadRef }: { codes: string[]; leadRef?: React.Re
 
 // Turning on: the password, then the QR code and a first code, then the
 // recovery codes.
-function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: (recoveryLeft?: number) => void }) {
   const toast = useToast()
   // Not closed while a request runs: its answer (the recovery codes) is
   // shown only once.
@@ -245,7 +245,7 @@ function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => v
     void run(async () => {
       const r = await api<{ recovery_codes: string[] }>('POST', '/api/me/totp/enable', { code: normCode(code) })
       setCodes(r.recovery_codes)
-      onDone()
+      onDone(Array.isArray(r.recovery_codes) ? r.recovery_codes.length : undefined)
     })
   }
   const stepRef = useStepFocus(codes ? 2 : setup ? 1 : 0)
@@ -323,7 +323,7 @@ function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => v
 }
 
 // Replacing the recovery codes or turning off: the password and a code.
-function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'; onClose: () => void; onDone: () => void }) {
+function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'; onClose: () => void; onDone: (recoveryLeft?: number) => void }) {
   const toast = useToast()
   const busyRef = useRef(false) // see EnrolDialog
   const close = () => !busyRef.current && onClose()
@@ -342,7 +342,7 @@ function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'
       if (kind === 'recovery') {
         const r = await api<{ recovery_codes: string[] }>('POST', '/api/me/totp/recovery', { password, code: normCode(code) })
         setCodes(r.recovery_codes)
-        onDone()
+        onDone(Array.isArray(r.recovery_codes) ? r.recovery_codes.length : undefined)
       } else {
         await api('POST', '/api/me/totp/disable', { password, code: normCode(code) })
         toast(t('totp.offDone'))
