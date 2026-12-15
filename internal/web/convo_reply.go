@@ -351,7 +351,7 @@ func replyPress(mode string, keys []string) []string {
 	if mode == "herdr" {
 		return keys
 	}
-	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right"}
+	tmux := map[string]string{"shift+tab": "BTab", "backspace": "BSpace", "enter": "Enter", "esc": "Escape", "tab": "Tab", "space": "Space", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "ctrl+u": "C-u"}
 	out := make([]string, len(keys))
 	for i, k := range keys {
 		if t, ok := tmux[k]; ok {
@@ -380,6 +380,7 @@ func validReplyKeys(keys []string) bool {
 		return false
 	}
 	hasDigit := false
+	hasCtrlU := false
 	for _, k := range keys {
 		if !replyKeys[k] {
 			return false
@@ -387,10 +388,13 @@ func validReplyKeys(keys []string) bool {
 		if len(k) == 1 && k[0] >= '0' && k[0] <= '9' {
 			hasDigit = true
 		}
+		if k == "ctrl+u" {
+			hasCtrlU = true
+		}
 	}
-	// Digit keys must be sent alone so they always pass single-digit menu
-	// option verification (never combined with arrows or Enter like ["down","2"]).
-	if hasDigit {
+	// Digit keys and ctrl+u (clearing an own-answer draft) must be sent alone
+	// so they cannot be combined with navigation or Enter in one request.
+	if hasDigit || hasCtrlU {
 		return len(keys) == 1
 	}
 	if len(keys) <= 4 {

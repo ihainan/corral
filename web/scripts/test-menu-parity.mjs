@@ -14,6 +14,20 @@ const screenDecorJs = ts.transpileModule(screenDecorSrc, {
 }).outputText
 const screenDecorUrl = `data:text/javascript;base64,${Buffer.from(screenDecorJs).toString('base64')}`
 
+const wrapWidthSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'wrapWidth.ts'), 'utf8')
+const wrapWidthJs = ts.transpileModule(wrapWidthSrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const wrapWidthUrl = `data:text/javascript;base64,${Buffer.from(wrapWidthJs).toString('base64')}`
+
+const askScreenSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'askScreen.ts'), 'utf8')
+  .replace("'./screenDecor'", `'${screenDecorUrl}'`)
+  .replace("'./wrapWidth'", `'${wrapWidthUrl}'`)
+const askScreenJs = ts.transpileModule(askScreenSrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const { readAskScreen } = await import(`data:text/javascript;base64,${Buffer.from(askScreenJs).toString('base64')}`)
+
 const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts'), 'utf8').replace(
   "'./screenDecor'",
   `'${screenDecorUrl}'`,
@@ -44,6 +58,12 @@ for (const tc of cases) {
   }
   // Verify the selected option has keys = ['enter'] (0 arrow steps).
   assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  if (tc.check_ask_own) {
+    const ask = readAskScreen(screen)
+    assert.equal(ask.kind, 'question', `${tc.name}: readAskScreen must parse as question`)
+    assert.equal(ask.own ?? 0, tc.ask_own, `${tc.name}: readAskScreen own mismatch`)
+    assert.equal(ask.ownDraft ?? '', tc.ask_own_draft, `${tc.name}: readAskScreen ownDraft mismatch`)
+  }
   if (tc.agent === 'codex') {
     const cm = codexMenu(screen)
     assert.equal(cm.scrolled, !!tc.scrolled, `${tc.name}: codexMenu.scrolled mismatch`)

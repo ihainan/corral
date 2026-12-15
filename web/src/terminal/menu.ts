@@ -667,13 +667,32 @@ export function footerSupportsDigitKeys(footer: string): boolean {
   return /\b(?:1-[2-9]\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:press\s+)?(?:number|digit)s?\s+(?:to\s+)?(?:select|choose|pick|confirm))\b/i.test(f)
 }
 
+const vimEditHintRe = /ctrl\+g\s+to\s+edit\s+in\s+Vim/i
+
+function hasAskTabAboveMenu(lines: string[], top: number): boolean {
+  if (top <= 0) return false
+  const lim = Math.max(0, top - 24)
+  for (let i = top - 1; i >= lim; i--) {
+    const l = lines[i]
+    if (/^(?:●|⏺|•|■|⎿|❯|›)\s/.test(l) || isRuleLine(l) || isBoxLine(l)) break
+    if (isSingleLineAskTabBar(l) || wrappedAskTabEndFrom(lines, i, top) >= 0) return true
+  }
+  return false
+}
+
 // The menu at the end of the screen's lines, read as a question of Claude
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
 function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string, codexScrollBelow = false): { out: Choice[]; top: number; asks: boolean; scrolled: boolean } {
   if (!codex && hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, describes)) {
     const q = readMenu(lines, true, false, false, rawFooter, false)
-    if (q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next')) return { ...q, asks: true }
+    if (
+      q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next') ||
+      (q.out.length >= 2 &&
+        (hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, vimEditHintRe) || hasAskTabAboveMenu(lines, q.top)))
+    ) {
+      return { ...q, asks: true }
+    }
   }
   const m = readMenu(lines, false, codex, wideLabel, rawFooter, codexScrollBelow)
   if (m.out.length || codex) return { ...m, asks: false }

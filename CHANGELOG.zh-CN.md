@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:afcee5756d48 -->
+<!-- i18n-source: CHANGELOG.md sha256:2a439dec07c3 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -72,6 +72,7 @@
 
 ### 修复
 
+- Claude Code 提问卡片（`AskUserQuestion`）在用户在最后一行「Type something」里已输入尚未提交的草稿时不再退回原始终端画面（覆盖新旧 2.1.33x / 2.1.340+ 布局下的单选、多行折行草稿、自动打勾 `[✔]` 的多选草稿行以及多问题分页）：前端（`askScreen.ts`）与 Go 后端（`internal/convo`）现以一致规则识别自定义回答行并拼回折行草稿（有会话日志问题时按「选项数 + 1」且前项一一匹配判定；仅凭屏幕时按旧版分隔线与编号 `Chat about this`、光标位于最后一行且页脚含 `ctrl+g to edit in Vim`、或 `Submit` 前的已勾选多选行判定，无法确认时安全退回终端而不猜测）；卡片照常显示并在「自己填写」输入框内预填草稿同时注明已在终端里输入尚未提交；光标停在草稿行时选择其他选项绝不直接发送单数字键（改为先用方向键移出并核对光标后再确认，服务端同步拒绝此类单数字键）；提交自定义内容时会先发 `Ctrl+U` 清空已有草稿再输入；多选提交时保持自定义草稿行与各普通选项的勾选状态与卡片选择一致。
 - 被升级为 CLI 子智能体（Antigravity、Codex、Claude Code、Devin、OpenCode）的后台命令不再在对话顶栏后台胶囊与输入框上方运行条之间重复显示，也不再在顶栏状态后缀、侧边栏行计数与子项、会话卡片、手机后台面板、详情面板步进器及命令面板中被重复计数：`resolveHeaderBgBadge`、`countUncoveredLiveBgItems`、`isBgBadgeCoveredByRunningStrip`、`reconcileBgSummaryWithRunning`、`summarizeBgTasks`、`splitRowTasks`、`countBgWork` 与 `buildWorkItems` 现统一按同一套已升级任务标识规则比对（原命令 task ID 与升级后的子智能体 ID 任一匹配均视为同一项）。对话顶栏胶囊现仅反映运行条尚未覆盖的后台项：运行中数字仅计未被运行条覆盖的部分（运行条隐藏时全部计入，且不将已结束项计入运行中数字）；当运行中项已全部由运行条覆盖且仅剩已结束待查看项时，胶囊切换为无运行圆点的中性样式「已结束 N」（点击仍打开现有后台列表）；两者均无时不显示胶囊。
 - 下拉菜单、右键菜单与对话图片悬停预览（`ListboxSelect`、`Menu`/`MenuLayer` 弹出层及对话 `PicChip` 悬停卡片）不再被无关元素的滚动事件立即关闭——例如在「新智能体」对话框中聚焦含长路径的目录输入框后点击「在哪个会话里」下拉框时输入框失焦复位 `scrollLeft`，或后台侧栏列表与对话区自动滚动：捕获阶段滚动关闭现仅在文档滚动元素或触发器的严格祖先发生滚动时触发，弹出层自身内部滚动及与触发器无祖先关系的滚动容器不再误关菜单。
 - 运行状态条的计时前不再多出一个孤立的「·」。

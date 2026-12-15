@@ -99,6 +99,12 @@ type PromptSemantic struct {
 
 	SelectedIndex int   `json:"selected_index"`
 	CheckedSet    []int `json:"checked_set,omitempty"`
+	// OwnNumber is the 1-based on-screen number of the free-text "Type something"
+	// row when identified from the screen alone (0 if absent or ambiguous).
+	OwnNumber int `json:"own_number,omitempty"`
+	// OwnDraft is the rejoined draft text already typed into OwnNumber (empty when
+	// the row still displays its placeholder).
+	OwnDraft string `json:"own_draft,omitempty"`
 
 	ContentHash string `json:"content_hash"`
 	StateHash   string `json:"state_hash"`
@@ -182,6 +188,7 @@ var (
 	semSubmitLineRe          = regexp.MustCompile(`^[\s│|]*(❯)?\s*(Submit|Next)\s*[│|]?\s*$`)
 	semChatLineRe            = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
 	semOwnTypeRe             = regexp.MustCompile(`(?i)^Type something(?:\s+else)?\.?$`)
+	semVimEditHintRe         = regexp.MustCompile(`(?i)ctrl\+g\s+to\s+edit\s+in\s+Vim`)
 	semPermToolHeadRe        = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
 	semSubagentSuffixRe      = regexp.MustCompile(`(?i)\s+·\s+from the (.+?) agent$`)
 	semGutterRe              = regexp.MustCompile(`^\s*│ ?`)
@@ -413,6 +420,9 @@ type promptMenuBlock struct {
 	hasCheckbox  bool
 	hasOwnType   bool
 	hasChat      bool
+	hasChatRule  bool
+	hasVimHint   bool
+	hasSubmitRow bool
 	hasScrollCue bool
 	hasFooterCue bool
 	hasChatGap   bool
@@ -585,6 +595,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	marked := 0
 	seenSubmit := false
 	seenChat := false
+	seenChatRule := false
 	firstOptLine := anchor
 
 	// Collect any continuation/description lines immediately below anchor.
@@ -713,13 +724,20 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		}
 
 		// Bridge inner divider rule between numbered options and "Chat about this"
-		// (or Submit).
-		if len(rows) > 0 && (rows[0].isChat || rows[0].isSubmit) && len(pendingExtra) == 0 && (IsRuleLine(l) || IsBlankLine(l)) {
+		// (or Submit), or above an unnumbered "Chat about this" line.
+		if ((len(rows) > 0 && (rows[0].isChat || rows[0].isSubmit)) || (seenChat && len(rows) == 0)) && len(pendingExtra) == 0 && (IsRuleLine(l) || IsBlankLine(l)) {
 			j := i - 1
+			bridgedRule := IsRuleLine(l)
 			for j >= limit && i-j <= 3 && (IsRuleLine(stripBoxBorders(lines[j])) || IsBlankLine(stripBoxBorders(lines[j]))) {
+				if IsRuleLine(stripBoxBorders(lines[j])) {
+					bridgedRule = true
+				}
 				j--
 			}
 			if j >= limit && (semOptLineRe.MatchString(stripBoxBorders(lines[j])) || semSubmitLineRe.MatchString(stripBoxBorders(lines[j])) || menuMoreLineRe.MatchString(stripBoxBorders(lines[j]))) {
+				if bridgedRule && !beside && len(rows) > 0 && rows[0].isChat && rows[0].num > 0 {
+					seenChatRule = true
+				}
 				i = j + 1
 				continue
 			}
@@ -830,8 +848,13 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 	// option text happens to begin with "[ ] ").
 	hasSpaceToggle := false
 	hasFooterCue := false
+	var footerParts []string
 	for k := lastLine + 1; k < len(lines) && k <= lastLine+8; k++ {
 		clean := stripBoxBorders(lines[k])
+		trimmed := strings.TrimSpace(clean)
+		if trimmed != "" {
+			footerParts = append(footerParts, trimmed)
+		}
 		if IsScrollHint(clean) {
 			hasScrollCue = true
 		}
@@ -843,6 +866,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			hasFooterCue = true
 		}
 	}
+	hasVimHint := semVimEditHintRe.MatchString(strings.Join(footerParts, " "))
 	hasAskTabAbove := false
 	for k := firstOptLine - 1; k >= floor && firstOptLine-k <= 20; k-- {
 		clean := stripBoxBorders(lines[k])
@@ -890,6 +914,9 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		hasCheckbox:  hasCheckbox,
 		hasOwnType:   hasOwnType,
 		hasChat:      hasChat,
+		hasChatRule:  seenChatRule,
+		hasVimHint:   hasVimHint,
+		hasSubmitRow: submitIdx >= 0,
 		hasScrollCue: hasScrollCue,
 		hasFooterCue: hasFooterCue,
 		hasChatGap:   hasChatGap,
@@ -1886,7 +1913,7 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 		// EXCEPT on scrolled partial AskUserQuestion screens where header and
 		// question scrolled off the top (guarded by scroll cues + Ask menu features).
 		if question == "" && len(tabs) == 0 {
-			if !(blk.hasScrollCue && (blk.hasChat || blk.hasOwnType || blk.hasCheckbox || blk.hasFooterCue)) {
+			if !(blk.hasScrollCue && (blk.hasChat || blk.hasOwnType || blk.hasCheckbox || blk.hasFooterCue || blk.hasVimHint)) {
 				return nil, false
 			}
 		}
@@ -1902,6 +1929,7 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 		if screenCols == 0 {
 			screenCols = promptScreenCols(rawLines)
 		}
+		ownNum, ownDraft := detectSemanticOwn(opts, blk, screenCols)
 		return &PromptSemantic{
 			Version:            PromptSemanticVersion,
 			Kind:               PromptKindClaudeAsk,
@@ -1919,6 +1947,8 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 			Options:            opts,
 			SelectedIndex:      blk.selectedIdx,
 			CheckedSet:         checked,
+			OwnNumber:          ownNum,
+			OwnDraft:           ownDraft,
 			RegionText:         joinRegionLines(rawLines, headerStart, blk.lastLine),
 			RegionStart:        headerStart,
 			RegionEnd:          blk.lastLine,
@@ -2580,4 +2610,167 @@ func promptScreenCols(lines []string) int {
 		}
 	}
 	return cols
+}
+
+func isOwnDraftCJK(r rune) bool {
+	return (r >= 0x3000 && r <= 0x9FFF) || (r >= 0xFF00 && r <= 0xFFEF)
+}
+
+func joinOwnDraftRows(rawRows []string) string {
+	var out string
+	for _, raw := range rawRows {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if out == "" {
+			out = part
+			continue
+		}
+		lastRune, _ := utf8.DecodeLastRuneInString(out)
+		firstRune, _ := utf8.DecodeRuneInString(part)
+		if isOwnDraftCJK(lastRune) || isOwnDraftCJK(firstRune) {
+			out += part
+		} else {
+			out += " " + part
+		}
+	}
+	return out
+}
+
+func joinPromptOwnDraft(opt PromptOption) string {
+	if len(opt.Rows) > 0 {
+		return joinOwnDraftRows(opt.Rows)
+	}
+	if strings.TrimSpace(opt.Description) != "" {
+		return joinOwnDraftRows([]string{opt.Label, opt.Description})
+	}
+	return strings.TrimSpace(opt.Label)
+}
+
+func ownDraftLooksWrappedPromptOpt(opt PromptOption, screenCols int) bool {
+	rawRows := opt.Rows
+	if len(rawRows) == 0 {
+		if strings.TrimSpace(opt.Description) != "" {
+			rawRows = []string{opt.Label, opt.Description}
+		} else {
+			rawRows = []string{opt.Label}
+		}
+	}
+	hasIndents := len(opt.RowIndents) == len(rawRows)
+	var rows []string
+	var indents []int
+	for i, r := range rawRows {
+		if t := strings.TrimSpace(r); t != "" {
+			rows = append(rows, t)
+			if hasIndents {
+				indents = append(indents, opt.RowIndents[i])
+			}
+		}
+	}
+	if len(rows) <= 1 {
+		return true
+	}
+	if semOwnTypeRe.MatchString(rows[0]) {
+		return false
+	}
+	if hasIndents {
+		for i := 1; i < len(indents); i++ {
+			if indents[i] != indents[0] {
+				return false
+			}
+		}
+	}
+	effCols := screenCols
+	if effCols <= 0 && hasIndents {
+		for i, r := range rows {
+			if w := indents[i] + wrapWidth(r); w > effCols {
+				effCols = w
+			}
+		}
+	}
+	if effCols <= 0 || !hasIndents {
+		return true
+	}
+	for i := 0; i < len(rows)-1; i++ {
+		next := rows[i+1]
+		lastRune, _ := utf8.DecodeLastRuneInString(rows[i])
+		firstRune, _ := utf8.DecodeRuneInString(next)
+		isCjkJoin := isOwnDraftCJK(lastRune) || isOwnDraftCJK(firstRune)
+		nextWord := string(firstRune)
+		if !isCjkJoin {
+			fields := strings.Fields(next)
+			if len(fields) > 0 {
+				nextWord = fields[0]
+			}
+		}
+		rw := indents[i] + wrapWidth(rows[i])
+		gap := 1
+		if isCjkJoin {
+			gap = 0
+		}
+		if rw+gap+wrapWidth(nextWord) < effCols-askWrapSlack {
+			return false
+		}
+	}
+	return true
+}
+
+// detectSemanticOwn identifies the free-text "Type something" row and any
+// draft already typed into it from the screen structure alone, keeping exact
+// parity with web/src/terminal/askScreen.ts detectScreenOwn.
+func detectSemanticOwn(opts []PromptOption, blk promptMenuBlock, screenCols int) (int, string) {
+	if blk.hasChatGap {
+		return 0, ""
+	}
+	// Locate the last numbered non-Submit, non-"Chat about this" option.
+	lastIdx := -1
+	for i := len(opts) - 1; i >= 0; i-- {
+		o := opts[i]
+		if o.IsSubmit {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(o.Label), "Chat about this") && len(o.Rows) <= 1 && strings.TrimSpace(o.Description) == "" {
+			continue
+		}
+		lastIdx = i
+		break
+	}
+	if lastIdx < 0 {
+		return 0, ""
+	}
+	last := opts[lastIdx]
+	if last.Number < 2 {
+		return 0, ""
+	}
+	isBare := len(last.Rows) <= 1 && strings.TrimSpace(last.Description) == ""
+	// (1) Exact placeholder ("Type something." / "Type something else") with no description.
+	if semOwnTypeRe.MatchString(strings.TrimSpace(last.Label)) && isBare {
+		return last.Number, ""
+	}
+	// (2) Legacy layout: divider rule directly before "Chat about this".
+	if blk.hasChatRule && !blk.hasChatGap {
+		draft := joinPromptOwnDraft(last)
+		if semOwnTypeRe.MatchString(draft) {
+			draft = ""
+		}
+		return last.Number, draft
+	}
+	// (3) Footer shows "ctrl+g to edit in Vim" while cursor sits on the last numbered row.
+	if blk.hasVimHint && last.Selected {
+		draft := joinPromptOwnDraft(last)
+		if semOwnTypeRe.MatchString(draft) {
+			draft = ""
+		}
+		return last.Number, draft
+	}
+	// (4) Multi-select: ticked checkbox row immediately before "Submit"/"Next".
+	if blk.hasCheckbox && blk.hasSubmitRow && last.Checkbox && last.Checked && (isBare || ownDraftLooksWrappedPromptOpt(last, screenCols)) {
+		draft := joinPromptOwnDraft(last)
+		if semOwnTypeRe.MatchString(draft) {
+			draft = ""
+		}
+		return last.Number, draft
+	}
+	return 0, ""
 }

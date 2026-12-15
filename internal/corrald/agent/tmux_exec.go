@@ -61,6 +61,7 @@ var (
 		"C-x":     true,
 		"C-s":     true,
 		"C-c":     true,
+		"C-u":     true,
 		"M-m":     true,
 		"M-Enter": true,
 	}

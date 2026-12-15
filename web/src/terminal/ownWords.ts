@@ -9,7 +9,7 @@ import type { ReplyTarget } from './ReplyDialog'
 // the row shows the words exactly, on one line. Never Esc: on these
 // prompts it says no.
 
-type Screen = { text: string; digest: string; cut?: boolean }
+type Screen = { text: string; digest: string; cut?: boolean; instance_id?: string }
 
 // Thrown where the words may be in the row, not sent: the person looks in
 // the terminal (nothing is tried again from here).
@@ -23,10 +23,15 @@ export type OwnRow = {
   n: number // its number on the screen
   ready: (rest: string) => boolean // the row, before the words: as it is to be (a placeholder)
   keys: string[] // pressed with the cursor on it, to make it take words (Tab), or none
+  clearKeys?: string[] // pressed with the cursor on it when a draft is already present (Ctrl+U)
   filled: (text: string) => string // the row, the words in it, as it then shows
+  submit?: boolean // whether to press Enter after filling (default true; false for multi-select Submit flow)
+  allowTabToggle?: boolean // tolerate current tab ☐/☒ flip when clearing/filling a multi-select draft
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const DRAFT_CJK = /[\u3000-\u9fff\uff00-\uffef]/
+const joinDraftWrapped = (a: string, b: string) => (!a ? b : DRAFT_CJK.test(a.slice(-1)) || DRAFT_CJK.test(b[0]) ? a + b : a + ' ' + b)
 
 // The row the cursor is on: its number, and the rest of its line.
 export function cursorRow(text: string): { n: number; rest: string; line: string } | null {
@@ -36,6 +41,74 @@ export function cursorRow(text: string): { n: number; rest: string; line: string
     if (m) return { n: Number(m[1]), rest: m[2].replace(/\s+$/, ''), line: lines[i] }
   }
   return null
+}
+
+function isRowContLine(l: string): boolean {
+  const t = l.trim()
+  if (!t || l.includes('❯')) return false
+  if (/^\s*(?:❯\s*)?\d{1,2}\. /.test(l) || SUBMIT_LINE.test(l) || CHAT_LINE.test(l)) return false
+  if (isRule(l) || isLineRule(l) || isBoxLine(l) || isScrollHint(l) || isFoot(l) || SPINNER.test(l) || isBgFooter(l)) return false
+  return /^(?:  |\t)/.test(l)
+}
+
+function cursorRowFull(text: string, n: number): { n: number; rest: string; full: string; wrapped: boolean } | null {
+  const lines = text.replace(/\r/g, '').split('\n')
+  const re = new RegExp(`^\\s*❯\\s*${n}\\. (.*)$`)
+  let idx = -1
+  let rest = ''
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = re.exec(lines[i])
+    if (m) {
+      idx = i
+      rest = m[1].replace(/\s+$/, '')
+      break
+    }
+  }
+  if (idx < 0) return null
+  const parts = [rest.trim()]
+  let wrapped = false
+  for (let j = idx + 1; j < lines.length; j++) {
+    if (!isRowContLine(lines[j])) break
+    parts.push(lines[j].trim())
+    wrapped = true
+  }
+  const full = parts.filter(Boolean).reduce(joinDraftWrapped, '')
+  return { n, rest, full, wrapped }
+}
+
+function cursorPos(text: string): { n: number; rest: string; isSubmit?: boolean } | null {
+  const c = cursorRow(text)
+  if (c) return c
+  const lines = text.replace(/\r/g, '').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (SUBMIT_LINE.test(lines[i]) && lines[i].includes('❯')) {
+      for (let j = i - 1; j >= 0; j--) {
+        const m = OPT_LINE.exec(lines[j])
+        if (m) return { n: Number(m[2]) + 1, rest: '', isSubmit: true }
+        if (isRule(lines[j])) break
+      }
+      break
+    }
+  }
+  return null
+}
+
+function stripRowAndCont(lines: string[], n: number): string[] {
+  const row = new RegExp(`^\\s*❯?\\s*${n}\\. `)
+  const out: string[] = []
+  let skipping = false
+  for (const l of lines) {
+    if (row.test(l)) {
+      skipping = true
+      continue
+    }
+    if (skipping) {
+      if (isRowContLine(l)) continue
+      skipping = false
+    }
+    out.push(l)
+  }
+  return out
 }
 
 // The prompt without row n, its cursor mark, nor its hints at the foot
@@ -362,18 +435,16 @@ function stripBottomAgentAges(lines: string[]): string[] {
 }
 
 export function frame(text: string, n: number): string {
-  const row = new RegExp(`^\\s*❯?\\s*${n}\\. `)
   const region = extractAskRegion(text)
   if (region) {
-    return region
-      .filter((l) => !row.test(l))
+    return stripRowAndCont(region, n)
       .map((l) => l.replace('❯', ' ').replace(/\s+$/, ''))
       .join('\n')
       .trim()
   }
   const lines = stripBottomAgentAges(text.replace(/\r/g, '').split('\n'))
-  return lines
-    .filter((l) => !row.test(l) && !isFoot(l) && !SPINNER.test(l))
+  return stripRowAndCont(lines, n)
+    .filter((l) => !isFoot(l) && !SPINNER.test(l))
     // (Its tool's bullet blinks while it waits; a rule may carry a hint that
     // changes as it waits, "◐ medium · /effort", "tmux detected · …": a rule.)
     .map((l) => (isLineRule(l) ? '—' : l.replace('❯', ' ').replace(/^([ \t]*)[●⏺]/, '$1 ').replace(/\s+$/, '')))
@@ -382,9 +453,9 @@ export function frame(text: string, n: number): string {
 }
 
 // The row whole on its line: what comes under it is no more of it — another
-// choice, a rule, a blank line, or a hint at the foot. (Claude Code wraps a
-// long row itself, its words going on under it: then the row is not all
-// there, nor sent — review513.)
+// choice, a rule, a blank line, a Submit/Next row, or a hint at the foot.
+// (Claude Code wraps a long row itself, its words going on under it: then the
+// row is not all there, nor sent — review513.)
 export function wholeRow(text: string, n: number): boolean {
   const lines = text.replace(/\r/g, '').split('\n')
   const re = new RegExp(`^\\s*❯\\s*${n}\\. `)
@@ -397,7 +468,7 @@ export function wholeRow(text: string, n: number): boolean {
   }
   if (i < 0) return false
   const next = lines[i + 1] ?? ''
-  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || isLineRule(next) || isFoot(next) || CHAT_LINE.test(next)
+  return !next.trim() || /^\s*(❯\s*)?\d+\. /.test(next) || SUBMIT_LINE.test(next) || isLineRule(next) || isFoot(next) || CHAT_LINE.test(next)
 }
 
 const isLineRule = (l: string) => !l.includes('❯') && !l.includes('✂') && HINT_RULE.test(l)
@@ -443,7 +514,7 @@ async function tries(target: ReplyTarget, from: Screen, pre: (text: string) => b
 
 async function press(target: ReplyTarget, from: Screen, keys: string[], done: (text: string) => boolean, fail: () => Error, pre: (text: string) => boolean): Promise<Screen> {
   try {
-    await tries(target, from, pre, (s) => target.reply({ digest: s.digest, keys }))
+    await tries(target, from, pre, (s) => target.reply({ digest: s.digest, ...(s.instance_id ? { instance_id: s.instance_id } : {}), keys }))
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
@@ -455,7 +526,7 @@ async function press(target: ReplyTarget, from: Screen, keys: string[], done: (t
   return s
 }
 
-// The words into row r, then Enter; now: the screen the person saw.
+// The words into row r, then Enter (unless r.submit === false); now: the screen the person saw.
 // alive: the card still shown, its page in front, the same agent's — else
 // nothing more is done (review513: one gone to another agent, or left, went
 // on typing and pressing Enter).
@@ -466,10 +537,14 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // as before, nothing typed.)
   const target: ReplyTarget = { ...target0, reply: (b) => target0.reply({ ...b, once: true }) }
   if (!target.fill || now.cut) throw new NotAsShown()
-  const base = frame(now.text, r.n)
+  const normFrame = (t: string) => {
+    const f = frame(t, r.n)
+    return r.allowTabToggle ? f.replace(/[☐☒☑]/g, '☐').replace(/[ \t]+[✔✓](?=[ \t]{2,}|$)/gm, '') : f
+  }
+  const base = normFrame(now.text)
   // (A screen cut short — more of it than the gateway keeps — cannot be told
   // the same: what changed may be in the part cut off; refused at each read — review513.)
-  const same = (t: string) => frame(t, r.n) === base && alive()
+  const same = (t: string) => normFrame(t) === base && alive()
   // (From the screen as it is now — the one shown was read a while ago, as
   // the words were being written — where it is still the prompt shown.)
   let s: Screen
@@ -481,27 +556,54 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   if (!same(s.text) || s.cut || !alive()) throw new NotAsShown()
   // (The cursor to it: by ↑↓, four at most a step, each read again.)
   for (let guard = 0; guard < 4; guard++) {
-    const at = cursorRow(s.text)
+    const at = cursorPos(s.text)
     if (!at || !same(s.text)) throw new NotAsShown()
-    if (at.n === r.n) break
+    if (!at.isSubmit && at.n === r.n) break
     const d = r.n - at.n
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = at.n + (d > 0 ? keys.length : -keys.length)
     const from = at.n
-    s = await press(target, s, keys, (t) => same(t) && cursorRow(t)?.n === want, () => new NotAsShown(), (t) => same(t) && cursorRow(t)?.n === from)
+    const fromSub = !!at.isSubmit
+    s = await press(
+      target,
+      s,
+      keys,
+      (t) => same(t) && cursorPos(t)?.n === want && !cursorPos(t)?.isSubmit,
+      () => new NotAsShown(),
+      (t) => same(t) && cursorPos(t)?.n === from && !!cursorPos(t)?.isSubmit === fromSub,
+    )
   }
   let at = cursorRow(s.text)
   if (!at || at.n !== r.n || !same(s.text)) throw new NotAsShown()
   if (r.keys.length) {
     const was = at.rest
     s = await press(target, s, r.keys, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest), () => new NotAsShown(), (t) => same(t) && cursorRow(t)?.n === r.n && cursorRow(t)!.rest === was)
+    at = cursorRow(s.text)
+    if (!at || at.n !== r.n || !same(s.text)) throw new NotAsShown()
   }
-  at = cursorRow(s.text)
+  // If an unsent draft already sits in the row, clear it with Ctrl+U first so
+  // new text is never appended to the old draft.
+  if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
+    const wasFull = cursorRowFull(s.text, r.n)?.full
+    if (wasFull === undefined) throw new NotAsShown()
+    s = await press(
+      target,
+      s,
+      r.clearKeys,
+      (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest) && wholeRow(t, r.n),
+      () => new Filled(),
+      (t) => same(t) && cursorRowFull(t, r.n)?.full === wasFull,
+    )
+    at = cursorRow(s.text)
+    if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s.text)) throw new Filled()
+    if (!text.trim() && r.submit === false) return s
+  }
   if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s.text)) throw new NotAsShown()
+  if (!text.trim() && r.submit === false) return s
   // (The words: pasted, no Enter.)
   const fill = target.fill
   try {
-    await tries(target, s, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest), (x) => fill({ digest: x.digest, text }))
+    await tries(target, s, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest) && wholeRow(t, r.n), (x) => fill({ digest: x.digest, text }))
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
@@ -510,18 +612,21 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     throw new Filled()
   }
   const want = r.filled(text).replace(/\s+$/, '')
-  // (The words in the row, all of them, the row whole on its line — Claude
-  // Code wraps a long one itself, under it — and the rest as it was: checked
+  // (The words in the row, all of them — single-line, or wrapped across lines
+  // whose rejoined text matches want verbatim — and the rest as it was: checked
   // again before each try of Enter too.)
   const rowOK = (t: string) => {
-    const c = cursorRow(t)
-    return !!c && c.n === r.n && c.rest === want && wholeRow(t, r.n) && frame(t, r.n) === base
+    const cf = cursorRowFull(t, r.n)
+    if (!cf || cf.n !== r.n || normFrame(t) !== base) return false
+    if (!cf.wrapped) return cf.rest === want && wholeRow(t, r.n)
+    return cf.full === want && cf.rest.length < want.length
   }
   const shows = (t: string) => rowOK(t) && alive()
   const got = await after(target, shows).catch(() => null)
   if (!got) throw new Filled()
+  if (r.submit === false) return got
   try {
-    await tries(target, got, shows, (x) => target.reply({ digest: x.digest, keys: ['enter'] }))
+    await tries(target, got, shows, (x) => target.reply({ digest: x.digest, ...(x.instance_id ? { instance_id: x.instance_id } : {}), keys: ['enter'] }))
   } catch (e) {
     if (unknownResult(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new Filled() // (the words there; Enter not pressed)
@@ -537,8 +642,26 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   return done
 }
 
-// The rows of Claude Code 2.1.312 (as tried: ccprobe5–8.py).
-export const questionOwn = (n: number): OwnRow => ({ n, ready: (r) => /^Type something(?:\s+else)?\.?$/i.test(r), keys: [], filled: (t) => t })
+// The rows of Claude Code 2.1.312+ (as tried: ccprobe5–8.py and .brief/caps).
+export const questionOwn = (n: number, opts?: { multi?: boolean; submit?: boolean }): OwnRow =>
+  opts?.multi
+    ? {
+        n,
+        ready: (r) => /^\[ \]\s+Type something(?:\s+else)?\.?$/i.test(r),
+        keys: [],
+        clearKeys: ['ctrl+u'],
+        filled: (t) => '[✔] ' + t,
+        submit: opts.submit ?? false,
+        allowTabToggle: true,
+      }
+    : {
+        n,
+        ready: (r) => /^Type something(?:\s+else)?\.?$/i.test(r),
+        keys: [],
+        clearKeys: ['ctrl+u'],
+        filled: (t) => t,
+        submit: opts?.submit ?? true,
+      }
 export const permissionAmend = (n: number, yes: boolean): OwnRow => ({
   n,
   ready: (r) => r === (yes ? 'Yes, and tell Claude what to do next' : 'No, and tell Claude what to do differently'),

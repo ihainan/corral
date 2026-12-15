@@ -1,0 +1,225 @@
+package convo
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func loadAskDraftCap(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "ask-draft", name))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return string(b)
+}
+
+func loadAskDraftToolInput(t *testing.T, name string) json.RawMessage {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "ask-draft", name))
+	if err != nil {
+		t.Fatalf("read script %s: %v", name, err)
+	}
+	var items []struct {
+		Tool  string          `json:"tool"`
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(b, &items); err != nil || len(items) == 0 {
+		t.Fatalf("parse script %s: %v", name, err)
+	}
+	return items[0].Input
+}
+
+func TestAskDraftParsingAndLogBinding(t *testing.T) {
+	singleIn := loadAskDraftToolInput(t, "s-single.json")
+	multiIn := loadAskDraftToolInput(t, "s-multi.json")
+	tabsIn := loadAskDraftToolInput(t, "s-tabs.json")
+
+	longDraft := "allow everyone who can talk to the agent to create scheduled tasks, but log every task with its creator so the owner can review and remove them later from the dashboard"
+
+	cases := []struct {
+		file      string
+		wantOwn   int
+		wantDraft string
+		input     json.RawMessage
+	}{
+		{"old-0.txt", 3, "", singleIn},
+		{"old-3.txt", 3, "allow everyone who can talk to the agent to create tasks", singleIn},
+		{"old-5.txt", 3, "allow everyone who can talk to the agent to create tasks", singleIn},
+		{"single-0.txt", 3, "", singleIn},
+		{"single-3.txt", 3, "allow everyone who can talk to the agent to create tasks", singleIn},
+		// New style with cursor moved off draft row: screen-only must not guess,
+		// while log-assisted matching still succeeds.
+		{"single-5.txt", 0, "", singleIn},
+		{"wrap-3.txt", 3, longDraft, singleIn},
+		{"oldwrap-3.txt", 3, longDraft, singleIn},
+		{"multi-0.txt", 3, "", multiIn},
+		{"multi-3.txt", 3, "audit log", multiIn},
+		{"multi-4.txt", 3, "audit log", multiIn},
+		{"oldmulti-0.txt", 3, "", multiIn},
+		{"oldmulti-3.txt", 3, "audit log", multiIn},
+		{"oldmulti-4.txt", 3, "audit log", multiIn},
+		{"tabs-0.txt", 3, "", tabsIn},
+		{"tabs-3.txt", 3, "allow everyone", tabsIn},
+		{"tabs-4.txt", 0, "", tabsIn},
+		{"oldtabs-0.txt", 3, "", tabsIn},
+		{"oldtabs-3.txt", 3, "allow everyone", tabsIn},
+		{"digit-3.txt", 3, "abc", singleIn},
+		{"digit-4.txt", 3, "abc1", singleIn},
+		{"digit-5.txt", 3, "", singleIn},
+		{"olddigit-3.txt", 3, "abc", singleIn},
+		{"olddigit-4.txt", 3, "abc1", singleIn},
+		{"olddigit-5.txt", 3, "", singleIn},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.file, func(t *testing.T) {
+			raw := loadAskDraftCap(t, tc.file)
+			sem, ok := ParseClaudePromptSemantic(raw)
+			if !ok || sem == nil {
+				t.Fatalf("ParseClaudePromptSemantic(%s) failed", tc.file)
+			}
+			if sem.Kind != PromptKindClaudeAsk {
+				t.Fatalf("Kind = %q, want %q", sem.Kind, PromptKindClaudeAsk)
+			}
+			if sem.OwnNumber != tc.wantOwn {
+				t.Fatalf("OwnNumber = %d, want %d", sem.OwnNumber, tc.wantOwn)
+			}
+			if sem.OwnDraft != tc.wantDraft {
+				t.Fatalf("OwnDraft = %q, want %q", sem.OwnDraft, tc.wantDraft)
+			}
+			if !ClaudeToolInputMatchesPromptVersion("AskUserQuestion", tc.input, "", "2.1.347", sem) {
+				t.Fatalf("ClaudeToolInputMatchesPromptVersion(%s) = false, want true", tc.file)
+			}
+		})
+	}
+}
+
+func TestAskDraftCounterExampleRealThirdOption(t *testing.T) {
+	real3Screen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────────",
+		"  Ask · Mode",
+		"",
+		"  Which mode should we enable?",
+		"  ❯ 1. strict",
+		"       Block all unknown callers.",
+		"    2. warn",
+		"       Log warnings only.",
+		"    3. off",
+		"",
+		"  ↑/↓ to navigate · enter to select · esc to cancel",
+	}, "\n")
+
+	sem, ok := ParseClaudePromptSemantic(real3Screen)
+	if !ok || sem == nil {
+		t.Fatal("ParseClaudePromptSemantic failed on 3-option prompt")
+	}
+	if sem.OwnNumber != 0 || sem.OwnDraft != "" {
+		t.Fatalf("real 3rd option without desc must not be misidentified as draft: own=%d draft=%q", sem.OwnNumber, sem.OwnDraft)
+	}
+	in3 := json.RawMessage(`{"questions":[{"header":"Mode","question":"Which mode should we enable?","multiSelect":false,"options":[{"label":"strict","description":"Block all unknown callers."},{"label":"warn","description":"Log warnings only."},{"label":"off"}]}]}`)
+	if !ClaudeToolInputMatchesPromptVersion("AskUserQuestion", in3, "", "2.1.347", sem) {
+		t.Fatal("log with 3 real options (3rd without desc) must match")
+	}
+}
+
+func TestAskDraftBlocksDigitWhenCursorOnDraftRow(t *testing.T) {
+	for _, file := range []string{"digit-3.txt", "digit-4.txt", "olddigit-3.txt", "olddigit-4.txt", "single-3.txt", "old-3.txt", "multi-3.txt", "oldmulti-3.txt"} {
+		file := file
+		t.Run(file, func(t *testing.T) {
+			raw := loadAskDraftCap(t, file)
+			if _, err := ResolveMenuDigitTarget("claude", raw, []string{"1"}, "none (Recommended)"); !errors.Is(err, ErrMenuUnreadable) {
+				t.Fatalf("ResolveMenuDigitTarget(%s, 1) err = %v, want ErrMenuUnreadable", file, err)
+			}
+			if _, err := ResolveMenuDigitTargetFromScreen("claude", raw, []string{"1"}); !errors.Is(err, ErrMenuUnreadable) {
+				t.Fatalf("ResolveMenuDigitTargetFromScreen(%s, 1) err = %v, want ErrMenuUnreadable", file, err)
+			}
+			sem, ok := ParseClaudePromptSemantic(raw)
+			if !ok {
+				t.Fatalf("ParseClaudePromptSemantic(%s) failed", file)
+			}
+			if _, err := ResolveSemanticDigitTarget(sem, []string{"1"}, "none (Recommended)"); !errors.Is(err, ErrMenuUnreadable) {
+				t.Fatalf("ResolveSemanticDigitTarget(%s, 1) err = %v, want ErrMenuUnreadable", file, err)
+			}
+			sent := false
+			_, err := StepSemanticKey(
+				context.Background(),
+				sem,
+				"1",
+				nil,
+				func(context.Context) (string, error) { return raw, nil },
+				func(context.Context) error { sent = true; return nil },
+			)
+			if !errors.Is(err, ErrPromptStateChanged) {
+				t.Fatalf("StepSemanticKey(%s, 1) err = %v, want ErrPromptStateChanged", file, err)
+			}
+			if sent {
+				t.Fatalf("StepSemanticKey(%s, 1) sent digit key while cursor was on draft row", file)
+			}
+		})
+	}
+}
+
+func TestAskDraftStepSemanticKeyCtrlU(t *testing.T) {
+	oldSched := SemanticStepPollSchedule
+	SemanticStepPollSchedule = []time.Duration{0}
+	defer func() { SemanticStepPollSchedule = oldSched }()
+
+	for _, pair := range [][2]string{
+		{"digit-4.txt", "digit-5.txt"},
+		{"olddigit-4.txt", "olddigit-5.txt"},
+	} {
+		before := loadAskDraftCap(t, pair[0])
+		after := loadAskDraftCap(t, pair[1])
+		curSem, ok := ParseClaudePromptSemantic(before)
+		if !ok {
+			t.Fatalf("parse %s failed", pair[0])
+		}
+		live := before
+		var sentKeys []string
+		nextSem, err := StepSemanticKey(
+			context.Background(),
+			curSem,
+			"ctrl+u",
+			nil,
+			func(context.Context) (string, error) { return live, nil },
+			func(context.Context) error {
+				sentKeys = append(sentKeys, "ctrl+u")
+				live = after
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("StepSemanticKey(%s, ctrl+u) err = %v", pair[0], err)
+		}
+		if len(sentKeys) != 1 || nextSem == nil || nextSem.OwnNumber != 3 || nextSem.OwnDraft != "" {
+			t.Fatalf("after ctrl+u: sent=%v nextSem=%+v", sentKeys, nextSem)
+		}
+	}
+
+	// Refuses ctrl+u when cursor is NOT on the own row (e.g. old-5 has cursor on row 1).
+	old5 := loadAskDraftCap(t, "old-5.txt")
+	sem5, ok := ParseClaudePromptSemantic(old5)
+	if !ok {
+		t.Fatal("parse old-5 failed")
+	}
+	sent := false
+	_, err := StepSemanticKey(
+		context.Background(),
+		sem5,
+		"ctrl+u",
+		nil,
+		func(context.Context) (string, error) { return old5, nil },
+		func(context.Context) error { sent = true; return nil },
+	)
+	if !errors.Is(err, ErrPromptStateChanged) || sent {
+		t.Fatalf("ctrl+u off own row: err=%v sent=%v, want ErrPromptStateChanged and sent=false", err, sent)
+	}
+}

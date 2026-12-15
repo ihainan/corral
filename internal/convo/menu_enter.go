@@ -118,12 +118,14 @@ type MenuOption struct {
 
 // ParsedMenu holds the parsed options and cursor index of an on-screen menu.
 type ParsedMenu struct {
-	Kind     string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
-	Options  []MenuOption
-	Selected int
-	MenuTop  int    // starting line index of the menu block (-1 for non-line menus)
-	Subject  string // normalized multi-line prompt subject above the menu (or Devin approval body)
-	Scrolled bool   // true when options are a scrolled/partial slice or have a numbering gap
+	Kind      string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
+	Options   []MenuOption
+	Selected  int
+	MenuTop   int    // starting line index of the menu block (-1 for non-line menus)
+	Subject   string // normalized multi-line prompt subject above the menu (or Devin approval body)
+	Scrolled  bool   // true when options are a scrolled/partial slice or have a numbering gap
+	OwnNumber int    // 1-based number of the free-text "Type something" row when identified from screen
+	OwnDraft  string // rejoined draft text already typed into OwnNumber (empty for placeholder)
 }
 
 // cleanMenuScreen strips NUL, CR, and ANSI SGR escape sequences.
@@ -1470,6 +1472,26 @@ func isCompleteMenuFooter(s string) bool {
 	return hasEscOrEnter
 }
 
+func menuHasAskTabAbove(lines []string, top int) bool {
+	if top <= 0 || top > len(lines) {
+		return false
+	}
+	lim := top - 24
+	if lim < 0 {
+		lim = 0
+	}
+	for i := top - 1; i >= lim; i-- {
+		l := lines[i]
+		if isMenuTurnBoundary(l) || IsRuleLine(l) || IsBoxTopLine(l) {
+			break
+		}
+		if isAskTabBarAt(lines, i, top) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice bool) (*ParsedMenu, bool) {
 	if !codex {
 		start := len(lines) - 10
@@ -1482,6 +1504,9 @@ func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexSc
 					if menuOwnAnswerRe.MatchString(o.Label) || o.Target == "Submit" || o.Target == "Next" {
 						return q, true
 					}
+				}
+				if len(q.Options) >= 2 && (menuHasCueInTail(lines, start, len(lines), semVimEditHintRe) || menuHasAskTabAbove(lines, q.MenuTop)) {
+					return q, true
 				}
 			}
 		}
@@ -1663,6 +1688,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		num       int
 		text      string
 		wrapped   string
+		cont      []string
 		selected  bool
 		submit    bool
 		scrolled  bool
@@ -1679,6 +1705,8 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	top := -1
 	seenSubmit := false
 	optDigitCol := -1
+	sawChatRule := false
+	hasVimHint := !codex && menuHasCueInTail(lines, end, len(lines), semVimEditHintRe)
 	for i := end - 1; i >= 0; i-- {
 		m := menuNumberedRowRe.FindStringSubmatch(lines[i])
 		if m != nil && m[1] == "" && !menuScrolledRowRe.MatchString(lines[i]) && optDigitCol >= 0 {
@@ -1735,6 +1763,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				if j >= 0 && i-j <= 3 && (menuNumberedRowRe.MatchString(lines[j]) ||
 					(hasAskFooter && menuSubmitRowRe.MatchString(lines[j])) ||
 					menuGoesOnMode(lines, j, beside, codex)) {
+					if strings.EqualFold(strings.TrimSpace(menuCheckboxRe.ReplaceAllString(rows[0].text, "")), "Chat about this") {
+						sawChatRule = true
+					}
 					i = j + 1
 					continue
 				}
@@ -1748,10 +1779,16 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		}
 		n, _ := strconv.Atoi(m[2])
 		var joined string
+		var contLines []string
 		wrappedLines := []string{strings.TrimSpace(m[3])}
 		prevCols := MenuDisplayWidth(strings.TrimRight(lines[i], " \t"))
 		if told && !beside {
 			joined = m[3]
+			for _, part := range more {
+				if t := strings.TrimSpace(part.text); t != "" {
+					contLines = append(contLines, t)
+				}
+			}
 		} else if codex {
 			joined = m[3]
 			prevPart := m[3]
@@ -1793,7 +1830,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		if scrolled {
 			hasScrollCue = true
 		}
-		rows = append([]row{{num: n, text: text, wrapped: wrapped, selected: sel, scrolled: scrolled}}, rows...)
+		rows = append([]row{{num: n, text: text, wrapped: wrapped, cont: contLines, selected: sel, scrolled: scrolled}}, rows...)
 		top = i
 	}
 	if len(rows) < 2 || marked != 1 {
@@ -1946,7 +1983,47 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	if top > 0 {
 		subj = menuSubjectFromLines(menuPromptSubjectSliceFor(lines, top, codex))
 	}
-	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue}, true
+	ownNum, ownDraft := 0, ""
+	if !codex && !hasChatGap {
+		lastIdx := -1
+		for i := len(opts) - 1; i >= 0; i-- {
+			o := opts[i]
+			if o.IsSubmit {
+				continue
+			}
+			bare := strings.TrimSpace(menuCheckboxRe.ReplaceAllString(strings.TrimSpace(o.Label), ""))
+			if strings.EqualFold(bare, "Chat about this") && len(rows[i].cont) == 0 {
+				continue
+			}
+			lastIdx = i
+			break
+		}
+		if lastIdx >= 0 && opts[lastIdx].Number >= 2 {
+			lastOpt := opts[lastIdx]
+			bareLabel := strings.TrimSpace(menuCheckboxRe.ReplaceAllString(strings.TrimSpace(lastOpt.Label), ""))
+			isBare := len(rows[lastIdx].cont) == 0
+			draftRows := append([]string{bareLabel}, rows[lastIdx].cont...)
+			if semOwnTypeRe.MatchString(bareLabel) && isBare {
+				ownNum = lastOpt.Number
+			} else if sawChatRule && !beside {
+				ownNum = lastOpt.Number
+				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+					ownDraft = d
+				}
+			} else if hasVimHint && lastOpt.Selected {
+				ownNum = lastOpt.Number
+				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+					ownDraft = d
+				}
+			} else if isCheckboxMenu && submitIdx >= 0 && lastOpt.Checkbox && lastOpt.Checked && isBare {
+				ownNum = lastOpt.Number
+				if d := joinOwnDraftRows(draftRows); !semOwnTypeRe.MatchString(d) {
+					ownDraft = d
+				}
+			}
+		}
+	}
+	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue, OwnNumber: ownNum, OwnDraft: ownDraft}, true
 }
 
 func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
@@ -2743,6 +2820,28 @@ func isMenuOwnInputLabel(label string) bool {
 	return semOwnTypeRe.MatchString(s)
 }
 
+func isParsedMenuOwnOption(m *ParsedMenu, idx int) bool {
+	if m == nil || idx < 0 || idx >= len(m.Options) {
+		return false
+	}
+	opt := m.Options[idx]
+	if m.OwnNumber > 0 && opt.Number == m.OwnNumber {
+		return true
+	}
+	return isMenuOwnInputLabel(opt.Label)
+}
+
+func isSemanticOwnOption(sem *PromptSemantic, idx int) bool {
+	if sem == nil || idx < 0 || idx >= len(sem.Options) {
+		return false
+	}
+	opt := sem.Options[idx]
+	if sem.OwnNumber > 0 && opt.Number == sem.OwnNumber {
+		return true
+	}
+	return semOwnTypeRe.MatchString(opt.Label)
+}
+
 func stripMenuWhitespace(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -3379,7 +3478,7 @@ func ResolveMenuDigitTarget(agent, screen string, keys []string, wantChoice stri
 	if !ok || m == nil || len(m.Options) == 0 {
 		return "", ErrMenuUnreadable
 	}
-	if m.Selected >= 0 && m.Selected < len(m.Options) && isMenuOwnInputLabel(m.Options[m.Selected].Label) {
+	if isParsedMenuOwnOption(m, m.Selected) {
 		return "", ErrMenuUnreadable
 	}
 	seen := make(map[int]bool, len(m.Options))
@@ -3431,7 +3530,7 @@ func ResolveMenuDigitTargetFromScreen(agent, screen string, keys []string) (stri
 	if !ok || m == nil || len(m.Options) == 0 {
 		return "", ErrMenuUnreadable
 	}
-	if m.Selected >= 0 && m.Selected < len(m.Options) && isMenuOwnInputLabel(m.Options[m.Selected].Label) {
+	if isParsedMenuOwnOption(m, m.Selected) {
 		return "", ErrMenuUnreadable
 	}
 	seen := make(map[int]bool, len(m.Options))
@@ -3485,7 +3584,7 @@ func PressMenuDigitFor(
 	if !initOK || initMenu == nil || initMenu.Selected < 0 || initMenu.Selected >= len(initMenu.Options) {
 		return ErrMenuUnreadable
 	}
-	if isMenuOwnInputLabel(initMenu.Options[initMenu.Selected].Label) || initMenu.Options[initMenu.Selected].IsSubmit {
+	if isParsedMenuOwnOption(initMenu, initMenu.Selected) || initMenu.Options[initMenu.Selected].IsSubmit {
 		return ErrMenuUnreadable
 	}
 	live, err := readScreen(ctx)
@@ -3513,7 +3612,7 @@ func PressMenuDigitFor(
 	}
 	liveSel := liveMenu.Options[liveMenu.Selected]
 	initSel := initMenu.Options[initMenu.Selected]
-	if isMenuOwnInputLabel(liveSel.Label) || liveSel.IsSubmit {
+	if isParsedMenuOwnOption(liveMenu, liveMenu.Selected) || liveSel.IsSubmit {
 		return ErrMenuChanged
 	}
 	if liveMenu.Selected != initMenu.Selected || liveSel.Number != initSel.Number {
@@ -3857,7 +3956,7 @@ func ResolveSemanticDigitTarget(sem *PromptSemantic, keys []string, wantChoice s
 	if sem == nil || len(sem.Options) == 0 {
 		return "", ErrMenuUnreadable
 	}
-	if sem.SelectedIndex >= 0 && sem.SelectedIndex < len(sem.Options) && semOwnTypeRe.MatchString(sem.Options[sem.SelectedIndex].Label) {
+	if isSemanticOwnOption(sem, sem.SelectedIndex) {
 		return "", ErrMenuUnreadable
 	}
 	seen := make(map[int]bool, len(sem.Options))
@@ -3992,14 +4091,14 @@ func StepSemanticKey(
 		stepModeCursor
 		stepModeToggle
 		stepModeTab
+		stepModeClearOwn
 	)
 	mode := stepModeTerminal
 	wantIdx := curSem.SelectedIndex
 	var wantChecked []int
 	toggledNum := 0
 
-	curOnOwn := curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) &&
-		semOwnTypeRe.MatchString(curSem.Options[curSem.SelectedIndex].Label)
+	curOnOwn := isSemanticOwnOption(curSem, curSem.SelectedIndex)
 	curOnSubmit := curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) &&
 		curSem.Options[curSem.SelectedIndex].IsSubmit
 
@@ -4009,6 +4108,11 @@ func StepSemanticKey(
 	}
 
 	switch normKey {
+	case "ctrl+u", "c-u":
+		if !curOnOwn {
+			return curSem, ErrPromptStateChanged
+		}
+		mode = stepModeClearOwn
 	case "down":
 		canScrollDown := curSem.Scrolled && curSem.SelectedIndex >= 0 && curSem.SelectedIndex < len(curSem.Options) && curSem.Options[curSem.SelectedIndex].Number > 0
 		if curSem.SelectedIndex+1 >= len(curSem.Options) && !canScrollDown {
@@ -4063,7 +4167,7 @@ func StepSemanticKey(
 	// (single-select digit, Esc) OR multi-select digit key: if the cursor moved
 	// onto "Type something" or the prompt changed since initial verification,
 	// sending a digit would type into the text box or act on the wrong prompt.
-	if mode == stepModeTerminal || isDigit {
+	if mode == stepModeTerminal || isDigit || mode == stepModeClearOwn {
 		if verifyInstance != nil {
 			if err := verifyInstance(ctx); err != nil {
 				return curSem, err
@@ -4085,9 +4189,12 @@ func StepSemanticKey(
 		}
 		if isDigit && nowSem.SelectedIndex >= 0 && nowSem.SelectedIndex < len(nowSem.Options) {
 			sel := nowSem.Options[nowSem.SelectedIndex]
-			if semOwnTypeRe.MatchString(sel.Label) || sel.IsSubmit {
+			if isSemanticOwnOption(nowSem, nowSem.SelectedIndex) || sel.IsSubmit {
 				return nowSem, ErrPromptStateChanged
 			}
+		}
+		if mode == stepModeClearOwn && !isSemanticOwnOption(nowSem, nowSem.SelectedIndex) {
+			return nowSem, ErrPromptStateChanged
 		}
 	}
 	if err := sendKey(ctx); err != nil {
@@ -4157,7 +4264,52 @@ func StepSemanticKey(
 			if nextSem.Kind != curSem.Kind || nextSem.Question != curSem.Question {
 				return nextSem, nil
 			}
+		case stepModeClearOwn:
+			if !sameSemanticPromptExceptOwn(curSem, nextSem) {
+				return nextSem, ErrPromptChanged
+			}
+			if nextSem.SelectedIndex == curSem.SelectedIndex &&
+				isSemanticOwnOption(nextSem, nextSem.SelectedIndex) &&
+				nextSem.OwnDraft == "" &&
+				semOwnTypeRe.MatchString(nextSem.Options[nextSem.SelectedIndex].Label) {
+				return nextSem, nil
+			}
 		}
 	}
 	return lastSem, ErrStepNotApplied
+}
+
+// sameSemanticPromptExceptOwn reports whether a and b describe the same
+// AskUserQuestion prompt (kind, tabs, question, and all non-own options and
+// their checkbox ticks), ignoring changes to the own-answer row's draft text
+// and its own checkbox state.
+func sameSemanticPromptExceptOwn(a, b *PromptSemantic) bool {
+	if a == nil || b == nil || a.Kind != b.Kind || a.HasSubmitTab != b.HasSubmitTab {
+		return false
+	}
+	if len(a.Tabs) != len(b.Tabs) || a.Question != b.Question || len(a.Options) != len(b.Options) {
+		return false
+	}
+	for i := range a.Tabs {
+		if a.Tabs[i].Label != b.Tabs[i].Label {
+			return false
+		}
+	}
+	ownNum := a.OwnNumber
+	if ownNum == 0 && a.SelectedIndex >= 0 && a.SelectedIndex < len(a.Options) {
+		ownNum = a.Options[a.SelectedIndex].Number
+	}
+	for i := range a.Options {
+		oa, ob := a.Options[i], b.Options[i]
+		if oa.Number != ob.Number || oa.IsSubmit != ob.IsSubmit || oa.Checkbox != ob.Checkbox {
+			return false
+		}
+		if ownNum > 0 && oa.Number == ownNum {
+			continue
+		}
+		if oa.Label != ob.Label || oa.Description != ob.Description || oa.Checked != ob.Checked {
+			return false
+		}
+	}
+	return true
 }

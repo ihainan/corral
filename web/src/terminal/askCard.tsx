@@ -51,8 +51,23 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
     if (s.tabs.length === 0 && s.header && a.header && s.header.trim() !== a.header.trim()) return false
     if (!!a.multi !== s.multi) return false
     if ((!s.partial || !!s.question) && !askQuestionMatches(s, a.question)) return false
-    if (s.own !== undefined && s.own !== a.options.length + 1) return false
-    const shown = s.options.filter((o) => o.n !== s.own)
+    const wantOwn = a.options.length + 1
+    const lastOpt = s.options[s.options.length - 1]
+    let ownN: number | undefined
+    if (s.own !== undefined) {
+      if (s.own === wantOwn) {
+        ownN = wantOwn
+      } else if (!s.partial && s.options.length === a.options.length) {
+        // Real last option matched a heuristic (e.g. ticked row before Submit
+        // in a synthetic multi-select with no own row); match all options as-is.
+        ownN = undefined
+      } else {
+        return false
+      }
+    } else if (lastOpt && lastOpt.n === wantOwn && s.tailDraft !== undefined && (s.partial || s.options.length === wantOwn)) {
+      ownN = wantOwn
+    }
+    const shown = ownN !== undefined ? s.options.filter((o) => o.n !== ownN) : s.options
     const labels = a.options.map((o) => o.label)
     const optOK = (o: (typeof shown)[number], asked: ConvoAsk['options'][number]) =>
       askOptionMatches(o, asked, { beside: s.beside, partial: s.partial, screenCols: s.screenCols, allLabels: labels })
@@ -89,12 +104,14 @@ const flat = (x: string) => x.replace(/\s+/g, ' ').trim()
 // its words, not carried over).
 // review528-3/4
 export function screenCall(s: Q): ConvoTool | undefined {
-  if (s.partial || s.own === undefined || s.own !== s.options.length || s.options.filter((o) => /^Type something(?:\s+else)?\.?$/i.test(o.label)).length !== 1) return undefined
+  if (s.partial || s.own === undefined || s.own !== s.options.length) return undefined
+  const realOpts = s.options.filter((o) => o.n !== s.own)
+  if (!realOpts.length) return undefined
   return {
-    // (Not which tabs are answered, nor ticks or the cursor: those change as it is answered. review529-1)
-    id: 'screen:' + JSON.stringify([s.question, s.multi, s.tabs.map((x) => x.label), s.options.map((o) => [o.label, o.desc ?? ''])]),
+    // (Not which tabs are answered, nor ticks, cursor, or mutable own-row draft: those change as it is answered. review529-1)
+    id: 'screen:' + JSON.stringify([s.question, s.multi, s.tabs.map((x) => x.label), realOpts.map((o) => [o.label, o.desc ?? ''])]),
     name: 'AskUserQuestion',
-    asks: [{ question: s.question, multi: s.multi, options: s.options.filter((o) => o.n !== s.own).map((o) => ({ label: o.label, ...(o.desc ? { description: o.desc } : {}) })) }],
+    asks: [{ question: s.question, multi: s.multi, options: realOpts.map((o) => ({ label: o.label, ...(o.desc ? { description: o.desc } : {}) })) }],
   }
 }
 
@@ -112,7 +129,12 @@ const sameQ = (x: AskScreen, q: Q, log?: AskLog): x is Q =>
       x.tabs.length === q.tabs.length &&
       x.tabs.every((tab, i) => tab.label.trim() === q.tabs[i].label.trim()) &&
       x.options.length === q.options.length &&
-      x.options.every((o, i) => o.n === q.options[i].n && sameWords(o.label, q.options[i].label) && sameWords(o.desc ?? '', q.options[i].desc ?? '')))
+      x.options.every((o, i) => {
+        const qo = q.options[i]
+        if (o.n !== qo.n) return false
+        if (q.own !== undefined && qo.n === q.own) return true
+        return sameWords(o.label, qo.label) && sameWords(o.desc ?? '', qo.desc ?? '')
+      }))
 // (Descriptions too: two questions of the same words and first lines are
 // told apart by them, between a key and the next read. review528-2. Not
 // which tabs are answered: ticking a choice of many marks its own tab
@@ -408,7 +430,9 @@ export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: 
     const q = at(s)
     if (!sameQ(q, q0, log)) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
-    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== q.own) {
+    const logOwn = log ? log.call.asks![log.index].options.length + 1 : undefined
+    const ownN = q.own ?? (logOwn !== undefined && q.tailDraft !== undefined && q.options[q.options.length - 1]?.n === logOwn ? logOwn : undefined)
+    if (moves === 0 && directDigit && !q.partial && q.tabs.length === 0 && !q.beside && cur !== ownN) {
       const choice = q.options.find((o) => o.n === n)?.label
       try {
         return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log), pin, choice)
@@ -488,11 +512,13 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
     }
     if (wantTicked === undefined) wantTicked = !was.ticked
     if (!!was.ticked === wantTicked) return s
-    // When cursor sits on the free-text "Type something else" row or on the
-    // multi-select "Next"/"Submit" row, move the cursor onto option n first so
-    // sending a digit never types into the text input.
+    // When cursor sits on the free-text "Type something else" (or draft) row or
+    // on the multi-select "Next"/"Submit" row, move the cursor onto option n
+    // first so sending a digit never types into the text input.
     const cur = q.options.find((o) => o.cursor)?.n
-    if ((q.own !== undefined && cur === q.own) || q.submit?.cursor) {
+    const logOwn = log ? log.call.asks![log.index].options.length + 1 : undefined
+    const ownN = q.own ?? (logOwn !== undefined && q.tailDraft !== undefined && q.options[q.options.length - 1]?.n === logOwn ? logOwn : undefined)
+    if ((ownN !== undefined && cur === ownN) || q.submit?.cursor) {
       if (moves >= 4) throw new Unsure()
       const fromRow = q.submit?.cursor ? submitRow : cur!
       const d = n - fromRow
@@ -590,6 +616,49 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
   const ticked = new Set(shown.options.filter((o) => o.ticked).map((o) => o.n))
   const [preview, setPreview] = useState(-1)
   const logRef = call.id?.startsWith('screen:') ? undefined : { call, index }
+  const ownN =
+    shown.own !== undefined && shown.own === ask.options.length + 1
+      ? shown.own
+      : !logRef
+        ? shown.own
+        : shown.tailDraft !== undefined && shown.options[shown.options.length - 1]?.n === ask.options.length + 1
+          ? ask.options.length + 1
+          : undefined
+  const ownDraft = shown.own !== undefined && ownN === shown.own ? shown.ownDraft : ownN !== undefined ? shown.tailDraft : undefined
+  const ownKeep = call.id ? `${target.key} ${call.id} ${index} own` : undefined
+  const [multiOwnText, setMultiOwnText] = useState(() => (ownKeep && cardDrafts.get(ownKeep)) || ownDraft || '')
+  const multiOwnDirty = useRef(false)
+  const prevMultiOwnKeep = useRef(ownKeep)
+  const prevMultiOwnDraft = useRef(ownDraft)
+  useEffect(() => {
+    if (prevMultiOwnKeep.current !== ownKeep) {
+      prevMultiOwnKeep.current = ownKeep
+      prevMultiOwnDraft.current = ownDraft
+      multiOwnDirty.current = false
+      setMultiOwnText((ownKeep && cardDrafts.get(ownKeep)) || ownDraft || '')
+      return
+    }
+    if (prevMultiOwnDraft.current !== ownDraft) {
+      prevMultiOwnDraft.current = ownDraft
+      if (!multiOwnDirty.current && !(ownKeep && cardDrafts.get(ownKeep))) {
+        setMultiOwnText(ownDraft || '')
+      }
+    }
+  }, [ownKeep, ownDraft])
+  // Submit a multi-select question while keeping the terminal's own-row draft
+  // (and its [✔] tick) and all other checkboxes consistent with the card.
+  const submitMultiWithOwn = async (now: Screen, desiredOwn?: string): Promise<Screen> => {
+    let s = now
+    if (ask.multi && ownN !== undefined && !shown.partial && target.fill && (ownDraft !== undefined || desiredOwn !== undefined)) {
+      const nextOwn = normalizeInlineText(desiredOwn !== undefined ? desiredOwn : multiOwnText).trim()
+      const curOwn = normalizeInlineText(ownDraft ?? '').trim()
+      if (nextOwn !== curOwn) {
+        s = await ownWords(target, s, questionOwn(ownN, { multi: true, submit: false }), nextOwn, alive)
+      }
+    }
+    const qNow = at(s)
+    return submitMulti(withAlive(target, alive), s, qNow.kind === 'question' ? qNow : shown, logRef)
+  }
   // (A lone question shown whole with nothing beside: a digit answers it at once.
   // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices
   // scroll into view and are verified on screen before confirming.)
@@ -656,6 +725,22 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
           )
         })}
       </div>
+      {ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill && (
+        <OwnBox
+          label={t('own.answer')}
+          goLabel={t('own.useThis')}
+          defaultValue={ownDraft}
+          hint={t('own.terminalDraftHint')}
+          keep={ownKeep}
+          busy={busy}
+          onTyped={onTyped}
+          onChange={(v) => {
+            multiOwnDirty.current = true
+            setMultiOwnText(v)
+          }}
+          onGo={(text) => drive((now) => submitMultiWithOwn(now, text), { skipCooldown: true })}
+        />
+      )}
       {ask.multi && (
         <button
           type="button"
@@ -663,18 +748,27 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
           disabled={busy}
           onClick={() => {
             if (busy) return
-            drive((now) => submitMulti(withAlive(target, alive), now, shown, logRef), { skipCooldown: true })
+            drive((now) => submitMultiWithOwn(now), { skipCooldown: true })
           }}
         >
           {t('ask.goOn')}
         </button>
       )}
-      {(shown.own !== undefined || shown.partial) &&
-        (!ask.multi && !shown.partial && shown.own !== undefined && target.fill ? (
-          <OwnBox label={t('own.answer')} goLabel={t('own.useThis')} keep={call.id ? `${target.key} ${call.id} ${index} own` : undefined} busy={busy} onTyped={onTyped} onGo={(text) => drive((now) => ownWords(target, now, questionOwn(shown.own!), text, alive))} />
-        ) : (
+      {(ownN !== undefined || shown.partial) &&
+        (!ask.multi && !shown.partial && ownN !== undefined && target.fill ? (
+          <OwnBox
+            label={t('own.answer')}
+            goLabel={t('own.useThis')}
+            defaultValue={ownDraft}
+            hint={ownDraft ? t('own.terminalDraftHint') : undefined}
+            keep={ownKeep}
+            busy={busy}
+            onTyped={onTyped}
+            onGo={(text) => drive((now) => ownWords(target, now, questionOwn(ownN), text, alive))}
+          />
+        ) : ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill ? null : (
           <p className="convo-ask-hint">
-            {t('ask.ownInTerminal')}
+            {ownDraft ? t('ask.ownDraftInTerminal', { draft: ownDraft }) : t('ask.ownInTerminal')}
             <ToTerminal />
           </p>
         ))}
@@ -735,19 +829,29 @@ export function OwnBox({
   defaultValue?: string
 }) {
   const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || defaultValue || '')
-  const setText = (v: string) => (setTextNow(v), keepDraft(cardDrafts, keep, v))
+  const dirty = useRef(false)
+  const setText = (v: string) => {
+    dirty.current = true
+    setTextNow(v)
+    keepDraft(cardDrafts, keep, v)
+  }
   // (Another question in the same place: its own words, or none — not the last one's.)
   const was = useRef(keep)
   useEffect(() => {
     if (was.current === keep) return
     was.current = keep
+    dirty.current = false
     setTextNow((keep && cardDrafts.get(keep)) || defaultValue || '')
   }, [keep])
-  // If parent explicitly clears defaultValue (e.g. user clicked a preset option), clear local box too.
+  // Sync with parent defaultValue changes (explicit clear or newly detected terminal draft when untouched).
   const prevDefault = useRef(defaultValue)
   useEffect(() => {
     if (prevDefault.current && !defaultValue) {
-      setText('')
+      dirty.current = false
+      setTextNow('')
+      keepDraft(cardDrafts, keep, '')
+    } else if (defaultValue && prevDefault.current !== defaultValue && !dirty.current && !(keep && cardDrafts.get(keep))) {
+      setTextNow(defaultValue)
     }
     prevDefault.current = defaultValue
   }, [defaultValue])

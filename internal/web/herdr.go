@@ -3565,7 +3565,7 @@ var (
 	// replyKeys are the keys an answer may press: choices, confirming,
 	// cancelling, moving in a list.
 	replyKeys = map[string]bool{"enter": true, "esc": true, "tab": true, "space": true,
-		"up": true, "down": true, "left": true, "right": true}
+		"up": true, "down": true, "left": true, "right": true, "ctrl+u": true}
 )
 
 const (
