@@ -121,6 +121,7 @@ export interface QuickNewFullDialogOpts {
   hostName?: string
   dir?: string
   kind?: StartableAgentKind
+  lockHost?: boolean
 }
 
 let pendingFullOpts: QuickNewFullDialogOpts | null = null
@@ -456,11 +457,12 @@ export function QuickNewOverlay({
     const opts: QuickNewFullDialogOpts = {
       ...(activeTarget ? { hostId: activeTarget.hostId, hostName: activeTarget.hostName, dir: activeTarget.dir } : {}),
       ...(selectedAgent ? { kind: selectedAgent } : {}),
+      lockHost: !!preferredHostId,
     }
     onClose()
     requestFullNewAgentDialog(opts)
     if (path !== '/agents') navigate('/agents')
-  }, [busyItem, selectedId, activeTarget, onClose, path])
+  }, [busyItem, selectedId, activeTarget, preferredHostId, onClose, path])
 
   const finishAgentLaunch = useCallback(
     async (

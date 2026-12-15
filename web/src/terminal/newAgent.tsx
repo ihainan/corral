@@ -170,6 +170,7 @@ export function NewAgentDialog({
   initialHostName,
   initialDir,
   initialKind,
+  lockHost,
   onDone,
   onOpen,
   onSessionCreated,
@@ -184,6 +185,7 @@ export function NewAgentDialog({
   initialHostName?: string
   initialDir?: string
   initialKind?: StartableAgentKind
+  lockHost?: boolean
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onSessionCreated?: (s: SessionInfo) => void
@@ -234,18 +236,28 @@ export function NewAgentDialog({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [herdrs.length === 0, parent])
-  const [hostLock, setHostLock] = useState<number | undefined>(parent ? undefined : initialHostId)
+  const [hostLock, setHostLock] = useState<number | undefined>(
+    parent || lockHost === false ? undefined : initialHostId,
+  )
   const hostLockCheck = !parent && hostLock ? classifyNewAgentSessions(allSessions, { hostLock }) : null
-  const [sid, setSid] = useState(
-    () =>
-      resolveInitialAgentSession({
+  const [sid, setSid] = useState(() => {
+    const res = resolveInitialAgentSession({
+      herdrs,
+      parentSessionId: parent?.sessionId,
+      initialHostId,
+      currentSessionId,
+      lastUsedSessionId: readLastSession(),
+    })
+    if (lockHost === false && res.hostMissing && herdrs.length > 0) {
+      return resolveInitialAgentSession({
         herdrs,
         parentSessionId: parent?.sessionId,
-        initialHostId,
         currentSessionId,
         lastUsedSessionId: readLastSession(),
-      }).sid,
-  )
+      }).sid
+    }
+    return res.sid
+  })
   const [newHostId, setNewHostId] = useState<number>(() => initialHostId ?? 0)
   const [newSessionName, setNewSessionName] = useState('')
   const [newSessionNameErr, setNewSessionNameErr] = useState('')
