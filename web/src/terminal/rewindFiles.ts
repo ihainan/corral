@@ -143,30 +143,73 @@ export function canRewindUserEntry(
   return entry.parts.some((p) => p.kind === 'image')
 }
 
-function hasExactBlock(haystack: string, needle: string): boolean {
-  if (!needle) return false
-  let idx = haystack.indexOf(needle)
-  while (idx >= 0) {
-    const beforeOK = idx === 0 || haystack[idx - 1] === '\n'
-    const after = idx + needle.length
-    const afterOK = after === haystack.length || haystack[after] === '\n'
-    if (beforeOK && afterOK) return true
-    idx = haystack.indexOf(needle, idx + 1)
+// Mirrors ATTACH_LABEL in attach.tsx without introducing a runtime import so
+// standalone node scripts that transpile rewindFiles.ts stay dependency-free.
+const RESEND_ATTACH_LABEL = /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+(?:-[0-9a-z]+)?\]/g
+
+function normLinesRtrim(s: string): string[] {
+  return s
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+}
+
+function hasExactLineSlice(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (needle.length === 0 || needle.every((l) => l === '')) return false
+  const limit = haystack.length - needle.length
+  for (let i = 0; i <= limit; i++) {
+    let ok = true
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
   }
   return false
 }
 
+// Remove attachment labels from raw that already appear verbatim in currentDraft
+// (so clicking Resend never inserts a duplicate copy of the same attachment),
+// while preserving leading indentation on non-attachment lines.
+function stripExistingAttachLabels(raw: string, currentDraft: string): string {
+  const existing = new Set<string>()
+  for (const m of currentDraft.matchAll(RESEND_ATTACH_LABEL)) {
+    existing.add(m[0])
+  }
+  if (existing.size === 0) return raw
+  let removed = false
+  const next = raw.replace(RESEND_ATTACH_LABEL, (m, offset, full) => {
+    if (!existing.has(m)) return m
+    removed = true
+    // Consume a single trailing space inserted by attach() + ' ' when removing
+    // the label, without eating leading indentation on subsequent lines.
+    return full[offset + m.length] === ' ' ? '\x00' : ''
+  })
+  if (!removed) return raw
+  return next.replace(/\x00 /g, '').replace(/\x00/g, '')
+}
+
 // Merge a pending message being put back into the composer on "Resend" without
 // appending a second duplicate copy when auto-putBack already restored it.
+// Leading indentation is preserved (only trailing horizontal whitespace per
+// line is ignored); trailing space after an attachment label does not break
+// matching and duplicate attachment labels are never inserted twice. When
+// uncertain whether raw is already in currentDraft, raw is appended rather
+// than silently dropped.
 export function mergeResendDraft(currentDraft: string, raw: string, was?: string): string {
-  const cur = currentDraft.trim()
-  if (!cur) return raw
-  const rawTrim = raw.trim()
-  const wasTrim = (was ?? '').trim()
-  if (cur === rawTrim || (wasTrim && cur === wasTrim)) return currentDraft
-  const normCur = currentDraft.replace(/\r\n?/g, '\n')
-  const normRaw = rawTrim.replace(/\r\n?/g, '\n')
-  const normWas = wasTrim.replace(/\r\n?/g, '\n')
-  if (hasExactBlock(normCur, normRaw) || (normWas && hasExactBlock(normCur, normWas))) return currentDraft
-  return currentDraft.replace(/\s+$/, '') + '\n' + raw
+  if (!currentDraft.trim()) return raw
+  const curLines = normLinesRtrim(currentDraft)
+  const rawLines = normLinesRtrim(raw)
+  if (hasExactLineSlice(curLines, rawLines)) return currentDraft
+  if (was) {
+    const wasLines = normLinesRtrim(was)
+    if (hasExactLineSlice(curLines, wasLines)) return currentDraft
+  }
+  const deduped = stripExistingAttachLabels(raw, currentDraft)
+  if (!deduped.trim()) return currentDraft
+  const dedupLines = normLinesRtrim(deduped)
+  if (hasExactLineSlice(curLines, dedupLines)) return currentDraft
+  return currentDraft.replace(/\s+$/, '') + '\n' + deduped
 }

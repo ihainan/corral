@@ -204,7 +204,7 @@ export function ForkDialog({
       resume: source,
       fork: true,
       at: at ?? '',
-      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, ...(rw.images ? { at_images: rw.images } : {}) } : {}),
+      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, at_images: rw.images ?? 0 } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
     const reqKey = keyOf(JSON.stringify(body))
@@ -536,6 +536,8 @@ export function LinkParentDialog({ sessionId, child, parents, onClose, onLinked 
 
 export interface RewindTarget {
   sessionId: string
+  hostId: number
+  draftKey: string
   pane: string
   terminalId?: string
   pid: number
@@ -581,7 +583,7 @@ export function RewindDialog({
 }: {
   target: RewindTarget
   hasDraft?: boolean
-  onDone: (text: string, warning?: string, restoredFiles?: number, images?: string[], missingImages?: number) => void
+  onDone: (text: string, warning: string | undefined, restoredFiles: number | undefined, images: string[] | undefined, missingImages: number | undefined, origin: RewindTarget) => void
   onRefresh: () => void
   onClose: () => void
 }) {
@@ -598,14 +600,15 @@ export function RewindDialog({
     if (busy) return
     setBusy(true)
     setError('')
+    const pinned = target
     const restoreCode = state.mode === 'code'
     const body: Record<string, unknown> = {
-      pane: target.pane,
-      terminal_id: target.terminalId ?? '',
-      pid: target.pid,
-      start: target.start,
-      session: target.session,
-      message_id: target.messageId,
+      pane: pinned.pane,
+      terminal_id: pinned.terminalId ?? '',
+      pid: pinned.pid,
+      start: pinned.start,
+      session: pinned.session,
+      message_id: pinned.messageId,
     }
     if (restoreCode) {
       body.restore_code = true
@@ -614,11 +617,11 @@ export function RewindDialog({
     try {
       const r = await api<{ ok: boolean; text?: string; images?: string[]; missing_images?: number; warning?: string; restored_code?: boolean }>(
         'POST',
-        `/api/sessions/${encodeURIComponent(target.sessionId)}/conversation/rewind`,
+        `/api/sessions/${encodeURIComponent(pinned.sessionId)}/conversation/rewind`,
         body,
         { timeoutMs: 60000 },
       )
-      onDoneRef.current(r.text ?? target.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images)
+      onDoneRef.current(r.text ?? pinned.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images, pinned)
     } catch (err) {
       if (err instanceof ApiError) {
         if (isPaneOwnershipErrorCode(err.code)) {

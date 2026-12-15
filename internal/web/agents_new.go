@@ -98,37 +98,38 @@ var (
 )
 
 type newAgentRun struct {
-	done            chan struct{}
-	status          int
-	body            []byte
-	at              time.Time
-	sessionID       string
-	userID          int64
-	reqKey          string
-	kind            string
-	dir             string
-	workspace       string
-	pane            string
-	termID          string
-	startName       string
-	wtPath          string
-	wtBranch        string
-	prompt          string
-	confirmedKey    string
-	isTmux          bool
-	paneAttempted   bool
-	definiteFail    bool
-	codexFork       bool
-	resume          string
-	label           string
-	rewindBack      int
-	rewindAtText    string
-	rewindAtImages  int
-	rewindClear     bool
-	codexAfterState int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
-	codexAfterCh    chan struct{} // closed when codexAfterState becomes 2
-	rewound         bool          // guarded by newAgents.mu once run.done closes
-	named           bool          // guarded by newAgents.mu once run.done closes
+	done              chan struct{}
+	status            int
+	body              []byte
+	at                time.Time
+	sessionID         string
+	userID            int64
+	reqKey            string
+	kind              string
+	dir               string
+	workspace         string
+	pane              string
+	termID            string
+	startName         string
+	wtPath            string
+	wtBranch          string
+	prompt            string
+	confirmedKey      string
+	isTmux            bool
+	paneAttempted     bool
+	definiteFail      bool
+	codexFork         bool
+	resume            string
+	label             string
+	rewindBack        int
+	rewindAtText      string
+	rewindAtImages    int
+	rewindHasAtImages bool
+	rewindClear       bool
+	codexAfterState   int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
+	codexAfterCh      chan struct{} // closed when codexAfterState becomes 2
+	rewound           bool          // guarded by newAgents.mu once run.done closes
+	named             bool          // guarded by newAgents.mu once run.done closes
 }
 
 type uncertainLaunch struct {
@@ -171,7 +172,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		// message back-th from the last, its words at_text — codexRewind.)
 		Back             int    `json:"back"`
 		AtText           string `json:"at_text"`
-		AtImages         int    `json:"at_images"`
+		AtImages         *int   `json:"at_images"`
 		Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
 		Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
 		WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
@@ -204,6 +205,11 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			prompt = p
 		}
 	}
+	hasAtImages := b.AtImages != nil
+	atImages := 0
+	if b.AtImages != nil {
+		atImages = *b.AtImages
+	}
 	isTerminal := b.Kind == "terminal"
 	if err != nil || !promptOK || (!agentKinds[b.Kind] && !isTerminal) ||
 		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || b.Prompt != "")) ||
@@ -216,8 +222,8 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		(b.Worktree && (b.Resume != "" || b.Placement == "split")) ||
 		(!b.Worktree && b.WorktreeBranch != "") ||
 		!worktreeBranchOK(strings.TrimSpace(b.WorktreeBranch)) ||
-		(b.Back != 0 && (!b.Fork || b.Kind != "codex" || b.Back < 1 || b.Back > codexRewindMax || strings.TrimSpace(b.AtText) == "" || utf8.RuneCountInString(b.AtText) > 4000 || b.AtImages < 0 || b.AtImages > 100 || (b.AtImages > 0 && b.Clear))) ||
-		(b.Back == 0 && (b.AtText != "" || b.AtImages != 0 || b.Clear)) {
+		(b.Back != 0 && (!b.Fork || b.Kind != "codex" || b.Back < 1 || b.Back > codexRewindMax || strings.TrimSpace(b.AtText) == "" || utf8.RuneCountInString(b.AtText) > 4000 || atImages < 0 || atImages > 100 || (atImages > 0 && b.Clear))) ||
+		(b.Back == 0 && (b.AtText != "" || (b.AtImages != nil && *b.AtImages != 0) || b.Clear)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "folder, kind and key are required")
 		return
 	}
@@ -295,21 +301,22 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		devinPrompt = prompt
 	}
 	run, first, busy, dup := s.newAgents.takeWithOpts(key, who, newAgentTakeOpts{
-		sessionID:        sess.ID,
-		userID:           u.ID,
-		reqKey:           b.Key,
-		kind:             b.Kind,
-		dir:              normDir,
-		home:             home,
-		prompt:           devinPrompt,
-		isTmux:           socket == "",
-		confirmDuplicate: b.ConfirmDuplicate,
-		codexFork:        b.Kind == "codex" && b.Fork,
-		resume:           b.Resume,
-		rewindBack:       b.Back,
-		rewindAtText:     b.AtText,
-		rewindAtImages:   b.AtImages,
-		rewindClear:      b.Clear,
+		sessionID:         sess.ID,
+		userID:            u.ID,
+		reqKey:            b.Key,
+		kind:              b.Kind,
+		dir:               normDir,
+		home:              home,
+		prompt:            devinPrompt,
+		isTmux:            socket == "",
+		confirmDuplicate:  b.ConfirmDuplicate,
+		codexFork:         b.Kind == "codex" && b.Fork,
+		resume:            b.Resume,
+		rewindBack:        b.Back,
+		rewindAtText:      b.AtText,
+		rewindAtImages:    atImages,
+		rewindHasAtImages: hasAtImages,
+		rewindClear:       b.Clear,
 	})
 	switch {
 	case busy:
@@ -334,7 +341,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: b.AtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -367,6 +374,7 @@ type agentStart struct {
 	back                 int    // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
 	atText               string // (its words)
 	atImages             int    // (how many images the rewound message itself had)
+	hasAtImages          bool   // (false when an older client omitted at_images)
 	clear                bool   // (its input emptied once seen holding them)
 	parentPane           string // (optional herdr parent pane for corral_spawn lineage)
 	placement            string // ("workspace" or "split")
@@ -1596,21 +1604,22 @@ func (s *Server) closePane(sess *term.Session, socket, pane string) error {
 }
 
 type newAgentTakeOpts struct {
-	sessionID        string
-	userID           int64
-	reqKey           string
-	kind             string
-	dir              string
-	home             string
-	prompt           string
-	isTmux           bool
-	confirmDuplicate bool
-	codexFork        bool
-	resume           string
-	rewindBack       int
-	rewindAtText     string
-	rewindAtImages   int
-	rewindClear      bool
+	sessionID         string
+	userID            int64
+	reqKey            string
+	kind              string
+	dir               string
+	home              string
+	prompt            string
+	isTmux            bool
+	confirmDuplicate  bool
+	codexFork         bool
+	resume            string
+	rewindBack        int
+	rewindAtText      string
+	rewindAtImages    int
+	rewindHasAtImages bool
+	rewindClear       bool
 }
 
 func (a *newAgents) pruneLocked(now time.Time) {
@@ -1696,22 +1705,23 @@ func (a *newAgents) takeWithOpts(key, who string, opts newAgentTakeOpts) (run *n
 		}
 	}
 	r := &newAgentRun{
-		done:           make(chan struct{}),
-		at:             now,
-		sessionID:      opts.sessionID,
-		userID:         opts.userID,
-		reqKey:         opts.reqKey,
-		kind:           opts.kind,
-		dir:            normalizeLaunchDir(opts.dir, home),
-		prompt:         opts.prompt,
-		confirmedKey:   confirmedKey,
-		isTmux:         opts.isTmux,
-		codexFork:      opts.codexFork,
-		resume:         opts.resume,
-		rewindBack:     opts.rewindBack,
-		rewindAtText:   opts.rewindAtText,
-		rewindAtImages: opts.rewindAtImages,
-		rewindClear:    opts.rewindClear,
+		done:              make(chan struct{}),
+		at:                now,
+		sessionID:         opts.sessionID,
+		userID:            opts.userID,
+		reqKey:            opts.reqKey,
+		kind:              opts.kind,
+		dir:               normalizeLaunchDir(opts.dir, home),
+		prompt:            opts.prompt,
+		confirmedKey:      confirmedKey,
+		isTmux:            opts.isTmux,
+		codexFork:         opts.codexFork,
+		resume:            opts.resume,
+		rewindBack:        opts.rewindBack,
+		rewindAtText:      opts.rewindAtText,
+		rewindAtImages:    opts.rewindAtImages,
+		rewindHasAtImages: opts.rewindHasAtImages,
+		rewindClear:       opts.rewindClear,
 	}
 	a.runs[key], a.busy[who] = r, true
 	return r, true, false, nil

@@ -557,7 +557,7 @@ END {
       if (!bang) { print "none"; exit }
       b = ""
       for (j = i; j < e; j++) b = b squeeze(L[j])
-      if (b == want) { print "main"; exit }
+      if ((b "") == (want "")) { print "main"; exit }
       if (b ~ /^!\[Pastedtext#[0-9]+\+[0-9]+lines?\]$/) {
         pn = b
         sub(/^!\[Pastedtext#[0-9]+\+/, "", pn)

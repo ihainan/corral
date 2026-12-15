@@ -16,13 +16,18 @@ import (
 func TestCodexInputHolds(t *testing.T) {
 	ansi := regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
 	want := []rune(squeeze("half typed"))
-	for _, name := range []string{"default.draft", "limits.draft", "gitbranch.draft", "nocolor.draft", "threadid.draft"} {
-		b, err := os.ReadFile("testdata/codex-shapes/" + name + ".ansi")
+	for _, name := range []string{"default", "limits", "gitbranch", "nocolor", "threadid", "misc", "user", "fast", "empty", "narrow"} {
+		eb, err := os.ReadFile("testdata/codex-shapes/" + name + ".empty.ansi")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !codexInputHolds(ansi.ReplaceAllString(string(b), ""), want, 0) {
-			t.Errorf("%s: its draft not seen", name)
+		status := codexRestStatus(ansi.ReplaceAllString(string(eb), ""))
+		b, err := os.ReadFile("testdata/codex-shapes/" + name + ".draft.ansi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !codexInputHoldsWithStatus(ansi.ReplaceAllString(string(b), ""), "half typed draft", want, 0, status) {
+			t.Errorf("%s: its draft not seen (status %q)", name, status)
 		}
 	}
 	b, err := os.ReadFile("testdata/codex-shapes/default.empty.ansi")
@@ -33,9 +38,10 @@ func TestCodexInputHolds(t *testing.T) {
 	if codexInputHolds(empty, []rune("Ask"), 0) {
 		t.Error("its placeholder taken for words")
 	}
-	// Rewound message with [Image #N] tokens: only allowed when target itself
-	// has images, and input image count may not exceed wantImages. Pure-text
-	// targets (wantImages == 0) must reject any [Image #N] token.
+	// Rewound message with [Image #N] tokens: allowed up to literal tokens in
+	// want plus wantImages. Pure-text targets without literal tokens reject
+	// any [Image #N] token; pure-text targets literally containing [Image #1]
+	// succeed when no extra tokens appear.
 	for _, tc := range []struct {
 		name       string
 		box        string
@@ -49,6 +55,7 @@ func TestCodexInputHolds(t *testing.T) {
 		{"more_images_than_target_rejected", "› [Image #1] [Image #2] 两张\n\n  ? for shortcuts\n", "两张", 1, false},
 		{"pure_text_rejects_leading_image", "› [Image #1] 继续检查这张图\n\n  ? for shortcuts\n", "继续", 0, false},
 		{"pure_text_rejects_trailing_image", "› 继续 [Image #1]\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"literal_image_token_no_pic", "› 请保留 [Image #1] 原文\n\n  ? for shortcuts\n", "请保留 [Image #1] 原文", 0, true},
 		{"pure_text_matches_plain", "› 继续检查\n\n  ? for shortcuts\n", "继续", 0, true},
 		{"wrong_message_with_image", "› [Image #1] 别的词\n\n  ? for shortcuts\n", "两张", 1, false},
 	} {

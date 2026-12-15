@@ -470,7 +470,7 @@ function is_box_top(s,    tmp) {
 function is_box_foot(top, line) {
   top = rtrim(top)
   line = rtrim(line)
-  if (line == top) return 1
+  if ((line "") == (top "")) return 1
   if (is_rule_plain(top)) return 0
   return is_rule_plain(line)
 }
@@ -508,13 +508,13 @@ BEGIN {
   if (is_bar($0)) last_bar = NR
 }
 END {
-  if (want == "" || last_bar == 0) exit exit_code
+  if ((want "") == "" || last_bar == 0) exit exit_code
   if (has_normal_box(last_bar + 1, NR)) exit exit_code
   first = 0
   last = 0
   for (i = last_bar + 1; i <= NR; i++) {
     rl[i] = rtrim(lines[i])
-    if (rl[i] != "") {
+    if ((rl[i] "") != "") {
       if (first == 0) first = i
       last = i
     }
@@ -524,7 +524,7 @@ END {
   n_got = last - first + 1
   if (n_got != n_want) exit exit_code
   for (k = 1; k <= n_want; k++) {
-    if (rl[first + k - 1] != want_lines[k]) exit exit_code
+    if ((rl[first + k - 1] "") != (want_lines[k] "")) exit exit_code
   }
 }
 `
@@ -548,7 +548,7 @@ BEGIN {
   if (index($0, "esc to interrupt") > 0) busy = 1
 }
 END {
-  if (want == "" || busy) exit exit_code
+  if ((want "") == "" || busy) exit exit_code
   box_start = 0
   box_end = 0
   for (i = NR - 1; i >= 2; i--) {
@@ -570,7 +570,7 @@ END {
   n_got = box_end - box_start + 1
   if (n_got != n_want) exit exit_code
   for (k = 1; k <= n_want; k++) {
-    if (rtrim(lines[box_start + k - 1]) != want_lines[k]) exit exit_code
+    if ((rtrim(lines[box_start + k - 1]) "") != (want_lines[k] "")) exit exit_code
   }
 }
 `
@@ -809,7 +809,7 @@ func claudeRewindCheckImagesSh(paths []string) string {
 		b.WriteByte(' ')
 		b.WriteString(sshx.QuoteShell(p))
 	}
-	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then m=$(stat -c '%Y' \"$p\" 2>/dev/null || stat -f '%m' \"$p\" 2>/dev/null || true); case \"$m\" in ''|*[!0-9]*) printf '0\\n' ;; *) printf '1 %s\\n' \"$m\" ;; esac; else printf '0\\n'; fi; done\n")
+	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then m=$(stat -L -c '%Y' \"$p\" 2>/dev/null || stat -L -f '%m' \"$p\" 2>/dev/null || true); case \"$m\" in ''|*[!0-9]*) printf '0\\n' ;; *) printf '1 %s\\n' \"$m\" ;; esac; else printf '0\\n'; fi; done\n")
 	return b.String()
 }
 
@@ -1567,6 +1567,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	allEntries := overlayRewindEntries(st, s.syncClaudeRewind(sess, st), cl.Since(0))
 	knownUsers := cl.UserIDs()
 	logPath := st.log
+	partialLog := st.older || cl.Trimmed()
 	st.mu.Unlock()
 
 	if !hasActiveRewindTarget(allEntries, b.MessageID) {
@@ -1583,6 +1584,10 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	if perr != nil {
 		fail(perr)
 		return
+	}
+	if partialLog {
+		plan.PartialLog = true
+		plan.HasTargetIndex = false
 	}
 	imgPaths, imgTotal := entryImagePaths(allEntries, b.MessageID)
 	if fullMsg.ImageCount > imgTotal {

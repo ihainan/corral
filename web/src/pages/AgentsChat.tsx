@@ -8049,6 +8049,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               if (!b || b.agent !== 'claude' || !b.session) return
               setRewinding({
                 sessionId: sid,
+                hostId: cur.s.host_id,
+                draftKey,
                 pane: b.pane,
                 terminalId: b.terminal_id || cur.row?.a.terminal_id || '',
                 pid: b.pid,
@@ -8158,19 +8160,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     {rewinding && (
       <RewindDialog
         target={rewinding}
-        hasDraft={shouldWarnRewindDraft(draft, rewinding.text)}
+        hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? draft : getDraft(rewinding.draftKey), rewinding.text)}
         onRefresh={() => convo.refresh()}
-        onDone={(text, warning, restoredFiles, images, missingImages) => {
+        onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
           onInteract?.()
+          const key = origin.draftKey
           const imgBatch = (images ?? [])
             .map((p) => {
               const quoted = shellPath(p)
               return quoted ? { path: p, quoted } : null
             })
             .filter((x): x is { path: string; quoted: string } => x !== null)
-          const labels = attachHostImages(imgBatch, cur.s.host_id)
+          const labels = attachHostImages(imgBatch, origin.hostId)
           const restoredDraft = composeRewindDraft(text, labels)
-          const key = draftKey
           const liveDraft = getDraft(key)
           const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
           setRewinding(null)

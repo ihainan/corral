@@ -100,7 +100,9 @@ const nowMs = Date.now()
 const nowSec = Math.floor(nowMs / 1000)
 const startedMs = nowMs - 90_000
 const SID = 'sess-rwimg'
+const SID_TMUX = 'sess-rwtmux'
 const CLAUDE_SID = 'a21a6716-72a7-485b-bd4d-1c437a7dac97'
+const CLAUDE_SID_B = 'b32b7827-83b8-496c-ce5e-2d548b8ebd08'
 const MSG_WITH_IMGS = '293f3b69-9366-4849-8888-ca521683e0db'
 const MSG_IMG_ONLY = '3b080653-8e02-4583-9bfe-5500bf662fe3'
 const MSG_NO_REWIND = '7c22d4e1-1111-4222-8333-000000000099'
@@ -109,6 +111,7 @@ let lang = 'zh-CN'
 let theme = 'light'
 let gen = 1
 let rev = 1
+let tmuxPane = '%1'
 let rewindMode = 'ok-images' // 'ok-images' | 'missing-images' | 'target-mismatch' | 'delayed-ok'
 let uploadDelayMs = 0
 let rewindDelayMs = 0
@@ -154,7 +157,90 @@ const makeSessions = () => [
       ],
     },
   },
+  {
+    id: SID_TMUX,
+    host_id: 1,
+    host_name: 'dev-host',
+    state: 'running',
+    persistence: 'tmux',
+    mux_session: 'work',
+    created_at: nowSec - 500,
+    viewers: 1,
+    cols: 120,
+    rows: 40,
+    title: 'dev-host tmux',
+    meta: {
+      t: 'tmux',
+      session: 'work',
+      waiting: 0,
+      focused_pane: tmuxPane,
+      workspaces: [],
+    },
+  },
 ]
+
+const makeTmuxConversation = () =>
+  tmuxPane === '%1'
+    ? {
+        available: true,
+        bind: { pane: '%1', pid: 5100, start: 100, session: CLAUDE_SID, agent: 'claude' },
+        agent_status: 'idle',
+        title: 'Pane A',
+        gen,
+        rev,
+        older: false,
+        running: [],
+        entries: [
+          {
+            seq: 1,
+            rev: 1,
+            id: MSG_WITH_IMGS,
+            role: 'user',
+            ts: new Date(startedMs - 60_000).toISOString(),
+            parts: [
+              { kind: 'text', text: '正常环境这个提示是什么意思。' },
+              { kind: 'image', path: '/workspace/uploads/first-shot.png' },
+              { kind: 'image', path: '/workspace/uploads/second-shot.png' },
+            ],
+          },
+          {
+            seq: 2,
+            rev: 1,
+            id: 'a-tmux-1',
+            role: 'assistant',
+            ts: new Date(startedMs - 50_000).toISOString(),
+            parts: [{ kind: 'text', text: 'A 窗格回复内容。' }],
+          },
+        ],
+      }
+    : {
+        available: true,
+        bind: { pane: '%2', pid: 5200, start: 200, session: CLAUDE_SID_B, agent: 'claude' },
+        agent_status: 'idle',
+        title: 'Pane B',
+        gen,
+        rev,
+        older: false,
+        running: [],
+        entries: [
+          {
+            seq: 1,
+            rev: 1,
+            id: '4c191764-9f13-4694-9cfe-6611cf773ff4',
+            role: 'user',
+            ts: new Date(startedMs - 40_000).toISOString(),
+            parts: [{ kind: 'text', text: 'B 窗格对话内容' }],
+          },
+          {
+            seq: 2,
+            rev: 1,
+            id: 'a-tmux-2',
+            role: 'assistant',
+            ts: new Date(startedMs - 30_000).toISOString(),
+            parts: [{ kind: 'text', text: 'B 窗格回复内容。' }],
+          },
+        ],
+      }
 
 const makeConversation = () => ({
   available: true,
@@ -222,6 +308,7 @@ const server = http.createServer((req, res) => {
       const b = JSON.parse(raw || '{}')
       if (b.lang !== undefined) lang = b.lang
       if (b.theme !== undefined) theme = b.theme
+      if (b.tmuxPane !== undefined) tmuxPane = b.tmuxPane
       if (b.rewindMode !== undefined) rewindMode = b.rewindMode
       if (b.uploadDelayMs !== undefined) uploadDelayMs = b.uploadDelayMs
       if (b.rewindDelayMs !== undefined) rewindDelayMs = b.rewindDelayMs
@@ -251,7 +338,7 @@ const server = http.createServer((req, res) => {
     })
     return
   }
-  if (p === `/api/sessions/${SID}/files/view`) {
+  if (p === `/api/sessions/${SID}/files/view` || p === `/api/sessions/${SID_TMUX}/files/view`) {
     const fp = url.searchParams.get('path') || ''
     if (fp.includes('first-shot.png') || fp.includes('concurrent-upload.png')) {
       res.writeHead(200, { 'Content-Type': 'image/png' })
@@ -266,7 +353,7 @@ const server = http.createServer((req, res) => {
     sendJson(res, { error: 'not_found', message: 'not found' }, 404)
     return
   }
-  if (p === `/api/sessions/${SID}/conversation/rewind` && req.method === 'POST') {
+  if ((p === `/api/sessions/${SID}/conversation/rewind` || p === `/api/sessions/${SID_TMUX}/conversation/rewind`) && req.method === 'POST') {
     void readBody(req).then((raw) => {
       const b = JSON.parse(raw || '{}')
       rewindReqs.push(b)
@@ -323,8 +410,10 @@ const server = http.createServer((req, res) => {
   }
   if (p === '/api/sessions' && req.method === 'GET') return sendJson(res, makeSessions())
   if (p === `/api/sessions/${SID}`) return sendJson(res, makeSessions()[0])
+  if (p === `/api/sessions/${SID_TMUX}`) return sendJson(res, makeSessions()[1])
   if (p === `/api/sessions/${SID}/conversation`) return sendJson(res, makeConversation())
-  if (p === `/api/sessions/${SID}/conversation/turns`) {
+  if (p === `/api/sessions/${SID_TMUX}/conversation`) return sendJson(res, makeTmuxConversation())
+  if (p === `/api/sessions/${SID}/conversation/turns` || p === `/api/sessions/${SID_TMUX}/conversation/turns`) {
     return sendJson(res, { gen, turns: [], more: false, scanned: 0, size: 0, cut: false, from: 0 })
   }
   if (p.endsWith('/screen')) return sendJson(res, { text: '', digest: 'd0', cols: 120, rows: 40 })
@@ -627,6 +716,69 @@ try {
   `)
   assert.equal(afterResend.draft, draftBeforeSend, 'onResend must not append a duplicate copy of already-restored draft')
   assert.equal(afterResend.chips, 1, 'onResend must keep exactly 1 attachment chip')
+
+  // 6) Round 3 Item 5: Tmux active pane switches A (%1) -> B (%2) while A's rewind is in flight.
+  //    B's draft MUST stay untouched; switching back to A MUST show A's rewound text & restored images.
+  await setState({ lang: 'zh-CN', theme: 'light', tmuxPane: '%1', rewindMode: 'ok-images', uploadDelayMs: 0, rewindDelayMs: 1400 })
+  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
+  await cdp('Page.navigate', { url: `${baseUrl}/agents?s=${SID_TMUX}` })
+  await waitFor(`!window.__outgoing && (document.body?.innerText || '').includes('A 窗格回复内容')`, 'tmux pane A loaded')
+  await waitFor(`!window.__outgoing && document.querySelector('.composer:not(.is-disabled) .composer-input')`, 'tmux pane A composer')
+
+  // Initiate rewind on pane A (takes 1400ms to resolve).
+  await evalJson(`
+    (() => {
+      const u = document.querySelectorAll('.convo-user')[0]
+      const btn = Array.from(u.querySelectorAll('.convo-meta-acts button')).find((b) => b.textContent.includes('回到这里'))
+      btn.click()
+    })()
+  `)
+  await waitFor(`document.querySelector('[role="dialog"] button[type="submit"]')`, 'tmux pane A rewind dialog')
+  await evalJson(`document.querySelector('[role="dialog"] button[type="submit"]').click()`)
+
+  // Switch active tmux pane to B while A's rewind is still in flight!
+  await setState({ tmuxPane: '%2' })
+  // Wait for conversation polling to switch binding to pane B.
+  await waitFor(`(document.body?.innerText || '').includes('B 窗格对话内容')`, 'tmux switched to pane B', 10_000)
+  // Type an unsent draft into pane B's composer before A's rewind completes.
+  await evalJson(`
+    (() => {
+      const ta = document.querySelector('.composer-input')
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+      setter.call(ta, 'B 窗格未发送草稿')
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    })()
+  `)
+  // Wait for A's rewind dialog to close (meaning A's rewind response arrived and onDone ran!).
+  await waitFor(`!document.querySelector('[role="dialog"]')`, 'pane A rewind finished while viewing pane B', 10_000)
+  await sleep(150)
+
+  // Assert pane B's draft was NOT overwritten and has 0 image chips!
+  const paneBState = await evalJson(`
+    ({
+      draft: document.querySelector('.composer-input')?.value || '',
+      chips: document.querySelectorAll('.attach-strip .attach-chip.is-pic').length,
+    })
+  `)
+  assert.equal(paneBState.draft, 'B 窗格未发送草稿', 'pane B draft must remain untouched when pane A rewind completes')
+  assert.equal(paneBState.chips, 0, 'pane B must not receive pane A restored image chips')
+
+  // Switch active tmux pane back to A and verify A received its rewound text & both restored image chips!
+  await setState({ tmuxPane: '%1' })
+  await waitFor(`(document.body?.innerText || '').includes('A 窗格回复内容')`, 'tmux switched back to pane A', 10_000)
+  await waitFor(`document.querySelectorAll('.attach-strip .attach-chip.is-pic').length === 2`, 'pane A restored 2 image chips')
+  const paneAState = await evalJson(`
+    ({
+      draft: document.querySelector('.composer-input')?.value || '',
+      chips: Array.from(document.querySelectorAll('.attach-strip .attach-chip.is-pic')).map((c) => c.getAttribute('title')),
+    })
+  `)
+  assert.ok(paneAState.draft.includes('正常环境这个提示是什么意思。'), `pane A draft missing rewound text: ${paneAState.draft}`)
+  assert.deepEqual(
+    paneAState.chips,
+    ['/workspace/uploads/first-shot.png', '/workspace/uploads/second-shot.png'],
+    'pane A must receive both restored image chips in order',
+  )
 
   console.log('test-rewind-images-e2e: all assertions passed')
 } finally {

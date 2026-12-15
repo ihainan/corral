@@ -325,15 +325,15 @@ var codexRewindStep = 300 * time.Millisecond
 // once its input is seen holding them. Nothing pressed where its input is not
 // seen ready; nothing more where its transcript is not seen browsed. (Not
 // done: which step, logged.)
-func codexRewind(ctx context.Context, p rewindPane, back int, at string, wantImages int, clear bool) bool {
-	why := codexRewindDo(ctx, p, back, at, wantImages, clear)
+func codexRewind(ctx context.Context, p rewindPane, back int, at string, wantImages int, hasWantImages, clear bool) bool {
+	why := codexRewindDo(ctx, p, back, at, wantImages, hasWantImages, clear)
 	if why != "" {
 		slog.Warn("codex fork: not rewound", "step", why)
 	}
 	return why == ""
 }
 
-func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantImages int, clear bool) (why string) {
+func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantImages int, hasWantImages, clear bool) (why string) {
 	if back < 1 || back > codexRewindMax || strings.TrimSpace(at) == "" {
 		return "asked"
 	}
@@ -343,10 +343,18 @@ func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantI
 	// fork4b-1, fork8-2.)
 	// Its input in front and empty, it at rest, as it is once started: not a
 	// dialog, nor at work, nor still drawing (review fork2-7).
-	atRest := func(s string) bool { return codexIdleInput(s) == nil && !strings.Contains(s, "Browsing transcript") }
+	var idle string
+	atRest := func(s string) bool {
+		if codexIdleInput(s) == nil && !strings.Contains(s, "Browsing transcript") {
+			idle = s
+			return true
+		}
+		return false
+	}
 	if err := pressOn(ctx, p, 15*time.Second, atRest, "esc", false); err != nil {
 		return "esc: " + err.Error()
 	}
+	status := codexRestStatus(idle)
 	asksAgain := func(s string) bool { return strings.Contains(s, "esc again to edit previous message") }
 	if err := pressOn(ctx, p, 3*time.Second, asksAgain, "esc", false); err != nil {
 		return "esc again: " + err.Error()
@@ -367,7 +375,17 @@ func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantI
 	// placeholder, which a message of a few of its letters would match.)
 	want := []rune(squeeze(strings.SplitN(strings.TrimSpace(at), "\n", 2)[0]))
 	want = want[:min(len(want), 40)]
-	holds := func(s string) bool { return codexInputHolds(s, want, wantImages) }
+	if !hasWantImages {
+		// Backward compatibility for older frontends that omit at_images:
+		// confirm the rewind landed using pre-tightening matching, but never
+		// send Ctrl+C — leave the message safely in Codex's input box.
+		holdsLegacy := func(s string) bool { return codexInputHoldsLegacy(s, want) }
+		if !rewindWait(ctx, p, 5*time.Second, holdsLegacy) {
+			return "not seen in its input"
+		}
+		return ""
+	}
+	holds := func(s string) bool { return codexInputHoldsWithStatus(s, at, want, wantImages, status) }
 	if !rewindWait(ctx, p, 5*time.Second, holds) {
 		return "not seen in its input"
 	}
@@ -496,7 +514,7 @@ func (s *Server) codexForkAfter(ctx context.Context, out map[string]any, p rewin
 	// picture's say, that nothing is to be typed over: review fork4b-7.)
 	out["named"] = codexNameCopy(ctx, p, codexForkName(label), dir)
 	if how.back > 0 {
-		out["rewound"] = codexRewind(ctx, p, how.back, how.atText, how.atImages, how.clear)
+		out["rewound"] = codexRewind(ctx, p, how.back, how.atText, how.atImages, how.hasAtImages, how.clear)
 	}
 }
 
@@ -505,13 +523,9 @@ func (s *Server) codexForkAfter(ctx context.Context, out map[string]any, p rewin
 // message with images, whereas convo/codex.go strips them via text_elements.
 var codexImageTokenRe = regexp.MustCompile(`\[Image#\d+\]`)
 
-// codexInputHolds: Codex at rest, its input in front holding words that
-// begin as want does (letters, spaces squeezed out) — words, not its
-// placeholder, which a message of a few of its letters would match; its
-// footer gone or not, as words there hide its hints and a default status
-// line has none (review fork3-9: codexIdleInput takes no footer for no
-// screen of its).
-func codexInputHolds(s string, want []rune, wantImages int) bool {
+// codexInputHoldsLegacy is the pre-tightening verification used ONLY when an
+// older frontend omits at_images; callers never send Ctrl+C after this check.
+func codexInputHoldsLegacy(s string, want []rune) bool {
 	if len(want) == 0 || strings.Contains(s, "Browsing transcript") || strings.Contains(s, "esc to interrupt") {
 		return false
 	}
@@ -521,23 +535,74 @@ func codexInputHolds(s string, want []rune, wantImages int) bool {
 	}
 	got := strings.TrimPrefix(squeeze(area), "›")
 	w := string(want)
+	if strings.HasPrefix(got, w) {
+		return true
+	}
+	noImg := codexImageTokenRe.ReplaceAllString(got, "")
+	return noImg != got && strings.HasPrefix(noImg, codexImageTokenRe.ReplaceAllString(w, ""))
+}
+
+// codexInputHolds: Codex at rest, its input in front holding words that
+// begin as want does (letters, spaces squeezed out) — words, not its
+// placeholder, which a message of a few of its letters would match; any
+// unrecognized block after a blank line counts as input content rather than
+// a footer, and [Image #N] tokens may not exceed literal tokens in want plus
+// wantImages.
+func codexInputHolds(s string, want []rune, wantImages int) bool {
+	return codexInputHoldsWithStatus(s, string(want), want, wantImages, "")
+}
+
+func codexInputHoldsWithStatus(s, fullAt string, want []rune, wantImages int, status string) bool {
+	if len(want) == 0 || strings.Contains(s, "Browsing transcript") || strings.Contains(s, "esc to interrupt") {
+		return false
+	}
+	area, foot, known, ok := codexInputArea(s)
+	if !ok || codexEmptyInput(area) {
+		return false
+	}
+	footIsFooter := foot == "" || known || (status != "" && codexDigitless(strings.TrimSpace(foot)) == codexDigitless(status))
+	content := area
+	if !footIsFooter {
+		content = area + "\n" + foot
+	}
+	got := strings.TrimPrefix(squeeze(content), "›")
+	w := string(want)
+	sqAt := squeeze(fullAt)
+	if sqAt == "" {
+		sqAt = w
+	}
+	literalImgs := len(codexImageTokenRe.FindAllStringIndex(sqAt, -1))
+	allowedImgs := literalImgs + max(0, wantImages)
 	gotImgs := len(codexImageTokenRe.FindAllStringIndex(got, -1))
-	if wantImages <= 0 {
-		// Pure-text target: never allow any [Image#N] token in the input box.
-		if gotImgs > 0 {
+	if gotImgs > allowedImgs {
+		return false
+	}
+	if !footIsFooter {
+		footSq := squeeze(foot)
+		atNoImg := sqAt
+		gotNoImg := got
+		if wantImages > 0 {
+			footSq = codexImageTokenRe.ReplaceAllString(footSq, "")
+			atNoImg = codexImageTokenRe.ReplaceAllString(sqAt, "")
+			gotNoImg = codexImageTokenRe.ReplaceAllString(got, "")
+		}
+		if footSq != "" && !strings.Contains(atNoImg, footSq) {
 			return false
 		}
-		return strings.HasPrefix(got, w)
+		if len(gotNoImg) > len(atNoImg) {
+			return false
+		}
 	}
-	if gotImgs > wantImages {
-		return false
+	if wantImages <= 0 {
+		return strings.HasPrefix(got, w)
 	}
 	if strings.HasPrefix(got, w) {
 		return true
 	}
 	if gotImgs > 0 {
-		noImg := codexImageTokenRe.ReplaceAllString(got, "")
-		return strings.HasPrefix(noImg, w)
+		noImgGot := codexImageTokenRe.ReplaceAllString(got, "")
+		noImgWant := codexImageTokenRe.ReplaceAllString(w, "")
+		return strings.HasPrefix(noImgGot, noImgWant)
 	}
 	return false
 }

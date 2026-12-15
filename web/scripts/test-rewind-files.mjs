@@ -260,13 +260,26 @@ assert.equal(canRewindUserEntry({ id: 'u1', mid: true, parts: [{ kind: 'image' }
 assert.equal(canRewindUserEntry({ id: 'u1', gone: true, parts: [{ kind: 'image' }] }, ''), false)
 assert.equal(canRewindUserEntry({ id: '', parts: [{ kind: 'image' }] }, ''), false)
 
-// 8. onResend deduplication (Round 2 item 10)
+// 8. onResend deduplication (Round 2 item 10 + Round 3 item 9)
 assert.equal(mergeResendDraft('', '[文件 1-abc] 看文件'), '[文件 1-abc] 看文件')
 assert.equal(mergeResendDraft('[文件 1-abc] 看文件', '[文件 1-abc] 看文件'), '[文件 1-abc] 看文件')
 assert.equal(mergeResendDraft('[文件 1-abc] 看文件 ', '[文件 1-abc] 看文件', '[文件 1-abc] 看文件 '), '[文件 1-abc] 看文件 ')
 assert.equal(mergeResendDraft('备注\n[文件 1-abc] 看文件', '[文件 1-abc] 看文件'), '备注\n[文件 1-abc] 看文件')
 assert.equal(mergeResendDraft('apple', 'a'), 'apple\na')
 assert.equal(mergeResendDraft('other draft', '[文件 1-abc] 看文件'), 'other draft\n[文件 1-abc] 看文件')
+// Round 3 item 9: preserve leading indentation (do not silently drop indented code).
+assert.equal(mergeResendDraft('return value', '    return value'), 'return value\n    return value')
+assert.equal(mergeResendDraft('    return value', 'return value'), '    return value\nreturn value')
+assert.equal(mergeResendDraft('    return value', '    return value'), '    return value')
+assert.equal(mergeResendDraft('fn()\n    return value\nend', '    return value'), 'fn()\n    return value\nend')
+// Trailing space on uploaded attachment label must not break matching or duplicate the attachment.
+assert.equal(mergeResendDraft('[文件 1-abc] \n补充说明', '[文件 1-abc] '), '[文件 1-abc] \n补充说明')
+assert.equal(mergeResendDraft('[文件 1-abc] \n补充说明', '[文件 1-abc]'), '[文件 1-abc] \n补充说明')
+assert.equal(mergeResendDraft('[图片 #1-abc: a.png] \n补充说明', '[图片 #1-abc: a.png] '), '[图片 #1-abc: a.png] \n补充说明')
+assert.equal(mergeResendDraft('[图片 #1-abc: a.png] 补充说明', '[图片 #1-abc: a.png] '), '[图片 #1-abc: a.png] 补充说明')
+assert.equal(mergeResendDraft('[图片 #1-abc: a.png] 已有草稿', '[图片 #1-abc: a.png] 新内容'), '[图片 #1-abc: a.png] 已有草稿\n新内容')
+// Uncertain substring match must append rather than silently drop.
+assert.equal(mergeResendDraft('hello world', 'hello'), 'hello world\nhello')
 
 // Both target_mismatch and confirm_mismatch explain manual terminal fallback (Esc twice),
 // and missingImages copy mentions host removal or replacement.

@@ -611,9 +611,9 @@ func TestClaudeRewindRound2ImageCheckBSDStatAndFailure(t *testing.T) {
 	validEpoch := strconv.FormatInt(msgTime.Add(-5*time.Second).Unix(), 10)
 	overwrittenEpoch := strconv.FormatInt(msgTime.Add(15*time.Second).Unix(), 10)
 
-	// 1) BSD-only stat stub (rejects -c, supports -f %m).
+	// 1) BSD-only stat stub (rejects -c, supports -L -f %m).
 	bsdBin := t.TempDir()
-	bsdStat := "#!/bin/sh\nif [ \"$1\" = '-f' ] && [ \"$2\" = '%m' ]; then echo " + validEpoch + "; exit 0; fi\nexit 1\n"
+	bsdStat := "#!/bin/sh\nif [ \"$1\" = '-L' ] && [ \"$2\" = '-f' ] && [ \"$3\" = '%m' ]; then echo " + validEpoch + "; exit 0; fi\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(bsdBin, "stat"), []byte(bsdStat), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ func TestClaudeRewindRound2ImageCheckBSDStatAndFailure(t *testing.T) {
 	}
 
 	// 2) BSD-only stat reporting mtime > msgTime+10s -> rejected.
-	bsdStatLate := "#!/bin/sh\nif [ \"$1\" = '-f' ] && [ \"$2\" = '%m' ]; then echo " + overwrittenEpoch + "; exit 0; fi\nexit 1\n"
+	bsdStatLate := "#!/bin/sh\nif [ \"$1\" = '-L' ] && [ \"$2\" = '-f' ] && [ \"$3\" = '%m' ]; then echo " + overwrittenEpoch + "; exit 0; fi\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(bsdBin, "stat"), []byte(bsdStatLate), 0o755); err != nil {
 		t.Fatal(err)
 	}

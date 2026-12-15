@@ -155,14 +155,10 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 				if pk.onCurrent {
 					t.Fatalf("unexpected onCurrent=true on %s-%02d-pick.txt (selected=%q)", prefix, step, pk.selected)
 				}
-				if !matchPickerSelectionAny(pk.selected, displayTexts) {
-					t.Fatalf("matchPickerSelectionAny failed: selected=%q displayTexts=%q", pk.selected, displayTexts)
-				}
-				if plan.Ambiguous || pk.matchCount(displayTexts...) > 1 {
-					if !pickerDisambiguated(pk, plan, displayTexts) {
-						t.Fatalf("pickerDisambiguated failed: prev=%q sel=%q next=%q (want prev=%q next=%q)",
-							pk.prevItem, pk.selected, pk.nextItem, plan.PrevDisplay, plan.NextDisplay)
-					}
+				matched, isAmb, posOK := verifyPickerTarget(pk, plan, displayTexts)
+				if !matched {
+					t.Fatalf("verifyPickerTarget failed (amb=%v): prev=%q sel=%q next=%q (want prev=%q next=%q displayTexts=%q)",
+						isAmb, pk.prevItem, pk.selected, pk.nextItem, plan.PrevDisplay, plan.NextDisplay, displayTexts)
 				}
 				pickBody, okPickBody := extractRewindPanelBody(pickScr[step])
 				if !okPickBody {
@@ -178,8 +174,8 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 				if !ok {
 					t.Fatalf("parseRewindConfirm failed on %s-%02d-conf.txt", prefix, step)
 				}
-				if !matchConfirmQuoteAny(cf.quoted, displayTexts) {
-					t.Fatalf("matchConfirmQuoteAny failed: quoted=%q displayTexts=%q", cf.quoted, displayTexts)
+				if !verifyConfirmQuote(cf, plan, displayTexts, posOK) {
+					t.Fatalf("verifyConfirmQuote failed: quoted=%q displayTexts=%q posOK=%v", cf.quoted, displayTexts, posOK)
 				}
 				selOpt, selOK := cf.selectedOption()
 				if !selOK || selOpt.label != rewindConfirmOpt {
@@ -204,11 +200,7 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 					if !adjOK {
 						t.Fatalf("parseRewindPicker failed on adjacent %02d", adj)
 					}
-					adjSelMatch := !adjPk.onCurrent && matchPickerSelectionAny(adjPk.selected, displayTexts)
-					adjAccepted := adjSelMatch
-					if adjAccepted && (plan.Ambiguous || adjPk.matchCount(displayTexts...) > 1) {
-						adjAccepted = pickerDisambiguated(adjPk, plan, displayTexts)
-					}
+					adjAccepted, _, _ := verifyPickerTarget(adjPk, plan, displayTexts)
 					if adjAccepted {
 						t.Fatalf("picker FALSELY accepted adjacent step %02d (%s): adjSel=%q target=%q",
 							adj, byStep[adj].name, adjPk.selected, displayTexts)
