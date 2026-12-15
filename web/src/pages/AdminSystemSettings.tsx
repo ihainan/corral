@@ -860,7 +860,7 @@ function SettingRow({
                 <button
                   key={preset.id}
                   type="button"
-                  className={'admin-sys-preset-chip' + (present ? ' is-active' : '')}
+                  className={'preset-chip' + (present ? ' is-active' : '')}
                   disabled={present}
                   onClick={() => onChange(appendWebhookPrefix(rawStr, preset.prefix))}
                 >

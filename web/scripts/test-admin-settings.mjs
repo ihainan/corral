@@ -933,7 +933,8 @@ const ALL_KEYS = [
   assert.ok(adminUsersSrc.includes('/admin/settings#features') && adminUsersSrc.includes('/admin/settings#security'), 'Users page links to System Settings for helper daemon and security policy')
   assert.equal(adminUsersSrc.includes('<SecurityPolicyPanel'), false, 'Users page no longer renders editable SecurityPolicyPanel')
 
-  assert.ok(hostEditSrc.includes("HOST_PORT_PRESETS = ['22', '2222']") && hostEditSrc.includes("HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian']"), 'HostEdit provides port and username quick-select presets')
+  assert.ok(!hostEditSrc.includes('HOST_PORT_PRESETS') && !hostEditSrc.includes('host.portPresets'), 'HostEdit omits port preset chips and keeps default port 22')
+  assert.ok(hostEditSrc.includes("useState('22')") && hostEditSrc.includes("HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian']"), 'HostEdit defaults port to 22 and provides username quick-select presets')
   assert.ok(askHookSrc.includes('InfoTipButton') && askHookSrc.includes('askHook.rowHintInfo') && askHookSrc.includes('bellHook.rowHintInfo'), 'askHook and bellHook move long explanations into InfoTip')
   assert.ok([...i18n.t('askHook.rowHint')].length <= 45, `askHook.rowHint concise: ${i18n.t('askHook.rowHint')}`)
   assert.ok([...i18n.t('bellHook.rowHint')].length <= 45, `bellHook.rowHint concise: ${i18n.t('bellHook.rowHint')}`)

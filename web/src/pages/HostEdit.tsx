@@ -18,7 +18,6 @@ import { ImportDialog } from './Keys'
 
 type Auth = Host['auth']
 
-export const HOST_PORT_PRESETS = ['22', '2222'] as const
 export const HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
 
 export function HostEditPage({ id }: { id?: number }) {
@@ -674,22 +673,6 @@ export function HostEditPage({ id }: { id?: number }) {
           <div className="port">
             <Field label={t('host.port')} htmlFor="h-port" error={portLong ? undefined : fe('port')}>
               <input id="h-port" className="input" value={port} onChange={(e) => { setPort(e.target.value.replace(/\D/g, '')); clearErr('port') }} inputMode="numeric" placeholder="22" aria-invalid={!!fe('port')} aria-describedby={portLong ? 'h-port-err' : undefined} />
-              <div className="host-preset-chips" role="group" aria-label={t('host.portPresets')}>
-                {HOST_PORT_PRESETS.map((p) => {
-                  const active = (port || '22') === p
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      className={'preset-chip' + (active ? ' is-active' : '')}
-                      aria-pressed={active}
-                      onClick={() => { setPort(p); clearErr('port') }}
-                    >
-                      {p}
-                    </button>
-                  )
-                })}
-              </div>
             </Field>
           </div>
         </div>
@@ -705,7 +688,18 @@ export function HostEditPage({ id }: { id?: number }) {
           error={fe('username')}
           hint={sharedAccount ? t('host.sharedAccountNotice') : !editing ? t('host.usernameSharedHint') : undefined}
         >
-          <input id="h-user" className="input" value={username} onChange={(e) => { setUsername(e.target.value); clearErr('username') }} autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('username')} />
+          <input
+            id="h-user"
+            className="input"
+            value={username}
+            onChange={(e) => { setUsername(e.target.value); clearErr('username') }}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            required
+            aria-invalid={!!fe('username')}
+            aria-describedby={fe('username') || sharedAccount || !editing ? 'h-user-desc' : undefined}
+          />
           <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
             {HOST_USERNAME_PRESETS.map((u) => {
               const active = username === u

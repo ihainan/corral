@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-15",
 		Zh: []string{
 			"在卡片上修改 Claude Code 提问里终端中已输入但未提交的草稿时，主机辅助进程会在清空前核对光标仍在草稿行且题目未变，并支持逐行清空多行折行草稿。",
+			"主机组件更新失败、恢复到旧版本时，随后立即重新连接的客户端不再被一并断开。",
 		},
 		En: []string{
 			"When editing an unsent terminal draft in a Claude Code question card, the host helper now verifies the cursor is still on the draft row for the same question before clearing, and supports clearing wrapped multi-line drafts line by line.",
+			"When a host helper update fails and the old version resumes, a client that reconnects right away is no longer disconnected along with the old connections.",
 		},
 	},
 	{

@@ -293,7 +293,12 @@ func TestHookDecisionAndReleaseOverSocket(t *testing.T) {
 }
 
 func TestHookSubagentHoldDecisionAndMainAgentTypeOnly(t *testing.T) {
-	dir := t.TempDir()
+	// Not t.TempDir(): with this test's name in it the socket path can exceed the limit.
+	dir, err := os.MkdirTemp("/tmp", "cd-hk-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "corrald.sock")
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 	if err != nil {
