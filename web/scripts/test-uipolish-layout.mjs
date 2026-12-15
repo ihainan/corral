@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
-import { build as viteBuild } from 'vite'
 import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -197,29 +195,6 @@ function findChromium() {
     }
   }
   return candidates.find((p) => existsSync(p))
-}
-
-function createSpeechWorkletPlugin(rootDir) {
-  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
-  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
-  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
-  let assetFileName = ''
-  return {
-    name: 'speech-worklet-asset',
-    buildStart() {
-      const source = readFileSync(workletPath, 'utf8')
-      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
-      assetFileName = `assets/pcm-worklet-${hash}.js`
-      this.emitFile({ type: 'asset', fileName: assetFileName, source })
-    },
-    resolveId(id) {
-      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
-    },
-    load(id) {
-      if (id !== WORKLET_RESOLVED) return
-      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
-    },
-  }
 }
 
 const STATIC_MIME = {
@@ -1944,31 +1919,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
-  // Build once into an isolated directory under web/node_modules/.cache/uipolish-build
-  // (no os.tmpdir() dependency and no on-demand Vite dev transforms during page loads).
   const cacheBase = join(webDir, 'node_modules', '.cache', 'uipolish-build')
   mkdirSync(cacheBase, { recursive: true })
-  const buildOutDir = mkdtempSync(join(cacheBase, 'dist-'))
   const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
 
   const BUILD_TIMEOUT_MS = 180000
   let buildTimer = null
+  let buildOutDir = ''
   try {
-    await Promise.race([
-      viteBuild({
-        root: webDir,
-        configFile: false,
-        logLevel: 'silent',
-        plugins: [react(), createSpeechWorkletPlugin(webDir)],
-        build: {
-          outDir: buildOutDir,
-          emptyOutDir: true,
-          target: 'es2022',
-          minify: false,
-          reportCompressedSize: false,
-          chunkSizeWarningLimit: 900,
-        },
-      }),
+    buildOutDir = await Promise.race([
+      appDist(),
       new Promise((_, reject) => {
         buildTimer = setTimeout(
           () => reject(new Error(`Timed out building web bundle after ${BUILD_TIMEOUT_MS}ms`)),
@@ -1977,7 +1937,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       }),
     ])
   } catch (err) {
-    rmSync(buildOutDir, { recursive: true, force: true })
     removeChromeProfile(chromeUserDataDir)
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     throw err
@@ -6503,7 +6462,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await new Promise((resolveClose) => server.close(() => resolveClose()))
     await new Promise((resolveClose) => appServer.close(() => resolveClose()))
     removeChromeProfile(chromeUserDataDir)
-    rmSync(buildOutDir, { recursive: true, force: true })
   }
 }
 

@@ -219,7 +219,7 @@ func startTestDaemonWithAgent(t *testing.T, home string, opts ServiceOptions, lo
 	case <-ready:
 	case err := <-done:
 		t.Fatalf("daemon Serve exited early: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("daemon did not become ready")
 	}
 	return srv, svc, layout.SocketPath, reg
@@ -979,8 +979,13 @@ func TestAgentTestsIsolatedFrom20HostNoiseAgents(t *testing.T) {
 		if err := os.WriteFile(logFile, []byte(`{"type":"session_meta","payload":{"cwd":"/tmp"}}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Keep logFile open on FD 3 while process comm is "codex".
-		c := exec.Command(noiseCodexBin, "-c", fmt.Sprintf("exec 3<%q; while :; do read -t 1 _ </dev/null || :; done", logFile))
+		// Keep logFile open on FD 3 while process comm is "codex". The shell blocks
+		// reading a pipe this test holds open; a read loop on /dev/null returns at once,
+		// and ten of them busy-looping starved the daemon under test.
+		c := exec.Command(noiseCodexBin, "-c", fmt.Sprintf("exec 3<%q; read _", logFile))
+		if _, err := c.StdinPipe(); err != nil {
+			t.Fatal(err)
+		}
 		c.Env = []string{
 			"HOME=" + noiseHome,
 			"PATH=/usr/bin:/bin",

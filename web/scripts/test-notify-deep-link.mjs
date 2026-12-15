@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
-import { build as viteBuild } from 'vite'
 import { waitPageTarget } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -215,29 +213,6 @@ const STATIC_MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 }
 
-function createSpeechWorkletPlugin(rootDir) {
-  const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
-  const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
-  const workletPath = join(rootDir, 'src/speech/pcm-worklet.js')
-  let assetFileName = ''
-  return {
-    name: 'speech-worklet-asset',
-    buildStart() {
-      const source = readFileSync(workletPath, 'utf8')
-      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
-      assetFileName = `assets/pcm-worklet-${hash}.js`
-      this.emitFile({ type: 'asset', fileName: assetFileName, source })
-    },
-    resolveId(id) {
-      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
-    },
-    load(id) {
-      if (id !== WORKLET_RESOLVED) return
-      return `export default ${JSON.stringify(`/${assetFileName}`)}\n`
-    },
-  }
-}
-
 async function runBrowserChecks() {
   if (typeof WebSocket !== 'function') {
     if (process.env.SCREENSHOT_DIR) {
@@ -258,26 +233,7 @@ async function runBrowserChecks() {
   const cacheBase = join(webDir, 'node_modules', '.cache', 'notify-deep-link-test')
   mkdirSync(cacheBase, { recursive: true })
   const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
-  let tempDistDir = ''
-  let distDir = resolve(webDir, 'dist')
-  if (!existsSync(join(distDir, 'index.html'))) {
-    tempDistDir = mkdtempSync(join(cacheBase, 'dist-'))
-    await viteBuild({
-      root: webDir,
-      configFile: false,
-      logLevel: 'silent',
-      plugins: [react(), createSpeechWorkletPlugin(webDir)],
-      build: {
-        outDir: tempDistDir,
-        emptyOutDir: true,
-        target: 'es2022',
-        minify: false,
-        reportCompressedSize: false,
-        chunkSizeWarningLimit: 900,
-      },
-    })
-    distDir = tempDistDir
-  }
+  const distDir = await appDist()
 
   const nowSec = Math.floor(Date.now() / 1000)
   const sessCorral = 'aaaa1111aaaa1111aaaa1111aaaa1111'
@@ -674,11 +630,6 @@ async function runBrowserChecks() {
     try {
       rmSync(chromeUserDataDir, { recursive: true, force: true })
     } catch {}
-    if (tempDistDir) {
-      try {
-        rmSync(tempDistDir, { recursive: true, force: true })
-      } catch {}
-    }
   }
 }
 

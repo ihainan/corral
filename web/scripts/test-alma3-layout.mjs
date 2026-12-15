@@ -6,10 +6,11 @@ import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { waitPageTarget } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
-const distDir = join(webDir, 'dist')
+let distDir = '' // set by runBrowserChecks
 const shotDir = process.env.ALMA3_SHOT_DIR ? resolve(process.env.ALMA3_SHOT_DIR) : ''
 
 function findChromium() {
@@ -576,7 +577,7 @@ function createStubGateway() {
       return sendJSON(res, 200, {})
     }
 
-    // Serve real built static assets from web/dist/ (SPA fallback to index.html)
+    // Serve real built static assets (SPA fallback to index.html)
     const cleanPath = p === '/' ? 'index.html' : p.replace(/^\/+/, '')
     const candidate = resolve(distDir, cleanPath)
     const filePath = candidate.startsWith(distDir) && existsSync(candidate) && !cleanPath.endsWith('/') ? candidate : join(distDir, 'index.html')
@@ -593,11 +594,7 @@ function createStubGateway() {
 }
 
 async function runBrowserChecks(bin) {
-  if (!existsSync(join(distDir, 'index.html'))) {
-    console.log('SKIP alma3 layout checks: web/dist/index.html missing (run pnpm --dir web run build first)')
-    process.exit(0)
-  }
-
+  distDir = await appDist()
   const { server, state, resetDynamicSessions } = createStubGateway()
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port

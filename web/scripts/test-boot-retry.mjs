@@ -8,6 +8,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -666,8 +667,7 @@ async function runBrowserTests() {
     return
   }
 
-  const distDir = resolve(webDir, 'dist')
-  assert.ok(existsSync(join(distDir, 'index.html')), 'web/dist/index.html missing; run pnpm --dir web run build first')
+  const distDir = await appDist()
 
   const screenshotDir = process.env.SCREENSHOT_DIR ? resolve(process.env.SCREENSHOT_DIR) : ''
   if (screenshotDir) mkdirSync(screenshotDir, { recursive: true })
@@ -745,6 +745,8 @@ async function runBrowserTests() {
     stats.sharedReqs = 0
   }
 
+  let leftUrl = '' // the page openScenario() last navigated away from
+  let networkChanged = false // Chromium dropped a request because a network interface came or went
   let appServer = null
   let proc = null
   let ws = null
@@ -754,6 +756,9 @@ async function runBrowserTests() {
       const url = new URL(req.url || '/', 'http://127.0.0.1')
       const p = url.pathname
       if (p === '/api/bootstrap') {
+        // A page being left may still ask (its event stream just broke); that
+        // request must not use up the first answer of the scenario opened next.
+        if (leftUrl && req.headers.referer === leftUrl) return sendJson(res, bootPayload())
         stats.bootstrapReqs++
         stats.bootstrapTimestamps.push(Date.now())
         stats.bootstrapInFlight++
@@ -862,6 +867,7 @@ async function runBrowserTests() {
     const pageErrors = []
     ws.onMessage((raw) => {
       const msg = JSON.parse(raw)
+      if (msg.method === 'Network.loadingFailed' && msg.params?.errorText === 'net::ERR_NETWORK_CHANGED') networkChanged = true
       if (msg.method === 'Runtime.exceptionThrown') {
         pageErrors.push(msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || JSON.stringify(msg.params))
       }
@@ -908,6 +914,7 @@ async function runBrowserTests() {
 
     await send('Page.enable')
     await send('Runtime.enable')
+    await send('Network.enable')
     await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
 
     let preloadScriptId = null
@@ -927,12 +934,31 @@ async function runBrowserTests() {
       `
       const added = await send('Page.addScriptToEvaluateOnNewDocument', { source: initSource })
       preloadScriptId = added.identifier
+      leftUrl = await evalJS(`location.href.split('#')[0]`)
+      assert.notEqual(leftUrl, (baseUrl + path).split('#')[0], 'consecutive scenarios need different URLs')
       // Navigate to about:blank first so fresh navigation state is guaranteed
       await send('Page.navigate', { url: 'about:blank' })
       await waitFor(`location.href === 'about:blank'`, 'about:blank')
       resetStats()
       pageErrors.length = 0
       await send('Page.navigate', { url: baseUrl + path })
+    }
+
+    // Scenarios count requests exactly. A container starting or stopping on the test
+    // machine makes Chromium abort requests before they reach the server, so a
+    // scenario that fails after that happened, and only then, is run again.
+    const runScenario = async (body) => {
+      for (let tries = 1; ; tries++) {
+        networkChanged = false
+        try {
+          return await body()
+        } catch (err) {
+          if (!networkChanged || tries === 3) throw err
+          console.log(`network interface changed during the scenario, running it again: ${err.message.split(';')[0]}`)
+          await send('Page.navigate', { url: 'about:blank' })
+          await waitFor(`location.href === 'about:blank'`, 'about:blank')
+        }
+      }
     }
 
     const assertNoReloadAndSingleBoot = async (expectedPathWithQueryHash, tokenBefore) => {
@@ -953,7 +979,7 @@ async function runBrowserTests() {
     // Scenario 1: First request dropped (socket destroy) -> auto-recovers
     //             within grace period, never flashes error screen, keeps URL
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?filter=prod&sort=name#key-anchor'
       scenario = {
         bootstrapHandler: (req, res, n) => {
@@ -972,13 +998,13 @@ async function runBrowserTests() {
       assert.ok(stats.bootstrapReqs >= 2, 'S1 must have retried after socket drop')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S1 (socket drop -> auto-recover): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 2: 502 then 503 -> shows retrying error UI after revealErrorMs
     //             with role="status", then recovers on 200 without reload
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?mode=502-503#hash-2'
       let allowSuccess = false
       scenario = {
@@ -1020,13 +1046,13 @@ async function runBrowserTests() {
       assert.equal(await evalJS(`document.querySelector('[role="status"]')?.textContent?.includes('自动重试') || false`), false, 'must not flash back to error screen')
       await assertNoReloadAndSingleBoot(dest, errSnap.token)
       console.log('S2 (502/503 -> error UI -> auto-recover): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 3: Hanging request times out (injected short timeoutMs=220)
     //             then auto-retries and enters original URL
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=timeout#t-anchor'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
@@ -1045,14 +1071,14 @@ async function runBrowserTests() {
       assert.ok(stats.bootstrapReqs >= 2, 'S3 must retry after timeout')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S3 (hang timeout -> auto-recover): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 4: Continuous N=4 failures (drop, 502, 503, 504) + early
     //             /api/hosts, /api/sessions, /api/shared also fail initially;
     //             recovers cleanly and HostsPage loads with zero error state
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/?q=prod#hosts-top'
       scenario = {
         bootstrapHandler: (req, res, n) => {
@@ -1076,12 +1102,12 @@ async function runBrowserTests() {
       assert.equal(hasInlineError, false, 'S4 HostsPage must not stay stuck in error state after early requests failed')
       await assertNoReloadAndSingleBoot(dest)
       console.log('S4 (4 consecutive failures + askEarly siblings -> clean recovery): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 5: 429 with Retry-After respected -> recovers cleanly
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=429#ra'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
@@ -1101,13 +1127,13 @@ async function runBrowserTests() {
       assert.ok(gap >= 850, `S5 429 must respect Retry-After: 1 (actual gap=${gap}ms)`)
       await assertNoReloadAndSingleBoot(dest)
       console.log(`S5 (429 Retry-After respected, gap=${gap}ms): ok`)
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 6: Background tab (document.hidden=true) does NOT retry;
     //             returning to foreground immediately retries
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=hidden#vis'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
@@ -1135,12 +1161,12 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2)
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log('S6 (hidden tab paused, visible immediately retries): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 7: online event triggers immediate retry (even with 30s backoff)
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=online#net'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
@@ -1160,13 +1186,13 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2)
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log('S7 (online event immediately retries): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 8: Click Retry button immediately retries (no full reload) +
     //             concurrent triggers coalesce to strictly 1 in-flight request
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=manual#btn'
       let releaseSecond = null
       scenario = {
@@ -1206,12 +1232,12 @@ async function runBrowserTests() {
       await waitFor(`document.querySelector('.shell') !== null`, 'S8 recover into app after manual retry')
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log('S8 (manual retry + single in-flight coalescing): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 9: 401 navigates to /login?next=... normally, zero auto-retries
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?from=401#sec'
       scenario = {
         bootstrapHandler: (_req, res) => sendJson(res, { error: 'unauthorized', message: 'sign in' }, 401),
@@ -1230,12 +1256,12 @@ async function runBrowserTests() {
       await new Promise((r) => setTimeout(r, 350))
       assert.equal(stats.bootstrapReqs, 1, 'S9 401 must not auto-retry')
       console.log('S9 (401 -> login page, zero retries): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 10: 500 does NOT high-frequency auto-retry; manual Retry works
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=500#err'
       let recover = false
       scenario = {
@@ -1260,13 +1286,13 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2)
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log('S10 (500 non-retryable + manual retry works): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 11: pageshow (bfcache persisted=true) retries immediately;
     //              non-persisted pageshow is ignored
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=pageshow#bf'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
@@ -1296,13 +1322,14 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2)
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log('S11 (bfcache pageshow retries immediately): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 12: must_change_password and mfa_required flows unchanged
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=gates#g'
+      const mfaDest = '/keys?case=gates-mfa#g'
       scenario = {
         bootstrapHandler: (_req, res, n) => {
           if (n === 1) return sendJson(res, { error: 'restarting' }, 503)
@@ -1329,18 +1356,18 @@ async function runBrowserTests() {
         hostsFailCount: 0,
         sharedFailCount: 0,
       }
-      await openScenario(dest, { baseMs: 100, maxMs: 200, revealErrorMs: 3000 })
+      await openScenario(mfaDest, { baseMs: 100, maxMs: 200, revealErrorMs: 3000 })
       await waitFor(`!!document.querySelector('.auth h1') && !document.querySelector('.shell')`, 'S12b RequireTwoStepPage rendered after retry')
-      await assertNoReloadAndSingleBoot(dest)
+      await assertNoReloadAndSingleBoot(mfaDest)
       console.log('S12 (must_change_password & mfa_required flows unchanged): ok')
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Scenario 13: First request (askEarly) hangs with default 20s timeout;
     //              returning to foreground after staleInFlightMs aborts it
     //              and enters the page within 2s (without waiting 20s)
     // -----------------------------------------------------------------------
-    {
+    await runScenario(async () => {
       const dest = '/keys?case=stale-hang#resume'
       let firstReqClosed = false
       scenario = {
@@ -1394,7 +1421,7 @@ async function runBrowserTests() {
       assert.equal(stats.bootstrapReqs, 2, 'S13 must issue exactly one fresh replacement request')
       await assertNoReloadAndSingleBoot(dest, tokenBefore)
       console.log(`S13 (hung askEarly aborted on foreground resume in ${elapsedMs}ms): ok`)
-    }
+    })
 
     // -----------------------------------------------------------------------
     // Optional: 12 error-page screenshots (390/820/1440 x light/dark x zh/en)
