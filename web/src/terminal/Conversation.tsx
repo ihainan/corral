@@ -68,7 +68,7 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, underWay, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
 import { selectActiveStep, waitKindOfTool } from './activeStep'
 import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, type VisibleStepEntry } from './workGroup'
 import { resolveWorkRunningState } from './workState'
@@ -3858,6 +3858,7 @@ function RunningStatusBar({
   const toggleRef = useRef<HTMLButtonElement>(null)
   const detailId = useId()
 
+  const lang = getLang()
   const info = useMemo(
     () =>
       resolveRunningBarInfo({
@@ -3868,11 +3869,11 @@ function RunningStatusBar({
         waitingToolName,
         thinkingLabel: t('convo.live.thinking'),
         workingLabel: t('convo.workingNow'),
-        toolDisplayName: toolName,
+        toolDisplayName: (name, tool) => (tool?.stdin ? stdinSaid(tool.stdin).verb : toolVerbLabel(name)),
         thoughtTitleOf: thoughtTitle,
         partTimeOf: (p) => partTime.get(p),
       }),
-    [list, fallbackStartedAt, agentSince, agent, waitingToolName],
+    [list, fallbackStartedAt, agentSince, agent, waitingToolName, lang],
   )
 
   const hasDetail = Boolean(info.fullText || info.desc)
@@ -10664,7 +10665,7 @@ function childRowTextCandidates(entry: VisibleStepEntry): string[] {
     const tl = entry.tool
     const v = verbOf(tl.name)
     const obj = object(tl)
-    const verbText = tl.stdin ? stdinSaid(tl.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tl.name)
+    const verbText = tl.stdin ? stdinSaid(tl.stdin).verb : toolVerbLabel(tl.name)
     const told = !tl.stdin && v === 'cmd' && !!tl.title?.trim() && obj.text === tl.title
     const full = [verbText, obj.text].filter(Boolean).join(' ')
     return told ? [obj.text, full] : [full]
@@ -11053,34 +11054,6 @@ function object(tool: ConvoTool): { text: string; code: boolean } {
   if (tool.title) return { text: tool.title, code: false }
   if (v === 'read' || v === 'edit' || v === 'write') return { text: shortPath(d), code: true }
   return { text: d, code: toolObjectIsCode(tool.name, v, false, false) }
-}
-
-// The word each verb says, done and under way. A table, not a name put
-// together: a verb without words of its own does not compile.
-const VERB_SAID: Record<Verb, { v: I18nKey; live: I18nKey }> = {
-  cmd: { v: 'convo.v.cmd', live: 'convo.live.cmd' },
-  read: { v: 'convo.v.read', live: 'convo.live.read' },
-  edit: { v: 'convo.v.edit', live: 'convo.live.edit' },
-  write: { v: 'convo.v.write', live: 'convo.live.write' },
-  search: { v: 'convo.v.search', live: 'convo.live.search' },
-  web: { v: 'convo.v.web', live: 'convo.live.web' },
-  agent: { v: 'convo.v.agent', live: 'convo.live.agent' },
-  task: { v: 'convo.v.task', live: 'convo.live.task' },
-  ask: { v: 'convo.v.ask', live: 'convo.live.ask' },
-  plan: { v: 'convo.v.plan', live: 'convo.live.plan' },
-  goal: { v: 'convo.v.goal', live: 'convo.live.goal' },
-  wait: { v: 'convo.v.wait', live: 'convo.live.wait' },
-  stop: { v: 'convo.v.stop', live: 'convo.live.stop' },
-  page: { v: 'convo.v.page', live: 'convo.live.page' },
-  send: { v: 'convo.v.send', live: 'convo.live.send' },
-  skill: { v: 'convo.v.skill', live: 'convo.live.skill' },
-  agents: { v: 'convo.v.agents', live: 'convo.live.agents' },
-  cron: { v: 'convo.v.cron', live: 'convo.live.cron' },
-  advisor: { v: 'convo.v.advisor', live: 'convo.live.advisor' },
-  browser: { v: 'convo.v.browser', live: 'convo.live.browser' },
-  doc: { v: 'convo.v.doc', live: 'convo.live.doc' },
-  mcp: { v: 'convo.v.mcp', live: 'convo.live.mcp' },
-  other: { v: 'convo.v.cmd', live: 'convo.live.other' }, // (verbOf gives no "other")
 }
 
 // What a step under way says. A command says the command itself, not what
@@ -11480,7 +11453,7 @@ function ToolRow({
           <>
             {/* (The verb, but where the line goes on with what it is for in words — a command Claude Code said the purpose of — the mark
                 says it alone: "Run local server…" is not to be read after "Run". It is kept for the screen reader.) */}
-            <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tool.name)}</span>
+            <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : toolVerbLabel(tool.name)}</span>
             <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
             {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
             {tool.rejected ? (

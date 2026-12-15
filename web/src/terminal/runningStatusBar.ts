@@ -46,17 +46,57 @@ function shortFilePath(p: string): string {
   return parts.length > 3 ? '…/' + parts.slice(-3).join('/') : p
 }
 
-function describeToolForBar(tool: ConvoTool, toolDisplayName: (name: string) => string): { label: string; desc: string; fullText: string } {
-  const label = toolDisplayName(tool.name)
+const BAR_CMD_TOOLS = new Set([
+  'Bash',
+  'BashOutput',
+  'bash',
+  'exec',
+  'exec_command',
+  'shell',
+  'shell_command',
+  'local_shell',
+  'container.exec',
+  'run_command',
+  'get_output',
+])
+
+const BAR_FILE_TOOLS = new Set([
+  'Read',
+  'LS',
+  'Edit',
+  'MultiEdit',
+  'Write',
+  'NotebookEdit',
+  'read',
+  'read_file',
+  'list',
+  'list_dir',
+  'view_image',
+  'edit',
+  'multiedit',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'patch',
+  'write',
+  'write_file',
+])
+
+function describeToolForBar(
+  tool: ConvoTool,
+  toolDisplayName: (name: string, tool?: ConvoTool) => string,
+): { label: string; desc: string; fullText: string } {
+  const label = toolDisplayName(tool.name, tool)
   const detail = (tool.detail ?? '').trim()
   const title = (tool.title ?? '').trim()
-  if (tool.name === 'Bash' || tool.name === 'BashOutput') {
+  if (BAR_CMD_TOOLS.has(tool.name)) {
     const cleanCmd = stripLeadingCd(detail)
     const desc = title || firstNonEmptyLine(cleanCmd)
     const fullText = title && detail && title !== detail ? `${title}\n${detail}` : detail || title
     return { label, desc, fullText }
   }
-  if (tool.name === 'Read' || tool.name === 'Edit' || tool.name === 'MultiEdit' || tool.name === 'Write' || tool.name === 'NotebookEdit') {
+  if (BAR_FILE_TOOLS.has(tool.name)) {
     const line = firstNonEmptyLine(detail)
     const desc = title || (line ? shortFilePath(line) : '')
     return { label, desc, fullText: detail || title }
@@ -257,7 +297,7 @@ export function resolveRunningBarInfo(input: {
   waitingToolName?: string
   thinkingLabel: string
   workingLabel: string
-  toolDisplayName: (name: string) => string
+  toolDisplayName: (name: string, tool?: ConvoTool) => string
   thoughtTitleOf: (text: string) => string
   partTimeOf: (p: ConvoPart) => string | undefined
 }): RunningBarInfo {
