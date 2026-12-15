@@ -85,6 +85,40 @@ func dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// diagnoseTmuxFrontFailure re-evaluates every condition in gatedRun.front()
+// so a test failure reports the exact check that caused exit=3.
+func diagnoseTmuxFrontFailure(loc *Locator, tmuxExec *TmuxExecutor, paneID string, pid, start int64, sid, wantSrvPID, wantSessID string) string {
+	var b strings.Builder
+	pidStr := strconv.FormatInt(pid, 10)
+	startStr := strconv.FormatInt(start, 10)
+	pidDir := filepath.Join(loc.procRoot, pidStr)
+
+	gotSrv, gotSess, gotPane, idErr := tmuxExec.QueryPaneIdentity(context.Background(), paneID)
+	fmt.Fprintf(&b, "identity=(srv=%q want=%q sess=%q want=%q pane=%q want=%q err=%v)\n",
+		gotSrv, wantSrvPID, gotSess, wantSessID, gotPane, paneID, idErr)
+
+	rawStat, statErr := os.ReadFile(filepath.Join(pidDir, "stat"))
+	st, statOK := loc.readProcStat(pidStr)
+	fmt.Fprintf(&b, "stat=(ok=%v st=%+v wantStart=%q rawErr=%v raw=%q)\n",
+		statOK, st, startStr, statErr, strings.TrimSpace(string(rawStat)))
+
+	kvs, envErr := loc.rd.readProcEnv(pidDir, proto.ReadEnvTmuxPane, proto.ReadEnvTmux, proto.ReadEnvClaudeConfigDir)
+	fmt.Fprintf(&b, "env=(err=%v kvs=%+v)\n", envErr, kvs)
+
+	clcfg := loc.claudeConfigDir(pidDir)
+	comm, commOK := loc.readCommRaw(pidStr)
+	sessPath := clcfg + "/sessions/" + pidStr + ".json"
+	sessRaw, sessErr := loc.rd.readFileLimit(proto.ReadAgentLogsClaude, sessPath, 65536)
+	fmt.Fprintf(&b, "comm=(ok=%v %q) clcfg=%q sessPath=%q sessErr=%v sessRaw=%q wantSID=%q\n",
+		commOK, comm, clcfg, sessPath, sessErr, strings.TrimSpace(string(sessRaw)), sid)
+
+	rawTTY, ttyErr := tmuxExec.QueryPaneTTY(context.Background(), paneID)
+	fd0, fd0Err := loc.rd.readLink(proto.ReadProc, filepath.Join(pidDir, "fd", "0"))
+	fmt.Fprintf(&b, "tty=(raw=%q err=%v) fd0=(%q err=%v)",
+		strings.TrimRight(string(rawTTY), "\n"), ttyErr, fd0, fd0Err)
+	return b.String()
+}
+
 func waitForPaneClaudeProc(t *testing.T, panePID int64, paneID, srvPID, paneTTY, wantComm, home, sid string) (int64, int64) {
 	t.Helper()
 	if panePID <= 1 {
@@ -203,10 +237,10 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 	// Create session "work" with active pane %0 and inactive pane %1, plus "other".
 	// Pass argv as separate arguments so tmux execs the target binary directly
 	// without spawning a user shell (which can run startup files or fork children).
-	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep", "60")
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep", "300")
 	// Split window with -d so %0 remains active and %1 is inactive.
 	pane1 := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "split-window", "-d", "-t", "work", "-P", "-F", "#{pane_id}", "cat", "-")
-	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep", "60")
+	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep", "300")
 
 	pane0 := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{pane_id}")
 	idLine := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", pane1, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_pid}")
@@ -227,6 +261,9 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 	tmuxExec.SetSocketForTest(socketName, tmpDir)
 	if gp, gs, gpane, err := tmuxExec.QueryPaneIdentity(context.Background(), pane1); err != nil {
 		t.Fatalf("QueryPaneIdentity(%s) failed: %v (got %q %q %q)", pane1, err, gp, gs, gpane)
+	}
+	if gotTTY, err := tmuxExec.QueryPaneTTY(context.Background(), pane1); err != nil || strings.TrimRight(string(gotTTY), "\n") != pane1TTY {
+		t.Fatalf("QueryPaneTTY(%s) failed: got %q err=%v, want %q", pane1, strings.TrimRight(string(gotTTY), "\n"), err, pane1TTY)
 	}
 	val := NewPathValidator(home, uid, "/proc")
 	loc, err := NewLocator(LocatorOptions{ProcRoot: "/proc", Home: home, UID: &uid, Tmux: tmuxExec})
@@ -253,7 +290,10 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("inactive pane send failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+		t.Fatalf("inactive pane send failed: exit=%d res=%+v\nfront diag:\n%s\ntmux panes:\n%s",
+			res.Exit, res,
+			diagnoseTmuxFrontFailure(loc, tmuxExec, pane1, pid, start, sid, srvPID, sessID),
+			dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	if activeNow := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != pane0 {
 		t.Fatalf("active pane mutated: got %s, want %s", activeNow, pane0)
@@ -276,7 +316,10 @@ func TestPaneSenderAndLocatorTmuxOwnershipRealServer(t *testing.T) {
 		Gate:      "",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("send after rename-session failed: exit=%d, want 0; res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+		t.Fatalf("send after rename-session failed: exit=%d, want 0; res=%+v\nfront diag:\n%s\ntmux panes:\n%s",
+			res.Exit, res,
+			diagnoseTmuxFrontFailure(loc, tmuxExec, pane1, pid, start, sid, srvPID, sessID),
+			dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	// Locator also succeeds with immutable SessionID after rename-session.
 	locOut := string(loc.Locate(context.Background(), proto.AgentLocateParams{
@@ -624,7 +667,10 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      replyGate,
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald approval reply on inactive paneA failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+		t.Fatalf("corrald approval reply on inactive paneA failed: exit=%d res=%+v\nfront diag:\n%s\ntmux panes:\n%s",
+			res.Exit, res,
+			diagnoseTmuxFrontFailure(loc, tmuxExec, paneA, pidA, startA, sidA, srvPID, sessID),
+			dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	if activeNow := runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != paneB {
 		t.Fatalf("active pane mutated after corrald approval reply: got %s, want %s", activeNow, paneB)
@@ -672,7 +718,10 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      "free",
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald text send to inactive paneC after rename failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+		t.Fatalf("corrald text send to inactive paneC after rename failed: exit=%d res=%+v\nfront diag:\n%s\ntmux panes:\n%s",
+			res.Exit, res,
+			diagnoseTmuxFrontFailure(loc, tmuxExec, paneC, pidC, startC, sidC, srvPID, sessID),
+			dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	var afterSend []byte
@@ -705,6 +754,120 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		Gate:      replyGateAfter,
 	})
 	if res.Exit != 0 {
-		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d res=%+v\ntmux panes:\n%s", res.Exit, res, dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d res=%+v\nfront diag:\n%s\ntmux panes:\n%s",
+			res.Exit, res,
+			diagnoseTmuxFrontFailure(loc, tmuxExec, paneA, pidA, startA, sidA, srvPID, sessID),
+			dumpIsolatedTmuxPanes(tmuxBin, socketName, tmpDir))
+	}
+}
+
+// TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3 documents the exact
+// product condition that produces exit=3 ("agent_changed") under high load even
+// when the pane process is completely ready and unchanged: if QueryPaneTTY
+// transiently fails or times out after QueryPaneIdentity succeeded, front()
+// returns false without setting paneMoved, so PaneSender.Send exits 3 and a
+// retry succeeds with exit 0.
+func TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3(t *testing.T) {
+	home := t.TempDir()
+	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+		_ = os.Chmod(d, 0o700)
+	}
+	uid := uint32(os.Geteuid())
+	const sid = "33333333-4444-4555-8666-777777777777"
+	const pid = 4243
+	const start = int64(987655)
+	const fakeTTY = "/dev/pts/89"
+
+	procRoot := t.TempDir()
+	pidDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pidDir, "comm"), []byte("cat\n"), 0o644)
+	statLine := fmt.Sprintf("%d (cat) S 1 %d %d 0 %d 0 0 0 0 0 0 0 0 0 0 0 1 0 %d 0 0\n", pid, pid, pid, pid, start)
+	_ = os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o644)
+	_ = os.WriteFile(filepath.Join(pidDir, "environ"), []byte("TMUX=/tmp/tmux-1000/default,505,0\x00TMUX_PANE=%1\x00"), 0o644)
+	_ = os.Symlink(fakeTTY, filepath.Join(pidDir, "fd", "0"))
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sessDir, strconv.Itoa(pid)+".json"), []byte(fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, start)), 0o644)
+
+	failOnceFlag := filepath.Join(t.TempDir(), "fail-tty-once")
+	if err := os.WriteFile(failOnceFlag, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeTmux := filepath.Join(binDir, "tmux")
+	tmuxSrc := filepath.Join(t.TempDir(), "tmux.go")
+	tmuxGo := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+func main() {
+	joined := strings.Join(os.Args[1:], " ")
+	switch {
+	case strings.Contains(joined, "#{pane_tty}"):
+		if _, err := os.Stat(%q); err == nil {
+			_ = os.Remove(%q)
+			os.Exit(1)
+		}
+		fmt.Println(%q)
+	case strings.Contains(joined, "#{session_id}"):
+		fmt.Println("505 $1 %%1")
+	}
+}
+`, failOnceFlag, failOnceFlag, fakeTTY)
+	if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", fakeTmux, tmuxSrc).CombinedOutput(); err != nil {
+		t.Fatalf("build fake tmux: %v %s", err, out)
+	}
+	if err := os.Chmod(fakeTmux, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
+	if gp, gs, gpane, err := tmuxExec.QueryPaneIdentity(context.Background(), "%1"); err != nil {
+		t.Fatalf("fake QueryPaneIdentity failed: %v (got %q %q %q)", err, gp, gs, gpane)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid, Tmux: tmuxExec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	params := proto.PaneSendParams{
+		OpID:      proto.NewOpID(time.Now()),
+		Mode:      "tmux",
+		Session:   "work",
+		SessionID: "$1",
+		ServerPID: "505",
+		Pane:      "%1",
+		PID:       pid,
+		Start:     start,
+		SID:       sid,
+		LenSpec:   "keys",
+		Keys:      []string{"a"},
+	}
+	first := ps.Send(context.Background(), params)
+	if first.Exit != 3 || first.Reason != "agent_changed" {
+		t.Fatalf("transient QueryPaneTTY error produced exit=%d reason=%q, want exit=3 reason=agent_changed", first.Exit, first.Reason)
+	}
+	params.OpID = proto.NewOpID(time.Now())
+	retry := ps.Send(context.Background(), params)
+	if retry.Exit != 0 {
+		t.Fatalf("retry after transient QueryPaneTTY error failed: exit=%d res=%+v", retry.Exit, retry)
 	}
 }
