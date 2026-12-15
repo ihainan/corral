@@ -1,0 +1,24 @@
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to
+  the point before…
+
+    ↑ 14 more
+    1. one…
+    ⚠ No code restore
+
+    look at this log 1. one…
+    ⚠ No code restore
+
+    **bold** words and `code` and
+    ⚠ No code restore
+
+  ❯ two  spaces   and       tab
+    ⚠ No code restore
+
+    ↓ 6 more
+
+  enter to continue · esc to cancel

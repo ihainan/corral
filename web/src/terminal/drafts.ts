@@ -116,16 +116,30 @@ const ATTACHED_MAX = 200
 const attached = new Map<string, Attached>()
 let attachN = 0
 export function keepAttached(a: Omit<Attached, 'label'>, label: (n: string | number) => string): Attached {
-  let l = label(`${++attachN}-${tabTag}`)
-  while (attached.has(l)) l = label(`${++attachN}-${tabTag}`)
-  const one = { ...a, label: l }
-  attached.set(one.label, one)
+  return keepAttachedBatch([{ item: a, label }])[0]
+}
+// Register multiple attachments together before evicting unused entries so
+// restoring several images at once (e.g. Claude Code Rewind) never lets a later
+// item evict an earlier item in the same batch before the draft is written.
+export function keepAttachedBatch(
+  items: readonly { item: Omit<Attached, 'label'>; label: (n: string | number) => string }[],
+): Attached[] {
+  const added: Attached[] = []
+  const keep = new Set<string>()
+  for (const { item, label } of items) {
+    let l = label(`${++attachN}-${tabTag}`)
+    while (attached.has(l)) l = label(`${++attachN}-${tabTag}`)
+    const one = { ...item, label: l }
+    attached.set(one.label, one)
+    added.push(one)
+    keep.add(one.label)
+  }
   for (const old of attached.keys()) {
     if (attached.size <= ATTACHED_MAX) break
-    if (old !== one.label && !inUse(old)) attached.delete(old)
+    if (!keep.has(old) && !inUse(old)) attached.delete(old)
   }
-  saveSoon()
-  return one
+  if (added.length > 0) saveSoon()
+  return added
 }
 // The files a text holds, in the order it holds them (each once).
 export function attachedIn(s: string): Attached[] {

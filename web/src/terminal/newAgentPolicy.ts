@@ -1066,6 +1066,7 @@ export function resolveCodexForkToasts(opts: {
   rewindAlike?: boolean
   rewindClear?: boolean
   rewound?: boolean
+  rewoundCleared?: boolean
   named?: boolean
 }): { key: CodexForkToastKey; error: boolean }[] {
   const notRewound = opts.rewound === false || (opts.rewindRequested && opts.rewound !== true)
@@ -1078,7 +1079,7 @@ export function resolveCodexForkToasts(opts: {
   }
   if (opts.rewindRequested) {
     if (opts.rewindAlike) out.push({ key: 'fork.rewoundAlike', error: true })
-    else if (!opts.rewindClear) out.push({ key: 'fork.leftInTerminal', error: false })
+    else if (!opts.rewindClear || opts.rewoundCleared === false) out.push({ key: 'fork.leftInTerminal', error: false })
   }
   return out
 }
@@ -1104,6 +1105,7 @@ export interface NewAgentCheckResult {
   prompt_sent?: boolean
   prompt?: string
   rewound?: boolean
+  rewound_cleared?: boolean
   named?: boolean
   worktree_path?: string
   worktree_branch?: string

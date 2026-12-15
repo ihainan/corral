@@ -1,0 +1,45 @@
+
+
+❯ compare [Image #14] with the other
+  ⎿  [Image #14]
+
+● reply 03
+
+❯ the picture is here [Image #15]
+  ⎿  [Image #15]
+
+● reply 04
+
+❯ [Image #16] [Image #17] 1. first point
+  ⎿  [Image #16]
+  ⎿  [Image #17]
+
+● reply 05
+
+❯ [Image #18]
+  ⎿  [Image #18]
+
+● reply 06
+
+❯ [Image #19]
+
+  words on the third line
+  ⎿  [Image #19]
+
+● reply 07
+
+❯ [Image #20]the string form
+
+● reply 08
+
+❯ [Image #21]queued with a picture
+  ⎿  [Image #21]
+
+● reply 09
+                                                                                ctrl+y to paste deleted text
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ line one of three
+  line two
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on

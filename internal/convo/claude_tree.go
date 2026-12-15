@@ -441,57 +441,149 @@ func (c *Claude) RewindSettled(targetID string, since time.Time, knownUsers map[
 	return false
 }
 
-// ClaudeUserTextOf extracts the full, untruncated user text from a raw JSONL
-// line of Claude Code's session log matching uuid. Unlike Claude.Feed, it does
-// not clip text parts to maxText (64 KiB).
-func ClaudeUserTextOf(line []byte, uuid string) (string, bool) {
-	if uuid == "" {
-		return "", false
+// ClaudeRewindMessage holds the texts extracted from a raw Claude Code JSONL
+// user row for in-place rewind: DisplayTexts for matching Claude Code's Rewind
+// picker and confirmation screen, RefillText for the web composer (without
+// [Image #N] tokens when image blocks are present), RawText for verifying
+// Claude Code's terminal input refill, and ImageCount for image-only detection.
+type ClaudeRewindMessage struct {
+	RefillText   string
+	DisplayTexts []string
+	RawText      string
+	ImageCount   int
+	Timestamp    time.Time
+}
+
+func parseClaudeRowTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
 	}
-	var r claudeRow
-	if json.Unmarshal(line, &r) != nil || r.IsSidechain || !strings.EqualFold(r.UUID, uuid) {
-		return "", false
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
 	}
-	if r.Type == "system" && r.Subtype == "local_command" {
-		var s string
-		if json.Unmarshal(r.Content, &s) == nil {
-			if text, ok := slashCommand(s); ok {
-				return clean(text), true
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+// StripClaudeDisplayTags replicates Claude Code's picker/confirm tag stripping:
+// paired lowercase tags (<tag ...>...</tag>, non-greedy, plus one optional
+// trailing newline) are removed; uppercase tags, unclosed tags, self-closing
+// tags (<br/>, <hr />), and generics (Map<string, number>) are preserved.
+// If removing tags leaves only whitespace, the original string is returned.
+func StripClaudeDisplayTags(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] != '<' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		// Tag name must start with ASCII lowercase a-z.
+		if i+1 >= len(s) || s[i+1] < 'a' || s[i+1] > 'z' {
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		j := i + 2
+		for j < len(s) {
+			c := s[j]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				j++
+				continue
+			}
+			break
+		}
+		tag := s[i+1 : j]
+		if j >= len(s) {
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		// After tag name: must be '>' or ASCII whitespace (attributes).
+		c := s[j]
+		if c != '>' && c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f' {
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		openEnd := j
+		if c != '>' {
+			rel := strings.IndexByte(s[j:], '>')
+			if rel < 0 {
+				b.WriteByte('<')
+				i++
+				continue
+			}
+			openEnd = j + rel
+		}
+		// Self-closing tag (<br/>, <hr />): keep literal.
+		if openEnd > i+1 && s[openEnd-1] == '/' {
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		closeTag := "</" + tag + ">"
+		relClose := strings.Index(s[openEnd+1:], closeTag)
+		if relClose < 0 {
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		next := openEnd + 1 + relClose + len(closeTag)
+		if next < len(s) {
+			if s[next] == '\r' && next+1 < len(s) && s[next+1] == '\n' {
+				next += 2
+			} else if s[next] == '\n' {
+				next++
 			}
 		}
-		return "", false
+		i = next
 	}
-	if r.Type != "user" || r.IsMeta || r.IsCompactSummary || r.PromptSource == "system" || r.Message == nil {
-		return "", false
+	out := b.String()
+	if strings.TrimSpace(out) == "" {
+		return s
 	}
-	var s string
-	if json.Unmarshal(r.Message.Content, &s) == nil {
-		if _, ok := shellOutput(s); ok {
-			return "", false
-		}
-		if n, notice := noticeOf(s); notice && taskEnded(n) != nil {
-			return "", false
-		}
-		role, text := classifyUserText(s)
-		if role != RoleUser || word(r.TurnOrigin) == "scheduled" {
-			return "", false
-		}
-		return clean(text), true
+	return out
+}
+
+func isClaudeCommandOrBash(s string) bool {
+	m := envelopeTag.FindStringSubmatch(s)
+	if m == nil {
+		return false
 	}
-	var blocks []claudeBlock
-	if json.Unmarshal(r.Message.Content, &blocks) != nil {
-		return "", false
+	switch m[1] {
+	case "command-message", "command-name", "bash-input":
+		return true
 	}
-	results := 0
-	images := false
-	for _, b := range blocks {
-		if b.Type == "tool_result" {
-			results++
-		} else if b.Type == "image" {
-			images = true
-		}
+	return false
+}
+
+func claudeDisplayForString(raw, classified string) (string, bool) {
+	if isClaudeCommandOrBash(raw) {
+		t := clean(classified)
+		return t, strings.TrimSpace(t) != ""
 	}
-	var parts []string
+	// String-form messages unwrap <pasted_content> before tag stripping.
+	base := clean(unpasted(raw))
+	disp := StripClaudeDisplayTags(base)
+	if strings.TrimSpace(disp) == "" {
+		disp = base
+	}
+	return disp, strings.TrimSpace(disp) != ""
+}
+
+func claudeDisplayForBlocks(blocks []claudeBlock) []string {
+	var rawParts []string
+	var unwrappedParts []string
+	hasPasted := false
 	for _, b := range blocks {
 		if b.Type != "text" {
 			continue
@@ -503,16 +595,165 @@ func ClaudeUserTextOf(line []byte, uuid string) (string, bool) {
 			continue
 		}
 		if role, text := classifyUserText(b.Text); role == RoleUser {
-			if images {
-				text = noImageTokens(text)
-			}
-			if text != "" {
-				parts = append(parts, clean(text))
+			if isClaudeCommandOrBash(b.Text) {
+				c := clean(text)
+				rawParts = append(rawParts, c)
+				unwrappedParts = append(unwrappedParts, c)
+			} else {
+				raw := clean(b.Text)
+				rawParts = append(rawParts, raw)
+				if strings.Contains(b.Text, "<pasted_content id=") {
+					hasPasted = true
+				}
+				unwrappedParts = append(unwrappedParts, clean(unpasted(b.Text)))
 			}
 		}
 	}
-	if len(parts) == 0 || (results == 0 && word(r.TurnOrigin) == "scheduled") {
+	if len(rawParts) == 0 {
+		return nil
+	}
+	var out []string
+	addCand := func(s string) {
+		if strings.TrimSpace(s) == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == s {
+				return
+			}
+		}
+		out = append(out, s)
+	}
+	// Array-form messages keep <pasted_content> intact and keep [Image #N],
+	// while still stripping paired lowercase tags.
+	rawJoined := strings.Join(rawParts, "\n")
+	addCand(StripClaudeDisplayTags(rawJoined))
+	if hasPasted {
+		unwJoined := strings.Join(unwrappedParts, "\n")
+		addCand(StripClaudeDisplayTags(unwJoined))
+	}
+	return out
+}
+
+// ClaudeRewindMessageOf extracts display, refill, and raw texts from a raw
+// JSONL line of Claude Code's session log matching uuid. Unlike Claude.Feed,
+// it does not clip text to maxText (64 KiB), and it supports image-only
+// messages (RefillText == "" while DisplayTexts holds "[Image #N]").
+func ClaudeRewindMessageOf(line []byte, uuid string) (ClaudeRewindMessage, bool) {
+	if uuid == "" {
+		return ClaudeRewindMessage{}, false
+	}
+	var r claudeRow
+	if json.Unmarshal(line, &r) != nil || r.IsSidechain || !strings.EqualFold(r.UUID, uuid) {
+		return ClaudeRewindMessage{}, false
+	}
+	if r.Type == "system" && r.Subtype == "local_command" {
+		var s string
+		if json.Unmarshal(r.Content, &s) == nil {
+			if text, ok := slashCommand(s); ok {
+				t := clean(text)
+				return ClaudeRewindMessage{
+					RefillText:   t,
+					DisplayTexts: []string{t},
+					RawText:      t,
+					Timestamp:    parseClaudeRowTime(r.Timestamp),
+				}, true
+			}
+		}
+		return ClaudeRewindMessage{}, false
+	}
+	if r.Type != "user" || r.IsMeta || r.IsCompactSummary || r.PromptSource == "system" || r.Message == nil {
+		return ClaudeRewindMessage{}, false
+	}
+	var s string
+	if json.Unmarshal(r.Message.Content, &s) == nil {
+		if _, ok := shellOutput(s); ok {
+			return ClaudeRewindMessage{}, false
+		}
+		if n, notice := noticeOf(s); notice && taskEnded(n) != nil {
+			return ClaudeRewindMessage{}, false
+		}
+		role, text := classifyUserText(s)
+		if role != RoleUser || word(r.TurnOrigin) == "scheduled" {
+			return ClaudeRewindMessage{}, false
+		}
+		disp, ok := claudeDisplayForString(s, text)
+		if !ok {
+			return ClaudeRewindMessage{}, false
+		}
+		raw := clean(s)
+		if isClaudeCommandOrBash(s) {
+			raw = clean(text)
+		}
+		return ClaudeRewindMessage{
+			RefillText:   clean(text),
+			DisplayTexts: []string{disp},
+			RawText:      raw,
+			Timestamp:    parseClaudeRowTime(r.Timestamp),
+		}, true
+	}
+	var blocks []claudeBlock
+	if json.Unmarshal(r.Message.Content, &blocks) != nil {
+		return ClaudeRewindMessage{}, false
+	}
+	results := 0
+	images := 0
+	for _, b := range blocks {
+		if b.Type == "tool_result" {
+			results++
+		} else if b.Type == "image" {
+			images++
+		}
+	}
+	if results == 0 && word(r.TurnOrigin) == "scheduled" {
+		return ClaudeRewindMessage{}, false
+	}
+	var refillParts []string
+	var rawParts []string
+	for _, b := range blocks {
+		if b.Type != "text" {
+			continue
+		}
+		if n, notice := noticeOf(b.Text); notice && taskEnded(n) != nil {
+			continue
+		}
+		if _, ok := shellOutput(b.Text); ok {
+			continue
+		}
+		if role, text := classifyUserText(b.Text); role == RoleUser {
+			if isClaudeCommandOrBash(b.Text) {
+				rawParts = append(rawParts, clean(text))
+			} else {
+				rawParts = append(rawParts, clean(b.Text))
+			}
+			if images > 0 {
+				text = noImageTokens(text)
+			}
+			if text != "" {
+				refillParts = append(refillParts, clean(text))
+			}
+		}
+	}
+	displays := claudeDisplayForBlocks(blocks)
+	if len(displays) == 0 {
+		return ClaudeRewindMessage{}, false
+	}
+	return ClaudeRewindMessage{
+		RefillText:   strings.Join(refillParts, "\n"),
+		DisplayTexts: displays,
+		RawText:      strings.Join(rawParts, "\n"),
+		ImageCount:   images,
+		Timestamp:    parseClaudeRowTime(r.Timestamp),
+	}, true
+}
+
+// ClaudeUserTextOf extracts the full, untruncated user text from a raw JSONL
+// line of Claude Code's session log matching uuid. Unlike Claude.Feed, it does
+// not clip text parts to maxText (64 KiB).
+func ClaudeUserTextOf(line []byte, uuid string) (string, bool) {
+	msg, ok := ClaudeRewindMessageOf(line, uuid)
+	if !ok || strings.TrimSpace(msg.RefillText) == "" {
 		return "", false
 	}
-	return strings.Join(parts, "\n"), true
+	return msg.RefillText, true
 }

@@ -98,6 +98,10 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- **Rewind here** (Claude Code) and forking from a turn (Codex) now work on every kind of message: ones with pictures anywhere in them or nothing but pictures, pasted content, tags, several paragraphs, very long text, and messages in a long conversation whose beginning is no longer loaded.
+  - Before choosing, Corral checks that the agent's own list is on the message you picked, by its text and its place in the list. If it cannot be sure, it stops and says why instead of rewinding to another message. The same words sent several times ("continue") are told apart by their place.
+  - After a rewind, the agent's terminal input is cleared only when it holds exactly the original message. A long message, which Claude Code folds to one line, is recognised by its number of lines. If the text was edited or cannot be recognised, it stays in the terminal, and Corral tells you.
+  - Pictures that are still on the host come back with the message, in their order. A file changed after the message was sent is not used.
 - Lists that failed to load now recover by themselves on **Hosts**, **Agents**, **Keys**, **Recordings** and the host editor, as does the host component status in the status bar and host page. A short network or server problem is retried quietly first; if it lasts, the page says so and keeps trying until it works, so you no longer need to press Retry. Retrying pauses in a background tab, resumes at once when you come back or go online, and stops for errors that retrying cannot fix. If a refresh fails while a list is already shown, the list stays and is marked as possibly out of date.
 - After a tmux pane is closed or moved to another session, results of a check that began before the move can no longer overwrite the newer state, so the list no longer briefly shows the pane where it used to be.
 - A slash command such as `/compact` is no longer left unsent in Claude Code's input box when it is sent just as the terminal is redrawing.

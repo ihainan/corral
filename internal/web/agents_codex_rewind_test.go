@@ -15,14 +15,19 @@ import (
 // all (review fork3-9) — and not its placeholder, nor while it works.
 func TestCodexInputHolds(t *testing.T) {
 	ansi := regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
-	want := []rune(squeeze("half typed"))
-	for _, name := range []string{"default.draft", "limits.draft", "gitbranch.draft", "nocolor.draft", "threadid.draft"} {
-		b, err := os.ReadFile("testdata/codex-shapes/" + name + ".ansi")
+	for _, name := range []string{"default", "limits", "gitbranch", "nocolor", "threadid", "misc", "user", "fast", "empty", "narrow"} {
+		eb, err := os.ReadFile("testdata/codex-shapes/" + name + ".empty.ansi")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !codexInputHolds(ansi.ReplaceAllString(string(b), ""), want) {
-			t.Errorf("%s: its draft not seen", name)
+		status := codexRestStatus(ansi.ReplaceAllString(string(eb), ""))
+		b, err := os.ReadFile("testdata/codex-shapes/" + name + ".draft.ansi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := ansi.ReplaceAllString(string(b), "")
+		if !codexInputLanded(plain, "half typed draft", status) || !codexInputExactForClear(plain, "half typed draft", 0, true, status) {
+			t.Errorf("%s: its draft not seen (status %q)", name, status)
 		}
 	}
 	b, err := os.ReadFile("testdata/codex-shapes/default.empty.ansi")
@@ -30,8 +35,33 @@ func TestCodexInputHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := ansi.ReplaceAllString(string(b), "")
-	if codexInputHolds(empty, []rune("Ask")) {
+	if codexInputLanded(empty, "Ask", "") || codexInputExactForClear(empty, "Ask", 0, true, "") {
 		t.Error("its placeholder taken for words")
+	}
+	// Rewound message with [Image #N] tokens: exact-clear requires extra image
+	// tokens beyond literal tokens in want to equal wantImages AND full text match.
+	for _, tc := range []struct {
+		name       string
+		box        string
+		want       string
+		wantImages int
+		ok         bool
+	}{
+		{"leading_two_images", "› [Image #1]  [Image #2]  两张\n\n  ? for shortcuts\n", "两张", 2, true},
+		{"inline_image", "› 先说两句 [Image #1] 后面\n\n  ? for shortcuts\n", "先说两句后面", 1, true},
+		{"fewer_images_than_target_rejected", "› [Image #1] 两张\n\n  ? for shortcuts\n", "两张", 2, false},
+		{"more_images_than_target_rejected", "› [Image #1] [Image #2] 两张\n\n  ? for shortcuts\n", "两张", 1, false},
+		{"pure_text_rejects_leading_image", "› [Image #1] 继续检查这张图\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"pure_text_rejects_trailing_image", "› 继续 [Image #1]\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"literal_image_token_no_pic", "› 请保留 [Image #1] 原文\n\n  ? for shortcuts\n", "请保留 [Image #1] 原文", 0, true},
+		{"pure_text_exact_match", "› 继续检查\n\n  ? for shortcuts\n", "继续检查", 0, true},
+		{"pure_text_extra_suffix_rejected", "› 继续检查\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"wrong_message_with_image", "› [Image #1] 别的词\n\n  ? for shortcuts\n", "两张", 1, false},
+	} {
+		got := codexInputExactForClear(tc.box, tc.want, tc.wantImages, true, "")
+		if got != tc.ok {
+			t.Errorf("%s: codexInputExactForClear=%v, want %v", tc.name, got, tc.ok)
+		}
 	}
 }
 
