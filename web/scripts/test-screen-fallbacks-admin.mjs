@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { appDist } from './app-dist.mjs'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -9,7 +10,7 @@ import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
-const distDir = join(webDir, 'dist')
+const distDir = await appDist()
 const shotDir = process.env.FALLBACK_SHOT_DIR ? resolve(process.env.FALLBACK_SHOT_DIR) : ''
 const shotPrefix = process.env.FALLBACK_SHOT_PREFIX || ''
 
@@ -353,9 +354,6 @@ function createStubGateway() {
 }
 
 async function runBrowserTests(bin) {
-  if (!existsSync(join(distDir, 'index.html'))) {
-    throw new Error('web/dist/index.html missing; run `cd web && pnpm run build` first')
-  }
 
   const gw = createStubGateway()
   await new Promise((r) => gw.server.listen(0, '127.0.0.1', r))
