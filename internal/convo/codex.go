@@ -1288,7 +1288,10 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 			if t.Name != "Bash" {
 				continue
 			}
-			t.Done, t.Error = it.Status != "in_progress", failed
+			t.Done, t.Running, t.Error = it.Status != "in_progress", it.Status == "in_progress", failed
+			if it.Status == "in_progress" && t.StartedAt == "" && r.Timestamp != "" {
+				t.StartedAt = clip(r.Timestamp, 64)
+			}
 			t.Rejected = t.Rejected || rejected
 			t.setResult(clean(out))
 			t.ResultLines = lineCount(out)
@@ -1313,7 +1316,10 @@ func (c *Codex) ranCommand(r *codexRow, it *codexItem) {
 		t = was
 		t.Detail, t.detailCut = detail, dcut
 	}
-	t.Done, t.Error = it.Status != "in_progress", failed
+	t.Done, t.Running, t.Error = it.Status != "in_progress", it.Status == "in_progress", failed
+	if it.Status == "in_progress" && t.StartedAt == "" && r.Timestamp != "" {
+		t.StartedAt = clip(r.Timestamp, 64)
+	}
 	t.Rejected = t.Rejected || rejected
 	t.setResult(clean(out))
 	t.ResultLines = lineCount(out)
@@ -1682,6 +1688,7 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 			continue // (taken, not answered: their next message answers it)
 		}
 		t.Done = true
+		t.Running = false
 		if i == at && t.Name != "request_user_input" {
 			t.setResult(clean(out.text))
 			t.ResultLines = lineCount(out.text)

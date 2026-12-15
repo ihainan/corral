@@ -4198,7 +4198,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             })()}
           </StatusItem>
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
-          {statusClass !== 's-open' && !paused && <span>{statusText}</span>}
+          {statusClass !== 's-open' && !paused && <StatusItem><span className="wb-status-label">{statusText}</span></StatusItem>}
         </StatusBar>
       )}
       {herdrInstallOpen && info && (

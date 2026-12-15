@@ -309,19 +309,20 @@ export interface CorraldSectionModel {
 }
 
 export interface CorraldStatusBarModel {
-  kind: 'running' | 'updating'
+  kind: 'updating' | 'degraded'
   version: string
-  degraded: boolean
+  degradedCaps: string[]
 }
 
 export interface CorraldStatusBarTextKeys {
-  labelKey: 'corrald.statusBar' | 'corrald.statusBarUpdating' | 'corrald.statusBarDegraded'
+  labelKey: 'corrald.statusBarUpdating' | 'corrald.statusBarSlower'
   titleKey:
-    | 'corrald.statusBarTitle'
     | 'corrald.statusBarTitleUpdating'
-    | 'corrald.statusBarTitleDegraded'
+    | 'corrald.statusBarTitleSlower'
+    | 'corrald.statusBarTitleSlowerNoVer'
     | 'corrald.statusBarHint'
   version: string
+  degradedCaps: string[]
 }
 
 export type CorraldTransition =
@@ -751,23 +752,26 @@ export function corraldSectionModel(
 }
 
 // Workbench status bar view model.
+// Hidden while healthy & running; shown only when updating or degraded.
 export function corraldStatusBarModel(status: CorraldStatus | null | undefined): CorraldStatusBarModel | null {
   if (!status || status.admin_disabled) return null
   if (status.state === 'updating' || (status.op?.kind === 'update' && isOpActive(status.op))) {
-    return { kind: 'updating', version: status.version ?? '', degraded: false }
+    return { kind: 'updating', version: status.version ?? '', degradedCaps: [] }
   }
   if (status.state === 'running') {
+    const caps = degradedCaps(status.caps)
+    if (caps.length === 0) return null
     return {
-      kind: 'running',
+      kind: 'degraded',
       version: status.version ?? '',
-      degraded: degradedCaps(status.caps).length > 0,
+      degradedCaps: caps,
     }
   }
   return null
 }
 
 // Resolve the compact status-bar label (never embedding the version string)
-// and the hover tooltip (which carries the full version when available).
+// and the hover tooltip (which carries affected caps and version when available).
 export function corraldStatusBarTextKeys(model: CorraldStatusBarModel): CorraldStatusBarTextKeys {
   const version = model.version.trim()
   if (model.kind === 'updating') {
@@ -775,19 +779,21 @@ export function corraldStatusBarTextKeys(model: CorraldStatusBarModel): CorraldS
       labelKey: 'corrald.statusBarUpdating',
       titleKey: version ? 'corrald.statusBarTitleUpdating' : 'corrald.statusBarHint',
       version,
+      degradedCaps: [],
     }
   }
-  if (model.degraded) {
-    return {
-      labelKey: 'corrald.statusBarDegraded',
-      titleKey: version ? 'corrald.statusBarTitleDegraded' : 'corrald.statusBarHint',
-      version,
-    }
-  }
+  const caps = Array.isArray(model.degradedCaps) ? model.degradedCaps : []
+  const titleKey =
+    caps.length > 0
+      ? version
+        ? 'corrald.statusBarTitleSlower'
+        : 'corrald.statusBarTitleSlowerNoVer'
+      : 'corrald.statusBarHint'
   return {
-    labelKey: 'corrald.statusBar',
-    titleKey: version ? 'corrald.statusBarTitle' : 'corrald.statusBarHint',
+    labelKey: 'corrald.statusBarSlower',
+    titleKey,
     version,
+    degradedCaps: caps,
   }
 }
 

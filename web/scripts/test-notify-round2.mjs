@@ -16,7 +16,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import ts from 'typescript-api'
-import { waitPageTarget } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1472,6 +1472,7 @@ async function runP11BrowserE2E() {
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
+      ...testBrowserFlags,
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
       'about:blank',

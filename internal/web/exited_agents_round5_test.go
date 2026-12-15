@@ -233,7 +233,7 @@ echo started`
 			}
 
 			var nowUnix atomic.Int64
-			nowUnix.Store(time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC).Unix())
+			nowUnix.Store(exitedTestNow().Unix())
 			h.srv.tmuxWatch.nowFn = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
 
 			var scanStep atomic.Int32
