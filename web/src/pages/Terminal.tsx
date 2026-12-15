@@ -53,12 +53,13 @@ import { ReplyDialog } from '../terminal/ReplyDialog'
 import { PortsDialog, openForward } from '../terminal/PortsDialog'
 import { FilesDialog } from '../terminal/FilesDialog'
 import { ShareDialog } from '../terminal/ShareDialog'
+import { setQuickNewContext } from '../terminal/QuickNewOverlay'
 import { useCode } from '../terminal/CodeDialog'
 import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
-import { agentKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { agentKey, buildAgentAddress, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
@@ -270,6 +271,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // person last pressed a key here, the key bar's too.)
   const infoRef = useRef(info)
   infoRef.current = info
+  useEffect(() => {
+    if (!active || watch || !info?.host_id) return
+    setQuickNewContext({
+      hostId: info.host_id,
+      hostName: info.host_name,
+      sessionId: info.id,
+    })
+  }, [active, watch, info?.host_id, info?.host_name, info?.id])
   const savedChoiceKind = useMemo(() => {
     try {
       const parsed = JSON.parse(local.get('corral.sessOpen.' + id) ?? 'null') as { kind?: string } | null
@@ -298,9 +307,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   useEffect(() => {
     const q = new URLSearchParams(location.search)
     if (watch || q.get('convo') !== '1') return
-    const to = new URLSearchParams({ s: id })
-    if (q.get('pane')) to.set('pane', q.get('pane')!)
-    navigate('/agents?' + to, true)
+    navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
   }, [id, watch])
   useEffect(() => {
     if (!watch) adoptComposer(id, composerWasOpen(id))
@@ -567,9 +574,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (location.pathname !== '/t/' + id) return
       if (q.get('convo') === '1') {
         // (From before the agents page: there, at that agent.)
-        const to = new URLSearchParams({ s: id })
-        if (q.get('pane')) to.set('pane', q.get('pane')!)
-        return navigate('/agents?' + to, true)
+        return navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
       }
       if (q.get('pane')) {
         paneTries.current = { pane: '', n: 0, busy: false }
@@ -1938,24 +1943,28 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (q.get('reply')) setWantReply(q.get('reply'))
       if (q.get('convo') === '1') {
         // (From before the agents page: there, at that agent.)
-        const to = new URLSearchParams({ s: id })
-        if (q.get('pane')) to.set('pane', q.get('pane')!)
-        navigate('/agents?' + to, true)
+        navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active])
 
-  // An ended session: dim it, stop the cursor, close the composer.
+  // An ended session: dim it, stop the cursor, close the composer; restore cursor
+  // and desktop focus when reopened in place after a gateway restart.
   useEffect(() => {
-    if (!ended) return
     const term = termRef.current
-    if (term) {
-      term.options.cursorBlink = false
-      term.options.cursorInactiveStyle = 'none'
-      term.blur()
+    if (ended) {
+      if (term) {
+        term.options.cursorBlink = false
+        term.options.cursorInactiveStyle = 'none'
+        term.blur()
+      }
+      setComposer(false)
+    } else if (term) {
+      term.options.cursorBlink = true
+      term.options.cursorInactiveStyle = 'outline'
+      if (!isTouch && activeRef.current) term.focus()
     }
-    setComposer(false)
   }, [ended])
 
   // Follow the visual viewport so the key bar sits right above the soft
@@ -2705,8 +2714,31 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   const hostIdForReconnect = watch ? 0 : info?.host_id ?? Number(local.get('corral.sessHost.' + id) || 0)
   hostRef.current = hostIdForReconnect
-  // (A tab in the back opened again stays in the back: its new session shows up as a tab.)
-  const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => activeRef.current && navigate('/t/' + s.id, true))
+  // Reopen the existing Terminal view in place when a gateway restart restored
+  // the remote mux session under the exact same session ID (for both active and
+  // background tabs); otherwise navigate active tabs to the new session ID.
+  const reopenInPlace = (s: SessionInfo) => {
+    setEnd(null)
+    setGoneByRestart(false)
+    setProbing(false)
+    setAutoIn(null)
+    setAutoWaiting(false)
+    autoTried.current = false
+    autoWaitingRef.current = ''
+    setConnecting(false)
+    setAsked(false)
+    setHostReconnect(null)
+    setInfo(s)
+    loadInfoRef.current()
+    connRef.current?.reopen()
+  }
+  const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => {
+    if (s.id === id) {
+      reopenInPlace(s)
+      return
+    }
+    if (activeRef.current) navigate('/t/' + s.id, true)
+  })
   // Closed as the gateway stopped (internal/term: ReasonShutdown) or ended by an administrator (ReasonAdminEnded).
   const gatewayStopped = end?.state === 'closed' && end.reason === 'server shutting down'
   const adminEnded = end?.state === 'closed' && end.reason === 'ended by administrator'
@@ -3084,7 +3116,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const moreItems = (): (MenuItem | null)[] => watch ? watchItems() : [
     // Conversation view for any recognized agent in this session (herdr or tmux).
     chatTarget
-      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane })) }
+      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate(buildAgentAddress({ s: chatTarget.s, pane: chatTarget.pane, session: info })) }
       : null,
     { label: t('term.upload'), icon: <ImagePlus size={16} />, onSelect: () => fileRef.current?.click() },
     ended ? null : { label: t('files.menu'), icon: <FolderOpen size={16} />, onSelect: openFiles },
@@ -3630,7 +3662,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           <button
             type="button"
             className="icon-btn term-chat-btn"
-            onClick={() => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane }))}
+            onClick={() => navigate(buildAgentAddress({ s: chatTarget.s, pane: chatTarget.pane, session: info }))}
             aria-label={t('convo.view.chat')}
             title={t('convo.view.chat')}
           >

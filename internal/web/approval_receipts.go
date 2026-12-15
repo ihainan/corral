@@ -190,7 +190,7 @@ func (s *Server) retractPaneWaitAlertForInstance(sess *term.Session, pane, insta
 	if al == nil {
 		return
 	}
-	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+	s.sendHandledReplacement(al, agentAddressForSession(sess, pane))
 }
 
 func (s *Server) sendHandledReplacement(al *waitAlert, addr string) {
@@ -198,10 +198,7 @@ func (s *Server) sendHandledReplacement(al *waitAlert, addr string) {
 		return
 	}
 	if addr == "" {
-		addr = "/agents"
-		if al.session != "" {
-			addr = agentAddress(al.session, al.pane)
-		}
+		addr = agentAddressForAlert(al)
 	}
 	tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
 	note := notify.Note{

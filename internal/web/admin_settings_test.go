@@ -348,8 +348,9 @@ func TestAdminSettingsHotReloadRecordingAndRuntime(t *testing.T) {
 	if s3.json()["recording"] != false {
 		t.Fatalf("expected session 3 not recorded after toggle off, got %+v", s3.json())
 	}
+	rec2ID := waitSessionRecording(t, h, sess2ID)
 	mustStatus(t, admin.do("DELETE", "/api/sessions/"+sess2ID, nil), http.StatusOK, "close session 2")
-	waitFinished(t, h, sess2ID)
+	waitFinished(t, h, rec2ID)
 }
 
 func TestAdminSettingsAuditAndFilter(t *testing.T) {

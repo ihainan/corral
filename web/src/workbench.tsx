@@ -7,6 +7,7 @@ import { navigate, usePath } from './router'
 import { AppLink } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { countedAgents, rowTitle, useWaitingCount } from './terminal/agents'
+import { buildAgentAddress } from './terminal/sessionName'
 import { dedupeRowSubtitle } from './terminal/tmuxRow'
 import { AgentIcon } from './terminal/agentIcons'
 import { MenuLayer, useToast, type MenuItem } from './components/ui'
@@ -308,7 +309,7 @@ export function StatusBar({ children }: { children?: ReactNode }) {
         label: host ? `${title} · ${host}` : title,
         icon: <AgentIcon program={r.a.agent} size={16} bare />,
         separator: first && i === 0,
-        onSelect: () => navigate('/agents?' + new URLSearchParams({ s: r.s.id, pane: r.a.pane_id })),
+        onSelect: () => navigate(buildAgentAddress({ s: r.s.id, pane: r.a.pane_id, session: r.s })),
       }
     }
     return [...waiting.map((r, i) => item(r, i, false)), ...working.map((r, i) => item(r, i, waiting.length > 0))]

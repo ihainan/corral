@@ -10,6 +10,7 @@ import { openSettingsModal } from '../pages/Settings'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_KEY } from '../palette'
+import { QUICK_NEW_KEY } from './QuickNewOverlay'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
@@ -87,7 +88,7 @@ const PeerCtx = createContext<{
   peerTitles?: ReadonlyMap<string, string>
   okAt?: number
   failing?: boolean
-  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void
+  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void
 }>({})
 const WaitSince = createContext<number | undefined>(undefined)
 
@@ -491,7 +492,7 @@ export function ConversationView({
   tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
   tabProgram?: string // persisted program of this group's active tab (fallback icon when selfRow/summary is temporarily missing)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
-  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void // open a backend-verified live Corral peer session/pane
+  onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void // open a backend-verified live Corral peer session/pane
   active?: boolean // (its tab is the one shown: polling & live updates run)
   keysActive?: boolean // (defaults to active: per-pane keyboard shortcuts such as Ctrl+O, [, ], ?)
   splitPane?: ConvoSplitPane // (optional secondary conversation shown side by side)
@@ -4697,14 +4698,14 @@ function PeerSenderHead({ from, peerPid, peerStart }: { from?: string; peerPid?:
             if (!onOpenPeer) return
             e.preventDefault()
             e.stopPropagation()
-            onOpenPeer(resolved.sessionId, resolved.pane, peerClickHow(e))
+            onOpenPeer(resolved.sessionId, resolved.pane, peerClickHow(e), resolved.href)
           }}
           onMouseDown={(e) => e.button === 1 && e.preventDefault()}
           onAuxClick={(e) => {
             if (e.button !== 1 || !onOpenPeer) return
             e.preventDefault()
             e.stopPropagation()
-            onOpenPeer(resolved.sessionId, resolved.pane, 'tab')
+            onOpenPeer(resolved.sessionId, resolved.pane, 'tab', resolved.href)
           }}
         >
           {resolved.name}
@@ -8273,7 +8274,7 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
   // In groups by where they act, each a heading over its rows.
   type Row = [string[], I18nKey]
   const groups: [I18nKey, Row[]][] = [
-    ...(side ? ([['pageKeys.gAgents', [[mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'], [[keySearch(wb)], 'pageKeys.search'], [[KEY_SIDE], 'pageKeys.side'], ...(wb ? ([[[RAIL_KEYS], 'pageKeys.rail'], [[TERM_VIEW_KEY], 'pageKeys.termView'], [[PALETTE_KEY], 'settings.general.scPalette']] as Row[]) : [])]]] as [I18nKey, Row[]][]) : []),
+    ...(side ? ([['pageKeys.gAgents', [[mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'], [[keySearch(wb)], 'pageKeys.search'], [[KEY_SIDE], 'pageKeys.side'], [[QUICK_NEW_KEY], 'pageKeys.newAgent'], ...(wb ? ([[[RAIL_KEYS], 'pageKeys.rail'], [[TERM_VIEW_KEY], 'pageKeys.termView'], [[PALETTE_KEY], 'settings.general.scPalette']] as Row[]) : [])]]] as [I18nKey, Row[]][]) : []),
     ['pageKeys.gConvo', [[['[', ']'], 'pageKeys.jump'], ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []), [['?'], 'pageKeys.help']]],
     [
       'pageKeys.gInput',

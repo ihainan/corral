@@ -89,7 +89,8 @@ const (
 type Manager struct {
 	mu              sync.Mutex
 	sessions        map[string]*Session
-	pending         map[int64]int // reserved slots per user (dialing, not yet registered)
+	reservedIDs     map[string]struct{} // session IDs currently being set up in Start
+	pending         map[int64]int       // reserved slots per user (dialing, not yet registered)
 	detachTimeout   time.Duration
 	reconnectWindow time.Duration
 	maxPerUser      int
@@ -133,7 +134,7 @@ var (
 )
 
 func NewManager(detachTimeout time.Duration, maxPerUser int) *Manager {
-	m := &Manager{sessions: map[string]*Session{}, pending: map[int64]int{}, detachTimeout: detachTimeout,
+	m := &Manager{sessions: map[string]*Session{}, reservedIDs: map[string]struct{}{}, pending: map[int64]int{}, detachTimeout: detachTimeout,
 		maxPerUser: maxPerUser, alerts: make(chan *Session, alertQueue), stop: make(chan struct{})}
 	go m.reap()
 	go m.alertWorker(alertRetry)
@@ -281,6 +282,10 @@ type Recorder interface {
 
 // StartOptions describes what to run once the SSH connection is up.
 type StartOptions struct {
+	// SessionID, when non-empty, requests preserving a previously generated
+	// random session ID (e.g. when restoring an open_tabs record after a
+	// gateway restart). Ignored if malformed or already in use/reserved.
+	SessionID     string
 	Cols, Rows    int
 	Persistence   string // "none", "tmux" or "herdr"
 	TmuxSession   string // validated by the caller: 1..256 UTF-8 bytes, no control chars
@@ -387,9 +392,37 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		client.Close()
 		return nil, ErrClosing
 	}
+	if m.reservedIDs == nil {
+		m.reservedIDs = map[string]struct{}{}
+	}
+	sessionID := ""
+	if isValidSessionID(opt.SessionID) {
+		if _, exists := m.sessions[opt.SessionID]; !exists {
+			if _, taken := m.reservedIDs[opt.SessionID]; !taken {
+				sessionID = opt.SessionID
+			}
+		}
+	}
+	if sessionID == "" {
+		for {
+			cand := newID()
+			if _, exists := m.sessions[cand]; !exists {
+				if _, taken := m.reservedIDs[cand]; !taken {
+					sessionID = cand
+					break
+				}
+			}
+		}
+	}
+	m.reservedIDs[sessionID] = struct{}{}
 	m.ops.Add(1)
 	m.mu.Unlock()
-	defer m.ops.Done()
+	defer func() {
+		m.mu.Lock()
+		delete(m.reservedIDs, sessionID)
+		m.mu.Unlock()
+		m.ops.Done()
+	}()
 	cols, rows := clamp(opt.Cols, 20, 1000, 80), clamp(opt.Rows, 5, 500, 24)
 
 	releaseTerm, err := sshx.AcquireSession(ctx, client, sshx.SessionTerminal, true, 0)
@@ -490,7 +523,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		input := make(chan *inputItem, inputQueue)
 		pumps := &sync.WaitGroup{}
 		s := &Session{
-			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
+			ID: sessionID, BufEpoch: newID()[:16], OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
 			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
 			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
@@ -1634,6 +1667,21 @@ func newID() string {
 		panic(err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// isValidSessionID reports whether id has the exact format produced by newID
+// (32 lowercase hex characters = 128 bits of randomness).
+func isValidSessionID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func clamp(v, lo, hi, def int) int {

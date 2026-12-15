@@ -195,25 +195,29 @@ func TestAdminDeleteUserGuardsCascadeRecordingsAndAudit(t *testing.T) {
 	hostID := r.json()["id"].(float64)
 	r = alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}})
 	mustStatus(t, r, 201, "open alice session")
-	recID := r.json()["id"].(string)
+	sessID := r.json()["id"].(string)
 
 	// Wait briefly until the recording row and .cast.gz file exist on disk.
-	recPath := h.srv.recordingPath(recID)
+	var recID, recPath string
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(recPath); err == nil {
-			break
+		if rec, err := h.store.LatestRecordingBySession(context.Background(), sessID); err == nil {
+			p := h.srv.recordingPath(rec.ID)
+			if _, err := os.Stat(p); err == nil {
+				recID, recPath = rec.ID, p
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, err := os.Stat(recPath); err != nil {
-		t.Fatalf("expected recording file %s to exist before delete: %v", recPath, err)
+	if recID == "" {
+		t.Fatalf("expected recording row and file for session %s to exist before delete", sessID)
 	}
 
 	// Mark alice disabled directly in DB while her real SSH session is still
 	// running, so DELETE must close and discard her live session locally and
 	// remove the active recording file on disk.
-	liveSess, err := h.terms.Get(aliceUser.ID, recID)
+	liveSess, err := h.terms.Get(aliceUser.ID, sessID)
 	if err != nil {
 		t.Fatalf("get alice live session: %v", err)
 	}
@@ -238,7 +242,7 @@ func TestAdminDeleteUserGuardsCascadeRecordingsAndAudit(t *testing.T) {
 	if snap.State == term.StateRunning {
 		t.Fatalf("expected live session closed, got state=%v reason=%q", snap.State, snap.Reason)
 	}
-	if _, err := h.terms.Get(aliceUser.ID, recID); err == nil {
+	if _, err := h.terms.Get(aliceUser.ID, sessID); err == nil {
 		t.Fatalf("expected deleted user session to be discarded from gateway memory")
 	}
 

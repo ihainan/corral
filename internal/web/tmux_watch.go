@@ -5428,7 +5428,16 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			sess.ClearTmuxIdentity()
 		} else {
 			if it.boundID != "" && tmuxSessionIDRE.MatchString(it.boundID) {
+				prevID := sess.CurrentTmuxSessionID()
+				prevPID, prevSock := sess.CurrentTmuxServerIdentity()
 				sess.SetTmuxIdentity(it.boundID, it.boundServerPID, it.boundSocketPath)
+				curID := sess.CurrentTmuxSessionID()
+				curPID, curSock := sess.CurrentTmuxServerIdentity()
+				if w.mgr != nil && w.mgr.s != nil && w.mgr.s.store != nil && (curID != prevID || curPID != prevPID || curSock != prevSock) {
+					rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = w.mgr.s.store.UpdateTabRemoteIdentity(rctx, sess.OwnerID, sess.ID, curID, formatTmuxRemoteServer(curSock, curPID))
+					rcancel()
+				}
 			}
 			// Reflect external `tmux rename-session` in gateway display state
 			// (read-only: never mutates user tmux). Only persist valid names so

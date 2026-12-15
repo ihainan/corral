@@ -289,7 +289,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   const patchedNewAgent = newAgentTsx
     .replace(/^import \{[^}]+\} from 'react'\r?\n/m, 'const { useEffect, useMemo, useRef, useState } = globalThis.__naReact;\n')
     .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n')
-    .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, errorText = (e) => String(e);\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, authGen = () => 0, errorText = (e) => String(e);\n')
     .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
     .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => children, Menu = ({ button }) => button(false, () => {}), useToast = () => () => {};\n')
@@ -312,6 +312,8 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
+    .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, mergePreflightAgents = (a) => a, recordQuickNewTarget = () => {};\n')
+    .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
   const naOut = ts.transpileModule(patchedNewAgent, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },

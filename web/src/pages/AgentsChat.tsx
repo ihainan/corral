@@ -41,6 +41,16 @@ import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structure
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import {
+  openQuickNew,
+  QUICK_NEW_OPEN_FULL,
+  QUICK_NEW_OPENED,
+  QUICK_NEW_STARTED,
+  setQuickNewContext,
+  takeFullNewAgentDialogRequest,
+  takeQuickNewStarted,
+  type QuickNewFullDialogOpts,
+} from '../terminal/QuickNewOverlay'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -118,7 +128,7 @@ import {
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
-import { agentKey, legacySessionWhich, sessionGroupKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { agentKey, buildAgentAddress, hasPendingTmuxServerIdentity, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, resolveAgentDeepLink, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
@@ -183,7 +193,7 @@ import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, sho
 import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
+import { isEarlierTmuxKeyForSession, migratePinnedKeys, SESSION_RENAMED_EVENT, tmuxRenameMigrationKeys, upgradeLegacyTmuxKeys, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { AgentIcon, agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
 import { keyboardIsUp } from '../keyboard'
@@ -276,12 +286,37 @@ const instFromKey = (key?: string, enabled = isExitedAgentsEnabled()): string | 
 }
 const entryInst = (e: { row?: AgentRow; inst?: string; key?: string }, enabled = isExitedAgentsEnabled()): string | undefined =>
   enabled ? e.inst || (e.row?.a.exited && e.row.a.instance_id ? e.row.a.instance_id : undefined) || instFromKey(e.key, enabled) : undefined
-const chatAddress = (e: { s: SessionInfo | string; pane?: string; row?: AgentRow; inst?: string; key?: string }, enabled = isExitedAgentsEnabled()) => {
-  const q = new URLSearchParams({ s: typeof e.s === 'string' ? e.s : e.s.id })
-  if (e.pane) q.set('pane', e.pane)
-  const inst = entryInst(e, enabled)
-  if (inst) q.set('inst', inst)
-  return '/agents?' + q
+const chatAddress = (
+  e: {
+    s: SessionInfo | string
+    pane?: string
+    row?: AgentRow
+    inst?: string
+    key?: string
+    host?: number
+    mux?: MuxKind
+    muxSession?: string
+    tmuxSock?: string
+    tmuxPid?: string
+    tmuxSid?: string
+  },
+  enabled = isExitedAgentsEnabled(),
+  sessionFallback?: SessionInfo,
+) => {
+  const sess = typeof e.s === 'string' ? sessionFallback : e.s
+  const sid = typeof e.s === 'string' ? e.s : e.s.id
+  return buildAgentAddress({
+    s: sid,
+    pane: e.pane,
+    inst: entryInst(e, enabled),
+    session: sess,
+    host: e.host,
+    mux: e.mux,
+    muxSession: e.muxSession,
+    tmuxSock: e.tmuxSock,
+    tmuxPid: e.tmuxPid,
+    tmuxSid: e.tmuxSid,
+  })
 }
 const PASTE_LINES = 12
 // An installed app's window: the tab keys are taken there only (a browser keeps them for its own tabs).
@@ -336,8 +371,46 @@ const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 
 // The agent picked: a herdr session's pane, or a tmux session. (key: its
 // entry's, which outlasts the session: a gateway restarted, the same
-// agent is in another one.)
-type Pick = { s: string; pane?: string; key?: string; inst?: string }
+// agent is in another one. host/mux/muxSession: stable identity from deep links;
+// explicit: came from an incoming URL/notification deep link and must never
+// silently fall back to a different agent if unresolved.)
+type Pick = {
+  s: string
+  pane?: string
+  key?: string
+  inst?: string
+  host?: number
+  mux?: MuxKind
+  muxSession?: string
+  tmuxSock?: string
+  tmuxPid?: string
+  tmuxSid?: string
+  explicit?: boolean
+}
+
+const sessionStablePickFields = (s: SessionInfo | undefined): Partial<Pick> => {
+  const mux = sessionMuxKind(s)
+  if (!s || !mux) return {}
+  const muxSession = normalizeMuxSessionName(mux, s.mux_session)
+  if (mux === 'tmux' && !muxSession) return {}
+  if (mux === 'tmux') {
+    const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+    const tmuxSock = meta?.socket_path || s.tmux_socket || undefined
+    const tmuxPid = meta?.server_pid || undefined
+    const tmuxSid = s.tmux_session_id || meta?.session_id || undefined
+    return {
+      host: s.host_id,
+      mux,
+      muxSession,
+      ...(tmuxSock ? { tmuxSock } : {}),
+      ...(tmuxPid ? { tmuxPid } : {}),
+      ...(tmuxSid ? { tmuxSid } : {}),
+    }
+  }
+  return { host: s.host_id, mux, muxSession }
+}
+
+const hasUrlAgentTarget = (q: URLSearchParams): boolean => !!(q.get('s')?.trim() || parseStableSessionIdentity(q))
 
 // What the agents page's view holds that is not in its address — the side
 // list's search, the agents closed from here, where the one shown is placed —
@@ -357,28 +430,46 @@ function carry(): Carried {
 // (see agentTabs.tsx), or with no tabs ever kept the one last shown ('last').
 function readPick(fallback: Pick | null | 'last' = 'last', exitedEnabled = isExitedAgentsEnabled()): Pick | null {
   const q = new URLSearchParams(location.search)
-  const s = q.get('s')
+  const s = q.get('s')?.trim() ?? ''
   const rawInst = exitedEnabled ? q.get('inst') : null
   const inst = rawInst && /^[A-Za-z0-9._:-]+$/.test(rawInst) ? rawInst : undefined
-  const validSid = exitedEnabled ? /^(?:[0-9a-f]+|exited:[0-9]+:[A-Za-z0-9._:-]+)$/ : /^[0-9a-f]+$/
-  if (s && validSid.test(s)) return inst ? { s, pane: q.get('pane') ?? undefined, inst } : { s, pane: q.get('pane') ?? undefined }
+  const stable = parseStableSessionIdentity(q)
+  if (s || stable) {
+    return {
+      s,
+      pane: q.get('pane') ?? undefined,
+      ...(inst ? { inst } : {}),
+      ...(stable ?? {}),
+      explicit: true,
+    }
+  }
   if (fallback !== 'last') return fallback
   try {
     const p = JSON.parse(local.get(LAST) ?? 'null')
     if (p && typeof p.s === 'string') {
       const savedInst = exitedEnabled && typeof p.inst === 'string' ? p.inst : undefined
-      return savedInst
-        ? {
-            s: p.s,
-            pane: typeof p.pane === 'string' ? p.pane : undefined,
-            key: typeof p.key === 'string' ? p.key : undefined,
-            inst: savedInst,
-          }
-        : {
-            s: p.s,
-            pane: typeof p.pane === 'string' ? p.pane : undefined,
-            key: typeof p.key === 'string' ? p.key : undefined,
-          }
+      const savedMux: MuxKind | undefined = p.mux === 'herdr' || p.mux === 'tmux' ? p.mux : undefined
+      const savedHost = typeof p.host === 'number' && Number.isSafeInteger(p.host) && p.host > 0 ? p.host : undefined
+      const savedMuxSession = savedMux && typeof p.muxSession === 'string' ? normalizeMuxSessionName(savedMux, p.muxSession) : undefined
+      const savedTmuxSock = savedMux === 'tmux' && typeof p.tmuxSock === 'string' && p.tmuxSock ? p.tmuxSock : undefined
+      const savedTmuxPid = savedMux === 'tmux' && typeof p.tmuxPid === 'string' && p.tmuxPid ? p.tmuxPid : undefined
+      const savedTmuxSid = savedMux === 'tmux' && typeof p.tmuxSid === 'string' && p.tmuxSid ? p.tmuxSid : undefined
+      return {
+        s: p.s,
+        pane: typeof p.pane === 'string' ? p.pane : undefined,
+        key: typeof p.key === 'string' ? p.key : undefined,
+        ...(savedInst ? { inst: savedInst } : {}),
+        ...(savedHost && savedMux && (savedMux === 'herdr' || savedMuxSession)
+          ? {
+              host: savedHost,
+              mux: savedMux,
+              muxSession: savedMuxSession,
+              ...(savedTmuxSock ? { tmuxSock: savedTmuxSock } : {}),
+              ...(savedTmuxPid ? { tmuxPid: savedTmuxPid } : {}),
+              ...(savedTmuxSid ? { tmuxSid: savedTmuxSid } : {}),
+            }
+          : {}),
+      }
     }
   } catch {
     /* none kept */
@@ -638,11 +729,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // If v1 migration preserved focus='secondary' while browser URL still named
   // the primary pane, update the URL to the focused group's tab once active.
   const syncedMigratedUrl = useRef(false)
+  const internalNav = useRef(false)
+  const runInternalNav = (fn: () => void) => {
+    internalNav.current = true
+    try {
+      fn()
+    } finally {
+      internalNav.current = false
+    }
+  }
   useEffect(() => {
     if (!active || !init.current?.syncMigratedUrl || syncedMigratedUrl.current) return
     syncedMigratedUrl.current = true
     const ft = getFocusedTab(workspaceRef.current)
-    if (ft && ft.s) navigate(chatAddress(tabPick(ft), exitedAgentsOn), true, history.state)
+    if (ft && ft.s) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, sessions?.find((x) => x.id === ft.s)), true, history.state))
   }, [active])
   // Another window of this account changed the workspace: update local state
   // without echoing back to localStorage, preserving this window's focused group
@@ -659,6 +759,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
   const [pick, setPick] = useState<Pick | null>(() => init.current!.initialPick)
+  const pickRef = useRef(pick)
+  pickRef.current = pick
   // The entry key of the one picked last (an address names only its session and pane).
   const pickKey = useRef<Pick | null>(pick?.key ? pick : null)
   const keyOf = (p: Pick) => (pickKey.current && pickKey.current.s === p.s && (pickKey.current.pane ?? '') === (p.pane ?? '') ? pickKey.current.key : p.key)
@@ -720,11 +822,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     }
   }, [hasSplitGroups, isSplitVisible, vp.width])
-  const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !new URLSearchParams(location.search).get('s') ? 'list' : 'chat'))
+  const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !hasUrlAgentTarget(new URLSearchParams(location.search)) ? 'list' : 'chat'))
   const screenRef = useRef(screen)
   screenRef.current = screen
   // The pick named by an address (see the pick's being made the one shown).
-  const named = useRef(!!new URLSearchParams(location.search).get('s'))
+  const named = useRef(hasUrlAgentTarget(new URLSearchParams(location.search)))
   // Opened straight at a conversation: the list goes under it, once.
   useEffect(() => {
     if (!stack || screen !== 'chat' || fromList()) return
@@ -775,27 +877,30 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its first), else the first (one waiting for an answer comes first).
   // (A tmux session, or a herdr agent, open in several connections is listed
   // once, by one of them: picked by another, it is that entry.)
-  const pickedSession = pick ? sessions?.find((x) => x.id === pick.s) : undefined
+  const directSession = pick?.s ? sessions?.find((x) => x.id === pick.s) : undefined
+  const stableSessions =
+    !directSession && pick?.host && pick?.mux && sessions
+      ? sessions.filter((x) => sessionMatchesStableIdentity(x, pick))
+      : []
+  const stableAmbiguous =
+    pick?.mux === 'tmux' &&
+    !pick.tmuxSock &&
+    !pick.tmuxPid &&
+    new Set(stableSessions.map((x) => sessionGroupKey(x))).size > 1
+  const resolvedDeepLink =
+    pick && !(exitedAgentsOn && pick.inst)
+      ? resolveAgentDeepLink(entries, sessions ?? [], pick, { exitedAgentsOn, tmuxKey })
+      : undefined
   const picked = pick
     ? (exitedAgentsOn && pick.key ? entries.find((e) => e.key === pick.key) : undefined) ??
       (exitedAgentsOn && pick.inst
         ? entries.find((e) => e.row?.a.instance_id === pick.inst && (e.s.id === pick.s || e.s.standalone_exited)) ??
           entries.find((e) => e.row?.a.instance_id === pick.inst)
         : undefined) ??
-      (!(exitedAgentsOn && pick.inst)
-        ? (exitedAgentsOn
-            ? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? '') && !e.row?.a.exited)
-            : undefined) ?? entries.find((e) => e.s.id === pick.s && (e.pane ?? '') === (pick.pane ?? ''))
-        : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'tmux' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'tmux' && !pick.pane ? entries.find((e) => !e.pane && e.key === tmuxKey(pickedSession)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pickedSession?.persistence === 'herdr' && pick.pane ? entries.find((e) => e.key === agentKey(pickedSession, pick.pane!)) : undefined) ??
-      (!(exitedAgentsOn && pick.inst) && pick.pane === undefined
-        ? entries.find((e) => e.s.id === pick.s && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.pane === e.s.meta.focused_pane) ??
-          entries.find((e) => e.s.id === pick.s)
-        : undefined) ??
-      (!pickedSession && keyOf(pick) ? entries.find((e) => e.key === keyOf(pick)) : undefined)
+      resolvedDeepLink ??
+      (!directSession && !stableSessions.length && keyOf(pick) ? entries.find((e) => e.key === keyOf(pick)) : undefined)
     : undefined
+  const pickedSession = picked?.s ?? directSession ?? (!stableAmbiguous ? stableSessions[0] : undefined)
   // One picked that is not in the list for a moment, as herdr's summary of
   // its session is not there or not current, stays shown as last seen; one
   // a current summary no longer has (its pane closed) does not.
@@ -805,7 +910,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const summaryMissing = (x: SessionInfo) =>
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
-  const unsure = !!pickedSession && summaryMissing(pickedSession)
+  const pendingTmuxPid = !picked && !!pick && hasPendingTmuxServerIdentity(sessions ?? [], pick, !!pick.pane)
+  const unsure = (!!pickedSession && summaryMissing(pickedSession)) || pendingTmuxPid
   const kept =
     !picked &&
     pick &&
@@ -832,7 +938,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // that was in front of the person: one remembered from before, never
   // shown since, is given up at once, and the first is the pick.
   const shownKey = useRef<string | undefined>(getFocusedTab(init.current.workspace)?.key) // (the last one shown: kept while none is; the tab in front here was, before a reload)
-  const holding = !picked && !!pick && !pickedSession && !!keyOf(pick) && !gaveUp && shownKey.current === keyOf(pick) && !gone.has(keyOf(pick)!) // (closed from here: not coming back)
+  const holding = !picked && !!pick && !pick.explicit && !pickedSession && !!keyOf(pick) && !gaveUp && shownKey.current === keyOf(pick) && !gone.has(keyOf(pick)!) // (closed from here: not coming back)
   useEffect(() => {
     if (!waiting && !holding) return
     const timer = setTimeout(() => setGaveUp(true), 15000)
@@ -840,7 +946,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [waiting, holding, pick?.s, pick?.pane]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
   const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
-  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !hadTabs.current && !tabs.length ? entries[0] : undefined)
+  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !pick?.explicit && !hadTabs.current && !tabs.length ? entries[0] : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
   const unresolved = !!sessions && !!pick && !cur && !waiting && !holding && !reconnectingPick
@@ -859,10 +965,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!tab) {
       setPick(null)
       pickKey.current = null
-      if (activeRef.current) navigate('/agents', true, history.state)
+      if (activeRef.current) runInternalNav(() => navigate('/agents', true, history.state))
       return
     }
-    const p = tabPick(tab)
+    const liveEntry = entriesRef.current.find((e) => e.key === tab.key) ?? entriesRef.current.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? ''))
+    const liveSess = liveEntry?.s ?? sessions?.find((x) => x.id === tab.s)
+    const p: Pick = {
+      ...tabPick(tab),
+      ...sessionStablePickFields(liveSess),
+    }
     setPick(p)
     pickKey.current = p
     setGaveUp(false)
@@ -872,7 +983,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     } catch {
       /* not kept */
     }
-    if (activeRef.current) navigate(chatAddress(p, exitedAgentsOn), true, history.state)
+    if (activeRef.current) runInternalNav(() => navigate(chatAddress(p, exitedAgentsOn, liveSess), true, history.state))
   }
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
@@ -899,15 +1010,30 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (res.changed) putWorkspace(res.state)
       const targetTab = findTabInWorkspace(res.state, res.tabId)?.tab
       if (res.existing) {
+        const syncedTab =
+          targetTab && (targetTab.s !== e.s.id || (targetTab.pane ?? '') !== (e.pane ?? ''))
+            ? { ...targetTab, s: e.s.id, pane: e.pane }
+            : targetTab
+        if (syncedTab && targetTab && syncedTab !== targetTab) {
+          const updated = mapWorkspaceTabs(res.state, (x) => (x.id === syncedTab.id ? syncedTab : x))
+          if (updated.changed) putWorkspace(updated.state)
+        }
         const sameFront =
           !res.changed &&
+          !pick?.explicit &&
           (pick?.key ? pick.key === e.key : pick?.s === e.s.id && (pick.pane ?? '') === (e.pane ?? ''))
-        if (!sameFront && targetTab) return syncPickToTab(targetTab)
+        if (!sameFront && syncedTab) return syncPickToTab(syncedTab)
         return
       }
     }
     const inst = entryInst(e, exitedAgentsOn)
-    const nextPick: Pick = inst ? { s: e.s.id, pane: e.pane, key: e.key, inst } : { s: e.s.id, pane: e.pane, key: e.key }
+    const nextPick: Pick = {
+      s: e.s.id,
+      pane: e.pane,
+      key: e.key,
+      ...(inst ? { inst } : {}),
+      ...sessionStablePickFields(e.s),
+    }
     setPick(nextPick)
     pickKey.current = nextPick
     try {
@@ -917,13 +1043,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     if (stack && screen === 'list') {
       setScreen('chat')
-      navigate(chatAddress(e, exitedAgentsOn), false, FROM_LIST) // (down the ladder: an entry)
-    } else navigate(chatAddress(e, exitedAgentsOn), true, history.state) // (another, in its place: its mark kept, wide or not)
+      runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), false, FROM_LIST)) // (down the ladder: an entry)
+    } else runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), true, history.state)) // (another, in its place: its mark kept, wide or not)
   }
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number; hostName?: string }>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | QuickNewFullDialogOpts>(false)
   const [broadcastOpen, setBroadcastOpen] = useState(false)
   const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
   const broadcastSentN = useRef(0)
@@ -991,15 +1117,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     setHostPickerMode('herdr')
   }
   useEffect(() => {
+    const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
+      if (ask?.full) {
+        setNewAgent({ hostId: ask.hostId, hostName: ask.hostName, dir: ask.dir, kind: ask.kind })
+      } else {
+        openQuickNew(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : undefined)
+      }
+    }
     const on = () => {
       if (!active) return
-      const ask = takeNewAgentAsk()
-      setNewAgent(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : true)
+      handleNewAsk(takeNewAgentAsk())
     }
-    const pending = active ? takeNewAgentAsk() : null
-    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId, hostName: pending.hostName } : true) // (asked before this page was there, or in front)
+    const onFull = () => {
+      if (!active) return
+      const req = takeFullNewAgentDialogRequest()
+      if (req) setNewAgent(req)
+    }
+    const onQuickOpened = () => {
+      if (!active) return
+      captureNewAgentOriginRef.current()
+    }
+    const onQuickStarted = () => {
+      if (!active) return
+      const p = takeQuickNewStarted()
+      if (p) startedRef.current(p.s, p.pane, p.first, undefined, p.meta)
+    }
+    if (active) {
+      const pending = takeNewAgentAsk()
+      if (pending) handleNewAsk(pending)
+      const pendingFull = takeFullNewAgentDialogRequest()
+      if (pendingFull) setNewAgent(pendingFull)
+      const pendingQuickStarted = takeQuickNewStarted()
+      if (pendingQuickStarted) {
+        captureNewAgentOriginRef.current()
+        startedRef.current(pendingQuickStarted.s, pendingQuickStarted.pane, pendingQuickStarted.first, undefined, pendingQuickStarted.meta)
+      }
+    }
     window.addEventListener(NEW_AGENT, on)
-    return () => window.removeEventListener(NEW_AGENT, on)
+    window.addEventListener(QUICK_NEW_OPEN_FULL, onFull)
+    window.addEventListener(QUICK_NEW_OPENED, onQuickOpened)
+    window.addEventListener(QUICK_NEW_STARTED, onQuickStarted)
+    return () => {
+      window.removeEventListener(NEW_AGENT, on)
+      window.removeEventListener(QUICK_NEW_OPEN_FULL, onFull)
+      window.removeEventListener(QUICK_NEW_OPENED, onQuickOpened)
+      window.removeEventListener(QUICK_NEW_STARTED, onQuickStarted)
+    }
   }, [active])
   useEffect(() => {
     const on = () => {
@@ -1047,7 +1210,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (rec.matchedExisting) {
         const ft = getFocusedTab(rec.state)
         if (ft && ft.key !== cur.key) syncPickToTab(ft)
-        else if (ft && activeRef.current) navigate(chatAddress(tabPick(ft), exitedAgentsOn), true, history.state)
+        else if (ft && activeRef.current) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, cur.s), true, history.state))
       }
       return
     }
@@ -1067,7 +1230,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
     if (res.changed) putWorkspace(res.state)
     const activeTab = findTabInWorkspace(res.state, res.tabId)?.tab
-    if (activeTab && res.existing) syncPickToTab(activeTab)
+    if (activeTab && res.existing) {
+      const syncedTab =
+        activeTab.s !== cur.s.id || (activeTab.pane ?? '') !== (cur.pane ?? '')
+          ? { ...activeTab, s: cur.s.id, pane: cur.pane }
+          : activeTab
+      if (syncedTab !== activeTab) {
+        const updated = mapWorkspaceTabs(res.state, (x) => (x.id === syncedTab.id ? syncedTab : x))
+        if (updated.changed) putWorkspace(updated.state)
+      }
+      syncPickToTab(syncedTab)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur?.key, cur?.s.id, cur?.pane, screen])
   // Activate a tab (focusing its group and syncing the browser address).
@@ -1091,6 +1264,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     fromRemoteUpdate.current = true
     lastSharedSig.current = sharedWorkspaceSignature(user, incoming)
     putWorkspace(merged)
+    if (pickRef.current?.explicit) return
     const nextFront = getFocusedTab(merged)
     if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
       syncPickToTab(nextFront)
@@ -1205,25 +1379,48 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
   }, [active])
   // When a tmux session is renamed, migrate open agent tabs across all groups,
-  // current pick, and pinned agent keys so associations stay intact.
+  // current pick, and pinned agent keys so associations stay intact (handling
+  // both current server-scoped tmuxKey and legacy host|tmux|name keys).
   const onSessionRenamedRef = useRef<(d: SessionRenamedPayload) => void>(() => {})
   onSessionRenamedRef.current = (d) => {
     if (d.persistence === 'tmux' && d.oldMuxSession && d.newMuxSession && d.oldMuxSession !== d.newMuxSession) {
-      const oldKey = tmuxEntryKey(d.host_id, d.oldMuxSession)
-      const newKey = tmuxEntryKey(d.host_id, d.newMuxSession)
-      const migrated = migrateWorkspaceKey(workspaceRef.current, oldKey, newKey)
-      if (migrated.changed) putWorkspace(migrated.state)
-      if (pickKey.current?.key === oldKey) pickKey.current = { ...pickKey.current, key: newKey }
-      setPick((p) => (p && p.key === oldKey ? { ...p, key: newKey } : p))
-      if (shownKey.current === oldKey) shownKey.current = newKey
+      const live = sessions?.find((x) => x.id === d.id)
+      const liveMeta = live?.meta?.t === 'tmux' ? live.meta : undefined
+      const { oldKeys, newKey } = tmuxRenameMigrationKeys({
+        host_id: d.host_id,
+        tmuxSocket: d.tmuxSocket ?? live?.tmux_socket,
+        tmuxSocketPath: d.tmuxSocketPath || liveMeta?.socket_path,
+        tmuxServerPid: d.tmuxServerPid || liveMeta?.server_pid,
+        oldMuxSession: d.oldMuxSession,
+        newMuxSession: d.newMuxSession,
+      })
+      const oldSet = new Set(oldKeys)
+      let nextWs = workspaceRef.current
+      let wsChanged = false
+      for (const oldKey of oldKeys) {
+        const migrated = migrateWorkspaceKey(nextWs, oldKey, newKey)
+        if (migrated.changed) {
+          nextWs = migrated.state
+          wsChanged = true
+        }
+      }
+      if (wsChanged) putWorkspace(nextWs)
+      if (pickKey.current?.key && oldSet.has(pickKey.current.key)) {
+        pickKey.current = { ...pickKey.current, key: newKey, muxSession: d.newMuxSession }
+      }
+      setPick((p) => (p && p.key && oldSet.has(p.key) ? { ...p, key: newKey, muxSession: d.newMuxSession } : p))
+      if (shownKey.current && oldSet.has(shownKey.current)) shownKey.current = newKey
       try {
         const last = JSON.parse(local.get(LAST) ?? 'null')
-        if (last && last.key === oldKey) local.set(LAST, JSON.stringify({ ...last, key: newKey }))
+        if (last && typeof last.key === 'string' && oldSet.has(last.key)) {
+          local.set(LAST, JSON.stringify({ ...last, key: newKey, muxSession: d.newMuxSession }))
+        }
       } catch {
         /* ignore */
       }
-      if (prefs.pinnedAgents.includes(oldKey)) {
-        setPrefs({ pinnedAgents: prefs.pinnedAgents.map((k) => (k === oldKey ? newKey : k)) })
+      const pinMig = migratePinnedKeys(prefs.pinnedAgents, oldKeys, newKey)
+      if (pinMig.changed) {
+        setPrefs({ pinnedAgents: pinMig.pins })
       }
     }
     readSessionsNow()
@@ -1236,6 +1433,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(SESSION_RENAMED_EVENT, onRenamed)
     return () => window.removeEventListener(SESSION_RENAMED_EVENT, onRenamed)
   }, [])
+  // Upgrade persisted legacy `host|tmux|name` pins and pre-summary tmux tab keys
+  // once tmux server identity arrives so pins and pinned tabs stay matched.
+  useEffect(() => {
+    if (!sessions?.length) return
+    const upPins = upgradeLegacyTmuxKeys(prefs.pinnedAgents, sessions)
+    if (upPins.changed) setPrefs({ pinnedAgents: upPins.keys })
+    const byId = new Map(sessions.map((s) => [s.id, s]))
+    let nextWs = workspaceRef.current
+    let wsChanged = false
+    for (const tab of flattenWorkspaceTabs(nextWs)) {
+      if (tab.pane) continue
+      const s = byId.get(tab.s)
+      if (!s || !isEarlierTmuxKeyForSession(tab.key, s)) continue
+      const nextKey = tmuxKey(s)
+      const mig = migrateWorkspaceKey(nextWs, tab.key, nextKey)
+      if (mig.changed) {
+        nextWs = mig.state
+        wsChanged = true
+      }
+      if (shownKey.current === tab.key) shownKey.current = nextKey
+      if (pickKey.current?.key === tab.key) pickKey.current = { ...pickKey.current, key: nextKey }
+    }
+    if (wsChanged) putWorkspace(nextWs)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, prefs.pinnedAgents])
   const moveTab = (groupId: string, id: string, to: number) => {
     const res = moveTabInWorkspace(workspaceRef.current, id, groupId, to)
     if (res.changed) putWorkspace(res.state)
@@ -1276,9 +1498,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const res = setSplitRatioInWorkspace(workspaceRef.current, clamped, targetDir)
     if (res.changed) putWorkspace(res.state)
   }
-  // An address naming an agent not there (an alert of one gone): said so, and the tab in front shown again.
+  // An address naming an agent not there (non-explicit fallback, e.g. stale saved
+  // state): restore the tab in front. Explicit deep links (?s=...) stay on the
+  // explicit missing-session state instead of silently opening another agent.
   useEffect(() => {
-    if (!active || !unresolved || pickIsFront) return
+    if (!active || !unresolved || pickIsFront || pick?.explicit) return
     if (named.current) toast(t('agents.namedGone'))
     named.current = false
     const f = getFocusedTab(workspaceRef.current)
@@ -1286,10 +1510,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     else {
       setPick(null)
       pickKey.current = null
-      navigate('/agents', true, history.state)
+      runInternalNav(() => navigate('/agents', true, history.state))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, unresolved, pickIsFront])
+  }, [active, unresolved, pickIsFront, pick?.explicit])
   type Drawn = { tabId: string; el: ReactNode; key: string; seen: number; box: KeptBox }
   // (The kept views as last put on the page, keyed strictly by `tabId` (never groupId)
   // so splitting, cross-group moves, and collapsing preserve live React state & in-flight uploads.)
@@ -1362,13 +1586,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // if the user navigated to another conversation or back to the phone list
   // while the launch/resume/fork request was in flight.
   const newAgentOriginRef = useRef<{ focusedKey: string | null; onPhoneList: boolean }>({ focusedKey: null, onPhoneList: false })
-  const prevNewAgentOpenRef = useRef(false)
-  const isNewAgentOpenNow = !!newAgent
-  if (isNewAgentOpenNow && !prevNewAgentOpenRef.current) {
+  const captureNewAgentOriginRef = useRef<() => void>(() => {})
+  captureNewAgentOriginRef.current = () => {
     newAgentOriginRef.current = {
       focusedKey: stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null),
       onPhoneList: stack && screenRef.current === 'list',
     }
+  }
+  const prevNewAgentOpenRef = useRef(false)
+  const isNewAgentOpenNow = !!newAgent
+  if (isNewAgentOpenNow && !prevNewAgentOpenRef.current) {
+    captureNewAgentOriginRef.current()
   }
   prevNewAgentOpenRef.current = isNewAgentOpenNow
   // Switch to a newly started agent only if the user has not navigated away
@@ -1378,7 +1606,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const startedRef = useRef<(s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void>(() => {})
   startedRef.current = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => {
     setNewAgent(false)
-    const key = s.persistence === 'tmux' ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row)
+    const key = s.persistence === 'tmux' && !pane ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row; in_session carries pane)
     if (first) keepDraft('agents ' + key, first)
     const focusedKeyNow = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
     const onPhoneListNow = stack && screenRef.current === 'list'
@@ -1533,7 +1761,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     guardDictationUnmount(() => {
       if (fromList()) return history.back()
       setScreen('list')
-      navigate('/agents', true)
+      runInternalNav(() => navigate('/agents', true))
     })
   }
   // Shown without being picked (none was, its session ended, an address
@@ -1550,7 +1778,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return choose(cur)
     }
     named.current = false
-    const kept: Pick = curInst ? { s: cur.s.id, pane: cur.pane, key: cur.key, inst: curInst } : { s: cur.s.id, pane: cur.pane, key: cur.key }
+    const kept: Pick = {
+      s: cur.s.id,
+      pane: cur.pane,
+      key: cur.key,
+      ...(curInst ? { inst: curInst } : {}),
+      ...sessionStablePickFields(cur.s),
+    }
+    if (pick.explicit) {
+      setPick(kept)
+      runInternalNav(() => navigate(chatAddress(cur, exitedAgentsOn), true, history.state))
+    }
     try {
       local.set(LAST, JSON.stringify(kept))
       pickKey.current = kept
@@ -1558,7 +1796,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       /* not kept */
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, screen, active, holding])
+  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, pick?.explicit, screen, active, holding])
   // Summary notification jump (/agents?group=needs): show the agents list
   // (on phone: list screen; on desktop/tablet: sidebar/picker), clear any
   // search filter, and scroll to the "For you / 需要你" group once.
@@ -1598,26 +1836,41 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // forward, a link within the app, a notification tapped.
   useEffect(() => {
     const follow = () => {
+      if (internalNav.current) return
       if (location.pathname !== '/agents') return
       const q = new URLSearchParams(location.search)
-      named.current = !!q.get('s')
+      const hasTarget = hasUrlAgentTarget(q)
+      named.current = hasTarget
       if (q.get('group') === 'needs') {
         setNeedsJump((n) => n + 1)
       }
       const p = readPick(frontPick(), exitedAgentsOn)
       setPick((was) =>
-        was && p && was.s === p.s && (was.pane ?? '') === (p.pane ?? '') && (was.inst ?? '') === (p.inst ?? '') && (was.key ?? '') === (p.key ?? '')
+        was &&
+        p &&
+        was.s === p.s &&
+        (was.pane ?? '') === (p.pane ?? '') &&
+        (was.inst ?? '') === (p.inst ?? '') &&
+        (was.key ?? '') === (p.key ?? '') &&
+        (was.host ?? 0) === (p.host ?? 0) &&
+        (was.mux ?? '') === (p.mux ?? '') &&
+        (was.muxSession ?? '') === (p.muxSession ?? '') &&
+        (was.tmuxSock ?? '') === (p.tmuxSock ?? '') &&
+        (was.tmuxPid ?? '') === (p.tmuxPid ?? '') &&
+        (was.tmuxSid ?? '') === (p.tmuxSid ?? '') &&
+        !!was.explicit === !!p.explicit
           ? was
           : p,
       )
       setGaveUp(false)
-      if (stack) setScreen(q.get('s') ? 'chat' : 'list')
+      if (stack) setScreen(hasTarget ? 'chat' : 'list')
     }
     const a = onNavigate(follow)
     // A notification tapped on a phone's list: the address it wrote in place
     // of the list's goes down the ladder instead (back comes to the list).
     const b = onOpenRequest(() => {
-      if (stack && screenRef.current === 'list' && location.pathname === '/agents' && new URLSearchParams(location.search).get('s')) {
+      const q = new URLSearchParams(location.search)
+      if (stack && screenRef.current === 'list' && location.pathname === '/agents' && hasUrlAgentTarget(q)) {
         const at = location.pathname + location.search
         history.replaceState(history.state, '', '/agents')
         return navigate(at, false, FROM_LIST)
@@ -1950,7 +2203,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
       bgNote: tabDisplay.bgNote,
       ended: isArrivingTab || tabReconnecting ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
-      address: chatAddress(x, exitedAgentsOn),
+      address: chatAddress(e ?? x, exitedAgentsOn, e ? undefined : sessionById.get(x.s)),
     }
   }
   const tabViewById = new Map<string, TabView>()
@@ -2027,6 +2280,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
   const focusedEntry = groupEntries.get(focusedGroup.id)
+  const quickCtxEntry = focusedEntry ?? cur
+  const quickCtxHostId = quickCtxEntry?.s.host_id ?? 0
+  const quickCtxHostName = quickCtxEntry?.s.host_name ?? ''
+  const quickCtxSessionId = quickCtxEntry?.s.id ?? ''
+  const quickCtxDir = quickCtxEntry?.row?.a.cwd ?? ''
+  useEffect(() => {
+    if (!active) return
+    if (quickCtxHostId > 0) {
+      setQuickNewContext({
+        hostId: quickCtxHostId,
+        hostName: quickCtxHostName,
+        sessionId: quickCtxSessionId,
+        dir: quickCtxDir || undefined,
+      })
+    } else {
+      setQuickNewContext(null)
+    }
+  }, [active, quickCtxHostId, quickCtxHostName, quickCtxSessionId, quickCtxDir])
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)
@@ -2638,13 +2909,54 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       gaveUp,
       closedLocally: gClosedLocally,
       nonFocusedEnded: !!gView?.ended,
+      explicitMissing: isFocused && !!pick?.explicit && unresolved,
     })
     const backToPhoneList = () => {
       if (gFrontTab) closeTabs(new Set([gFrontTab.id]))
       setPick(null)
       pickKey.current = null
       setScreen('list')
-      navigate('/agents', true)
+      runInternalNav(() => navigate('/agents', true))
+    }
+    const backToAgentsList = () => {
+      if (stack) {
+        setPick(null)
+        pickKey.current = null
+        setScreen('list')
+        runInternalNav(() => navigate('/agents', true))
+        return
+      }
+      const f = getFocusedTab(workspaceRef.current)
+      if (f) {
+        syncPickToTab(f)
+      } else {
+        setPick(null)
+        pickKey.current = null
+        runInternalNav(() => navigate('/agents', true))
+      }
+      if (window.innerWidth >= 900) {
+        local.set('corral.convoSide', '1')
+        window.dispatchEvent(new Event('corral:convo-side'))
+        requestAnimationFrame(() => {
+          rootRef.current?.querySelector<HTMLElement>('.convo-side .convo-list-row, .convo-side .list-search input')?.focus()
+        })
+      } else {
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event(OPEN_PICKER))
+        })
+      }
+    }
+    if (missingKind === 'session_gone') {
+      return (
+        <div className="agents-chat-empty" role="status" data-missing="session-gone">
+          <p>{t('agents.sessionGone')}</p>
+          <div className="agents-chat-empty-acts">
+            <button type="button" className="btn btn-primary" onClick={backToAgentsList}>
+              {t('agents.backToList')}
+            </button>
+          </div>
+        </div>
+      )
     }
     if (missingKind === 'initial_failed') {
       return (
@@ -2827,7 +3139,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 </button>
               )}
               {canNew && (
-                <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
+                <button type="button" className="btn btn-primary" onClick={() => openQuickNew()}>
                   {t('newAgent.title')}
                 </button>
               )}
@@ -3134,7 +3446,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           canSplitCol={canSplitCol}
           splitDirection={effectiveDir}
           views={groupTabViews}
-          front={g.front}
+          front={isFocused && !!pick?.explicit && unresolved ? null : g.front}
           onGo={(tab) => goTab(tab, g.id)}
           onPin={(tab) => pinTab(tab.id)}
           onClose={(tab) => closeTabs(new Set([tab.id]))}
@@ -3348,10 +3660,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {newAgent && sessions && (
         <NewAgentDialog
           sessions={sessions}
-          parent={typeof newAgent === 'object' && 'sessionId' in newAgent ? newAgent : undefined}
+          parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
+          initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
+          initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
+          initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
+          lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
+          initialLaunchInfo={typeof newAgent === 'object' && 'launchInfo' in newAgent ? newAgent.launchInfo : undefined}
+          initialDirError={typeof newAgent === 'object' && 'dirError' in newAgent ? newAgent.dirError : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onSessionCreated={() => {
@@ -4595,21 +4913,24 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     [entries, rows, all],
   )
   const openPeer = useCallback(
-    (sessionId: string, pane: string | undefined, how?: PeerPickHow) => {
-      const sess = all.find((x) => x.id === sessionId)
-      const target =
-        entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '') && !e.row?.a.exited) ??
-        entries.find((e) => e.s.id === sessionId && (e.pane ?? '') === (pane ?? '')) ??
-        ((sess?.persistence === 'herdr' || sess?.persistence === 'tmux') && pane ? entries.find((e) => e.key === agentKey(sess, pane)) : undefined) ??
-        (sess?.persistence === 'tmux' && !pane ? entries.find((e) => !e.pane && e.key === tmuxKey(sess)) : undefined)
+    (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => {
+      let stable: ReturnType<typeof parseStableSessionIdentity>
+      if (href) {
+        try {
+          stable = parseStableSessionIdentity(new URL(href, 'https://corral.local').searchParams)
+        } catch {
+          /* ignore */
+        }
+      }
+      const target = resolveAgentDeepLink(entries, all, { s: sessionId, pane, stable }, { exitedAgentsOn: true, tmuxKey })
       if (target) {
         onPick(target, how)
         return
       }
-      const href = peerHref(sessionId, pane)
-      if (!href) return
-      if (how === 'tab') window.open(href, '_blank', 'noopener')
-      else window.location.assign(href)
+      const fallbackHref = href || peerHref(sessionId, pane)
+      if (!fallbackHref) return
+      if (how === 'tab') window.open(fallbackHref, '_blank', 'noopener')
+      else window.location.assign(fallbackHref)
     },
     [all, entries, onPick],
   )

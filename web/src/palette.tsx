@@ -31,12 +31,13 @@ import { navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { buildAgentAddress } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
-import { askNewAgent } from './terminal/newAgent'
+import { openQuickNew, QUICK_NEW_KEY } from './terminal/QuickNewOverlay'
 import { openSettingsModal } from './pages/Settings'
 import { readFront, readTabs } from './pages/agentTabs'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -296,7 +297,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
               statusTone: st.tone,
               go: go(() => {
                 noteRecentAgent(r.key)
-                navigate('/agents?' + new URLSearchParams({ s: r.s.id, pane: r.a.pane_id }))
+                navigate(buildAgentAddress({ s: r.s.id, pane: r.a.pane_id, session: r.s }))
               }),
             }
           })
@@ -322,8 +323,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const nextLangLabel = nextLang === 'en' ? 'English' : '中文'
 
       const openNewAgent = (host?: { id: number; name: string }) => {
-        askNewAgent(host ? { hostId: host.id, hostName: host.name } : undefined)
-        if (path !== '/agents') navigate('/agents')
+        openQuickNew(host ? { hostId: host.id, hostName: host.name } : undefined)
       }
 
       const muxHosts: { id: number; name: string }[] = []
@@ -339,12 +339,11 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
       const curLink = (() => {
         if (currentRow) {
-          return location.origin + '/agents?' + new URLSearchParams({ s: currentRow.s.id, pane: currentRow.a.pane_id })
+          return location.origin + buildAgentAddress({ s: currentRow.s.id, pane: currentRow.a.pane_id, session: currentRow.s })
         }
         if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
-          const p = new URLSearchParams({ s: activeTab.s })
-          if (activeTab.pane) p.set('pane', activeTab.pane)
-          return location.origin + '/agents?' + p
+          const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
+          return location.origin + buildAgentAddress({ s: activeTab.s, pane: activeTab.pane, session: tabSess })
         }
         if (path.startsWith('/t/')) return location.origin + location.pathname + location.search
         return ''
@@ -356,6 +355,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
           group: 'commands',
           icon: <Plus size={16} aria-hidden="true" />,
           title: t('palette.newAgent'),
+          shortcut: QUICK_NEW_KEY,
           keywords: 'new agent create 新建 智能体',
           go: go(() => openNewAgent()),
         },

@@ -193,6 +193,48 @@ func tmuxResolveSessionByIDCommandWithSocket(sessionID, sock string) string {
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(sock)
 }
 
+var tmuxPaneLiveIDRE = regexp.MustCompile(`^%[0-9]+$`)
+
+// tmuxResolvePaneInSessionCommandWithSocket verifies that an exact tmux pane_id
+// (%N) still exists (and is not dead) inside the expected tmux session on sock,
+// returning the session identity line on match or "missing" (exit 11) otherwise.
+func tmuxResolvePaneInSessionCommandWithSocket(paneID, sessionID, sessionName, sock string) string {
+	if !tmuxPaneLiveIDRE.MatchString(paneID) {
+		paneID = ""
+	}
+	if !tmuxSessionIDRE.MatchString(sessionID) {
+		sessionID = ""
+	}
+	if !validTmuxSessionName(sessionName) {
+		sessionName = ""
+	}
+	sock = sanitizeTmuxSocketArg(sock)
+	script := sshx.LoginShellPathSh +
+		`unset TMUX TMUX_PANE; ` +
+		`pane="$1"; want_sid="$2"; want_name="$3"; tsock="$4"; ` +
+		tmuxCmdHelperSh + `; ` +
+		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
+		`[ -n "$pane" ] || { echo missing; exit 11; }; ` +
+		`found_sid=""; ` +
+		`while IFS=$(printf '\t') read -r pid sid pdead sname; do ` +
+		`  if [ "$pid" = "$pane" ]; then ` +
+		`    [ "$pdead" = "1" ] && { echo missing; exit 11; }; ` +
+		`    if [ -n "$want_sid" ] && [ "$sid" != "$want_sid" ]; then echo missing; exit 11; fi; ` +
+		`    if [ -z "$want_sid" ] && [ -n "$want_name" ] && [ "$sname" != "$want_name" ]; then echo missing; exit 11; fi; ` +
+		`    found_sid="$sid"; break; ` +
+		`  fi; ` +
+		`done <<EOF_PANES
+$(tcmd list-panes -a -F '#{pane_id}	#{session_id}	#{pane_dead}	#{session_name}' 2>/dev/null)
+EOF_PANES
+` +
+		`[ -n "$found_sid" ] || { echo missing; exit 11; }; ` +
+		`srv=$(tcmd display-message -p -t "$found_sid" '#{pid} #{socket_path}' 2>/dev/null || true); ` +
+		`actual=$(tcmd display-message -p -t "$found_sid" '#{session_name}' 2>/dev/null || true); ` +
+		`if [ -n "$srv" ]; then printf '%s %s\n' "$found_sid" "$srv"; else printf '%s\n' "$found_sid"; fi; ` +
+		`[ -n "$actual" ] && printf '%s\n' "$actual"; exit 0`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(paneID) + " " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(sessionName) + " " + sshx.QuoteShell(sock)
+}
+
 // parseTmuxSessionIdentity parses the output of tmuxResolveSessionIDCommand:
 // either "<session_id> <server_pid> <socket_path>" or legacy "<session_id>".
 func parseTmuxSessionIdentity(raw string) (sessionID, serverPID, socketPath string) {
