@@ -1283,21 +1283,20 @@ window.__measureVersionGrid = function(inModal) {
 window.__measureDirInput = function() {
   document.documentElement.classList.add('term-mode');
   document.body.innerHTML =
-    '<div class="dialog new-agent-dialog" style="width:100%;max-width:560px;padding:16px;">' +
+    '<div class="dialog new-agent-dialog" style="width:100%;max-width:520px;padding:16px;">' +
       '<div class="field"><label>Session</label><select class="select"><option>101 · herdr</option></select></div>' +
       '<div class="field"><label>Directory</label>' +
-        '<div class="new-agent-dir-row">' +
-          '<input class="input" value="/home/ihainan/shared/Projects/AI" />' +
-          '<div class="new-agent-dir-btns">' +
-            '<button type="button" class="btn new-agent-dir-browse">Browse</button>' +
-            '<button type="button" class="btn new-agent-dir-browse">Worktree</button>' +
+        '<div class="new-agent-dir-box">' +
+          '<div class="new-agent-dir-field">' +
+            '<input class="input new-agent-dir-input" value="/home/ihainan/shared/Projects/AI" />' +
           '</div>' +
+          '<button type="button" class="new-agent-dir-icon new-agent-dir-browse" aria-label="Browse"></button>' +
         '</div>' +
       '</div>' +
     '</div>';
   return {
     selectH: Math.round(rect(document.querySelector('.select')).height),
-    dirInputH: Math.round(rect(document.querySelector('.new-agent-dir-row > .input')).height),
+    dirInputH: Math.round(rect(document.querySelector('.new-agent-dir-box')).height),
   };
 };
 
@@ -2609,9 +2608,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
       const openFullNewAgentDialog = async (label) => {
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitFor(`Boolean(document.querySelector('.dialog.quick-new .quick-new-more'))`, `${label}: Quick-New overlay opened`)
-        await evalJson(`document.querySelector('.dialog.quick-new .quick-new-more')?.click()`)
-        await waitFor(`!document.querySelector('.dialog.quick-new') && Boolean(document.querySelector('.new-agent-dialog'))`, `${label}: full NewAgentDialog opened`)
+        await waitFor(`!document.querySelector('.dialog.quick-new') && Boolean(document.querySelector('.new-agent-dialog'))`, `${label}: NewAgentDialog opened directly`)
       }
 
       try {

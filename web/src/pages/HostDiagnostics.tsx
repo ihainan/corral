@@ -52,7 +52,7 @@ type ProbeResponse = HostCheck & {
   diagnostics?: HostDiagnostics
 }
 
-const AGENT_CAP_KINDS = ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const
+const AGENT_CAP_KINDS = ['claude', 'codex', 'devin', 'opencode', 'agy', 'pi'] as const
 
 function safeT(key: string, params?: Record<string, string | number>): string {
   return hasKey(key) ? t(key as I18nKey, params) : key

@@ -40,17 +40,7 @@ import { choiceText } from '../terminal/askText'
 import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
-import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
-import {
-  openQuickNew,
-  QUICK_NEW_OPEN_FULL,
-  QUICK_NEW_OPENED,
-  QUICK_NEW_STARTED,
-  setQuickNewContext,
-  takeFullNewAgentDialogRequest,
-  takeQuickNewStarted,
-  type QuickNewFullDialogOpts,
-} from '../terminal/QuickNewOverlay'
+import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -1049,7 +1039,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | QuickNewFullDialogOpts>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | NewAgentAsk>(false)
   const [broadcastOpen, setBroadcastOpen] = useState(false)
   const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
   const broadcastSentN = useRef(0)
@@ -1118,50 +1108,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   useEffect(() => {
     const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
-      if (ask?.full) {
-        setNewAgent({ hostId: ask.hostId, hostName: ask.hostName, dir: ask.dir, kind: ask.kind })
+      if (ask && (ask.hostId || ask.sessionId || ask.dir || ask.kind)) {
+        setNewAgent(ask)
       } else {
-        openQuickNew(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : undefined)
+        setNewAgent(true)
       }
     }
     const on = () => {
       if (!active) return
       handleNewAsk(takeNewAgentAsk())
     }
-    const onFull = () => {
-      if (!active) return
-      const req = takeFullNewAgentDialogRequest()
-      if (req) setNewAgent(req)
-    }
-    const onQuickOpened = () => {
-      if (!active) return
-      captureNewAgentOriginRef.current()
-    }
-    const onQuickStarted = () => {
-      if (!active) return
-      const p = takeQuickNewStarted()
-      if (p) startedRef.current(p.s, p.pane, p.first, undefined, p.meta)
-    }
     if (active) {
       const pending = takeNewAgentAsk()
       if (pending) handleNewAsk(pending)
-      const pendingFull = takeFullNewAgentDialogRequest()
-      if (pendingFull) setNewAgent(pendingFull)
-      const pendingQuickStarted = takeQuickNewStarted()
-      if (pendingQuickStarted) {
-        captureNewAgentOriginRef.current()
-        startedRef.current(pendingQuickStarted.s, pendingQuickStarted.pane, pendingQuickStarted.first, undefined, pendingQuickStarted.meta)
-      }
     }
     window.addEventListener(NEW_AGENT, on)
-    window.addEventListener(QUICK_NEW_OPEN_FULL, onFull)
-    window.addEventListener(QUICK_NEW_OPENED, onQuickOpened)
-    window.addEventListener(QUICK_NEW_STARTED, onQuickStarted)
     return () => {
       window.removeEventListener(NEW_AGENT, on)
-      window.removeEventListener(QUICK_NEW_OPEN_FULL, onFull)
-      window.removeEventListener(QUICK_NEW_OPENED, onQuickOpened)
-      window.removeEventListener(QUICK_NEW_STARTED, onQuickStarted)
     }
   }, [active])
   useEffect(() => {
@@ -2280,24 +2243,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
   const focusedEntry = groupEntries.get(focusedGroup.id)
-  const quickCtxEntry = focusedEntry ?? cur
-  const quickCtxHostId = quickCtxEntry?.s.host_id ?? 0
-  const quickCtxHostName = quickCtxEntry?.s.host_name ?? ''
-  const quickCtxSessionId = quickCtxEntry?.s.id ?? ''
-  const quickCtxDir = quickCtxEntry?.row?.a.cwd ?? ''
-  useEffect(() => {
-    if (!active) return
-    if (quickCtxHostId > 0) {
-      setQuickNewContext({
-        hostId: quickCtxHostId,
-        hostName: quickCtxHostName,
-        sessionId: quickCtxSessionId,
-        dir: quickCtxDir || undefined,
-      })
-    } else {
-      setQuickNewContext(null)
-    }
-  }, [active, quickCtxHostId, quickCtxHostName, quickCtxSessionId, quickCtxDir])
+  const currentConvoDir = (focusedEntry ?? cur)?.row?.a.cwd || undefined
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)
@@ -3139,7 +3085,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 </button>
               )}
               {canNew && (
-                <button type="button" className="btn btn-primary" onClick={() => openQuickNew()}>
+                <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
                   {t('newAgent.title')}
                 </button>
               )}
@@ -3662,14 +3608,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           sessions={sessions}
           parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
+          currentDir={currentConvoDir}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
           initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
           initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
           lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
-          initialLaunchInfo={typeof newAgent === 'object' && 'launchInfo' in newAgent ? newAgent.launchInfo : undefined}
-          initialDirError={typeof newAgent === 'object' && 'dirError' in newAgent ? newAgent.dirError : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onSessionCreated={() => {

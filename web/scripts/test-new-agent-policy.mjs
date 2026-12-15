@@ -105,12 +105,12 @@ assert.deepEqual(
 assert.equal(pickDefaultAgentKind(['claude', 'codex', 'devin'], 'devin'), 'devin')
 assert.equal(pickDefaultAgentKind(['codex', 'opencode'], 'opencode'), 'opencode')
 
-// - Falls back to canonical order (claude -> codex -> opencode -> agy -> devin) when last kind is missing or unset.
+// - Falls back to canonical order (claude -> codex -> devin -> opencode -> agy) when last kind is missing or unset.
 assert.equal(pickDefaultAgentKind(['claude', 'codex'], 'devin'), 'claude')
 assert.equal(pickDefaultAgentKind(['codex', 'agy', 'devin'], null), 'codex')
-assert.equal(pickDefaultAgentKind(['opencode', 'devin'], 'claude'), 'opencode')
-assert.equal(pickDefaultAgentKind(['agy', 'devin'], undefined), 'agy')
-assert.equal(pickDefaultAgentKind(['devin'], undefined), 'devin')
+assert.equal(pickDefaultAgentKind(['opencode', 'devin'], 'claude'), 'devin')
+assert.equal(pickDefaultAgentKind(['agy', 'opencode'], undefined), 'opencode')
+assert.equal(pickDefaultAgentKind(['agy'], undefined), 'agy')
 assert.equal(pickDefaultAgentKind([], 'claude'), null)
 
 // 3. Per-host last-used kind storage (different hosts keep separate defaults).
@@ -202,11 +202,12 @@ assert.match(newAgentTsx, /newAgent\.modelDefault/)
 assert.match(agentsChatTsx, /resolveProvisionalEntry\(pick, picked, arriving\)/)
 assert.match(agentsChatTsx, /choose\(existing \?\? \{ key, s, pane: pane \|\| undefined \}, 'tab'\)/)
 assert.match(i18nTs, /'newAgent\.noneInstalled':/)
-assert.match(i18nTs, /'newAgent\.modelDefault': '默认（由智能体决定）'/)
-assert.match(i18nTs, /'newAgent\.modelDefault': 'Default \(agent decides\)'/)
+assert.match(i18nTs, /'newAgent\.modelDefault': '跟随主机配置'/)
+assert.match(i18nTs, /'newAgent\.modelDefault': 'Follow host config'/)
 assert.match(i18nTs, /'convo\.startingAgent':/)
 assert.match(termCss, /\.new-agent-kinds \{\s*display: grid;\s*grid-auto-flow: column;\s*grid-auto-columns: minmax\(0, 1fr\);/)
-assert.match(termCss, /@container new-agent \(max-width: 459\.98px\) \{[\s\S]*?\.new-agent-kinds button:last-child:nth-child\(odd\) \{\s*grid-column: 1 \/ -1;/)
+assert.match(termCss, /@container new-agent \(max-width: 459\.98px\) \{[\s\S]*?\.new-agent-kinds\[data-count='5'\] \{[^}]*grid-template-columns: repeat\(6, minmax\(0, 1fr\)\);/)
+assert.match(termCss, /@container new-agent \(max-width: 459\.98px\) \{[\s\S]*?\.new-agent-kinds\[data-count='4'\] \{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/)
 assert.doesNotMatch(termCss, /\.new-agent-kinds button > span \{[^}]*text-overflow:\s*ellipsis/)
 assert.doesNotMatch(termCss, /\.new-agent-kind-name \{[^}]*text-overflow:\s*ellipsis/)
 assert.match(termCss, /\.new-agent-kinds button, \.new-agent-more-toggle \{ min-height: 44px; \}/)
@@ -234,7 +235,7 @@ assert.match(sendTs, /if \(e\.code === 'opencode_picker_open'\) return t\('convo
 assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
 // - NewAgentDialog keeps dialog open on failure, displays prominent Chinese error alert,
 //   and preserves idempotency key on network/timeout/unknown/in_progress while resetting on clean retries.
-assert.match(newAgentTsx, /busy=\{busy\} className="new-agent-dialog"/)
+assert.match(newAgentTsx, /busy=\{busy\}\s+className="new-agent-dialog"/)
 assert.match(newAgentTsx, /className="err new-agent-err" role="alert"/)
 assert.match(newAgentTsx, /newAgent\.shellNotReady/)
 assert.match(newAgentTsx, /newAgent\.herdrNoAnswer/)
@@ -308,12 +309,10 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
-    .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, mergePreflightAgents = (a) => a, recordQuickNewTarget = () => {};\n')
-    .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
   const naOut = ts.transpileModule(patchedNewAgent, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },

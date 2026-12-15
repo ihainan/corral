@@ -36,7 +36,10 @@ import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
-import { clearQuickNewMemory, QuickNewHost } from './terminal/QuickNewOverlay'
+import { modalShown } from './shown'
+import { onMac, takenFromTerminal } from './terminal/pageKeys'
+import { decideNewAgentKey } from './terminal/newAgentPolicy'
+import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
 
 interface Session {
   boot: Bootstrap
@@ -82,7 +85,7 @@ export function App() {
         clearAllToasts()
         void clearUserStorage(prevId)
         clearPlainHintMemory()
-        clearQuickNewMemory()
+        clearNewAgentAsk()
       }
       setStorageUser(nextId)
       draftsFor(nextId) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
@@ -135,7 +138,7 @@ export function App() {
       resetPrefsSession()
       void clearUserStorage(prevUid)
       clearPlainHintMemory()
-      clearQuickNewMemory()
+      clearNewAgentAsk()
       setStorageUser(null)
       setMe(null)
       if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash), true)
@@ -219,7 +222,7 @@ export function App() {
           resetPrefsSession()
           void clearUserStorage(null)
           clearPlainHintMemory()
-          clearQuickNewMemory()
+          clearNewAgentAsk()
           setStorageUser(null)
         }
         setBootError(null)
@@ -340,7 +343,7 @@ export function App() {
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
-        {activeUserId && <QuickNewHost />}
+        {activeUserId && <NewAgentShortcutHost />}
         {route(path, boot, me, tabs)}
       </ToastProvider>
     </SessionCtx.Provider>
@@ -363,6 +366,58 @@ function PrefsErrorNotices() {
 
 function WaitingTitleSync() {
   useWaitingTitle()
+  return null
+}
+
+const isStandalonePWA = () =>
+  typeof window !== 'undefined' &&
+  (window.matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true)
+
+const isTextFieldTarget = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  !target.classList.contains('xterm-helper-textarea') &&
+  (target.isContentEditable ||
+    target.tagName === 'TEXTAREA' ||
+    (target.tagName === 'INPUT' &&
+      !['checkbox', 'radio', 'button', 'submit', 'range', 'color', 'file'].includes((target as HTMLInputElement).type)))
+
+const isTerminalTarget = (target: EventTarget | null) => target instanceof Element && !!target.closest('.xterm')
+
+function NewAgentShortcutHost() {
+  const path = usePath()
+  const pathRef = useRef(path)
+  pathRef.current = path
+  const toast = useToast()
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const decision = decideNewAgentKey(e, {
+        modalOpen: modalShown(),
+        mac: onMac(),
+        standalone: isStandalonePWA(),
+        inTextField: isTextFieldTarget(e.target),
+        inTerminal: isTerminalTarget(e.target),
+        keysFirst: getPrefs().keysFirst,
+      })
+      if (decision.action !== 'open') return
+      e.preventDefault()
+      e.stopPropagation()
+      if (decision.notifyTakenFromTerminal) {
+        takenFromTerminal(e, decision.shortcutLabel, (m) => toast(m), (key) => t('keys.taken', { key }))
+      }
+      askNewAgent()
+      if (pathRef.current !== '/agents') navigate('/agents')
+    }
+    const offAuth = onAuthChange(() => {
+      clearNewAgentAsk()
+    })
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      offAuth()
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [toast])
+
   return null
 }
 
@@ -590,7 +645,7 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
   resetPrefsSession()
   freezePrefs(false)
   clearPlainHintMemory()
-  clearQuickNewMemory()
+  clearNewAgentAsk()
   const storageCleared = clearUserStorage(prevUid)
   clearAllToasts()
   setStorageUser(null)

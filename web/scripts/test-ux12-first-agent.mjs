@@ -366,7 +366,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatLaunchModel, formatLaunchModelParts, formatShortDir, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveHostAgentKinds, resolveNewAgentDraft, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -374,8 +374,6 @@ const patchedNewAgent = newAgentTsx
     /^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m,
     'const resolveInitialAgentSession = (opts) => ({ sid: opts?.herdrs?.[0]?.id || "" });\n',
   )
-  .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, mergePreflightAgents = (a) => a, recordQuickNewTarget = () => {};\n')
-  .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
 const naOut = ts.transpileModule(patchedNewAgent, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
@@ -606,7 +604,7 @@ function mount(initialProps, apiHandler) {
   assert.equal(uncheckedBadges.length, 2, 'claude and agy should display unchecked badge')
 
   // C13: choose custom model and type invalid string with spaces -> inline error shown immediately
-  const menu = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true)
+  const menu = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select'))
   const customItem = menu.props['data-items']().find((it) => it.label === 'newAgent.modelCustom')
   customItem.onSelect()
   dlg.render()
@@ -683,14 +681,14 @@ function mount(initialProps, apiHandler) {
   assert.ok(txtFail.includes('newAgent.modelLoadFailed'), 'must report model load failure')
   assert.ok(!txtFail.includes('newAgent.modelHintNoCache'), 'must not misreport load failure as uncached')
   const retryBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.className === 'new-agent-model-refresh')
-  assert.ok(retryBtn && textOf(retryBtn).includes('newAgent.modelRetry'), 'must keep retry button visible on load failure')
+  assert.ok(retryBtn && retryBtn.props?.['aria-label'] === 'newAgent.modelRetry' && retryBtn.props?.title === 'newAgent.modelRetry', 'must keep icon-only retry button with aria-label and title on load failure')
 
   // Click Retry -> succeeds and loads Opus!
   retryBtn.props.onClick()
   dlg.render()
   await flush()
   dlg.render()
-  const menuItems1 = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']()
+  const menuItems1 = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select')).props['data-items']()
   const opusItem = menuItems1.find((it) => it.label === 'Opus')
   assert.ok(opusItem, 'retry must load Claude models')
   opusItem.onSelect()
@@ -712,7 +710,7 @@ function mount(initialProps, apiHandler) {
   dlg.render()
   const triggerPending = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.id === 'new-agent-model-select')
   assert.equal(textOf(triggerPending), 'newAgent.modelFetching')
-  const pendingMenuLabels = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']().map((it) => it.label)
+  const pendingMenuLabels = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select')).props['data-items']().map((it) => it.label)
   assert.ok(!pendingMenuLabels.includes('Opus'), 'previous agent models must be cleared immediately on switch')
 
   dCodex.resolve({ models: [{ value: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' }], source: 'detected', can_refresh: true })
@@ -880,11 +878,12 @@ function mount(initialProps, apiHandler) {
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)
 
     // 2. Selecting preset model -> guard=true.
-    const opusItem = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']().find((it) => it.label === 'Opus')
+    const modelMenu = () => findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).find((m) => findEl(m, (b) => b.props?.id === 'new-agent-model-select'))
+    const opusItem = modelMenu().props['data-items']().find((it) => it.label === 'Opus')
     opusItem.onSelect()
     dlg.render()
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'preset model selection must enable close guard')
-    const defaultItem = findEl(dlg.getTree(), (n) => n.props?.['data-menu'] === true).props['data-items']().find((it) => it.label === 'newAgent.modelDefault')
+    const defaultItem = modelMenu().props['data-items']().find((it) => it.label === 'newAgent.modelDefault')
     defaultItem.onSelect()
     dlg.render()
     assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], false)

@@ -1,14 +1,14 @@
 // Pure policy helpers for NewAgentDialog: host-filtered agent kinds,
 // per-host default kind selection, and startup --model validation.
 
-export type StartableAgentKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin'
+export type StartableAgentKind = 'claude' | 'codex' | 'devin' | 'opencode' | 'agy'
 
 export const STARTABLE_AGENT_KINDS: readonly StartableAgentKind[] = [
   'claude',
   'codex',
+  'devin',
   'opencode',
   'agy',
-  'devin',
 ]
 
 export type AgentCapMap = Partial<Record<string, 'installed' | 'missing' | 'broken' | 'unknown'>> | null | undefined
@@ -76,7 +76,7 @@ export function resolveHostAgentKinds(agents: AgentCapMap): {
 // Picks the default agent kind for a host:
 // 1. Last kind started on this host, if still available on this host.
 // 2. Otherwise the first confirmed-installed kind in canonical priority order:
-//    Claude Code -> Codex -> OpenCode -> Antigravity -> Devin.
+//    Claude Code -> Codex -> Devin -> OpenCode -> Antigravity.
 // 3. Otherwise the first available (unchecked) kind in canonical priority order.
 // 4. null when no startable agents are available.
 export function pickDefaultAgentKind(
@@ -829,4 +829,246 @@ export async function reconcileUncertainNewAgent(opts: {
     }
   }
   return { outcome: 'unknown' }
+}
+
+// --- New-agent global shortcut, preflight merge, and model/directory formatting ---
+
+export interface NewAgentKeyEvent {
+  key: string
+  code?: string
+  altKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+  isComposing?: boolean
+  keyCode?: number
+  repeat?: boolean
+  defaultPrevented?: boolean
+}
+
+export interface NewAgentKeyContext {
+  modalOpen: boolean
+  mac: boolean
+  standalone: boolean
+  inTextField: boolean
+  inTerminal: boolean
+  keysFirst: 'terminal' | 'corral' | undefined
+}
+
+export type NewAgentKeyDecision =
+  | { action: 'ignore' }
+  | { action: 'open'; notifyTakenFromTerminal: boolean; shortcutLabel: string }
+
+export function newAgentShortcutLabel(mac: boolean): string {
+  return mac ? '⌥N' : 'Alt+N'
+}
+
+export function newAgentAriaKeyshortcuts(): string {
+  return 'Alt+N'
+}
+
+export const NEW_AGENT_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
+export const NEW_AGENT_KEY = newAgentShortcutLabel(NEW_AGENT_IS_MAC)
+export const NEW_AGENT_ARIA_KEY = newAgentAriaKeyshortcuts()
+
+// Decides whether a keydown event opens the New Agent dialog.
+// - Default everywhere (Chrome/Edge/Firefox/Safari normal tabs): Alt+N (⌥N on macOS).
+//   Matched via physical code `KeyN` so macOS Option dead-key output still matches.
+//   Inside a regular non-terminal text input on macOS, ⌥N types the tilde dead key
+//   (ñ/ã/õ) and is never hijacked.
+// - Extra shortcut in installed standalone PWA windows: ⌘N (macOS) / Ctrl+N (Win/Linux),
+//   where browsers allow intercepting the new-window chord.
+// - Inside a focused terminal (.xterm): follows Corral's existing terminalHasKeys /
+//   takenFromTerminal rule so terminal keys (Alt+N / Ctrl+N) are never swallowed
+//   when keysFirst !== 'corral'.
+export function decideNewAgentKey(
+  e: NewAgentKeyEvent,
+  ctx: NewAgentKeyContext,
+): NewAgentKeyDecision {
+  if (ctx.modalOpen || e.defaultPrevented || e.repeat) return { action: 'ignore' }
+  if (e.isComposing || e.keyCode === 229) return { action: 'ignore' }
+  const isN = e.code ? e.code === 'KeyN' : e.key.toLowerCase() === 'n'
+  if (!isN) return { action: 'ignore' }
+
+  // Default shortcut: Alt+N (⌥N on macOS), excluding Ctrl+Alt (AltGr on Windows).
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    if (ctx.mac && ctx.inTextField && !ctx.inTerminal) return { action: 'ignore' }
+    if (ctx.inTerminal && ctx.keysFirst !== 'corral') return { action: 'ignore' }
+    return {
+      action: 'open',
+      notifyTakenFromTerminal: ctx.inTerminal,
+      shortcutLabel: newAgentShortcutLabel(ctx.mac),
+    }
+  }
+
+  // Standalone PWA bonus shortcut: ⌘N on macOS, Ctrl+N on Windows/Linux.
+  if (ctx.standalone && !e.altKey && !e.shiftKey) {
+    const modMatch = ctx.mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+    if (modMatch) {
+      // On non-Mac, Ctrl+N is bash/readline next-history in a terminal.
+      if (!ctx.mac && ctx.inTerminal && ctx.keysFirst !== 'corral') return { action: 'ignore' }
+      return {
+        action: 'open',
+        notifyTakenFromTerminal: !ctx.mac && ctx.inTerminal,
+        shortcutLabel: ctx.mac ? '⌘N' : 'Ctrl+N',
+      }
+    }
+  }
+
+  return { action: 'ignore' }
+}
+
+export interface LaunchModelInfo {
+  model?: string
+  effort?: string
+  source?: 'config' | 'env'
+}
+
+export interface LaunchPreflightLike {
+  dir_ok: boolean
+  dir_error?: string
+  agents?: AgentCapMap
+  backend?: string
+  backend_ok: boolean
+  backend_error?: string
+  preflight_failed?: boolean
+  checked_at?: number
+}
+
+export interface AgentLaunchInfoResponse {
+  models?: Record<string, LaunchModelInfo>
+  preflight?: LaunchPreflightLike
+  inferred_from_config?: boolean
+}
+
+// Host capability cache freshness TTL (5 minutes, matching backend hostAgentCapsFreshTTL).
+export const HOST_CAP_FRESH_SEC = 300
+
+export function isHostAgentCapsFresh(
+  checkedAt?: number | null,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  return (
+    typeof checkedAt === 'number' &&
+    Number.isFinite(checkedAt) &&
+    checkedAt > 0 &&
+    nowSec - checkedAt <= HOST_CAP_FRESH_SEC
+  )
+}
+
+// Merges live preflight agent availability onto cached host capabilities for
+// NewAgentDialog:
+// - If a newer host probe (e.g. clicking Recheck) has a strictly newer
+//   checked_at than the cached preflight, the newer probe wins.
+// - Otherwise live non-failed preflight results override older host caps.
+// - When no live preflight covers an agent and host caps are stale (>5m),
+//   cached 'missing'/'broken' entries are cleared so an expired cache never
+//   blocks launch.
+export function mergePreflightAgents(
+  hostAgents?: AgentCapMap,
+  preflight?: LaunchPreflightLike | null,
+  hostCapsCheckedAt?: number | null,
+  nowSec = Math.floor(Date.now() / 1000),
+): AgentCapMap | undefined {
+  const probeNewerThanPreflight =
+    typeof hostCapsCheckedAt === 'number' &&
+    hostCapsCheckedAt > 0 &&
+    typeof preflight?.checked_at === 'number' &&
+    hostCapsCheckedAt > preflight.checked_at
+  if (
+    !probeNewerThanPreflight &&
+    preflight &&
+    !preflight.preflight_failed &&
+    preflight.agents &&
+    Object.keys(preflight.agents).length > 0
+  ) {
+    const out: AgentCapMap = { ...(hostAgents ?? {}) }
+    for (const [k, v] of Object.entries(preflight.agents)) {
+      if (v === 'installed' || v === 'missing' || v === 'broken' || v === 'unknown') {
+        out[k] = v
+      }
+    }
+    return out
+  }
+  const staleCaps =
+    hostCapsCheckedAt !== undefined
+      ? !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)
+      : !!preflight?.preflight_failed
+  if (staleCaps && hostAgents) {
+    const out: AgentCapMap = {}
+    for (const [k, v] of Object.entries(hostAgents)) {
+      out[k] = v === 'missing' || v === 'broken' ? 'unknown' : v
+    }
+    return out
+  }
+  return hostAgents
+}
+
+export function formatLaunchModelParts(
+  model?: string,
+  effort?: string,
+  formatEffort?: (e: string) => string,
+): { model: string; effort: string } | null {
+  const m = (model ?? '').trim()
+  if (!m || m.toLowerCase() === 'default' || m.toLowerCase() === 'auto') return null
+  const eRaw = (effort ?? '').trim().toLowerCase()
+  const e = eRaw && eRaw !== 'default' ? (formatEffort ? formatEffort(eRaw) : eRaw) : ''
+  return { model: m, effort: e }
+}
+
+export function formatLaunchModel(
+  model?: string,
+  effort?: string,
+  formatEffort?: (e: string) => string,
+): string {
+  const parts = formatLaunchModelParts(model, effort, formatEffort)
+  if (!parts) return ''
+  return parts.effort ? `${parts.model} · ${parts.effort}` : parts.model
+}
+
+export function normalizeLaunchDir(dir: string): string {
+  const s = dir.trim()
+  if (!s || s === '~' || s === '~/') return '~/'
+  if (s === '/') return '/'
+  return s.replace(/\/+$/, '') || '/'
+}
+
+export function formatShortDir(dir: string): string {
+  const s = normalizeLaunchDir(dir).replace(/^\/(?:home|Users)\/[^/]+/, '~')
+  if (s === '~' || s === '~/') return '~/'
+  return s
+}
+
+// Formats a directory under the target host user's home directory as `~/...`
+// when the host username is known. Leaves paths outside that user's home
+// (and any path when username is unknown) untouched so semantics never shift.
+export function formatDisplayDir(dir: string, username?: string | null): string {
+  const raw = dir.trim()
+  if (!raw) return ''
+  if (raw === '~' || raw === '~/') return '~/'
+  if (raw.startsWith('~/')) return raw
+  const user = (username ?? '').trim()
+  if (!user) return raw
+  const prefixes = user === 'root' ? ['/root'] : [`/home/${user}`, `/Users/${user}`]
+  for (const prefix of prefixes) {
+    if (raw === prefix || raw === prefix + '/') return '~/'
+    if (raw.startsWith(prefix + '/')) return '~/' + raw.slice(prefix.length + 1)
+  }
+  return raw
+}
+
+// Deduplicates recent/session directory candidates by their normalized display
+// path so `/home/alice/api` and `~/api` do not appear twice in the recent menu.
+export function dedupeHostDirs(dirs: readonly string[], username?: string | null): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const d of dirs) {
+    const clean = d.trim()
+    if (!clean) continue
+    const key = normalizeLaunchDir(formatDisplayDir(clean, username))
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+  }
+  return out
 }
