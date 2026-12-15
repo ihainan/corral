@@ -767,6 +767,27 @@ function createMockServerState() {
         return
       }
 
+      if (rest === 'agent-sessions/preview') {
+        const reqId = url.searchParams.get('session') || url.searchParams.get('id') || 'claude-sess-001'
+        const reqKind = url.searchParams.get('kind') || 'claude'
+        return sendJson(res, {
+          id: reqId,
+          kind: reqKind,
+          title: 'Merge Quick-New overlay into NewAgentDialog',
+          dir: CUR_CONVO_DIR,
+          repo: CUR_CONVO_DIR,
+          dir_exists: true,
+          modified: nowMs - 15 * 60_000,
+          turns: 6,
+          first: { role: 'user', text: 'Merge the Quick-New overlay into a single NewAgentDialog with clean layout' },
+          tail: [
+            { role: 'user', text: 'Also check mobile layout and keyboard navigation' },
+            { role: 'assistant', text: 'Updated layout and verified keyboard focus transitions.' },
+          ],
+          found: true,
+        })
+      }
+
       if (rest === 'agent-sessions') {
         return sendJson(res, {
           sessions: [
@@ -774,14 +795,17 @@ function createMockServerState() {
               id: 'claude-sess-001',
               kind: 'claude',
               dir: CUR_CONVO_DIR,
+              repo: CUR_CONVO_DIR,
               modified: nowMs - 15 * 60_000,
               title: 'Merge Quick-New overlay into NewAgentDialog',
               first: 'Merge the Quick-New overlay into a single NewAgentDialog with clean layout',
+              last: 'Also check mobile layout and keyboard navigation',
             },
             {
               id: 'codex-sess-002',
               kind: 'codex',
               dir: '/home/ihainan/shared/projects/corral-api',
+              repo: '/home/ihainan/shared/projects/corral-api',
               modified: nowMs - 2 * 3600_000,
               title: 'Verify preflight agent-launch-info contract',
               first: 'Check preflight directory and agent checks on remote host',
@@ -790,11 +814,18 @@ function createMockServerState() {
               id: 'devin-sess-003',
               kind: 'devin',
               dir: LONG_DIR_PATH,
+              repo: LONG_DIR_PATH,
               modified: nowMs - 26 * 3600_000,
               title: 'Audit mobile touch target dimensions',
               first: 'Check all interactive controls are at least 44px on mobile',
             },
           ],
+          projects: [
+            { path: CUR_CONVO_DIR, name: 'corral-work', last_modified: nowMs - 15 * 60_000 },
+          ],
+          checked: 3,
+          more: false,
+          auto_count: 0,
           warnings: [],
         })
       }
@@ -1473,19 +1504,19 @@ try {
     await waitFor(`!document.querySelector('[role="menu"]')`, 'Recent dirs menu closed')
   }
 
-  // 5e. Item 3: On Resume tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
+  // 5e. Item 3: On Resume/History tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
-  await waitFor(`document.querySelectorAll('.new-agent-olds [role="option"]').length >= 1`, 'Resume tab loaded')
-  await evalJson(`document.querySelector('.new-agent-olds [role="option"]').click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'Resume option selected')
-  await evalJson(`document.querySelector('.new-agent-chip').focus()`)
-  await waitFor(`document.activeElement?.classList?.contains('new-agent-chip')`, 'Resume filter chip focused')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume filter chip!
-  await evalJson(`document.querySelector('.dialog-actions > button[type="button"]').focus()`)
-  await waitFor(`document.activeElement?.type === 'button'`, 'Resume Cancel focused')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume Cancel!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on Resume tab must keep dialog open')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on Resume tab must NEVER submit')
+  await waitFor(`document.querySelectorAll('.hist-list [role="option"]').length >= 1`, 'History tab loaded')
+  await evalJson(`document.querySelector('.hist-list [role="option"]').click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'History option selected')
+  await evalJson(`document.querySelector('.hist-dd').focus()`)
+  await waitFor(`document.activeElement?.classList?.contains('hist-dd')`, 'History filter button focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History filter button!
+  await evalJson(`document.querySelector('.hist-foot-acts > button[type="button"]').focus()`)
+  await waitFor(`document.activeElement?.type === 'button'`, 'History Cancel focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History Cancel!
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on History tab must NEVER submit')
   // Switch back to New tab
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
   await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'back on New tab')
@@ -2844,11 +2875,14 @@ try {
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
     await waitForDialogOpen('5-agent model & effort audit')
 
-    // Resume tab has NO pi chip
+    // History tab Agent dropdown has 5 agents and NO pi
     await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
-    await waitFor(`document.querySelectorAll('.new-agent-chips .new-agent-chip').length >= 1`, 'resume chips')
-    const resumeChips = await evalJson(`[...document.querySelectorAll('.new-agent-chips .new-agent-chip')].map((el) => el.textContent.trim().toLowerCase())`)
-    assert.ok(!resumeChips.includes('pi'), `pi must not appear in resume filter chips: ${JSON.stringify(resumeChips)}`)
+    await waitFor(`document.querySelectorAll('.hist-dd').length >= 1`, 'history filter dropdowns')
+    await evalJson(`document.querySelectorAll('.hist-dd')[0].click()`)
+    await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 6`, 'history agent options')
+    const resumeAgents = await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim().toLowerCase())`)
+    assert.ok(!resumeAgents.some((x) => x === 'pi'), `pi must not appear in history agent dropdown: ${JSON.stringify(resumeAgents)}`)
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
     await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
     await waitFor(`Boolean(document.getElementById('new-agent-model-select'))`, 'back on new tab')
 

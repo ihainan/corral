@@ -375,7 +375,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, dedupeHostDirs, formatDisplayDir, formatShortDir, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__uxPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -775,40 +775,29 @@ function mount(initialProps, apiHandler) {
   await flush()
   dlg.render()
 
-  // Switch to Resume tab
+  // Switch to History tab
   const resumeTab = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.resume')
   resumeTab.props.onClick()
   dlg.render()
   await flush()
   dlg.render()
 
-  // C58: With closedOnly=true, Active tmux task MUST be excluded!
+  // Running conversations stay in the list marked "Running"; selecting & submitting opens its pane directly via onOpen!
   let rows = findAll(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
-  assert.equal(rows.length, 1)
-  assert.ok(textOf(rows[0]).includes('Closed task'))
-
-  // Uncheck closedOnly -> Active tmux task appears; double-clicking opens its tmux pane via onOpen!
-  const closedCb = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
-  closedCb.props.onChange({ target: { checked: false } })
-  dlg.render()
-  rows = findAll(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
   assert.equal(rows.length, 2)
-  await rows[0].props.onDoubleClick()
+  assert.ok(textOf(rows[0]).includes('Active tmux task'))
+  assert.ok(textOf(rows[0]).includes('newAgent.history.runningPill'))
+  rows[0].props.onClick()
+  dlg.render()
+  await findEl(dlg.getTree(), (n) => n.type === 'form').props.onSubmit({ preventDefault: () => {} })
   assert.deepEqual(openedPane, { sid: 's-t58', pane: '%7' })
-
-  // C60: Toggle scope from All folders -> multi-worktree repo shows newAgent.scopeRepo!
-  const scopeBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n).includes('newAgent.scopeAll'))
-  scopeBtn.props.onClick()
-  dlg.render()
-  await flush()
-  dlg.render()
-  assert.ok(textOf(dlg.getTree()).includes('newAgent.scopeRepo'), 'multi-worktree scope chip must say Current repo')
 
   // C62 (a): no_python3 shows install hint instead of noClosed!
   searchMode = 'no_python3'
-  const scopeBtn2 = findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n).includes('newAgent.scopeRepo'))
-  scopeBtn2.props.onClick()
+  const searchBox = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'text')
+  searchBox.props.onChange({ target: { value: 'probe' } })
   dlg.render()
+  await new Promise((r) => setTimeout(r, 260))
   await flush()
   dlg.render()
   const txtNoPy = textOf(dlg.getTree())
@@ -818,8 +807,7 @@ function mount(initialProps, apiHandler) {
 
   // C62 (b): DB read warning shows warning banner and does NOT claim noClosed!
   searchMode = 'warn'
-  const retrySearchBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'common.retry')
-  retrySearchBtn.props.onClick()
+  searchBox.props.onChange({ target: { value: '' } })
   dlg.render()
   await flush()
   dlg.render()
@@ -948,7 +936,7 @@ function mount(initialProps, apiHandler) {
     ta.props.onChange({ target: { value: 'Keep this first prompt' } })
     dlg.render()
 
-    // Switch to Resume tab, pick a conversation, and check fork!
+    // Switch to History tab, pick a conversation, and click Copy & resume!
     findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.resume').props.onClick()
     dlg.render()
     await flush()
@@ -956,25 +944,21 @@ function mount(initialProps, apiHandler) {
     const row = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
     row.props.onClick()
     dlg.render()
-    const cbs = findAll(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
-    const forkCb = cbs[cbs.length - 1]
-    forkCb.props.onChange({ target: { checked: true } })
+    const copyBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'newAgent.history.copyResume')
+    copyBtn.props.onClick()
     dlg.render()
-    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'checking fork must enable close guard')
+    assert.equal(findEl(dlg.getTree(), (n) => n.props?.role === 'dialog').props['data-guard'], true, 'entering copy & resume must enable close guard')
 
-    // Switch host select to host B (s-62)!
-    findEl(dlg.getTree(), (n) => n.props?.['data-listbox'] === true).props.onChange('s-62')
+    // Switch target session via footer target Menu to host B (s-62)!
+    const targetMenu = findAll(dlg.getTree(), (n) => n.props?.['data-menu'] === true).at(-1)
+    const menuItems = targetMenu.props['data-items']()
+    menuItems.find((it) => it.label.includes('host-b')).onSelect()
     dlg.render()
     await flush()
     dlg.render()
 
-    // Picked must be cleared (fork checkbox hidden until user picks again).
-    assert.equal(findAll(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option' && n.props?.['aria-selected'] === true).length, 0)
-    // Pick a session on host B -> fork must be UNCHECKED!
-    findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option').props.onClick()
-    dlg.render()
-    const cbsAfter = findAll(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
-    assert.equal(cbsAfter[cbsAfter.length - 1].props.checked, false, 'fork must reset when switching host')
+    // Fork mode must be reset on host switch (copyResume button is back, copyStart is not active)!
+    assert.ok(findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'newAgent.history.copyResume'), 'fork must reset when switching host')
 
     // Switch back to New tab: worktree unchecked, dir reset to host B, label & first PRESERVED!
     findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'tab' && textOf(n) === 'newAgent.tab.new').props.onClick()
@@ -1028,8 +1012,10 @@ function mount(initialProps, apiHandler) {
 
     // Trigger refresh that fails with ssh_channels_busy -> list & selection MUST stay intact while error banner shows!
     failNext = true
-    findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n).includes('newAgent.scopeAll')).props.onClick()
+    const searchInputEl = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.type === 'text')
+    searchInputEl.props.onChange({ target: { value: 'Kept' } })
     dlg.render()
+    await new Promise((r) => setTimeout(r, 260))
     await flush()
     dlg.render()
     assert.ok(textOf(dlg.getTree()).includes('newAgent.searchFailed'), 'transient failure must show error notice')
@@ -1042,6 +1028,7 @@ function mount(initialProps, apiHandler) {
     returnNew = true
     findEl(dlg.getTree(), (n) => n.type === 'button' && textOf(n) === 'common.retry').props.onClick()
     dlg.render()
+    await new Promise((r) => setTimeout(r, 260))
     await flush()
     dlg.render()
     const newRow = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'option')
@@ -1049,9 +1036,10 @@ function mount(initialProps, apiHandler) {
     dlg.unmount()
   }
 
-  // (d) Item 9: OpenCode tmux pane with empty session ID flags same-dir history as maybeRunning & opens existing pane!
+  // (d) Item 9: OpenCode tmux pane with empty session ID flags same-dir history as maybeRunning and does NOT auto-jump to a possibly wrong pane!
   {
     let opened = null
+    let resumedPayload = null
     const ocTmux = {
       id: 's-oc-tmux',
       host_id: 71,
@@ -1067,17 +1055,18 @@ function mount(initialProps, apiHandler) {
     const dlg = mount(
       {
         sessions: [ocTmux],
-        onDone: () => {
-          throw new Error('must not start a second OpenCode process when one is already running in the same dir')
-        },
+        onDone: () => {},
         onOpen: (s, pane) => {
           opened = { sid: s.id, pane }
         },
         onClose: () => {},
       },
-      async (_m, p) => {
+      async (m, p, body) => {
         if (p === '/api/hosts') return []
         if (p.includes('/agent-models')) return { models: [], source: 'none', can_refresh: false }
+        if (p.includes('/agent-sessions/preview')) {
+          return { found: true, id: 'ses_e79a6b922ffefvqldnQZeW0t7K', kind: 'opencode', dir: '/srv/oc-repo', dir_exists: true, tail: [] }
+        }
         if (p.includes('/agent-sessions')) {
           return {
             sessions: [
@@ -1085,6 +1074,11 @@ function mount(initialProps, apiHandler) {
             ],
           }
         }
+        if (m === 'POST' && p.endsWith('/agents')) {
+          resumedPayload = body
+          return { tmux: 'oc-resumed', pane: '%9' }
+        }
+        if (m === 'POST' && p === '/api/sessions') return { id: 's-new-oc', host_id: 71, persistence: 'tmux', mux_session: 'oc-resumed' }
         return {}
       },
     )
@@ -1100,11 +1094,12 @@ function mount(initialProps, apiHandler) {
     assert.ok(textOf(ocRow).includes('newAgent.maybeRunning'), 'must label same-dir OpenCode as maybeRunning')
     ocRow.props.onClick()
     dlg.render()
-    assert.ok(textOf(dlg.getTree()).includes('newAgent.maybeRunningHint'), 'selecting maybeRunning OpenCode must show hint')
+    assert.ok(textOf(dlg.getTree()).includes('newAgent.maybeRunningHint'), 'selecting maybeRunning OpenCode must show explanation hint')
     const submitBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
-    assert.ok(textOf(submitBtn).includes('newAgent.openRunning'), 'submit button must offer jumping to running pane')
+    assert.ok(textOf(submitBtn).includes('newAgent.resume'), 'uncertain OpenCode match must NOT pretend to open exact pane')
     await findEl(dlg.getTree(), (n) => n.type === 'form').props.onSubmit({ preventDefault: () => {} })
-    assert.deepEqual(opened, { sid: 's-oc-tmux', pane: '%5' }, 'submitting maybeRunning OpenCode must switch to existing tmux pane')
+    assert.equal(opened, null, 'must NOT blindly jump to uncertain OpenCode pane')
+    assert.equal(resumedPayload?.resume, 'ses_e79a6b922ffefvqldnQZeW0t7K', 'must resume the selected conversation instead of jumping to wrong pane')
     dlg.unmount()
   }
 }
@@ -1148,10 +1143,10 @@ function mount(initialProps, apiHandler) {
   // C59, C61 & Item 9 accurate zh + en copy
   assert.match(i18nSrc, /'newAgent\.open': '已在运行，选中后点下方按钮切过去'/)
   assert.match(i18nSrc, /'newAgent\.open': 'Running · select to switch'/)
-  assert.match(i18nSrc, /'newAgent\.maybeRunning': '可能正在运行'/)
+  assert.match(i18nSrc, /'newAgent\.maybeRunning': '可能运行中'/)
   assert.match(i18nSrc, /'newAgent\.maybeRunning': 'May be running'/)
-  assert.match(i18nSrc, /'newAgent\.searchPlaceholder': '搜索标题、首条消息、目录、智能体或对话 ID'/)
-  assert.match(i18nSrc, /'newAgent\.searchPlaceholder': 'Search title, first message, folder, agent, or ID…'/)
+  assert.match(i18nSrc, /'newAgent\.searchPlaceholder': '搜索标题、消息、目录或编号'/)
+  assert.match(i18nSrc, /'newAgent\.searchPlaceholder': 'Search title, messages, folder, or ID'/)
 }
 
 console.log('ux12 first-agent (all 24 items): all tests passed')

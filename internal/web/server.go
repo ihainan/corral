@@ -161,6 +161,8 @@ type Server struct {
 	agentLaunchMeta          agentLaunchMetaCache                                                                             // short-lived inferred models & preflight cache per (owner, host, session, dir)
 	exitedAgents             exitedAgentManager                                                                               // bounded, persisted exited-agent records keyed by instance ID
 	claudeLists              sessionLists                                                                                     // Claude Code's sessions of a folder, as last listed
+	agentHistCache           agentHistoryCache                                                                                // per-(user, host) LRU cache of parsed Claude history summaries
+	agentBodySearch          agentBodySearchHub                                                                               // per-host single active full-text history search slot + cancellation
 	histLocks                histLocks                                                                                        // one reading of a session's input history at a time
 	convoScans               convoScans                                                                                       // scans of a host's processes, shared by its panes for a moment
 	forceRescans             locateThrottle                                                                                   // per-host 10s rate limit for forced full rescans on active Claude miss
@@ -540,6 +542,9 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)
 	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)
+	s.handle("GET /api/sessions/{id}/agent-sessions/search", SignedIn, s.apiAgentSessionsBodySearch)
+	s.handle("POST /api/sessions/{id}/agent-sessions/search/cancel", SignedIn, s.apiAgentSessionsBodyCancel)
+	s.handle("GET /api/sessions/{id}/agent-sessions/preview", SignedIn, s.apiAgentSessionsPreview)
 	s.handle("GET /api/sessions/{id}/claude-sessions", SignedIn, s.apiClaudeSessions)
 	s.handle("GET /api/sessions/{id}/codex-sessions", SignedIn, s.apiCodexSessions)
 	s.handle("GET /api/sessions/{id}/agy-sessions", SignedIn, s.apiAgySessions)

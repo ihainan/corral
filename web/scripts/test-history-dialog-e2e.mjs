@@ -1,0 +1,1067 @@
+// Real headless Chromium E2E test + geometry/contrast/screenshot matrix for
+// the History (历史对话) tab of NewAgentDialog.
+//
+// Pass `--require-browser` to fail instead of skipping when Chromium/Node 22+ is missing.
+// Pass `--shots-dir=<dir>` to write 390 / 820 / 1440 x zh-CN / en x light / dark screenshots.
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import { dirname, extname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { appDist } from './app-dist.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webDir = resolve(here, '..')
+const cliArgs = process.argv.slice(2)
+const shotsDirArg = cliArgs.find((a) => a.startsWith('--shots-dir='))?.slice('--shots-dir='.length) ?? ''
+const requireBrowser = cliArgs.includes('--require-browser')
+
+function removeTempDir(dir) {
+  if (!dir) return
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (err) {
+    console.warn(`warning: could not remove temp dir ${dir}: ${err.code || err.message}`)
+  }
+}
+
+function findChromium() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ].filter(Boolean)
+  const pwCache = join(homedir(), '.cache', 'ms-playwright')
+  if (existsSync(pwCache)) {
+    try {
+      for (const entry of readdirSync(pwCache).sort().reverse()) {
+        if (entry.startsWith('chromium_headless_shell-')) {
+          candidates.push(join(pwCache, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
+        } else if (entry.startsWith('chromium-')) {
+          candidates.push(join(pwCache, entry, 'chrome-linux64', 'chrome'))
+        }
+      }
+    } catch {
+      // ignore unreadable cache
+    }
+  }
+  return candidates.find((p) => existsSync(p))
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+}
+
+function sendJson(res, data, status = 200) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(data))
+}
+
+function readBody(req) {
+  return new Promise((resolveBody) => {
+    let raw = ''
+    req.on('data', (c) => (raw += c))
+    req.on('end', () => resolveBody(raw))
+  })
+}
+
+function createMockServer() {
+  const nowMs = Date.now()
+  const nowSec = Math.floor(nowMs / 1000)
+
+  let lang = 'zh-CN'
+  let theme = 'light'
+  let warningsMode = 'none' // 'none' | 'missing_tools'
+  let delayNextListMs = 0
+  let delayNextBodyMs = 0
+
+  const requests = []
+
+  const REPO_MAIN = '/home/dev/projects/corral-monorepo-workspace'
+  const WT_DIR = '/home/dev/projects/corral-wt/wt-historical-conversations-redesign'
+  const API_DIR = '/home/dev/projects/corral-api-gateway'
+  const DELETED_DIR = '/home/dev/projects/archived-legacy-migration-2025'
+  const OPENCODE_DIR = '/home/dev/projects/opencode-shared-sandbox'
+
+  const PAGE1 = [
+    {
+      id: 'claude-live-001',
+      kind: 'claude',
+      dir: WT_DIR,
+      repo: REPO_MAIN,
+      worktree: 'wt-historical-conversations-redesign',
+      modified: nowMs - 8 * 60_000,
+      title: '历史对话：双栏预览与正文检索改造（长标题测试不要被挤成竖列或者溢出边界）',
+      first: '先排查为什么 1743 份 Claude 对话里人工对话几乎都被 sdk-cli 挤掉了',
+      last: '把正文检索的取消机制接到 stdin EOF watchdog，确保远端进程立即退出',
+    },
+    {
+      id: 'codex-hist-002',
+      kind: 'codex',
+      dir: REPO_MAIN,
+      repo: REPO_MAIN,
+      modified: nowMs - 45 * 60_000,
+      title: '排查 state_5.sqlite 线程表列名兼容问题与 PRAGMA 探测',
+      first: 'Codex 新老版本 state_5.sqlite 字段不同，先用 PRAGMA table_info 检查',
+      last: '已补齐 source/thread_source 判断，把 exec 和 guardian_review 归为自动脚本对话',
+    },
+    {
+      id: 'opencode-ambig-003',
+      kind: 'opencode',
+      dir: OPENCODE_DIR,
+      repo: OPENCODE_DIR,
+      modified: nowMs - 3 * 3600_000,
+      title: 'OpenCode 同目录多会话恢复边界确认',
+      first: '检查同一目录同时运行多个 OpenCode 时的匹配策略',
+      last: '无法唯一确认时不自动跳窗格，只在行内提示可能运行中',
+    },
+    {
+      id: 'devin-deleted-004',
+      kind: 'devin',
+      dir: DELETED_DIR,
+      repo: DELETED_DIR,
+      modified: nowMs - 26 * 3600_000,
+      title: '旧版网关缓存淘汰策略复盘（原目录已删除）',
+      first: '分析网关内存缓存的容量上限和按用户隔离要求',
+      last: '整理完文档后删除临时实验目录',
+    },
+    {
+      id: 'agy-hist-005',
+      kind: 'agy',
+      dir: API_DIR,
+      repo: API_DIR,
+      modified: nowMs - 5 * 86400_000,
+      title: 'Antigravity 增量事件流与字节预过滤性能基准',
+      first: '验证 13 GB 语料下的冷启动首屏 P95 和正文首批耗时',
+      last: 'P95 1.22s，正文首批 0.39s，符合目标',
+    },
+  ]
+
+  const PAGE2 = [
+    {
+      id: 'claude-older-006',
+      kind: 'claude',
+      dir: API_DIR,
+      repo: API_DIR,
+      modified: nowMs - 14 * 86400_000,
+      title: '更早一页：SSH 多路复用通道限流排查',
+      first: '复现高并发远程执行时 sshx 通道打满的问题',
+      last: '增加退避重试和通道上限保护',
+    },
+  ]
+
+  const AUTO_ITEMS = [
+    {
+      id: 'claude-sdk-auto-901',
+      kind: 'claude',
+      dir: REPO_MAIN,
+      repo: REPO_MAIN,
+      modified: nowMs - 12 * 60_000,
+      title: 'nightly ci triage sdk-cli run #4021',
+      first: 'Summarize failing nightly CI logs and open follow-up issue',
+      auto: true,
+    },
+    {
+      id: 'codex-exec-auto-902',
+      kind: 'codex',
+      dir: API_DIR,
+      repo: API_DIR,
+      modified: nowMs - 90 * 60_000,
+      title: 'guardian_review automated diff check',
+      first: 'Review PR #814 for SQL injection regressions',
+      auto: true,
+    },
+  ]
+
+  const BODY_HITS_BATCH1 = [
+    {
+      id: 'codex-hist-002',
+      kind: 'codex',
+      dir: REPO_MAIN,
+      repo: REPO_MAIN,
+      modified: nowMs - 45 * 60_000,
+      title: '排查 state_5.sqlite 线程表列名兼容问题与 PRAGMA 探测',
+      snippet: '……在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句……',
+      hit_role: 'assistant',
+      hit_loc: 'row:18',
+    },
+    {
+      id: 'agy-hist-005',
+      kind: 'agy',
+      dir: API_DIR,
+      repo: API_DIR,
+      modified: nowMs - 5 * 86400_000,
+      title: 'Antigravity 增量事件流与字节预过滤性能基准',
+      snippet: '……遇到中文关键词时先做 UTF-8 与 \\uXXXX 转义字节匹配，跳过不含 PRAGMA 或目标词的 256 KiB 数据块……',
+      hit_role: 'user',
+      hit_loc: 'line:42',
+    },
+  ]
+
+  const PROJECTS = [
+    { path: REPO_MAIN, name: 'corral-monorepo-workspace', last_modified: nowMs - 8 * 60_000 },
+    { path: OPENCODE_DIR, name: 'opencode-shared-sandbox', last_modified: nowMs - 3 * 3600_000 },
+    { path: DELETED_DIR, name: 'archived-legacy-migration-2025', last_modified: nowMs - 26 * 3600_000 },
+    { path: API_DIR, name: 'corral-api-gateway', last_modified: nowMs - 5 * 86400_000 },
+  ]
+
+  const ALL_BY_ID = new Map([...PAGE1, ...PAGE2, ...AUTO_ITEMS].map((x) => [`${x.kind}:${x.id}`, x]))
+
+  let seq = 1
+
+  const hosts = [
+    {
+      id: 1,
+      name: 'dev-box-alpha',
+      addr: '10.0.0.10',
+      port: 22,
+      username: 'sam',
+      auth_type: 'key',
+      recent_dirs: [WT_DIR, REPO_MAIN],
+      capabilities: {
+        checked_at: nowSec - 10,
+        herdr: 'ok',
+        tmux: 'ok',
+        agents: {
+          claude: 'ok',
+          codex: 'ok',
+          devin: 'ok',
+          opencode: 'ok',
+          agy: 'ok',
+        },
+      },
+    },
+  ]
+
+  const sessions = [
+    {
+      id: 'sess-h1-main',
+      host_id: 1,
+      host_name: 'dev-box-alpha',
+      state: 'running',
+      persistence: 'herdr',
+      mux_session: 'main',
+      display_name: 'main',
+      created_at: nowSec - 600,
+      viewers: 1,
+      cols: 120,
+      rows: 40,
+      title: 'dev-box-alpha',
+      meta: {
+        t: 'herdr',
+        session: 'main',
+        version: '0.14.0',
+        workspaces: [
+          {
+            id: 'ws-1',
+            label: 'corral',
+            number: 1,
+            status: 'active',
+            focused: true,
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                agent: 'claude',
+                status: 'idle',
+                title: '历史对话改造',
+                since: nowMs - 30_000,
+                cwd: WT_DIR,
+                session: 'claude-live-001',
+              },
+              {
+                pane_id: 'w2:p1',
+                agent: 'opencode',
+                status: 'idle',
+                title: 'opencode sandbox',
+                since: nowMs - 120_000,
+                cwd: OPENCODE_DIR,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: 'sess-h1-tmux',
+      host_id: 1,
+      host_name: 'dev-box-alpha',
+      state: 'running',
+      persistence: 'tmux',
+      mux_session: 'ops',
+      display_name: 'ops',
+      created_at: nowSec - 300,
+      viewers: 0,
+      cols: 120,
+      rows: 40,
+      title: 'dev-box-alpha',
+      meta: { t: 'tmux', session: 'ops', session_id: '$1', workspaces: [] },
+    },
+  ]
+
+  function handler(req, res) {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+
+    if (p === '/api/__test/state' && req.method === 'POST') {
+      void readBody(req).then((raw) => {
+        const b = JSON.parse(raw || '{}')
+        if (b.lang !== undefined) lang = b.lang
+        if (b.theme !== undefined) theme = b.theme
+        if (b.warningsMode !== undefined) warningsMode = b.warningsMode
+        if (b.delayNextListMs !== undefined) delayNextListMs = b.delayNextListMs
+        if (b.delayNextBodyMs !== undefined) delayNextBodyMs = b.delayNextBodyMs
+        if (b.clearRequests) requests.length = 0
+        seq++
+        sendJson(res, { ok: true, seq })
+      })
+      return
+    }
+    if (p === '/api/__test/requests') {
+      return sendJson(res, { requests })
+    }
+
+    const me = { id: 1, username: 'sam', display_name: 'Sam', role: 'admin', must_change_password: false }
+    if (p === '/api/bootstrap') {
+      return sendJson(res, {
+        version: '0.2.0-test',
+        commit: 'deadbeef',
+        local_login: true,
+        oidc_enabled: false,
+        default_language: lang,
+        herdr_install: true,
+        exited_agents: false,
+        user: me,
+      })
+    }
+    if (p === '/api/me') return sendJson(res, me)
+    if (p === '/api/me/settings') {
+      return sendJson(res, { seq, prefs: { lang, theme, onboardingDismissed: true } })
+    }
+    if (p === '/api/me/webhooks' || p === '/api/me/tokens' || p === '/api/credentials' || p === '/api/shared') {
+      return sendJson(res, [])
+    }
+    if (p === '/api/hosts') return sendJson(res, hosts)
+    if (p === '/api/sessions') return sendJson(res, sessions)
+    if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
+    if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+
+    const mSess = /^\/api\/sessions\/([^/]+)\/(.+)$/.exec(p)
+    if (mSess) {
+      const sid = decodeURIComponent(mSess[1])
+      const rest = mSess[2]
+
+      if (rest === 'agent-launch-info') {
+        return sendJson(res, {
+          dir_exists: true,
+          dir_status: 'ok',
+          agents: { claude: 'ok', codex: 'ok', devin: 'ok', opencode: 'ok', agy: 'ok' },
+          recent_dirs: [WT_DIR, REPO_MAIN],
+        })
+      }
+
+      if (rest === 'agent-models') {
+        return sendJson(res, { models: [], source: 'detected', can_refresh: false, cached_at: nowSec, stale: false })
+      }
+
+      if (rest === 'agent-sessions') {
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+        const kindParam = (url.searchParams.get('kind') || '').trim()
+        const project = (url.searchParams.get('project') || '').trim()
+        const auto = url.searchParams.get('auto') === '1'
+        const cursor = url.searchParams.get('cursor') || ''
+        const since = Number(url.searchParams.get('since') || '0')
+        const until = Number(url.searchParams.get('until') || '0')
+
+        requests.push({ kind: 'list', sid, q, kindParam, project, auto, cursor, since, until })
+
+        const reply = () => {
+          if (auto) {
+            return sendJson(res, {
+              sessions: AUTO_ITEMS,
+              projects: PROJECTS,
+              checked: AUTO_ITEMS.length,
+              oldest: AUTO_ITEMS[AUTO_ITEMS.length - 1].modified,
+              more: false,
+              auto_count: AUTO_ITEMS.length,
+              warnings: [],
+            })
+          }
+
+          let pool = cursor === 'page2' ? PAGE2 : PAGE1
+          if (kindParam) {
+            const ks = new Set(kindParam.split(',').filter(Boolean))
+            pool = pool.filter((x) => ks.has(x.kind))
+          }
+          if (project) {
+            pool = pool.filter((x) => (x.repo || x.dir) === project)
+          }
+          if (since > 0) pool = pool.filter((x) => x.modified >= since)
+          if (until > 0) pool = pool.filter((x) => x.modified <= until)
+          if (q) {
+            pool = pool.filter((x) =>
+              `${x.title || ''} ${x.first || ''} ${x.last || ''} ${x.dir} ${x.id}`.toLowerCase().includes(q),
+            )
+          }
+
+          const hasMore = !cursor && !kindParam && !project && since === 0 && until === 0
+          const warnings =
+            warningsMode === 'missing_tools'
+              ? [
+                  { kind: 'codex', code: 'sqlite3_missing' },
+                  { kind: 'opencode', code: 'db_error' },
+                ]
+              : []
+
+          sendJson(res, {
+            sessions: pool,
+            projects: PROJECTS,
+            checked: cursor === 'page2' ? 128 : 84,
+            oldest: nowMs - (cursor === 'page2' ? 14 : 5) * 86400_000,
+            more: hasMore,
+            next: hasMore ? 'page2' : '',
+            auto_count: 1464,
+            warnings,
+          })
+        }
+
+        if (delayNextListMs > 0) {
+          const d = delayNextListMs
+          delayNextListMs = 0
+          setTimeout(reply, d)
+        } else {
+          reply()
+        }
+        return
+      }
+
+      if (rest === 'agent-sessions/search') {
+        const q = (url.searchParams.get('q') || '').trim()
+        const cursor = url.searchParams.get('cursor') || ''
+        requests.push({ kind: 'body-search', sid, q, cursor })
+        const hits = cursor === 'body2' ? [] : BODY_HITS_BATCH1
+        const replyBody = () => {
+          if (res.writableEnded) return
+          sendJson(res, {
+            hits,
+            checked: cursor === 'body2' ? 240 : 120,
+            oldest: nowMs - (cursor === 'body2' ? 30 : 12) * 86400_000,
+            more: cursor !== 'body2',
+            next: cursor !== 'body2' ? 'body2' : '',
+            warnings: [],
+          })
+        }
+        if (delayNextBodyMs > 0) {
+          const d = delayNextBodyMs
+          delayNextBodyMs = 0
+          setTimeout(replyBody, d)
+        } else {
+          replyBody()
+        }
+        return
+      }
+
+      if (rest === 'agent-sessions/search/cancel' && req.method === 'POST') {
+        requests.push({ kind: 'body-cancel', sid })
+        return sendJson(res, { ok: true })
+      }
+
+      if (rest === 'agent-sessions/preview') {
+        const id = url.searchParams.get('session') || url.searchParams.get('id') || ''
+        const kind = url.searchParams.get('kind') || 'claude'
+        const hitLoc = url.searchParams.get('hit_loc') || ''
+        requests.push({ kind: 'preview', sid, id, agentKind: kind, hitLoc })
+        const item = ALL_BY_ID.get(`${kind}:${id}`)
+        if (!item) {
+          return sendJson(res, { id, kind, dir_exists: false, found: false })
+        }
+        const dirExists = item.dir !== DELETED_DIR
+        return sendJson(res, {
+          id: item.id,
+          kind: item.kind,
+          title: item.title,
+          dir: item.dir,
+          repo: item.repo,
+          worktree: item.worktree,
+          dir_exists: dirExists,
+          modified: item.modified,
+          turns: 14,
+          omitted_turns: 10,
+          has_gap: true,
+          first: { role: 'user', text: item.first || item.title },
+          tail: [
+            { role: 'user', text: '把桌面端双栏和移动端底部面板的样式都走现有主题变量。' },
+            { role: 'assistant', text: '已完成桌面 940 双栏与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量。' },
+            { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
+          ],
+          hit_context: hitLoc
+            ? [
+                { role: 'user', text: '旧版 Codex 的 SQLite 表里可能没有 thread_source 字段怎么办？' },
+                {
+                  role: 'assistant',
+                  text: '在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句。',
+                  is_hit: true,
+                },
+                { role: 'user', text: '很好，顺便把单元测试里旧 schema 的用例也补上。' },
+              ]
+            : undefined,
+          found: true,
+        })
+      }
+
+      if (rest === 'agents' && req.method === 'POST') {
+        void readBody(req).then((raw) => {
+          const body = JSON.parse(raw || '{}')
+          requests.push({ kind: 'start-agent', sid, body })
+          sendJson(res, { pane: 'w9:p1', prompt_sent: Boolean(body.first) })
+        })
+        return
+      }
+    }
+
+    return sendJson(res, {})
+  }
+
+  return { handler, requests }
+}
+
+const bin = findChromium()
+if (!bin || typeof WebSocket !== 'function') {
+  const msg = 'test-history-dialog-e2e: skipped (requires headless Chromium + Node 22+ WebSocket)'
+  if (requireBrowser) {
+    console.error(msg)
+    process.exit(1)
+  }
+  console.log(msg)
+  process.exit(0)
+}
+
+const serveDir = await appDist()
+const cacheBase = join(webDir, 'node_modules', '.cache', 'history-dialog-e2e')
+mkdirSync(cacheBase, { recursive: true })
+const chromeUserDataDir = mkdtempSync(join(cacheBase, 'chrome-'))
+if (shotsDirArg) mkdirSync(shotsDirArg, { recursive: true })
+
+const staticCache = new Map()
+const readStaticCached = (filePath) => {
+  let buf = staticCache.get(filePath)
+  if (!buf) {
+    buf = readFileSync(filePath)
+    staticCache.set(filePath, buf)
+  }
+  return buf
+}
+
+const { handler: apiHandler } = createMockServer()
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1')
+  if (url.pathname.startsWith('/api/')) return apiHandler(req, res)
+  let filePath = join(serveDir, url.pathname === '/' ? 'index.html' : url.pathname)
+  if (!existsSync(filePath) || extname(filePath) === '') filePath = join(serveDir, 'index.html')
+  const ext = extname(filePath)
+  const isHashedAsset = url.pathname.startsWith('/assets/')
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-store',
+  })
+  res.end(readStaticCached(filePath))
+})
+server.keepAliveTimeout = 120_000
+server.headersTimeout = 125_000
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+const proc = spawn(
+  bin,
+  [
+    '--headless',
+    '--disable-gpu',
+    '--no-sandbox',
+    `--user-data-dir=${chromeUserDataDir}`,
+    '--remote-debugging-port=0',
+    'about:blank',
+  ],
+  { stdio: ['ignore', 'ignore', 'pipe'] },
+)
+
+const endBrowser = () => {
+  try {
+    proc.kill('SIGKILL')
+  } catch {}
+}
+process.once('exit', endBrowser)
+for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) process.once(sig, () => process.exit(code))
+
+const pollDelay = (ms) => new Promise((r) => setTimeout(r, ms))
+let ws = null
+
+try {
+  let chromeStderr = ''
+  const wsUrl = await new Promise((resolveWs, rejectWs) => {
+    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${chromeStderr}`)), 60_000)
+    proc.stderr.on('data', (chunk) => {
+      chromeStderr = (chromeStderr + chunk.toString()).slice(-4096)
+      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chromeStderr)
+      if (m) {
+        clearTimeout(timer)
+        resolveWs(m[1])
+      }
+    })
+    proc.on('exit', (code, sig) => {
+      clearTimeout(timer)
+      rejectWs(new Error(`Chromium exited early (code=${code} sig=${sig}): ${chromeStderr}`))
+    })
+  })
+
+  const cdpPort = new URL(wsUrl).port
+  const target = await waitPageTarget(cdpPort, 20_000)
+  ws = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((resolveOpen, rejectOpen) => {
+    ws.addEventListener('open', resolveOpen, { once: true })
+    ws.addEventListener('error', rejectOpen, { once: true })
+  })
+
+  const pageTrouble = []
+  let nextId = 1
+  const pending = new Map()
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data))
+    if (msg.method === 'Runtime.exceptionThrown') {
+      pageTrouble.push(msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text)
+    }
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve: resP, reject: rejP } = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) rejP(new Error(msg.error.message))
+      else resP(msg.result)
+    }
+  })
+
+  const cdp = (method, params = {}) =>
+    new Promise((resP, rejP) => {
+      const id = nextId++
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejP(new Error(`CDP timeout: ${method}`))
+      }, 15_000)
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer)
+          resP(v)
+        },
+        reject: (e) => {
+          clearTimeout(timer)
+          rejP(e)
+        },
+      })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
+
+  await cdp('Page.enable')
+  await cdp('Runtime.enable')
+  await cdp('DOM.enable')
+
+  const evalJson = async (expr) => {
+    const r = await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
+    if (r.exceptionDetails) {
+      throw new Error(`Page eval error: ${r.exceptionDetails.text || JSON.stringify(r.exceptionDetails)}`)
+    }
+    return r.result?.value
+  }
+
+  const getRequests = async () => {
+    const r = await fetch(`${baseUrl}/api/__test/requests`)
+    return (await r.json()).requests
+  }
+
+  const setState = async (payload) => {
+    await fetch(`${baseUrl}/api/__test/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  const waitFor = async (expr, label, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (await evalJson(`Boolean(${expr})`)) return
+      await pollDelay(40)
+    }
+    const diag = await evalJson(`({
+      text: document.body?.innerText?.slice(0, 400),
+      active: document.activeElement?.tagName + '.' + document.activeElement?.className,
+    })`).catch(() => null)
+    throw new Error(`Timed out waiting for: ${label} (diag=${JSON.stringify(diag)} trouble=${JSON.stringify(pageTrouble.slice(-6))})`)
+  }
+
+  const dispatchKey = async ({ key, code, keyCode, modifiers = 0 }) => {
+    await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers })
+  }
+
+  const setInputValue = async (selector, val) => {
+    await evalJson(`(() => {
+      const inp = document.querySelector(${JSON.stringify(selector)});
+      if (!inp) throw new Error('missing input ' + ${JSON.stringify(selector)});
+      inp.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, ${JSON.stringify(val)});
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+  }
+
+  const shot = async (name) => {
+    if (!shotsDirArg) return
+    await pollDelay(120)
+    const { data } = await cdp('Page.captureScreenshot', { format: 'png' })
+    writeFileSync(join(shotsDirArg, `${name}.png`), Buffer.from(data, 'base64'))
+  }
+
+  const openHistory = async ({ lang, theme, width, height, mobile, warningsMode = 'none' }) => {
+    await setState({ lang, theme, warningsMode, clearRequests: true })
+    await cdp('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: mobile ? 2 : 1,
+      mobile,
+    })
+    await cdp('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+    await cdp('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: theme },
+        { name: 'pointer', value: mobile ? 'coarse' : 'fine' },
+        { name: 'hover', value: mobile ? 'none' : 'hover' },
+      ],
+    })
+    await cdp('Page.navigate', { url: `${baseUrl}/agents` })
+    await waitViewportReady(evalJson, width, height)
+    await waitFor(`document.querySelector('.agents-list, .convo-empty, .wb-rail') !== null`, 'agents page ready')
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, 'NewAgentDialog opened')
+    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+    await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, 'History rows rendered')
+    await pollDelay(80)
+  }
+
+  // Geometry & contrast audit helper run on every viewport/lang/theme combination
+  const checkGeometry = async (label, { width, mobile, inPreview = false }) => {
+    const g = await evalJson(`(() => {
+      const dlg = document.querySelector('.new-agent-dialog');
+      if (!dlg) return { ok: false, reason: 'no dialog' };
+      const dlgRect = dlg.getBoundingClientRect();
+      const body = dlg.querySelector('.hist-body');
+      const bar = dlg.querySelector('.hist-bar');
+      const foot = dlg.querySelector('.hist-foot');
+      const overflowX = [];
+      if (dlg.scrollWidth > dlg.clientWidth + 1) overflowX.push('dialog:' + dlg.scrollWidth + '>' + dlg.clientWidth);
+      if (dlgRect.left < -1 || dlgRect.right > window.innerWidth + 1) {
+        overflowX.push('dialog-bounds:' + Math.round(dlgRect.left) + '..' + Math.round(dlgRect.right) + ' vs ' + window.innerWidth);
+      }
+      if (body && body.scrollWidth > body.clientWidth + 1) overflowX.push('hist-body:' + body.scrollWidth + '>' + body.clientWidth);
+      if (bar && bar.scrollWidth > bar.clientWidth + 1) overflowX.push('hist-bar:' + bar.scrollWidth + '>' + bar.clientWidth);
+      if (foot && foot.scrollWidth > foot.clientWidth + 1) overflowX.push('hist-foot:' + foot.scrollWidth + '>' + foot.clientWidth);
+
+      // Equal control height in filter bar on desktop (> 900)
+      let barHeightDiff = 0;
+      if (bar) {
+        const searchRect = bar.querySelector('.hist-search')?.getBoundingClientRect();
+        const fltRects = [...bar.querySelectorAll('.hist-dd')].map((el) => el.getBoundingClientRect());
+        if (searchRect && fltRects.length === 3 && ${width > 900 ? 'true' : 'false'}) {
+          const hs = [searchRect.height, ...fltRects.map((r) => r.height)];
+          barHeightDiff = Math.max(...hs) - Math.min(...hs);
+        }
+      }
+
+      // Check visible rows are not squished into tiny vertical strips
+      const rows = [...dlg.querySelectorAll('.hist-row')].filter((el) => el.getClientRects().length > 0);
+      const squished = [];
+      for (const r of rows) {
+        const tt = r.querySelector('.hist-row-tt');
+        if (tt) {
+          const rr = tt.getBoundingClientRect();
+          if (rr.width < 60) squished.push('title-width:' + Math.round(rr.width));
+        }
+      }
+      const pvTitle = dlg.querySelector('.hist-pv-title');
+      if (pvTitle && pvTitle.getClientRects().length > 0) {
+        const pr = pvTitle.getBoundingClientRect();
+        if (pr.width < 120) squished.push('pv-title-width:' + Math.round(pr.width));
+      }
+
+      // Touch targets >= 44px on mobile (visual or ::after hit box)
+      const tinyTouch = [];
+      if (${mobile ? 'true' : 'false'}) {
+        const targets = [
+          ...dlg.querySelectorAll('.new-agent .seg [role="tab"]'),
+          ...dlg.querySelectorAll('.hist-dd'),
+          ...dlg.querySelectorAll('.hist-foot-acts button'),
+          ...dlg.querySelectorAll('.hist-back'),
+        ];
+        for (const el of targets) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          const after = getComputedStyle(el, '::after');
+          const hasAfter = after && after.content !== 'none' && after.position === 'absolute';
+          const effectiveH = hasAfter ? Math.max(r.height, parseFloat(after.height) || r.height) : r.height;
+          if (effectiveH < 43) {
+            tinyTouch.push((el.className || el.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(effectiveH));
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        rowCount: rows.length,
+        overflowX,
+        barHeightDiff,
+        squished,
+        tinyTouch,
+        hasPreview: Boolean(dlg.querySelector('.hist-pv')),
+      };
+    })()`)
+
+    assert.equal(g.ok, true, `${label}: dialog missing`)
+    assert.deepEqual(g.overflowX, [], `${label}: horizontal overflow detected: ${JSON.stringify(g.overflowX)}`)
+    assert.ok(g.barHeightDiff <= 1.5, `${label}: filter bar heights differ by ${g.barHeightDiff}px`)
+    assert.deepEqual(g.squished, [], `${label}: squished row titles: ${JSON.stringify(g.squished)}`)
+    assert.deepEqual(g.tinyTouch, [], `${label}: touch targets < 44px: ${JSON.stringify(g.tinyTouch)}`)
+    if (inPreview) {
+      assert.equal(g.hasPreview, true, `${label}: preview pane should be visible`)
+    }
+  }
+
+  // =========================================================================
+  // 1. Desktop functional & keyboard walkthrough (1440x900, zh-CN, light)
+  // =========================================================================
+  await openHistory({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, warningsMode: 'none' })
+  await checkGeometry('1440-zh-light-list', { width: 1440, mobile: false, inPreview: true })
+  await shot('1440-zh-light-list')
+
+  // Verify tab names, 5 agents (no pi), worktree formatting, running vs maybe-running pills
+  const basic = await evalJson(`({
+    tabs: [...document.querySelectorAll('.new-agent .seg [role="tab"]')].map((e) => e.textContent.trim()),
+    rowCount: document.querySelectorAll('.hist-row').length,
+    firstProj: document.querySelector('.hist-row .hist-row-proj')?.textContent?.trim(),
+    runningPills: [...document.querySelectorAll('.hist-run-pill')].map((e) => e.textContent.trim()),
+    primaryText: document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim(),
+    targetText: document.querySelector('.hist-foot-target')?.textContent?.trim(),
+    autoToggle: document.querySelector('.hist-auto-btn')?.textContent?.trim(),
+    loadMoreText: document.querySelector('.hist-more-btn')?.textContent?.trim(),
+    hasCopyBtn: Boolean(document.querySelector('.hist-pv-copy')),
+  })`)
+  assert.deepEqual(basic.tabs, ['新建对话', '历史对话'])
+  assert.equal(basic.rowCount, 5)
+  assert.ok(basic.firstProj.includes('corral-monorepo-workspace') && basic.firstProj.includes('wt-historical-conversations-redesign'), `worktree label: ${basic.firstProj}`)
+  assert.deepEqual(basic.runningPills, ['运行中', '可能运行中'])
+  // First item is running exact match -> primary button is "打开"
+  assert.equal(basic.primaryText, '打开')
+  assert.ok(basic.targetText.includes('dev-box-alpha') && basic.targetText.includes('main'), `footer target: ${basic.targetText}`)
+  assert.ok(basic.autoToggle.includes('1464'), `auto toggle count: ${basic.autoToggle}`)
+  assert.ok(basic.loadMoreText.includes('加载更早'), `load more button: ${basic.loadMoreText}`)
+  assert.equal(basic.hasCopyBtn, true, 'preview copy dir button must exist')
+
+  // Expand automated conversations section
+  await evalJson(`document.querySelector('.hist-auto-btn').click()`)
+  await waitFor(`document.querySelectorAll('.hist-auto-list .hist-row').length === 2`, 'auto conversations expanded')
+  // Collapse auto conversations again
+  await evalJson(`document.querySelector('.hist-auto-btn').click()`)
+  await waitFor(`document.querySelectorAll('.hist-auto-list .hist-row').length === 0`, 'auto conversations collapsed')
+
+  // Load page 2 pagination without duplicates
+  await evalJson(`document.querySelector('.hist-more-btn').click()`)
+  await waitFor(`document.querySelectorAll('.hist-row').length === 6`, 'page 2 appended')
+
+  // Select row 2 (Codex) via ArrowDown -> preview updates, Copy & Resume button shown
+  await evalJson(`document.querySelector('.hist-row').focus()`)
+  await dispatchKey({ key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 })
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('state_5.sqlite')`, 'ArrowDown selected Codex row')
+  assert.equal(await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim()`), '继续这个对话')
+  const hasCodexForkBtn = await evalJson(`[...document.querySelectorAll('.hist-foot-acts button[type="button"]')].some((b) => b.textContent.includes('复制一份'))`)
+  assert.equal(hasCodexForkBtn, true, 'Codex must show Copy & resume button')
+
+  // Click Copy & resume -> inline optional message box opens; Esc closes it without closing dialog
+  await evalJson(`[...document.querySelectorAll('.hist-foot-acts button[type="button"]')].find((b) => b.textContent.includes('复制一份')).click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-fork-box textarea'))`, 'inline fork composer opened')
+  await shot('1440-zh-light-fork')
+  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(`!document.querySelector('.hist-fork-box')`, 'Esc closed fork box')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open after Esc closes fork box')
+
+  // Select row 3 (OpenCode maybe-running) -> NO copy button, explanatory hint shown
+  await evalJson(`document.querySelectorAll('.hist-row')[2].click()`)
+  await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('OpenCode')`, 'OpenCode selected')
+  const hasOpenCodeForkBtn = await evalJson(`[...document.querySelectorAll('.hist-foot-acts button[type="button"]')].some((b) => b.textContent.includes('复制一份'))`)
+  assert.equal(hasOpenCodeForkBtn, false, 'OpenCode must NOT show Copy & resume button')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.hist-pv-notice.is-warn'))`), true, 'OpenCode maybe-running note shown')
+
+  // Select row 4 (Devin deleted dir) -> shows deleted dir notice, disables resume, keeps preview readable
+  await evalJson(`document.querySelectorAll('.hist-row')[3].click()`)
+  await waitFor(`document.querySelector('.hist-pv-notice.is-warn')?.textContent?.includes('原目录已不存在')`, 'deleted dir notice shown')
+  assert.equal(await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]').disabled`), true, 'resume must be disabled for deleted dir')
+  assert.equal(await evalJson(`document.querySelectorAll('.hist-pv-u, .hist-pv-a').length >= 2`), true, 'preview messages remain readable when dir deleted')
+
+  // Search + no flash while pending + Enter in search box triggers body search (button text synced)
+  await setState({ delayNextListMs: 250 })
+  await setInputValue('.hist-search input', 'PRAGMA')
+  // Immediately after typing, previous list stays visible (never flashes empty state)
+  assert.equal(await evalJson(`document.querySelectorAll('.hist-row').length >= 1`), true, 'must not flash empty while typing')
+  await waitFor(`document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.includes('正文')`, 'primary button synced to body search')
+
+  // Press Enter inside search input -> runs body search instead of launching!
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'body hits rendered with highlights')
+  // Verify search progress footer says "已查 … 还有更早的" + "继续查找"
+  const searchState = await evalJson(`({
+    progress: document.querySelector('.hist-foot-info')?.textContent?.trim(),
+    hasContBtn: Boolean(document.querySelector('.hist-foot-info .hist-lnk')),
+  })`)
+  assert.ok(searchState.progress.includes('已查') && searchState.progress.includes('还有更早'), `progress text: ${searchState.progress}`)
+  assert.equal(searchState.hasContBtn, true, 'Continue searching button present')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter in dirty search must NOT launch agent')
+
+  // Click the body hit row -> preview displays hit_context
+  await evalJson(`(() => {
+    const bodyRows = [...document.querySelectorAll('.hist-row')];
+    bodyRows[bodyRows.length - 1].click();
+  })()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv-hit-box .is-hit'))`, 'preview renders hit_context')
+  await shot('1440-zh-light-search')
+
+  // Check highlight contrast in light theme
+  const lightMarkColors = await evalJson(`(() => {
+    const m = document.querySelector('.hist-mark');
+    const cs = getComputedStyle(m);
+    return { fg: cs.color, bg: cs.backgroundColor };
+  })()`)
+  assert.notEqual(lightMarkColors.fg, lightMarkColors.bg, 'highlight fg and bg must differ in light mode')
+
+  // Changing search query while a body search is in-flight cancels the remote process
+  await setState({ clearRequests: true, delayNextBodyMs: 2500 })
+  await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
+  await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'in-flight body search active')
+  await setInputValue('.hist-search input', 'PRAGMA2')
+  await pollDelay(120)
+  assert.ok((await getRequests()).some((r) => r.kind === 'body-cancel'), 'changing query during in-flight body search must call body-search cancel')
+
+  // =========================================================================
+  // 2. Desktop Dark + Warnings Banner + Agent Dropdown open (1440x900, zh-CN, dark)
+  // =========================================================================
+  await openHistory({ lang: 'zh-CN', theme: 'dark', width: 1440, height: 900, mobile: false, warningsMode: 'missing_tools' })
+  await waitFor(`Boolean(document.querySelector('.hist-warn'))`, 'missing tools warnings banner rendered')
+  const warnText = await evalJson(`document.querySelector('.hist-warn')?.textContent?.trim()`)
+  assert.ok(warnText.includes('Codex') && warnText.includes('OpenCode'), `warnings must name skipped agents: ${warnText}`)
+  await checkGeometry('1440-zh-dark-list', { width: 1440, mobile: false, inPreview: true })
+  await shot('1440-zh-dark-list')
+
+  // Open Agent dropdown, verify 5 agents + icons + no pi + dark popover fg != bg
+  await evalJson(`document.querySelectorAll('.hist-dd')[0].click()`)
+  await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length === 6`, 'All + 5 agents in dropdown')
+  const dropInfo = await evalJson(`(() => {
+    const pop = document.querySelector('[role="menu"]');
+    const cs = getComputedStyle(pop);
+    const items = [...pop.querySelectorAll('[role="menuitem"]')];
+    return {
+      fg: cs.color,
+      bg: cs.backgroundColor,
+      names: items.map((e) => e.textContent.trim().toLowerCase()),
+      svgCount: pop.querySelectorAll('svg').length,
+    };
+  })()`)
+  assert.notEqual(dropInfo.fg, dropInfo.bg, 'popover fg and bg must differ in dark mode')
+  assert.ok(!dropInfo.names.includes('pi'), 'pi must not appear in agent dropdown')
+  assert.ok(dropInfo.svgCount >= 5, `agent dropdown must render icons for all 5 agents, got ${dropInfo.svgCount}`)
+  await shot('1440-zh-dark-dropdown')
+
+  // =========================================================================
+  // 3. Desktop English Light & Dark (1440x900)
+  // =========================================================================
+  await openHistory({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false })
+  await checkGeometry('1440-en-light-list', { width: 1440, mobile: false, inPreview: true })
+  await shot('1440-en-light-list')
+
+  await openHistory({ lang: 'en', theme: 'dark', width: 1440, height: 900, mobile: false })
+  await checkGeometry('1440-en-dark-list', { width: 1440, mobile: false, inPreview: true })
+  await shot('1440-en-dark-list')
+
+  // =========================================================================
+  // 4. Tablet 820x1024 (single column + in-dialog preview + Esc return preserving state)
+  // =========================================================================
+  await openHistory({ lang: 'zh-CN', theme: 'light', width: 820, height: 1024, mobile: false })
+  await checkGeometry('820-zh-light-list', { width: 820, mobile: false, inPreview: false })
+  await shot('820-zh-light-list')
+
+  // Type filter, click item -> enters preview page; Esc returns to list preserving query!
+  await setInputValue('.hist-search input', 'sqlite')
+  await waitFor(`document.querySelectorAll('.hist-row').length >= 1`, 'filtered row on 820')
+  await evalJson(`document.querySelector('.hist-row').click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, 'narrow preview page opened')
+  await checkGeometry('820-zh-light-preview', { width: 820, mobile: false, inPreview: true })
+  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  await waitFor(`!document.querySelector('.hist-back') && Boolean(document.querySelector('.hist-list'))`, 'Esc returned to list from preview')
+  assert.equal(await evalJson(`document.querySelector('.hist-search input').value`), 'sqlite', 'search query preserved on return from preview')
+
+  await openHistory({ lang: 'zh-CN', theme: 'dark', width: 820, height: 1024, mobile: false })
+  await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '820 dark preview')
+  await checkGeometry('820-zh-dark-preview', { width: 820, mobile: false, inPreview: true })
+  await shot('820-zh-dark-preview')
+
+  await openHistory({ lang: 'en', theme: 'light', width: 820, height: 1024, mobile: false })
+  await checkGeometry('820-en-light-list', { width: 820, mobile: false, inPreview: false })
+  await shot('820-en-light-list')
+
+  await openHistory({ lang: 'en', theme: 'dark', width: 820, height: 1024, mobile: false })
+  await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '820 en dark preview')
+  await checkGeometry('820-en-dark-preview', { width: 820, mobile: false, inPreview: true })
+  await shot('820-en-dark-preview')
+
+  // =========================================================================
+  // 5. Phone 390x844 (bottom sheet + >= 44px touch targets)
+  // =========================================================================
+  await openHistory({ lang: 'zh-CN', theme: 'light', width: 390, height: 844, mobile: true })
+  await checkGeometry('390-zh-light-list', { width: 390, mobile: true, inPreview: false })
+  await shot('390-zh-light-list')
+
+  await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '390 zh light preview')
+  await checkGeometry('390-zh-light-preview', { width: 390, mobile: true, inPreview: true })
+  await shot('390-zh-light-preview')
+
+  await openHistory({ lang: 'zh-CN', theme: 'dark', width: 390, height: 844, mobile: true })
+  await checkGeometry('390-zh-dark-list', { width: 390, mobile: true, inPreview: false })
+  await shot('390-zh-dark-list')
+
+  await openHistory({ lang: 'en', theme: 'light', width: 390, height: 844, mobile: true })
+  await checkGeometry('390-en-light-list', { width: 390, mobile: true, inPreview: false })
+  await shot('390-en-light-list')
+
+  await openHistory({ lang: 'en', theme: 'dark', width: 390, height: 844, mobile: true })
+  await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
+  await waitFor(`Boolean(document.querySelector('.hist-pv') && document.querySelector('.hist-back'))`, '390 en dark preview')
+  await checkGeometry('390-en-dark-preview', { width: 390, mobile: true, inPreview: true })
+  await shot('390-en-dark-preview')
+
+  assert.deepEqual(pageTrouble, [], `unexpected page exceptions: ${JSON.stringify(pageTrouble)}`)
+  console.log('history dialog Chromium E2E & geometry matrix (390/820/1440 x zh/en x light/dark): all checks passed')
+} finally {
+  if (ws) {
+    try {
+      ws.close()
+    } catch {}
+  }
+  endBrowser()
+  server.close()
+  removeTempDir(chromeUserDataDir)
+}

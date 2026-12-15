@@ -25,32 +25,32 @@ html.term-mode body { position: fixed; inset: 0; }
    switcher, conversation thread, side panels, popovers, dialogs). Matches
    app.css; excludes xterm's own viewport and .convo-panelwin-screen. */
 @media (forced-colors: none) {
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar {
     width: 8px; height: 8px;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-track,
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-corner {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-track,
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-corner {
     background: transparent;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb {
     min-height: 28px; border-radius: 999px; border: 2px solid transparent; background-clip: content-box;
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 14%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):hover::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 26%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:hover {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 42%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:active {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 56%, transparent);
   }
   @supports not selector(::-webkit-scrollbar) {
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code) {
       scrollbar-width: thin;
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 16%, transparent) transparent;
     }
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):is(:hover, :focus-within) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .hist-list, .hist-pv, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):is(:hover, :focus-within) {
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 34%, transparent) transparent;
     }
   }
@@ -4338,8 +4338,30 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    the narrow-screen query: this sheet loads after app.css, and the shared
    dialog overlay carries sheet-mode whatever the width. */
 .dialog.new-agent-dialog { max-width: min(520px, calc(100vw - 32px)); }
+.dialog.new-agent-dialog.is-history {
+  width: min(940px, calc(100vw - 48px));
+  max-width: min(940px, calc(100vw - 48px));
+  height: min(720px, calc(100dvh - 64px));
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.new-agent.is-history {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  gap: 0;
+  overflow: hidden;
+}
 @media (max-width: 520px) {
   .sheet-mode .dialog.new-agent-dialog { max-width: none; }
+  .sheet-mode .dialog.new-agent-dialog.is-history {
+    width: 100vw;
+    max-width: none;
+    height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px);
+    padding: 0;
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
+  }
   .dialog.new-agent-dialog .dialog-actions {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
@@ -4948,47 +4970,694 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-oldtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .new-agent-oldwhen { flex: none; color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); }
 .new-agent-wt-branch { margin-top: 6px; }
-.new-agent-resume { display: flex; flex-direction: column; gap: 10px; }
-.new-agent-search {
-  display: flex; align-items: center; gap: 8px; padding: 0 10px;
-  border: 1px solid var(--line); border-radius: var(--r); background: var(--bg-subtle);
+/* Historical conversations dual-pane & mobile preview browser ---------------- */
+.hist-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px 0;
+  min-width: 0;
 }
-.new-agent-search:focus-within { border-color: var(--accent, #3b6cf6); background: var(--surface); box-shadow: var(--focus); }
-.new-agent-search-ic { flex: none; color: var(--fg-3); }
-.new-agent-search input {
-  flex: 1; min-width: 0; height: 34px; border: 0; background: none; color: var(--fg);
-  font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub); outline: none; box-shadow: none;
+.hist-head.is-preview {
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
 }
-.new-agent-search input:focus,
-.new-agent-search input:focus-visible { outline: none; box-shadow: none; }
-.new-agent-search-clear { flex: none; padding: 2px; }
-.new-agent-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.new-agent-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.new-agent-subfilters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.new-agent-chip {
-  display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px;
-  border: 1px solid var(--line); border-radius: 999px; background: none; color: var(--fg-2);
-  font: inherit; font-size: var(--fs-note); line-height: var(--lh-note); cursor: pointer;
+.hist-head h2 {
+  flex: none;
+  margin: 0;
+  font-size: var(--fs-head);
+  line-height: var(--lh-head);
+  font-weight: 600;
+  color: var(--fg);
 }
-.new-agent-chip:hover { background: var(--bg-hover); color: var(--fg); }
-.new-agent-chip.is-on { border-color: var(--accent, #3b6cf6); background: var(--accent-soft, var(--bg-subtle)); color: var(--fg); font-weight: 500; }
-.new-agent-closed-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); cursor: pointer; }
-.new-agent-empty { margin: 8px 0; text-align: center; }
-.new-agent-resrow {
-  flex: none; display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 12px;
-  border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; text-align: left;
-  cursor: pointer; color: var(--fg); font-size: var(--fs-sub); line-height: var(--lh-sub);
+.hist-seg { flex: 0 1 auto; }
+.hist-seg button { white-space: nowrap; }
+.hist-close {
+  position: relative;
+  margin-left: auto;
+  flex: none;
+  color: var(--fg-2);
 }
-.new-agent-resrow:first-child { border-top: 0; }
-.new-agent-resrow:hover { background: var(--bg-hover); }
-.new-agent-resrow.on { background: var(--accent-soft, var(--bg-subtle)); }
-.new-agent-resrow:focus-visible { outline: none; box-shadow: var(--focus); position: relative; }
-.new-agent-res-ic { flex: none; display: inline-flex; align-items: center; padding-top: 2px; }
-.new-agent-res-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.new-agent-res-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.new-agent-res-sub { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
-.new-agent-res-snip { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); }
-.new-agent-res-dir { flex: 0 1 auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
+.hist-close:hover { color: var(--fg); }
+.hist-back {
+  position: relative;
+  flex: none;
+  color: var(--fg-2);
+}
+.hist-back:hover { color: var(--fg); }
+.hist-ic-left { transform: rotate(90deg); }
+.hist-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.hist-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 20px 12px;
+  min-width: 0;
+}
+.hist-search {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--h-input);
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  transition: border-color 0.12s var(--ease), box-shadow 0.12s var(--ease);
+}
+.hist-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus);
+}
+.hist-search-ic { flex: none; color: var(--fg-3); }
+.hist-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  outline: none;
+  box-shadow: none;
+}
+.hist-search input:focus,
+.hist-search input:focus-visible { outline: none; box-shadow: none; }
+.hist-search input::placeholder { color: var(--fg-3); }
+.hist-search-clear {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--fg-3);
+}
+.hist-search-clear::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+}
+.hist-search-clear:hover { color: var(--fg); }
+.hist-dds {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.hist-dd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: var(--h-input);
+  max-width: 180px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg-2);
+  font: inherit;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+.hist-dd:hover { background: var(--bg-hover); color: var(--fg); }
+.hist-dd:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
+.hist-dd.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-weight: 500;
+}
+.hist-dd > svg { flex: none; color: var(--fg-3); }
+.hist-dd-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hist-dates {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 0 20px 12px;
+}
+.hist-date-fld {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-2);
+}
+.hist-date-fld .input {
+  width: auto;
+  min-width: 140px;
+  height: var(--h-btn);
+  padding: 0 8px;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.hist-main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+  overflow: hidden;
+}
+.hist-main.is-list { grid-template-columns: minmax(0, 1fr); }
+.hist-main.is-list .hist-pvw { display: none; }
+.hist-main.is-preview { grid-template-columns: minmax(0, 1fr); border-top: 0; }
+.hist-main.is-preview .hist-list { display: none; }
+.hist-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 8px 12px;
+  border-right: 1px solid var(--line);
+}
+.hist-main.is-list .hist-list { border-right: 0; }
+.hist-warn { margin: 8px 8px 4px; }
+.hist-empty {
+  margin: 24px 12px;
+  text-align: center;
+}
+.hist-status {
+  margin: 8px 12px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-group { display: flex; flex-direction: column; }
+.hist-day {
+  position: sticky;
+  top: -4px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 4px;
+  background: var(--surface);
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+}
+.hist-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s var(--ease);
+}
+.hist-row:hover { background: var(--bg-hover); }
+.hist-row.on { background: var(--accent-soft); }
+.hist-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.hist-row-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding-top: 2px;
+}
+.hist-row-ic .agent-glyph { width: 16px; height: 16px; }
+.hist-row-bd {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hist-row-t1 {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.hist-row-tt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 500;
+  color: var(--fg);
+}
+.hist-row-meta {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hist-run-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.hist-run-pill.is-maybe {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+.hist-row-wh {
+  flex: none;
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  white-space: nowrap;
+}
+.hist-row-t2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.hist-row-k {
+  color: var(--fg-3);
+  margin-right: 6px;
+}
+.hist-row-t3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-row-t3 > svg { flex: none; }
+.hist-row-proj {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.hist-row-sep {
+  flex: none;
+  color: var(--fg-3);
+}
+.hist-row-repo {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hist-row-wt {
+  flex: 0 0 auto;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hist-mark {
+  background: color-mix(in srgb, var(--warn) 26%, transparent);
+  color: var(--fg);
+  padding: 0 2px;
+  border-radius: var(--r-xs);
+  font-weight: 500;
+}
+.hist-auto-wrap {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+}
+.hist-auto-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  text-align: left;
+  cursor: pointer;
+}
+.hist-auto-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.hist-auto-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.hist-auto-caret {
+  flex: none;
+  color: var(--fg-3);
+  transform: rotate(-90deg);
+  transition: transform 0.14s var(--ease);
+}
+.hist-auto-caret.is-open { transform: rotate(0deg); }
+.hist-auto-n { color: var(--fg-3); }
+.hist-auto-list { display: flex; flex-direction: column; }
+.hist-more-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+  margin-top: 4px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--accent-text);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  font-weight: 500;
+  cursor: pointer;
+}
+.hist-more-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.hist-more-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.hist-more-btn:disabled { opacity: 0.55; cursor: default; }
+.hist-body-cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: calc(100% - 16px);
+  min-height: 36px;
+  margin: 8px 8px 4px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--bg-subtle);
+  color: var(--accent-text);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  font-weight: 500;
+  cursor: pointer;
+}
+.hist-body-cta:hover { background: var(--bg-hover); border-color: var(--accent); }
+.hist-body-cta:focus-visible { outline: none; box-shadow: var(--focus); }
+.hist-foot-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 12px 12px 8px;
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-lnk {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hist-lnk:hover { text-decoration: underline; }
+.hist-lnk:focus-visible { outline: none; box-shadow: var(--focus); border-radius: var(--r-xs); }
+
+/* Right preview pane */
+.hist-pvw {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+}
+.hist-pv {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.hist-pv-empty {
+  align-items: center;
+  justify-content: center;
+}
+.hist-pv-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hist-pv-title {
+  font-size: var(--fs-h3);
+  line-height: var(--lh-h3);
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.hist-pv-meta {
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-pv-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 2px;
+}
+.hist-pv-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-pv-copy {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--fg-3);
+}
+.hist-pv-copy::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+}
+.hist-pv-copy:hover { color: var(--fg); }
+.hist-pv-notice {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-pv-notice.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--fg);
+}
+.hist-pv-msgs {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.hist-pv-hit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
+}
+.hist-pv-lb,
+.hist-pv-gap {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-3);
+}
+.hist-pv-gap { text-align: center; padding: 2px 0; }
+.hist-pv-u {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 8px 12px;
+  border-radius: var(--r-lg);
+  background: var(--bg-subtle);
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hist-pv-a {
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hist-pv-u.is-hit,
+.hist-pv-a.is-hit {
+  padding: 8px 10px;
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.hist-pv-loading { margin: 0; }
+.hist-fork-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.hist-fork-box .hint { margin: 0; }
+
+/* History footer */
+.hist-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.hist-foot-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.hist-target-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  cursor: pointer;
+}
+.hist-target-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
+.hist-target-btn:focus-visible { outline: none; box-shadow: var(--focus); }
+.hist-target-btn > svg { flex: none; color: var(--fg-3); }
+.hist-target-txt,
+.hist-target-static {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hist-foot-acts {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hist-foot-acts > .btn { white-space: nowrap; }
+
+@media (max-width: 700px) {
+  .hist-head {
+    gap: 10px;
+    padding: 14px 16px 0;
+  }
+  .hist-bar {
+    flex-wrap: wrap;
+    padding: 12px 16px;
+  }
+  .hist-search {
+    flex: 1 0 100%;
+    height: 44px;
+  }
+  .hist-search input {
+    font-size: var(--fs-input-touch);
+  }
+  .hist-dds {
+    flex: 1 0 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .hist-dd {
+    max-width: none;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 8px;
+  }
+  .hist-dates { padding: 0 16px 12px; }
+  .hist-row { min-height: 44px; padding: 10px 10px; }
+  .hist-auto-btn,
+  .hist-more-btn,
+  .hist-body-cta { min-height: 44px; }
+  .hist-close,
+  .hist-back { min-width: 44px; min-height: 44px; }
+  .hist-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 16px 16px;
+  }
+  .hist-foot-target {
+    justify-content: flex-start;
+  }
+  .hist-target-btn { min-height: 36px; margin-left: 0; padding: 4px 0; }
+  .hist-foot-acts {
+    display: flex;
+    width: 100%;
+    gap: 8px;
+  }
+  .hist-foot-acts > .btn {
+    flex: 1 1 0;
+    min-height: 44px;
+    justify-content: center;
+  }
+}
 .convo-models-search {
   display: flex; align-items: center; gap: 6px; padding: 4px 8px; margin: 2px 4px 6px;
   border: 1px solid var(--term-line); border-radius: var(--r-sm); background: var(--term-surface, var(--term-bg));

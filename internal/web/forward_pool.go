@@ -616,6 +616,7 @@ func (s *Server) Close() {
 		s.tmuxWatch.shutdown()
 		s.herdrCmds.close()
 		s.agentWorktrees.shutdown()
+		s.agentBodySearch.cancelAll()
 		if s.events != nil {
 			s.events.Close()
 		}
