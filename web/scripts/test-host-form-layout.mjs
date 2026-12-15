@@ -385,6 +385,8 @@ try {
     return r.result.value
   }
   await cdp('Page.enable')
+  // A headless window without focus fires no focus/blur events at all; a person's window has focus.
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
   await cdp('Runtime.enable')
 
   const setViewport = async (width, height, touch, theme = 'light') => {
@@ -621,21 +623,22 @@ try {
 
       // Verify paste user@host:port auto-split still works on 390 light
       if (theme === 'light' && vp.name === '390') {
-        const splitRes = await evalJson(`(async () => {
-          const addr = document.getElementById('h-addr');
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          setter.call(addr, 'alice@dev.example.com:2222');
-          addr.dispatchEvent(new Event('input', { bubbles: true }));
-          await new Promise((r) => setTimeout(r, 30));
-          addr.focus();
-          addr.blur();
-          await new Promise((r) => setTimeout(r, 50));
-          return {
-            address: document.getElementById('h-addr').value,
-            username: document.getElementById('h-user').value,
-            port: document.getElementById('h-port').value,
-          };
-        })()`)
+        // As a person does it: focus the field, put the text in, leave with Tab.
+        await evalJson(`(() => { const a = document.getElementById('h-addr'); a.focus(); a.select(); return document.activeElement === a })()`)
+        await cdp('Input.insertText', { text: 'alice@dev.example.com:2222' })
+        const key = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }
+        await cdp('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key })
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
+        const readSplit = () => evalJson(`({
+          address: document.getElementById('h-addr').value,
+          username: document.getElementById('h-user').value,
+          port: document.getElementById('h-port').value,
+        })`)
+        let splitRes = await readSplit()
+        for (const until = Date.now() + 5000; splitRes.username !== 'alice' && Date.now() < until; ) {
+          await new Promise((r) => setTimeout(r, 50))
+          splitRes = await readSplit()
+        }
         assert.deepEqual(splitRes, { address: 'dev.example.com', username: 'alice', port: '2222' }, 'splitAddress still splits user@host:port on blur')
       }
 
