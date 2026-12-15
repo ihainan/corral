@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -360,14 +360,24 @@ window.__measureAt = function(containerWidth, theme) {
       assert.ok(overlapX <= 0.5 || overlapY <= 0.5, `${label}: rectangles overlap by ${overlapX.toFixed(1)}x${overlapY.toFixed(1)}px`)
     }
 
+    const evalJson = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
+      return r.result.value
+    }
+    const setViewport = async (width, height, mobile) => {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 2,
+        mobile,
+      })
+      await waitViewportReady(evalJson, width, height, { mobile })
+    }
+
     // Desktop viewport (1280px) so container widths 320/390/680/1000 are exercised
     // even when viewport @media (max-width: 640px) does NOT match.
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 2,
-      mobile: false,
-    })
+    await setViewport(1280, 800, false)
 
     const widths = [320, 390, 680, 1000]
     for (const theme of ['light', 'dark']) {

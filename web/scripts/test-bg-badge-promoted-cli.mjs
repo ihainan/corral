@@ -13,7 +13,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import { build as viteBuild } from 'vite'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -496,6 +496,7 @@ try {
         { name: 'prefers-color-scheme', value: theme },
       ],
     })
+    await waitViewportReady(evalJson, width, height, { mobile })
   }
 
   const openChat = async ({ scenario, lang, theme, width, height, mobile, expectStrip = true }) => {
@@ -508,8 +509,7 @@ try {
         : `document.querySelector('.convo-bar') && document.querySelector('.convo-bar-bg')`,
       `${scenario} ${lang} ${theme} ${width}x${height}: convo header mounted`,
     )
-    // Give React one extra poll/render frame to settle bgSummary & runningItems together.
-    await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+    await waitViewportReady(evalJson, width, height, { mobile })
   }
 
   const inspectDom = async () =>

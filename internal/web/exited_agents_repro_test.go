@@ -93,6 +93,7 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 // so the exit code / signal must be captured before the pane disappears and cleaned
 // up once collected by Corral.
 func TestRepro1_TmuxDefaultPathCapturesExitCodeBeforePaneDisappears(t *testing.T) {
+	requireExitedRealTmux(t)
 	sockPath, baseEnv := startIsolatedTmuxServer(t)
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")

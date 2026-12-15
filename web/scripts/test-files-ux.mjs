@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript-api'
 import { build as viteBuild } from 'vite'
-import { waitPageTarget } from './cdp-target.mjs'
+import { waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -756,6 +756,7 @@ async function runBrowserTests(bin) {
               { name: 'hover', value: 'hover' },
             ],
       })
+      await waitViewportReady(evalJson, width, height, { mobile: touch })
     }
 
     await cdp('Page.enable')
@@ -1432,17 +1433,23 @@ async function runBrowserTests(bin) {
     await setViewport(820, 1180, true)
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('[data-name="alpha-dir"]')`, 'tablet sample dir mounted')
-    const tabletMetrics = await evalJson(`(() => {
-      const dlg = document.querySelector('.dialog.files-dialog');
-      const r = dlg.getBoundingClientRect();
-      const rootCrumb = document.querySelector('.files-crumbs > .crumb');
-      const cr = rootCrumb.getBoundingClientRect();
-      const twisty = document.querySelector('[data-name="alpha-dir"] .files-twisty-btn');
-      const tr = twisty.getBoundingClientRect();
-      const more = document.querySelector('[data-name="alpha-dir"] .files-more');
-      const mr = more.getBoundingClientRect();
-      return { dlgH: Math.round(r.height), crumbW: Math.round(cr.width), crumbH: Math.round(cr.height), twistyW: Math.round(tr.width), twistyH: Math.round(tr.height), moreW: Math.round(mr.width), moreH: Math.round(mr.height) };
-    })()`)
+    await waitViewportReady(evalJson, 820, 1180, { mobile: true })
+    const tabletMetrics = await waitGeometryStable(
+      evalJson,
+      `(() => {
+        const dlg = document.querySelector('.dialog.files-dialog');
+        const rootCrumb = document.querySelector('.files-crumbs > .crumb');
+        const twisty = document.querySelector('[data-name="alpha-dir"] .files-twisty-btn');
+        const more = document.querySelector('[data-name="alpha-dir"] .files-more');
+        if (!dlg || !rootCrumb || !twisty || !more) return null;
+        const r = dlg.getBoundingClientRect();
+        const cr = rootCrumb.getBoundingClientRect();
+        const tr = twisty.getBoundingClientRect();
+        const mr = more.getBoundingClientRect();
+        return { dlgTop: Math.round(r.top), dlgH: Math.round(r.height), crumbW: Math.round(cr.width), crumbH: Math.round(cr.height), twistyW: Math.round(tr.width), twistyH: Math.round(tr.height), moreW: Math.round(mr.width), moreH: Math.round(mr.height) };
+      })()`,
+      'tablet 820 FilesDialog geometry',
+    )
     assert.ok(tabletMetrics.dlgH > 750, `L3: tablet portrait FilesDialog must be taller than 680px (got ${tabletMetrics.dlgH}px)`)
     assert.ok(tabletMetrics.crumbW >= 44 && tabletMetrics.crumbH >= 44, `M6: root '/' crumb must be >= 44x44 on touch (got ${tabletMetrics.crumbW}x${tabletMetrics.crumbH})`)
     assert.ok(tabletMetrics.twistyW >= 44 && tabletMetrics.twistyH >= 44, `M1: twisty button must be >= 44x44 on touch (got ${tabletMetrics.twistyW}x${tabletMetrics.twistyH})`)
@@ -1462,6 +1469,17 @@ async function runBrowserTests(bin) {
     await evalJson(`localStorage.removeItem('corral.preview.wrap')`)
     await cdp('Page.navigate', { url: `${baseUrl}/t/sess-1?files=1` })
     await waitFor(`document.querySelector('[data-name="alpha-dir"]')`, 'phone sample dir mounted')
+    await waitViewportReady(evalJson, 390, 844, { mobile: true })
+    await waitGeometryStable(
+      evalJson,
+      `(() => {
+        const dlg = document.querySelector('.dialog.files-dialog');
+        if (!dlg) return null;
+        const r = dlg.getBoundingClientRect();
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+      })()`,
+      'phone 390 FilesDialog geometry',
+    )
     await assertAllButtons44('.files-dialog', 'phone-390 files-dialog')
 
     // #8: Check picture prev/next + expanded inline Retry + cut banner + binary error buttons on 390px touch!
