@@ -1,6 +1,6 @@
 import type { ConvoEntry, ConvoPart, ConvoTool } from './conversation'
 import type { Item } from './convoItems'
-import { isParallelSubagentTool, parseIsoMs, selectActiveStep } from './activeStep'
+import { isParallelSubagentTool, isTaskToolName, parseIsoMs, selectActiveStep } from './activeStep'
 
 export interface RunningBarInfo {
   toolLabel: string
@@ -311,6 +311,7 @@ export function hasCompletedWorkContent(it: Extract<Item, { kind: 'work' }>): bo
   for (const x of it.steps) {
     if ('role' in x) return true
     if (x.tool) {
+      if (isTaskToolName(x.tool.name) && !x.tool.error) continue
       if (x.tool.done) return true
       if (isParallelSubagentTool(x.tool) && !!x.tool.title) {
         subagentDispatches++

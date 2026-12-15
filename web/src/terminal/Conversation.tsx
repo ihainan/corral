@@ -68,7 +68,8 @@ import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessio
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, describeEditsBadge, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, underWay, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, underWay, verbOf, type Category, type Edits, type Item, type Verb } from './convoItems'
+import { collectVisibleWorkSteps, resolveWorkHeaderText, type VisibleStepEntry } from './workGroup'
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
@@ -10636,7 +10637,35 @@ function SubagentBatch({
   )
 }
 
-function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
+function childRowTextCandidates(entry: VisibleStepEntry): string[] {
+  if (entry.isTool && entry.tool) {
+    const tl = entry.tool
+    const v = verbOf(tl.name)
+    const obj = object(tl)
+    const verbText = tl.stdin ? stdinSaid(tl.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tl.name)
+    const told = !tl.stdin && v === 'cmd' && !!tl.title?.trim() && obj.text === tl.title
+    const full = [verbText, obj.text].filter(Boolean).join(' ')
+    return told ? [obj.text, full] : [full]
+  }
+  if (entry.isThinking) {
+    const raw = (entry.step as ConvoPart).text ?? ''
+    const ttl = thoughtTitle(raw)
+    return ttl ? [ttl, t('convo.thinking')] : [t('convo.thinking')]
+  }
+  if (entry.isNote) {
+    const e = entry.step as ConvoEntry
+    const out: string[] = []
+    if (e.role === 'summary') out.push(t('convo.summary'))
+    const evText = e.parts[0]?.event?.text
+    if (evText) out.push(evText)
+    const nt = noteText(e)
+    if (nt) out.push(nt)
+    return out
+  }
+  return []
+}
+
+function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
   const runbarShown = useContext(RunbarShown)
@@ -10646,17 +10675,60 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   // completed steps instead (expanding the group still reveals the live step).
   const hideLiveInHead = runbarShown && it.live && it.moving && !!busy
   const showBusyInHead = !!busy && !hideLiveInHead
-  const tools = it.steps.flatMap((s) => (!isNote(s) && s.tool ? [s.tool] : []))
+  const vis = useMemo(
+    () =>
+      collectVisibleWorkSteps(it.steps, {
+        busy,
+        showBusyInHead,
+        live: it.live,
+        moving: it.moving,
+        partKeyOf: getPartKey,
+      }),
+    [it.steps, busy, showBusyInHead, it.live, it.moving],
+  )
+  const solo = vis.solo
+  // When a solo tool transitions into a multi-step group (Step 2 arrives),
+  // preserve an already-expanded step's open output and scroll position;
+  // otherwise keep the newly formed group collapsed.
+  const prevSoloRef = useRef<{ storageKey: string } | null>(null)
+  const autoOpenFromSolo =
+    !solo &&
+    !openProp &&
+    !!prevSoloRef.current &&
+    toolShown.get(prevSoloRef.current.storageKey)?.open === true
+  const open = openProp || autoOpenFromSolo
+  useLayoutEffect(() => {
+    if (solo) {
+      prevSoloRef.current = { storageKey: solo.storageKey }
+      return
+    }
+    const prevSolo = prevSoloRef.current
+    prevSoloRef.current = null
+    if (autoOpenFromSolo && prevSolo) {
+      onToggle(it.key, true)
+      const boxEl = workEl?.closest<HTMLElement>('.convo-scroll') ?? null
+      if (boxEl && workEl) {
+        const atBottom = boxEl.scrollHeight - boxEl.scrollTop - boxEl.clientHeight < 48
+        if (!atBottom) {
+          queueMicrotask(() => {
+            if (!workEl.isConnected || !boxEl.isConnected) return
+            const stillNotBottom = boxEl.scrollHeight - boxEl.scrollTop - boxEl.clientHeight >= 48
+            if (!stillNotBottom) return
+            const firstStep = workEl.querySelector<HTMLElement>('.convo-work-body > .convo-step')
+            if (!firstStep) return
+            const delta = firstStep.getBoundingClientRect().top - workEl.getBoundingClientRect().top
+            if (delta > 0.5) boxEl.scrollTop += delta
+          })
+        }
+      }
+    }
+  }, [solo, autoOpenFromSolo, it.key, onToggle, workEl])
+
+  const tools = vis.visibleSteps.flatMap((e) => (e.isTool && e.tool ? [e.tool] : []))
   const summaryTools = hideLiveInHead ? tools.filter((tl) => !!tl.done) : tools
   const counts = new Map<Category, number>()
   for (const tl of summaryTools) counts.set(category(tl.name), (counts.get(category(tl.name)) ?? 0) + 1)
   const order: Category[] = ['edit', 'cmd', 'read', 'search', 'web', 'agent', 'other']
-  // (What it did, named where a name says more than a count: the files it
-  // changed, the one command it ran; counts for the rest.)
-  const sum = order
-    .filter((c) => counts.has(c))
-    .map((c) => said(c, summaryTools.filter((tl) => category(tl.name) === c)))
-    .join(t('convo.sep'))
   const failedOnes = summaryTools.filter((tl) => tl.error && !tl.rejected)
   const dedupCalls = deduplicateToolCalls(summaryTools, category)
   const failed = dedupCalls.filter((c) => c.error && !c.rejected).length
@@ -10664,9 +10736,8 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   const now = useTick(showBusyInHead)
   // (Of thinking only: that it thought, and the start of it.)
   const thought = !summaryTools.length
-    ? it.steps.find((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && (!hideLiveInHead || (x !== busy && !!x.text?.trim())))
+    ? vis.visibleSteps.find((e) => e.isThinking && (!hideLiveInHead || !e.isBusy))?.step as ConvoPart | undefined
     : undefined
-  const head = sum ? '' : thought ? t('convo.thinking') : it.live && !hideLiveInHead ? t('convo.workingNow') : t('convo.steps')
   // While a step is under way, the line says it (what it runs, for how long);
   // the counts come back once it is done.
   const waitSince = useContext(WaitSince)
@@ -10677,7 +10748,7 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   const since = asks && waitSince && waitSince > 0 ? waitSince : rawSince
   // (At work between its steps — "Working", no step under way: the same
   // light over its word as over a step's, not a word that looks left behind. 11-14.)
-  const between = !showBusyInHead && !hideLiveInHead && !!it.live && !thought && !sum
+  const between = !showBusyInHead && !hideLiveInHead && !!it.live && !thought && !summaryTools.length
   const [shine, setShine] = useState<HTMLSpanElement | null>(null)
   useRunWhileSeen(shine, (showBusyInHead && !asks) || between)
   const secs = since > 0 && now >= since ? duration(now - since) : ''
@@ -10689,17 +10760,46 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   const subReadOnlyHint = useContext(SubReadOnlyHint)
   const sent = useMemo(
     () => deduplicateSubagentTools(tools.filter((tl) => isSubagentDispatchTool(tl))),
-    [it.steps],
+    [vis.visibleSteps],
   )
   const hasSubBatch = sent.length >= 2
-  const pureSubagent = isPureSubagentWorkGroup(it.steps)
+  const pureSubagent = isPureSubagentWorkGroup(vis.visibleSteps.map((e) => e.step))
   const lastThought = summaryTools.length
-    ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim() && (!hideLiveInHead || x !== busy))
+    ? (vis.visibleSteps.findLast((e) => e.isThinking && (!hideLiveInHead || !e.isBusy))?.step as ConvoPart | undefined)
     : undefined
   const previewThoughtText = !showBusyInHead ? (thought?.text ?? (!open ? lastThought?.text ?? '' : '')) : ''
   const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
   const shownThoughtText = thought ? (previewTr.status === 'done' && previewTr.text ? previewTr.text : thought.text ?? '') : ''
   const shownLastThoughtText = lastThought ? (previewTr.status === 'done' && previewTr.text ? previewTr.text : lastThought.text ?? '') : ''
+  const childRowTexts = useMemo(() => {
+    if (!open) return []
+    const texts: string[] = []
+    for (const entry of vis.bodySteps) {
+      texts.push(...childRowTextCandidates(entry))
+    }
+    if (thought && shownThoughtText) {
+      const ttl = thoughtTitle(shownThoughtText)
+      if (ttl) texts.push(ttl)
+    }
+    return texts
+  }, [open, vis.bodySteps, thought, shownThoughtText])
+  const resolvedHead = resolveWorkHeaderText({
+    open,
+    summaryTools,
+    thoughtTitleText: thought ? thoughtTitle(shownThoughtText) : undefined,
+    thoughtCount: vis.bodySteps.filter((e) => e.isThinking).length,
+    noteCount: vis.bodySteps.filter((e) => e.isNote).length,
+    childRowTexts,
+    fallbackHead: it.live && !hideLiveInHead ? t('convo.workingNow') : t('convo.steps'),
+    categoryOf: category,
+    saidOf: said,
+    countOf: count,
+    sep: t('convo.sep'),
+    thinkingLabel: t('convo.thinking'),
+    thinkingCountLabel: (n) => t(n === 1 ? 'convo.n.thinking1' : 'convo.n.thinking', { n }),
+    noteCountLabel: (n) => t(n === 1 ? 'convo.n.text1' : 'convo.n.text', { n }),
+    stepsLabel: t('convo.steps'),
+  })
   // The line's mark, from what its words say: the step under way (or waited
   // on); thinking; else the kind its counts name first.
   const first = order.find((c) => counts.has(c))
@@ -10714,22 +10814,34 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
       </div>
     )
   }
-  // One step, done, nothing else in it: the step itself — not a line saying
-  // it, opened on the same line again (11-14: "清理并类型检查 ⌄", then
-  // "清理并类型检查" under it). Hooks above it all run first.
-  const solo = !busy && !it.live && it.steps.length === 1 && !isNote(it.steps[0]) && !!it.steps[0].tool
-  if (solo)
+  // Single visible tool step (done, waiting for approval, or running without
+  // the bottom status bar): render ToolRow directly without a redundant group
+  // header, regardless of whether the turn is still live.
+  if (solo && solo.tool) {
+    const soloMeta: ToolRowStatusMeta | undefined =
+      vis.soloStatus === 'waiting'
+        ? { kind: 'waiting', text: waitText(solo.tool), secs: since > 0 && now >= since ? duration(now - since) : '' }
+        : vis.soloStatus === 'running'
+          ? { kind: 'running', text: liveText(solo.tool), secs }
+          : undefined
     return (
-      <div className="convo-work is-solo" data-work={it.key}>
-        <ToolRow tool={(it.steps[0] as ConvoPart).tool!} onCopy={onCopy} live={false} />
+      <div ref={setWorkEl} className="convo-work is-solo" data-work={it.key}>
+        <ToolRow
+          key={solo.key}
+          storageKey={solo.storageKey}
+          tool={solo.tool}
+          onCopy={onCopy}
+          live={false}
+          statusMeta={soloMeta}
+        />
       </div>
     )
+  }
   // (Nothing yet to open — the agent just begun, its step under way said on this line: a line, not a
   // button that opens on nothing. 11-13: "Working ›" opened on an empty run every time.)
-  const shows = it.steps.some((x) => isNote(x) || (x !== busy && (!!x.tool || x.kind === 'thinking')))
-  if (!shows)
+  if (vis.bodySteps.length === 0)
     return (
-      <div className="convo-work" data-work={it.key}>
+      <div ref={setWorkEl} className="convo-work" data-work={it.key}>
         <div className={'convo-work-head is-static' + ((showBusyInHead && !asks) || between ? ' is-live' : '')}>
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
           {showBusyInHead && asks ? (
@@ -10744,11 +10856,11 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
             </span>
           ) : between ? (
             <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{head}</span>
+              <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span>
               <LiveFigures secs="" live={!!it.live} thinking={false} />
             </span>
           ) : (
-            <span className="convo-work-text">{head || sum}</span>
+            <span className="convo-work-text">{resolvedHead.text}</span>
           )}
         </div>
       </div>
@@ -10769,10 +10881,10 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
             <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
           </span>
         ) : (
-          <span className={'convo-work-text' + (thought ? ' is-thought' : '')}>
+          <span className={'convo-work-text' + (resolvedHead.isThoughtTitle ? ' is-thought' : '')}>
             {/* (Thinking: the mark says it was; the words are its first line.) */}
-            {thought && thoughtTitle(shownThoughtText) && <span className="sr-only">{head} </span>}
-            {thought ? thoughtTitle(shownThoughtText) || head : between ? <span ref={setShine} className="convo-shimmer">{head}</span> : head || sum}
+            {resolvedHead.isThoughtTitle && <span className="sr-only">{t('convo.thinking')} </span>}
+            {between ? <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span> : resolvedHead.text}
             {failed > 0 && (
               <>
                 {t('convo.sep')}
@@ -10813,27 +10925,31 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
       )}
       {open && (
         <div className="convo-work-body">
-          {it.steps.map((s, i) =>
-            isNote(s) ? (
-              s.role === 'summary' ? (
-                <ListItem key={i} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={noShow} />
-              ) : (
-                s.parts[0]?.event ? (
-                  <EventNote key={i} ev={s.parts[0].event} />
-                ) : s.parts.some((x) => x.shell) ? (
-                  <NoteParts key={i} e={s} onCopy={onCopy} />
-                ) : s.parts[0]?.trouble ? (
-                  <TroubleNote key={i + ':' + troubleKey(s.parts[0].trouble!)} t={s.parts[0].trouble!} />
-                ) : (
-                  <p key={i} className="convo-note">{noteText(s)}</p>
-                )
-              )
-            ) : s.tool ? (
-              <ToolRow key={i} tool={s.tool} onCopy={onCopy} live={s === busy && showBusyInHead} />
-            ) : s.kind === 'thinking' ? (
-              <Thinking key={i} text={s.text ?? ''} live={s === busy} />
-            ) : null,
-          )}
+          {vis.bodySteps.map((entry) => {
+            const s = entry.step
+            if (isNote(s)) {
+              if (s.role === 'summary') {
+                return <ListItem key={entry.key} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={noShow} />
+              }
+              if (s.parts[0]?.event) {
+                return <EventNote key={entry.key} ev={s.parts[0].event} />
+              }
+              if (s.parts.some((x) => x.shell)) {
+                return <NoteParts key={entry.key} e={s} onCopy={onCopy} />
+              }
+              if (s.parts[0]?.trouble) {
+                return <TroubleNote key={entry.key} t={s.parts[0].trouble!} />
+              }
+              return <p key={entry.key} className="convo-note">{noteText(s)}</p>
+            }
+            if (entry.isTool && entry.tool) {
+              return <ToolRow key={entry.key} storageKey={entry.storageKey} tool={entry.tool} onCopy={onCopy} live={false} />
+            }
+            if (entry.isThinking) {
+              return <Thinking key={entry.key} text={s.text ?? ''} live={false} />
+            }
+            return null
+          })}
         </div>
       )}
     </div>
@@ -11154,20 +11270,23 @@ export function thoughtTitle(text: string): string {
 // Of a command that failed, its exit code (Claude Code's result begins so).
 const exitCode = (tool: ConvoTool) => (tool.error ? /^Exit code (\d{1,3})\b/.exec(tool.result ?? '')?.[1] : undefined)
 
-function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) => void; live?: boolean }) {
+type ToolRowStatusMeta = { kind: 'waiting' | 'running'; text: string; secs?: string }
+
+function ToolRow({ tool, storageKey, onCopy, live, statusMeta }: { tool: ConvoTool; storageKey?: string; onCopy: (s: string) => void; live?: boolean; statusMeta?: ToolRowStatusMeta }) {
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
   const openAll = useContext(OpenAllOf)
   const wantFull = openAll >= 2
+  const keyId = storageKey || tool.id || ''
   // (Opened or shown in full: kept by the call, so it is so when its
   // conversation is shown again, as where it was read is; Ctrl+O level 2
   // overrides to open+full and cycling resets manual overrides.)
   const [openManual, setOpenManual] = useState<boolean | null>(() => {
-    const kept = toolShown.get(tool.id ?? '')
+    const kept = toolShown.get(keyId)
     return kept ? kept.open : null
   })
   const [fullManual, setFullManual] = useState<boolean | null>(() => {
-    const kept = toolShown.get(tool.id ?? '')
+    const kept = toolShown.get(keyId)
     return kept ? kept.full : null
   })
   const prevOpenAll = useRef(openAll)
@@ -11182,13 +11301,15 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
   const full = fullManual ?? wantFull
   const setOpen = (v: boolean) => {
     setOpenManual(v)
-    keepShown(tool.id, { open: v, full })
+    keepShown(keyId, { open: v, full })
   }
   const setFull = (v: boolean) => {
     setFullManual(v)
-    keepShown(tool.id, { open, full: v })
+    keepShown(keyId, { open, full: v })
   }
   const objRef = useRef<HTMLSpanElement>(null)
+  const [shine, setShine] = useState<HTMLSpanElement | null>(null)
+  useRunWhileSeen(shine, statusMeta?.kind === 'running')
   const [clipped, setClipped] = useState(false) // (opened while the line cut its object short)
   if (live) return null // (said on the turn's line, as the step under way)
   const v = verbOf(tool.name)
@@ -11217,11 +11338,20 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
   const tail = head !== undefined ? tool.result_tail : undefined
   const gap = tail ? (tool.omitted ? t('convo.omittedLines', { n: tool.omitted }) : t('convo.omitted')) : ''
   const result = tail ? (head ?? '') + (head && !head.endsWith('\n') ? '\n' : '') + gap + '\n' + tail : head
+  const rowStateClass = tool.rejected
+    ? ' is-rejected'
+    : tool.error
+      ? ' is-error'
+      : statusMeta?.kind === 'waiting'
+        ? ' is-asking'
+        : statusMeta?.kind === 'running'
+          ? ' is-running'
+          : ''
   return (
-    <div className={'convo-step' + (tool.rejected ? ' is-rejected' : tool.error ? ' is-error' : '')} data-tool={tool.id}>
+    <div className={'convo-step' + rowStateClass} data-tool={tool.id}>
       <button
         type="button"
-        className="convo-step-head"
+        className={'convo-step-head' + (statusMeta ? ' is-live' + (statusMeta.kind === 'waiting' ? ' is-asking' : '') : '')}
         aria-expanded={open}
         onClick={() => {
           const el = objRef.current
@@ -11231,23 +11361,49 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
         title={cat === 'cmd' ? firstLine(d) : d || tool.title}
       >
         <StepMark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-        {/* (The verb, but where the line goes on with what it is for in words — a command Claude Code said the purpose of — the mark
-            says it alone: "Run local server…" is not to be read after "Run". It is kept for the screen reader.) */}
-        <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tool.name)}</span>
-        <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
-        {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
-        {tool.rejected ? (
-          <span className="convo-rejected" data-tool-status="rejected">
-            <Ban size={13} aria-hidden="true" />
-            {t('convo.toolRejected')}
-          </span>
-        ) : tool.error ? (
-          <span className="convo-failed" data-tool-status="failed">{code ? t('convo.exitCode', { n: code }) : t('convo.toolFailed')}</span>
-        ) : tool.done ? (
-          <span className="convo-step-ok" data-tool-status="ok" aria-label={t('convo.toolOk')} title={t('convo.toolOk')}>
-            <Check size={13} strokeWidth={2} aria-hidden="true" />
-          </span>
-        ) : null}
+        {statusMeta?.kind === 'waiting' ? (
+          <>
+            <span ref={objRef} className="convo-step-obj convo-asking-text" data-tool-status="waiting">{statusMeta.text}</span>
+            {statusMeta.secs && <span className="convo-live-time">{t('convo.waitedFor', { d: statusMeta.secs })}</span>}
+          </>
+        ) : statusMeta?.kind === 'running' ? (
+          <>
+            <span
+              ref={(el) => {
+                objRef.current = el
+                setShine(el)
+              }}
+              className="convo-step-obj convo-shimmer"
+              data-tool-status="running"
+            >
+              {statusMeta.text}
+            </span>
+            {statusMeta.secs && <span className="convo-live-time">{statusMeta.secs}</span>}
+          </>
+        ) : (
+          <>
+            {/* (The verb, but where the line goes on with what it is for in words — a command Claude Code said the purpose of — the mark
+                says it alone: "Run local server…" is not to be read after "Run". It is kept for the screen reader.) */}
+            <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : v ? t(VERB_SAID[v].v) : toolName(tool.name)}</span>
+            <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
+            {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
+            {tool.rejected ? (
+              <span className="convo-rejected" data-tool-status="rejected">
+                <Ban size={13} aria-hidden="true" />
+                {t('convo.toolRejected')}
+              </span>
+            ) : tool.error ? (
+              <span className="convo-failed" data-tool-status="failed">{code ? t('convo.exitCode', { n: code }) : t('convo.toolFailed')}</span>
+            ) : tool.done ? (
+              <span className="convo-step-ok" data-tool-status="ok" title={t('convo.toolOk')}>
+                <Check size={13} strokeWidth={2} aria-hidden="true" />
+                <span className="sr-only">{t('convo.toolOk')}</span>
+              </span>
+            ) : (
+              <span className="convo-step-running" data-tool-status="running">{t('convo.running')}</span>
+            )}
+          </>
+        )}
       </button>
       {open && (
         <div className="convo-step-body">
@@ -11300,7 +11456,7 @@ function ToolRow({ tool, onCopy, live }: { tool: ConvoTool; onCopy: (s: string) 
           )}
           {tool.same ? <div className="convo-result-head">{t('convo.noChange')}</div> : tool.patch ? <Hunks hunks={tool.patch} cut={tool.patch_cut} /> : isEdit && <Diff old={tool.old ?? ''} new={tool.new ?? ''} />}
           {!tool.done ? (
-            v === 'plan' ? null : <div className="convo-result-head">{t('convo.running')}</div>
+            v === 'plan' ? null : <div className="convo-result-head">{statusMeta?.kind === 'waiting' ? t('convo.status.blocked') : t('convo.running')}</div>
           ) : result ? (
             <>
               <div className="convo-result-head">

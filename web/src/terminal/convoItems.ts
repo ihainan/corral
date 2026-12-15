@@ -51,6 +51,7 @@ export const partTime = new WeakMap<ConvoPart, string>()
 // item is known by, whatever turn it is found in (a turn read from its middle
 // takes in its start as the part before is read in, and keeps its items).
 const partKey = new WeakMap<ConvoPart, string>()
+export const getPartKey = (p: ConvoPart): string | undefined => partKey.get(p)
 const stepKey = (s: Step) => (isNote(s) ? 'e' + s.seq : (partKey.get(s) ?? '?'))
 
 // items groups the entries by turn, and a turn into what the agent wrote

@@ -95,7 +95,8 @@ function createMockServer() {
   let theme = 'light'
   let termTheme = 'ui'
   let corraldMode = 'healthy' // 'healthy' | 'degraded' | 'updating'
-  let convoMode = 'mixed' // 'mixed' (completed + 2 unfinished) | 'unfinishedOnly' (2 unfinished only)
+  let convoMode = 'mixed' // 'mixed' | 'unfinishedOnly' | 'liveSoloDone' | 'liveSoloThenStep2' | 'round3Gallery'
+  let agentStatus = 'working' // 'working' | 'blocked'
   let gen = 1
   let rev = 1
 
@@ -128,7 +129,7 @@ function createMockServer() {
               {
                 pane_id: 'w1:p1',
                 agent: 'claude',
-                status: 'working',
+                status: agentStatus,
                 title: 'Inspect sheet pipeline',
                 since: turnStartMs,
                 cwd: '/srv/corral',
@@ -152,7 +153,171 @@ function createMockServer() {
         parts: [{ kind: 'text', text: 'Run verification script and inspect sheet.png.' }],
       },
     ]
-    if (convoMode === 'mixed') {
+    const longOut = Array.from({ length: 24 }, (_, idx) => `chapter-${idx + 1}: rewritten and cross-references updated`).join('\n')
+    if (convoMode === 'liveSoloDone' || convoMode === 'liveSoloThenStep2') {
+      const parts = [
+        {
+          kind: 'tool',
+          tool: {
+            id: 't-rewrite',
+            name: 'Bash',
+            title: '重写第 2、3 章并更新章节引用（保留旧版备份）',
+            detail: 'python3 scripts/rewrite.py --backup',
+            done: true,
+            result: longOut,
+            result_lines: 24,
+          },
+        },
+      ]
+      if (convoMode === 'liveSoloThenStep2') {
+        parts.push({
+          kind: 'tool',
+          tool: {
+            id: 't-step2',
+            name: 'Read',
+            detail: '/srv/corral/artifacts/sheet.png',
+            done: false,
+          },
+        })
+      }
+      entries.push({
+        seq: 2,
+        rev,
+        id: 'a-solo',
+        role: 'assistant',
+        ts: new Date(turnStartMs + 5_000).toISOString(),
+        parts,
+      })
+    } else if (convoMode === 'round3Gallery') {
+      entries.length = 0
+      entries.push(
+        {
+          seq: 1,
+          rev: 1,
+          id: 'g-u1',
+          role: 'user',
+          ts: new Date(turnStartMs - 60_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Update README and inspect spec.' }],
+        },
+        {
+          seq: 2,
+          rev: 1,
+          id: 'g-a1',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 55_000).toISOString(),
+          parts: [
+            { kind: 'thinking', text: '   \n  ' },
+            { kind: 'tool', tool: { id: 'g-edit-solo', name: 'Edit', detail: 'README.md', done: true, add: 12, del: 3, old: 'old line', new: 'new line' } },
+          ],
+        },
+        {
+          seq: 3,
+          rev: 1,
+          id: 'g-a1-txt',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 52_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Updated README.' }],
+        },
+        {
+          seq: 4,
+          rev: 1,
+          id: 'g-u2',
+          role: 'user',
+          ts: new Date(turnStartMs - 45_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Read spec and run tests.' }],
+        },
+        {
+          seq: 5,
+          rev: 1,
+          id: 'g-a2',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 42_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'g-todo', name: 'TodoWrite', detail: 'update checklist', done: true } },
+            { kind: 'tool', tool: { id: 'g-read-solo', name: 'Read', detail: '/srv/corral/docs/spec.md', done: true, result: '# Spec\nOK' } },
+          ],
+        },
+        {
+          seq: 6,
+          rev: 1,
+          id: 'g-a2-txt',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 40_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Spec read.' }],
+        },
+        {
+          seq: 7,
+          rev: 1,
+          id: 'g-u3',
+          role: 'user',
+          ts: new Date(turnStartMs - 38_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Run unit tests.' }],
+        },
+        {
+          seq: 8,
+          rev: 1,
+          id: 'g-a3',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 35_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'g-fail-solo', name: 'Bash', detail: 'pytest tests/unit.py', done: true, error: true, result: 'Exit code 1\nAssertionError: expected 1', result_lines: 2 } },
+          ],
+        },
+        {
+          seq: 9,
+          rev: 1,
+          id: 'g-a3-txt',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 30_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Test failed.' }],
+        },
+        {
+          seq: 10,
+          rev: 1,
+          id: 'g-u4',
+          role: 'user',
+          ts: new Date(turnStartMs - 28_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Fix app.ts.' }],
+        },
+        {
+          seq: 11,
+          rev: 1,
+          id: 'g-a4',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 25_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'g-edit-grp', name: 'Edit', detail: 'app.ts', done: true, add: 4, del: 2, old: 'a', new: 'b' } },
+            { kind: 'thinking', text: 'Verifying app.ts fix before deploy' },
+          ],
+        },
+        {
+          seq: 12,
+          rev: 1,
+          id: 'g-a4-txt',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 20_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Ready to deploy.' }],
+        },
+        {
+          seq: 13,
+          rev,
+          id: 'g-u5',
+          role: 'user',
+          ts: new Date(turnStartMs - 10_000).toISOString(),
+          parts: [{ kind: 'text', text: 'Deploy build now.' }],
+        },
+        {
+          seq: 14,
+          rev,
+          id: 'g-a5',
+          role: 'assistant',
+          ts: new Date(turnStartMs - 5_000).toISOString(),
+          parts: [
+            { kind: 'tool', tool: { id: 'g-wait-solo', name: 'Bash', detail: 'rm -rf build && ./deploy.sh', done: false } },
+          ],
+        },
+      )
+    } else if (convoMode === 'mixed') {
       entries.push(
         {
           seq: 2,
@@ -194,7 +359,7 @@ function createMockServer() {
     return {
       available: true,
       bind: { pane: 'w1:p1', pid: 4200, start: 100, session: 'claude-sess-1', agent: 'claude' },
-      agent_status: 'busy',
+      agent_status: agentStatus === 'blocked' ? 'blocked' : 'busy',
       title: 'Inspect sheet pipeline',
       gen,
       rev,
@@ -272,9 +437,10 @@ function createMockServer() {
         if (body.termTheme !== undefined) termTheme = body.termTheme
         if (body.corraldMode !== undefined) corraldMode = body.corraldMode
         if (body.convoMode !== undefined) convoMode = body.convoMode
-        gen++
+        if (body.agentStatus !== undefined) agentStatus = body.agentStatus
+        if (!body.keepGen) gen++
         rev++
-        sendJson(res, { ok: true, lang, theme, termTheme, corraldMode, convoMode, gen, rev })
+        sendJson(res, { ok: true, lang, theme, termTheme, corraldMode, convoMode, agentStatus, gen, rev })
       })
       return
     }
@@ -458,8 +624,8 @@ try {
       body: JSON.stringify(patch),
     })
   }
-  const openPage = async (urlPath, { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed' }) => {
-    await setServerState({ lang, theme, termTheme, corraldMode, convoMode })
+  const openPage = async (urlPath, { width, height, mobile = false, lang, theme, termTheme = 'ui', corraldMode = 'healthy', convoMode = 'mixed', agentStatus = 'working' }) => {
+    await setServerState({ lang, theme, termTheme, corraldMode, convoMode, agentStatus })
     await setViewport(width, height, mobile)
     // Navigate to about:blank first so localStorage + SPA state reset cleanly.
     const curHref = await evalJson('location.href')
@@ -776,6 +942,221 @@ try {
   assert.equal(termDracula.corraldText, 'Helper daemon updating')
   assert.notEqual(termDracula.dividerBg, termDracula.barBg, 'custom --wb-* theme divider must contrast with status bar background')
   await snap('terminal-statusbar-dracula-1440.png')
+
+  // =========================================================================
+  // 5. Round 3: Live solo completed step (no duplicate header), Step-2 arrival
+  //    (collapsed when untouched; preserved expanded + scroll when open),
+  //    empty thinking / single edit / read / failed / waiting-approval,
+  //    universal expanded-header !== child-row invariant, 44px mobile touch targets.
+  // =========================================================================
+  const assertExpandedGroupsNeverRepeatRows = async (ctxLabel) => {
+    // Expand every collapsible .convo-work-head and verify header text !== any child row text.
+    const report = await evalJson(`(() => {
+      const visibleText = (el) => {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('.sr-only, .convo-step-ok, .convo-step-running, .convo-failed, .convo-rejected, .convo-diff-stat, .convo-live-time').forEach((n) => n.remove());
+        return clone.textContent.replace(/\\s+/g, ' ').trim().toLowerCase();
+      };
+      const results = [];
+      for (const work of document.querySelectorAll('.convo-work')) {
+        const head = work.querySelector(':scope > button.convo-work-head');
+        if (!head) continue;
+        if (head.getAttribute('aria-expanded') === 'false') head.click();
+      }
+      return results;
+    })()`)
+    void report
+    await evalJson('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    const check = await evalJson(`(() => {
+      const visibleText = (el) => {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('.sr-only, .convo-step-ok, .convo-step-running, .convo-failed, .convo-rejected, .convo-diff-stat, .convo-live-time').forEach((n) => n.remove());
+        return clone.textContent.replace(/\\s+/g, ' ').trim().toLowerCase();
+      };
+      const groups = [];
+      for (const work of document.querySelectorAll('.convo-work')) {
+        const head = work.querySelector(':scope > button.convo-work-head');
+        if (!head) continue;
+        const headText = visibleText(head);
+        const rows = [...work.querySelectorAll(':scope > .convo-work-body > .convo-step > .convo-step-head, :scope > .convo-work-body > .convo-step > .convo-thought-head > .convo-step-head, :scope > .convo-work-body > .convo-note')]
+          .map((r) => visibleText(r))
+          .filter(Boolean);
+        groups.push({ workKey: work.dataset.work || '', headText, rows });
+      }
+      return groups;
+    })()`)
+    assert.ok(check.length > 0, `${ctxLabel}: expected at least one collapsible work group to check`)
+    for (const g of check) {
+      assert.ok(g.rows.length > 0, `${ctxLabel}/${g.workKey}: expanded group must render rows`)
+      for (const row of g.rows) {
+        assert.notEqual(
+          g.headText,
+          row,
+          `${ctxLabel}/${g.workKey}: expanded header "${g.headText}" must not duplicate child row "${row}"`,
+        )
+      }
+    }
+    return check
+  }
+
+  // 5a. Live turn with 1 completed Bash step -> renders solo (phrase appears ONCE collapsed & expanded).
+  //     Then Step 2 arrives while Step 1 is untouched -> group stays collapsed; expanding shows "1 条命令".
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'zh-CN',
+    theme: 'light',
+    corraldMode: 'healthy',
+    convoMode: 'liveSoloDone',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-work.is-solo [data-tool=\'t-rewrite\']"))', 'live solo step')
+  const soloCollapsed = await evalJson(`(() => {
+    const phrase = '重写第 2、3 章并更新章节引用（保留旧版备份）';
+    const body = document.body.innerText;
+    return {
+      count: (body.match(new RegExp(phrase.replace(/[.*+?^$|()\\[\\]{}\\\\]/g, '\\\\$&'), 'g')) || []).length,
+      hasGroupHead: !!document.querySelector('.convo-work > .convo-work-head'),
+      expanded: document.querySelector('[data-tool="t-rewrite"] > .convo-step-head')?.getAttribute('aria-expanded'),
+    };
+  })()`)
+  assert.equal(soloCollapsed.count, 1, `live solo completed step must appear exactly once, got ${soloCollapsed.count}`)
+  assert.equal(soloCollapsed.hasGroupHead, false, 'live solo completed step must NOT have a wrapping .convo-work-head')
+  assert.equal(soloCollapsed.expanded, 'false')
+  await snap('round3-solo-1440-zh-light.png')
+
+  // Step 2 arrives while Step 1 output is NOT expanded -> newly formed group stays collapsed!
+  await setServerState({ convoMode: 'liveSoloThenStep2', keepGen: true })
+  await evalJson('window.dispatchEvent(new Event("focus"))')
+  await waitFor('Boolean(document.querySelector(".convo-work > button.convo-work-head"))', 'solo->group transition (collapsed)')
+  const groupCollapsed = await evalJson(`(() => {
+    const head = document.querySelector('.convo-work > button.convo-work-head');
+    return {
+      expanded: head.getAttribute('aria-expanded'),
+      headText: head.innerText.trim(),
+      bodyPresent: !!document.querySelector('.convo-work-body'),
+    };
+  })()`)
+  assert.equal(groupCollapsed.expanded, 'false', 'untouched solo->group must stay collapsed when Step 2 arrives')
+  assert.equal(groupCollapsed.bodyPresent, false)
+  assert.equal(groupCollapsed.headText, '重写第 2、3 章并更新章节引用（保留旧版备份）', 'collapsed group header summarizes completed Step 1 only')
+
+  // Expanding the 2-step group switches header to "1 条命令" (no duplicate with Row 1!).
+  const twoStepGroups = await assertExpandedGroupsNeverRepeatRows('liveSoloThenStep2-zh')
+  assert.equal(twoStepGroups[0].headText, '1 条命令', `expanded 2-step group header should switch to count wording, got "${twoStepGroups[0].headText}"`)
+
+  // 5b. Live solo step whose output IS expanded -> when Step 2 arrives, group auto-expands,
+  //     Step 1 output remains open (not collapsed), and scroll position stays preserved!
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 820,
+    height: 700,
+    lang: 'en',
+    theme: 'dark',
+    corraldMode: 'healthy',
+    convoMode: 'liveSoloDone',
+  })
+  await waitFor('Boolean(document.querySelector(".convo-work.is-solo [data-tool=\'t-rewrite\']"))', 'solo step 820 en')
+  // Expand Step 1 output!
+  await evalJson('document.querySelector("[data-tool=\'t-rewrite\'] > .convo-step-head").click()')
+  await waitFor('Boolean(document.querySelector("[data-tool=\'t-rewrite\'] .convo-step-body"))', 'expanded solo step body')
+  const soloOpenCount = await evalJson(`(() => {
+    const phrase = '重写第 2、3 章并更新章节引用（保留旧版备份）';
+    return (document.body.innerText.match(new RegExp(phrase.replace(/[.*+?^$|()\\[\\]{}\\\\]/g, '\\\\$&'), 'g')) || []).length;
+  })()`)
+  assert.equal(soloOpenCount, 1, 'expanded solo step phrase must still appear exactly once')
+  await snap('round3-solo-820-en-dark.png')
+
+  // Step 2 arrives while Step 1 output is open!
+  await setServerState({ convoMode: 'liveSoloThenStep2', keepGen: true })
+  await evalJson('window.dispatchEvent(new Event("focus"))')
+  await waitFor('Boolean(document.querySelector(".convo-work > button.convo-work-head"))', 'solo->group transition (expanded)')
+  const preserved = await evalJson(`(() => {
+    const head = document.querySelector('.convo-work > button.convo-work-head');
+    const step1Head = document.querySelector('[data-tool="t-rewrite"] > .convo-step-head');
+    const step1Body = document.querySelector('[data-tool="t-rewrite"] .convo-step-body');
+    const step2 = document.querySelector('[data-tool="t-step2"]');
+    return {
+      groupExpanded: head?.getAttribute('aria-expanded'),
+      headText: head?.innerText.trim(),
+      step1Expanded: step1Head?.getAttribute('aria-expanded'),
+      step1BodyVisible: !!step1Body,
+      step2Present: !!step2,
+    };
+  })()`)
+  assert.equal(preserved.groupExpanded, 'true', 'group must stay expanded when Step 2 arrives while Step 1 output was open')
+  assert.equal(preserved.step1Expanded, 'true', 'Step 1 must remain expanded when Step 2 arrives')
+  assert.equal(preserved.step1BodyVisible, true, 'Step 1 output body must stay visible when Step 2 arrives')
+  assert.equal(preserved.step2Present, true, 'Step 2 must be rendered inside expanded group')
+  assert.equal(preserved.headText, '1 command', `English expanded group header must switch to "1 command", got "${preserved.headText}"`)
+  await assertExpandedGroupsNeverRepeatRows('liveSoloThenStep2-en-preserved')
+
+  // 5c. Round 3 Gallery: empty thinking + edit solo, TodoWrite + read solo, failed solo,
+  //     single edit + thinking group (collapsed "改了 app.ts"/"edited app.ts" -> expanded "1 处修改"/"1 edit"),
+  //     waiting-for-approval solo, universal no-duplicate check, AND 390px >= 44px touch targets!
+  for (const cfg of [
+    { width: 1440, height: 900, mobile: false, lang: 'zh-CN', theme: 'light', shot: 'round3-gallery-1440-zh-light.png' },
+    { width: 1440, height: 900, mobile: false, lang: 'en', theme: 'dark', shot: 'round3-gallery-1440-en-dark.png' },
+    { width: 390, height: 844, mobile: true, lang: 'zh-CN', theme: 'light', shot: 'round3-solo-390-zh-light.png' },
+    { width: 390, height: 844, mobile: true, lang: 'en', theme: 'dark', shot: 'round3-gallery-390-en-dark.png' },
+  ]) {
+    await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+      width: cfg.width,
+      height: cfg.height,
+      mobile: cfg.mobile,
+      lang: cfg.lang,
+      theme: cfg.theme,
+      corraldMode: 'healthy',
+      convoMode: 'round3Gallery',
+      agentStatus: 'blocked',
+    })
+    await waitFor('Boolean(document.querySelector("[data-tool=\'g-wait-solo\']"))', `round3Gallery ${cfg.width} ${cfg.lang}`)
+    const gallery = await evalJson(`(() => {
+      const soloIds = [...document.querySelectorAll('.convo-work.is-solo [data-tool]')].map((el) => el.getAttribute('data-tool'));
+      const failStatus = document.querySelector('[data-tool="g-fail-solo"] [data-tool-status]')?.getAttribute('data-tool-status');
+      const waitStatus = document.querySelector('[data-tool="g-wait-solo"] [data-tool-status]')?.getAttribute('data-tool-status');
+      const waitText = document.querySelector('[data-tool="g-wait-solo"] > .convo-step-head')?.innerText.trim() || '';
+      const grpHead = document.querySelector('.convo-work:not(.is-solo) > button.convo-work-head');
+      const touchHeights = [...document.querySelectorAll('.convo-work-head, .convo-step-head')].map((el) => Math.round(el.getBoundingClientRect().height));
+      return {
+        soloIds,
+        failStatus,
+        waitStatus,
+        waitText,
+        collapsedGrpText: grpHead ? grpHead.innerText.trim() : null,
+        minTouchHeight: touchHeights.length ? Math.min(...touchHeights) : 0,
+      };
+    })()`)
+    assert.deepEqual(
+      gallery.soloIds,
+      ['g-edit-solo', 'g-read-solo', 'g-fail-solo', 'g-wait-solo'],
+      `${cfg.width}/${cfg.lang}: empty-thinking+edit, todo+read, failed, and waiting-approval must all render solo`,
+    )
+    assert.equal(gallery.failStatus, 'failed', 'solo failed step must show failed status badge')
+    assert.equal(gallery.waitStatus, 'waiting', 'solo waiting-for-approval step must show waiting status')
+    assert.ok(
+      cfg.lang === 'zh-CN' ? gallery.waitText.includes('等你批准') : gallery.waitText.includes('Awaiting approval'),
+      `${cfg.width}/${cfg.lang}: waiting solo text mismatch: ${gallery.waitText}`,
+    )
+    assert.equal(
+      gallery.collapsedGrpText,
+      cfg.lang === 'zh-CN' ? '改了 app.ts' : 'edited app.ts',
+      `${cfg.width}/${cfg.lang}: collapsed edit+thinking group must keep file summary`,
+    )
+    if (cfg.mobile) {
+      assert.ok(
+        gallery.minTouchHeight >= 44,
+        `${cfg.width}/${cfg.lang}: mobile touch targets must be >= 44px, got ${gallery.minTouchHeight}px`,
+      )
+    }
+
+    // Expand all groups and check universal no-duplicate invariant + expanded single-edit count wording.
+    const expandedGroups = await assertExpandedGroupsNeverRepeatRows(`round3Gallery-${cfg.width}-${cfg.lang}`)
+    assert.equal(
+      expandedGroups[0].headText,
+      cfg.lang === 'zh-CN' ? '1 处修改' : '1 edit',
+      `${cfg.width}/${cfg.lang}: expanded single-edit+thinking header must switch to count wording`,
+    )
+    await snap(cfg.shot)
+  }
 
   console.log('test-runbar-statusbar-e2e: PASS')
 } finally {
