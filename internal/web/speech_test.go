@@ -1235,3 +1235,39 @@ func TestSpeechConcurrentSaveConflict(t *testing.T) {
 		}
 	})
 }
+
+func TestSpeechUpstreamAuthCodeAndMaskedKeyRedaction(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"Incorrect API key provided: sk-corra****************************9999. Also sk-corra************."}}`))
+	}))
+	defer upstream.Close()
+	h.srv.speechAdminClient = upstream.Client()
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingSpeechBaseURL: upstream.URL + "/v1",
+			SettingSpeechModel:   "gpt-transcribe",
+			SettingSpeechAPIKey:  "sk-corral-invalid-test-key-9999",
+		},
+	}), http.StatusOK, "configure bad-key speech")
+
+	rTrans := doRawSpeech(admin, "POST", "/api/speech/transcribe", "audio/wav", speech.BuildSilentWAV(500))
+	mustStatus(t, rTrans, http.StatusBadGateway, "transcribe 401")
+	if got := rTrans.json()["code"]; got != speech.CodeProviderAuth {
+		t.Fatalf("expected %s, got %+v", speech.CodeProviderAuth, rTrans.json())
+	}
+
+	rTest := admin.do("POST", "/api/admin/settings/speech/test", map[string]any{})
+	mustStatus(t, rTest, http.StatusBadGateway, "admin speech test 401")
+	msg, _ := rTest.json()["message"].(string)
+	if strings.Contains(msg, "sk-corra") || strings.Contains(msg, "9999") {
+		t.Fatalf("masked OpenAI API key fragment leaked in admin speech test error: %q", msg)
+	}
+	if !strings.Contains(msg, "…") {
+		t.Fatalf("expected redacted placeholder in admin speech test error, got %q", msg)
+	}
+}

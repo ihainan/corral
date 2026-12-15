@@ -388,12 +388,48 @@ func TestOpenAICompatAdapterSenseVoiceAndErrorMapping(t *testing.T) {
 			if !errors.As(err, &ce) {
 				t.Fatalf("%s: expected CallError, got %v", adapter, err)
 			}
-			if ce.Code != CodeUpstreamError || ce.HTTPStatus != http.StatusBadGateway || ce.UpstreamStatus != 401 {
+			if ce.Code != CodeProviderAuth || ce.HTTPStatus != http.StatusBadGateway || ce.UpstreamStatus != 401 {
 				t.Fatalf("%s: unexpected CallError: %+v", adapter, ce)
 			}
 			msg := ce.UserMessage()
 			if strings.Contains(msg, secret) || strings.Contains(msg, "10.0.0.8") {
 				t.Fatalf("%s: user message leaked secret or internal URL: %q", adapter, msg)
+			}
+		}
+	})
+
+	t.Run("upstream 402 and 500 error codes", func(t *testing.T) {
+		cases := []struct {
+			status   int
+			body     string
+			wantCode string
+		}{
+			{http.StatusForbidden, `{"error":"upstream fail"}`, CodeProviderAuth},
+			{http.StatusPaymentRequired, `{"error":"upstream fail"}`, CodeProviderQuota},
+			{http.StatusTooManyRequests, `{"error":{"code":"insufficient_quota","type":"insufficient_quota"}}`, CodeProviderQuota},
+			{http.StatusTooManyRequests, `{"error":{"code":"rate_limit_exceeded"}}`, CodeUpstreamError},
+			{http.StatusInternalServerError, `{"error":"upstream fail"}`, CodeUpstreamError},
+		}
+		for _, tc := range cases {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			_, err := Transcribe(context.Background(), srv.Client(), Conn{
+				Adapter: AdapterOpenAICompat,
+				BaseURL: srv.URL + "/v1",
+				Model:   "gpt-transcribe",
+			}, &Request{WAV: BuildSilentWAV(200)})
+			srv.Close()
+			var ce *CallError
+			if !errors.As(err, &ce) {
+				t.Fatalf("status %d: expected CallError, got %v", tc.status, err)
+			}
+			if ce.Code != tc.wantCode || ce.HTTPStatus != http.StatusBadGateway || ce.UpstreamStatus != tc.status {
+				t.Fatalf("status %d: got %+v, want code %q", tc.status, ce, tc.wantCode)
+			}
+			if tc.wantCode == CodeProviderQuota && !strings.Contains(ce.UserMessage(), "quota") {
+				t.Fatalf("status %d: quota error got user message %q", tc.status, ce.UserMessage())
 			}
 		}
 	})
