@@ -14,15 +14,17 @@ import {
 } from '../corraldApi'
 import {
   CORRALD_SCOPE_DISMISSED_KEY,
+  areNoticesWithinWindow,
   collapseAutoScopeNotices,
   collapsePendingScopeChanges,
   dismissScopeChangeVersion,
   filterVisibleScopeChanges,
+  formatCorraldUpdatedBody,
   groupCorraldUpdateNotices,
   parseDismissedScopeMap,
   splitCorraldUpdateNotices,
 } from '../corraldLogic'
-import { formatList, t } from '../i18n'
+import { formatList, getLang, t } from '../i18n'
 import { local } from '../storage'
 import { AppLink } from './AppLink'
 import { CorraldChangelogDialog, CorraldScopeAlert, formatScopeItem } from './CorraldDialogs'
@@ -100,6 +102,7 @@ export function applyMarkSeenFailure(
 
 export interface RebuiltSuccessNotice {
   version: string
+  newRelease: number
   hostCount: number
   singleHostName: string | null
   ids: number[]
@@ -111,21 +114,36 @@ export function rebuildGroupedSuccessNotice(
   confirmedIds: ReadonlySet<number>,
 ): RebuiltSuccessNotice | null {
   const remaining = notices.filter(
-    (n) => n && n.success && typeof n.id === 'number' && !confirmedIds.has(n.id),
+    (n) => n && typeof n.id === 'number' && !confirmedIds.has(n.id),
   )
   if (remaining.length === 0) return null
   const grouped = groupCorraldUpdateNotices(remaining)
   if (!grouped.mergedSuccess || grouped.mergedSuccess.ids.length === 0) return null
-  const single = grouped.mergedSuccess.hostCount === 1 ? remaining[0] : null
+  const successIdSet = new Set(grouped.mergedSuccess.ids)
+  const keptNotices = remaining.filter((n) => successIdSet.has(n.id))
+  const successes = keptNotices.filter((n) => n.success)
+  let latest = successes[0] ?? null
+  for (let i = 1; i < successes.length; i++) {
+    const cur = successes[i]
+    if (
+      cur.new_release > latest.new_release ||
+      (cur.new_release === latest.new_release && cur.created_at > latest.created_at) ||
+      (cur.new_release === latest.new_release && cur.created_at === latest.created_at && cur.id > latest.id)
+    ) {
+      latest = cur
+    }
+  }
+  const single = grouped.mergedSuccess.hostCount === 1 ? latest : null
   const singleHostName = single
     ? single.host_name || (single.host_id > 0 ? `#${single.host_id}` : null)
     : null
   return {
     version: grouped.mergedSuccess.version,
+    newRelease: latest?.new_release ?? 0,
     hostCount: grouped.mergedSuccess.hostCount,
     singleHostName,
     ids: grouped.mergedSuccess.ids,
-    notices: remaining,
+    notices: keptNotices,
   }
 }
 
@@ -171,6 +189,18 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       {
         kind: 'success' | 'failure'
         ids: number[]
+        notices: CorraldUpdateNotice[]
+        dismiss: ToastNoticeHandle
+      }
+    >
+  >(new Map())
+  // Track toasts already shown on screen so a newer update for the same host
+  // within 24 hours replaces the visible toast instead of stacking a second one.
+  const shownToastsRef = useRef<
+    Map<
+      number,
+      {
+        kind: 'success' | 'failure'
         notices: CorraldUpdateNotice[]
         dismiss: ToastNoticeHandle
       }
@@ -386,6 +416,8 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       clearSeenRetryTimer()
       for (const entry of queuedToastsRef.current.values()) entry.dismiss()
       queuedToastsRef.current.clear()
+      for (const entry of shownToastsRef.current.values()) entry.dismiss()
+      shownToastsRef.current.clear()
       shownStandardIdsRef.current.clear()
       displayedStandardIdsRef.current.clear()
       confirmedSeenIdsRef.current.clear()
@@ -432,19 +464,28 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     ): ToastNotice => {
       const ver = spec.version
       const successIds = spec.ids
-      const body =
+      const hostLabel =
         spec.hostCount === 1 && spec.singleHostName
           ? t('corrald.note.updatedHost', { host: spec.singleHostName })
           : t('corrald.note.updatedHosts', { n: spec.hostCount })
+      const body = formatCorraldUpdatedBody(hostLabel, ver, spec.newRelease, getLang())
       return {
-        title: t('corrald.note.updatedTitle', { version: ver.replace(/^v/, '').split('-')[0] || ver }),
+        title: t('corrald.note.updatedTitle'),
         body,
         action: {
           label: t('corrald.changelogLink'),
           run: () => setChangelogVersion(ver),
         },
         onShown: () => {
+          const entry = queuedToastsRef.current.get(qKey)
           queuedToastsRef.current.delete(qKey)
+          if (entry) {
+            shownToastsRef.current.set(qKey, {
+              kind: entry.kind,
+              notices: entry.notices,
+              dismiss: entry.dismiss,
+            })
+          }
           const remainingIds = successIds.filter((id) => !confirmedSeenIdsRef.current.has(id))
           if (remainingIds.length === 0) return
           broadcastSeen(reqUser, remainingIds)
@@ -469,7 +510,15 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       }),
       error: true,
       onShown: () => {
+        const entry = queuedToastsRef.current.get(qKey)
         queuedToastsRef.current.delete(qKey)
+        if (entry) {
+          shownToastsRef.current.set(qKey, {
+            kind: entry.kind,
+            notices: entry.notices,
+            dismiss: entry.dismiss,
+          })
+        }
         const remainingIds = failIds.filter((id) => !confirmedSeenIdsRef.current.has(id))
         if (remainingIds.length === 0) return
         broadcastSeen(reqUser, remainingIds)
@@ -500,7 +549,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
   const enqueueFailureNotice = useCallback(
     (reqUser: number, f: CorraldUpdateNotice, sourceNotices: readonly CorraldUpdateNotice[]) => {
       const remainingNotices = sourceNotices.filter(
-        (n) => !n.success && typeof n.id === 'number' && !confirmedSeenIdsRef.current.has(n.id),
+        (n) => typeof n.id === 'number' && !confirmedSeenIdsRef.current.has(n.id),
       )
       if (remainingNotices.length === 0) return
       const failIds = remainingNotices.map((n) => n.id)
@@ -553,30 +602,65 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
           (n) => !shownStandardIdsRef.current.has(n.id) && !confirmedSeenIdsRef.current.has(n.id),
         )
         if (freshStandard.length > 0) {
-          const grouped = groupCorraldUpdateNotices(freshStandard)
+          const overlapsWithin24h = (existing: readonly CorraldUpdateNotice[], incoming: readonly CorraldUpdateNotice[]) =>
+            existing.some((oldN) =>
+              oldN.host_id > 0 &&
+              incoming.some((newN) => newN.host_id === oldN.host_id && areNoticesWithinWindow(oldN, newN)),
+            )
+
+          // Re-fold queued (not yet displayed) toasts for the same host within 24h
+          // so only the latest update survives without losing unseen hosts or IDs.
+          const mergedPool: CorraldUpdateNotice[] = []
+          const seenInPool = new Set<number>()
+          for (const [qKey, entry] of [...queuedToastsRef.current.entries()]) {
+            if (!overlapsWithin24h(entry.notices, freshStandard)) continue
+            queuedToastsRef.current.delete(qKey)
+            entry.dismiss()
+            for (const n of entry.notices) {
+              if (!confirmedSeenIdsRef.current.has(n.id) && !seenInPool.has(n.id)) {
+                seenInPool.add(n.id)
+                mergedPool.push(n)
+              }
+            }
+          }
+          for (const n of freshStandard) {
+            if (!seenInPool.has(n.id)) {
+              seenInPool.add(n.id)
+              mergedPool.push(n)
+            }
+          }
+
+          // Replace already-visible toasts for the same host within 24h so updates
+          // never stack on screen. Their seen status was already submitted on display.
+          for (const [qKey, entry] of [...shownToastsRef.current.entries()]) {
+            if (!overlapsWithin24h(entry.notices, mergedPool)) continue
+            shownToastsRef.current.delete(qKey)
+            entry.dismiss()
+          }
+
+          const grouped = groupCorraldUpdateNotices(mergedPool)
           if (grouped.allIds.length > 0) {
             for (const id of grouped.allIds) shownStandardIdsRef.current.add(id)
 
-            const failNoticesByKey = new Map<string, CorraldUpdateNotice[]>()
-            const successNotices: CorraldUpdateNotice[] = []
-            for (const n of freshStandard) {
-              if (typeof n.id !== 'number') continue
-              if (n.success) {
-                successNotices.push(n)
-                continue
-              }
-              const key = `${n.host_id}:${n.old_version}:${n.new_version}`
-              const list = failNoticesByKey.get(key)
-              if (list) list.push(n)
-              else failNoticesByKey.set(key, [n])
+            const byId = new Map<number, CorraldUpdateNotice>()
+            for (const n of mergedPool) {
+              if (typeof n.id === 'number') byId.set(n.id, n)
             }
 
-            if (grouped.mergedSuccess && successNotices.length > 0) {
-              enqueueSuccessNotice(reqUser, successNotices)
+            if (grouped.mergedSuccess && grouped.mergedSuccess.ids.length > 0) {
+              const successNotices = grouped.mergedSuccess.ids
+                .map((id) => byId.get(id))
+                .filter((n): n is CorraldUpdateNotice => Boolean(n))
+              if (successNotices.length > 0) {
+                enqueueSuccessNotice(reqUser, successNotices)
+              }
             }
             for (const f of grouped.failures) {
-              const key = `${f.host_id}:${f.old_version}:${f.new_version}`
-              enqueueFailureNotice(reqUser, f, failNoticesByKey.get(key) ?? [f])
+              const coveredIds = grouped.failureIdsByNoticeId?.[f.id] ?? [f.id]
+              const coveredNotices = coveredIds
+                .map((id) => byId.get(id))
+                .filter((n): n is CorraldUpdateNotice => Boolean(n))
+              enqueueFailureNotice(reqUser, f, coveredNotices.length > 0 ? coveredNotices : [f])
             }
           }
         }

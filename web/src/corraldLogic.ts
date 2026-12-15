@@ -125,6 +125,7 @@ export interface GroupedCorraldUpdateNotices {
     ids: number[]
   } | null
   failures: CorraldUpdateNotice[]
+  failureIdsByNoticeId?: Record<number, number[]>
   allIds: number[]
 }
 
@@ -972,30 +973,173 @@ function isNewerUpdateNotice(a: CorraldUpdateNotice, b: CorraldUpdateNotice): bo
   return a.id > b.id
 }
 
-// Merge all unseen successful update notices into one summary notice (showing
-// the newest target version and distinct host count), while keeping failed
-// notices individual per host.
-export function groupCorraldUpdateNotices(notices: CorraldUpdateNotice[]): GroupedCorraldUpdateNotices {
-  const allIds: number[] = []
-  const successIds: number[] = []
-  const successHosts = new Set<number>()
-  let latestSuccess: CorraldUpdateNotice | null = null
-  const failByHost = new Map<string, CorraldUpdateNotice>()
+export const CORRALD_UPDATE_DEDUPE_WINDOW_SEC = 24 * 60 * 60
 
+const MIN_RELEASE_BUILD_TS = 1577836800 // 2020-01-01T00:00:00Z
+const EN_SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
+
+export interface CorraldBuildDate {
+  year: number
+  month: number
+  day: number
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return false
+  const d = new Date(Date.UTC(year, month - 1, day))
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day
+}
+
+// Extract the build calendar date from a full corrald version stamp
+// (e.g. "v0.2.0-workbench-20261216-053000-abcdef12" or "2026-12-16") or from
+// a Unix-second build release timestamp. Returns null when neither carries a
+// real date so callers fall back to the full version string without guessing.
+export function extractCorraldBuildDate(version: string, newRelease?: number): CorraldBuildDate | null {
+  const v = (version || '').trim()
+  if (v) {
+    const compact = /-(\d{4})(\d{2})(\d{2})(?:-\d{6})?(?:-|$)/.exec(v)
+    if (compact) {
+      const year = Number(compact[1])
+      const month = Number(compact[2])
+      const day = Number(compact[3])
+      if (isValidCalendarDate(year, month, day)) return { year, month, day }
+    }
+    const dashed = /(?:^|[^\d])(\d{4})-(\d{2})-(\d{2})(?:[^\d]|$)/.exec(v)
+    if (dashed) {
+      const year = Number(dashed[1])
+      const month = Number(dashed[2])
+      const day = Number(dashed[3])
+      if (isValidCalendarDate(year, month, day)) return { year, month, day }
+    }
+  }
+  if (typeof newRelease === 'number' && Number.isFinite(newRelease) && newRelease >= MIN_RELEASE_BUILD_TS) {
+    const d = new Date(newRelease * 1000)
+    const year = d.getFullYear()
+    const month = d.getMonth() + 1
+    const day = d.getDate()
+    if (isValidCalendarDate(year, month, day)) return { year, month, day }
+  }
+  return null
+}
+
+// Format either the localized build date label ("12 月 16 日的版本" / "Dec 16 build")
+// or the full unmodified version string when no build date is present.
+export function formatCorraldBuildLabel(
+  version: string,
+  newRelease?: number,
+  lang = 'zh-CN',
+  nowYear = new Date().getFullYear(),
+): string {
+  const date = extractCorraldBuildDate(version, newRelease)
+  if (!date) return (version || '').trim()
+  const isZh = lang.toLowerCase().startsWith('zh')
+  if (isZh) {
+    return date.year !== nowYear
+      ? `${date.year} 年 ${date.month} 月 ${date.day} 日的版本`
+      : `${date.month} 月 ${date.day} 日的版本`
+  }
+  const mon = EN_SHORT_MONTHS[date.month - 1]
+  return date.year !== nowYear ? `${mon} ${date.day}, ${date.year} build` : `${mon} ${date.day} build`
+}
+
+export function formatCorraldUpdatedBody(
+  hostLabel: string,
+  version: string,
+  newRelease?: number,
+  lang = 'zh-CN',
+  nowYear = new Date().getFullYear(),
+): string {
+  const buildLabel = formatCorraldBuildLabel(version, newRelease, lang, nowYear)
+  if (!buildLabel) return hostLabel
+  return hostLabel ? `${hostLabel} · ${buildLabel}` : buildLabel
+}
+
+function isChronologicallyNewerNotice(a: CorraldUpdateNotice, b: CorraldUpdateNotice): boolean {
+  if (a.created_at !== b.created_at) return a.created_at > b.created_at
+  return isNewerUpdateNotice(a, b)
+}
+
+export function areNoticesWithinWindow(a: CorraldUpdateNotice, b: CorraldUpdateNotice, windowSec = CORRALD_UPDATE_DEDUPE_WINDOW_SEC): boolean {
+  if (!a.created_at || !b.created_at) return true
+  return Math.abs(a.created_at - b.created_at) <= windowSec
+}
+
+export interface DeduplicatedCorraldNotice {
+  notice: CorraldUpdateNotice
+  ids: number[]
+}
+
+// Deduplicate multiple updates for the same host within 24 hours: keep only the
+// latest notice for display, while preserving every superseded notice ID so
+// mark-seen rules remain unchanged.
+export function dedupeCorraldUpdateNoticesByHost(
+  notices: readonly CorraldUpdateNotice[],
+  windowSec = CORRALD_UPDATE_DEDUPE_WINDOW_SEC,
+): { kept: DeduplicatedCorraldNotice[]; allIds: number[] } {
+  const allIds: number[] = []
+  const byHost = new Map<number, CorraldUpdateNotice[]>()
   for (const n of notices) {
     if (!n || typeof n.id !== 'number') continue
     allIds.push(n.id)
+    const hostKey = n.host_id > 0 ? n.host_id : -n.id
+    const list = byHost.get(hostKey)
+    if (list) list.push(n)
+    else byHost.set(hostKey, [n])
+  }
+
+  const kept: DeduplicatedCorraldNotice[] = []
+  for (const list of byHost.values()) {
+    // Sort newest-first so each head captures older notices within windowSec.
+    const sorted = [...list].sort((a, b) => (isChronologicallyNewerNotice(a, b) ? -1 : isChronologicallyNewerNotice(b, a) ? 1 : 0))
+    const hostBuckets: DeduplicatedCorraldNotice[] = []
+    for (const n of sorted) {
+      const bucket = hostBuckets.find((b) => areNoticesWithinWindow(b.notice, n, windowSec))
+      if (bucket) {
+        bucket.ids.push(n.id)
+      } else {
+        hostBuckets.push({ notice: n, ids: [n.id] })
+      }
+    }
+    // Restore ascending chronological order among surviving buckets (>24h apart).
+    hostBuckets.reverse()
+    for (const b of hostBuckets) {
+      // Keep IDs in original ascending notice order for stable deterministic arrays.
+      const idSet = new Set(b.ids)
+      b.ids = list.filter((x) => idSet.has(x.id)).map((x) => x.id)
+      kept.push(b)
+    }
+  }
+  return { kept, allIds }
+}
+
+// Merge all unseen successful update notices into one summary notice (showing
+// the newest target version and distinct host count), while deduplicating
+// same-host updates within 24 hours so only the latest outcome survives and
+// superseded IDs are still marked seen together.
+export function groupCorraldUpdateNotices(notices: CorraldUpdateNotice[]): GroupedCorraldUpdateNotices {
+  const { kept, allIds } = dedupeCorraldUpdateNoticesByHost(notices)
+  const successIdSet = new Set<number>()
+  const successHosts = new Set<number>()
+  let latestSuccess: CorraldUpdateNotice | null = null
+  const failures: CorraldUpdateNotice[] = []
+  const failureIdsByNoticeId: Record<number, number[]> = {}
+
+  for (const item of kept) {
+    const n = item.notice
     if (n.success) {
-      successIds.push(n.id)
+      for (const id of item.ids) successIdSet.add(id)
       successHosts.add(n.host_id > 0 ? n.host_id : -n.id)
       if (!latestSuccess || isNewerUpdateNotice(n, latestSuccess)) {
         latestSuccess = n
       }
     } else {
-      const key = `${n.host_id}:${n.old_version}:${n.new_version}`
-      failByHost.set(key, n)
+      failures.push(n)
+      failureIdsByNoticeId[n.id] = item.ids
     }
   }
+
+  // Preserve input order of success IDs.
+  const successIds = allIds.filter((id) => successIdSet.has(id))
 
   return {
     mergedSuccess: latestSuccess
@@ -1005,7 +1149,8 @@ export function groupCorraldUpdateNotices(notices: CorraldUpdateNotice[]): Group
           ids: successIds,
         }
       : null,
-    failures: [...failByHost.values()],
+    failures,
+    failureIdsByNoticeId,
     allIds,
   }
 }
