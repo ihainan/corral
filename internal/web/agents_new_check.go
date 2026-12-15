@@ -430,11 +430,12 @@ func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session
 		return "done", false, false
 	}
 	how := agentStart{
-		resume: run.resume,
-		fork:   true,
-		back:   run.rewindBack,
-		atText: run.rewindAtText,
-		clear:  run.rewindClear,
+		resume:   run.resume,
+		fork:     true,
+		back:     run.rewindBack,
+		atText:   run.rewindAtText,
+		atImages: run.rewindAtImages,
+		clear:    run.rewindClear,
 	}
 	label := run.label
 	if label == "" {

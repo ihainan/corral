@@ -97,9 +97,10 @@ type fakeClaudeRewindPane struct {
 	verifyErr        error
 	inFlight         *inFlightCounter
 	onPress          func(ctx context.Context, p *fakeClaudeRewindPane, keys []string) error
-	onPickerEnter    func(ctx context.Context, p *fakeClaudeRewindPane, targetText string) error
-	onCommitEnter    func(ctx context.Context, p *fakeClaudeRewindPane, targetText string) (claudeRewindCommit, error)
-	onCommitEnterOpt func(ctx context.Context, p *fakeClaudeRewindPane, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error)
+	onPickerEnter    func(ctx context.Context, p *fakeClaudeRewindPane, panelBody string) error
+	onCommitEnter    func(ctx context.Context, p *fakeClaudeRewindPane, panelBody string) (claudeRewindCommit, error)
+	onCommitEnterOpt func(ctx context.Context, p *fakeClaudeRewindPane, panelBody string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error)
+	onClearInput     func(ctx context.Context, p *fakeClaudeRewindPane, boxBody string) error
 	onScreen         func(ctx context.Context, p *fakeClaudeRewindPane) (string, error)
 	screenReads      int
 	pressCounter     int
@@ -141,18 +142,28 @@ func (f *fakeClaudeRewindPane) pickerEnter(ctx context.Context, targetText strin
 	return f.press(ctx, "enter")
 }
 
-func (f *fakeClaudeRewindPane) commitEnter(ctx context.Context, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
+func (f *fakeClaudeRewindPane) commitEnter(ctx context.Context, panelBody string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
 	f.mu.Lock()
 	fnOpt := f.onCommitEnterOpt
 	fn := f.onCommitEnter
 	f.mu.Unlock()
 	if fnOpt != nil {
-		return fnOpt(ctx, f, targetText, restoreCode, expectedFiles)
+		return fnOpt(ctx, f, panelBody, restoreCode, expectedFiles)
 	}
 	if fn != nil {
-		return fn(ctx, f, targetText)
+		return fn(ctx, f, panelBody)
 	}
 	return claudeRewindCommit{started: true}, f.press(ctx, "enter")
+}
+
+func (f *fakeClaudeRewindPane) clearInput(ctx context.Context, boxBody string) error {
+	f.mu.Lock()
+	fn := f.onClearInput
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, f, boxBody)
+	}
+	return f.press(ctx, "ctrl+c")
 }
 
 func (f *fakeClaudeRewindPane) waitInFlight(ctx context.Context) error {
@@ -1136,38 +1147,50 @@ func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 				return out, code, string(logged)
 			}
 
-			// 1) Option changed to "Restore code and conversation" -> MUST exit 35 and NEVER send Enter.
-			_, code, keys := run(ccConfirmScreen("above", []string{"fix login", "second line"}, opts, 0), "fix login\nsecond line")
-			if code != 35 || keys != "" {
-				t.Fatalf("code restore selected: code=%d keys=%q, want code=35 keys=\"\"", code, keys)
+			mustBody := func(scr string) string {
+				b, ok := extractRewindPanelBody(scr)
+				if !ok {
+					t.Fatalf("extractRewindPanelBody failed")
+				}
+				return b
+			}
+			validScr := ccConfirmScreen("above", []string{"fix login", "second line"}, opts, 1)
+			validBody := mustBody(validScr)
+
+			// 1) Option changed to "Restore code and conversation" -> MUST exit 39 and NEVER send Enter.
+			_, code, keys := run(ccConfirmScreen("above", []string{"fix login", "second line"}, opts, 0), validBody)
+			if code != 39 || keys != "" {
+				t.Fatalf("code restore selected: code=%d keys=%q, want code=39 keys=\"\"", code, keys)
 			}
 
-			// 2) Wrong quoted message even with "Restore conversation" selected -> MUST exit 35, no Enter.
-			_, code, keys = run(ccConfirmScreen("above", []string{"other prompt"}, opts, 1), "fix login\nsecond line")
-			if code != 35 || keys != "" {
-				t.Fatalf("quote mismatch: code=%d keys=%q, want code=35 keys=\"\"", code, keys)
+			// 2) Wrong quoted message even with "Restore conversation" selected -> MUST exit 39, no Enter.
+			_, code, keys = run(ccConfirmScreen("above", []string{"other prompt"}, opts, 1), validBody)
+			if code != 39 || keys != "" {
+				t.Fatalf("quote mismatch: code=%d keys=%q, want code=39 keys=\"\"", code, keys)
 			}
 
-			// 3) Quoted confirm screen above normal prompt box -> MUST exit 35, no Enter.
+			// 3) Quoted confirm screen above normal prompt box -> MUST exit 39, no Enter.
 			fakeAbove := ccNormalScreen(ccConfirmScreen("chat", []string{"fix login"}, opts, 1), "")
-			_, code, keys = run(fakeAbove, "fix login")
-			if code != 35 || keys != "" {
-				t.Fatalf("quoted confirm above prompt box: code=%d keys=%q, want code=35 keys=\"\"", code, keys)
+			_, code, keys = run(fakeAbove, validBody)
+			if code != 39 || keys != "" {
+				t.Fatalf("quoted confirm above prompt box: code=%d keys=%q, want code=39 keys=\"\"", code, keys)
 			}
 
 			// 4) Regex metacharacters in target are compared as fixed strings, not regex.
 			metaTarget := `fix foo.*bar [a-z]+ (test) $1 \n`
-			_, code, keys = run(ccConfirmScreen("above", []string{`fix fooXbar a (test) $1 \n`}, opts, 1), metaTarget)
-			if code != 35 || keys != "" {
-				t.Fatalf("regex metachar spoof matched: code=%d keys=%q, want code=35 keys=\"\"", code, keys)
+			metaScr := ccConfirmScreen("above", []string{metaTarget}, opts, 1)
+			metaBody := mustBody(metaScr)
+			_, code, keys = run(ccConfirmScreen("above", []string{`fix fooXbar a (test) $1 \n`}, opts, 1), metaBody)
+			if code != 39 || keys != "" {
+				t.Fatalf("regex metachar spoof matched: code=%d keys=%q, want code=39 keys=\"\"", code, keys)
 			}
-			out, code, keys := run(ccConfirmScreen("above", []string{metaTarget}, opts, 1), metaTarget)
+			out, code, keys := run(metaScr, metaBody)
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("exact regex metachar target failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
-			// 5) Valid "Restore conversation" + matching first line -> exits 0, sends Enter, reports remote timestamp.
-			out, code, keys = run(ccConfirmScreen("above", []string{"fix login", "second line"}, opts, 1), "fix login\nsecond line")
+			// 5) Valid "Restore conversation" + matching whole panel -> exits 0, sends Enter, reports remote timestamp.
+			out, code, keys = run(validScr, validBody)
 			if ok, remoteAt := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || remoteAt.IsZero() || keys == "" {
 				t.Fatalf("valid commit failed: code=%d out=%q remoteAt=%v keys=%q", code, out, remoteAt, keys)
 			}
@@ -1177,7 +1200,8 @@ func TestClaudeRewindCommitScriptAtomicCheck(t *testing.T) {
 			if !matchConfirmQuote([]string{ellQuote}, longFirst) {
 				t.Fatal("Go matchConfirmQuote failed on ellipsis quote")
 			}
-			out, code, keys = run(ccConfirmScreen("above", []string{ellQuote}, opts, 1), ellQuote)
+			ellScr := ccConfirmScreen("above", []string{ellQuote}, opts, 1)
+			out, code, keys = run(ellScr, mustBody(ellScr))
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("ellipsis commit failed: code=%d out=%q keys=%q", code, out, keys)
 			}
@@ -1667,34 +1691,42 @@ func TestClaudeRewindCommitNotStartedCleansUp(t *testing.T) {
 // executed as code.
 func TestClaudeRewindCommitScriptLengthLimitAndInjectionSafety(t *testing.T) {
 	opts := []string{"Restore code and conversation", "Restore conversation", "Never mind"}
-	run, fullCmdLen := setupFakeCommitEnv(t, "tmux")
-
-	// 20,000 single quotes on the first line (double-quoting without a cap
-	// would inflate to ~200 KiB and hit Linux MAX_ARG_STRLEN / E2BIG).
-	hugeQuotes := strings.Repeat("'", 20000) + "\nsecond line ignored"
-	cmdLen := fullCmdLen(hugeQuotes)
-	if cmdLen >= 64<<10 {
-		t.Fatalf("double-quoted commit command too long: %d bytes (want < 64 KiB)", cmdLen)
+	run, _ := setupFakeCommitEnv(t, "tmux")
+	mustBody := func(scr string) string {
+		b, ok := extractRewindPanelBody(scr)
+		if !ok {
+			t.Fatalf("extractRewindPanelBody failed")
+		}
+		return b
 	}
-	// Confirm panel showing ellipsis-truncated prefix matches in Go, then Go passes the exact screen line to awk.
+
+	// 20,000 single quotes (> 64 KiB once quoted) MUST be refused cleanly before
+	// building a command that could exceed MAX_ARG_STRLEN / E2BIG.
+	hugeQuotes := strings.Repeat("'", 20000) + "\nsecond line ignored"
+	if _, err := claudeRewindCommitOptShWithTmux("tmux", "%7", "", "9001", 4242, 987654, "11111111-2222-3333-4444-555555555555", hugeQuotes, false, nil, tmuxTargetID{SessionID: "$0", ServerPID: "504"}); err == nil {
+		t.Fatalf("expected size-limit error for huge single-quote panel")
+	}
+	// Confirm panel showing ellipsis-truncated prefix matches in Go, then Go passes the exact panel body to awk.
 	ellQuotes := strings.Repeat("'", 60) + "…"
 	if !matchConfirmQuote([]string{ellQuotes}, hugeQuotes) {
 		t.Fatal("Go matchConfirmQuote failed on huge quotes ellipsis")
 	}
-	out, code, keys := run(ccConfirmScreen("above", []string{ellQuotes}, opts, 1), ellQuotes, true)
+	ellScr := ccConfirmScreen("above", []string{ellQuotes}, opts, 1)
+	out, code, keys := run(ellScr, mustBody(ellScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("huge quotes ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 	}
-	// Confirm panel showing a single >2000-rune quoted line matches via TARGET_TRUNC=1 prefix check.
+	// Confirm panel showing 2500 single quotes fits comfortably under 64 KiB and matches verbatim.
 	longScreenLine := strings.Repeat("'", 2500)
-	out, code, keys = run(ccConfirmScreen("above", []string{longScreenLine}, opts, 1), longScreenLine, true)
+	longScr := ccConfirmScreen("above", []string{longScreenLine}, opts, 1)
+	out, code, keys = run(longScr, mustBody(longScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
-		t.Fatalf("huge quotes truncated screen line match failed: code=%d out=%q keys=%q", code, out, keys)
+		t.Fatalf("long single-quote panel match failed: code=%d out=%q keys=%q", code, out, keys)
 	}
-	// Mismatched confirm screen must still exit 35 without sending Enter.
-	_, code, keys = run(ccConfirmScreen("above", []string{"different message"}, opts, 1), hugeQuotes, true)
-	if code != 35 || keys != "" {
-		t.Fatalf("huge quotes mismatch: code=%d keys=%q, want 35 and empty", code, keys)
+	// Mismatched confirm screen must still exit 39 without sending Enter.
+	_, code, keys = run(ccConfirmScreen("above", []string{"different message"}, opts, 1), mustBody(ellScr), true)
+	if code != 39 || keys != "" {
+		t.Fatalf("mismatch: code=%d keys=%q, want 39 and empty", code, keys)
 	}
 
 	// Shell metacharacters (single quotes, backslashes, $(), backticks, $HOME, newlines)
@@ -1704,8 +1736,8 @@ func TestClaudeRewindCommitScriptLengthLimitAndInjectionSafety(t *testing.T) {
 	pwn2 := filepath.Join(pwnDir, "pwn2")
 	pwn3 := filepath.Join(pwnDir, "pwn3")
 	evilFirst := `fix ''' $(touch ` + pwn1 + `) ` + "`touch " + pwn2 + "`" + ` $HOME \n \`
-	evilTarget := evilFirst + "\n$(touch " + pwn3 + ")"
-	out, code, keys = run(ccConfirmScreen("above", []string{evilFirst}, opts, 1), evilTarget, true)
+	evilScr := ccConfirmScreen("above", []string{evilFirst, `$(touch ` + pwn3 + `)`}, opts, 1)
+	out, code, keys = run(evilScr, mustBody(evilScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("metachar target match failed: code=%d out=%q keys=%q", code, out, keys)
 	}
@@ -1826,6 +1858,13 @@ func TestClaudeRewindDelayedInFlightCleanupBeforeUnlock(t *testing.T) {
 func TestClaudeRewindUnicodeWhitespaceParity(t *testing.T) {
 	opts := []string{"Restore code and conversation", "Restore conversation", "Never mind"}
 	run, _ := setupFakeCommitEnv(t, "tmux")
+	mustBody := func(scr string) string {
+		b, ok := extractRewindPanelBody(scr)
+		if !ok {
+			t.Fatalf("extractRewindPanelBody failed")
+		}
+		return b
+	}
 
 	target := "fix\u00a0login\u3000with\u202fspaces\tand  tabs"
 	screenQuote := "fix\u00a0login\u3000with\u202fspaces   and\ttabs"
@@ -1836,31 +1875,42 @@ func TestClaudeRewindUnicodeWhitespaceParity(t *testing.T) {
 	if !matchConfirmQuote([]string{screenQuote}, target) {
 		t.Fatal("Go matchConfirmQuote failed with Unicode whitespace")
 	}
-	// Remote awk must accept NBSP / U+3000 / U+202F on screen against Go-normalized TARGET_FIRST.
-	out, code, keys := run(ccConfirmScreen("above", []string{screenQuote}, opts, 1), target, true)
+	// Remote awk must accept exact panel containing NBSP / U+3000 / U+202F under LC_ALL=C.
+	uniScr := ccConfirmScreen("above", []string{screenQuote}, opts, 1)
+	out, code, keys := run(uniScr, mustBody(uniScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
-		t.Fatalf("remote awk rejected Unicode whitespace match: code=%d out=%q keys=%q", code, out, keys)
+		t.Fatalf("remote awk rejected Unicode whitespace panel: code=%d out=%q keys=%q", code, out, keys)
 	}
-	// Also test plain spaces on screen when original target had NBSP/U+3000.
-	out, code, keys = run(ccConfirmScreen("above", []string{"fix login with spaces and tabs"}, opts, 1), target, true)
+	// Also test plain spaces on screen when Go matched against Unicode target.
+	asciiScr := ccConfirmScreen("above", []string{"fix login with spaces and tabs"}, opts, 1)
+	if !matchConfirmQuote([]string{"fix login with spaces and tabs"}, target) {
+		t.Fatal("Go matchConfirmQuote failed on ASCII screen vs Unicode target")
+	}
+	out, code, keys = run(asciiScr, mustBody(asciiScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
-		t.Fatalf("remote awk rejected ASCII-normalized screen vs Unicode target: code=%d out=%q keys=%q", code, out, keys)
+		t.Fatalf("remote awk rejected ASCII panel: code=%d out=%q keys=%q", code, out, keys)
 	}
 	// Different text must still be rejected.
-	_, code, keys = run(ccConfirmScreen("above", []string{"fix\u00a0logout\u3000now"}, opts, 1), target, true)
-	if code != 35 || keys != "" {
-		t.Fatalf("mismatched Unicode text should exit 35, got code=%d keys=%q", code, keys)
+	_, code, keys = run(ccConfirmScreen("above", []string{"fix\u00a0logout\u3000now"}, opts, 1), mustBody(uniScr), true)
+	if code != 39 || keys != "" {
+		t.Fatalf("mismatched Unicode text should exit 39, got code=%d keys=%q", code, keys)
 	}
 }
 
 // Round 3 Item 5: Mixed line wraps (some wrap breaks mid-word without a space,
-// some at spaces) match on both Go and remote awk, while keeping the strict
+// some at spaces) match on Go and exact-panel awk, while keeping the strict
 // "Restore conversation" selection requirement unchanged.
 func TestClaudeRewindMixedWrapConfirmMatch(t *testing.T) {
 	opts := []string{"Restore code and conversation", "Restore conversation", "Never mind"}
 	run, _ := setupFakeCommitEnv(t, "tmux")
+	mustBody := func(scr string) string {
+		b, ok := extractRewindPanelBody(scr)
+		if !ok {
+			t.Fatalf("extractRewindPanelBody failed")
+		}
+		return b
+	}
 
-	// Single-line prompt where wrap 1 splits "superlongword" (no space) and wrap 2 splits before "gamma" (space).
 	target := "alpha beta superlongwordthathastowrap gamma delta"
 	mixedWrapped := []string{
 		"alpha beta superlong",
@@ -1870,12 +1920,12 @@ func TestClaudeRewindMixedWrapConfirmMatch(t *testing.T) {
 	if !matchConfirmQuote(mixedWrapped, target) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap single line")
 	}
-	out, code, keys := run(ccConfirmScreen("above", mixedWrapped, opts, 1), mixedWrapped[0], true)
+	mixedScr := ccConfirmScreen("above", mixedWrapped, opts, 1)
+	out, code, keys := run(mixedScr, mustBody(mixedScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap single line: code=%d out=%q keys=%q", code, out, keys)
 	}
 
-	// Multi-line prompt whose first line has a mixed wrap across 2 lines, followed by line 2.
 	multiTarget := "alpha beta superlongwordthathastowrap gamma\nsecond line here"
 	multiWrapped := []string{
 		"alpha beta superlong",
@@ -1885,31 +1935,33 @@ func TestClaudeRewindMixedWrapConfirmMatch(t *testing.T) {
 	if !matchConfirmQuote(multiWrapped, multiTarget) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap multiline")
 	}
-	out, code, keys = run(ccConfirmScreen("above", multiWrapped, opts, 1), multiWrapped[0], true)
+	multiScr := ccConfirmScreen("above", multiWrapped, opts, 1)
+	out, code, keys = run(multiScr, mustBody(multiScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap multiline: code=%d out=%q keys=%q", code, out, keys)
 	}
 
-	// Mixed-wrap + ellipsis truncation: Go verifies quote, awk verifies exact screen first line.
 	mixedEllipsis := []string{"alpha beta superlong", "wordthathasto…"}
 	if !matchConfirmQuote(mixedEllipsis, target) {
 		t.Fatal("Go matchConfirmQuote failed on mixed-wrap ellipsis")
 	}
-	out, code, keys = run(ccConfirmScreen("above", mixedEllipsis, opts, 1), mixedEllipsis[0], true)
+	ellScr := ccConfirmScreen("above", mixedEllipsis, opts, 1)
+	out, code, keys = run(ellScr, mustBody(ellScr), true)
 	if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 		t.Fatalf("remote awk failed on mixed-wrap ellipsis: code=%d out=%q keys=%q", code, out, keys)
 	}
 
-	// Option requirement MUST remain strict: "Restore code and conversation" selected -> exit 35, no Enter!
-	_, code, keys = run(ccConfirmScreen("above", mixedWrapped, opts, 0), mixedWrapped[0], true)
-	if code != 35 || keys != "" {
-		t.Fatalf("wrong option selected with mixed wrap must exit 35, got code=%d keys=%q", code, keys)
+	// Option moved to "Restore code and conversation" -> MUST exit 39, no Enter!
+	_, code, keys = run(ccConfirmScreen("above", mixedWrapped, opts, 0), mustBody(mixedScr), true)
+	if code != 39 || keys != "" {
+		t.Fatalf("wrong option selected with mixed wrap must exit 39, got code=%d keys=%q", code, keys)
 	}
 
 	// Different message sharing a prefix ("fix login bug" vs "fix login") MUST NOT match.
-	_, code, keys = run(ccConfirmScreen("above", []string{"fix login bug"}, opts, 1), "fix login", true)
-	if code != 35 || keys != "" {
-		t.Fatalf("prefix spoof must exit 35, got code=%d keys=%q", code, keys)
+	fixScr := ccConfirmScreen("above", []string{"fix login"}, opts, 1)
+	_, code, keys = run(ccConfirmScreen("above", []string{"fix login bug"}, opts, 1), mustBody(fixScr), true)
+	if code != 39 || keys != "" {
+		t.Fatalf("prefix spoof must exit 39, got code=%d keys=%q", code, keys)
 	}
 }
 
@@ -2225,50 +2277,63 @@ func setupFakePickerEnv(t *testing.T, mode string) (run func(screen, target stri
 // whose sole ❯ row matches target's first line before sending Enter.
 func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 	opts := []string{"Restore code and conversation", "Restore conversation", "Restore code", "Never mind"}
+	mustBody := func(scr string) string {
+		b, ok := extractRewindPanelBody(scr)
+		if !ok {
+			t.Fatalf("extractRewindPanelBody failed")
+		}
+		return b
+	}
 
 	for _, mode := range []string{"tmux", "herdr"} {
 		t.Run(mode, func(t *testing.T) {
-			run, fullCmdLen := setupFakePickerEnv(t, mode)
+			run, _ := setupFakePickerEnv(t, mode)
+			validPickScr := ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 1)
+			validPickBody := mustBody(validPickScr)
 
 			// 1) User already pressed Enter in terminal -> confirm screen with
-			// "Restore code and conversation" selected. MUST exit 36, NEVER send Enter!
-			_, code, keys := run(ccConfirmScreen("above", []string{"fix login"}, opts, 0), "fix login\nsecond line", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("confirm screen with code restore selected: code=%d keys=%q, want 36 and empty", code, keys)
+			// "Restore code and conversation" selected. MUST exit 39, NEVER send Enter!
+			_, code, keys := run(ccConfirmScreen("above", []string{"fix login"}, opts, 0), validPickBody, true)
+			if code != 39 || keys != "" {
+				t.Fatalf("confirm screen with code restore selected: code=%d keys=%q, want 39 and empty", code, keys)
 			}
 
-			// 2) Confirm screen even with "Restore conversation" selected -> MUST exit 36, no Enter.
-			_, code, keys = run(ccConfirmScreen("above", []string{"fix login"}, opts, 1), "fix login", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("confirm screen (conversation only): code=%d keys=%q, want 36 and empty", code, keys)
+			// 2) Confirm screen even with "Restore conversation" selected -> MUST exit 39, no Enter.
+			_, code, keys = run(ccConfirmScreen("above", []string{"fix login"}, opts, 1), validPickBody, true)
+			if code != 39 || keys != "" {
+				t.Fatalf("confirm screen (conversation only): code=%d keys=%q, want 39 and empty", code, keys)
 			}
 
-			// 3) Picker open on wrong message or (current) -> MUST exit 36, no Enter.
-			_, code, keys = run(ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 0), "fix login", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("wrong picker selection: code=%d keys=%q, want 36 and empty", code, keys)
+			// 3) Picker cursor moved to wrong message or (current) -> MUST exit 39, no Enter.
+			_, code, keys = run(ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 0), validPickBody, true)
+			if code != 39 || keys != "" {
+				t.Fatalf("wrong picker selection: code=%d keys=%q, want 39 and empty", code, keys)
 			}
-			_, code, keys = run(ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 2), "(current)", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("(current) selected: code=%d keys=%q, want 36 and empty", code, keys)
+			_, code, keys = run(ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 2), validPickBody, true)
+			if code != 39 || keys != "" {
+				t.Fatalf("(current) selected: code=%d keys=%q, want 39 and empty", code, keys)
 			}
 
-			// 4) Quoted picker in transcript above normal prompt box -> MUST exit 36, no Enter.
+			// 4) Quoted picker in transcript above normal prompt box -> MUST exit 39, no Enter.
 			quotedAbove := ccNormalScreen(ccPickerScreen("chat", []string{"fix login", "(current)"}, 0), "")
-			_, code, keys = run(quotedAbove, "fix login", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("quoted picker above prompt box: code=%d keys=%q, want 36 and empty", code, keys)
+			_, code, keys = run(quotedAbove, validPickBody, true)
+			if code != 39 || keys != "" {
+				t.Fatalf("quoted picker above prompt box: code=%d keys=%q, want 39 and empty", code, keys)
 			}
 
 			// 5) Valid picker selection -> exits 0, prints ok, sends Enter.
-			out, code, keys := run(ccPickerScreen("above", []string{"first", "fix login", "(current)"}, 1), "fix login\nsecond line", true)
+			out, code, keys := run(validPickScr, validPickBody, true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("valid picker enter failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
-			// 6) Unicode whitespace normalized identically; Go verifies ellipsis rules and passes exact screen line to awk.
+			// 6) Unicode whitespace & ellipsis verified in Go, exact panel verified in awk.
 			unicodeTarget := "fix\u00a0login\u3000with\u202fspaces\tand  tabs"
-			out, code, keys = run(ccPickerScreen("above", []string{"fix login with spaces and tabs", "(current)"}, 0), unicodeTarget, true)
+			uniScr := ccPickerScreen("above", []string{"fix login with spaces and tabs", "(current)"}, 0)
+			if !matchPickerSelection("fix login with spaces and tabs", unicodeTarget) {
+				t.Fatal("Go matchPickerSelection failed on unicode whitespace")
+			}
+			out, code, keys = run(uniScr, mustBody(uniScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("unicode whitespace match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
@@ -2277,7 +2342,8 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 			if !matchPickerSelection(ellUnicode, longFirst) {
 				t.Fatal("Go matchPickerSelection failed on unicode ellipsis")
 			}
-			out, code, keys = run(ccPickerScreen("above", []string{ellUnicode, "(current)"}, 0), ellUnicode, true)
+			ellUniScr := ccPickerScreen("above", []string{ellUnicode, "(current)"}, 0)
+			out, code, keys = run(ellUniScr, mustBody(ellUniScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
@@ -2285,48 +2351,47 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 			if !matchPickerSelection(ellASCII, longFirst) {
 				t.Fatal("Go matchPickerSelection failed on ascii ellipsis")
 			}
-			out, code, keys = run(ccPickerScreen("above", []string{ellASCII, "(current)"}, 0), ellASCII, true)
+			ellASCIIScr := ccPickerScreen("above", []string{ellASCII, "(current)"}, 0)
+			out, code, keys = run(ellASCIIScr, mustBody(ellASCIIScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("ascii ellipsis match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			// Too-short ellipsis prefix (< 4 chars) must be rejected by Go.
 			if matchPickerSelection("fix...", "fix login") {
 				t.Fatal("short ellipsis prefix should be rejected by Go matchPickerSelection")
 			}
-			_, code, keys = run(ccPickerScreen("above", []string{"fix...", "(current)"}, 0), "fix login", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("short ellipsis prefix should exit 36, got code=%d keys=%q", code, keys)
-			}
 			// Prefix without ellipsis must be rejected.
-			_, code, keys = run(ccPickerScreen("above", []string{"fix login", "(current)"}, 0), "fix login bug", true)
-			if code != 36 || keys != "" {
-				t.Fatalf("non-ellipsis prefix should exit 36, got code=%d keys=%q", code, keys)
+			_, code, keys = run(ccPickerScreen("above", []string{"fix login", "(current)"}, 0), mustBody(ccPickerScreen("above", []string{"fix login bug", "(current)"}, 0)), true)
+			if code != 39 || keys != "" {
+				t.Fatalf("non-ellipsis prefix should exit 39, got code=%d keys=%q", code, keys)
 			}
 
-			// 7) Regex metacharacters and shell injection safety + huge quote length cap.
+			// 7) Regex metacharacters, shell injection safety, and size limit.
 			metaTarget := `fix foo.*bar [a-z]+ (test) $1 \n`
-			_, code, keys = run(ccPickerScreen("above", []string{`fix fooXbar a (test) $1 \n`, "(current)"}, 0), metaTarget, true)
-			if code != 36 || keys != "" {
+			metaScr := ccPickerScreen("above", []string{metaTarget, "(current)"}, 0)
+			_, code, keys = run(ccPickerScreen("above", []string{`fix fooXbar a (test) $1 \n`, "(current)"}, 0), mustBody(metaScr), true)
+			if code != 39 || keys != "" {
 				t.Fatalf("regex metachar spoof matched: code=%d keys=%q", code, keys)
 			}
-			out, code, keys = run(ccPickerScreen("above", []string{metaTarget, "(current)"}, 0), metaTarget, true)
+			out, code, keys = run(metaScr, mustBody(metaScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("exact regex metachar failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
 			hugeQuotes := strings.Repeat("'", 20000) + "\nsecond"
-			if cmdLen := fullCmdLen(hugeQuotes); cmdLen >= 64<<10 {
-				t.Fatalf("double-quoted picker enter command too long: %d bytes", cmdLen)
+			if _, err := claudeRewindPickerEnterShWithTmux(mode, "%7", "/tmp/h.sock", "9001", 4242, 987654, "11111111-2222-3333-4444-555555555555", hugeQuotes, tmuxTargetID{SessionID: "$0", ServerPID: "504"}); err == nil {
+				t.Fatalf("expected size-limit error for huge single-quote picker panel")
 			}
 			hugeScreenLine := strings.Repeat("'", 2500)
-			out, code, keys = run(ccPickerScreen("above", []string{hugeScreenLine, "(current)"}, 0), hugeQuotes, true)
+			hugeScr := ccPickerScreen("above", []string{hugeScreenLine, "(current)"}, 0)
+			out, code, keys = run(hugeScr, mustBody(hugeScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
-				t.Fatalf("huge quotes truncated prefix match failed: code=%d out=%q keys=%q", code, out, keys)
+				t.Fatalf("2500-quote picker panel failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
 			pwnFile := filepath.Join(t.TempDir(), "pwn")
 			evil := `fix ''' $(touch ` + pwnFile + `) $HOME`
-			out, code, keys = run(ccPickerScreen("above", []string{evil, "(current)"}, 0), evil, true)
+			evilScr := ccPickerScreen("above", []string{evil, "(current)"}, 0)
+			out, code, keys = run(evilScr, mustBody(evilScr), true)
 			if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 				t.Fatalf("shell metachar match failed: code=%d out=%q keys=%q", code, out, keys)
 			}
@@ -2341,7 +2406,7 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 				rewindPanelFooter,
 			} {
 				scr := ccPickerScreen("above", []string{"first", special, "(current)"}, 1)
-				out, code, keys = run(scr, special, true)
+				out, code, keys = run(scr, mustBody(scr), true)
 				if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 					t.Fatalf("special message %q in picker failed: code=%d out=%q keys=%q", special, code, out, keys)
 				}
@@ -2350,6 +2415,9 @@ func TestClaudeRewindPickerEnterScriptAtomicCheck(t *testing.T) {
 	}
 	if re := mapRewindExitErr(&sshxExitStub{36}); asRewindErr(re).code != "target_mismatch" || isIdentityErr(re) {
 		t.Fatalf("exit 36 mapped to %v, want non-identity target_mismatch", re)
+	}
+	if re := mapRewindExitErr(&sshxExitStub{39}); asRewindErr(re).code != "screen_changed" || isIdentityErr(re) {
+		t.Fatalf("exit 39 mapped to %v, want non-identity screen_changed", re)
 	}
 }
 
@@ -3286,12 +3354,12 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 				}
 			}
 
-			run := func(screen, target string, restoreCode bool, files []string) (string, int, string) {
+			run := func(screen, panelBody string, restoreCode bool, files []string) (string, int, string) {
 				_ = os.Remove(keyLog)
 				if err := os.WriteFile(scrFile, []byte(screen), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, target, restoreCode, files, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
+				sh, err := claudeRewindCommitOptShWithTmux(mode, pane, sock, "9001", pid, start, sid, panelBody, restoreCode, files, tmuxTargetID{SessionID: "$0", ServerPID: "504"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -3299,54 +3367,71 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 				logged, _ := os.ReadFile(keyLog)
 				return out, code, string(logged)
 			}
+			mustBody := func(scr string) string {
+				b, ok := extractRewindPanelBody(scr)
+				if !ok {
+					t.Fatalf("extractRewindPanelBody failed")
+				}
+				return b
+			}
+			assertGoCodeMatch := func(scr string, files []string, wantOK bool) {
+				t.Helper()
+				cf, ok := parseRewindConfirm(scr)
+				if !ok {
+					t.Fatalf("parseRewindConfirm failed on code restore screen")
+				}
+				got := cf.codeBlocks == 1 && matchRewindCodeLine(cf.codeLine, files)
+				if got != wantOK {
+					t.Fatalf("Go code match = %v (blocks=%d line=%q files=%v), want %v", got, cf.codeBlocks, cf.codeLine, files, wantOK)
+				}
+			}
 
-			// 1) Single file real screen -> exit 0, sends Enter.
+			// 1) Single file real screen -> Go verifies code line, host verifies exact panel -> exit 0, sends Enter.
 			scrOne := realCCConfirmScreen(realCCAboveThreeTurns, "third message", "The code will be restored +1 -2 in a.txt.", true, 0)
-			out, code, keys := run(scrOne, "third message", true, []string{"sub/a.txt"})
+			assertGoCodeMatch(scrOne, []string{"sub/a.txt"}, true)
+			out, code, keys := run(scrOne, mustBody(scrOne), true, []string{"sub/a.txt"})
 			if ok, remoteAt := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || remoteAt.IsZero() || keys == "" {
 				t.Fatalf("single file code restore failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
 			// 2) Two files real screen ("a.txt and b.txt") -> exit 0, sends Enter regardless of order.
 			scrTwo := realCCConfirmScreen(realCCAboveTwoFiles, "third message", "The code will be restored +1 -5 in a.txt and b.txt.", true, 0)
-			out, code, keys = run(scrTwo, "third message", true, []string{"sub/b.txt", "a.txt"})
+			assertGoCodeMatch(scrTwo, []string{"sub/b.txt", "a.txt"}, true)
+			out, code, keys = run(scrTwo, mustBody(scrTwo), true, []string{"sub/b.txt", "a.txt"})
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("two files code restore failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 			// Two distinct paths sharing the same basename ("src/b.txt", "test/b.txt") -> "b.txt and b.txt." passes!
 			scrTwoSame := realCCConfirmScreen(realCCAboveTwoFiles, "third message", "The code will be restored -2 in b.txt and b.txt.", true, 0)
-			out, code, keys = run(scrTwoSame, "third message", true, []string{"src/b.txt", "test/b.txt"})
+			assertGoCodeMatch(scrTwoSame, []string{"src/b.txt", "test/b.txt"}, true)
+			out, code, keys = run(scrTwoSame, mustBody(scrTwoSame), true, []string{"src/b.txt", "test/b.txt"})
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("two duplicate-basename paths failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 			// Two different basenames must NOT match "a.txt and a.txt.".
 			scrTwoDupMismatch := realCCConfirmScreen(realCCAboveTwoFiles, "third message", "The code will be restored -2 in a.txt and a.txt.", true, 0)
-			_, code, keys = run(scrTwoDupMismatch, "third message", true, []string{"a.txt", "sub/b.txt"})
-			if code != 37 || keys != "" {
-				t.Fatalf("two different basenames matched duplicate screen: code=%d keys=%q, want 37 and empty", code, keys)
-			}
+			assertGoCodeMatch(scrTwoDupMismatch, []string{"a.txt", "sub/b.txt"}, false)
 
-			// 3) Real 4-file (.brief/screens3/screen-3.txt, with duplicate basename src/b.txt & test/b.txt)
-			//    and 10-file (.brief/screens3/screen-4.txt) "in <name> and N other files." screens -> exit 0.
+			// 3) Real 4-file and wrapped 10-file screens -> Go + host exact panel pass.
 			fourPaths := []string{"a.txt", "src/b.txt", "src/c.txt", "test/b.txt"}
 			scrFour := realCCConfirmScreen(realCCAboveTwoFiles, "third message", "The code will be restored -4 in a.txt and 3 other files.", true, 0)
-			out, code, keys = run(scrFour, "third message", true, fourPaths)
+			assertGoCodeMatch(scrFour, fourPaths, true)
+			out, code, keys = run(scrFour, mustBody(scrFour), true, fourPaths)
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("4-file code restore failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			// Wrapped 10-file screen -> exit 0.
 			tenPaths := []string{"d1.txt", "d2.txt", "d3.txt", "d4.txt", "d5.txt", "d6.txt", "a.txt", "src/b.txt", "src/c.txt", "test/b.txt"}
 			for _, desc := range []string{
 				"The code will be restored -10 in d1.txt and 9 other files.",
 				"The code will be restored -10 in d1.txt and\n  9 other files.",
 			} {
 				scrTen := realCCConfirmScreen(realCCAboveTwoFiles, "first message", desc, true, 0)
-				out, code, keys = run(scrTen, "first message", true, tenPaths)
+				assertGoCodeMatch(scrTen, tenPaths, true)
+				out, code, keys = run(scrTen, mustBody(scrTen), true, tenPaths)
 				if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 					t.Fatalf("10-file (%q) failed: code=%d out=%q keys=%q", desc, code, out, keys)
 				}
 			}
-			// 3+ files: wrong count, unknown first name, or non-"and N other files" comma shapes -> MUST exit 37, no Enter.
 			for _, badMany := range []struct {
 				desc  string
 				files []string
@@ -3362,48 +3447,40 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 				{"The code will be restored -4 in a.txt and 03 other files.", fourPaths},
 			} {
 				scrBadMany := realCCConfirmScreen(realCCAboveTwoFiles, "third message", badMany.desc, true, 0)
-				_, code, keys = run(scrBadMany, "third message", true, badMany.files)
-				if code != 37 || keys != "" {
-					t.Fatalf("bad many desc %q for %v: code=%d keys=%q, want 37 and empty", badMany.desc, badMany.files, code, keys)
-				}
+				assertGoCodeMatch(scrBadMany, badMany.files, false)
 			}
 
-			// 4) Selection moved to option 3 ("Restore code" only, which STILL has the
-			//    matching "The code will be restored +1 -2 in a.txt." line!) -> MUST exit 35, no Enter.
+			// 4) Selection moved to option 3 ("Restore code" only) or option 2 ("Restore conversation") -> MUST exit 39, no Enter.
 			scrOpt3 := realCCConfirmScreen(realCCAboveThreeTurns, "third message", "The code will be restored +1 -2 in a.txt.", true, 2)
-			_, code, keys = run(scrOpt3, "third message", true, []string{"a.txt"})
-			if code != 35 || keys != "" {
-				t.Fatalf("option 3 selected: code=%d keys=%q, want 35 and empty", code, keys)
+			_, code, keys = run(scrOpt3, mustBody(scrOne), true, []string{"a.txt"})
+			if code != 39 || keys != "" {
+				t.Fatalf("option 3 selected: code=%d keys=%q, want 39 and empty", code, keys)
 			}
-
-			// 5) Selection moved to option 2 ("Restore conversation") when code restore requested -> exit 35, no Enter.
 			scrOpt2 := realCCConfirmScreen(realCCAboveThreeTurns, "third message", "The code will be restored +1 -2 in a.txt.", true, 1)
-			_, code, keys = run(scrOpt2, "third message", true, []string{"a.txt"})
-			if code != 35 || keys != "" {
-				t.Fatalf("option 2 selected: code=%d keys=%q, want 35 and empty", code, keys)
+			_, code, keys = run(scrOpt2, mustBody(scrOne), true, []string{"a.txt"})
+			if code != 39 || keys != "" {
+				t.Fatalf("option 2 selected: code=%d keys=%q, want 39 and empty", code, keys)
 			}
 
-			// 6) Conversation-only request on option 1 -> exit 35, no Enter; on option 2 -> exit 0, sends Enter.
-			_, code, keys = run(scrOne, "third message", false, nil)
-			if code != 35 || keys != "" {
-				t.Fatalf("conv-only on option 1: code=%d keys=%q, want 35 and empty", code, keys)
+			// 5) Conversation-only request on option 1 (mismatching verified option 2 panel) -> exit 39; on option 2 -> exit 0.
+			_, code, keys = run(scrOne, mustBody(scrOpt2), false, nil)
+			if code != 39 || keys != "" {
+				t.Fatalf("conv-only on option 1: code=%d keys=%q, want 39 and empty", code, keys)
 			}
-			out, code, keys = run(scrOpt2, "third message", false, nil)
+			out, code, keys = run(scrOpt2, mustBody(scrOpt2), false, nil)
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("conv-only on option 2 failed: code=%d out=%q keys=%q", code, out, keys)
 			}
 
-			// 7) File mismatch -> MUST exit 37, no Enter.
-			_, code, keys = run(scrTwo, "third message", true, []string{"a.txt"})
-			if code != 37 || keys != "" {
-				t.Fatalf("file mismatch (extra on screen): code=%d keys=%q, want 37 and empty", code, keys)
+			// 6) File list changed on screen between Go check and Enter -> exit 39, no Enter.
+			_, code, keys = run(scrTwo, mustBody(scrOne), true, []string{"a.txt"})
+			if code != 39 || keys != "" {
+				t.Fatalf("file list changed on screen: code=%d keys=%q, want 39 and empty", code, keys)
 			}
-			_, code, keys = run(scrOne, "third message", true, []string{"a.txt", "b.txt"})
-			if code != 37 || keys != "" {
-				t.Fatalf("file mismatch (missing on screen): code=%d keys=%q, want 37 and empty", code, keys)
-			}
+			assertGoCodeMatch(scrTwo, []string{"a.txt"}, false)
+			assertGoCodeMatch(scrOne, []string{"a.txt", "b.txt"}, false)
 
-			// 8) Unrecognizable code description lines -> MUST exit 37, no Enter.
+			// 7) Unrecognizable code description lines and quoted spoof -> Go rejects.
 			for _, desc := range []string{
 				"The code will be restored +1 -5 in 3 files.",
 				"The code will be restored +1 -5 in a.txt, b.txt and 2 more.",
@@ -3412,60 +3489,41 @@ func TestClaudeRewindCommitScriptCodeRestoreAtomicCheck(t *testing.T) {
 				"",
 			} {
 				scrBad := realCCConfirmScreen(realCCAboveThreeTurns, "third message", desc, true, 0)
-				_, code, keys = run(scrBad, "third message", true, []string{"a.txt"})
-				if code != 37 || keys != "" {
-					t.Fatalf("unrecognized desc %q: code=%d keys=%q, want 37 and empty", desc, code, keys)
-				}
+				assertGoCodeMatch(scrBad, []string{"a.txt"}, false)
 			}
-
-			// 9) Quoted user message trying to spoof "The code will be restored ..." -> MUST exit 37, no Enter.
 			scrSpoof := realCCConfirmScreen(realCCAboveThreeTurns, "The code will be restored +1 -2 in a.txt.", "The code will be unchanged.", true, 0)
-			_, code, keys = run(scrSpoof, "The code will be restored +1 -2 in a.txt.", true, []string{"a.txt"})
-			if code != 37 || keys != "" {
-				t.Fatalf("quoted spoof matched: code=%d keys=%q, want 37 and empty", code, keys)
-			}
+			assertGoCodeMatch(scrSpoof, []string{"a.txt"}, false)
 
-			// 10) Regex/shell metacharacters and " and " inside filenames -> exact match, no injection.
+			// 8) Regex/shell metacharacters and " and " inside filenames -> exact match, no injection.
 			evilFile := `a+b[1]'$HOME.txt`
 			scrEvil := realCCConfirmScreen(realCCAboveThreeTurns, "third message", "The code will be restored +1 -2 in "+evilFile+".", true, 0)
-			out, code, keys = run(scrEvil, "third message", true, []string{evilFile})
+			assertGoCodeMatch(scrEvil, []string{evilFile}, true)
+			out, code, keys = run(scrEvil, mustBody(scrEvil), true, []string{evilFile})
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("metachar filename failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			// Single filename containing " and ".
 			scrAndOne := realCCConfirmScreen(realCCAboveThreeTurns, "third message", "The code will be restored +1 -2 in fish and chips.txt.", true, 0)
-			out, code, keys = run(scrAndOne, "third message", true, []string{"/repo/fish and chips.txt"})
+			assertGoCodeMatch(scrAndOne, []string{"/repo/fish and chips.txt"}, true)
+			out, code, keys = run(scrAndOne, mustBody(scrAndOne), true, []string{"/repo/fish and chips.txt"})
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("single filename with ' and ' failed: code=%d out=%q keys=%q", code, out, keys)
 			}
-			// Two files where one contains " and " (both orders accepted).
 			for _, desc := range []string{
 				"The code will be restored +1 -5 in fish and chips.txt and a.txt.",
 				"The code will be restored +1 -5 in a.txt and fish and chips.txt.",
 			} {
 				scrAndTwo := realCCConfirmScreen(realCCAboveTwoFiles, "third message", desc, true, 0)
-				out, code, keys = run(scrAndTwo, "third message", true, []string{"/repo/fish and chips.txt", "/repo/a.txt"})
+				assertGoCodeMatch(scrAndTwo, []string{"/repo/fish and chips.txt", "/repo/a.txt"}, true)
+				out, code, keys = run(scrAndTwo, mustBody(scrAndTwo), true, []string{"/repo/fish and chips.txt", "/repo/a.txt"})
 				if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 					t.Fatalf("two files with ' and ' (%q) failed: code=%d out=%q keys=%q", desc, code, out, keys)
 				}
 			}
-			// Three files where the shown filename contains " and ".
 			scrAndThree := realCCConfirmScreen(realCCAboveTwoFiles, "third message", "The code will be restored -3 in fish and chips.txt and 2 other files.", true, 0)
-			out, code, keys = run(scrAndThree, "third message", true, []string{"/repo/fish and chips.txt", "/repo/a.txt", "/repo/b.txt"})
+			assertGoCodeMatch(scrAndThree, []string{"/repo/fish and chips.txt", "/repo/a.txt", "/repo/b.txt"}, true)
+			out, code, keys = run(scrAndThree, mustBody(scrAndThree), true, []string{"/repo/fish and chips.txt", "/repo/a.txt", "/repo/b.txt"})
 			if ok, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !ok || keys == "" {
 				t.Fatalf("three files with ' and ' failed: code=%d out=%q keys=%q", code, out, keys)
-			}
-
-			// 11) Direct awk guard: OPT_WANT outside the 2 allowlisted labels MUST exit 35.
-			for _, badOpt := range []string{"", "Restore code", "Summarize from here", "Never mind"} {
-				cmd := exec.Command("awk", claudeRewindCommitAwk)
-				cmd.Env = append(os.Environ(), "LC_ALL=C", "TARGET_FIRST=third message", "TARGET_TRUNC=0", "OPT_WANT="+badOpt, "EXPECT_FILES=a.txt")
-				cmd.Stdin = strings.NewReader(scrOpt3)
-				err := cmd.Run()
-				var ee *exec.ExitError
-				if !errors.As(err, &ee) || ee.ExitCode() != 35 {
-					t.Fatalf("OPT_WANT=%q: got err=%v, want exit 35", badOpt, err)
-				}
 			}
 		})
 	}

@@ -550,3 +550,37 @@ func TestClaudeRewindMessageOfAndTagStrip(t *testing.T) {
 		t.Fatalf("system-reminder feed = %+v", got)
 	}
 }
+
+func TestClaudeSystemReminderNestedAndUnclosedHidden(t *testing.T) {
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"first real"}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":"<system-reminder>outer <system-reminder>inner</system-reminder> remaining</system-reminder>"}}`,
+		`{"type":"user","uuid":"u3","parentUuid":"u2","message":{"role":"user","content":"<system-reminder>ok</system-reminder> stray</system-reminder>"}}`,
+		`{"type":"user","uuid":"u4","parentUuid":"u3","message":{"role":"user","content":"<system-reminder>ok</system-reminder> tail <system-reminder>unclosed"}}`,
+		`{"type":"user","uuid":"u5","parentUuid":"u4","message":{"role":"user","content":"second real"}}`,
+	))
+	got := c.Since(0)
+	if len(got) != 2 || got[0].ID != "u1" || got[1].ID != "u5" {
+		t.Fatalf("nested/unclosed system-reminder leaked user entries: %+v", got)
+	}
+}
+
+func TestClaudeImageBlockOnlyMarkedNoRewind(t *testing.T) {
+	img := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":[{"type":"text","text":"[Image #18]"},`+img+`]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":[`+img+`]}}`,
+	))
+	got := c.Since(0)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 entries, got %+v", got)
+	}
+	if got[0].NoRewind || got[0].RewindDisplay != "[Image #18]" {
+		t.Fatalf("real Claude image-only entry should be rewindable: %+v", got[0])
+	}
+	if !got[1].NoRewind || got[1].RewindDisplay != "" {
+		t.Fatalf("image-block-only entry without text block must be marked NoRewind: %+v", got[1])
+	}
+}

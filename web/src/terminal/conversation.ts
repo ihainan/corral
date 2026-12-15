@@ -186,6 +186,7 @@ export interface ConvoEntry {
   mid?: boolean // (a message sent while the agent worked, taken in during its turn)
   gone?: boolean // (taken back: the conversation was rewound to before it; the agent no longer has it)
   duration_ms?: number // (explicit turn duration in ms when reported by the agent log, e.g. Claude turn_duration)
+  no_rewind?: boolean // (true when the entry has no displayable text in Claude Code's Rewind picker)
 }
 
 // A message the person sent while the agent worked, not taken in yet.

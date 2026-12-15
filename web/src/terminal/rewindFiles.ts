@@ -132,13 +132,41 @@ export function composeRewindDraft(text: string, imageLabels: readonly string[])
 }
 
 // Whether a user entry in the conversation log can be rewound to: requires a
-// stable ID, not mid-turn, not already gone, and either non-empty text or at
-// least one image attachment.
+// stable ID, not mid-turn, not already gone, not marked no_rewind by the
+// backend, and either non-empty text or at least one image attachment.
 export function canRewindUserEntry(
-  entry: Pick<ConvoEntry, 'id' | 'mid' | 'gone' | 'parts'>,
+  entry: Pick<ConvoEntry, 'id' | 'mid' | 'gone' | 'parts' | 'no_rewind'>,
   text: string,
 ): boolean {
-  if (!entry.id || entry.mid || entry.gone) return false
+  if (!entry.id || entry.mid || entry.gone || entry.no_rewind) return false
   if (text.trim().length > 0) return true
   return entry.parts.some((p) => p.kind === 'image')
+}
+
+function hasExactBlock(haystack: string, needle: string): boolean {
+  if (!needle) return false
+  let idx = haystack.indexOf(needle)
+  while (idx >= 0) {
+    const beforeOK = idx === 0 || haystack[idx - 1] === '\n'
+    const after = idx + needle.length
+    const afterOK = after === haystack.length || haystack[after] === '\n'
+    if (beforeOK && afterOK) return true
+    idx = haystack.indexOf(needle, idx + 1)
+  }
+  return false
+}
+
+// Merge a pending message being put back into the composer on "Resend" without
+// appending a second duplicate copy when auto-putBack already restored it.
+export function mergeResendDraft(currentDraft: string, raw: string, was?: string): string {
+  const cur = currentDraft.trim()
+  if (!cur) return raw
+  const rawTrim = raw.trim()
+  const wasTrim = (was ?? '').trim()
+  if (cur === rawTrim || (wasTrim && cur === wasTrim)) return currentDraft
+  const normCur = currentDraft.replace(/\r\n?/g, '\n')
+  const normRaw = rawTrim.replace(/\r\n?/g, '\n')
+  const normWas = wasTrim.replace(/\r\n?/g, '\n')
+  if (hasExactBlock(normCur, normRaw) || (normWas && hasExactBlock(normCur, normWas))) return currentDraft
+  return currentDraft.replace(/\s+$/, '') + '\n' + raw
 }

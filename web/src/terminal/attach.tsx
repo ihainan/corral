@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { File as FileIcon, FileText, Image as ImageIcon, RotateCw, X } from 'lucide-react'
 import { t } from '../i18n'
-import { attachedIn, keepAttached, pastesIn, type Attached } from './drafts'
+import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
 import { lookAt, useObjectURL } from './picture'
 
@@ -52,10 +52,23 @@ export function attach(f: File, path: string, quoted: string, host: number): str
 // restored by Claude Code Rewind from "[Image: source: <path>]") so it shows
 // as an attachment chip in the composer and expands to its path on send.
 export function attachHostImage(path: string, quoted: string, host: number): string {
-  const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'image'
-  const name = labelName(base)
-  const a = keepAttached({ send: quoted, path, name, image: true, host }, (n) => (GENERIC.test(name) ? t('attach.imageN', { n }) : t('attach.image', { n, name })))
-  return a.label
+  return attachHostImages([{ path, quoted }], host)[0] ?? ''
+}
+
+// attachHostImages registers multiple restored host images in a single batch so
+// later items never evict earlier ones from the attachment cache before the
+// composer draft references them.
+export function attachHostImages(items: readonly { path: string; quoted: string }[], host: number): string[] {
+  if (items.length === 0) return []
+  const batch = items.map(({ path, quoted }) => {
+    const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'image'
+    const name = labelName(base)
+    return {
+      item: { send: quoted, path, name, image: true, host },
+      label: (n: string | number) => (GENERIC.test(name) ? t('attach.imageN', { n }) : t('attach.image', { n, name })),
+    }
+  })
+  return keepAttachedBatch(batch).map((a) => a.label)
 }
 
 // takeOut is the draft without a file's label (and the space put after it).

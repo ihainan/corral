@@ -103,12 +103,15 @@ const SID = 'sess-rwimg'
 const CLAUDE_SID = 'a21a6716-72a7-485b-bd4d-1c437a7dac97'
 const MSG_WITH_IMGS = '293f3b69-9366-4849-8888-ca521683e0db'
 const MSG_IMG_ONLY = '3b080653-8e02-4583-9bfe-5500bf662fe3'
+const MSG_NO_REWIND = '7c22d4e1-1111-4222-8333-000000000099'
 
 let lang = 'zh-CN'
 let theme = 'light'
 let gen = 1
 let rev = 1
-let rewindMode = 'ok-images' // 'ok-images' | 'missing-images' | 'target-mismatch'
+let rewindMode = 'ok-images' // 'ok-images' | 'missing-images' | 'target-mismatch' | 'delayed-ok'
+let uploadDelayMs = 0
+let rewindDelayMs = 0
 const rewindReqs = []
 
 const makeSessions = () => [
@@ -199,6 +202,15 @@ const makeConversation = () => ({
       ts: new Date(startedMs - 10_000).toISOString(),
       parts: [{ kind: 'text', text: '收到图片，已记录。' }],
     },
+    {
+      seq: 5,
+      rev: 1,
+      id: MSG_NO_REWIND,
+      role: 'user',
+      ts: new Date(startedMs - 5_000).toISOString(),
+      no_rewind: true,
+      parts: [{ kind: 'image', from: `${MSG_NO_REWIND}.0` }],
+    },
   ],
 })
 
@@ -211,15 +223,37 @@ const server = http.createServer((req, res) => {
       if (b.lang !== undefined) lang = b.lang
       if (b.theme !== undefined) theme = b.theme
       if (b.rewindMode !== undefined) rewindMode = b.rewindMode
+      if (b.uploadDelayMs !== undefined) uploadDelayMs = b.uploadDelayMs
+      if (b.rewindDelayMs !== undefined) rewindDelayMs = b.rewindDelayMs
       gen++
       rev++
       sendJson(res, { ok: true })
     })
     return
   }
+  if (p === `/api/sessions/${SID}/upload` && req.method === 'POST') {
+    void readBody(req).then(() => {
+      const finish = () => sendJson(res, { path: '/workspace/uploads/concurrent-upload.png' })
+      if (uploadDelayMs > 0) setTimeout(finish, uploadDelayMs)
+      else finish()
+    })
+    return
+  }
+  if (p === `/api/sessions/${SID}/conversation/send` && req.method === 'POST') {
+    void readBody(req).then(() => {
+      sendJson(res, { error: 'unknown', message: 'gateway lost host' }, 502)
+    })
+    return
+  }
+  if (p === `/api/sessions/${SID}/conversation/sent-missing` && req.method === 'POST') {
+    void readBody(req).then(() => {
+      sendJson(res, { waiting: false, known: true, went: { agent: 'sub-1', description: 'worker' } })
+    })
+    return
+  }
   if (p === `/api/sessions/${SID}/files/view`) {
     const fp = url.searchParams.get('path') || ''
-    if (fp.includes('first-shot.png')) {
+    if (fp.includes('first-shot.png') || fp.includes('concurrent-upload.png')) {
       res.writeHead(200, { 'Content-Type': 'image/png' })
       res.end(PNG_A)
       return
@@ -236,19 +270,23 @@ const server = http.createServer((req, res) => {
     void readBody(req).then((raw) => {
       const b = JSON.parse(raw || '{}')
       rewindReqs.push(b)
-      if (rewindMode === 'target-mismatch') {
-        sendJson(res, { error: 'target_mismatch', message: 'selected message in rewind list does not match target' }, 409)
-        return
+      const respond = () => {
+        if (rewindMode === 'target-mismatch') {
+          sendJson(res, { error: 'target_mismatch', message: 'selected message in rewind list does not match target' }, 409)
+          return
+        }
+        if (rewindMode === 'missing-images' || b.message_id === MSG_IMG_ONLY) {
+          sendJson(res, { ok: true, text: '', images: [], missing_images: 1 })
+          return
+        }
+        sendJson(res, {
+          ok: true,
+          text: '正常环境这个提示是什么意思。',
+          images: ['/workspace/uploads/first-shot.png', '/workspace/uploads/second-shot.png'],
+        })
       }
-      if (rewindMode === 'missing-images' || b.message_id === MSG_IMG_ONLY) {
-        sendJson(res, { ok: true, text: '', images: [], missing_images: 1 })
-        return
-      }
-      sendJson(res, {
-        ok: true,
-        text: '正常环境这个提示是什么意思。',
-        images: ['/workspace/uploads/first-shot.png', '/workspace/uploads/second-shot.png'],
-      })
+      if (rewindDelayMs > 0) setTimeout(respond, rewindDelayMs)
+      else respond()
     })
     return
   }
@@ -419,7 +457,8 @@ try {
     await waitFor(`!window.__outgoing && document.querySelectorAll('.convo-user').length >= 2`, `user turns (${curLang})`)
     await waitFor(`!window.__outgoing && document.querySelector('.composer:not(.is-disabled) .composer-input')`, `composer (${curLang})`)
 
-    // Verify BOTH the text+2-images turn AND the image-only turn have a Rewind button!
+    // Verify text+2-images and real image-only turns have enabled Rewind buttons,
+    // while image-block-only (no_rewind: true) hides the Rewind button (Round 2 item 8).
     const rewindBtns = await evalJson(`
       Array.from(document.querySelectorAll('.convo-user')).map((u) => {
         const btn = Array.from(u.querySelectorAll('.convo-meta-acts button')).find((b) =>
@@ -428,7 +467,7 @@ try {
         return Boolean(btn && btn.getAttribute('aria-disabled') !== 'true')
       })
     `)
-    assert.deepEqual(rewindBtns, [true, true], `both text+image and image-only turns should have enabled Rewind buttons (${curLang})`)
+    assert.deepEqual(rewindBtns, [true, true, false], `text+image & image-only enabled, no_rewind hidden (${curLang})`)
 
     // 1) Trigger rewind on message 1 (text + 2 existing host images)
     await evalJson(`
@@ -485,7 +524,10 @@ try {
     `)
     await waitFor(`document.querySelector('[role="dialog"] button[type="submit"]')`, `image-only rewind dialog (${curLang})`)
     await evalJson(`document.querySelector('[role="dialog"] button[type="submit"]').click()`)
-    const wantMissingToast = curLang === 'zh-CN' ? '原消息的 1 张图片已不在主机上，需要重新添加。' : '1 image from the original message is no longer on the host and needs to be added again.'
+    const wantMissingToast =
+      curLang === 'zh-CN'
+        ? '原消息的 1 张图片已不在主机上或已被替换，没有放回。'
+        : '1 image from the original message is no longer on the host or has been replaced, so it was not restored.'
     await waitFor(
       `document.body.innerText.includes(${JSON.stringify(wantMissingToast)})`,
       `missing-images toast (${curLang})`,
@@ -513,7 +555,78 @@ try {
     )
     await sleep(150)
     await shot(`rewind-mismatch-${curLang}-1440`)
+    // Close mismatch dialog before Round 2 E2E checks
+    await evalJson(`document.querySelector('[role="dialog"] button[type="button"]')?.click()`)
+    await waitFor(`!document.querySelector('[role="dialog"]')`, `dialog closed (${curLang})`)
   }
+
+  // 4) Round 2 Item 9: Concurrent upload finishes while rewind is in flight ->
+  //    rewind reads live current draft, stashes the newly uploaded attachment, and
+  //    "Restore draft" restores it intact!
+  await setState({ lang: 'zh-CN', theme: 'light', rewindMode: 'ok-images', uploadDelayMs: 250, rewindDelayMs: 700 })
+  await setViewport(1440, 900, false)
+  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
+  await cdp('Page.navigate', { url: `${baseUrl}/agents?s=${SID}&pane=w1%3Ap1` })
+  await waitFor(`!window.__outgoing && document.querySelectorAll('.convo-user').length >= 3`, 'concurrent race page')
+  await waitFor(`!window.__outgoing && document.querySelector('.composer:not(.is-disabled) .composer-input')`, 'concurrent race composer')
+
+  // Ensure composer is empty, start file upload via real <input type="file">, then immediately open & submit rewind!
+  await evalJson(`
+    (() => {
+      const inp = document.querySelector('.composer input[type="file"]')
+      if (!inp) throw new Error('missing file input')
+      const dt = new DataTransfer()
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'concurrent-upload.png', { type: 'image/png' }))
+      inp.files = dt.files
+      inp.dispatchEvent(new Event('change', { bubbles: true }))
+      const u = document.querySelectorAll('.convo-user')[0]
+      const btn = Array.from(u.querySelectorAll('.convo-meta-acts button')).find((b) => b.textContent.includes('回到这里'))
+      btn.click()
+    })()
+  `)
+  await waitFor(`document.querySelector('[role="dialog"] button[type="submit"]')`, 'concurrent race dialog')
+  await evalJson(`document.querySelector('[role="dialog"] button[type="submit"]').click()`)
+  // Wait for rewind to complete (2 restored chips appear) AND "恢复原草稿" toast button to appear!
+  await waitFor(`document.querySelectorAll('.attach-strip .attach-chip.is-pic').length === 2`, 'concurrent rewind chips')
+  await waitFor(
+    `Array.from(document.querySelectorAll('button')).some((b) => b.textContent.includes('恢复原草稿'))`,
+    'restore draft toast button after concurrent upload',
+  )
+  // Click "恢复原草稿" and verify the newly uploaded image is restored!
+  await evalJson(`Array.from(document.querySelectorAll('button')).find((b) => b.textContent.includes('恢复原草稿')).click()`)
+  await waitFor(
+    `Array.from(document.querySelectorAll('.attach-strip .attach-chip.is-pic')).some((c) => c.getAttribute('title') === '/workspace/uploads/concurrent-upload.png')`,
+    'uploaded image restored via Restore draft',
+  )
+
+  // 5) Round 2 Item 10: onResend does NOT duplicate content already restored by auto-putBack!
+  await setState({ uploadDelayMs: 0, rewindDelayMs: 0 })
+  await evalJson(`
+    (() => {
+      const ta = document.querySelector('.composer-input')
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+      setter.call(ta, ta.value + ' 看文件')
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    })()
+  `)
+  await sleep(100)
+  const draftBeforeSend = await evalJson(`document.querySelector('.composer-input').value`)
+  // Click primary send button -> /conversation/send returns 502 'unknown' -> putBack restores draft ->
+  // after LOOK_AFTER_MS (4s), /conversation/sent-missing returns 'went' -> click onResend button!
+  await evalJson(`document.querySelector('.composer button[type="submit"]')?.click() || document.querySelector('.composer .composer-send')?.click()`)
+  await waitFor(`document.querySelector('.convo-missing-enter')`, 'onResend button after sent-missing went', 12_000)
+  const draftAfterPutBack = await evalJson(`document.querySelector('.composer-input').value`)
+  assert.equal(draftAfterPutBack, draftBeforeSend, 'auto-putBack should have restored original draft')
+  await evalJson(`document.querySelector('.convo-missing-enter').click()`)
+  await sleep(150)
+  const afterResend = await evalJson(`
+    ({
+      draft: document.querySelector('.composer-input').value,
+      chips: document.querySelectorAll('.attach-strip .attach-chip.is-pic').length,
+    })
+  `)
+  assert.equal(afterResend.draft, draftBeforeSend, 'onResend must not append a duplicate copy of already-restored draft')
+  assert.equal(afterResend.chips, 1, 'onResend must keep exactly 1 attachment chip')
 
   console.log('test-rewind-images-e2e: all assertions passed')
 } finally {

@@ -28,7 +28,7 @@ import { formatRewindFiles, rewindDialogState, type RewindEditedFile, type Rewin
 // A Codex's copy up to before the person's message at: how many of their
 // messages from it on its transcript goes back over, its words, whether
 // another begins alike, whether it can be taken whole to the page's input.
-export type CodexRewind = { back: number; text: string; alike: boolean; clear: boolean; at: string }
+export type CodexRewind = { back: number; text: string; alike: boolean; clear: boolean; images?: number; at: string }
 
 export function ForkDialog({
   sessionId,
@@ -204,7 +204,7 @@ export function ForkDialog({
       resume: source,
       fork: true,
       at: at ?? '',
-      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear } : {}),
+      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, ...(rw.images ? { at_images: rw.images } : {}) } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
     const reqKey = keyOf(JSON.stringify(body))
@@ -588,6 +588,8 @@ export function RewindDialog({
   const [mode, setMode] = useState<RewindMode>('conversation')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
   const files = target.files ?? []
   const state = rewindDialogState(mode, files.length)
   const fileSummary = formatRewindFiles(files)
@@ -616,7 +618,7 @@ export function RewindDialog({
         body,
         { timeoutMs: 60000 },
       )
-      onDone(r.text ?? target.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images)
+      onDoneRef.current(r.text ?? target.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images)
     } catch (err) {
       if (err instanceof ApiError) {
         if (isPaneOwnershipErrorCode(err.code)) {

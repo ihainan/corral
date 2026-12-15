@@ -18,6 +18,7 @@ const {
   stashRewindDraft,
   composeRewindDraft,
   canRewindUserEntry,
+  mergeResendDraft,
   REWIND_FILES_MAX_SHOWN,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
@@ -251,15 +252,74 @@ assert.equal(composeRewindDraft('', ['[图片 1]', '[图片 2]']), '[图片 1] [
 assert.equal(composeRewindDraft('', []), '')
 
 assert.equal(canRewindUserEntry({ id: 'u1', parts: [{ kind: 'image', path: '/a.png' }] }, ''), true)
+assert.equal(canRewindUserEntry({ id: 'u1', no_rewind: true, parts: [{ kind: 'image', path: '/a.png' }] }, ''), false)
+assert.equal(canRewindUserEntry({ id: 'u1', no_rewind: true, parts: [{ kind: 'text', text: 'hi' }] }, 'hi'), false)
 assert.equal(canRewindUserEntry({ id: 'u1', parts: [{ kind: 'text', text: 'hi' }] }, 'hi'), true)
 assert.equal(canRewindUserEntry({ id: 'u1', parts: [] }, '   '), false)
 assert.equal(canRewindUserEntry({ id: 'u1', mid: true, parts: [{ kind: 'image' }] }, ''), false)
 assert.equal(canRewindUserEntry({ id: 'u1', gone: true, parts: [{ kind: 'image' }] }, ''), false)
 assert.equal(canRewindUserEntry({ id: '', parts: [{ kind: 'image' }] }, ''), false)
 
-// Both target_mismatch and confirm_mismatch explain manual terminal fallback (Esc twice)
-for (const pat of [/按两次 Esc/, /press Esc twice/i]) {
-  assert.match(i18nSrc, pat, `expected manual terminal rewind hint matching ${pat}`)
+// 8. onResend deduplication (Round 2 item 10)
+assert.equal(mergeResendDraft('', '[文件 1-abc] 看文件'), '[文件 1-abc] 看文件')
+assert.equal(mergeResendDraft('[文件 1-abc] 看文件', '[文件 1-abc] 看文件'), '[文件 1-abc] 看文件')
+assert.equal(mergeResendDraft('[文件 1-abc] 看文件 ', '[文件 1-abc] 看文件', '[文件 1-abc] 看文件 '), '[文件 1-abc] 看文件 ')
+assert.equal(mergeResendDraft('备注\n[文件 1-abc] 看文件', '[文件 1-abc] 看文件'), '备注\n[文件 1-abc] 看文件')
+assert.equal(mergeResendDraft('apple', 'a'), 'apple\na')
+assert.equal(mergeResendDraft('other draft', '[文件 1-abc] 看文件'), 'other draft\n[文件 1-abc] 看文件')
+
+// Both target_mismatch and confirm_mismatch explain manual terminal fallback (Esc twice),
+// and missingImages copy mentions host removal or replacement.
+for (const pat of [/按两次 Esc/, /press Esc twice/i, /已被替换/, /has been replaced/i]) {
+  assert.match(i18nSrc, pat, `expected rewind i18n copy matching ${pat}`)
+}
+
+// 9. Batch attachment registration does not evict earlier restored images when cache is at ATTACHED_MAX (Round 2 item 11)
+{
+  const sendTextSrc = readFileSync(fileURLToPath(new URL('../src/terminal/sendText.ts', import.meta.url)), 'utf8')
+  const sendTextJs = ts.transpileModule(sendTextSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const sendTextUrl = `data:text/javascript;base64,${Buffer.from(sendTextJs).toString('base64')}`
+  const storageStub = `data:text/javascript;base64,${Buffer.from('export const AUTH_EVENT = "auth"; export const storageUser = () => "1"; export const session = { get: () => null, set: () => {}, remove: () => {} }; export const local = { get: () => null, set: () => {}, remove: () => {} };').toString('base64')}`
+  const leaveGuardStub = `data:text/javascript;base64,${Buffer.from('export const registerDraftCheck = () => {};').toString('base64')}`
+  const draftsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/drafts.ts', import.meta.url)), 'utf8')
+    .replaceAll("'../storage'", JSON.stringify(storageStub))
+    .replaceAll("'../leaveGuard'", JSON.stringify(leaveGuardStub))
+    .replaceAll("'./sendText'", JSON.stringify(sendTextUrl))
+  const draftsJs = ts.transpileModule(draftsSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const draftsMod = await import(`data:text/javascript;base64,${Buffer.from(draftsJs).toString('base64')}`)
+  // Fill ATTACHED_MAX (200) entries, all referenced in active drafts so none are evictable.
+  const pinnedLabels = []
+  for (let i = 0; i < 200; i++) {
+    const a = draftsMod.keepAttached(
+      { send: `/tmp/old-${i}.png`, path: `/tmp/old-${i}.png`, name: `old-${i}.png`, image: true, host: 1 },
+      (n) => `[图片 ${n}]`,
+    )
+    pinnedLabels.push(a.label)
+  }
+  draftsMod.keepDraft('agents pinned', pinnedLabels.join(' '))
+  // Register 2 restored images A and B together before writing them to a draft.
+  const restored = draftsMod.keepAttachedBatch([
+    {
+      item: { send: '/tmp/restored-a.png', path: '/tmp/restored-a.png', name: 'restored-a.png', image: true, host: 1 },
+      label: (n) => `[图片 ${n}]`,
+    },
+    {
+      item: { send: '/tmp/restored-b.png', path: '/tmp/restored-b.png', name: 'restored-b.png', image: true, host: 1 },
+      label: (n) => `[图片 ${n}]`,
+    },
+  ])
+  assert.equal(restored.length, 2)
+  const composed = composeRewindDraft('check both', restored.map((a) => a.label))
+  const found = draftsMod.attachedIn(composed)
+  assert.deepEqual(
+    found.map((a) => a.path),
+    ['/tmp/restored-a.png', '/tmp/restored-b.png'],
+    'both batch-registered restored images must remain in cache without evicting the first',
+  )
 }
 
 console.log('rewindFiles: all tests passed')

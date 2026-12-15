@@ -325,15 +325,15 @@ var codexRewindStep = 300 * time.Millisecond
 // once its input is seen holding them. Nothing pressed where its input is not
 // seen ready; nothing more where its transcript is not seen browsed. (Not
 // done: which step, logged.)
-func codexRewind(ctx context.Context, p rewindPane, back int, at string, clear bool) bool {
-	why := codexRewindDo(ctx, p, back, at, clear)
+func codexRewind(ctx context.Context, p rewindPane, back int, at string, wantImages int, clear bool) bool {
+	why := codexRewindDo(ctx, p, back, at, wantImages, clear)
 	if why != "" {
 		slog.Warn("codex fork: not rewound", "step", why)
 	}
 	return why == ""
 }
 
-func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, clear bool) (why string) {
+func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantImages int, clear bool) (why string) {
 	if back < 1 || back > codexRewindMax || strings.TrimSpace(at) == "" {
 		return "asked"
 	}
@@ -367,7 +367,7 @@ func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, clear
 	// placeholder, which a message of a few of its letters would match.)
 	want := []rune(squeeze(strings.SplitN(strings.TrimSpace(at), "\n", 2)[0]))
 	want = want[:min(len(want), 40)]
-	holds := func(s string) bool { return codexInputHolds(s, want) }
+	holds := func(s string) bool { return codexInputHolds(s, want, wantImages) }
 	if !rewindWait(ctx, p, 5*time.Second, holds) {
 		return "not seen in its input"
 	}
@@ -496,7 +496,7 @@ func (s *Server) codexForkAfter(ctx context.Context, out map[string]any, p rewin
 	// picture's say, that nothing is to be typed over: review fork4b-7.)
 	out["named"] = codexNameCopy(ctx, p, codexForkName(label), dir)
 	if how.back > 0 {
-		out["rewound"] = codexRewind(ctx, p, how.back, how.atText, how.clear)
+		out["rewound"] = codexRewind(ctx, p, how.back, how.atText, how.atImages, how.clear)
 	}
 }
 
@@ -511,7 +511,7 @@ var codexImageTokenRe = regexp.MustCompile(`\[Image#\d+\]`)
 // footer gone or not, as words there hide its hints and a default status
 // line has none (review fork3-9: codexIdleInput takes no footer for no
 // screen of its).
-func codexInputHolds(s string, want []rune) bool {
+func codexInputHolds(s string, want []rune, wantImages int) bool {
 	if len(want) == 0 || strings.Contains(s, "Browsing transcript") || strings.Contains(s, "esc to interrupt") {
 		return false
 	}
@@ -521,11 +521,23 @@ func codexInputHolds(s string, want []rune) bool {
 	}
 	got := strings.TrimPrefix(squeeze(area), "›")
 	w := string(want)
+	gotImgs := len(codexImageTokenRe.FindAllStringIndex(got, -1))
+	if wantImages <= 0 {
+		// Pure-text target: never allow any [Image#N] token in the input box.
+		if gotImgs > 0 {
+			return false
+		}
+		return strings.HasPrefix(got, w)
+	}
+	if gotImgs > wantImages {
+		return false
+	}
 	if strings.HasPrefix(got, w) {
 		return true
 	}
-	if noImg := codexImageTokenRe.ReplaceAllString(got, ""); noImg != got && strings.HasPrefix(noImg, w) {
-		return true
+	if gotImgs > 0 {
+		noImg := codexImageTokenRe.ReplaceAllString(got, "")
+		return strings.HasPrefix(noImg, w)
 	}
 	return false
 }

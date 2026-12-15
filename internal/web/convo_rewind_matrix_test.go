@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
@@ -163,12 +164,16 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 							pk.prevItem, pk.selected, pk.nextItem, plan.PrevDisplay, plan.NextDisplay)
 					}
 				}
-				out, code, keys := runPick(pickScr[step], pk.selected, true)
+				pickBody, okPickBody := extractRewindPanelBody(pickScr[step])
+				if !okPickBody {
+					t.Fatalf("extractRewindPanelBody(pick) failed on %s-%02d-pick.txt", prefix, step)
+				}
+				out, code, keys := runPick(pickScr[step], pickBody, true)
 				if code != 0 || strings.TrimSpace(out) != "ok" || keys == "" {
 					t.Fatalf("picker sh/awk failed: code=%d out=%q keys=%q (selected=%q)", code, out, keys, pk.selected)
 				}
 
-				// 2) Confirm parse + Go match + real sh/awk commitEnter.
+				// 2) Confirm parse + Go match + real sh/awk commitEnter (whole panel body).
 				cf, ok := parseRewindConfirm(confScr[step])
 				if !ok {
 					t.Fatalf("parseRewindConfirm failed on %s-%02d-conf.txt", prefix, step)
@@ -180,12 +185,17 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 				if !selOK || selOpt.label != rewindConfirmOpt {
 					t.Fatalf("selected option = %+v ok=%v, want %q", selOpt, selOK, rewindConfirmOpt)
 				}
-				out, code, keys = runCommit(confScr[step], cf.quoted[0], true)
+				confBody, okConfBody := extractRewindPanelBody(confScr[step])
+				if !okConfBody {
+					t.Fatalf("extractRewindPanelBody(conf) failed on %s-%02d-conf.txt", prefix, step)
+				}
+				out, code, keys = runCommit(confScr[step], confBody, true)
 				if okCommit, _ := parseClaudeRewindCommitOut([]byte(out)); code != 0 || !okCommit || keys == "" {
 					t.Fatalf("commit sh/awk failed: code=%d out=%q keys=%q (quoted0=%q)", code, out, keys, cf.quoted[0])
 				}
 
 				// 3) Adjacent-step negative checks: swapping in step-1 or step+1 MUST be rejected.
+				// Never skip picker adjacent checks even when display text is identical (e.g. odd step 14 vs 15).
 				for _, adj := range []int{step - 1, step + 1} {
 					if adj < 1 || adj > maxStep {
 						continue
@@ -203,21 +213,19 @@ func TestClaudeRewindRealCapturesMatrix(t *testing.T) {
 						t.Fatalf("picker FALSELY accepted adjacent step %02d (%s): adjSel=%q target=%q",
 							adj, byStep[adj].name, adjPk.selected, displayTexts)
 					}
-					// Host picker awk must reject whenever the adjacent selected line text differs.
-					if rewindNormSpace(adjPk.selected) != rewindNormSpace(pk.selected) {
-						_, adjCode, adjKeys := runPick(pickScr[adj], pk.selected, true)
-						if adjCode != 36 || adjKeys != "" {
-							t.Fatalf("picker sh/awk FALSELY sent Enter on adjacent step %02d: code=%d keys=%q", adj, adjCode, adjKeys)
-						}
+					// Host picker awk MUST reject EVERY adjacent picker screen (including step 14 vs 15!).
+					_, adjCode, adjKeys := runPick(pickScr[adj], pickBody, true)
+					if adjCode != 39 || adjKeys != "" {
+						t.Fatalf("picker sh/awk FALSELY sent Enter on adjacent step %02d: code=%d keys=%q", adj, adjCode, adjKeys)
 					}
-					// Host confirm awk must reject whenever the adjacent confirm first quoted line differs.
-					adjCf, adjCfOK := parseRewindConfirm(confScr[adj])
+					// Host confirm awk MUST reject EVERY adjacent confirm screen whose panel body differs.
+					adjCfBody, adjCfOK := extractRewindPanelBody(confScr[adj])
 					if !adjCfOK {
-						t.Fatalf("parseRewindConfirm failed on adjacent %02d", adj)
+						t.Fatalf("extractRewindPanelBody(conf) failed on adjacent %02d", adj)
 					}
-					if rewindNormSpace(adjCf.quoted[0]) != rewindNormSpace(cf.quoted[0]) {
-						_, adjCode, adjKeys := runCommit(confScr[adj], cf.quoted[0], true)
-						if adjCode != 35 || adjKeys != "" {
+					if adjCfBody != confBody {
+						_, adjCode, adjKeys := runCommit(confScr[adj], confBody, true)
+						if adjCode != 39 || adjKeys != "" {
 							t.Fatalf("commit sh/awk FALSELY sent Enter on adjacent step %02d: code=%d keys=%q", adj, adjCode, adjKeys)
 						}
 					}
@@ -390,8 +398,10 @@ func TestClaudeRewindImageOnlyEndToEnd(t *testing.T) {
 	if !res.OK || res.Text != "" || res.Warning != "" {
 		t.Fatalf("unexpected img-only result: %+v", res)
 	}
-	if gotPickerTarget != "[Image #18]" || gotCommitTarget != "[Image #18]" {
-		t.Fatalf("exact verified screen lines not passed: picker=%q commit=%q", gotPickerTarget, gotCommitTarget)
+	wantPickBody, ok1 := extractRewindPanelBody(string(pickRaw))
+	wantConfBody, ok2 := extractRewindPanelBody(string(confRaw))
+	if !ok1 || !ok2 || gotPickerTarget != wantPickBody || gotCommitTarget != wantConfBody {
+		t.Fatalf("exact verified panel bodies not passed: pickerMatch=%v commitMatch=%v", gotPickerTarget == wantPickBody, gotCommitTarget == wantConfBody)
 	}
 	if keys := fp.recordedKeys(); len(keys) == 0 || keys[len(keys)-1] != "ctrl+c" {
 		t.Fatalf("expected ctrl+c to clear refilled [Image #22], keys=%v", keys)
@@ -546,22 +556,39 @@ func TestClaudeRewindImageCheckScriptAndOrder(t *testing.T) {
 	f1 := filepath.Join(dir, "01 first shot.png")
 	f2 := filepath.Join(dir, "02 missing.png")
 	f3 := filepath.Join(dir, "03 'quoted'.webp")
+	f4 := filepath.Join(dir, "04 overwritten.png")
 	if err := os.WriteFile(f1, []byte("png1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(f3, []byte("webp3"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	paths := []string{f1, f2, f3}
+	if err := os.WriteFile(f4, []byte("png4-replaced"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgTime := time.Now().UTC().Truncate(time.Second)
+	if err := os.Chtimes(f1, msgTime.Add(-30*time.Second), msgTime.Add(-30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f3, msgTime.Add(5*time.Second), msgTime.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f4, msgTime.Add(30*time.Second), msgTime.Add(30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{f1, f2, f3, f4}
 	sh := claudeRewindCheckImagesSh(paths)
 	out, err := exec.Command("sh", "-c", sh).Output()
 	if err != nil {
 		t.Fatalf("sh check images failed: %v", err)
 	}
-	existing := parseRewindCheckImagesOut(out, paths)
+	existing := parseRewindCheckImagesOut(out, paths, msgTime)
 	want := []string{f1, f3}
 	if !slices.Equal(existing, want) {
 		t.Fatalf("existing = %q, want %q (raw out=%q)", existing, want, string(out))
+	}
+	if got := parseRewindCheckImagesOut(out, paths, time.Time{}); len(got) != 0 {
+		t.Fatalf("zero msgTime should return no images, got %q", got)
 	}
 	if isValidRewindImagePath("relative.png") || isValidRewindImagePath("/bad\npath.png") || isValidRewindImagePath("/bad\x00path.png") {
 		t.Fatal("invalid image paths accepted")

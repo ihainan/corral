@@ -27,12 +27,13 @@ var (
 	rewindOptLineRe      = regexp.MustCompile(`^\s*(❯)?\s*(\d+)\.\s+(.+?)\s*$`)
 	rewindAgoOnlyRe      = regexp.MustCompile(`^\((?:just now|\d+[smhd]\s+ago|[^()]*\bago)\)$`)
 	rewindAgoTailRe      = regexp.MustCompile(`\s+\((?:just now|\d+[smhd]\s+ago)\)$`)
-	rewindDiffLineRe     = regexp.MustCompile(`(?i)^(?:⚠\s+(?:no code restore|can't restore|cannot restore)\b|code changes unknown\b|no code changes\b|\d+\s+files?\s+changed\b|more than \d+\s+files?\s+changed\b|restores?\b|\+\d+\s+-\d+|\(previous session\)$)`)
+	rewindDiffLineRe     = regexp.MustCompile(`(?i)^(?:⚠\s+(?:no code restore|can't restore|cannot restore)|code changes unknown|no code changes|\d+\s+files?\s+changed(?:\s+[+-]\d+(?:,\d+)*){0,2}|more than \d+\s+files?\s+changed,\s*can't restore|[+-]\d+(?:,\d+)*(?:\s+[+-]\d+(?:,\d+)*)?|\(previous session\)|[^\s]*[./_-][^\s]*\s+[+-]\d+(?:,\d+)*(?:\s+[+-]\d+(?:,\d+)*)?)$`)
 	rewindMoreLineRe     = regexp.MustCompile(`^([↑↓])\s+(\d+)\s+more$`)
 	rewindCheckingCodeRe = regexp.MustCompile(`(?i)^checking for code changes(?:…|\.\.\.)?$`)
 	rewindPrevSessionRe  = regexp.MustCompile(`(?i)\s+\(previous session\)$`)
 	rewindImageTokenRe   = regexp.MustCompile(`\[Image #\d+\]`)
 	rewindCodeRestoredRe = regexp.MustCompile(`^The code will be restored(?: [+-][0-9]+(?:,[0-9]+)*)* in `)
+	rewindSafeShellPath  = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./~-]+$`)
 )
 
 func rewindNormSpace(s string) string {
@@ -121,12 +122,17 @@ func isRewindConfirmHeaderText(s string) bool {
 }
 
 func findRewindConfirmHeader(panel []string) int {
+	sawTitle := false
 	for i := 0; i < len(panel); i++ {
 		t := strings.TrimSpace(panel[i])
 		if t == "" {
 			continue
 		}
-		if strings.HasPrefix(t, "│") {
+		if !sawTitle && t == "Rewind" {
+			sawTitle = true
+			continue
+		}
+		if strings.HasPrefix(t, "│") || strings.HasPrefix(t, "❯") {
 			break
 		}
 		if isRewindConfirmHeaderText(t) {
@@ -134,10 +140,23 @@ func findRewindConfirmHeader(panel []string) int {
 		}
 		if i+1 < len(panel) {
 			next := strings.TrimSpace(panel[i+1])
-			if next != "" && !strings.HasPrefix(next, "│") && isRewindConfirmHeaderText(t+" "+next) {
-				return i + 1
+			if next != "" && !strings.HasPrefix(next, "│") && !strings.HasPrefix(next, "❯") {
+				two := t + " " + next
+				if isRewindConfirmHeaderText(two) {
+					return i + 1
+				}
+				if i+2 < len(panel) {
+					next2 := strings.TrimSpace(panel[i+2])
+					if next2 != "" && !strings.HasPrefix(next2, "│") && !strings.HasPrefix(next2, "❯") && isRewindConfirmHeaderText(two+" "+next2) {
+						return i + 2
+					}
+				}
 			}
 		}
+		// Only inspect the header block right after optional "Rewind" title, so a
+		// user message whose text equals the confirm header inside a picker list
+		// is never mistaken for a confirm screen.
+		break
 	}
 	return -1
 }
@@ -147,6 +166,22 @@ func findRewindPickerHint(panel []string, from, to int) (start, end int, ok bool
 		t := strings.TrimSpace(panel[i])
 		if t == "" {
 			continue
+		}
+		// Reject wrapped confirm headers (e.g. "Restore the conversation to the point before you\nsent this message:").
+		if i+1 < to {
+			next := strings.TrimSpace(panel[i+1])
+			if next != "" {
+				two := t + " " + next
+				if isRewindConfirmHeaderText(two) {
+					return -1, -1, false
+				}
+				if i+2 < to {
+					next2 := strings.TrimSpace(panel[i+2])
+					if next2 != "" && isRewindConfirmHeaderText(two+" "+next2) {
+						return -1, -1, false
+					}
+				}
+			}
 		}
 		if isRewindPickerHintText(t) {
 			// Check whether the hint wraps onto the immediately following line
@@ -208,6 +243,64 @@ func rewindPanelLines(screen string) ([]string, bool) {
 	return nil, false
 }
 
+// extractRewindPanelBody returns the exact normalized panel body strictly below
+// the last ▔ divider (from the first non-empty line, normally "  Rewind", down
+// to the last non-empty line, normally the footer), preserving line order,
+// interior blank lines, indentation, and cursor ❯ position while trimming only
+// trailing horizontal whitespace per line.
+func extractRewindPanelBody(screen string) (string, bool) {
+	panel, ok := rewindPanelLines(screen)
+	if !ok {
+		return "", false
+	}
+	first, last := -1, -1
+	trimmed := make([]string, len(panel))
+	for i, raw := range panel {
+		if strings.IndexByte(raw, 0) >= 0 {
+			return "", false
+		}
+		r := strings.TrimRight(raw, " \t\r")
+		trimmed[i] = r
+		if r != "" {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return "", false
+	}
+	return strings.Join(trimmed[first:last+1], "\n"), true
+}
+
+// extractRewindInputBox returns the exact rtrimmed lines inside the last normal
+// Claude Code prompt box (between the top and bottom ─── rules), or false when
+// no idle prompt box is present or the agent is running ("esc to interrupt").
+func extractRewindInputBox(screen string) (string, bool) {
+	if strings.Contains(screen, "esc to interrupt") || strings.IndexByte(screen, 0) >= 0 {
+		return "", false
+	}
+	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	for i := len(lines) - 2; i >= 1; i-- {
+		t := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(t, "❯") || !boxTop(lines[i-1]) {
+			continue
+		}
+		top := strings.TrimRight(lines[i-1], " \r")
+		for j := i + 1; j < len(lines) && j <= i+inputLinesMost; j++ {
+			if boxFoot(top, strings.TrimRight(lines[j], " \r")) {
+				boxLines := make([]string, 0, j-i)
+				for k := i; k < j; k++ {
+					boxLines = append(boxLines, strings.TrimRight(lines[k], " \t\r"))
+				}
+				return strings.Join(boxLines, "\n"), true
+			}
+		}
+	}
+	return "", false
+}
+
 type rewindPicker struct {
 	selected             string
 	hasCursor            bool
@@ -222,6 +315,7 @@ type rewindPicker struct {
 	hasMoreBelow         bool
 	sawCurrentBottom     bool
 	selectedCheckingCode bool
+	skippedStatus        []string
 }
 
 func (p rewindPicker) stepsFromCurrent() int {
@@ -312,6 +406,9 @@ func parseRewindPicker(screen string) (rewindPicker, bool) {
 	if !ok {
 		return rewindPicker{}, false
 	}
+	if findRewindConfirmHeader(panel) >= 0 {
+		return rewindPicker{}, false
+	}
 	titleIdx := -1
 	titleIndent := 0
 	footerIdx := -1
@@ -346,36 +443,51 @@ func parseRewindPicker(screen string) (rewindPicker, bool) {
 	pk := rewindPicker{selIdx: -1}
 	cursorCount := 0
 	justSawCursor := false
+	justSawMessage := false
 	sub := panel[scanStart:endIdx]
 	for i, raw := range sub {
 		t := strings.TrimSpace(raw)
 		if t == "" {
+			justSawCursor = false
+			justSawMessage = false
 			continue
 		}
-		if m := rewindMoreLineRe.FindStringSubmatch(t); m != nil {
+		ind := leadingSpaces(raw)
+		if m := rewindMoreLineRe.FindStringSubmatch(t); m != nil && ind >= titleIndent+2 {
 			n, _ := strconv.Atoi(m[2])
 			if m[1] == "↑" && len(pk.items) == 0 && !pk.hasCursor {
 				pk.hasMoreAbove = true
 				pk.moreAbove = n
-			} else if m[1] == "↓" {
+				justSawCursor = false
+				justSawMessage = false
+				continue
+			}
+			if m[1] == "↓" && !hasNonEmptyAfter(sub, i) {
 				pk.hasMoreBelow = true
 				pk.moreBelow = n
+				justSawCursor = false
+				justSawMessage = false
+				continue
 			}
-			justSawCursor = false
-			continue
 		}
-		if rewindCheckingCodeRe.MatchString(t) {
-			if justSawCursor && leadingSpaces(raw) > titleIndent {
-				pk.selectedCheckingCode = true
+		isCursor := ind == titleIndent && strings.HasPrefix(t, "❯")
+		if !isCursor && justSawMessage && ind >= titleIndent+2 {
+			if rewindCheckingCodeRe.MatchString(t) {
+				if justSawCursor {
+					pk.selectedCheckingCode = true
+				}
+				pk.skippedStatus = append(pk.skippedStatus, t)
+				justSawCursor = false
+				justSawMessage = false
+				continue
 			}
-			justSawCursor = false
-			continue
+			if rewindDiffLineRe.MatchString(t) {
+				pk.skippedStatus = append(pk.skippedStatus, t)
+				justSawCursor = false
+				justSawMessage = false
+				continue
+			}
 		}
-		if rewindDiffLineRe.MatchString(t) {
-			justSawCursor = false
-			continue
-		}
-		isCursor := leadingSpaces(raw) == titleIndent && strings.HasPrefix(t, "❯")
 		if isCursor {
 			cursorCount++
 			val := strings.TrimSpace(strings.TrimPrefix(t, "❯"))
@@ -385,18 +497,24 @@ func parseRewindPicker(screen string) (rewindPicker, bool) {
 				pk.onCurrent = true
 				pk.sawCurrentBottom = true
 				pk.selIdx = -1
+				justSawMessage = false
 			} else if val != "" {
 				pk.selIdx = len(pk.items)
 				pk.items = append(pk.items, val)
+				justSawMessage = true
+			} else {
+				justSawMessage = false
 			}
 			continue
 		}
 		justSawCursor = false
 		if t == "(current)" && !hasNonEmptyAfter(sub, i) {
 			pk.sawCurrentBottom = true
+			justSawMessage = false
 			continue
 		}
 		pk.items = append(pk.items, t)
+		justSawMessage = true
 	}
 	if cursorCount != 1 {
 		return rewindPicker{}, false
@@ -778,14 +896,33 @@ func screenAboveAndBox(screen string) (above, box string, hasBox bool) {
 	return "", "", false
 }
 
+func countImageTokens(s string) int {
+	return len(rewindImageTokenRe.FindAllStringIndex(s, -1))
+}
+
+func hasNonImageText(s string) bool {
+	return rewindNormSpace(rewindImageTokenRe.ReplaceAllString(s, "")) != ""
+}
+
 func matchInputRefill(boxText, targetText string) bool {
+	gotImgs := countImageTokens(boxText)
+	wantImgs := countImageTokens(targetText)
+	if gotImgs != wantImgs {
+		return false
+	}
+	if hasNonImageText(targetText) && !hasNonImageText(boxText) {
+		return false
+	}
 	gotNorm := normalizeImageTokens(boxText)
 	wantNorm := normalizeImageTokens(targetText)
 	got, wantFirst, wantAll := rewindNormSpace(gotNorm), rewindNormSpace(firstNonEmptyLine(wantNorm)), rewindNormSpace(wantNorm)
 	if got == "" || wantAll == "" {
 		return false
 	}
-	if got == wantAll || got == wantFirst {
+	if got == wantAll {
+		return true
+	}
+	if hasNonImageText(firstNonEmptyLine(targetText)) && got == wantFirst {
 		return true
 	}
 	sqGot, sqWant := rewindNoSpace(got), rewindNoSpace(wantAll)
@@ -818,6 +955,7 @@ func matchInputRefillAny(boxText string, candidates []string) bool {
 
 type claudeRewindPlan struct {
 	Steps             int
+	TargetIndex       int      // 0-based index of target among active user messages (oldest = 0)
 	TargetText        string   // refill text for web composer (without [Image #N]; may be empty for image-only)
 	DisplayTexts      []string // candidate display texts as Claude Code renders them in picker/confirm
 	RawText           string   // raw text as Claude Code refills into terminal input box
@@ -857,8 +995,49 @@ func (p claudeRewindPlan) refillMatchCandidates() []string {
 	for _, d := range p.DisplayTexts {
 		add(d)
 	}
-	add(p.TargetText)
+	if countImageTokens(p.RawText) == 0 {
+		add(p.TargetText)
+	}
 	return out
+}
+
+// claudeRewindShellPath mirrors web/src/terminal/paths.ts shellPath so the
+// pre-rewind 100 KiB length check accounts for expanded host image paths.
+func claudeRewindShellPath(p string) string {
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return ""
+		}
+	}
+	if rewindSafeShellPath.MatchString(p) {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+// claudeRewindExpandedLen computes the UTF-8 byte length that the web composer
+// will send to Claude Code after isolating each image path on its own line.
+func claudeRewindExpandedLen(refillText string, imgPaths []string) int {
+	n := len(refillText)
+	validCount := 0
+	for _, p := range imgPaths {
+		if !isValidRewindImagePath(p) {
+			continue
+		}
+		q := claudeRewindShellPath(p)
+		if q == "" {
+			continue
+		}
+		if validCount > 0 {
+			n++ // '\n' between image path lines
+		}
+		n += len(q)
+		validCount++
+	}
+	if validCount > 0 && len(refillText) > 0 {
+		n++ // '\n' between last image path and text
+	}
+	return n
 }
 
 func entryUserText(e convo.Entry) (text string, truncated bool) {
@@ -899,6 +1078,26 @@ func entryImagePaths(entries []convo.Entry, targetID string) (paths []string, to
 		return paths, total
 	}
 	return nil, 0
+}
+
+func entryMessageTime(entries []convo.Entry, targetID string) time.Time {
+	for _, e := range entries {
+		if e.Role != convo.RoleUser || e.Gone || e.Mid || e.ID != targetID {
+			continue
+		}
+		ts := strings.TrimSpace(e.Time)
+		if ts == "" {
+			return time.Time{}
+		}
+		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			return t.UTC()
+		}
+		if t, err := time.Parse(time.RFC3339, ts); err == nil {
+			return t.UTC()
+		}
+		return time.Time{}
+	}
+	return time.Time{}
 }
 
 func hasActiveRewindTarget(entries []convo.Entry, targetID string) bool {
@@ -980,6 +1179,10 @@ func buildClaudeRewindPlanWithMsg(entries []convo.Entry, targetID string, fullMs
 		}
 		rawText = target.text
 	}
+	imgPaths, _ := entryImagePaths(entries, targetID)
+	if claudeRewindExpandedLen(target.text, imgPaths) > maxSendText {
+		return claudeRewindPlan{}, rwErr(http.StatusConflict, "message_too_long", "message exceeds the 100 KiB composer limit and cannot be restored completely")
+	}
 	if target.dispFirst == "" || len(displayTexts) == 0 {
 		return claudeRewindPlan{}, rwErr(http.StatusConflict, "not_ready", "cannot match an empty message in the rewind list")
 	}
@@ -997,12 +1200,9 @@ func buildClaudeRewindPlanWithMsg(entries []convo.Entry, targetID string, fullMs
 		nextDisp = users[targetIdx+1].disp
 	}
 	ambiguous := false
-	canDisambiguate := prevDisp != "" && nextDisp != ""
 	targetPrevFirst := rewindNormSpace(firstNonEmptyLine(prevDisp))
 	targetNextFirst := rewindNormSpace(firstNonEmptyLine(nextDisp))
-	if targetPrevFirst == "" || targetNextFirst == "" {
-		canDisambiguate = false
-	}
+	canDisambiguate := targetPrevFirst != "" && targetNextFirst != ""
 	for i, u := range users {
 		if i == targetIdx || u.dispFirst != target.dispFirst {
 			continue
@@ -1064,6 +1264,7 @@ func buildClaudeRewindPlanWithMsg(entries []convo.Entry, targetID string, fullMs
 	}
 	return claudeRewindPlan{
 		Steps:             steps,
+		TargetIndex:       targetIdx,
 		TargetText:        target.text,
 		DisplayTexts:      displayTexts,
 		RawText:           rawText,
@@ -1083,8 +1284,9 @@ type claudeRewindCommit struct {
 type claudeRewindPane interface {
 	verify(ctx context.Context) error
 	press(ctx context.Context, keys ...string) error
-	pickerEnter(ctx context.Context, targetText string) error
-	commitEnter(ctx context.Context, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error)
+	pickerEnter(ctx context.Context, panelBody string) error
+	commitEnter(ctx context.Context, panelBody string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error)
+	clearInput(ctx context.Context, boxBody string) error
 	waitInFlight(ctx context.Context) error
 	screen(ctx context.Context) (string, error)
 	colorScreen(ctx context.Context) (string, error)
@@ -1120,20 +1322,66 @@ func logRewindMismatch(code, stage, actualLine string, plan claudeRewindPlan) {
 }
 
 // pickerDisambiguated reports whether the selected item in p is uniquely
-// identified by its immediately adjacent picker items matching plan's
-// PrevDisplay and NextDisplay (and exact step count from "(current)" when one
-// neighbor is scrolled past the viewport edge).
+// identified by both immediately adjacent picker items matching plan's
+// PrevDisplay and NextDisplay. A single-side check is only permitted when the
+// target is genuinely at the start/end of the conversation OR backed by an
+// exact "↑/↓ N more" scroll count matching the expected list position. Any
+// ambiguity with skipped status sub-lines causes immediate refusal.
 func pickerDisambiguated(p rewindPicker, plan claudeRewindPlan, displayTexts []string) bool {
-	if p.selIdx < 0 || plan.PrevDisplay == "" || plan.NextDisplay == "" {
+	if p.selIdx < 0 {
 		return false
+	}
+	for _, st := range p.skippedStatus {
+		if matchPickerSelectionAny(st, displayTexts) ||
+			(plan.PrevDisplay != "" && matchPickerSelection(st, plan.PrevDisplay)) ||
+			(plan.NextDisplay != "" && matchPickerSelection(st, plan.NextDisplay)) {
+			return false
+		}
 	}
 	if steps := p.stepsFromCurrent(); steps > 0 && plan.Steps > 0 && steps != plan.Steps {
 		return false
 	}
-	if p.prevItem != "" && !matchPickerSelection(p.prevItem, plan.PrevDisplay) {
-		return false
+	if plan.TargetIndex > 0 && (p.hasMoreAbove || p.selIdx == 0) {
+		if p.moreAbove+p.selIdx != plan.TargetIndex {
+			return false
+		}
 	}
-	if p.nextItem != "" && !matchPickerSelection(p.nextItem, plan.NextDisplay) {
+	upperVerified := false
+	if plan.PrevDisplay == "" {
+		if p.prevItem != "" || p.hasMoreAbove {
+			return false
+		}
+		upperVerified = true
+	} else if p.prevItem != "" {
+		if !matchPickerSelection(p.prevItem, plan.PrevDisplay) {
+			return false
+		}
+		upperVerified = true
+	} else {
+		if !p.hasMoreAbove || p.moreAbove <= 0 || (plan.TargetIndex > 0 && p.moreAbove != plan.TargetIndex) {
+			return false
+		}
+		if plan.Steps <= 0 || p.stepsFromCurrent() != plan.Steps {
+			return false
+		}
+	}
+	lowerVerified := false
+	if plan.NextDisplay == "" {
+		if p.nextItem != "" || p.hasMoreBelow || !p.sawCurrentBottom {
+			return false
+		}
+		lowerVerified = true
+	} else if p.nextItem != "" {
+		if !matchPickerSelection(p.nextItem, plan.NextDisplay) {
+			return false
+		}
+		lowerVerified = true
+	} else {
+		if !p.hasMoreBelow || p.moreBelow <= 0 || plan.Steps <= 0 || p.stepsFromCurrent() != plan.Steps {
+			return false
+		}
+	}
+	if !upperVerified && !lowerVerified {
 		return false
 	}
 	if p.prevItem != "" && p.nextItem != "" {
@@ -1148,14 +1396,7 @@ func pickerDisambiguated(p rewindPicker, plan claudeRewindPlan, displayTexts []s
 		}
 		return tripleMatches == 1
 	}
-	// One neighbor is scrolled past the viewport edge (e.g. cursor sits at the
-	// bottom of the visible list right above "↓ N more"): require the visible
-	// neighbor to match AND the exact list position from "(current)" to equal
-	// plan.Steps.
-	if (p.prevItem != "" || p.nextItem != "") && plan.Steps > 0 && p.stepsFromCurrent() == plan.Steps {
-		return true
-	}
-	return false
+	return true
 }
 
 type rewindCloseStatus int
@@ -1316,65 +1557,89 @@ func claudeRewind(ctx context.Context, pane claudeRewindPane, plan claudeRewindP
 			return cleanup(err)
 		}
 	}
-	var pickedOK, sawPicker, sawAmbiguous bool
-	var lastPk rewindPicker
-	waitScreen(ctx, pane, claudeRewindWait, func(scr string) bool {
-		p, ok := parseRewindPicker(scr)
-		if !ok {
-			return false
-		}
-		sawPicker, lastPk = true, p
-		if p.onCurrent {
-			pickedOK = false
-			return false
-		}
-		selMatches := matchPickerSelectionAny(p.selected, displayTexts)
-		multi := plan.Ambiguous || p.matchCount(displayTexts...) > 1
-		if multi {
+	const maxScreenVerifyAttempts = 3
+	for attempt := 0; attempt < maxScreenVerifyAttempts; attempt++ {
+		var pickedOK, sawPicker, sawAmbiguous bool
+		var lastPk rewindPicker
+		var verifiedPickBody string
+		waitScreen(ctx, pane, claudeRewindWait, func(scr string) bool {
+			p, ok := parseRewindPicker(scr)
+			if !ok {
+				return false
+			}
+			sawPicker, lastPk = true, p
+			if p.onCurrent {
+				pickedOK = false
+				return false
+			}
+			selMatches := matchPickerSelectionAny(p.selected, displayTexts)
+			multi := plan.Ambiguous || p.matchCount(displayTexts...) > 1
+			if multi {
+				if !selMatches {
+					pickedOK = false
+					return false
+				}
+				if !pickerDisambiguated(p, plan, displayTexts) {
+					sawAmbiguous = true
+					pickedOK = false
+					return true
+				}
+				sawAmbiguous = false
+				if plan.RestoreCode && p.selectedCheckingCode {
+					pickedOK = false
+					return false
+				}
+				body, okBody := extractRewindPanelBody(scr)
+				if !okBody {
+					pickedOK = false
+					return false
+				}
+				verifiedPickBody = body
+				pickedOK = true
+				return true
+			}
 			if !selMatches {
 				pickedOK = false
 				return false
 			}
-			if !pickerDisambiguated(p, plan, displayTexts) {
-				sawAmbiguous = true
-				pickedOK = false
-				return true
-			}
-			sawAmbiguous = false
 			if plan.RestoreCode && p.selectedCheckingCode {
 				pickedOK = false
 				return false
 			}
+			body, okBody := extractRewindPanelBody(scr)
+			if !okBody {
+				pickedOK = false
+				return false
+			}
+			verifiedPickBody = body
 			pickedOK = true
 			return true
+		})
+		if ctx.Err() != nil {
+			return cleanup(ctx.Err())
 		}
-		if !selMatches {
-			pickedOK = false
-			return false
+		if sawPicker && sawAmbiguous {
+			return cleanup(rwErr(http.StatusConflict, "ambiguous_message", "multiple messages share the same first line"))
 		}
-		if plan.RestoreCode && p.selectedCheckingCode {
-			pickedOK = false
-			return false
+		if !pickedOK {
+			logRewindMismatch("target_mismatch", "picker_verify", lastPk.selected, plan)
+			return cleanup(rwErr(http.StatusConflict, "target_mismatch", "selected message in rewind list does not match target"))
 		}
-		pickedOK = true
-		return true
-	})
-	if ctx.Err() != nil {
-		return cleanup(ctx.Err())
-	}
-	if sawPicker && sawAmbiguous {
-		return cleanup(rwErr(http.StatusConflict, "ambiguous_message", "multiple messages share the same first line"))
-	}
-	if !pickedOK {
-		logRewindMismatch("target_mismatch", "picker_verify", lastPk.selected, plan)
-		return cleanup(rwErr(http.StatusConflict, "target_mismatch", "selected message in rewind list does not match target"))
-	}
-
-	// Atomically verify picker + exact verified selected line on host before
-	// sending Enter (so an intervening Enter in the terminal cannot turn this
-	// into a confirm-screen Enter).
-	if err := pane.pickerEnter(ctx, lastPk.selected); err != nil {
-		if re := asRewindErr(err); re.code == "target_mismatch" {
+		// Atomically verify the entire verified picker panel body on host before
+		// sending Enter; retry up to 3 times if the screen changed in flight.
+		err := pane.pickerEnter(ctx, verifiedPickBody)
+		if err == nil {
+			break
+		}
+		re := asRewindErr(err)
+		if re.code == "screen_changed" {
+			if attempt+1 < maxScreenVerifyAttempts {
+				continue
+			}
+			logRewindMismatch("target_mismatch", "picker_enter", lastPk.selected, plan)
+			return cleanup(rwErr(http.StatusConflict, "target_mismatch", "selected message in rewind list does not match target"))
+		}
+		if re.code == "target_mismatch" {
 			logRewindMismatch(re.code, "picker_enter", lastPk.selected, plan)
 		}
 		return cleanup(err)
@@ -1439,39 +1704,53 @@ func claudeRewind(ctx context.Context, pane claudeRewindPane, plan claudeRewindP
 		return cleanup(rwErr(http.StatusConflict, "confirm_mismatch", "could not select expected restore option"))
 	}
 
-	// Mandatory final screen check immediately before commit Enter: exact option,
-	// quoted original text, and (when restoring code) exact restored file set must ALL match.
-	preCommitScr, err := pane.screen(ctx)
-	if err != nil {
-		return cleanup(err)
-	}
-	preCf, ok := parseRewindConfirm(preCommitScr)
-	selOpt, selOK := preCf.selectedOption()
-	if !ok || !selOK || !strings.EqualFold(selOpt.label, wantOpt) || !matchConfirmQuoteAny(preCf.quoted, displayTexts) {
-		firstQuote := ""
-		if len(preCf.quoted) > 0 {
-			firstQuote = preCf.quoted[0]
+	// Phase 2: COMMIT — mandatory full-screen Go verification followed by
+	// host-side line-by-line panel-body match + immediate Enter. Retries up to
+	// 3 times when the screen ticks (e.g. relative time "59s ago" -> "1m ago").
+	var commit claudeRewindCommit
+	var enterErr error
+	for attempt := 0; attempt < maxScreenVerifyAttempts; attempt++ {
+		preCommitScr, err := pane.screen(ctx)
+		if err != nil {
+			return cleanup(err)
 		}
-		logRewindMismatch("confirm_mismatch", "confirm_precommit", firstQuote, plan)
-		return cleanup(rwErr(http.StatusConflict, "confirm_mismatch", "confirmation screen did not match expected option and target"))
-	}
-	if plan.RestoreCode && (preCf.codeBlocks != 1 || !matchRewindCodeLine(preCf.codeLine, plan.ExpectedFiles)) {
-		return cleanup(rwErr(http.StatusConflict, "code_mismatch", "files to restore do not match the expected list"))
-	}
-
-	// Phase 2: COMMIT — atomic remote verify+Enter with the exact verified
-	// first quoted line from the confirmation screen. Only once the remote
-	// commit script has actually started (and did not actively exit before
-	// Enter) do we enter the committed state where Esc is forbidden.
-	commit, enterErr := pane.commitEnter(ctx, preCf.quoted[0], plan.RestoreCode, plan.ExpectedFiles)
-	if enterErr != nil {
-		code := asRewindErr(enterErr).code
-		if code == "confirm_mismatch" {
-			logRewindMismatch(code, "commit_enter", preCf.quoted[0], plan)
+		preCf, ok := parseRewindConfirm(preCommitScr)
+		selOpt, selOK := preCf.selectedOption()
+		if !ok || !selOK || !strings.EqualFold(selOpt.label, wantOpt) || !matchConfirmQuoteAny(preCf.quoted, displayTexts) {
+			firstQuote := ""
+			if len(preCf.quoted) > 0 {
+				firstQuote = preCf.quoted[0]
+			}
+			logRewindMismatch("confirm_mismatch", "confirm_precommit", firstQuote, plan)
+			return cleanup(rwErr(http.StatusConflict, "confirm_mismatch", "confirmation screen did not match expected option and target"))
 		}
-		if !commit.started || isIdentityErr(enterErr) || code == "confirm_mismatch" || code == "code_mismatch" {
+		if plan.RestoreCode && (preCf.codeBlocks != 1 || !matchRewindCodeLine(preCf.codeLine, plan.ExpectedFiles)) {
+			return cleanup(rwErr(http.StatusConflict, "code_mismatch", "files to restore do not match the expected list"))
+		}
+		verifiedConfirmBody, okBody := extractRewindPanelBody(preCommitScr)
+		if !okBody {
+			logRewindMismatch("confirm_mismatch", "confirm_precommit", preCf.quoted[0], plan)
+			return cleanup(rwErr(http.StatusConflict, "confirm_mismatch", "confirmation screen did not match expected option and target"))
+		}
+		commit, enterErr = pane.commitEnter(ctx, verifiedConfirmBody, plan.RestoreCode, plan.ExpectedFiles)
+		if enterErr == nil {
+			break
+		}
+		re := asRewindErr(enterErr)
+		if re.code == "screen_changed" && !commit.started {
+			if attempt+1 < maxScreenVerifyAttempts {
+				continue
+			}
+			logRewindMismatch("confirm_mismatch", "commit_enter", preCf.quoted[0], plan)
+			return cleanup(rwErr(http.StatusConflict, "confirm_mismatch", "confirmation screen did not match expected option and target"))
+		}
+		if re.code == "confirm_mismatch" {
+			logRewindMismatch(re.code, "commit_enter", preCf.quoted[0], plan)
+		}
+		if !commit.started || isIdentityErr(enterErr) || re.code == "confirm_mismatch" || re.code == "code_mismatch" {
 			return cleanup(enterErr)
 		}
+		break
 	}
 	committed = true
 	refillCands := plan.refillMatchCandidates()
@@ -1516,7 +1795,8 @@ func claudeRewind(ctx context.Context, pane claudeRewindPane, plan claudeRewindP
 	if idleInput(postScr, checkGreyed(vctx)) == nil {
 		return res, nil
 	}
-	if !matchInputRefillAny(postBox, refillCands) || pane.press(vctx, "ctrl+c") != nil ||
+	boxBody, okBox := extractRewindInputBox(postScr)
+	if !okBox || !matchInputRefillAny(postBox, refillCands) || pane.clearInput(vctx, boxBody) != nil ||
 		!waitScreen(vctx, pane, claudeRewindClearWait, func(scr string) bool { return idleInput(scr, checkGreyed(vctx)) == nil }) {
 		res.Warning = "input_not_cleared"
 	}

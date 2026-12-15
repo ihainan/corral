@@ -21,7 +21,7 @@ func TestCodexInputHolds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !codexInputHolds(ansi.ReplaceAllString(string(b), ""), want) {
+		if !codexInputHolds(ansi.ReplaceAllString(string(b), ""), want, 0) {
 			t.Errorf("%s: its draft not seen", name)
 		}
 	}
@@ -30,23 +30,29 @@ func TestCodexInputHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := ansi.ReplaceAllString(string(b), "")
-	if codexInputHolds(empty, []rune("Ask")) {
+	if codexInputHolds(empty, []rune("Ask"), 0) {
 		t.Error("its placeholder taken for words")
 	}
-	// Rewound message with leading or inline [Image #N] tokens: Codex keeps the
-	// placeholders in its input box while convo/codex.go stripped them from `want`.
+	// Rewound message with [Image #N] tokens: only allowed when target itself
+	// has images, and input image count may not exceed wantImages. Pure-text
+	// targets (wantImages == 0) must reject any [Image #N] token.
 	for _, tc := range []struct {
-		name string
-		box  string
-		want string
-		ok   bool
+		name       string
+		box        string
+		want       string
+		wantImages int
+		ok         bool
 	}{
-		{"leading_two_images", "› [Image #1]  [Image #2]  两张\n\n  ? for shortcuts\n", "两张", true},
-		{"inline_image", "› 先说两句 [Image #1] 后面\n\n  ? for shortcuts\n", "先说两句后面", true},
-		{"literal_image_token_no_pic", "› no picture: [Image #1] stays\n\n  ? for shortcuts\n", "no picture: [Image #1] stays", true},
-		{"wrong_message_with_image", "› [Image #1] 别的词\n\n  ? for shortcuts\n", "两张", false},
+		{"leading_two_images", "› [Image #1]  [Image #2]  两张\n\n  ? for shortcuts\n", "两张", 2, true},
+		{"inline_image", "› 先说两句 [Image #1] 后面\n\n  ? for shortcuts\n", "先说两句后面", 1, true},
+		{"fewer_images_than_target", "› [Image #1] 两张\n\n  ? for shortcuts\n", "两张", 2, true},
+		{"more_images_than_target_rejected", "› [Image #1] [Image #2] 两张\n\n  ? for shortcuts\n", "两张", 1, false},
+		{"pure_text_rejects_leading_image", "› [Image #1] 继续检查这张图\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"pure_text_rejects_trailing_image", "› 继续 [Image #1]\n\n  ? for shortcuts\n", "继续", 0, false},
+		{"pure_text_matches_plain", "› 继续检查\n\n  ? for shortcuts\n", "继续", 0, true},
+		{"wrong_message_with_image", "› [Image #1] 别的词\n\n  ? for shortcuts\n", "两张", 1, false},
 	} {
-		got := codexInputHolds(tc.box, []rune(squeeze(tc.want)))
+		got := codexInputHolds(tc.box, []rune(squeeze(tc.want)), tc.wantImages)
 		if got != tc.ok {
 			t.Errorf("%s: codexInputHolds=%v, want %v", tc.name, got, tc.ok)
 		}

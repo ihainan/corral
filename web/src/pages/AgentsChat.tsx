@@ -66,7 +66,7 @@ import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
-import { attach, ATTACH_LABEL, attachHostImage, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
+import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
@@ -102,7 +102,7 @@ function isAbnormalLogExitSeen(key: string, sig: string): boolean {
   return !!key && !!sig && seenAbnormalLogExits.get(key) === sig
 }
 import { classifyCloseAgentError } from '../terminal/closeAgentError'
-import { composeRewindDraft, shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
+import { composeRewindDraft, mergeResendDraft, shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -7183,8 +7183,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     // (One of pictures alone begins with nothing: not alike any.)
     const alike = users.filter((x) => x !== all[i] && head(words(x)) !== '' && (head(words(x)).startsWith(mine) || mine.startsWith(head(words(x))))).length > 0
     // (Taken to the page's input only whole: one with a picture, or too long for it, left in the copy's — review fork2-10.)
-    const clear = !all[i].parts.some((p) => p.kind === 'image') && text.length <= 4000
-    return back > 0 && text ? { back, text: text.slice(0, 4000), alike, clear, at } : undefined
+    const images = all[i].parts.filter((p) => p.kind === 'image').length
+    const clear = images === 0 && text.length <= 4000
+    return back > 0 && text ? { back, text: text.slice(0, 4000), alike, clear, images, at } : undefined
   }
   const convoEntriesNow = useRef(convo.entries)
   convoEntriesNow.current = convo.entries
@@ -7933,8 +7934,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           p.shown && !unsendable(p.shown, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
             ? p.shown
             : p.text
-        // (After what is in the box already, if anything: the person sends it when ready.)
-        const next = draft.trim() ? draft.replace(/\s+$/, '') + '\n' + raw : raw
+        // (After what is in the box already, if anything — without duplicating content auto-putBack already restored.)
+        const liveDraft = getDraft(draftKeyNow.current) || draft
+        const next = mergeResendDraft(liveDraft, raw, p.was)
         setDraft(next)
         requestAnimationFrame(() => {
           const el = field.current
@@ -8160,23 +8162,29 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         onRefresh={() => convo.refresh()}
         onDone={(text, warning, restoredFiles, images, missingImages) => {
           onInteract?.()
-          const labels = (images ?? [])
+          const imgBatch = (images ?? [])
             .map((p) => {
               const quoted = shellPath(p)
-              return quoted ? attachHostImage(p, quoted, cur.s.host_id) : ''
+              return quoted ? { path: p, quoted } : null
             })
-            .filter(Boolean)
+            .filter((x): x is { path: string; quoted: string } => x !== null)
+          const labels = attachHostImages(imgBatch, cur.s.host_id)
           const restoredDraft = composeRewindDraft(text, labels)
-          const prevDraft = stashRewindDraft(draft, restoredDraft)
           const key = draftKey
+          const liveDraft = getDraft(key)
+          const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
           setRewinding(null)
-          setDraft(restoredDraft)
-          requestAnimationFrame(() => {
-            const f = field.current
-            if (!f) return
-            f.focus()
-            f.setSelectionRange(f.value.length, f.value.length)
-          })
+          keepDraft(key, restoredDraft)
+          if (draftKeyNow.current === key) {
+            histPos.current = null
+            setDraftShown(() => restoredDraft)
+            requestAnimationFrame(() => {
+              const f = field.current
+              if (!f) return
+              f.focus()
+              f.setSelectionRange(f.value.length, f.value.length)
+            })
+          }
           convo.refresh()
           const restore =
             prevDraft !== null

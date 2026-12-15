@@ -1574,6 +1574,8 @@ func (c *Claude) user(r *claudeRow) {
 			if n := len(c.entries); n > 0 && c.entries[n-1].ID == clip(r.UUID, maxID) {
 				if disp, ok := claudeDisplayForString(s, text); ok {
 					c.entries[n-1].RewindDisplay = clip(disp, 1024)
+				} else {
+					c.entries[n-1].NoRewind = true
 				}
 			}
 			c.turnBegins()
@@ -1677,6 +1679,8 @@ func (c *Claude) user(r *claudeRow) {
 		if n := len(c.entries); n > 0 && c.entries[n-1].ID == clip(r.UUID, maxID) {
 			if disp := claudeDisplayForBlocks(blocks); len(disp) > 0 {
 				c.entries[n-1].RewindDisplay = clip(disp[0], 1024)
+			} else {
+				c.entries[n-1].NoRewind = true
 			}
 		}
 		c.turnBegins()
@@ -3921,15 +3925,26 @@ func noticeOf(s string) (string, bool) {
 	return s, false
 }
 
+func hasReminderTag(s string) bool {
+	l := strings.ToLower(s)
+	return strings.Contains(l, "<system-reminder") || strings.Contains(l, "</system-reminder")
+}
+
 // withoutReminders: s without the reminders Claude Code puts after a notice
 // of its own (a /goal check-in: <task-notification>…</task-notification>
 // then <system-reminder>…</system-reminder>), which are none of what is
 // shown: the notice alone, as one (it was shown as tags, as the person's).
+// If nested or unclosed reminder tags remain after stripping, returns s
+// unchanged so callers hide the row instead of exposing stray fragments.
 func withoutReminders(s string) string {
 	if !strings.Contains(s, "<system-reminder>") {
 		return s
 	}
-	return strings.TrimSpace(reminderBlock.ReplaceAllString(s, ""))
+	out := strings.TrimSpace(reminderBlock.ReplaceAllString(s, ""))
+	if hasReminderTag(out) {
+		return s
+	}
+	return out
 }
 
 var reminderBlock = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)

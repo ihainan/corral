@@ -128,6 +128,11 @@ type Entry struct {
 	// applying tag stripping), used internally for ambiguity and neighbor
 	// checks without changing the wire JSON sent to the frontend.
 	RewindDisplay string `json:"-"`
+	// NoRewind marks a user entry that has no displayable text in Claude Code's
+	// Rewind picker (for example, an array content with only image blocks and
+	// no "[Image #N]" text block), so the UI hides the Rewind button to match
+	// backend eligibility.
+	NoRewind bool `json:"no_rewind,omitempty"`
 }
 
 // Queued is a message the person sent while the agent worked, which it has

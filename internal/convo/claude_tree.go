@@ -451,6 +451,21 @@ type ClaudeRewindMessage struct {
 	DisplayTexts []string
 	RawText      string
 	ImageCount   int
+	Timestamp    time.Time
+}
+
+func parseClaudeRowTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
 }
 
 // StripClaudeDisplayTags replicates Claude Code's picker/confirm tag stripping:
@@ -641,6 +656,7 @@ func ClaudeRewindMessageOf(line []byte, uuid string) (ClaudeRewindMessage, bool)
 					RefillText:   t,
 					DisplayTexts: []string{t},
 					RawText:      t,
+					Timestamp:    parseClaudeRowTime(r.Timestamp),
 				}, true
 			}
 		}
@@ -673,6 +689,7 @@ func ClaudeRewindMessageOf(line []byte, uuid string) (ClaudeRewindMessage, bool)
 			RefillText:   clean(text),
 			DisplayTexts: []string{disp},
 			RawText:      raw,
+			Timestamp:    parseClaudeRowTime(r.Timestamp),
 		}, true
 	}
 	var blocks []claudeBlock
@@ -726,6 +743,7 @@ func ClaudeRewindMessageOf(line []byte, uuid string) (ClaudeRewindMessage, bool)
 		DisplayTexts: displays,
 		RawText:      strings.Join(rawParts, "\n"),
 		ImageCount:   images,
+		Timestamp:    parseClaudeRowTime(r.Timestamp),
 	}, true
 }
 

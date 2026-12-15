@@ -25,16 +25,17 @@ import (
 // drivers that verify full identity before every keypress.
 
 const (
-	rewindStoreMax             = 256
-	rewindStoreTTL             = 7 * 24 * time.Hour
-	rewindClockSlack           = 10 * time.Minute
-	rewindMaxSteps             = 200
-	rewindConfirmOpt           = "Restore conversation"
-	rewindConfirmCodeOpt       = "Restore code and conversation"
-	rewindMaxFiles             = 200
-	rewindMaxFileBytes         = 512
-	rewindMaxFilesTotalBytes   = 4096
-	claudeRewindTargetMaxRunes = 2000
+	rewindStoreMax            = 256
+	rewindStoreTTL            = 7 * 24 * time.Hour
+	rewindClockSlack          = 10 * time.Minute
+	rewindMaxSteps            = 200
+	rewindConfirmOpt          = "Restore conversation"
+	rewindConfirmCodeOpt      = "Restore code and conversation"
+	rewindMaxFiles            = 200
+	rewindMaxFileBytes        = 512
+	rewindMaxFilesTotalBytes  = 4096
+	claudeRewindMaxPanelBytes = 64 << 10
+	rewindImageMtimeSlack     = 10 * time.Second
 )
 
 var (
@@ -427,53 +428,21 @@ func claudeRewindPressShWithTmux(mode, pane, socket, tmuxPanePID string, pid, st
 	return b.String(), nil
 }
 
-// claudeRewindAwkCommon provides shared UTF-8-aware (under LC_ALL=C) whitespace
-// normalization, overline/rule detection, and panel header/footer helpers used
-// by both claudeRewindPickerAwk and claudeRewindCommitAwk.
-// Go has already verified display/ellipsis/tag rules against the session log and
-// passes the exact verified screen line in ENVIRON["TARGET_FIRST"]; awk only
-// verifies that the live screen right before Enter still shows the same page,
-// the same verified line, and the expected option.
-const claudeRewindAwkCommon = `
-BEGIN {
-  want = ENVIRON["TARGET_FIRST"]
-  want_trunc = (ENVIRON["TARGET_TRUNC"] == "1")
-  arrow = "❯"
-  pipe = "│"
-  opt_want = "Restore conversation"
-  last_bar = 0
-}
-function normspace(s) {
-  gsub(/\342\200\213/, "", s)
-  gsub(/\357\273\277/, "", s)
-  gsub(/\342\201\240/, "", s)
-  gsub(/[\r\n\t\v\f ]+/, " ", s)
-  gsub(/\302[\205\240]/, " ", s)
-  gsub(/\341\232\200/, " ", s)
-  gsub(/\342\200[\200-\212\250\251\257]/, " ", s)
-  gsub(/\342\201\237/, " ", s)
-  gsub(/\343\200\200/, " ", s)
-  return s
-}
-function trim(s) {
-  sub(/\r$/, "", s)
-  sub(/^[ \t]+/, "", s)
-  sub(/[ \t]+$/, "", s)
-  return s
-}
+// claudeRewindAwkBoxHelpers provides minimal UTF-8-safe (under LC_ALL=C)
+// overline/rule/input-box helpers shared by claudeRewindPanelMatchAwk and
+// claudeRewindInputBoxMatchAwk across gawk, mawk, and BSD awk.
+// All semantic verification (page type, selection, disambiguation, options,
+// code file lists, and refill matching) runs in Go; the host awk script only
+// enforces line-by-line byte equality against the exact panel or input box
+// verified by Go immediately before sending the keystroke.
+const claudeRewindAwkBoxHelpers = `
 function rtrim(s) {
   sub(/[ \t\r]+$/, "", s)
   return s
 }
-function lead_spaces(s) {
-  match(s, /^ */)
-  return RLENGTH
-}
-function onespace(s) {
-  s = normspace(s)
-  sub(/^ +/, "", s)
-  sub(/ +$/, "", s)
-  gsub(/ +/, " ", s)
+function trim(s) {
+  s = rtrim(s)
+  sub(/^[ \t]+/, "", s)
   return s
 }
 function is_bar(s,    tmp, n) {
@@ -517,302 +486,94 @@ function has_normal_box(start, stop,    i, j, t, lim) {
   }
   return 0
 }
-function is_picker_footer(s,    l) {
-  l = tolower(onespace(s))
-  return (l == "enter to continue · esc to cancel" ||
-          l == "↑/↓ to navigate · enter to continue · esc to cancel")
+`
+
+// claudeRewindPanelMatchAwk extracts the Rewind panel body strictly below the
+// last ▔ divider (rejecting if a normal prompt box follows it), rtrims each
+// line, strips leading/trailing empty lines, and requires line-by-line exact
+// equality against ENVIRON["EXPECTED_PANEL"]. Exits MISMATCH_EXIT (default 39)
+// on any difference without sending Enter.
+const claudeRewindPanelMatchAwk = `
+BEGIN {
+  want = ENVIRON["EXPECTED_PANEL"]
+  exit_code = ENVIRON["MISMATCH_EXIT"] + 0
+  if (exit_code <= 0) exit_code = 39
+  arrow = "❯"
+  last_bar = 0
 }
-function is_confirm_footer(s,    l) {
-  l = tolower(onespace(s))
-  return (l == "enter to confirm · esc to go back" ||
-          l == "enter to continue · esc to cancel")
-}
-function is_picker_hint(s,    l) {
-  l = tolower(onespace(s))
-  if (index(l, "you sent this message") > 0) return 0
-  return (index(l, "restore the code and/or conversation") > 0 ||
-          index(l, "restore the conversation to the point before") > 0)
-}
-function is_confirm_header(s,    l) {
-  l = tolower(onespace(s))
-  return (index(l, "restore to the point before you sent this message:") > 0 ||
-          index(l, "restore the conversation to the point before you sent this message:") > 0)
-}
-function is_checking_code(s,    l) {
-  l = tolower(onespace(s))
-  return (l == "checking for code changes…" ||
-          l == "checking for code changes..." ||
-          l == "checking for code changes")
-}
-function is_confirm_opt_label(s,    l) {
-  l = tolower(onespace(s))
-  return (l == "restore code and conversation" ||
-          l == "restore conversation" ||
-          l == "restore code" ||
-          l == "summarize from here" ||
-          l == "summarize up to here" ||
-          l == "never mind")
-}
+` + claudeRewindAwkBoxHelpers + `
 {
   sub(/\r$/, "")
   lines[NR] = $0
   if (is_bar($0)) last_bar = NR
 }
+END {
+  if (want == "" || last_bar == 0) exit exit_code
+  if (has_normal_box(last_bar + 1, NR)) exit exit_code
+  first = 0
+  last = 0
+  for (i = last_bar + 1; i <= NR; i++) {
+    rl[i] = rtrim(lines[i])
+    if (rl[i] != "") {
+      if (first == 0) first = i
+      last = i
+    }
+  }
+  if (first == 0) exit exit_code
+  n_want = split(want, want_lines, "\n")
+  n_got = last - first + 1
+  if (n_got != n_want) exit exit_code
+  for (k = 1; k <= n_want; k++) {
+    if (rl[first + k - 1] != want_lines[k]) exit exit_code
+  }
+}
 `
 
-// claudeRewindPickerAwk verifies the captured screen strictly below the last
-// ▔ rule: panel is the Rewind picker (not a confirm screen and not followed by
-// a normal prompt box), and the sole cursor ❯ row (at the same indent as the
-// Rewind title, and not the bottom "(current)" sentinel) still equals the exact
-// verified screen line in ENVIRON["TARGET_FIRST"]. Exits 36 on any mismatch.
-const claudeRewindPickerAwk = claudeRewindAwkCommon + `
+// claudeRewindInputBoxMatchAwk rejects running screens ("esc to interrupt"),
+// extracts the rtrimmed lines inside the last normal prompt box, and requires
+// line-by-line exact equality against ENVIRON["EXPECTED_BOX"]. Exits
+// MISMATCH_EXIT (default 39) on any difference without sending Ctrl+C.
+const claudeRewindInputBoxMatchAwk = `
+BEGIN {
+  want = ENVIRON["EXPECTED_BOX"]
+  exit_code = ENVIRON["MISMATCH_EXIT"] + 0
+  if (exit_code <= 0) exit_code = 39
+  arrow = "❯"
+  busy = 0
+}
+` + claudeRewindAwkBoxHelpers + `
+{
+  sub(/\r$/, "")
+  lines[NR] = $0
+  if (index($0, "esc to interrupt") > 0) busy = 1
+}
 END {
-  want_os = onespace(want)
-  if (want_os == "" || last_bar == 0) exit 36
-  if (has_normal_box(last_bar + 1, NR)) exit 36
-  title_idx = 0
-  title_indent = 0
-  footer_idx = 0
-  opt_lines = 0
-  known_opts = 0
-  for (i = last_bar + 1; i <= NR; i++) {
+  if (want == "" || busy) exit exit_code
+  box_start = 0
+  box_end = 0
+  for (i = NR - 1; i >= 2; i--) {
     t = trim(lines[i])
-    if (title_idx == 0 && t == "Rewind") {
-      title_idx = i
-      title_indent = lead_spaces(lines[i])
-    }
-    if (title_idx > 0 && i > title_idx && is_picker_footer(t)) {
-      footer_idx = i
-    }
-    opt_cand = t
-    if (substr(opt_cand, 1, length(arrow)) == arrow) {
-      opt_cand = trim(substr(t, length(arrow) + 1))
-    }
-    if (opt_cand ~ /^[0-9]+\.[ \t]+/) {
-      opt_lines++
-      sub(/^[0-9]+\.[ \t]+/, "", opt_cand)
-      if (is_confirm_opt_label(opt_cand)) known_opts++
-    }
-  }
-  if (title_idx == 0) exit 36
-  end_idx = (footer_idx > title_idx) ? footer_idx - 1 : NR
-  has_hint = 0
-  for (i = title_idx + 1; i <= end_idx; i++) {
-    t = trim(lines[i])
-    if (t == "") continue
-    if (is_picker_hint(t)) {
-      has_hint = 1
-    } else if (i + 1 <= end_idx && trim(lines[i + 1]) != "" && is_picker_hint(t " " trim(lines[i + 1]))) {
-      has_hint = 1
-    }
-    break
-  }
-  if (!has_hint && footer_idx <= title_idx) exit 36
-  if (opt_lines >= 2 && known_opts >= 1 && !has_hint) exit 36
-  sel_count = 0
-  sel_idx = 0
-  sel_text = ""
-  for (i = title_idx + 1; i <= end_idx; i++) {
-    t = trim(lines[i])
-    if (t == "") continue
-    if (lead_spaces(lines[i]) == title_indent && substr(t, 1, length(arrow)) == arrow) {
-      sel_count++
-      sel_idx = i
-      sel_text = trim(substr(t, length(arrow) + 1))
-    }
-  }
-  if (sel_count != 1 || sel_idx <= title_idx) exit 36
-  sel_os = onespace(sel_text)
-  if (sel_os == "") exit 36
-  if (sel_os == "(current)") {
-    has_after = 0
-    for (j = sel_idx + 1; j <= end_idx; j++) {
-      if (trim(lines[j]) != "") {
-        has_after = 1
+    if (substr(t, 1, length(arrow)) != arrow || !is_box_top(lines[i - 1])) continue
+    lim = i + 10
+    if (lim > NR) lim = NR
+    for (j = i + 1; j <= lim; j++) {
+      if (is_box_foot(lines[i - 1], lines[j])) {
+        box_start = i
+        box_end = j - 1
         break
       }
     }
-    if (!has_after) exit 36
+    if (box_start > 0) break
   }
-  p_ok = 0
-  if (sel_os == want_os) {
-    p_ok = 1
-  } else if (want_trunc && length(sel_os) >= length(want_os) && substr(sel_os, 1, length(want_os)) == want_os) {
-    p_ok = 1
-  }
-  if (!p_ok) exit 36
-}
-`
-
-// claudeRewindCommitAwk verifies the captured screen strictly below the last
-// ▔ rule: confirm header present (including conversation-only and 2-line wraps),
-// first quoted │ line still matches the exact verified screen line in
-// ENVIRON["TARGET_FIRST"] (never regex; runs under LC_ALL=C so UTF-8 byte
-// escapes work across gawk/mawk/BSD awk), and the sole ❯ line is strictly
-// "❯ <digits>. <OPT_WANT>" where OPT_WANT must be either "Restore conversation"
-// or "Restore code and conversation". When OPT_WANT is "Restore code and
-// conversation", it also verifies that the description line matches Claude
-// Code's exact file-count format against ENVIRON["EXPECT_FILES"] (exiting 37
-// on mismatch). Exits 35 on option/quote/header mismatch without sending Enter.
-const claudeRewindCommitAwk = claudeRewindAwkCommon + `
-function is_ago_only(s) {
-  return (s ~ /^\((just now|[0-9]+[smhd][ \t]+ago|[^()]*[ \t]+ago)\)$/)
-}
-function strip_ago_tail(s,    r) {
-  r = s
-  sub(/[ \t]+\((just now|[0-9]+[smhd][ \t]+ago)\)$/, "", r)
-  return r
-}
-function match_code_line(line, exp_list, exp_cnt,    tail, suffix, i) {
-  if (exp_cnt < 1) return 0
-  if (line !~ /^The code will be restored( [+-][0-9]+(,[0-9]+)*)* in /) return 0
-  tail = line
-  sub(/^The code will be restored( [+-][0-9]+(,[0-9]+)*)* /, "", tail)
-  if (exp_cnt == 1) {
-    return (tail == "in " exp_list[1] ".")
-  }
-  if (exp_cnt == 2) {
-    return (tail == "in " exp_list[1] " and " exp_list[2] "." ||
-            tail == "in " exp_list[2] " and " exp_list[1] ".")
-  }
-  suffix = " and " (exp_cnt - 1) " other files."
-  for (i = 1; i <= exp_cnt; i++) {
-    if (tail == "in " exp_list[i] suffix) return 1
-  }
-  return 0
-}
-END {
-  opt_want = ENVIRON["OPT_WANT"]
-  if (opt_want != "Restore conversation" && opt_want != "Restore code and conversation") exit 35
-  want_code = (opt_want == "Restore code and conversation")
-  want_os = onespace(want)
-  if (want_os == "" || last_bar == 0) exit 35
-  if (has_normal_box(last_bar + 1, NR)) exit 35
-  hdr = 0
-  for (i = last_bar + 1; i <= NR; i++) {
-    t = trim(lines[i])
-    if (t == "") continue
-    if (substr(t, 1, length(pipe)) == pipe) break
-    if (is_confirm_header(t)) {
-      hdr = i
-      break
-    }
-    if (i + 1 <= NR) {
-      nt = trim(lines[i + 1])
-      if (nt != "" && substr(nt, 1, length(pipe)) != pipe && is_confirm_header(t " " nt)) {
-        hdr = i + 1
-        break
-      }
-    }
-  }
-  if (hdr == 0) exit 35
-  footer_idx = 0
-  for (i = hdr + 1; i <= NR; i++) {
-    if (is_confirm_footer(lines[i])) footer_idx = i
-  }
-  end_idx = (footer_idx > hdr) ? footer_idx - 1 : NR
-  in_opts = 0
-  sel_count = 0
-  sel_ok = 0
-  qn = 0
-  code_blocks = 0
-  code_line = ""
-  in_code = 0
-  for (i = last_bar + 1; i <= NR; i++) {
-    t = trim(lines[i])
-    if (substr(t, 1, length(arrow)) == arrow) {
-      sel_count++
-      if (i > hdr && i <= end_idx) {
-        in_opts = 1
-        if (in_code == 1) in_code = 2
-        rest = substr(t, length(arrow) + 1)
-        sub(/^[ \t]+/, "", rest)
-        if (rest ~ /^[0-9]+\.[ \t]+/) {
-          sub(/^[0-9]+\.[ \t]+/, "", rest)
-          if (rest == opt_want) sel_ok = 1
-        }
-      }
-      continue
-    }
-    if (i <= hdr || i > end_idx) continue
-    if (t == "") {
-      if (in_code == 1) in_code = 2
-      continue
-    }
-    if (t ~ /^[0-9]+\.[ \t]+/) {
-      in_opts = 1
-      if (in_code == 1) in_code = 2
-      continue
-    }
-    if (!in_opts && substr(t, 1, length(pipe)) == pipe) {
-      if (in_code == 1) in_code = 2
-      body = onespace(substr(t, length(pipe) + 1))
-      if (body != "") {
-        qn++
-        q[qn] = body
-      }
-      continue
-    }
-    if (!in_opts) {
-      if (is_checking_code(t)) exit 35
-      os = onespace(lines[i])
-      if (os == "The code will be restored" || substr(os, 1, 26) == "The code will be restored ") {
-        code_blocks++
-        code_line = os
-        in_code = 1
-      } else if (in_code == 1) {
-        if (substr(os, 1, 17) == "The conversation " || substr(os, 1, 9) == "The code " || substr(os, 1, 3) == "⚠") {
-          in_code = 2
-        } else {
-          code_line = code_line " " os
-        }
-      }
-    }
-  }
-  if (sel_count != 1 || !sel_ok || qn == 0) exit 35
-  if (qn > 1 && is_ago_only(q[qn])) {
-    qn--
-  } else if (qn > 0) {
-    tr = strip_ago_tail(q[qn])
-    if (tr != "") q[qn] = tr
-  }
-  if (qn == 0) exit 35
-  q1_os = onespace(q[1])
-  q_ok = 0
-  if (q1_os == want_os) {
-    q_ok = 1
-  } else if (want_trunc && length(q1_os) >= length(want_os) && substr(q1_os, 1, length(want_os)) == want_os) {
-    q_ok = 1
-  }
-  if (!q_ok) exit 35
-  if (want_code) {
-    if (code_blocks != 1) exit 37
-    n_exp = split(ENVIRON["EXPECT_FILES"], exp_arr, "\n")
-    exp_cnt = 0
-    for (i = 1; i <= n_exp; i++) {
-      f = trim(exp_arr[i])
-      if (f != "") {
-        exp_cnt++
-        exp_list[exp_cnt] = f
-      }
-    }
-    if (!match_code_line(code_line, exp_list, exp_cnt)) exit 37
+  if (box_start == 0) exit exit_code
+  n_want = split(want, want_lines, "\n")
+  n_got = box_end - box_start + 1
+  if (n_got != n_want) exit exit_code
+  for (k = 1; k <= n_want; k++) {
+    if (rtrim(lines[box_start + k - 1]) != want_lines[k]) exit exit_code
   }
 }
 `
-
-// claudeRewindTargetPrefix normalizes the verified screen line (stripping
-// zero-width chars and collapsing Unicode whitespace to single ASCII spaces)
-// and caps it to claudeRewindTargetMaxRunes so double-quoted remote commands
-// stay well below ARG_MAX / MAX_ARG_STRLEN.
-func claudeRewindTargetPrefix(screenLine string) (string, bool) {
-	want := rewindNormSpace(firstNonEmptyLine(screenLine))
-	r := []rune(want)
-	if len(r) <= claudeRewindTargetMaxRunes {
-		return want, false
-	}
-	return strings.TrimSpace(string(r[:claudeRewindTargetMaxRunes])), true
-}
 
 func parseClaudeRewindCommitOut(out []byte) (bool, time.Time) {
 	fields := strings.Fields(string(out))
@@ -827,20 +588,24 @@ func parseClaudeRewindCommitOut(out []byte) (bool, time.Time) {
 	return true, time.Time{}
 }
 
-// claudeRewindGuardedEnterShWithTmux builds the atomic remote script that verifies
-// identity, captures the live screen, validates it with awkProg (preserving
-// awk's non-zero exit code without sending Enter), re-verifies identity, and sends Enter.
-func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText, awkProg string, mismatchExit int, withTimestamp bool, extraEnv [][2]string, tmuxID tmuxTargetID) (string, error) {
-	wantFirst, wantTrunc := claudeRewindTargetPrefix(targetText)
-	if wantFirst == "" {
-		return "", errors.New("empty target first line")
+// claudeRewindGuardedKeyShWithTmux builds the host script that checks process
+// identity first, captures the live screen, verifies exact line-by-line
+// equality with awkProg (passing expectedBody via ENVIRON, never -v), and
+// immediately sends the allowlisted keystroke with zero intervening commands.
+func claudeRewindGuardedKeyShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, k, envVar, expectedBody, awkProg string, mismatchExit int, withTimestamp bool, tmuxID tmuxTargetID) (string, error) {
+	tk, ok := claudeRewindAllowedKeys[k]
+	if !ok {
+		return "", errors.New("invalid rewind key: " + k)
 	}
-	truncFlag := "0"
-	if wantTrunc {
-		truncFlag = "1"
+	if expectedBody == "" || strings.IndexByte(expectedBody, 0) >= 0 {
+		return "", errors.New("invalid expected screen body")
+	}
+	q := sshx.QuoteShell
+	quotedBody := q(expectedBody)
+	if len(quotedBody) > claudeRewindMaxPanelBytes {
+		return "", errors.New("expected screen body exceeds size limit")
 	}
 	exitCode := strconv.Itoa(mismatchExit)
-	q := sshx.QuoteShell
 	var b strings.Builder
 	b.WriteString(claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxID))
 	b.WriteString("check_id() {\n")
@@ -852,23 +617,15 @@ func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, 
 	} else {
 		b.WriteString(`scr=$(HERDR_SOCKET_PATH="$sock" herdr pane read "$pane" --source visible 2>/dev/null 9>&-) || exit ` + exitCode + "\n")
 	}
-	var envBuf strings.Builder
-	envBuf.WriteString("LC_ALL=C TARGET_FIRST=" + q(wantFirst) + " TARGET_TRUNC=" + truncFlag)
-	for _, kv := range extraEnv {
-		envBuf.WriteString(" " + kv[0] + "=" + q(kv[1]))
-	}
-	b.WriteString("printf '%s\\n' \"$scr\" | " + envBuf.String() + " awk " + q(awkProg) + "\n")
+	b.WriteString("printf '%s\\n' \"$scr\" | LC_ALL=C " + envVar + "=" + quotedBody + " MISMATCH_EXIT=" + exitCode + " awk " + q(awkProg) + "\n")
 	b.WriteString("rc=$?\n[ \"$rc\" -eq 0 ] || exit \"$rc\"\n")
-	b.WriteString("check_id\n")
+	if mode == "tmux" {
+		b.WriteString(`tcmd send-keys -t "$pane" ` + q(tk) + ` 9>&- || exit 6` + "\n")
+	} else {
+		b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" ` + q(k) + ` >/dev/null 2>&1 9>&- || exit 6` + "\n")
+	}
 	if withTimestamp {
 		b.WriteString("ts=$(date -u +%s 2>/dev/null || true)\n")
-	}
-	if mode == "tmux" {
-		b.WriteString(`tcmd send-keys -t "$pane" 'Enter' 9>&- || exit 6` + "\n")
-	} else {
-		b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" 'enter' >/dev/null 2>&1 9>&- || exit 6` + "\n")
-	}
-	if withTimestamp {
 		b.WriteString("printf 'ok %s\\n' \"$ts\"\n")
 	} else {
 		b.WriteString("echo ok\n")
@@ -876,42 +633,44 @@ func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, 
 	return b.String(), nil
 }
 
-// claudeRewindPickerEnterSh atomically verifies identity, captures the live
-// screen, confirms the Rewind picker is open with target's first line selected
-// (not a confirm screen), and only then sends Enter. Exits 36 on mismatch
+// claudeRewindPickerEnterSh verifies identity, captures the live screen, checks
+// exact line-by-line equality against the Go-verified picker panelBody, and
+// immediately sends Enter. Exits 39 (retryable screen_changed) on mismatch
 // without sending Enter.
-func claudeRewindPickerEnterSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string) (string, error) {
-	return claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, tmuxTargetID{})
+func claudeRewindPickerEnterSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, panelBody string) (string, error) {
+	return claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, panelBody, tmuxTargetID{})
 }
 
-func claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, tmuxID tmuxTargetID) (string, error) {
-	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindPickerAwk, 36, false, nil, tmuxID)
+func claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, panelBody string, tmuxID tmuxTargetID) (string, error) {
+	return claudeRewindGuardedKeyShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, "enter", "EXPECTED_PANEL", panelBody, claudeRewindPanelMatchAwk, 39, false, tmuxID)
 }
 
-// claudeRewindCommitOptSh builds the atomic remote commit script for either
-// conversation-only rewind (restoreCode=false) or code+conversation rewind
-// (restoreCode=true, verifying the exact expected filename set on the confirm
-// screen and exiting 37 on code mismatch without sending Enter).
-func claudeRewindCommitOptSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, restoreCode bool, expectedFiles []string) (string, error) {
-	return claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, restoreCode, expectedFiles, tmuxTargetID{})
+// claudeRewindCommitOptSh verifies identity, captures the live screen, checks
+// exact line-by-line equality against the Go-verified confirm panelBody, and
+// immediately sends Enter (recording the host clock right after). Exits 39
+// (retryable screen_changed) on mismatch without sending Enter.
+func claudeRewindCommitOptSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, panelBody string, restoreCode bool, expectedFiles []string) (string, error) {
+	return claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, panelBody, restoreCode, expectedFiles, tmuxTargetID{})
 }
 
-func claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, restoreCode bool, expectedFiles []string, tmuxID tmuxTargetID) (string, error) {
-	optWant := rewindConfirmOpt
-	var expectEnv string
+func claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, panelBody string, restoreCode bool, expectedFiles []string, tmuxID tmuxTargetID) (string, error) {
 	if restoreCode {
-		optWant = rewindConfirmCodeOpt
-		norm, _, err := normalizeRewindFiles(expectedFiles)
-		if err != nil {
+		if _, _, err := normalizeRewindFiles(expectedFiles); err != nil {
 			return "", err
 		}
-		expectEnv = strings.Join(norm, "\n")
 	}
-	extraEnv := [][2]string{
-		{"OPT_WANT", optWant},
-		{"EXPECT_FILES", expectEnv},
-	}
-	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindCommitAwk, 35, true, extraEnv, tmuxID)
+	return claudeRewindGuardedKeyShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, "enter", "EXPECTED_PANEL", panelBody, claudeRewindPanelMatchAwk, 39, true, tmuxID)
+}
+
+// claudeRewindClearInputSh verifies identity, captures the live screen, checks
+// exact line-by-line equality against the Go-verified refilled input box, and
+// immediately sends Ctrl+C. Exits 39 on mismatch without clearing the box.
+func claudeRewindClearInputSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, boxBody string) (string, error) {
+	return claudeRewindClearInputShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, boxBody, tmuxTargetID{})
+}
+
+func claudeRewindClearInputShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, boxBody string, tmuxID tmuxTargetID) (string, error) {
+	return claudeRewindGuardedKeyShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, "ctrl+c", "EXPECTED_BOX", boxBody, claudeRewindInputBoxMatchAwk, 39, false, tmuxID)
 }
 
 func rewindFileBase(p string) string {
@@ -1050,27 +809,43 @@ func claudeRewindCheckImagesSh(paths []string) string {
 		b.WriteByte(' ')
 		b.WriteString(sshx.QuoteShell(p))
 	}
-	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then printf '1\\n'; else printf '0\\n'; fi; done\n")
+	b.WriteString("; do if [ -f \"$p\" ] && [ -r \"$p\" ]; then m=$(stat -c '%Y' \"$p\" 2>/dev/null || stat -f '%m' \"$p\" 2>/dev/null || true); case \"$m\" in ''|*[!0-9]*) printf '0\\n' ;; *) printf '1 %s\\n' \"$m\" ;; esac; else printf '0\\n'; fi; done\n")
 	return b.String()
 }
 
-func parseRewindCheckImagesOut(out []byte, paths []string) []string {
+func parseRewindCheckImagesOut(out []byte, paths []string, msgTime time.Time) []string {
+	if msgTime.IsZero() {
+		return nil
+	}
 	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
 	if len(lines) != len(paths) {
 		return nil
 	}
+	cutoff := msgTime.Add(rewindImageMtimeSlack)
 	var existing []string
 	for i, line := range lines {
-		if strings.TrimSpace(line) == "1" {
-			existing = append(existing, paths[i])
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "1" {
+			continue
 		}
+		sec, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || sec <= 0 {
+			continue
+		}
+		if time.Unix(sec, 0).UTC().After(cutoff) {
+			continue
+		}
+		existing = append(existing, paths[i])
 	}
 	return existing
 }
 
-func resolveRewindImages(ctx context.Context, sess *term.Session, inflight *inFlightCounter, rawPaths []string, totalCount int) (existing []string, missing int) {
+func resolveRewindImages(ctx context.Context, sess *term.Session, inflight *inFlightCounter, rawPaths []string, totalCount int, msgTime time.Time) (existing []string, missing int) {
 	if totalCount <= 0 {
 		return nil, 0
+	}
+	if msgTime.IsZero() {
+		return nil, totalCount
 	}
 	var valid []string
 	for _, p := range rawPaths {
@@ -1087,7 +862,7 @@ func resolveRewindImages(ctx context.Context, sess *term.Session, inflight *inFl
 	if err != nil {
 		return nil, totalCount
 	}
-	existing = parseRewindCheckImagesOut(out, valid)
+	existing = parseRewindCheckImagesOut(out, valid, msgTime)
 	missing = totalCount - len(existing)
 	if missing < 0 {
 		missing = 0
@@ -1115,6 +890,8 @@ func mapRewindExitErr(err error) error {
 			return rwErr(http.StatusConflict, "code_mismatch", "files to restore do not match the expected list")
 		case 38:
 			return rwErr(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+		case 39:
+			return rwErr(http.StatusConflict, "screen_changed", "terminal screen changed before keypress")
 		}
 	}
 	return err
@@ -1192,7 +969,7 @@ func evalCommitExec(res sshx.ExecResult, err error) (claudeRewindCommit, error) 
 		var exitErr *sshx.ExitError
 		if res.Ended && errors.As(err, &exitErr) {
 			switch exitErr.Status {
-			case 31, 32, 33, 34, 35, 37, 38, 126, 127:
+			case 31, 32, 33, 34, 35, 37, 38, 39, 126, 127:
 				return claudeRewindCommit{started: false}, mapRewindExitErr(err)
 			}
 		}
@@ -1286,11 +1063,11 @@ func (p *herdrClaudeRewindPane) press(ctx context.Context, keys ...string) error
 	return nil
 }
 
-func (p *herdrClaudeRewindPane) pickerEnter(ctx context.Context, targetText string) error {
+func (p *herdrClaudeRewindPane) pickerEnter(ctx context.Context, panelBody string) error {
 	if err := p.checkHerdrSnapshot(ctx); err != nil {
 		return err
 	}
-	sh, err := claudeRewindPickerEnterSh("herdr", p.pane, p.socket, "", p.pid, p.start, p.sid, targetText)
+	sh, err := claudeRewindPickerEnterSh("herdr", p.pane, p.socket, "", p.pid, p.start, p.sid, panelBody)
 	if err != nil {
 		return err
 	}
@@ -1305,17 +1082,35 @@ func (p *herdrClaudeRewindPane) pickerEnter(ctx context.Context, targetText stri
 	return nil
 }
 
-func (p *herdrClaudeRewindPane) commitEnter(ctx context.Context, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
+func (p *herdrClaudeRewindPane) commitEnter(ctx context.Context, panelBody string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
 	if err := p.checkHerdrSnapshot(ctx); err != nil {
 		return claudeRewindCommit{started: false}, err
 	}
-	sh, err := claudeRewindCommitOptSh("herdr", p.pane, p.socket, "", p.pid, p.start, p.sid, targetText, restoreCode, expectedFiles)
+	sh, err := claudeRewindCommitOptSh("herdr", p.pane, p.socket, "", p.pid, p.start, p.sid, panelBody, restoreCode, expectedFiles)
 	if err != nil {
 		return claudeRewindCommit{started: false}, err
 	}
 	// Screen-timing sensitive commit Enter: intentionally AwaitSlot: 0 so we refuse immediately instead of waiting while the confirmation screen could shift.
 	res, err := claudeRewindExecResult(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 128, 0)
 	return evalCommitExec(res, err)
+}
+
+func (p *herdrClaudeRewindPane) clearInput(ctx context.Context, boxBody string) error {
+	if err := p.checkHerdrSnapshot(ctx); err != nil {
+		return err
+	}
+	sh, err := claudeRewindClearInputSh("herdr", p.pane, p.socket, "", p.pid, p.start, p.sid, boxBody)
+	if err != nil {
+		return err
+	}
+	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 128, 0)
+	if err != nil {
+		return mapRewindExitErr(err)
+	}
+	if strings.TrimSpace(string(out)) != "ok" {
+		return errors.New("key delivery unconfirmed")
+	}
+	return nil
 }
 
 func (p *herdrClaudeRewindPane) waitInFlight(ctx context.Context) error {
@@ -1371,8 +1166,8 @@ func (p *tmuxClaudeRewindPane) press(ctx context.Context, keys ...string) error 
 	return nil
 }
 
-func (p *tmuxClaudeRewindPane) pickerEnter(ctx context.Context, targetText string) error {
-	sh, err := claudeRewindPickerEnterShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText, p.tmuxID)
+func (p *tmuxClaudeRewindPane) pickerEnter(ctx context.Context, panelBody string) error {
+	sh, err := claudeRewindPickerEnterShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, panelBody, p.tmuxID)
 	if err != nil {
 		return err
 	}
@@ -1387,14 +1182,29 @@ func (p *tmuxClaudeRewindPane) pickerEnter(ctx context.Context, targetText strin
 	return nil
 }
 
-func (p *tmuxClaudeRewindPane) commitEnter(ctx context.Context, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
-	sh, err := claudeRewindCommitOptShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText, restoreCode, expectedFiles, p.tmuxID)
+func (p *tmuxClaudeRewindPane) commitEnter(ctx context.Context, panelBody string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
+	sh, err := claudeRewindCommitOptShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, panelBody, restoreCode, expectedFiles, p.tmuxID)
 	if err != nil {
 		return claudeRewindCommit{started: false}, err
 	}
 	// Screen-timing sensitive commit Enter: intentionally AwaitSlot: 0 so we refuse immediately instead of waiting while the confirmation screen could shift.
 	res, err := claudeRewindExecResult(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 128, 0)
 	return evalCommitExec(res, err)
+}
+
+func (p *tmuxClaudeRewindPane) clearInput(ctx context.Context, boxBody string) error {
+	sh, err := claudeRewindClearInputShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, boxBody, p.tmuxID)
+	if err != nil {
+		return err
+	}
+	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 128, 0)
+	if err != nil {
+		return mapRewindExitErr(err)
+	}
+	if strings.TrimSpace(string(out)) != "ok" {
+		return errors.New("key delivery unconfirmed")
+	}
+	return nil
 }
 
 func (p *tmuxClaudeRewindPane) waitInFlight(ctx context.Context) error {
@@ -1803,7 +1613,11 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if imgTotal > 0 {
-		res.Images, res.MissingImages = resolveRewindImages(ctx, sess, &running, imgPaths, imgTotal)
+		msgTime := fullMsg.Timestamp
+		if msgTime.IsZero() {
+			msgTime = entryMessageTime(allEntries, b.MessageID)
+		}
+		res.Images, res.MissingImages = resolveRewindImages(ctx, sess, &running, imgPaths, imgTotal, msgTime)
 	}
 	s.rewinds.set(rewindKey{paneKey: paneKey, sid: front.sid, pid: front.pid, start: front.start}, b.MessageID, knownUsers, res.remoteAt)
 	outcome = "rewound"
