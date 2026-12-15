@@ -3139,15 +3139,130 @@ func menuCheckedStateSame(a, b *ParsedMenu) bool {
 	return true
 }
 
+// sameWrappedOwnRows compares two visual line slices of a confirmed own-answer
+// draft row: every intra-line rune must match verbatim, tolerating 0 or 1 space
+// ONLY at visual line-wrap seams so cursor-width line reflow never causes false
+// ErrPromptChanged while any genuine character or mid-line space change still fails.
+func sameWrappedOwnRows(a, b []string) bool {
+	clean := func(xs []string) [][]rune {
+		out := make([][]rune, 0, len(xs))
+		for _, s := range xs {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, []rune(t))
+			}
+		}
+		return out
+	}
+	la, lb := clean(a), clean(b)
+	if len(la) == 0 || len(lb) == 0 {
+		return len(la) == 0 && len(lb) == 0
+	}
+	ai, ak, bi, bk := 0, 0, 0, 0
+	aSeam, bSeam := false, false
+	for ai < len(la) && bi < len(lb) {
+		if la[ai][ak] == lb[bi][bk] {
+			ak++
+			bk++
+			aSeam = false
+			bSeam = false
+		} else if aSeam && lb[bi][bk] == ' ' {
+			bk++
+			aSeam = false
+		} else if bSeam && la[ai][ak] == ' ' {
+			ak++
+			bSeam = false
+		} else {
+			return false
+		}
+		if ak >= len(la[ai]) {
+			ai++
+			ak = 0
+			aSeam = ai < len(la)
+		}
+		if bk >= len(lb[bi]) {
+			bi++
+			bk = 0
+			bSeam = bi < len(lb)
+		}
+	}
+	return ai == len(la) && bi == len(lb)
+}
+
+// sameSemanticPromptWithOwnWrap reports whether prev and next represent the
+// exact same Claude AskUserQuestion prompt when moving the cursor onto or off
+// the confirmed own-answer draft row reflows its wrapped lines (including
+// 2.1.340+ single-select/tabs where only the frame with cursor on the own row
+// confirms OwnNumber from the screen alone).
+func sameSemanticPromptWithOwnWrap(prev, next *PromptSemantic) bool {
+	if prev == nil || next == nil || prev.Kind != PromptKindClaudeAsk || next.Kind != PromptKindClaudeAsk {
+		return false
+	}
+	ownNum := prev.OwnNumber
+	if ownNum == 0 {
+		ownNum = next.OwnNumber
+	} else if next.OwnNumber != 0 && next.OwnNumber != ownNum {
+		return false
+	}
+	if ownNum <= 0 {
+		return false
+	}
+	if prev.HasSubmitTab != next.HasSubmitTab || prev.ToolName != next.ToolName ||
+		prev.AgentType != next.AgentType || prev.Subject != next.Subject ||
+		prev.HasCountdown != next.HasCountdown || prev.Question != next.Question ||
+		len(prev.Tabs) != len(next.Tabs) || len(prev.Options) != len(next.Options) {
+		return false
+	}
+	for i := range prev.Tabs {
+		if prev.Tabs[i].Label != next.Tabs[i].Label {
+			return false
+		}
+	}
+	matchedOwn := false
+	for i := range prev.Options {
+		po, no := prev.Options[i], next.Options[i]
+		if po.Number != no.Number || po.IsSubmit != no.IsSubmit || po.Checkbox != no.Checkbox || po.Scope != no.Scope {
+			return false
+		}
+		if !po.IsSubmit && po.Number == ownNum {
+			matchedOwn = true
+			pRows := po.Rows
+			if len(pRows) == 0 {
+				pRows = []string{po.Label}
+				if po.Description != "" {
+					pRows = append(pRows, po.Description)
+				}
+			}
+			nRows := no.Rows
+			if len(nRows) == 0 {
+				nRows = []string{no.Label}
+				if no.Description != "" {
+					nRows = append(nRows, no.Description)
+				}
+			}
+			if !sameWrappedOwnRows(pRows, nRows) {
+				return false
+			}
+			continue
+		}
+		if po.Label != no.Label || po.Description != no.Description {
+			return false
+		}
+	}
+	return matchedOwn
+}
+
 // SameSemanticPromptAcrossScroll reports whether prev and next represent the
 // same Claude Code prompt when arrow navigation scrolls the visible option
-// viewport (e.g. narrow AskUserQuestion single-select or multi-select menus).
-// When neither frame is scrolled, strict ContentHash equality is required.
+// viewport (e.g. narrow AskUserQuestion single-select or multi-select menus)
+// or reflows a confirmed own-answer draft row across cursor-width changes.
 func SameSemanticPromptAcrossScroll(prev, next *PromptSemantic) bool {
 	if prev == nil || next == nil || prev.Kind != next.Kind {
 		return false
 	}
 	if prev.ContentHash == next.ContentHash {
+		return true
+	}
+	if sameSemanticPromptWithOwnWrap(prev, next) {
 		return true
 	}
 	if !prev.Scrolled && !next.Scrolled {
@@ -4333,7 +4448,7 @@ func StepSemanticKey(
 			if !SameSemanticPromptAcrossScroll(curSem, nextSem) {
 				return nextSem, ErrPromptChanged
 			}
-			if nextSem.ContentHash == curSem.ContentHash {
+			if nextSem.ContentHash == curSem.ContentHash || sameSemanticPromptWithOwnWrap(curSem, nextSem) {
 				if nextSem.SelectedIndex == wantIdx && slices.Equal(nextSem.CheckedSet, wantChecked) {
 					return nextSem, nil
 				}
@@ -4344,7 +4459,7 @@ func StepSemanticKey(
 			if !SameSemanticPromptAcrossScroll(curSem, nextSem) {
 				return nextSem, ErrPromptChanged
 			}
-			if nextSem.ContentHash == curSem.ContentHash {
+			if nextSem.ContentHash == curSem.ContentHash || sameSemanticPromptWithOwnWrap(curSem, nextSem) {
 				if slices.Equal(nextSem.CheckedSet, wantChecked) {
 					return nextSem, nil
 				}
@@ -4407,25 +4522,65 @@ func KeysHaveOwnDraftClear(keys []string) bool {
 }
 
 // IsValidOwnDraftClearKeys reports whether keys form a valid own-answer draft
-// clear sequence: at most one ctrl+e (C-e) first, followed by 1+ ctrl+u (C-u)
-// keys, with total length <= 9 and no other keys. Standalone ctrl+e is rejected.
+// clear sequence: at most one ctrl+e (C-e) first, followed by EXACTLY ONE
+// ctrl+u (C-u), and no other keys. Standalone ctrl+e and multi-ctrl+u batches
+// are rejected so the client re-reads and verifies strict prefix shortening
+// after every single ctrl+u.
 func IsValidOwnDraftClearKeys(keys []string) bool {
-	if len(keys) == 0 || len(keys) > 9 {
+	if len(keys) == 1 {
+		return isOwnDraftCtrlU(keys[0])
+	}
+	if len(keys) == 2 {
+		return isOwnDraftCtrlE(keys[0]) && isOwnDraftCtrlU(keys[1])
+	}
+	return false
+}
+
+// ClaudeAskHasOwnDraft reports whether a parsed Claude AskUserQuestion screen
+// currently has unsent draft text in its own-answer row (either confirmed from
+// screen structure alone via OwnDraft, or detected against the AskUserQuestion
+// session log when the last numbered non-Submit/non-Chat option is logCount+1
+// with non-placeholder text).
+func ClaudeAskHasOwnDraft(sem *PromptSemantic, toolName string, toolInput []byte) bool {
+	if sem == nil || sem.Kind != PromptKindClaudeAsk {
 		return false
 	}
-	i := 0
-	if isOwnDraftCtrlE(keys[0]) {
-		i = 1
+	if strings.TrimSpace(sem.OwnDraft) != "" {
+		return true
 	}
-	if i >= len(keys) {
+	if toolName != "AskUserQuestion" || len(toolInput) == 0 {
 		return false
 	}
-	for ; i < len(keys); i++ {
-		if !isOwnDraftCtrlU(keys[i]) {
-			return false
+	qs := extractAskToolQuestions(toolInput)
+	if len(qs) == 0 {
+		return false
+	}
+	var lastOpt *PromptOption
+	for i := len(sem.Options) - 1; i >= 0; i-- {
+		o := &sem.Options[i]
+		if o.IsSubmit {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(o.Label), "Chat about this") && len(o.Rows) <= 1 && strings.TrimSpace(o.Description) == "" {
+			continue
+		}
+		lastOpt = o
+		break
+	}
+	if lastOpt == nil || lastOpt.Number < 2 {
+		return false
+	}
+	if semOwnTypeRe.MatchString(strings.TrimSpace(lastOpt.Label)) && len(lastOpt.Rows) <= 1 && strings.TrimSpace(lastOpt.Description) == "" {
+		return false
+	}
+	for _, q := range qs {
+		if len(q.Options)+1 == lastOpt.Number {
+			if sem.Question == "" || sameWrappedText(q.Question, sem.Question) || len(qs) == 1 {
+				return true
+			}
 		}
 	}
-	return true
+	return false
 }
 
 func isStrictOwnDraftShorten(prev, next string) bool {

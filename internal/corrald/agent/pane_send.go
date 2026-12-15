@@ -1621,7 +1621,9 @@ func (r *gatedRun) sendReplyClearOwn(moved bool, sendClear func(context.Context)
 		return 20
 	}
 	if moved && r.initialReplyScreen != "" {
-		if initSem, initOK := convo.ParseClaudePromptSemantic(r.initialReplyScreen); !initOK || !convo.SameSemanticPromptExceptOwn(initSem, sem) {
+		// On the second key of [ctrl+e, ctrl+u], ctrl+e only moved the caret
+		// without modifying draft text; refuse if the draft changed in between.
+		if initSem, initOK := convo.ParseClaudePromptSemantic(r.initialReplyScreen); !initOK || !convo.SameSemanticPromptExceptOwn(initSem, sem) || sem.OwnDraft != initSem.OwnDraft {
 			return 20
 		}
 	}

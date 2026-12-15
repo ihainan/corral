@@ -2340,6 +2340,12 @@ func computePromptHashes(p *PromptSemantic) {
 				if o.Beside {
 					lbl = joinSmartWrappedPreserveSpaces(o.Rows)
 					desc = ""
+				} else if p.OwnNumber > 0 && o.Number == p.OwnNumber {
+					// Confirmed own-answer/draft row: merge wrapped visual lines
+					// before hashing so cursor-width reflow keeps ContentHash
+					// stable while any intra-line character/space edit still changes it.
+					lbl = joinSmartWrappedPreserveSpaces(o.Rows)
+					desc = ""
 				} else {
 					lbl = strings.TrimSpace(o.Rows[0])
 					if len(o.Rows) > 1 {

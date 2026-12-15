@@ -232,7 +232,7 @@ func TestReplyAskDraftCorraldOwnDraftFeatureGate(t *testing.T) {
 	})
 }
 
-func TestReplyAskDraftCtrlEAndMultiCtrlU(t *testing.T) {
+func TestReplyAskDraftSingleCtrlUPerRequest(t *testing.T) {
 	onDraft := makeClaudeAskDraftScreen(true, "draft text")
 	offDraft := makeClaudeAskDraftScreen(false, "draft text")
 
@@ -243,81 +243,88 @@ func TestReplyAskDraftCtrlEAndMultiCtrlU(t *testing.T) {
 		}
 	}
 
-	t.Run("ssh_ctrl_e_and_ctrl_u_on_own_row_succeeds", func(t *testing.T) {
-		f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r3_ssh_ok"))
+	t.Run("ssh_ctrl_e_plus_single_ctrl_u_on_own_row_succeeds", func(t *testing.T) {
+		f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r5_ssh_ok"))
 		digest, instID, _ := f.readScreen(t)
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
-		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u"}
+		p["keys"] = []string{"ctrl+e", "ctrl+u"}
 		st, resp := f.call("reply", p)
 		if st != http.StatusOK {
-			t.Fatalf("ssh ctrl+e+ctrl+u status = %d body=%v, want 200 OK", st, resp)
+			t.Fatalf("ssh [ctrl+e, ctrl+u] status = %d body=%v, want 200 OK", st, resp)
 		}
 		if f.sshSendCalls.Load() != 1 {
 			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
 		}
 	})
 
-	t.Run("ssh_ctrl_e_and_ctrl_u_off_own_row_refuses_with_zero_sends", func(t *testing.T) {
-		f := newSSHFallbackReplyFixture(t, false, offDraft, makeClaudeAskLogEntry("toolu_r3_ssh_off"))
+	t.Run("ssh_ctrl_e_plus_single_ctrl_u_off_own_row_refuses_with_zero_sends", func(t *testing.T) {
+		f := newSSHFallbackReplyFixture(t, false, offDraft, makeClaudeAskLogEntry("toolu_r5_ssh_off"))
 		digest, instID, _ := f.readScreen(t)
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
-		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		p["keys"] = []string{"ctrl+e", "ctrl+u"}
 		st, resp := f.call("reply", p)
 		if st != http.StatusConflict || resp["error"] != "state_changed" {
-			t.Fatalf("ssh ctrl+e+ctrl+u off own row status = %d body=%v, want 409 state_changed", st, resp)
+			t.Fatalf("ssh [ctrl+e, ctrl+u] off own row status = %d body=%v, want 409 state_changed", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 {
 			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
 		}
 	})
 
-	t.Run("standalone_ctrl_e_rejected_as_bad_request", func(t *testing.T) {
-		f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r3_bad_ctrle"))
-		digest, instID, _ := f.readScreen(t)
-		p := f.basePayload()
-		p["digest"] = digest
-		p["instance_id"] = instID
-		p["keys"] = []string{"ctrl+e"}
-		st, resp := f.call("reply", p)
-		if st != http.StatusBadRequest {
-			t.Fatalf("standalone ctrl+e status = %d body=%v, want 400 bad_request", st, resp)
-		}
-		if f.sshSendCalls.Load() != 0 {
-			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
+	t.Run("multi_ctrl_u_and_standalone_ctrl_e_rejected_as_bad_request", func(t *testing.T) {
+		for _, badKeys := range [][]string{
+			{"ctrl+e"},
+			{"ctrl+u", "ctrl+u"},
+			{"ctrl+e", "ctrl+u", "ctrl+u"},
+			{"ctrl+e", "ctrl+u", "enter"},
+		} {
+			f := newSSHFallbackReplyFixture(t, false, onDraft, makeClaudeAskLogEntry("toolu_r5_bad_keys"))
+			digest, instID, _ := f.readScreen(t)
+			p := f.basePayload()
+			p["digest"] = digest
+			p["instance_id"] = instID
+			p["keys"] = badKeys
+			st, resp := f.call("reply", p)
+			if st != http.StatusBadRequest {
+				t.Fatalf("keys=%v status = %d body=%v, want 400 bad_request", badKeys, st, resp)
+			}
+			if f.sshSendCalls.Load() != 0 {
+				t.Fatalf("keys=%v sshSendCalls = %d, want 0", badKeys, f.sshSendCalls.Load())
+			}
 		}
 	})
 
 	t.Run("old_corrald_refuses_ctrl_e_and_ctrl_u_without_sending", func(t *testing.T) {
-		f := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, onDraft, makeClaudeAskLogEntry("toolu_r3_old_corrald"))
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, onDraft, makeClaudeAskLogEntry("toolu_r5_old_corrald"))
 		digest, instID, _ := f.readScreen(t)
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
-		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		p["keys"] = []string{"ctrl+e", "ctrl+u"}
 		st, resp := f.call("reply", p)
 		extra, _ := resp["extra"].(map[string]any)
 		if st != http.StatusConflict || extra["detail"] != "own_draft_corrald_outdated" {
-			t.Fatalf("old corrald ctrl+e+ctrl+u status = %d body=%v, want 409 own_draft_corrald_outdated", st, resp)
+			t.Fatalf("old corrald [ctrl+e, ctrl+u] status = %d body=%v, want 409 own_draft_corrald_outdated", st, resp)
 		}
 		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
 			t.Fatalf("old corrald sent pane=%d ssh=%d, want 0/0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
 		}
 	})
 
-	t.Run("new_corrald_accepts_ctrl_e_and_ctrl_u_sequence", func(t *testing.T) {
-		f := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), onDraft, makeClaudeAskLogEntry("toolu_r3_new_corrald"))
+	t.Run("new_corrald_accepts_ctrl_e_plus_single_ctrl_u_only", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), onDraft, makeClaudeAskLogEntry("toolu_r5_new_corrald"))
 		digest, instID, _ := f.readScreen(t)
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
-		p["keys"] = []string{"ctrl+e", "ctrl+u", "ctrl+u"}
+		p["keys"] = []string{"ctrl+e", "ctrl+u"}
 		st, resp := f.call("reply", p)
 		if st != http.StatusOK {
-			t.Fatalf("new corrald ctrl+e+ctrl+u status = %d body=%v, want 200 OK", st, resp)
+			t.Fatalf("new corrald [ctrl+e, ctrl+u] status = %d body=%v, want 200 OK", st, resp)
 		}
 		if f.paneSendCalls.Load() != 1 {
 			t.Fatalf("paneSendCalls = %d, want 1", f.paneSendCalls.Load())
@@ -325,8 +332,85 @@ func TestReplyAskDraftCtrlEAndMultiCtrlU(t *testing.T) {
 		f.mu.Lock()
 		gotKeys := append([]string(nil), f.lastPaneSend.Keys...)
 		f.mu.Unlock()
-		if len(gotKeys) != 3 || gotKeys[0] != "C-e" || gotKeys[1] != "C-u" || gotKeys[2] != "C-u" {
-			t.Fatalf("corrald pane.send keys = %v, want [C-e C-u C-u]", gotKeys)
+		if len(gotKeys) != 2 || gotKeys[0] != "C-e" || gotKeys[1] != "C-u" {
+			t.Fatalf("corrald pane.send keys = %v, want [C-e C-u]", gotKeys)
 		}
+	})
+}
+
+func TestReplyAskDraftOldSemanticCorraldDisablesDraftQuestions(t *testing.T) {
+	onDraft := makeClaudeAskDraftScreen(true, "draft text")
+	offDraft := makeClaudeAskDraftScreen(false, "draft text")
+	noDraftOpt1 := makeClaudeAskDraftScreen(false, "Type something.")
+
+	semOldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	nonSemOldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat == proto.FeatureReplyOwnDraft {
+			continue
+		}
+		semOldFeatures = append(semOldFeatures, feat)
+		if feat != proto.FeatureReplySemanticGate && feat != proto.FeatureReplySemanticGateClipped {
+			nonSemOldFeatures = append(nonSemOldFeatures, feat)
+		}
+	}
+
+	t.Run("sem_old_corrald_with_draft_flags_sem_outdated_and_refuses_normal_option_reply", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, semOldFeatures, offDraft, makeClaudeAskLogEntry("toolu_r5_sem_old_draft"))
+		digest, instID, body := f.readScreen(t)
+		if outdated, _ := body["own_draft_corrald_outdated"].(bool); !outdated {
+			t.Fatalf("own_draft_corrald_outdated = %v, want true", body["own_draft_corrald_outdated"])
+		}
+		if semOutdated, _ := body["own_draft_corrald_sem_outdated"].(bool); !semOutdated {
+			t.Fatalf("own_draft_corrald_sem_outdated = %v, want true", body["own_draft_corrald_sem_outdated"])
+		}
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := f.call("reply", p)
+		extra, _ := resp["extra"].(map[string]any)
+		if st != http.StatusConflict || extra["detail"] != "own_draft_corrald_outdated" {
+			t.Fatalf("old semantic corrald normal enter with draft status = %d body=%v, want 409 detail=own_draft_corrald_outdated", st, resp)
+		}
+		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
+			t.Fatalf("old semantic corrald with draft sent pane=%d ssh=%d, want 0/0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+		}
+	})
+
+	t.Run("sem_old_corrald_without_draft_allows_normal_option_reply", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, semOldFeatures, noDraftOpt1, makeClaudeAskLogEntry("toolu_r5_sem_old_nodraft"))
+		digest, instID, _ := f.readScreen(t)
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusOK {
+			t.Fatalf("old semantic corrald without draft enter status = %d body=%v, want 200 OK", st, resp)
+		}
+		if f.paneSendCalls.Load() != 1 {
+			t.Fatalf("paneSendCalls = %d, want 1", f.paneSendCalls.Load())
+		}
+	})
+
+	t.Run("non_sem_old_corrald_with_draft_keeps_normal_option_working", func(t *testing.T) {
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, nonSemOldFeatures, offDraft, makeClaudeAskLogEntry("toolu_r5_nonsem_old_draft"))
+		digest, instID, body := f.readScreen(t)
+		if outdated, _ := body["own_draft_corrald_outdated"].(bool); !outdated {
+			t.Fatalf("own_draft_corrald_outdated = %v, want true", body["own_draft_corrald_outdated"])
+		}
+		if semOutdated, _ := body["own_draft_corrald_sem_outdated"].(bool); semOutdated {
+			t.Fatalf("non-semantic old corrald must NOT set own_draft_corrald_sem_outdated=true")
+		}
+		p := f.basePayload()
+		p["digest"] = digest
+		p["instance_id"] = instID
+		p["keys"] = []string{"enter"}
+		st, resp := f.call("reply", p)
+		if st != http.StatusOK {
+			t.Fatalf("non-semantic old corrald normal enter with draft status = %d body=%v, want 200 OK", st, resp)
+		}
+		_ = onDraft
 	})
 }

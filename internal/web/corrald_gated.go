@@ -133,6 +133,17 @@ func (s *Server) corraldNeedsOwnDraftUpdate(sess *term.Session) bool {
 	return hello == nil || !hello.HasFeature(proto.FeatureReplyOwnDraft)
 }
 
+// corraldSemanticNeedsOwnDraftUpdate reports whether this session is backed by
+// a corrald daemon that supports semantic prompt verification
+// (FeatureReplySemanticGate) but lacks FeatureReplyOwnDraft. On such daemons,
+// an AskUserQuestion screen that already has a terminal draft fails host-side
+// semantic log-vs-screen verification with prompt_content_mismatch even for
+// ordinary option/multi-select actions, so the card disables answer controls
+// and asks the user to answer in the terminal or update corrald.
+func (s *Server) corraldSemanticNeedsOwnDraftUpdate(sess *term.Session) bool {
+	return s.corraldSupportsSemanticGate(sess) && s.corraldNeedsOwnDraftUpdate(sess)
+}
+
 func gatedCapName(gate string) string {
 	switch {
 	case strings.HasPrefix(gate, "reply:"),

@@ -632,7 +632,7 @@ export interface AskScreenFailure {
 function hasAskStructureAbove(lines: string[], hintIdx: number): boolean {
   const bar = findTabBar(lines, hintIdx)
   if (bar && (bar.isNewMulti || newLoneTabLine.test(lines[bar.start]))) return true
-  let hasCheckboxOpt = false
+  let checkboxOpts = 0
   let hasSubmitRow = false
   const floor = Math.max(0, hintIdx - 48)
   for (let i = hintIdx - 1; i >= floor; i--) {
@@ -643,11 +643,11 @@ function hasAskStructureAbove(lines: string[], hintIdx: number): boolean {
       continue
     }
     const m = optionLine.exec(besideAt(l))
-    if (m && /^\[[ ✔✓xX]\]\s+/.test(m[3])) {
-      hasCheckboxOpt = true
+    if (m && m[3] !== undefined && m[4].trim().length > 0) {
+      checkboxOpts++
     }
   }
-  return hasCheckboxOpt && hasSubmitRow
+  return checkboxOpts >= 2 && hasSubmitRow
 }
 
 // Collect the contiguous wrapped footer block starting at i (no hardcoded 2/3-line cap).

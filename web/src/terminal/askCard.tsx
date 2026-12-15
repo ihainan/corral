@@ -277,7 +277,7 @@ export function askRefusalText(e: ApiError): string {
       else if (detail === 'multiple_candidates') base = t('reply.cannotVerifyMultiple')
       else if (detail === 'log_unreadable') base = t('reply.cannotVerifyLogUnreadable')
       else if (detail === 'instance_not_found') base = t('reply.cannotVerifyNoInstance')
-      else if (detail === 'own_draft_corrald_outdated') base = t('own.oldCorraldDraft')
+      else if (detail === 'own_draft_corrald_outdated') base = t('own.oldCorraldDraftCard')
       else base = t('error.cannot_verify')
       break
     }
@@ -505,6 +505,8 @@ function sameAnswerState(x: Q, expected: AnswerState): boolean {
     if (ownOpt) {
       if (expected.ownTicked !== undefined && !!ownOpt.ticked !== expected.ownTicked) return false
       if (expected.ownRaw !== undefined && !wrapEquivRaw(rawRowKey(x, expected.ownN), expected.ownRaw)) return false
+    } else if (!x.partial && expected.ownRaw !== undefined) {
+      return false
     }
   }
   for (const o of x.options) {
@@ -516,10 +518,10 @@ function sameAnswerState(x: Q, expected: AnswerState): boolean {
 
 // Moves to choice n (by ↑↓, at most four keys a time), then Enter — or presses
 // digit n directly when directDigit is true and the full lone prompt is shown.
-// On a pre-send 409 screen_changed (e.g. pane resized/reflowed between read and
-// keypress), re-reads the screen, strictly verifies it still shows the exact
-// same question, instance, and expected draft, re-locates the cursor on the
-// reflowed layout, and continues; on any drift, refuses immediately.
+// Snapshots any own-answer row and its raw content at click time (for BOTH
+// ordinary options and direct own-row submit) so terminal draft changes during
+// navigation, 409 reflow retries, or before Enter stop immediately with
+// NotAsShown and never press Enter on an unconfirmed draft/note.
 export async function pickWithEnter(
   target: ReplyTarget,
   now: Screen,
@@ -531,7 +533,14 @@ export async function pickWithEnter(
 ): Promise<Screen> {
   const pin = now.instance_id
   const sameInst = (x: Screen) => !pin || x.instance_id === pin
-  const draftOK = (x: Q) => expectedOwnRaw === undefined || wrapEquivRaw(rawRowKey(x, n), expectedOwnRaw)
+  const baseOwnN = expectedOwnRaw !== undefined ? n : resolveOwnRow(q0, log).ownN
+  const baseOwnRaw = expectedOwnRaw !== undefined ? expectedOwnRaw : baseOwnN !== undefined ? rawRowKey(q0, baseOwnN) : undefined
+  const draftOK = (x: Q) => {
+    if (baseOwnN === undefined || baseOwnRaw === undefined) return true
+    const curRaw = rawRowKey(x, baseOwnN)
+    if (curRaw === undefined) return !!x.partial
+    return wrapEquivRaw(curRaw, baseOwnRaw)
+  }
   let s = now
   let reflows = 0
   let moves = 0
@@ -699,8 +708,11 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       }
       continue
     }
-    // (That tick turned, the others as they were.)
+    // (That tick turned, the others and any own-row draft as they were.)
     const prevOpts = q.options
+    const nextTicks = new Map(baseState.ticks)
+    nextTicks.set(n, !!wantTicked)
+    const afterToggleState: AnswerState = { ...baseState, ticks: nextTicks }
     try {
       return await step(
         target,
@@ -709,6 +721,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
         (x, raw) =>
           sameInst(raw) &&
           sameQ(x, q0, log) &&
+          sameAnswerState(x, afterToggleState) &&
           (q.partial || x.partial
             ? x.options.find((p) => p.n === n)?.ticked === wantTicked
             : x.options.every((p, i) => p.n === ownN || !!p.ticked === (p.n === n ? wantTicked : !!prevOpts[i]?.ticked))),
@@ -828,6 +841,7 @@ export function AskPanel({
   onTyped,
   onAct,
   ownDraftCorraldOutdated,
+  ownDraftCorraldSemOutdated,
 }: {
   call: ConvoTool
   index: number
@@ -840,6 +854,7 @@ export function AskPanel({
   onTyped?: () => void
   onAct?: () => void
   ownDraftCorraldOutdated?: boolean
+  ownDraftCorraldSemOutdated?: boolean
 }) {
   const ask = call.asks![index]
   // (Ticked state always comes directly from what the terminal screen reports so
@@ -849,43 +864,41 @@ export function AskPanel({
   const logRef = call.id?.startsWith('screen:') ? undefined : { call, index }
   const { ownN, ownDraft } = resolveOwnRow(shown, logRef)
   const ownKeep = call.id ? `${target.key} ${call.id} ${index} own` : undefined
-  const singleOwnDirty = useRef(false)
-  const prevSingleOwnKeep = useRef(ownKeep)
-  useEffect(() => {
-    if (prevSingleOwnKeep.current !== ownKeep) {
-      prevSingleOwnKeep.current = ownKeep
-      singleOwnDirty.current = false
-    }
-  }, [ownKeep])
   const [multiOwnText, setMultiOwnText] = useState(() => (ownKeep && cardDrafts.get(ownKeep)) || ownDraft || '')
-  const multiOwnDirty = useRef(false)
   const prevMultiOwnKeep = useRef(ownKeep)
   const prevMultiOwnDraft = useRef(ownDraft)
   useEffect(() => {
     if (prevMultiOwnKeep.current !== ownKeep) {
       prevMultiOwnKeep.current = ownKeep
       prevMultiOwnDraft.current = ownDraft
-      multiOwnDirty.current = false
       setMultiOwnText((ownKeep && cardDrafts.get(ownKeep)) || ownDraft || '')
       return
     }
     if (prevMultiOwnDraft.current !== ownDraft) {
+      const prevTerm = normalizeInlineText(prevMultiOwnDraft.current ?? '').trim()
       prevMultiOwnDraft.current = ownDraft
-      if (!multiOwnDirty.current && !(ownKeep && cardDrafts.get(ownKeep))) {
+      const cached = ownKeep ? cardDrafts.get(ownKeep) : undefined
+      const curCard = normalizeInlineText(multiOwnText).trim()
+      if (!cached && curCard === prevTerm) {
         setMultiOwnText(ownDraft || '')
       }
     }
   }, [ownKeep, ownDraft])
-  const draftEditBlocked = !!ownDraft && !!ownDraftCorraldOutdated
+  const draftCardBlocked = !!ownDraft && !!ownDraftCorraldSemOutdated
+  const draftEditBlocked = !!ownDraft && (!!ownDraftCorraldOutdated || !!ownDraftCorraldSemOutdated)
   const multiOwnClean = normalizeInlineText(multiOwnText)
   const multiOwnInvalid =
     ask.multi && !draftEditBlocked && ownN !== undefined && !shown.partial && !!target.fill && !!multiOwnClean.trim() && !ownOK(multiOwnClean)
   // Submit a multi-select question while keeping the terminal's own-row draft
   // (and its [✔] tick) and all other checkboxes consistent with the card.
+  // Both "Continue" and "Use this" derive edit state from comparing the shared
+  // card input text against the live terminal draft (including after restoring
+  // cached edits from cardDrafts across agent switches).
   const submitMultiWithOwn = async (now: Screen, desiredOwn?: string): Promise<Screen> => {
     let s = now
     const qInitial = at(now)
-    if (!sameQ(qInitial, shown, logRef)) throw new NotAsShown()
+    if (!sameQ(qInitial, shown, logRef) || !sameAnswerState(qInitial, answerStateOf(shown, logRef))) throw new NotAsShown()
+    let edited = false
     if (ask.multi && !draftEditBlocked && ownN !== undefined && !shown.partial && target.fill && (ownDraft !== undefined || desiredOwn !== undefined)) {
       const rawNext = desiredOwn !== undefined ? desiredOwn : multiOwnText
       const cleanNext = normalizeInlineText(rawNext)
@@ -894,19 +907,19 @@ export function AskPanel({
         throw new ApiError(400, 'text_too_long', t('own.tooLong'))
       }
       const curOwn = normalizeInlineText(ownDraft ?? '').trim()
-      const edited = desiredOwn !== undefined ? nextOwn !== curOwn : multiOwnDirty.current && nextOwn !== curOwn
+      edited = nextOwn !== curOwn
       if (edited) {
         s = await ownWords(target, s, questionOwn(ownN, { multi: true, submit: false }), nextOwn, alive)
       }
     }
     const qNow = at(s)
-    return submitMulti(withAlive(target, alive), s, qNow.kind === 'question' ? qNow : shown, logRef)
+    return submitMulti(withAlive(target, alive), s, edited && qNow.kind === 'question' ? qNow : shown, logRef)
   }
   // (A lone question shown whole with nothing beside: a digit answers it at once.
   // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices
   // scroll into view and are verified on screen before confirming.)
   const pick = (n: number) => {
-    if (busy) return
+    if (busy || draftCardBlocked) return
     drive((now) => {
       if (!sameQ(at(now), shown, logRef)) throw new Unsure()
       const direct = !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside && !shown.chat?.cursor && !shown.submit?.cursor
@@ -942,10 +955,10 @@ export function AskPanel({
               <button
                 type="button"
                 className={'convo-ask-opt' + (ask.multi && ticked.has(n) ? ' is-ticked' : '')}
-                disabled={busy}
+                disabled={busy || draftCardBlocked}
                 aria-pressed={ask.multi ? ticked.has(n) : undefined}
                 onClick={() => {
-                  if (busy) return
+                  if (busy || draftCardBlocked) return
                   if (!ask.multi) return pick(n)
                   onAct?.()
                   drive((now) => toggleTick(withAlive(target, alive), now, shown, n, logRef), { skipCooldown: true })
@@ -973,7 +986,7 @@ export function AskPanel({
           <div className="convo-ask-text convo-ask-own">
             <input className="input" value={ownDraft} readOnly aria-label={t('own.answer')} />
             <p className="convo-ask-hint">
-              {t('own.oldCorraldDraft')}
+              {t(draftCardBlocked ? 'own.oldCorraldDraftCard' : 'own.oldCorraldDraft')}
               <ToTerminal />
             </p>
           </div>
@@ -988,7 +1001,6 @@ export function AskPanel({
             busy={busy}
             onTyped={onTyped}
             onChange={(v) => {
-              multiOwnDirty.current = true
               setMultiOwnText(v)
             }}
             onGo={(text) => drive((now) => submitMultiWithOwn(now, text), { skipCooldown: true })}
@@ -998,9 +1010,9 @@ export function AskPanel({
         <button
           type="button"
           className="btn btn-primary convo-ask-go"
-          disabled={busy || multiOwnInvalid}
+          disabled={busy || multiOwnInvalid || draftCardBlocked}
           onClick={() => {
-            if (busy || multiOwnInvalid) return
+            if (busy || multiOwnInvalid || draftCardBlocked) return
             drive((now) => submitMultiWithOwn(now), { skipCooldown: true })
           }}
         >
@@ -1013,7 +1025,15 @@ export function AskPanel({
             <div className="convo-ask-text convo-ask-own">
               <input className="input" value={ownDraft} readOnly aria-label={t('own.answer')} />
               <p className="convo-ask-hint">
-                {t(shown.newLayout ? 'own.oldCorraldDraftNote' : 'own.oldCorraldDraft')}
+                {t(
+                  draftCardBlocked
+                    ? shown.newLayout
+                      ? 'own.oldCorraldDraftCardNote'
+                      : 'own.oldCorraldDraftCard'
+                    : shown.newLayout
+                      ? 'own.oldCorraldDraftNote'
+                      : 'own.oldCorraldDraft',
+                )}
                 <ToTerminal />
               </p>
             </div>
@@ -1027,16 +1047,9 @@ export function AskPanel({
               keep={ownKeep}
               busy={busy}
               onTyped={onTyped}
-              onChange={() => {
-                singleOwnDirty.current = true
-              }}
               onGo={(text) =>
                 drive((now) => {
-                  if (
-                    ownDraft !== undefined &&
-                    !singleOwnDirty.current &&
-                    normalizeInlineText(text).trim() === normalizeInlineText(ownDraft).trim()
-                  ) {
+                  if (ownDraft !== undefined && normalizeInlineText(text).trim() === normalizeInlineText(ownDraft).trim()) {
                     return pickWithEnter(withAlive(target, alive), now, shown, ownN, logRef, false, rawRowKey(shown, ownN))
                   }
                   return ownWords(target, now, questionOwn(ownN), text, alive)
@@ -1046,7 +1059,11 @@ export function AskPanel({
           )
         ) : ask.multi && ownDraft && !shown.partial && ownN !== undefined && target.fill ? null : (
           <p className="convo-ask-hint">
-            {ownDraft ? t(!ask.multi && shown.newLayout ? 'ask.ownDraftInTerminalNote' : 'ask.ownDraftInTerminal', { draft: ownDraft }) : t('ask.ownInTerminal')}
+            {draftCardBlocked
+              ? t(!ask.multi && shown.newLayout ? 'own.oldCorraldDraftCardNote' : 'own.oldCorraldDraftCard')
+              : ownDraft
+                ? t(!ask.multi && shown.newLayout ? 'ask.ownDraftInTerminalNote' : 'ask.ownDraftInTerminal', { draft: ownDraft })
+                : t('ask.ownInTerminal')}
             <ToTerminal />
           </p>
         ))}
@@ -1109,7 +1126,9 @@ export function OwnBox({
   preserveDirtyOnClear?: boolean
 }) {
   const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || defaultValue || '')
-  const dirty = useRef(false)
+  const dirty = useRef(
+    Boolean(keep && cardDrafts.get(keep) && normalizeInlineText(cardDrafts.get(keep)!).trim() !== normalizeInlineText(defaultValue ?? '').trim()),
+  )
   const setText = (v: string) => {
     dirty.current = true
     setTextNow(v)
@@ -1120,8 +1139,9 @@ export function OwnBox({
   useEffect(() => {
     if (was.current === keep) return
     was.current = keep
-    dirty.current = false
-    setTextNow((keep && cardDrafts.get(keep)) || defaultValue || '')
+    const cached = keep ? cardDrafts.get(keep) : undefined
+    dirty.current = Boolean(cached && normalizeInlineText(cached).trim() !== normalizeInlineText(defaultValue ?? '').trim())
+    setTextNow(cached || defaultValue || '')
   }, [keep])
   // Sync with parent defaultValue changes. External terminal refreshes
   // (preserveDirtyOnClear) never wipe edits the user already typed in the card,

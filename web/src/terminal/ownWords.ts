@@ -23,9 +23,10 @@ export type OwnRow = {
   n: number // its number on the screen
   ready: (rest: string) => boolean // the row, before the words: as it is to be (a placeholder)
   keys: string[] // pressed with the cursor on it, to make it take words (Tab), or none
-  clearKeys?: string[] // pressed with the cursor on it when a draft is already present (Ctrl+U)
+  clearKeys?: string[] // pressed with the cursor on it when a draft is already present (Ctrl+E / Ctrl+U)
   filled: (text: string) => string // the row, the words in it, as it then shows
   submit?: boolean // whether to press Enter after filling (default true; false for multi-select Submit flow)
+  multi?: boolean // true only for multi-select checkbox rows (gates leading [✔]/[ ] stripping)
   allowTabToggle?: boolean // tolerate current tab ☐/☒ flip when clearing/filling a multi-select draft
 }
 
@@ -82,21 +83,26 @@ function readRowParts(text: string, n: number, requireCursor: boolean): { n: num
   return { n, rest, parts: parts.filter(Boolean), wrapped, cursor }
 }
 
-// Wrap-equivalent comparison of visual lines in a row: preserves checkbox ticks
-// and every intra-line character verbatim, allowing 0 or 1 space ONLY at visual
+// Wrap-equivalent comparison of visual lines in a row: preserves every
+// intra-line character verbatim, allowing 0 or 1 space ONLY at visual
 // line-wrap seams so cursor-width reflow never causes false NotAsShown stops
 // while any real character edit or mid-line space change still stops.
-export function wrapEquivParts(a: string[] | undefined, b: string[] | undefined): boolean {
+// Leading "[✔]"/"[ ]" checkbox prefixes are parsed ONLY for confirmed
+// multi-select rows (multi=true) so single-select drafts starting with
+// "[x] done" vs "[x]done" are compared verbatim.
+export function wrapEquivParts(a: string[] | undefined, b: string[] | undefined, multi = false): boolean {
   if (!a || !b) return false
   const norm = (xs: string[]) => {
     const out = xs.map((s) => s.trim()).filter(Boolean)
     if (!out.length) return null
-    const m = /^(\[[ ✔✓xX]\])\s*(.*)$/.exec(out[0])
     let box = ''
-    if (m) {
-      box = m[1]
-      if (m[2]) out[0] = m[2]
-      else out.shift()
+    if (multi) {
+      const m = /^(\[[ ✔✓xX]\])\s*(.*)$/.exec(out[0])
+      if (m) {
+        box = m[1]
+        if (m[2]) out[0] = m[2]
+        else out.shift()
+      }
     }
     return { box, lines: out }
   }
@@ -140,11 +146,11 @@ export function wrapEquivParts(a: string[] | undefined, b: string[] | undefined)
   return ai === la.length && bi === lb.length
 }
 
-function stripOwnParts(parts: string[]): string[] {
+function stripOwnParts(parts: string[], multi = false): string[] {
   const out: string[] = []
   for (let i = 0; i < parts.length; i++) {
     let p = parts[i].replace(/\s+$/, '')
-    if (i === 0) p = p.replace(/^\[[ ✔✓xX]\]\s*/, '')
+    if (i === 0 && multi) p = p.replace(/^\[[ ✔✓xX]\]\s*/, '')
     if (p) out.push(p)
   }
   return out
@@ -152,9 +158,9 @@ function stripOwnParts(parts: string[]): string[] {
 
 // Reports whether nextParts is a strictly shorter prefix of prevParts
 // (allowing 0/1 space differences only at wrap seams between visual lines).
-function isStrictShortenedParts(prevParts: string[], nextParts: string[]): boolean {
-  const prev = stripOwnParts(prevParts)
-  const next = stripOwnParts(nextParts)
+function isStrictShortenedParts(prevParts: string[], nextParts: string[], multi = false): boolean {
+  const prev = stripOwnParts(prevParts, multi)
+  const next = stripOwnParts(nextParts, multi)
   if (!prev.length || !next.length) return false
   const prevLen = prev.reduce((s, p) => s + p.length, 0)
   const nextLen = next.reduce((s, p) => s + p.length, 0)
@@ -751,8 +757,9 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   if (!baseRow) throw new NotAsShown()
   // (A screen cut short — more of it than the gateway keeps — cannot be told
   // the same: what changed may be in the part cut off; refused at each read — review513.)
+  const isMulti = !!r.multi
   const same = (x: Screen) => sameInst(x) && normFrame(x.text) === base && alive()
-  const sameInitialRow = (x: Screen) => wrapEquivParts(readRowParts(x.text, r.n, false)?.parts, baseRow.parts)
+  const sameInitialRow = (x: Screen) => wrapEquivParts(readRowParts(x.text, r.n, false)?.parts, baseRow.parts, isMulti)
   // (From the screen as it is now — the one shown was read a while ago, as
   // the words were being written — where it is still the prompt shown.)
   let s: Screen
@@ -802,20 +809,20 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // user's clicked snapshot before clearing so newer terminal edits are never
   // overwritten. Real Claude Code clears only the visual line before the caret
   // on Ctrl+U (and legacy 2.1.33x returns the caret to the middle of line 1),
-  // so each round sends Ctrl+E followed by up to 8 Ctrl+U keys (matching the
-  // visible draft line count, capped by the 9-key request limit) until empty.
+  // so send at most ONE Ctrl+U per request (['ctrl+e', 'ctrl+u'] on round 0,
+  // then ['ctrl+u'] on subsequent rounds), re-reading and verifying strict
+  // prefix shortening after every single Ctrl+U up to 40 rounds.
   if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
     let expectedParts = baseRow.parts
-    const MAX_CLEAR_ROUNDS = 12 // 12 * 8 = 96 visual lines (> 1000 CJK chars at 40 cols)
+    const MAX_CLEAR_ROUNDS = 40
     for (let round = 0; round < MAX_CLEAR_ROUNDS; round++) {
       const curRow = readRowParts(s.text, r.n, true)
       at = cursorRow(s.text)
       if (!at || at.n !== r.n || !curRow || !same(s)) throw round === 0 ? new NotAsShown() : new Filled()
       if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
-      if (!wrapEquivParts(curRow.parts, expectedParts)) throw round === 0 ? new NotAsShown() : new Filled()
+      if (!wrapEquivParts(curRow.parts, expectedParts, isMulti)) throw round === 0 ? new NotAsShown() : new Filled()
       if (round === 0) expectedParts = curRow.parts
-      const nCtrlU = Math.min(8, Math.max(1, curRow.parts.length))
-      const clearBatch = ['ctrl+e', ...Array(nCtrlU).fill('ctrl+u')]
+      const clearBatch = round === 0 ? ['ctrl+e', 'ctrl+u'] : ['ctrl+u']
       try {
         s = await press(
           target,
@@ -827,10 +834,10 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
             if (!cx || cx.n !== r.n) return false
             if (r.ready(cx.rest) && wholeRow(x.text, r.n)) return true
             const rx = readRowParts(x.text, r.n, true)
-            return !!rx && isStrictShortenedParts(expectedParts, rx.parts)
+            return !!rx && isStrictShortenedParts(expectedParts, rx.parts, isMulti)
           },
           () => new Filled(),
-          (x) => same(x) && cursorRow(x.text)?.n === r.n && wrapEquivParts(readRowParts(x.text, r.n, true)?.parts, expectedParts),
+          (x) => same(x) && cursorRow(x.text)?.n === r.n && wrapEquivParts(readRowParts(x.text, r.n, true)?.parts, expectedParts, isMulti),
           pin,
         )
       } catch (e) {
@@ -841,7 +848,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
       if (!at || at.n !== r.n || !same(s)) throw new Filled()
       if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
       const nextRow = readRowParts(s.text, r.n, true)
-      if (!nextRow || !isStrictShortenedParts(expectedParts, nextRow.parts)) throw new Filled()
+      if (!nextRow || !isStrictShortenedParts(expectedParts, nextRow.parts, isMulti)) throw new Filled()
       expectedParts = nextRow.parts
     }
     at = cursorRow(s.text)
@@ -908,6 +915,7 @@ export const questionOwn = (n: number, opts?: { multi?: boolean; submit?: boolea
         clearKeys: ['ctrl+e', 'ctrl+u'],
         filled: (t) => '[✔] ' + t,
         submit: opts.submit ?? false,
+        multi: true,
         allowTabToggle: true,
       }
     : {
@@ -917,6 +925,7 @@ export const questionOwn = (n: number, opts?: { multi?: boolean; submit?: boolea
         clearKeys: ['ctrl+e', 'ctrl+u'],
         filled: (t) => t,
         submit: opts?.submit ?? true,
+        multi: false,
       }
 export const permissionAmend = (n: number, yes: boolean): OwnRow => ({
   n,

@@ -314,8 +314,7 @@ func TestAskDraftValidClearKeys(t *testing.T) {
 		{"ctrl+u"},
 		{"C-u"},
 		{"ctrl+e", "ctrl+u"},
-		{"C-e", "C-u", "C-u", "C-u"},
-		{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"},
+		{"C-e", "C-u"},
 	}
 	for _, ks := range valid {
 		if !KeysHaveOwnDraftClear(ks) || !IsValidOwnDraftClearKeys(ks) {
@@ -326,10 +325,11 @@ func TestAskDraftValidClearKeys(t *testing.T) {
 		{"ctrl+e"},
 		{"C-e"},
 		{"ctrl+u", "ctrl+e"},
+		{"ctrl+u", "ctrl+u"},
+		{"C-e", "C-u", "C-u"},
 		{"ctrl+e", "ctrl+e", "ctrl+u"},
 		{"ctrl+e", "ctrl+u", "enter"},
 		{"down", "ctrl+u"},
-		{"ctrl+e", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"},
 	}
 	for _, ks := range invalid {
 		if !KeysHaveOwnDraftClear(ks) || IsValidOwnDraftClearKeys(ks) {

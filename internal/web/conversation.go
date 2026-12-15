@@ -6703,6 +6703,20 @@ if [ "$mode" = tmux ]; then
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6713,6 +6727,13 @@ if [ "$mode" = tmux ]; then
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in
+          reply:*:C-u|reply:*:ctrl+u)
+            _cur_d=$(capture | steady | sha256)
+            [ "$_cur_d" = "${gate#reply:}" ] || exit 10 ;;
+          esac
+        fi
         check_claude_inst
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" "$k" 9>&- || exit 6
@@ -6771,6 +6792,20 @@ else
       if [ "$_has_digit" = 1 ]; then
         [ $# -eq 1 ] || exit 21
         case $1 in [1-9]) ;; *) exit 21 ;; esac
+      fi
+      _has_clear=0
+      for _ck in "$@"; do
+        case $_ck in C-e|ctrl+e|C-u|ctrl+u) _has_clear=1; break ;; esac
+      done
+      if [ "$_has_clear" = 1 ]; then
+        if [ $# -eq 1 ]; then
+          case $1 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        elif [ $# -eq 2 ]; then
+          case $1 in C-e|ctrl+e) ;; *) exit 21 ;; esac
+          case $2 in C-u|ctrl+u) ;; *) exit 21 ;; esac
+        else
+          exit 21
+        fi
       fi ;;
     esac
     [ $# -gt 0 ] && typing=1
@@ -6800,6 +6835,13 @@ else
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
+        if [ "$dv_moved" = 1 ]; then
+          case $gate:$k in
+          reply:*:C-u|reply:*:ctrl+u)
+            _cur_d=$(capture | steady | sha256)
+            [ "$_cur_d" = "${gate#reply:}" ] || exit 10 ;;
+          esac
+        fi
         check_claude_inst
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
@@ -8201,6 +8243,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
 					return
 				}
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(semEntry.sem, instToolName, instToolInput) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
 					ended.Done()
 					reason = "bad_request"
@@ -8651,6 +8702,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 				return
 			}
 			if front.agent == "claude" && ((!b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) && verifiedInstance {
+				if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(verifiedLiveSem, semToolName, nil) {
+					ended.Done()
+					reason = "own_draft_corrald_outdated"
+					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
+						"detail":     "own_draft_corrald_outdated",
+						"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
+					})
+					return
+				}
 				canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
 					(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
 					(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify)) &&

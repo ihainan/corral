@@ -320,11 +320,10 @@ await run('submitEditedDraftSendsCtrlUFirstThenFillThenEnter', async () => {
       },
     }
     await ownWords(target, { text: initialTxt, digest: 'd0' }, questionOwn(3), nextText, () => true)
-    const wantClear = label.includes('wrap') ? ['ctrl+e', 'ctrl+u', 'ctrl+u'] : ['ctrl+e', 'ctrl+u']
     assert.deepEqual(
       ops,
       [
-        { kind: 'reply', keys: wantClear },
+        { kind: 'reply', keys: ['ctrl+e', 'ctrl+u'] },
         { kind: 'fill', text: nextText },
         { kind: 'reply', keys: ['enter'] },
       ],
@@ -408,7 +407,7 @@ await run('wrappedDraftDirectSubmitClearsRefillsAndSubmits', async () => {
     assert.deepEqual(
       ops,
       [
-        { kind: 'reply', keys: ['ctrl+e', 'ctrl+u', 'ctrl+u'] },
+        { kind: 'reply', keys: ['ctrl+e', 'ctrl+u'] },
         { kind: 'fill', text: longDraft },
         { kind: 'reply', keys: ['enter'] },
       ],
@@ -1282,11 +1281,10 @@ await run('r3-1f-veryLong10LineDraftMultiRoundClear', async () => {
   assert.equal(sim.getDraft(), 'replaced clean')
   assert.equal(sim.isSubmitted(), true)
   const clearReqs = sim.sent.filter((x) => x.kind === 'keys' && x.keys.includes('ctrl+u'))
-  assert.ok(clearReqs.length >= 2, `expected >= 2 clear rounds for 10+ line draft, got ${clearReqs.length}`)
-  for (const r of clearReqs) {
-    assert.ok(r.keys.length <= 9, `single request must not exceed 9 keys, got ${r.keys.length}`)
-    assert.equal(r.keys[0], 'ctrl+e')
-    assert.ok(r.keys.slice(1).every((k) => k === 'ctrl+u'))
+  assert.ok(clearReqs.length >= 10, `expected >= 10 single-ctrl+u clear rounds for 10+ line draft, got ${clearReqs.length}`)
+  assert.deepEqual(clearReqs[0].keys, ['ctrl+e', 'ctrl+u'], 'first clear round must be [ctrl+e, ctrl+u]')
+  for (let i = 1; i < clearReqs.length; i++) {
+    assert.deepEqual(clearReqs[i].keys, ['ctrl+u'], `subsequent clear round #${i} must be [ctrl+u]`)
   }
 })
 
@@ -1675,6 +1673,437 @@ await run('r4-4-legacyChatAboutThisCursorActions', async () => {
     assert.equal(ops[1].keys[0], 'ctrl+e')
     assert.equal(ops[ops.length - 1].keys.join(','), 'enter')
   }
+})
+
+// ---------------------------------------------------------------------------
+// Round 5 (second code review) tests
+// ---------------------------------------------------------------------------
+
+await run('r5-1-pickOtherOptionChecksDraftAndStopsOnDrift', async () => {
+  const sOnShort = narrowCap('2.1.347-52-single-3-own-short.txt')
+  const sOffShort = narrowCap('2.1.347-52-single-4-off-short.txt')
+  const sOffMutated = sOffShort.replace('3. abc', '3. abcd')
+  assert.notEqual(sOffMutated, sOffShort)
+
+  const q0 = readAskScreen(sOnShort)
+  assert.equal(q0.kind, 'question')
+  const logRef = {
+    call: {
+      id: 'toolu_r5_1',
+      name: 'AskUserQuestion',
+      asks: [
+        {
+          header: 'Members',
+          question: q0.question,
+          options: [
+            { label: 'none (Recommended)', description: 'Only the owner can create scheduled tasks.' },
+            { label: 'propose', description: 'Members may propose; the owner confirms with a code.' },
+          ],
+        },
+      ],
+    },
+    index: 0,
+  }
+
+  // (a) Single-select picking option 2 while cursor starts on row 3 ("abc"):
+  // draft changes to "abcd" during navigation -> MUST throw NotAsShown and NEVER send enter!
+  {
+    let cur = sOnShort
+    let seq = 0
+    const sent = []
+    const target = {
+      key: 'r5-1-drift',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-r5-1' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        if (b.keys?.join(',') === 'up') cur = sOffMutated
+      },
+    }
+    await assert.rejects(
+      () => pickWithEnter(target, { text: sOnShort, digest: 'd0', instance_id: 'tu-r5-1' }, q0, 2, logRef),
+      NotAsShown,
+      'pickWithEnter must stop with NotAsShown when terminal draft drifts during navigation to another option',
+    )
+    assert.deepEqual(sent, [['up']], 'must NOT send enter after draft drifted')
+  }
+
+  // (b) 409 screen_changed reflow retry when draft drifted -> refuses without sending enter
+  {
+    let seq = 0
+    const sent = []
+    const target = {
+      key: 'r5-1-reflow-drift',
+      agent: 'claude',
+      screen: async () => ({ text: sOffMutated, digest: `d${++seq}`, instance_id: 'tu-r5-1b' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        throw new ApiError(409, 'screen_changed', 'screen changed')
+      },
+    }
+    const qOff = readAskScreen(sOffShort)
+    await assert.rejects(
+      () => pickWithEnter(target, { text: sOffShort, digest: 'd0', instance_id: 'tu-r5-1b' }, qOff, 2, logRef),
+      (e) => e instanceof ApiError && e.code === 'screen_changed',
+    )
+    assert.equal(sent.length, 1, 'must not retry enter after reflow screen shows mutated draft')
+  }
+
+  // (c) Wrap-only reflow while moving from row 3 to option 2 (52-single-5 -> 52-single-6) MUST still succeed
+  {
+    const sOnLong = narrowCap('2.1.347-52-single-5-own-long.txt')
+    const sOffLong = narrowCap('2.1.347-52-single-6-off-long.txt')
+    const qOnLong = readAskScreen(sOnLong)
+    let cur = sOnLong
+    let seq = 0
+    const sent = []
+    const target = {
+      key: 'r5-1-wrap-ok',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-r5-1c' }),
+      reply: async (b) => {
+        sent.push(b.keys)
+        if (b.keys?.join(',') === 'up') cur = sOffLong
+        else if (b.keys?.includes('enter')) cur = '❯ done\n● Recorded.\n'
+      },
+    }
+    await pickWithEnter(target, { text: sOnLong, digest: 'd0', instance_id: 'tu-r5-1c' }, qOnLong, 2, logRef)
+    assert.deepEqual(sent, [['up'], ['enter']], 'wrap-only reflow on draft row must still allow picking option 2')
+  }
+})
+
+await run('r5-2-singleCtrlUPerRequestAnd40RoundCap', async () => {
+  const longText = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau'
+  const sim = makeRealDraftSim({ layout: 'new', cols: 40, initialDraft: longText, cursorRowInit: 3 })
+  await ownWords(sim.target, sim.screen(), questionOwn(3), 'fresh answer')
+  const clearOps = sim.sent.filter((s) => s.kind === 'keys' && (s.keys.includes('ctrl+u') || s.keys.includes('ctrl+e')))
+  assert.ok(clearOps.length >= 2, `multi-line draft must take >=2 single-ctrl+u requests, got ${clearOps.length}`)
+  assert.deepEqual(clearOps[0].keys, ['ctrl+e', 'ctrl+u'], 'first clear request must be exactly [ctrl+e, ctrl+u]')
+  for (let i = 1; i < clearOps.length; i++) {
+    assert.deepEqual(clearOps[i].keys, ['ctrl+u'], `subsequent clear request #${i} must be exactly [ctrl+u]`)
+  }
+
+  // Cap at 40 rounds when draft never empties (e.g. >40 visual lines) -> throws Filled, never calls fill/enter
+  const hugeDraft = Array.from({ length: 45 }, (_, i) => `line${String(i).padStart(2, '0')}word`).join(' ')
+  const simHuge = makeRealDraftSim({ layout: 'new', cols: 22, initialDraft: hugeDraft, cursorRowInit: 3 })
+  await assert.rejects(() => ownWords(simHuge.target, simHuge.screen(), questionOwn(3), 'short'), Filled)
+  const hugeClears = simHuge.sent.filter((s) => s.kind === 'keys' && s.keys.includes('ctrl+u'))
+  assert.equal(hugeClears.length, 40, `must cap clear attempts at 40 rounds, got ${hugeClears.length}`)
+  assert.ok(!simHuge.sent.some((s) => s.kind === 'fill'), 'must not fill after hitting 40-round cap')
+})
+
+function makeAskPanelRunner() {
+  const states = []
+  const refs = []
+  const effects = []
+  let sIdx = 0
+  let rIdx = 0
+  let eIdx = 0
+  const src = readFileSync(resolve(here, '..', 'src', 'terminal', 'askCard.tsx'), 'utf8')
+  const sf = ts.createSourceFile('askCard.tsx', src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+  const decls = ['flat', 'sameQ', 'Unsure', 'at', 'resolveOwnRow', 'rawRowKey', 'wrapEquivRaw', 'answerStateOf', 'sameAnswerState', 'AskPanel']
+  const js = decls
+    .map((name) => {
+      const node = sf.statements.find(
+        (st) =>
+          ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === name) ||
+          (ts.isVariableStatement(st) && st.declarationList.declarations.some((d) => d.name.getText(sf) === name)),
+      )
+      if (!node) throw new Error(`missing decl ${name} in askCard.tsx`)
+      return ts.transpileModule(node.getText(sf).replace(/^export\s+/, ''), {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+      }).outputText
+    })
+    .join('\n')
+  const env = {
+    React,
+    ApiError,
+    NotAsShown,
+    askOn,
+    readAskScreen,
+    sameLoose: (a, b) => String(a || '').trim() === String(b || '').trim(),
+    sameWords: (a, b) => String(a || '').trim() === String(b || '').trim(),
+    askOptionMatches: () => true,
+    askQuestionMatches: () => true,
+    withAlive: (t) => t,
+    t: (k) => k,
+    cardDrafts,
+    normalizeInlineText: (x) => String(x || ''),
+    ownOK: (x) => !!String(x || '').trim() && [...String(x || '')].length <= 1000,
+    ownWords,
+    questionOwn,
+    pickWithEnter,
+    toggleTick,
+    submitMulti,
+    OwnBox: (props) => React.createElement('div', { 'data-ownbox': '1', ...props }),
+    ToTerminal: () => React.createElement('button', { type: 'button', className: 'convo-ask-there' }, 'Terminal'),
+    useState(init) {
+      const i = sIdx++
+      if (i >= states.length) states.push(typeof init === 'function' ? init() : init)
+      return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v }]
+    },
+    useRef(init) {
+      const i = rIdx++
+      if (i >= refs.length) refs.push({ current: init })
+      return refs[i]
+    },
+    useEffect(fn, deps) {
+      const i = eIdx++
+      const prev = effects[i]
+      const changed = !prev || !deps || deps.some((d, k) => !Object.is(d, prev[k]))
+      effects[i] = deps
+      if (changed) fn()
+    },
+  }
+  const AskPanelFn = new Function('env', `with (env) {\n${js}\nreturn AskPanel\n}`)(env)
+  return (props) => {
+    sIdx = 0
+    rIdx = 0
+    eIdx = 0
+    return AskPanelFn(props)
+  }
+}
+
+await run('r5-3-multiCardRestoredCacheSubmitsEditedText', async () => {
+  const multiTxt = cap('multi-3.txt')
+  const q = readAskScreen(multiTxt)
+  assert.equal(q.kind, 'question')
+  const call = {
+    id: 'toolu_r5_3_cache',
+    name: 'AskUserQuestion',
+    asks: [
+      {
+        header: 'Features',
+        question: 'Which features should be on at launch?',
+        multi: true,
+        options: [
+          { label: 'Search', description: 'Full-text search' },
+          { label: 'Export', description: 'CSV export' },
+        ],
+      },
+    ],
+  }
+  const keepKey = 'k-r5-3 toolu_r5_3_cache 0 own'
+  cardDrafts.set(keepKey, 'edited after switch')
+  try {
+    let cur = multiTxt
+    let seq = 0
+    const ops = []
+    const target = {
+      key: 'k-r5-3',
+      agent: 'claude',
+      screen: async () => ({ text: cur, digest: `d${++seq}`, instance_id: 'tu-r5-3' }),
+      reply: async (b) => {
+        ops.push({ kind: 'keys', keys: b.keys })
+        if (b.keys?.includes('ctrl+u')) {
+          cur = multiTxt.replace('❯ 3. [✔] audit log', '❯ 3. [ ] Type something else')
+        } else if (b.keys?.join(',') === 'down') {
+          cur = cur
+            .replace('❯ 3. [✔] edited after switch', '  3. [✔] edited after switch')
+            .replace('     Submit', '❯    Submit')
+        } else if (b.keys?.includes('enter')) {
+          cur = '❯ done\n● Recorded.\n'
+        }
+      },
+      fill: async (b) => {
+        ops.push({ kind: 'fill', text: b.text })
+        cur = cur.replace('❯ 3. [ ] Type something else', `❯ 3. [✔] ${b.text}`)
+      },
+    }
+    let drivenRun = null
+    const drive = (fn) => {
+      drivenRun = fn
+    }
+    const runPanel = makeAskPanelRunner()
+    const tree = runPanel({
+      call,
+      index: 0,
+      shown: q,
+      target,
+      drive,
+      busy: false,
+      alive: () => true,
+    })
+    const findNode = (el, pred) => {
+      if (!el || typeof el !== 'object') return null
+      if (pred(el)) return el
+      const ch = el.props?.children
+      if (Array.isArray(ch)) {
+        for (const c of ch) {
+          const hit = findNode(c, pred)
+          if (hit) return hit
+        }
+      } else if (ch) {
+        return findNode(ch, pred)
+      }
+      return null
+    }
+    const goBtn = findNode(tree, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-go'))
+    assert.ok(goBtn && typeof goBtn.props.onClick === 'function', 'must find Continue button')
+    goBtn.props.onClick()
+    assert.ok(drivenRun, 'clicking Continue must invoke drive')
+    await drivenRun({ text: multiTxt, digest: 'd0', instance_id: 'tu-r5-3' })
+    assert.ok(
+      ops.some((o) => o.kind === 'fill' && o.text === 'edited after switch'),
+      `clicking Continue after cache restore MUST clear & fill restored draft, got ops=${JSON.stringify(ops)}`,
+    )
+  } finally {
+    cardDrafts.delete(keepKey)
+  }
+})
+
+await run('r5-5-scrolledHeaderMultiConfirmFooterAndNegatives', () => {
+  // Crop the top header ("Ask · Features" + question) off narrow 2.1.347 multi-select screens
+  // where cursor is on row 3 (own draft) or Submit row and footer is "enter to confirm · ...".
+  for (const w of [36, 46, 52, 72]) {
+    for (const st of ['5-own-long', '7-after-own']) {
+      const full = narrowCap(`2.1.347-${w}-multi-${st}.txt`)
+      const lines = full.split('\n')
+      const opt1Idx = lines.findIndex((l) => /^\s*(?:❯\s*)?1\.\s+\[[ ✔]\]/.test(l))
+      assert.ok(opt1Idx > 0, `expected option 1 in ${w}-multi-${st}`)
+      const cropped = lines.slice(opt1Idx).join('\n')
+      const parsed = readAskScreen(cropped)
+      assert.equal(parsed.kind, 'question', `cropped ${w}-multi-${st} must still parse as question (got ${parsed.kind})`)
+      assert.equal(parsed.multi, true, `cropped ${w}-multi-${st} must be multi=true`)
+      assert.ok(parsed.submit, `cropped ${w}-multi-${st} must keep submit row`)
+    }
+  }
+
+  // Negative: cropped non-checkbox menu with "enter to confirm · esc to cancel" MUST stay unknown!
+  const nonCheckboxConfirm = [
+    '❯ 1. Yes',
+    '  2. No',
+    '     Submit',
+    '',
+    '  enter to confirm · esc to cancel',
+  ].join('\n')
+  assert.equal(readAskScreen(nonCheckboxConfirm).kind, 'unknown', 'non-checkbox menu with enter to confirm must remain unknown')
+
+  const oneCheckboxConfirm = [
+    '  1. Allow once',
+    '❯ 2. [✔] Allow always',
+    '     Submit',
+    '',
+    '  enter to confirm · esc to cancel',
+  ].join('\n')
+  assert.equal(readAskScreen(oneCheckboxConfirm).kind, 'unknown', 'single-checkbox menu with enter to confirm must remain unknown')
+})
+
+await run('r5-6-singleSelectBracketPrefixSpaceChangeStops', async () => {
+  const baseSingle = cap('single-3.txt').replace('❯ 3. allow everyone who can talk to the agent to create tasks', '❯ 3. [x] done')
+  const mutatedSingle = baseSingle.replace('❯ 3. [x] done', '❯ 3. [x]done')
+  assert.notEqual(baseSingle, mutatedSingle)
+
+  const ops = []
+  let seq = 0
+  const target = {
+    key: 'r5-6-single-bracket',
+    agent: 'claude',
+    screen: async () => ({ text: mutatedSingle, digest: `d${++seq}`, instance_id: 'tu-r5-6' }),
+    reply: async (b) => {
+      ops.push(b.keys)
+    },
+    fill: async (b) => {
+      ops.push(['fill', b.text])
+    },
+  }
+  await assert.rejects(
+    () => ownWords(target, { text: baseSingle, digest: 'd0', instance_id: 'tu-r5-6' }, questionOwn(3), 'replacement'),
+    NotAsShown,
+    'single-select draft changing "[x] done" -> "[x]done" MUST refuse with NotAsShown',
+  )
+  assert.equal(ops.length, 0, `must send ZERO keys when single-select "[x] done" changed to "[x]done", got ${JSON.stringify(ops)}`)
+})
+
+await run('r5-7-oldSemanticCorraldWithDraftDisablesCard', async () => {
+  const findAll = (el, pred, out = []) => {
+    if (!el || typeof el !== 'object') return out
+    if (pred(el)) out.push(el)
+    const ch = el.props?.children
+    if (Array.isArray(ch)) for (const c of ch) findAll(c, pred, out)
+    else if (ch) findAll(ch, pred, out)
+    return out
+  }
+
+  // (a) Single-select WITH draft + ownDraftCorraldSemOutdated=true -> all option buttons disabled!
+  const sSingle = narrowCap('2.1.347-52-single-3-own-short.txt')
+  const qSingle = readAskScreen(sSingle)
+  const callSingle = {
+    id: 'toolu_r5_7_s',
+    asks: [{ question: 'Once enabled, how far may ordinary members go?', options: [{ label: 'none (Recommended)' }, { label: 'propose' }] }],
+  }
+  const dummyTarget = { key: 'k-r5-7', agent: 'claude', screen: async () => ({ text: sSingle, digest: 'd0' }), reply: async () => {}, fill: async () => {} }
+  const treeSingleDisabled = makeAskPanelRunner()({
+    call: callSingle,
+    index: 0,
+    shown: qSingle,
+    target: dummyTarget,
+    drive: () => {},
+    busy: false,
+    alive: () => true,
+    ownDraftCorraldOutdated: true,
+    ownDraftCorraldSemOutdated: true,
+  })
+  const optBtnsDisabled = findAll(treeSingleDisabled, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-opt'))
+  assert.equal(optBtnsDisabled.length, 2)
+  assert.ok(optBtnsDisabled.every((b) => b.props.disabled === true), 'all single-select option buttons must be disabled on old semantic corrald with draft')
+
+  // (b) Multi-select WITH draft + ownDraftCorraldSemOutdated=true -> option buttons AND Continue button disabled!
+  const sMulti = cap('multi-3.txt')
+  const qMulti = readAskScreen(sMulti)
+  const callMulti = {
+    id: 'toolu_r5_7_m',
+    asks: [{ question: 'Which features should be on at launch?', multi: true, options: [{ label: 'Search' }, { label: 'Export' }] }],
+  }
+  const treeMultiDisabled = makeAskPanelRunner()({
+    call: callMulti,
+    index: 0,
+    shown: qMulti,
+    target: dummyTarget,
+    drive: () => {},
+    busy: false,
+    alive: () => true,
+    ownDraftCorraldOutdated: true,
+    ownDraftCorraldSemOutdated: true,
+  })
+  const multiOptBtns = findAll(treeMultiDisabled, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-opt'))
+  const goBtns = findAll(treeMultiDisabled, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-go'))
+  assert.equal(multiOptBtns.length, 2)
+  assert.ok(multiOptBtns.every((b) => b.props.disabled === true), 'all multi-select option buttons must be disabled on old semantic corrald with draft')
+  assert.equal(goBtns.length, 1)
+  assert.equal(goBtns[0].props.disabled, true, 'multi-select Continue button must be disabled on old semantic corrald with draft')
+
+  // (c) Without draft + ownDraftCorraldSemOutdated=true -> option buttons remain enabled!
+  const sNoDraft = narrowCap('2.1.347-52-single-0-open.txt')
+  const qNoDraft = readAskScreen(sNoDraft)
+  const treeNoDraft = makeAskPanelRunner()({
+    call: callSingle,
+    index: 0,
+    shown: qNoDraft,
+    target: dummyTarget,
+    drive: () => {},
+    busy: false,
+    alive: () => true,
+    ownDraftCorraldOutdated: true,
+    ownDraftCorraldSemOutdated: true,
+  })
+  const optBtnsEnabled = findAll(treeNoDraft, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-opt'))
+  assert.ok(optBtnsEnabled.every((b) => !b.props.disabled), 'without draft, option buttons must remain enabled')
+
+  // (d) Older non-semantic corrald (ownDraftCorraldOutdated=true, ownDraftCorraldSemOutdated=false) WITH draft -> options remain enabled!
+  const treeOldNonSem = makeAskPanelRunner()({
+    call: callSingle,
+    index: 0,
+    shown: qSingle,
+    target: dummyTarget,
+    drive: () => {},
+    busy: false,
+    alive: () => true,
+    ownDraftCorraldOutdated: true,
+    ownDraftCorraldSemOutdated: false,
+  })
+  const optBtnsOldNonSem = findAll(treeOldNonSem, (n) => n.type === 'button' && String(n.props?.className || '').includes('convo-ask-opt'))
+  assert.ok(optBtnsOldNonSem.every((b) => !b.props.disabled), 'non-semantic older corrald keeps option buttons enabled')
 })
 
 if (failures.length) {

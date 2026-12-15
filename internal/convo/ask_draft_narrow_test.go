@@ -2,6 +2,7 @@ package convo
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,56 +212,71 @@ func TestAskDraftNarrowWrapShiftStepAndEnterSemantic(t *testing.T) {
 		MenuEnterRepaintPause = oldPause
 	}()
 
-	// Moving cursor onto row 3 on narrow 2.1.347 changes line wrapping of the
-	// long draft (e.g. 46-single and 52-multi). StepSemanticKey("down") and
-	// PressMenuEnterSemantic MUST treat wrap-equivalent draft text as the same
-	// prompt, while still rejecting genuinely edited draft text.
-	pairs := []struct {
-		name string
-		off  string
-		on   string
-	}{
-		{"46-single", "2.1.347-46-single-6-off-long.txt", "2.1.347-46-single-5-own-long.txt"},
-		{"52-single", "2.1.347-52-single-6-off-long.txt", "2.1.347-52-single-5-own-long.txt"},
-		{"52-multi", "2.1.347-52-multi-6-off-long.txt", "2.1.347-52-multi-5-own-long.txt"},
-		{"46-multi", "2.1.347-46-multi-6-off-long.txt", "2.1.347-46-multi-5-own-long.txt"},
-	}
+	// Moving cursor between option 2 and row 3 (long draft) changes line wrapping
+	// on several widths (e.g. 46-single, 52-multi, 72-single, 72-tabs).
+	// StepSemanticKey("down" and "up") MUST treat wrap-equivalent draft text as
+	// the same prompt across ALL widths (36..100), both layouts, and all question
+	// kinds, while still rejecting genuinely edited draft text.
+	versions := []string{"2.1.335", "2.1.347"}
+	widths := []int{36, 40, 46, 52, 60, 72, 80, 100}
+	kinds := []string{"single", "multi", "tabs"}
 
-	for _, tc := range pairs {
-		t.Run(tc.name, func(t *testing.T) {
-			sOff := loadNarrowFixture(t, tc.off)
-			sOn := loadNarrowFixture(t, tc.on)
-			semOff, ok := ParseClaudePromptSemantic(sOff)
-			if !ok {
-				t.Fatalf("parse %s failed", tc.off)
-			}
-			semOn, ok := ParseClaudePromptSemantic(sOn)
-			if !ok {
-				t.Fatalf("parse %s failed", tc.on)
-			}
-			if semOff.ContentHash != semOn.ContentHash {
-				t.Fatalf("%s: ContentHash changed across wrap-only cursor shift: off=%s on=%s", tc.name, semOff.ContentHash, semOn.ContentHash)
-			}
+	for _, ver := range versions {
+		for _, w := range widths {
+			for _, kind := range kinds {
+				offName := fmt.Sprintf("%s-%d-%s-6-off-long.txt", ver, w, kind)
+				onName := fmt.Sprintf("%s-%d-%s-5-own-long.txt", ver, w, kind)
+				tcName := fmt.Sprintf("%s-%d-%s", ver, w, kind)
+				t.Run(tcName, func(t *testing.T) {
+					sOff := loadNarrowFixture(t, offName)
+					sOn := loadNarrowFixture(t, onName)
+					semOff, ok := ParseClaudePromptSemantic(sOff)
+					if !ok {
+						t.Fatalf("parse %s failed", offName)
+					}
+					semOn, ok := ParseClaudePromptSemantic(sOn)
+					if !ok {
+						t.Fatalf("parse %s failed", onName)
+					}
+					if semOff.OwnNumber > 0 && semOn.OwnNumber > 0 && semOff.ContentHash != semOn.ContentHash {
+						t.Fatalf("%s: ContentHash changed when both frames confirm own row: off=%s on=%s", tcName, semOff.ContentHash, semOn.ContentHash)
+					}
 
-			live := sOff
-			nextSem, err := StepSemanticKey(context.Background(), semOff, "down", nil,
-				func(context.Context) (string, error) { return live, nil },
-				func(context.Context) error { live = sOn; return nil },
-			)
-			if err != nil || nextSem == nil || !IsSemanticCursorOnOwnRow(nextSem) {
-				t.Fatalf("%s: StepSemanticKey(down) onto wrapped own row failed: next=%+v err=%v", tc.name, nextSem, err)
-			}
+					// Direction 1: option 2 --down--> row 3 (own long draft)
+					live := sOff
+					nextOn, err := StepSemanticKey(context.Background(), semOff, "down", nil,
+						func(context.Context) (string, error) { return live, nil },
+						func(context.Context) error { live = sOn; return nil },
+					)
+					if err != nil || nextOn == nil || !IsSemanticCursorOnOwnRow(nextOn) {
+						t.Fatalf("%s: StepSemanticKey(down) 6->5 failed: next=%+v err=%v", tcName, nextOn, err)
+					}
 
-			// Genuine content change MUST still change ContentHash!
-			tampered := strings.Replace(sOn, "at once", "at once X", 1)
-			semTampered, ok := ParseClaudePromptSemantic(tampered)
-			if !ok {
-				t.Fatalf("parse tampered %s failed", tc.on)
+					// Direction 2: row 3 --up--> option 2
+					live = sOn
+					nextOff, err := StepSemanticKey(context.Background(), semOn, "up", nil,
+						func(context.Context) (string, error) { return live, nil },
+						func(context.Context) error { live = sOff; return nil },
+					)
+					if err != nil || nextOff == nil || nextOff.SelectedIndex != semOff.SelectedIndex {
+						t.Fatalf("%s: StepSemanticKey(up) 5->6 failed: next=%+v err=%v", tcName, nextOff, err)
+					}
+
+					// Genuine content change MUST still fail with ErrPromptChanged!
+					tampered := strings.Replace(sOn, "once", "onceX", 1)
+					if tampered == sOn {
+						t.Fatalf("%s: test replacement did not mutate fixture", tcName)
+					}
+					live = sOff
+					if _, err := StepSemanticKey(context.Background(), semOff, "down", nil,
+						func(context.Context) (string, error) { return live, nil },
+						func(context.Context) error { live = tampered; return nil },
+					); err != ErrPromptChanged {
+						t.Fatalf("%s: genuinely edited draft must return ErrPromptChanged, got %v", tcName, err)
+					}
+				})
 			}
-			if semTampered.ContentHash == semOff.ContentHash {
-				t.Fatalf("%s: genuinely edited draft must NOT share ContentHash", tc.name)
-			}
-		})
+		}
 	}
 
 	// Legacy 2.1.335: moving cursor UP from "❯ 4. Chat about this" to row 3.

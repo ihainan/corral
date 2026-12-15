@@ -137,11 +137,12 @@ const (
 	// control socket for Corral-known Codex threads (`codex.watch_threads`).
 	FeatureCodexAppServer = "codex_app_server"
 	// FeatureReplyOwnDraft indicates the daemon enforces cursor-on-own-row
-	// verification before sending ctrl+e / C-e and ctrl+u / C-u draft-clear
-	// sequences in reply gates (including multi-line wrapped draft clearing)
-	// and supports the updated AskUserQuestion draft parsing rules. Gateways
-	// refuse own-draft clear sequences on daemons lacking this feature so older
-	// daemons cannot clear unrelated input.
+	// verification before sending ctrl+e / C-e and single ctrl+u / C-u
+	// draft-clear requests in reply gates and supports the updated
+	// AskUserQuestion draft parsing rules. Gateways refuse own-draft clear
+	// sequences (and semantic-gated draft replies) on daemons lacking this
+	// feature so older daemons cannot clear unrelated input or fail with
+	// prompt_content_mismatch.
 	FeatureReplyOwnDraft = "reply_own_draft"
 )
 

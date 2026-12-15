@@ -3822,6 +3822,9 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		if (agentKind == "claude" || agentKind == "") && s.corraldNeedsOwnDraftUpdate(sess) {
 			resp["own_draft_corrald_outdated"] = true
 		}
+		if (agentKind == "claude" || agentKind == "") && s.corraldSemanticNeedsOwnDraftUpdate(sess) {
+			resp["own_draft_corrald_sem_outdated"] = true
+		}
 		if (agentKind == "claude" || agentKind == "") && !isClaudeNonToolMenu(full) {
 			if sem, semOK := convo.ParseClaudePromptSemanticWithJoined(full, text); semOK {
 				resp["prompt_kind"] = sem.Kind

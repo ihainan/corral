@@ -58,6 +58,7 @@ interface Screen {
   log_description?: string
   content_mismatch?: boolean
   own_draft_corrald_outdated?: boolean
+  own_draft_corrald_sem_outdated?: boolean
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
 }
 
@@ -1565,7 +1566,7 @@ export function InlineReply({
           </p>
         ) : null}
         {state.kind === 'question' && asking ? (
-          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} ownDraftCorraldOutdated={screen.own_draft_corrald_outdated} />
+          <AskPanel key={(asking.id ?? '') + ':' + askAt} call={asking} index={askAt} shown={state} target={target} drive={driven.drive} busy={busy} alive={stillHere} lead={lead} onTyped={onTyped} onAct={act} ownDraftCorraldOutdated={screen.own_draft_corrald_outdated} ownDraftCorraldSemOutdated={screen.own_draft_corrald_sem_outdated} />
         ) : state.kind === 'review' ? (
           <ReviewPanel shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} alive={stillHere} onAct={act} />
         ) : state.kind === 'plan' && call ? (
