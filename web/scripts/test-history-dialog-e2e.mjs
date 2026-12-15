@@ -1129,6 +1129,7 @@ try {
     'Round 3 New #10 failed: Continue button must remain available for listMore after body search error',
   )
   await setState({ clearRequests: true })
+  await waitFor(`document.querySelector('.hist-foot-info .hist-lnk')`, 'search settled, with its continue button')
   await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
   await waitFor(`!document.querySelector('.hist-foot-info .hist-lnk')`, 'summary list page 2 fetched after body search error (New #10)')
   assert.ok((await getRequests()).some((r) => r.kind === 'list' && r.cursor === 'page2'), 'Continue after body error must request list page2')
@@ -1171,6 +1172,7 @@ try {
   assert.equal(r4n9State.submitDisabled, false, 'Round 4 #9 failed: valid body hit must be launchable even when list failed')
   if (r4n9State.hasContinue) {
     await setState({ clearRequests: true })
+    await waitFor(`document.querySelector('.hist-foot-info .hist-lnk')`, 'search settled, with its continue button')
     await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
     await pollDelay(120)
     const badListCursor = (await getRequests()).some((r) => r.kind === 'list' && r.cursor === 'page2')
@@ -1209,6 +1211,7 @@ try {
 
   // Finding #8: Stop in-flight body search -> shows stopped status + retry button, NEVER "没有匹配" or "已查全部"
   await setState({ clearRequests: true, delayNextBodyMs: 2500 })
+  await waitFor(`document.querySelector('.hist-foot-info .hist-lnk')`, 'search settled, with its continue button')
   await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
   await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'in-flight body search active')
   await evalJson(`document.querySelector('.hist-day-body .hist-lnk').click()`)
@@ -1246,6 +1249,7 @@ try {
 
   // Changing search query while a body search is in-flight cancels the remote process
   await setState({ clearRequests: true, delayNextBodyMs: 2500 })
+  await waitFor(`document.querySelector('.hist-foot-info .hist-lnk')`, 'search settled, with its continue button')
   await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
   await waitFor(`document.querySelector('.hist-day-body .hist-lnk')?.textContent?.includes('停止')`, 'in-flight body search active')
   await setInputValue('.hist-search input', 'PRAGMA2')
