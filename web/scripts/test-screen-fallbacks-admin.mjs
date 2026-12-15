@@ -802,7 +802,7 @@ async function runBrowserTests(bin) {
       body: document.querySelector('.empty p')?.textContent?.trim() || '',
     })`)
     assert.ok(emptyCopy.title.includes('退回终端'), `empty title = ${emptyCopy.title}`)
-    assert.ok(emptyCopy.body.includes('结构形状') && emptyCopy.body.includes('原文'), `empty body must explain what appears here: ${emptyCopy.body}`)
+    assert.ok(emptyCopy.body.includes('留下一条记录') && emptyCopy.body.includes('原文'), `empty body must explain what appears here: ${emptyCopy.body}`)
 
     assert.equal(pageErrors.length, 0, `unexpected browser runtime errors: ${pageErrors.join('; ')}`)
     console.log('test-screen-fallbacks-admin: all real Chrome behavior and layout checks passed')
