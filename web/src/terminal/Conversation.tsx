@@ -19,7 +19,7 @@ import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
-import { shouldCloseOnScroll } from '../components/popoverScroll'
+import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../components/popoverScroll'
 import { AppLink } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -5129,8 +5129,10 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // (A narrow screen: from the bottom, over a dimmed page, as its other menus
   // are — not a box with the thread's words cut off around it. Decided as it opens.)
   const [sheet, setSheet] = useState(false)
+  const popSide = useRef<{ open: typeof open; side: PopoverSide | null }>({ open: false, side: null })
   useLayoutEffect(() => {
     if (open) setSheet(matchMedia('(max-width: 640px)').matches)
+    else popSide.current = { open: false, side: null }
   }, [open])
   useLayoutEffect(() => {
     if (!open) return
@@ -5159,17 +5161,17 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       }
       const anchor = (open === 'model' ? (modelBtn.current ?? effortModelBtn.current) : open === 'effort' ? effortBtn.current : open === 'mode' ? modeBtn.current : ctxBtn.current) ?? holder
       const by = anchor.getBoundingClientRect()
-      const vl = vv ? vv.offsetLeft : 0
-      const vt = vv ? vv.offsetTop : 0
-      const vw = vv ? vv.width : window.innerWidth
-      const vh = vv ? vv.height : window.innerHeight
+      const vl = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0
+      const vt = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
+      const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
+      const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
       const pad = 12
       const gap = 6
       const w = pop.offsetWidth || (open === 'mode' ? 300 : 320)
-      const alignRight = open === 'ctx' || (toComposer && (open === 'model' || open === 'effort')) || (modeToComposer && open === 'mode')
-      const wantLeft = alignRight ? by.right - w : by.left
-      const maxLeft = Math.max(vl + pad, vl + vw - w - pad)
-      pop.style.left = Math.round(Math.max(vl + pad, Math.min(wantLeft, maxLeft))) + 'px'
+      const lockedSide = popSide.current.open === open ? popSide.current.side : null
+      const placed = placePopoverLeft(by, w, vl, vl + vw, { margin: pad, lockedSide })
+      popSide.current = { open, side: placed.side }
+      pop.style.left = Math.round(placed.left) + 'px'
       const roomAbove = by.top - vt - gap - pad
       const pane = head && !statusAt && holder === box.current ? box.current?.closest('.convo-main, .convo-split-pane')?.getBoundingClientRect() : undefined
       const end = Math.min(vt + vh, pane ? pane.bottom : Infinity)
