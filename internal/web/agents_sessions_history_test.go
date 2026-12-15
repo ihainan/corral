@@ -1119,8 +1119,40 @@ func TestAgentListSnippetPast200Chars(t *testing.T) {
 		t.Fatalf("opencode >200 hit missing snippet: %+v", s6)
 	}
 
-	s7 := checkHit("claude", "clneedle_tail", clID)
-	if !strings.Contains(s7.Snippet, "clneedle_tail") {
-		t.Fatalf("claude >200 hit missing snippet: %+v", s7)
+	// Claude conversations are matched on the clipped fields the gateway caches,
+	// so one is never found on the first search and gone on the next: a word past
+	// them is for the text search, whether or not the file was read this time.
+	for q, want := range map[string]int{"clneedle_tail": 0, "background": 1} {
+		check := func(how string, got []agentOldSession) {
+			t.Helper()
+			if len(got) != want || (want == 1 && got[0].ID != clID) {
+				t.Fatalf("claude query %q (%s) = %+v, want %d", q, how, got, want)
+			}
+		}
+		out := runPyList(t, home, agentSessionsListParams{Query: q, Kinds: []string{"claude"}, Limit: 20}, nil)
+		sessions, code, _, err := parseAgentSessionsResult(out)
+		if err != nil || code != "" {
+			t.Fatalf("parse %q: code=%q err=%v", q, code, err)
+		}
+		check("no cache", sessions)
+
+		srv := &Server{}
+		params := agentSessionsListParams{Query: q, Kinds: []string{"claude"}, Limit: 20, UseCache: true, SoftSec: 5, MaxOutBytes: 340 << 10}
+		for _, how := range []string{"read now", "from the cache"} {
+			now := time.Now()
+			cached := srv.agentHistCache.snapshot(1, 1, now)
+			if how == "from the cache" && len(cached) != 1 {
+				t.Fatalf("cached = %+v, want the one conversation", cached)
+			}
+			var manifest bytes.Buffer
+			for idx, c := range cached {
+				fmt.Fprintf(&manifest, "%d\t%d\t%d\t%s\n", idx, c.Size, c.MTimeNS, c.Path)
+			}
+			resp, code, err := srv.mergeAgentSessionsListResponse(1, 1, cached, params, runPyList(t, home, params, manifest.Bytes()), now)
+			if err != nil || code != "" {
+				t.Fatalf("merge %q (%s): code=%q err=%v", q, how, code, err)
+			}
+			check(how, resp.Sessions)
+		}
 	}
 }

@@ -508,17 +508,14 @@ def make_snippet(text, tokens, max_len=200):
 
 EP_BYTES_RE = re.compile(rb'"entrypoint"\s*:\s*"([^"\\]{1,64})"')
 
-def parse_claude_summary(path, read_cb=None, max_head=524288, with_raw=False):
+def parse_claude_summary(path, read_cb=None, max_head=524288):
     cwd = ''
     custom_title = ''
     ai_title = ''
     summary_title = ''
     first = ''
-    first_raw = ''
     last_prompt = ''
-    last_prompt_raw = ''
     last_user = ''
-    last_user_raw = ''
     long_first = False
     head_eps = set()
     all_eps = set()
@@ -529,7 +526,7 @@ def parse_claude_summary(path, read_cb=None, max_head=524288, with_raw=False):
             read_cb(len(data))
         return data
     def scan_lines(raw_bytes, is_tail):
-        nonlocal cwd, custom_title, ai_title, summary_title, first, first_raw, last_prompt, last_prompt_raw, last_user, last_user_raw
+        nonlocal cwd, custom_title, ai_title, summary_title, first, last_prompt, last_user
         for m in EP_BYTES_RE.finditer(raw_bytes):
             ev = m.group(1).decode('ascii', 'ignore')
             if ev:
@@ -569,25 +566,17 @@ def parse_claude_summary(path, read_cb=None, max_head=524288, with_raw=False):
                 if st_t:
                     summary_title = st_t
             elif typ == 'last-prompt' and isinstance(obj.get('lastPrompt'), str):
-                raw_lp = claude_user_text(obj['lastPrompt'])
-                lp = clean(raw_lp, 200)
+                lp = clean(claude_user_text(obj['lastPrompt']), 200)
                 if lp:
                     last_prompt = lp
-                    if with_raw:
-                        last_prompt_raw = raw_lp[:65536]
             elif typ in ('user', 'attachment', 'system'):
                 ext = extract_claude_line(obj)
                 if ext and ext[0] == 'user':
-                    raw_u = ext[1]
-                    ut = clean(raw_u, 200)
+                    ut = clean(ext[1], 200)
                     if ut:
                         if not is_tail and not first:
                             first = ut
-                            if with_raw:
-                                first_raw = raw_u[:65536]
                         last_user = ut
-                        if with_raw:
-                            last_user_raw = raw_u[:65536]
     try:
         sz = os.path.getsize(path)
         tail_win = 65536
@@ -666,8 +655,6 @@ def parse_claude_summary(path, read_cb=None, max_head=524288, with_raw=False):
     # Auto only when head explicitly says sdk-cli, neither head nor tail has a
     # human entrypoint, and there is no unseen middle gap between head and tail.
     is_auto = (not unseen_middle) and ('sdk-cli' in head_eps) and not any(e != 'sdk-cli' for e in all_eps)
-    if with_raw:
-        return (cwd, title, first, last, is_auto, long_first, first_raw, last_prompt_raw or last_user_raw)
     return (cwd, title, first, last, is_auto, long_first)
 
 def opencode_revert_info(con, sid, is_v2):

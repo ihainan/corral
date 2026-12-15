@@ -477,7 +477,6 @@ type rawClaudeNew struct {
 	Title     string `json:"t,omitempty"`
 	First     string `json:"f,omitempty"`
 	Last      string `json:"l,omitempty"`
-	Snippet   string `json:"sn,omitempty"`
 	Auto      bool   `json:"a,omitempty"`
 	LongFirst bool   `json:"lf,omitempty"`
 }
@@ -543,7 +542,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 	}
 	added := make([]claudeCachedSummary, 0, len(env.ClaudeNew))
 	newByPath := make(map[string]claudeCachedSummary, len(env.ClaudeNew))
-	newSnippets := make(map[string]string)
 	for _, cn := range env.ClaudeNew {
 		if !sessionUUID.MatchString(cn.ID) {
 			continue
@@ -577,9 +575,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 			Auto:      cn.Auto,
 			LongFirst: cn.LongFirst,
 			StoredAt:  now,
-		}
-		if sn := clipText(strings.TrimSpace(cn.Snippet), 200); sn != "" {
-			newSnippets[cn.ID] = sn
 		}
 		added = append(added, ent)
 		newByPath[ent.Path] = ent
@@ -653,7 +648,7 @@ func (s *Server) mergeAgentSessionsListResponse(
 			return false
 		}
 		if len(tokens) > 0 {
-			hay := strings.ToLower(strings.Join([]string{"claude", c.Dir, c.Repo, c.Worktree, c.Title, c.First, c.Last, newSnippets[c.ID], c.ID}, " "))
+			hay := strings.ToLower(strings.Join([]string{"claude", c.Dir, c.Repo, c.Worktree, c.Title, c.First, c.Last, c.ID}, " "))
 			for _, tok := range tokens {
 				if !strings.Contains(hay, tok) {
 					return false
@@ -696,7 +691,6 @@ func (s *Server) mergeAgentSessionsListResponse(
 			Title:     c.Title,
 			First:     c.First,
 			Last:      c.Last,
-			Snippet:   newSnippets[c.ID],
 			Auto:      c.Auto,
 			LongFirst: c.LongFirst,
 		})
@@ -1077,23 +1071,21 @@ if want_kind('claude'):
             if first_screen_fast and matched_after_cur >= limit + 1 and elapsed >= 0.9:
                 claude_more = True
                 break
-        parsed = parse_claude_summary(fpath, with_raw=bool(tokens))
+        parsed = parse_claude_summary(fpath)
         parsed_new_count += 1
         claude_stop_ms = mtime_ms
         claude_stop_id = sid
         if parsed is None:
             continue
-        if tokens:
-            cwd, title, first, last, is_auto, long_first, first_raw, last_raw = parsed
-        else:
-            cwd, title, first, last, is_auto, long_first = parsed
-            first_raw, last_raw = '', ''
+        cwd, title, first, last, is_auto, long_first = parsed
         if not cwd:
             continue
         repo, wt = resolve_repo(cwd)
         note_project(repo, mtime_ms)
-        cl_matched = match_query('claude', cwd, repo, wt, title, first_raw or first, last_raw or last, sid)
-        cl_snip = hidden_hit_snippet('claude', cwd, repo, wt, title, first, last, sid, (last_raw, first_raw)) if (tokens and cl_matched) else ''
+        # Matched on the clipped fields only: the gateway keeps no more than those,
+        # so matching the full text here would find a session once and lose it on
+        # the next search. Later words are for the text search.
+        cl_matched = match_query('claude', cwd, repo, wt, title, first, last, sid)
         if use_cache:
             rec = {'p': fpath, 'sz': sz, 'mt': mtime_ns, 'id': sid, 'd': cwd, 'ms': mtime_ms}
             if repo and repo != cwd:
@@ -1106,8 +1098,6 @@ if want_kind('claude'):
                 rec['f'] = first
             if last:
                 rec['l'] = last
-            if cl_snip:
-                rec['sn'] = cl_snip
             if is_auto:
                 rec['a'] = True
             if long_first:
@@ -1131,14 +1121,11 @@ if want_kind('claude'):
             if not cl_matched:
                 continue
             matched_after_cur += 1
-            row_cl = {
+            claude_sessions.append({
                 'id': sid, 'kind': 'claude', 'dir': cwd, 'repo': repo, 'worktree': wt,
                 'ms': mtime_ms, 'title': title, 'first': first, 'last': last, 'auto': is_auto,
                 'long_first': long_first,
-            }
-            if cl_snip:
-                row_cl['snippet'] = cl_snip
-            claude_sessions.append(row_cl)
+            })
     if use_cache:
         for i in range(known_count):
             if i not in seen_known_idxs:
