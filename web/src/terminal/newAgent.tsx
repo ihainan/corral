@@ -54,7 +54,7 @@ import {
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
-import { formatQuickNewModel, formatShortQuickDir, recordQuickNewTarget } from './quickNewPolicy'
+import { formatQuickNewModel, formatShortQuickDir, mergePreflightAgents, recordQuickNewTarget } from './quickNewPolicy'
 import type { AgentLaunchInfoResponse } from './QuickNewOverlay'
 
 // A new agent from the conversation page: from a herdr session, a workspace
@@ -345,9 +345,20 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
+  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
+  const launchInfoSeq = useRef(0)
+  const effectiveHostAgents = useMemo(
+    () =>
+      mergePreflightAgents(
+        currentHost?.capabilities?.agents,
+        launchInfo?.preflight,
+        currentHost?.capabilities?.checked_at,
+      ),
+    [currentHost?.capabilities?.agents, currentHost?.capabilities?.checked_at, launchInfo?.preflight],
+  )
   const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
-    () => resolveHostAgentKinds(currentHost?.capabilities?.agents),
-    [currentHost?.capabilities?.agents],
+    () => resolveHostAgentKinds(effectiveHostAgents),
+    [effectiveHostAgents],
   )
   const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
   const noneInstalled = kindsKnown && visibleKinds.length === 0
@@ -457,17 +468,14 @@ export function NewAgentDialog({
   }, [])
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
-  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
-  const launchInfoSeq = useRef(0)
   useEffect(() => {
     const seq = ++launchInfoSeq.current
+    setLaunchInfo(null)
     if (!sessId || tab !== 'new') {
-      setLaunchInfo(null)
       return
     }
     const checkDir = dir.trim() || '~/'
     if (!isValidAgentDir(checkDir)) {
-      setLaunchInfo(null)
       return
     }
     let alive = true
@@ -482,7 +490,14 @@ export function NewAgentDialog({
           }
         })
         .catch(() => {
-          // Never block dialog or launch when config/preflight lookup fails.
+          // Never block dialog or launch when config/preflight lookup fails;
+          // mark preflight_failed so stale cached missing caps (>5m) don't block.
+          if (alive && mountedRef.current && seq === launchInfoSeq.current) {
+            setLaunchInfo({
+              preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
+              inferred_from_config: true,
+            })
+          }
         })
     }, 180)
     return () => {
@@ -509,6 +524,21 @@ export function NewAgentDialog({
     if (pre.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
     return ''
   })()
+  const preflightBackendWarn = (() => {
+    if (createKind) return ''
+    const pre = launchInfo?.preflight
+    if (!pre || pre.preflight_failed || pre.backend_ok) return ''
+    if (pre.backend_error === 'no_mux') return t('quickNew.noMuxHint')
+    if (pre.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
+    return t('newAgent.preflightHerdrUnavailable')
+  })()
+  const preflightKindMissing = !!(
+    launchInfo?.preflight &&
+    !launchInfo.preflight.preflight_failed &&
+    (launchInfo.preflight.agents?.[kind] === 'missing' || launchInfo.preflight.agents?.[kind] === 'broken')
+  )
+  const preflightBlocksSubmit =
+    tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
@@ -1184,7 +1214,7 @@ export function NewAgentDialog({
     if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
     if (tab === 'resume' && !target) return
-    if (tab === 'new' && noneInstalled) return
+    if (tab === 'new' && (noneInstalled || preflightBlocksSubmit)) return
     if (target) {
       const open = matchRunningAgentSession(target, running, runningOpenCodeDirs)
       if (open && !(fork && (target.kind === 'claude' || target.kind === 'codex'))) {
@@ -1468,6 +1498,11 @@ export function NewAgentDialog({
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
+        </p>
+      )}
+      {!preflightDirWarn && preflightBackendWarn && (
+        <p className="err new-agent-field-err" role="status">
+          {preflightBackendWarn}
         </p>
       )}
     </div>
@@ -2295,7 +2330,7 @@ export function NewAgentDialog({
                 (!sess && (!createKind || !selectedNewHost)) ||
                 (!!createKind && !!effectiveNewNameErr) ||
                 !activeDir ||
-                (tab === 'new' && (noneInstalled || customModelInvalid)) ||
+                (tab === 'new' && (noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
                 (tab === 'resume' && !picked)
               }
             >

@@ -40,6 +40,7 @@ import {
   quickNewAriaKeyshortcuts,
   quickNewShortcutLabel,
   recordQuickNewTarget,
+  resolveTerminalNoMuxPlan,
   stepQuickNewItem,
   stepQuickNewTarget,
   type LaunchDirErrorKind,
@@ -49,6 +50,7 @@ import {
 } from './quickNewPolicy'
 
 export const OPEN_QUICK_NEW = 'corral:open-quick-new'
+export const QUICK_NEW_OPENED = 'corral:quick-new-opened'
 export const QUICK_NEW_STARTED = 'corral:quick-new-started'
 export const QUICK_NEW_OPEN_FULL = 'corral:quick-new-open-full'
 
@@ -132,6 +134,13 @@ export function takeFullNewAgentDialogRequest(): QuickNewFullDialogOpts | null {
   return v
 }
 
+export function clearQuickNewMemory() {
+  currentQuickNewCtx = null
+  pendingOpenOpts = null
+  pendingFullOpts = null
+  pendingStarted = null
+}
+
 export interface AgentLaunchInfoResponse {
   models?: Record<string, QuickNewModelInfo>
   preflight?: {
@@ -171,6 +180,7 @@ function preflightMessage(
     return formatDirErrorText(preflight.dir_error, dir)
   }
   if (!preflight.backend_ok && selectedId !== 'terminal') {
+    if (preflight.backend_error === 'no_mux') return t('quickNew.noMuxHint')
     if (preflight.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
     return t('newAgent.preflightHerdrUnavailable')
   }
@@ -206,7 +216,11 @@ export function QuickNewHost() {
       }
       setOpenOpts({})
     }
-    const offAuth = onAuthChange(() => setOpenOpts(null))
+    const offAuth = onAuthChange(() => {
+      currentQuickNewCtx = null
+      clearQuickNewMemory()
+      setOpenOpts(null)
+    })
     window.addEventListener(OPEN_QUICK_NEW, onOpen)
     window.addEventListener('keydown', onKey, true)
     return () => {
@@ -248,6 +262,7 @@ export function QuickNewOverlay({
 
   useEffect(() => {
     mountedRef.current = true
+    window.dispatchEvent(new Event(QUICK_NEW_OPENED))
     return () => {
       mountedRef.current = false
     }
@@ -299,7 +314,7 @@ export function QuickNewOverlay({
     if (!activeTarget || !sessions) return null
     if (activeTarget.sessionId) {
       const exact = sessions.find((s) => s.id === activeTarget.sessionId)
-      if (exact) return exact
+      if (exact && (isReadyHerdrMeta(exact) || exact.persistence === 'tmux')) return exact
     }
     return (
       sessions.find((s) => s.host_id === activeTarget.hostId && isReadyHerdrMeta(s)) ??
@@ -325,7 +340,13 @@ export function QuickNewOverlay({
         setLaunchInfo(res)
       })
       .catch(() => {
-        // Silent degradation: never block overlay or launch when config/preflight fetch fails.
+        // Silent degradation: mark preflight as failed so stale cached host
+        // capabilities (>5m) never block launch when the preflight request fails.
+        if (!alive || !mountedRef.current || seq !== launchInfoSeq.current) return
+        setLaunchInfo({
+          preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
+          inferred_from_config: true,
+        })
       })
     return () => {
       alive = false
@@ -336,10 +357,18 @@ export function QuickNewOverlay({
     () =>
       buildQuickNewItems({
         hostAgents: activeHost?.capabilities?.agents,
+        hostCapsCheckedAt: activeHost?.capabilities?.checked_at,
         preflightAgents: launchInfo?.preflight?.agents,
+        preflightFailed: !!launchInfo?.preflight?.preflight_failed,
         models: launchInfo?.models,
       }),
-    [activeHost?.capabilities?.agents, launchInfo?.preflight?.agents, launchInfo?.models],
+    [
+      activeHost?.capabilities?.agents,
+      activeHost?.capabilities?.checked_at,
+      launchInfo?.preflight?.agents,
+      launchInfo?.preflight?.preflight_failed,
+      launchInfo?.models,
+    ],
   )
 
   const [selectedId, setSelectedId] = useState<QuickNewItemId>(() =>
@@ -357,6 +386,7 @@ export function QuickNewOverlay({
       setError('')
       setBackendDirBlocked(false)
       setUncertainRec(null)
+      pendingTmuxAttachRef.current = null
       setSelectedId(pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)))
       return
     }
@@ -376,6 +406,14 @@ export function QuickNewOverlay({
   const [error, setError] = useState('')
   const [backendDirBlocked, setBackendDirBlocked] = useState(false)
   const launchKeyRef = useRef({ sig: '', key: '' })
+  const pendingTmuxAttachRef = useRef<{
+    sig: string
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; terminal?: boolean }
+    targetSess: SessionInfo
+    dir: string
+    itemId: QuickNewItemId
+    hostName: string
+  } | null>(null)
 
   const keyOf = (sig: string) => {
     if (launchKeyRef.current.sig !== sig) {
@@ -432,10 +470,12 @@ export function QuickNewOverlay({
       itemId: QuickNewItemId,
       hostName: string,
     ) => {
-      recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName, dir })
-      writeRecentDirForHost(local, targetSess.host_id, dir)
-      if (itemId !== 'terminal') {
-        writeLastKindForHost(local, targetSess.host_id, itemId)
+      const recordSuccess = () => {
+        recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName, dir })
+        writeRecentDirForHost(local, targetSess.host_id, dir)
+        if (itemId !== 'terminal') {
+          writeLastKindForHost(local, targetSess.host_id, itemId)
+        }
       }
       if (itemId === 'terminal' || r.terminal) {
         if (r.tmux && !r.in_session) {
@@ -449,11 +489,15 @@ export function QuickNewOverlay({
               ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
             },
           })
+          recordSuccess()
+          pendingTmuxAttachRef.current = null
           submittingRef.current = false
           onClose()
           navigate('/t/' + opened.id)
           return
         }
+        recordSuccess()
+        pendingTmuxAttachRef.current = null
         submittingRef.current = false
         onClose()
         navigate('/t/' + targetSess.id)
@@ -471,12 +515,16 @@ export function QuickNewOverlay({
             ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
           },
         })
+        recordSuccess()
+        pendingTmuxAttachRef.current = null
         submittingRef.current = false
         onClose()
         dispatchQuickNewStarted({ s: opened, pane: '', first: '', meta: { kind: itemId, dir } })
         if (path !== '/agents') navigate('/agents')
         return
       }
+      recordSuccess()
+      pendingTmuxAttachRef.current = null
       submittingRef.current = false
       onClose()
       dispatchQuickNewStarted({ s: targetSess, pane: r.pane ?? '', first: '', meta: { kind: itemId, dir } })
@@ -516,26 +564,44 @@ export function QuickNewOverlay({
       setUncertainRec(null)
 
       try {
-        let targetSess = activeSession
-        let createdNewTmux = false
-
-        // Plain terminal when no mux session exists on the target host: open a shell directly.
-        if (item.id === 'terminal' && !targetSess) {
-          const opened = await api<SessionInfo>('POST', '/api/sessions', {
-            host_id: activeTarget.hostId,
-            ...estimateSize(),
-            verify_first_use: true,
-            open: { kind: 'shell' },
-          })
-          if (!mountedRef.current) return
-          recordQuickNewTarget(local, { hostId: activeTarget.hostId, hostName: activeTarget.hostName, dir: activeTarget.dir })
-          submittingRef.current = false
-          onClose()
-          navigate('/t/' + opened.id)
+        const attachSig = `${activeTarget.key}\n${item.id}`
+        if (pendingTmuxAttachRef.current && pendingTmuxAttachRef.current.sig === attachSig) {
+          const pending = pendingTmuxAttachRef.current
+          await finishAgentLaunch(pending.r, pending.targetSess, pending.dir, pending.itemId, pending.hostName)
           return
         }
 
-        // Agent on a host with no running mux session: create herdr/tmux session first if available.
+        let targetSess = activeSession
+        let createdNewTmux = false
+
+        // Terminal when no mux session is running on the target host:
+        // create a mux session first when herdr/tmux is available so the chosen
+        // working directory is respected; otherwise fall back to a plain SSH
+        // shell and record '~/' rather than an ignored non-home directory.
+        if (item.id === 'terminal' && !targetSess) {
+          const muxOpts = activeHost ? resolveHostNewMuxOptions(activeHost, sessions ?? []) : []
+          const plan = resolveTerminalNoMuxPlan({ dir: activeTarget.dir, hasMuxOption: muxOpts.length > 0 })
+          if (plan.mode === 'plain_shell') {
+            const opened = await api<SessionInfo>('POST', '/api/sessions', {
+              host_id: activeTarget.hostId,
+              ...estimateSize(),
+              verify_first_use: true,
+              open: { kind: 'shell' },
+            })
+            if (!mountedRef.current) return
+            recordQuickNewTarget(local, {
+              hostId: activeTarget.hostId,
+              hostName: activeTarget.hostName,
+              dir: plan.recordDir,
+            })
+            submittingRef.current = false
+            onClose()
+            navigate('/t/' + opened.id)
+            return
+          }
+        }
+
+        // Agent (or terminal on a mux-capable host) with no running mux session: create herdr/tmux session first.
         if (!targetSess) {
           if (!activeHost) {
             setError(t('quickNew.noMuxHint'))
@@ -580,8 +646,17 @@ export function QuickNewOverlay({
         }
         const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
 
+        let createdResp: {
+          pane?: string
+          tmux?: string
+          tmux_session_id?: string
+          tmux_socket?: string
+          in_session?: boolean
+          terminal?: boolean
+        } | null = null
+
         try {
-          const r = await api<{
+          createdResp = await api<{
             pane?: string
             tmux?: string
             tmux_session_id?: string
@@ -590,7 +665,6 @@ export function QuickNewOverlay({
             terminal?: boolean
           }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
           if (!mountedRef.current) return
-          await finishAgentLaunch(r, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
         } catch (err) {
           if (!mountedRef.current) return
           const errCode = err instanceof ApiError ? err.code : undefined
@@ -638,10 +712,8 @@ export function QuickNewOverlay({
             if (!mountedRef.current) return
             setCheckingUncertain(false)
             if (reconciled.outcome === 'found') {
-              await finishAgentLaunch(reconciled.result, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
-              return
-            }
-            if (reconciled.outcome === 'failed') {
+              createdResp = reconciled.result
+            } else if (reconciled.outcome === 'failed') {
               if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
                 launchKeyRef.current.sig = ''
               }
@@ -649,29 +721,47 @@ export function QuickNewOverlay({
               setBusyItem(null)
               submittingRef.current = false
               return
-            }
-            if (reconciled.outcome === 'gone') {
+            } else if (reconciled.outcome === 'gone') {
               launchKeyRef.current.sig = ''
               setError(t('newAgent.paneGone'))
               setBusyItem(null)
               submittingRef.current = false
               return
+            } else {
+              setUncertainRec({
+                sessionId: targetSess.id,
+                dir: activeTarget.dir,
+                kind: item.id,
+                key: reqKey,
+              })
+              setError(t('newAgent.unknown'))
+              setBusyItem(null)
+              submittingRef.current = false
+              return
             }
-            setUncertainRec({
-              sessionId: targetSess.id,
-              dir: activeTarget.dir,
-              kind: item.id,
-              key: reqKey,
-            })
-            setError(t('newAgent.unknown'))
+          } else {
+            setError(errorText(err))
             setBusyItem(null)
             submittingRef.current = false
             return
           }
+        }
 
-          setError(errorText(err))
-          setBusyItem(null)
-          submittingRef.current = false
+        if (createdResp) {
+          // Once POST /agents created a tmux session, remember the attach target
+          // before POST /api/sessions so a transient attach error (e.g. 429 busy)
+          // retries attaching instead of creating a duplicate tmux session.
+          if (createdResp.tmux && !createdResp.in_session) {
+            pendingTmuxAttachRef.current = {
+              sig: attachSig,
+              r: createdResp,
+              targetSess,
+              dir: activeTarget.dir,
+              itemId: item.id,
+              hostName: activeTarget.hostName,
+            }
+          }
+          await finishAgentLaunch(createdResp, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
         }
       } catch (err) {
         if (!mountedRef.current) return
@@ -704,7 +794,21 @@ export function QuickNewOverlay({
       })
       if (!mountedRef.current) return
       if (res.outcome === 'found') {
-        await finishAgentLaunch(res.result, activeSession, uncertainRec.dir, uncertainRec.kind, activeTarget.hostName)
+        if (res.result.tmux) {
+          pendingTmuxAttachRef.current = {
+            sig: `${activeTarget.key}\n${uncertainRec.kind}`,
+            r: res.result,
+            targetSess: activeSession,
+            dir: uncertainRec.dir,
+            itemId: uncertainRec.kind,
+            hostName: activeTarget.hostName,
+          }
+        }
+        try {
+          await finishAgentLaunch(res.result, activeSession, uncertainRec.dir, uncertainRec.kind, activeTarget.hostName)
+        } catch (attachErr) {
+          if (mountedRef.current) setError(errorText(attachErr))
+        }
         return
       }
       if (res.outcome === 'gone') {
@@ -788,7 +892,7 @@ export function QuickNewOverlay({
       busy={!!busyItem}
       sheet={phoneSheet}
       hideTitle
-      pinFocus='[role="listbox"]'
+      initialFocus='[role="listbox"]'
       className="quick-new"
     >
       <div className="quick-new-shell" onKeyDown={onOverlayKeyDown}>

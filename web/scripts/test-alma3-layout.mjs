@@ -56,6 +56,10 @@ function createStubGateway() {
     lang: 'zh-CN',
     theme: 'light',
     launched: [],
+    launchInfoCalls: [],
+    createdSessions: [],
+    failNextTmuxAttachOnce: false,
+    autoTmuxSeq: 0,
   }
 
   const hosts = [
@@ -103,9 +107,54 @@ function createStubGateway() {
         checked_at: nowSec,
       },
     },
+    {
+      id: 3,
+      name: 'tmux-box',
+      addr: '10.20.30.42',
+      port: 22,
+      user: 'alice',
+      auth: 'key',
+      has_key: true,
+      capabilities: {
+        tmux: 'installed',
+        herdr: 'missing',
+        agents: { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec,
+      },
+    },
+    {
+      id: 4,
+      name: 'fresh-tmux-box',
+      addr: '10.20.30.43',
+      port: 22,
+      user: 'alice',
+      auth: 'key',
+      has_key: true,
+      capabilities: {
+        tmux: 'installed',
+        herdr: 'missing',
+        agents: { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec,
+      },
+    },
+    {
+      id: 5,
+      name: 'plain-only-box',
+      addr: '10.20.30.44',
+      port: 22,
+      user: 'alice',
+      auth: 'key',
+      has_key: true,
+      capabilities: {
+        tmux: 'missing',
+        herdr: 'missing',
+        agents: { claude: 'missing', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec,
+      },
+    },
   ]
 
-  const sessions = [
+  const baseSessions = [
     {
       id: 's-prod',
       host_id: 1,
@@ -203,7 +252,40 @@ function createStubGateway() {
         ],
       },
     },
+    {
+      id: 's-plain-3',
+      host_id: 3,
+      host_name: 'tmux-box',
+      state: 'running',
+      created_at: nowSec - 900,
+      viewers: 0,
+      cols: 120,
+      rows: 36,
+      title: 'bash',
+      persistence: 'none',
+      mux_session: '',
+      meta: null,
+    },
+    {
+      id: 's-tmux-3',
+      host_id: 3,
+      host_name: 'tmux-box',
+      state: 'running',
+      created_at: nowSec - 800,
+      viewers: 0,
+      cols: 120,
+      rows: 36,
+      title: 'main',
+      persistence: 'tmux',
+      mux_session: 'main',
+      meta: { t: 'tmux', session: 'main', session_id: '$1', socket_path: '', workspaces: [] },
+    },
   ]
+  const sessions = baseSessions.map((x) => structuredClone(x))
+  const resetDynamicSessions = () => {
+    sessions.length = 0
+    for (const s of baseSessions) sessions.push(structuredClone(s))
+  }
 
   const conversationBody = {
     available: true,
@@ -318,20 +400,72 @@ function createStubGateway() {
       return h ? sendJSON(res, 200, h) : sendJSON(res, 404, { error: 'not_found' })
     }
     if (p === '/api/sessions') {
+      if (req.method === 'POST') {
+        const body = await readBody(req)
+        state.createdSessions.push(body)
+        if (body?.open?.kind === 'tmux' && body?.open?.name === 'corral-codex-9' && state.failNextTmuxAttachOnce) {
+          state.failNextTmuxAttachOnce = false
+          return sendJSON(res, 429, { error: 'busy', message: 'too many concurrent attaches' })
+        }
+        const host = hosts.find((h) => h.id === body.host_id) || hosts[0]
+        const id = `s-created-${++state.autoTmuxSeq}`
+        const isTmux = body?.open?.kind === 'tmux' || body?.open?.kind === 'tmux_new'
+        const isHerdr = body?.open?.kind === 'herdr' || body?.open?.kind === 'herdr_new'
+        const muxName = body?.open?.name || `corral-${state.autoTmuxSeq}`
+        const created = {
+          id,
+          host_id: host.id,
+          host_name: host.name,
+          state: 'running',
+          created_at: Math.floor(Date.now() / 1000),
+          viewers: 1,
+          cols: body.cols || 120,
+          rows: body.rows || 36,
+          title: isTmux ? muxName : isHerdr ? 'herdr' : 'bash',
+          persistence: isTmux ? 'tmux' : isHerdr ? 'herdr' : 'none',
+          mux_session: isTmux ? muxName : '',
+          tmux_session_id: isTmux ? (body?.open?.session_id || `$${10 + state.autoTmuxSeq}`) : '',
+          tmux_socket: body?.open?.tmux_socket ?? '',
+          meta: isTmux
+            ? { t: 'tmux', session: muxName, session_id: body?.open?.session_id || `$${10 + state.autoTmuxSeq}`, socket_path: '', workspaces: [] }
+            : isHerdr
+              ? { t: 'herdr', session: '', version: '0.9.5', waiting: 0, workspaces: [] }
+              : null,
+        }
+        sessions.push(created)
+        return sendJSON(res, 201, created)
+      }
       return sendJSON(res, 200, sessions)
     }
     const launchInfoMatch = /^\/api\/sessions\/([^/]+)\/agent-launch-info$/.exec(p)
     if (launchInfoMatch) {
       const sid = launchInfoMatch[1]
       const dir = url.searchParams.get('dir') || '~/'
+      state.launchInfoCalls.push({ sid, dir })
       const isDev = sid === 's-dev'
+      const isTmux3 = sid === 's-tmux-3'
       const agents = isDev
         ? { claude: 'installed', codex: 'installed', devin: 'installed', opencode: 'installed', agy: 'installed' }
-        : { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'installed' }
+        : isTmux3
+          ? { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' }
+          : { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'installed' }
       const models = {
         claude: { model: 'anthropic/claude-opus-5-5-extended-20261201', effort: 'high', source: 'config' },
         codex: { model: 'gpt-6.3-astra', effort: 'high', source: 'config' },
         agy: { model: 'gemini-4-neon', effort: 'high', source: 'config' },
+      }
+      if (dir.includes('no-codex')) {
+        return sendJSON(res, 200, {
+          models,
+          inferred_from_config: true,
+          preflight: {
+            dir_ok: true,
+            backend: 'herdr',
+            backend_ok: true,
+            agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'installed' },
+            checked_at: nowSec,
+          },
+        })
       }
       if (dir.includes('missing-backend')) {
         return sendJSON(res, 200, {
@@ -365,7 +499,7 @@ function createStubGateway() {
         inferred_from_config: true,
         preflight: {
           dir_ok: true,
-          backend: 'herdr',
+          backend: isTmux3 ? 'tmux' : 'herdr',
           backend_ok: true,
           agents,
           checked_at: nowSec,
@@ -374,10 +508,60 @@ function createStubGateway() {
     }
     const startAgentMatch = /^\/api\/sessions\/([^/]+)\/agents$/.exec(p)
     if (startAgentMatch && req.method === 'POST') {
+      const sid = startAgentMatch[1]
       const body = await readBody(req)
-      state.launched.push({ sid: startAgentMatch[1], ...body })
+      state.launched.push({ sid, ...body })
       if (String(body.dir || '').includes('missing-backend')) {
         return sendJSON(res, 400, { error: 'bad_folder', message: 'no such folder', extra: { reason: 'not_found' } })
+      }
+      if (sid === 's-tmux-3' && !body.in_session) {
+        return sendJSON(res, 200, {
+          tmux: 'corral-codex-9',
+          tmux_session_id: '$9',
+          tmux_socket: '',
+          in_session: false,
+          ...(body.kind === 'terminal' ? { terminal: true } : {}),
+        })
+      }
+      if (body.in_session) {
+        const s = sessions.find((x) => x.id === sid)
+        if (s && s.persistence === 'tmux') {
+          s.meta = {
+            t: 'tmux',
+            session: s.mux_session,
+            session_id: s.tmux_session_id || '$11',
+            socket_path: '',
+            workspaces: body.kind === 'terminal'
+              ? []
+              : [
+                  {
+                    id: '@2',
+                    label: 'auto-tmux-codex',
+                    number: 2,
+                    status: 'active',
+                    focused: true,
+                    agents: [
+                      {
+                        pane_id: '%2',
+                        agent: body.kind,
+                        status: 'idle',
+                        title: `Auto tmux ${body.kind} reconciled`,
+                        cwd: body.dir || '~/',
+                        session: 'sess-auto-tmux-2',
+                        since: Date.now(),
+                        round: 1,
+                        model: 'gpt-6.3-astra',
+                      },
+                    ],
+                  },
+                ],
+          }
+        }
+        return sendJSON(res, 200, {
+          pane: '%2',
+          in_session: true,
+          ...(body.kind === 'terminal' ? { terminal: true } : {}),
+        })
       }
       return sendJSON(res, 200, { workspace: 'w-new', pane: 'w-new:p1', ...(body.kind === 'terminal' ? { terminal: true } : {}) })
     }
@@ -400,8 +584,12 @@ function createStubGateway() {
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' })
     res.end(readFileSync(filePath))
   })
+  server.on('upgrade', (_req, socket) => {
+    try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n') } catch {}
+    socket.destroy()
+  })
 
-  return { server, state }
+  return { server, state, resetDynamicSessions }
 }
 
 async function runBrowserChecks(bin) {
@@ -410,7 +598,7 @@ async function runBrowserChecks(bin) {
     process.exit(0)
   }
 
-  const { server, state } = createStubGateway()
+  const { server, state, resetDynamicSessions } = createStubGateway()
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
   const baseUrl = `http://127.0.0.1:${port}`
@@ -464,6 +652,9 @@ async function runBrowserChecks(bin) {
     const pageErrors = []
     ws.addEventListener('message', (ev) => {
       const data = JSON.parse(String(ev.data))
+      if (data.method === 'Page.javascriptDialogOpening') {
+        void cdp('Page.handleJavaScriptDialog', { accept: true }).catch(() => {})
+      }
       if (data.method === 'Runtime.exceptionThrown') {
         const d = data.params?.exceptionDetails
         pageErrors.push(d?.exception?.description || d?.text || 'exception')
@@ -769,6 +960,19 @@ async function runBrowserChecks(bin) {
       writeFileSync(join(shotDir, 'alma3-desktop-1440-light-zh-CN.png'), Buffer.from(shot.data, 'base64'))
     }
 
+    // Finding #11: Keyboard Tab must reach .quick-new-copy and .quick-new-more (not trapped on listbox)
+    const tabTrail = []
+    for (let i = 0; i < 8; i++) {
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+      const cls = await evalJS(`document.activeElement?.className || ''`)
+      tabTrail.push(cls)
+    }
+    assert.ok(tabTrail.some((c) => c.includes('quick-new-copy')), `Tab must reach .quick-new-copy, got: ${JSON.stringify(tabTrail)}`)
+    assert.ok(tabTrail.some((c) => c.includes('quick-new-more')), `Tab must reach .quick-new-more, got: ${JSON.stringify(tabTrail)}`)
+    // Return focus to listbox via ArrowUp so subsequent keyboard checks work normally
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowUp', code: 'ArrowUp' })
+
     // Switch target right (ArrowRight) -> ~/work/deleted-service (missing dir!)
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
     await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-alert-hint')`, 'missing dir alert + recovery hint shown')
@@ -833,16 +1037,35 @@ async function runBrowserChecks(bin) {
     })()`)
     await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'Command Palette New agent opens Quick-New overlay')
 
-    // Test "More options..." handoff into real NewAgentDialog carrying host/dir/kind
+    // Test "More options..." handoff into real NewAgentDialog carrying host/dir/kind,
+    // plus Findings #6 & #12 (live preflight disables submit on missing dir / missing agent)
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown' }) // select Codex
     await evalJS(`document.querySelector('.quick-new-more')?.click()`)
     await waitFor(`!document.querySelector('.dialog.quick-new') && !!document.querySelector('.dialog')`, 'More options opens full NewAgentDialog')
-    const fullDirVal = await evalJS(`document.querySelector('.dialog input')?.value || ''`)
+    const fullDirVal = await evalJS(`document.querySelector('#new-agent-dir-input')?.value || ''`)
     assert.ok(fullDirVal.includes('payments-gateway-v3'), `full dialog should inherit dir, got: ${fullDirVal}`)
+    // Switch dir to deleted-service -> live preflight must show dir error & disable Submit
+    await evalJS(`(() => {
+      const inp = document.querySelector('#new-agent-dir-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '/home/alice/work/deleted-service');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await waitFor(`!!document.querySelector('.dialog button[type="submit"]')?.disabled`, 'NewAgentDialog disables submit when preflight dir is missing')
+    const fullWarn = await evalJS(`document.querySelector('.dialog .new-agent-field-err')?.textContent || ''`)
+    assert.ok(fullWarn.includes('deleted-service'), `NewAgentDialog should show missing dir error, got: ${fullWarn}`)
+    // Restore original dir -> stale missing-dir warning must clear and Submit must re-enable (Finding #12)
+    await evalJS(`(() => {
+      const inp = document.querySelector('#new-agent-dir-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, ${JSON.stringify(fullDirVal)});
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await waitFor(`!document.querySelector('.dialog button[type="submit"]')?.disabled && !document.querySelector('.dialog .new-agent-field-err')`, 'NewAgentDialog clears stale dir warning and re-enables submit')
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
     await waitFor(`!document.querySelector('.dialog')`, 'close full dialog')
 
-    // Test actual digit '2' (Codex) launch on normal dir
+    // Test actual digit '2' (Codex) launch on normal dir + Finding #8 (auto-focus new agent instead of staying on Claude)
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1 })
     await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-model')`, 'reopen Quick-New for launch test')
     state.launched.length = 0
@@ -850,6 +1073,19 @@ async function runBrowserChecks(bin) {
     await waitFor(`!document.querySelector('.dialog.quick-new')`, 'digit 2 launches and closes overlay')
     assert.equal(state.launched.length, 1, 'digit 2 should send exactly 1 launch request')
     assert.equal(state.launched[0].kind, 'codex', 'digit 2 should launch codex')
+    // Verify /agents auto-focused the newly started Codex (URL switches to w-new:p1 and no "already started" toast)
+    try {
+      await waitFor(
+        `new URLSearchParams(location.search).get('pane') === 'w-new:p1'`,
+        'Finding #8: Quick-New launch must auto-focus newly started Codex on /agents',
+        5000,
+      )
+    } catch (err) {
+      const diag = await evalJS(`({ href: location.href, toasts: [...document.querySelectorAll('.toast, [role="status"]')].map(e => e.textContent), activeTab: document.querySelector('[aria-selected="true"]')?.textContent })`)
+      throw new Error(`${err.message} | diag=${JSON.stringify(diag)}`)
+    }
+    const toastAfterStart = await evalJS(`[...document.querySelectorAll('.toast')].map(e => e.textContent).join(' | ')`)
+    assert.ok(!/切换|Switch to it/i.test(toastAfterStart), `Finding #8: should auto-focus instead of only showing toast: ${toastAfterStart}`)
 
     // =========================================================================
     // B. Full 3x2x2 Real /agents Matrix Checks & Screenshots:
@@ -998,7 +1234,132 @@ async function runBrowserChecks(bin) {
       }
     }
 
-    console.log('alma3 real /agents layout & interaction checks (390/820/1440 x light/dark x zh-CN/en + 3 entry points): ok')
+    // =========================================================================
+    // D. Review 4 End-to-End Stub Flows (#1, #4, #5, #9)
+    // =========================================================================
+    // D1 (#4 + #1): Host 3 has both plain shell (s-plain-3) and tmux (s-tmux-3).
+    // Quick-New must use s-tmux-3 (not s-plain-3). On tmux attach 429 busy,
+    // retrying must NOT call POST /agents a second time.
+    console.log('running D1 (#4 + #1)...')
+    resetDynamicSessions()
+    await loadAgentsPage(desktopVP, 'light', 'zh-CN')
+    await evalJS(`localStorage.setItem('corral.u.1.quickNewTargets.v1', ${JSON.stringify(JSON.stringify([{ hostId: 3, hostName: 'tmux-box', dir: '/work/tmux-proj', usedAt: 9000 }]))})`)
+    state.launchInfoCalls.length = 0
+    state.launched.length = 0
+    state.createdSessions.length = 0
+    state.failNextTmuxAttachOnce = true
+    await evalJS(`window.dispatchEvent(new CustomEvent('corral:open-quick-new'))`)
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'D1: Quick-New opens')
+    // Switch target to tmux-box via ArrowRight until host label shows tmux-box
+    for (let i = 0; i < 6; i++) {
+      const h = await evalJS(`document.querySelector('.quick-new-target-host')?.textContent || ''`)
+      if (h === 'tmux-box') break
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    await waitFor(`document.querySelector('.quick-new-target-host')?.textContent === 'tmux-box'`, 'D1: selected tmux-box')
+    await waitFor(`true`, 'D1: settle')
+    await new Promise((r) => setTimeout(r, 250))
+    assert.ok(
+      state.launchInfoCalls.some((c) => c.sid === 's-tmux-3'),
+      `D1 (#4): expected launch-info on s-tmux-3, got: ${JSON.stringify(state.launchInfoCalls)}`,
+    )
+    assert.ok(
+      !state.launchInfoCalls.some((c) => c.sid === 's-plain-3'),
+      `D1 (#4): must NOT call launch-info on plain shell s-plain-3, got: ${JSON.stringify(state.launchInfoCalls)}`,
+    )
+    // First try: POST /agents succeeds, POST /api/sessions attach returns 429 busy
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '2', code: 'Digit2' })
+    await waitFor(`!!document.querySelector('.dialog.quick-new .quick-new-alert')`, 'D1 (#1): attach 429 error surfaced')
+    assert.equal(state.launched.length, 1, 'D1 (#1): POST /agents called once')
+    // Second try: retries ONLY POST /api/sessions attach, NOT POST /agents!
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '2', code: 'Digit2' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'D1 (#1): retry attach succeeds and closes overlay')
+    assert.equal(state.launched.length, 1, 'D1 (#1): retry after 429 attach must NOT duplicate POST /agents')
+    assert.equal(
+      state.createdSessions.filter((x) => x?.open?.name === 'corral-codex-9').length,
+      2,
+      'D1 (#1): expected 2 attach attempts (first 429, second 201) for the single created tmux session',
+    )
+
+    // D2 (#9): Host 4 (fresh-tmux-box) has NO running session, tmux installed.
+    // Launching Codex auto-creates tmux session + posts in_session: true returning pane '%2'.
+    // /agents must reconcile to the real pane '%2' entry cleanly.
+    console.log('running D2 (#9)...')
+    resetDynamicSessions()
+    await loadAgentsPage(desktopVP, 'light', 'zh-CN')
+    await evalJS(`localStorage.setItem('corral.u.1.quickNewTargets.v1', ${JSON.stringify(JSON.stringify([{ hostId: 4, hostName: 'fresh-tmux-box', dir: '/work/auto-tmux', usedAt: 9000 }]))})`)
+    state.launched.length = 0
+    state.createdSessions.length = 0
+    await evalJS(`window.dispatchEvent(new Event('corral:open-quick-new'))`)
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'D2: Quick-New opens')
+    for (let i = 0; i < 6; i++) {
+      const h = await evalJS(`document.querySelector('.quick-new-target-host')?.textContent || ''`)
+      if (h === 'fresh-tmux-box') break
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    await waitFor(`document.querySelector('.quick-new-target-host')?.textContent === 'fresh-tmux-box'`, 'D2: selected fresh-tmux-box')
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '2', code: 'Digit2' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'D2 (#9): auto-tmux Codex launched')
+    assert.equal(state.launched.length, 1, 'D2 (#9): expected 1 /agents call')
+    assert.equal(state.launched[0].in_session, true, 'D2 (#9): expected in_session: true on newly created tmux session')
+    assert.equal(state.launched[0].kind, 'codex', 'D2 (#9): expected codex')
+    // Verify /agents reconciles the arriving pane '%2' entry to the live row (not stuck on provisional)
+    await waitFor(
+      `document.body.innerText.includes('Auto tmux codex reconciled')`,
+      'D2 (#9): /agents must reconcile auto-created tmux in_session pane %2 into live row',
+      6000,
+    )
+
+    // D3 (#5): Terminal with no running mux session:
+    // (a) mux-capable host (fresh-tmux-box) in /work/project -> creates mux + calls POST /agents { kind: 'terminal', dir: '/work/project' }
+    console.log('running D3a (#5 mux)...')
+    resetDynamicSessions()
+    await loadAgentsPage(desktopVP, 'light', 'zh-CN')
+    await evalJS(`localStorage.setItem('corral.u.1.quickNewTargets.v1', ${JSON.stringify(JSON.stringify([{ hostId: 4, hostName: 'fresh-tmux-box', dir: '/work/project', usedAt: 9500 }, { hostId: 5, hostName: 'plain-only-box', dir: '/work/ignored-dir', usedAt: 9000 }]))})`)
+    state.launched.length = 0
+    state.createdSessions.length = 0
+    await evalJS(`window.dispatchEvent(new Event('corral:open-quick-new'))`)
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'D3a: Quick-New opens')
+    for (let i = 0; i < 6; i++) {
+      const h = await evalJS(`document.querySelector('.quick-new-target-host')?.textContent || ''`)
+      if (h === 'fresh-tmux-box') break
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    await waitFor(`document.querySelector('.quick-new-target-host')?.textContent === 'fresh-tmux-box'`, 'D3a: selected fresh-tmux-box')
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '6', code: 'Digit6' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'D3a (#5): Terminal launched via mux')
+    assert.equal(state.launched.length, 1, 'D3a (#5): mux-capable host should create mux and launch terminal via /agents so dir is respected')
+    assert.equal(state.launched[0].kind, 'terminal', 'D3a (#5): expected kind=terminal')
+    assert.equal(state.launched[0].dir, '/work/project', 'D3a (#5): expected /work/project preserved')
+
+    // (b) plain-shell-only host (plain-only-box) in /work/ignored-dir -> opens plain shell and records '~/' in MRU
+    console.log('running D3b (#5 plain shell)...')
+    resetDynamicSessions()
+    await loadAgentsPage(desktopVP, 'light', 'zh-CN')
+    await evalJS(`localStorage.setItem('corral.u.1.quickNewTargets.v1', ${JSON.stringify(JSON.stringify([{ hostId: 5, hostName: 'plain-only-box', dir: '/work/ignored-dir', usedAt: 9500 }]))})`)
+    state.launched.length = 0
+    state.createdSessions.length = 0
+    await evalJS(`window.dispatchEvent(new Event('corral:open-quick-new'))`)
+    await waitFor(`!!document.querySelector('.dialog.quick-new')`, 'D3b: Quick-New opens')
+    for (let i = 0; i < 6; i++) {
+      const h = await evalJS(`document.querySelector('.quick-new-target-host')?.textContent || ''`)
+      if (h === 'plain-only-box') break
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' })
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    await waitFor(`document.querySelector('.quick-new-target-host')?.textContent === 'plain-only-box'`, 'D3b: selected plain-only-box')
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '6', code: 'Digit6' })
+    await waitFor(`!document.querySelector('.dialog.quick-new')`, 'D3b (#5): plain shell terminal launched')
+    assert.equal(state.launched.length, 0, 'D3b (#5): plain-only host opens plain shell without /agents')
+    assert.equal(state.createdSessions.at(-1)?.open?.kind, 'shell', 'D3b (#5): expected open.kind=shell')
+    const savedMRU = await evalJS(`JSON.parse(localStorage.getItem('corral.u.1.quickNewTargets.v1') || '[]')`)
+    assert.equal(savedMRU[0]?.hostId, 5, 'D3b (#5): MRU head should be host 5')
+    assert.equal(savedMRU[0]?.dir, '~/', `D3b (#5): plain shell must record '~/' in MRU, not ignored dir; got ${savedMRU[0]?.dir}`)
+
+    console.log('alma3 real /agents layout & interaction checks (390/820/1440 x light/dark x zh-CN/en + 3 entry points + Review4 E2E): ok')
   } finally {
     try { ws?.close() } catch {}
     try { proc.kill('SIGTERM') } catch {}
@@ -1007,6 +1368,7 @@ async function runBrowserChecks(bin) {
       proc.once('exit', () => { clearTimeout(t); r() })
     })
     server.close()
+    server.closeAllConnections?.()
     try { rmSync(userDataDir, { recursive: true, force: true }) } catch {}
   }
 }

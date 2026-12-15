@@ -676,8 +676,43 @@ case "$backend" in
       say backend tmux_unavailable
     fi
     ;;
+  none)
+    say backend no_mux
+    ;;
 esac
 if command -v python3 >/dev/null 2>&1; then
+  cenv_b="__CORRAL_CENV_B_9e4a__"
+  cenv_e="__CORRAL_CENV_E_9e4a__"
+  cenv_out=
+  case "$shbase" in
+    bash|zsh|sh|dash|ksh|ash)
+      cenv_out=$("${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_CENV_B_9e4a__; printf "M=%s\nE=%s\n" "${ANTHROPIC_MODEL-}" "${CLAUDE_CODE_EFFORT_LEVEL-}"; echo __CORRAL_CENV_E_9e4a__' </dev/null 2>/dev/null || true)
+      ;;
+    fish)
+      cenv_out=$("${SHELL:-/bin/sh}" -lc 'echo; echo __CORRAL_CENV_B_9e4a__; printf "M=%s\nE=%s\n" "$ANTHROPIC_MODEL" "$CLAUDE_CODE_EFFORT_LEVEL"; echo __CORRAL_CENV_E_9e4a__' </dev/null 2>/dev/null || true)
+      ;;
+  esac
+  if [ -n "$cenv_out" ]; then
+    cenv_in=0
+    cenv_m=
+    cenv_ef=
+    while IFS= read -r cenv_ln; do
+      if [ "$cenv_ln" = "$cenv_b" ]; then
+        cenv_in=1
+      elif [ "$cenv_ln" = "$cenv_e" ]; then
+        if [ "$cenv_in" = 1 ]; then break; fi
+      elif [ "$cenv_in" = 1 ]; then
+        case "$cenv_ln" in
+          M=*) cenv_m=${cenv_ln#M=} ;;
+          E=*) cenv_ef=${cenv_ln#E=} ;;
+        esac
+      fi
+    done <<EOF_CENV
+$cenv_out
+EOF_CENV
+    [ -n "$cenv_m" ] && export ANTHROPIC_MODEL="$cenv_m"
+    [ -n "$cenv_ef" ] && export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"
+  fi
   python3 -I -c "$py_src" "$N" "$d" 2>/dev/null || true
 fi
 say done 1
@@ -687,7 +722,7 @@ exit 0
 // agentLaunchInfoCommand builds the fixed read-only command executed over SSH.
 func agentLaunchInfoCommand(dir, backend, tmuxSock, herdrSock string, checkAgents bool, nonce string) string {
 	tmuxSock = sanitizeTmuxSocketArg(tmuxSock)
-	if backend != "herdr" && backend != "tmux" {
+	if backend != "herdr" && backend != "tmux" && backend != "none" {
 		backend = ""
 	}
 	chk := "0"
@@ -725,7 +760,14 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 		kv[k] = v
 	}
 	done := strings.TrimSpace(kv["done"]) == "1"
-	if !done && len(kv) == 0 {
+	if !done {
+		return AgentLaunchInfo{}, false
+	}
+	dirVal := strings.TrimSpace(kv["dir"])
+	if dirVal == "" {
+		return AgentLaunchInfo{}, false
+	}
+	if (backend == "herdr" || backend == "tmux") && strings.TrimSpace(kv["backend"]) == "" {
 		return AgentLaunchInfo{}, false
 	}
 
@@ -737,24 +779,29 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 		},
 	}
 
-	switch strings.TrimSpace(kv["dir"]) {
+	switch dirVal {
 	case "ok":
 		info.Preflight.DirOK = true
 	case "not_found", "not_dir", "not_accessible", "bad_format":
 		info.Preflight.DirOK = false
-		info.Preflight.DirError = strings.TrimSpace(kv["dir"])
+		info.Preflight.DirError = dirVal
 	default:
-		info.Preflight.DirOK = true
+		return AgentLaunchInfo{}, false
 	}
 
 	switch strings.TrimSpace(kv["backend"]) {
 	case "ok":
 		info.Preflight.BackendOK = true
-	case "herdr_unavailable", "tmux_unavailable":
+	case "herdr_unavailable", "tmux_unavailable", "no_mux":
 		info.Preflight.BackendOK = false
 		info.Preflight.BackendError = strings.TrimSpace(kv["backend"])
 	default:
-		info.Preflight.BackendOK = true
+		if backend == "none" {
+			info.Preflight.BackendOK = false
+			info.Preflight.BackendError = "no_mux"
+		} else {
+			info.Preflight.BackendOK = true
+		}
 	}
 
 	agents := map[string]string{}
@@ -815,7 +862,7 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 	now := time.Now()
 	backend := sess.CurrentPersistence()
 	if backend != "herdr" && backend != "tmux" {
-		backend = ""
+		backend = "none"
 	}
 	normDir := strings.TrimSpace(dir)
 	if normDir == "" {
@@ -837,12 +884,16 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 			Preflight: AgentPreflightResult{
 				DirOK:           true,
 				Backend:         backend,
-				BackendOK:       true,
+				BackendOK:       backend != "none",
 				PreflightFailed: true,
 				CheckedAt:       now.Unix(),
 			},
 		}
-		if len(cachedAgents) > 0 {
+		if backend == "none" {
+			res.Preflight.BackendError = "no_mux"
+		}
+		// Never leak stale (>5m) cached "missing" states when live preflight failed.
+		if capsFresh && len(cachedAgents) > 0 {
 			res.Preflight.Agents = make(map[string]string, len(cachedAgents))
 			for k, v := range cachedAgents {
 				if agentKinds[k] {
@@ -924,10 +975,14 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 		Interactive: true,
 		AwaitSlot:   1500 * time.Millisecond,
 	})
-	if err != nil && len(res.Out) == 0 {
+	if err != nil {
 		return fallbackFailed()
 	}
-	info, ok := parseAgentLaunchInfoOutput(string(res.Out), nonce, backend, cachedAgents, now.Unix())
+	var seedAgents map[string]string
+	if capsFresh && !checkAgents {
+		seedAgents = cachedAgents
+	}
+	info, ok := parseAgentLaunchInfoOutput(string(res.Out), nonce, backend, seedAgents, now.Unix())
 	if !ok {
 		return fallbackFailed()
 	}

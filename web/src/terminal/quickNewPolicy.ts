@@ -254,10 +254,12 @@ export function buildQuickNewTargets(opts: {
   for (const s of opts.sessions) {
     if (s.host_id > 0 && !hostNameById.has(s.host_id)) hostNameById.set(s.host_id, s.host_name)
   }
+  const isAgentCapableSession = (s: QuickNewSessionLike): boolean =>
+    (s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost) || s.persistence === 'tmux'
   const bestSessionForHost = (hostId: number, preferSid?: string): string | undefined => {
     if (preferSid) {
       const exact = opts.sessions.find((s) => s.id === preferSid && s.host_id === hostId)
-      if (exact) return exact.id
+      if (exact && isAgentCapableSession(exact)) return exact.id
     }
     const herdr = opts.sessions.find(
       (s) => s.host_id === hostId && s.persistence === 'herdr' && s.meta?.t === 'herdr' && !s.meta.lost,
@@ -369,15 +371,35 @@ export interface QuickNewItemRow {
   installCmd?: string
 }
 
+// Host capability cache freshness TTL (5 minutes, matching backend hostAgentCapsFreshTTL).
+export const HOST_CAP_FRESH_SEC = 300
+
+export function isHostAgentCapsFresh(
+  checkedAt?: number | null,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  return (
+    typeof checkedAt === 'number' &&
+    Number.isFinite(checkedAt) &&
+    checkedAt > 0 &&
+    nowSec - checkedAt <= HOST_CAP_FRESH_SEC
+  )
+}
+
 export function buildQuickNewItems(opts: {
   hostAgents?: AgentCapMap
+  hostCapsCheckedAt?: number | null
   preflightAgents?: AgentCapMap
+  preflightFailed?: boolean
+  nowSec?: number
   models?: Partial<Record<string, QuickNewModelInfo>> | null
 }): QuickNewItemRow[] {
+  const hostCapsUsable = !opts.preflightFailed || isHostAgentCapsFresh(opts.hostCapsCheckedAt, opts.nowSec)
   const merged = (kind: StartableAgentKind): 'installed' | 'missing' | 'broken' | 'unknown' | undefined => {
     const pre = opts.preflightAgents?.[kind]
     if (pre === 'installed' || pre === 'missing' || pre === 'broken') return pre
     const hc = opts.hostAgents?.[kind]
+    if (!hostCapsUsable && (hc === 'missing' || hc === 'broken')) return 'unknown'
     if (hc === 'installed' || hc === 'missing' || hc === 'broken') return hc
     return pre ?? hc
   }
@@ -459,9 +481,57 @@ export function formatShortQuickDir(dir: string): string {
 export interface QuickNewPreflightLike {
   dir_ok: boolean
   dir_error?: string
+  agents?: AgentCapMap
   backend_ok: boolean
   backend_error?: string
   preflight_failed?: boolean
+}
+
+// Merges live preflight agent availability onto cached host capabilities for
+// the full NewAgentDialog:
+// - Live non-failed preflight results override stale host caps (e.g. a newly
+//   uninstalled CLI becomes 'missing' immediately).
+// - When preflight fails and host caps are stale (>5m), cached 'missing'/'broken'
+//   entries are cleared so an expired cache never blocks launch.
+export function mergePreflightAgents(
+  hostAgents?: AgentCapMap,
+  preflight?: QuickNewPreflightLike | null,
+  hostCapsCheckedAt?: number | null,
+  nowSec = Math.floor(Date.now() / 1000),
+): AgentCapMap | undefined {
+  if (preflight && !preflight.preflight_failed && preflight.agents && Object.keys(preflight.agents).length > 0) {
+    const out: AgentCapMap = { ...(hostAgents ?? {}) }
+    for (const [k, v] of Object.entries(preflight.agents)) {
+      if (v === 'installed' || v === 'missing' || v === 'broken' || v === 'unknown') {
+        out[k] = v
+      }
+    }
+    return out
+  }
+  if (preflight?.preflight_failed && hostAgents && !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)) {
+    const out: AgentCapMap = {}
+    for (const [k, v] of Object.entries(hostAgents)) {
+      out[k] = v === 'missing' || v === 'broken' ? 'unknown' : v
+    }
+    return out
+  }
+  return hostAgents
+}
+
+// Plans how to open Terminal from Quick-New when no mux session is currently
+// running on the target host:
+// - If the host supports herdr/tmux, create a mux session first so the target
+//   working directory is honored instead of silently dropping it.
+// - Otherwise (plain-shell-only host), open a plain SSH shell and record '~/'
+//   in MRU rather than falsely recording an ignored non-home directory.
+export function resolveTerminalNoMuxPlan(opts: {
+  dir: string
+  hasMuxOption: boolean
+}): { mode: 'create_mux' | 'plain_shell'; recordDir: string } {
+  if (opts.hasMuxOption) {
+    return { mode: 'create_mux', recordDir: normalizeQuickNewDir(opts.dir) }
+  }
+  return { mode: 'plain_shell', recordDir: '~/' }
 }
 
 // True when preflight ran cleanly and reported that the target directory does

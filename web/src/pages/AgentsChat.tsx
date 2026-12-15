@@ -44,6 +44,7 @@ import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubage
 import {
   openQuickNew,
   QUICK_NEW_OPEN_FULL,
+  QUICK_NEW_OPENED,
   QUICK_NEW_STARTED,
   setQuickNewContext,
   takeFullNewAgentDialogRequest,
@@ -1016,6 +1017,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const req = takeFullNewAgentDialogRequest()
       if (req) setNewAgent(req)
     }
+    const onQuickOpened = () => {
+      if (!active) return
+      captureNewAgentOriginRef.current()
+    }
     const onQuickStarted = () => {
       if (!active) return
       const p = takeQuickNewStarted()
@@ -1027,14 +1032,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const pendingFull = takeFullNewAgentDialogRequest()
       if (pendingFull) setNewAgent(pendingFull)
       const pendingQuickStarted = takeQuickNewStarted()
-      if (pendingQuickStarted) startedRef.current(pendingQuickStarted.s, pendingQuickStarted.pane, pendingQuickStarted.first, undefined, pendingQuickStarted.meta)
+      if (pendingQuickStarted) {
+        captureNewAgentOriginRef.current()
+        startedRef.current(pendingQuickStarted.s, pendingQuickStarted.pane, pendingQuickStarted.first, undefined, pendingQuickStarted.meta)
+      }
     }
     window.addEventListener(NEW_AGENT, on)
     window.addEventListener(QUICK_NEW_OPEN_FULL, onFull)
+    window.addEventListener(QUICK_NEW_OPENED, onQuickOpened)
     window.addEventListener(QUICK_NEW_STARTED, onQuickStarted)
     return () => {
       window.removeEventListener(NEW_AGENT, on)
       window.removeEventListener(QUICK_NEW_OPEN_FULL, onFull)
+      window.removeEventListener(QUICK_NEW_OPENED, onQuickOpened)
       window.removeEventListener(QUICK_NEW_STARTED, onQuickStarted)
     }
   }, [active])
@@ -1399,13 +1409,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // if the user navigated to another conversation or back to the phone list
   // while the launch/resume/fork request was in flight.
   const newAgentOriginRef = useRef<{ focusedKey: string | null; onPhoneList: boolean }>({ focusedKey: null, onPhoneList: false })
-  const prevNewAgentOpenRef = useRef(false)
-  const isNewAgentOpenNow = !!newAgent
-  if (isNewAgentOpenNow && !prevNewAgentOpenRef.current) {
+  const captureNewAgentOriginRef = useRef<() => void>(() => {})
+  captureNewAgentOriginRef.current = () => {
     newAgentOriginRef.current = {
       focusedKey: stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null),
       onPhoneList: stack && screenRef.current === 'list',
     }
+  }
+  const prevNewAgentOpenRef = useRef(false)
+  const isNewAgentOpenNow = !!newAgent
+  if (isNewAgentOpenNow && !prevNewAgentOpenRef.current) {
+    captureNewAgentOriginRef.current()
   }
   prevNewAgentOpenRef.current = isNewAgentOpenNow
   // Switch to a newly started agent only if the user has not navigated away
@@ -1415,7 +1429,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const startedRef = useRef<(s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void>(() => {})
   startedRef.current = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => {
     setNewAgent(false)
-    const key = s.persistence === 'tmux' ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row)
+    const key = s.persistence === 'tmux' && !pane ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row; in_session carries pane)
     if (first) keepDraft('agents ' + key, first)
     const focusedKeyNow = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
     const onPhoneListNow = stack && screenRef.current === 'list'

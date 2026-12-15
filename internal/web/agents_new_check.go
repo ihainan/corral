@@ -22,6 +22,9 @@ func herdrPaneMatchesKind(p herdr.Pane, kind string) bool {
 		return false
 	}
 	got := strings.ToLower(strings.TrimSpace(p.Agent))
+	if want == "terminal" {
+		return got == "" || got == "terminal"
+	}
 	return got == want
 }
 

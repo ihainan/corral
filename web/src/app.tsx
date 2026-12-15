@@ -35,7 +35,7 @@ import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
-import { QuickNewHost } from './terminal/QuickNewOverlay'
+import { clearQuickNewMemory, QuickNewHost } from './terminal/QuickNewOverlay'
 
 interface Session {
   boot: Bootstrap
@@ -81,6 +81,7 @@ export function App() {
         clearAllToasts()
         void clearUserStorage(prevId)
         clearPlainHintMemory()
+        clearQuickNewMemory()
       }
       setStorageUser(nextId)
       draftsFor(nextId) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
@@ -132,6 +133,7 @@ export function App() {
       resetPrefsSession()
       void clearUserStorage(prevUid)
       clearPlainHintMemory()
+      clearQuickNewMemory()
       setStorageUser(null)
       setMe(null)
       if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash), true)
@@ -156,6 +158,7 @@ export function App() {
           resetPrefsSession()
           void clearUserStorage(null)
           clearPlainHintMemory()
+          clearQuickNewMemory()
           setStorageUser(null)
         }
         setBoot(b)
@@ -496,6 +499,7 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
   resetPrefsSession()
   freezePrefs(false)
   clearPlainHintMemory()
+  clearQuickNewMemory()
   const storageCleared = clearUserStorage(prevUid)
   clearAllToasts()
   setStorageUser(null)

@@ -790,3 +790,282 @@ func TestAgentPreflightWithoutPython3(t *testing.T) {
 		t.Fatalf("expected tmux_unavailable without python3, got %+v", noTmux.Preflight)
 	}
 }
+
+func TestReview4Finding2StaleCapsPreflightFailedDoesNotBlock(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+	root := t.TempDir()
+
+	sessID := herdrExecEnv(t, h, adm, hd, root, func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "raw_dir=$2") {
+			// Simulate SSH timeout / exec failure
+			return sshExecReply("", 1)
+		}
+		return nil
+	})
+	rHosts := adm.do("GET", "/api/hosts", nil)
+	mustStatus(t, rHosts, http.StatusOK, "list hosts")
+	var hostList []struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rHosts.Body, &hostList); err != nil || len(hostList) == 0 {
+		t.Fatalf("hosts list: %v (%s)", err, string(rHosts.Body))
+	}
+	hostID := hostList[0].ID
+	rMe := adm.do("GET", "/api/me", nil)
+	mustStatus(t, rMe, http.StatusOK, "me")
+	ownerID := int64(rMe.json()["id"].(float64))
+	// Persist stale host capabilities (>5m old) marking codex as missing.
+	staleAt := time.Now().Add(-10 * time.Minute).Unix()
+	staleCaps := &store.HostCapabilities{
+		Herdr:     store.CapInstalled,
+		CheckedAt: staleAt,
+		Agents: map[string]string{
+			"claude":   store.CapInstalled,
+			"codex":    store.CapMissing,
+			"opencode": store.CapMissing,
+			"agy":      store.CapInstalled,
+			"devin":    store.CapMissing,
+		},
+	}
+	if err := h.srv.store.SaveHostCapabilities(t.Context(), ownerID, hostID, staleCaps); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET /agent-launch-info fails -> must NOT return stale missing agents!
+	r := adm.do("GET", "/api/sessions/"+sessID+"/agent-launch-info?dir=%2Fwork%2Fapi", nil)
+	mustStatus(t, r, http.StatusOK, "stale caps + preflight fail")
+	var got AgentLaunchInfo
+	if err := json.Unmarshal(r.Body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !got.Preflight.PreflightFailed {
+		t.Fatalf("expected PreflightFailed=true, got %+v", got.Preflight)
+	}
+	if got.Preflight.Agents["codex"] == store.CapMissing {
+		t.Fatalf("stale cached missing agent leaked on failed preflight: %+v", got.Preflight.Agents)
+	}
+
+	// POST /agents/preflight must also degrade gracefully (ok=true, skipped=true)
+	pr := adm.do("POST", "/api/sessions/"+sessID+"/agents/preflight", map[string]any{
+		"dir":  "/work/api",
+		"kind": "codex",
+	})
+	mustStatus(t, pr, http.StatusOK, "preflight codex degraded")
+	if pr.json()["ok"] != true || pr.json()["skipped"] != true {
+		t.Fatalf("expected ok=true skipped=true, got %+v", pr.json())
+	}
+}
+
+func TestReview4Finding3PartialPreflightNotCached(t *testing.T) {
+	// 1. Direct parser test: output with dir=ok but missing done=1 must return ok=false
+	const nonce = "part1234"
+	if info, ok := parseAgentLaunchInfoOutput(nonce+" dir=ok\n", nonce, "herdr", nil, 1700000000); ok {
+		t.Fatalf("expected ok=false for truncated output without done=1, got %+v", info)
+	}
+
+	// 2. HTTP test: truncated SSH output must return PreflightFailed=true and MUST NOT cache
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+	root := t.TempDir()
+
+	var calls atomic.Int32
+	sessID := herdrExecEnv(t, h, adm, hd, root, func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "raw_dir=$2") {
+			calls.Add(1)
+			idx := strings.Index(cmd, " corral '")
+			n := ""
+			if idx >= 0 {
+				rest := cmd[idx+len(" corral '"):]
+				if end := strings.IndexByte(rest, '\''); end > 0 {
+					n = rest[:end]
+				}
+			}
+			// Truncated output before backend=... and done=1
+			return sshExecReply(n+" dir=ok\n", 0)
+		}
+		return nil
+	})
+
+	r1 := adm.do("GET", "/api/sessions/"+sessID+"/agent-launch-info?dir=%2Fwork%2Fapi", nil)
+	mustStatus(t, r1, http.StatusOK, "truncated launch info 1")
+	var got1 AgentLaunchInfo
+	if err := json.Unmarshal(r1.Body, &got1); err != nil {
+		t.Fatal(err)
+	}
+	if !got1.Preflight.PreflightFailed {
+		t.Fatalf("expected PreflightFailed=true on truncated output, got %+v", got1.Preflight)
+	}
+
+	// Second call must NOT hit cache (calls must become 2)
+	r2 := adm.do("GET", "/api/sessions/"+sessID+"/agent-launch-info?dir=%2Fwork%2Fapi", nil)
+	mustStatus(t, r2, http.StatusOK, "truncated launch info 2")
+	if calls.Load() != 2 {
+		t.Fatalf("truncated preflight output was cached! expected 2 SSH calls, got %d", calls.Load())
+	}
+}
+
+func TestReview4Finding4PlainShellSessionPreflight(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	root := t.TempDir()
+	srv := h.sshServer(root)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "raw_dir=$2") {
+			idx := strings.Index(cmd, " corral '")
+			n := ""
+			if idx >= 0 {
+				rest := cmd[idx+len(" corral '"):]
+				if end := strings.IndexByte(rest, '\''); end > 0 {
+					n = rest[:end]
+				}
+			}
+			return sshExecReply(n+" dir=ok\n"+n+" agent_claude=installed\n"+n+" done=1\n", 0)
+		}
+		return nil
+	})
+
+	rHost := adm.do("POST", "/api/hosts", map[string]any{
+		"name": "plain-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create plain host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rSess := adm.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID, "cols": 80, "rows": 24,
+		"open": map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, rSess, http.StatusCreated, "open plain shell session")
+	sessID := rSess.json()["id"].(string)
+
+	// GET /agent-launch-info on plain shell must report BackendOK=false (no_mux)
+	ri := adm.do("GET", "/api/sessions/"+sessID+"/agent-launch-info?dir=%2Fwork", nil)
+	mustStatus(t, ri, http.StatusOK, "launch info on plain shell")
+	var got AgentLaunchInfo
+	if err := json.Unmarshal(ri.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Preflight.BackendOK || got.Preflight.BackendError != "no_mux" {
+		t.Fatalf("expected BackendOK=false BackendError=no_mux on plain shell, got %+v", got.Preflight)
+	}
+
+	// POST /agents/preflight for claude on plain shell must report ok=false, reason=no_mux
+	rp := adm.do("POST", "/api/sessions/"+sessID+"/agents/preflight", map[string]any{
+		"dir":  "/work",
+		"kind": "claude",
+	})
+	mustStatus(t, rp, http.StatusOK, "preflight claude on plain shell")
+	pj := rp.json()
+	if pj["ok"] != false || pj["reason"] != "no_mux" {
+		t.Fatalf("expected ok=false reason=no_mux on plain shell, got %+v", pj)
+	}
+}
+
+func TestReview4Finding7HerdrTerminalIdempotentReplay(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+	root := t.TempDir()
+	apiDir := filepath.Join(root, "api")
+	if err := os.MkdirAll(apiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessID := herdrExecEnv(t, h, adm, hd, root, nil)
+
+	const idemKey = "herdr-term-replay-key-0001"
+	r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  apiDir,
+		"kind": "terminal",
+		"key":  idemKey,
+	})
+	mustStatus(t, r1, http.StatusOK, "initial terminal launch")
+	j1 := r1.json()
+	if j1["terminal"] != true || j1["pane"] == "" {
+		t.Fatalf("unexpected initial response: %+v", j1)
+	}
+
+	// Simulate the created plain-shell pane living in herdr (agent == "").
+	hd.mu.Lock()
+	hd.panes = append(hd.panes, map[string]any{
+		"pane_id": j1["pane"], "workspace_id": j1["workspace"], "terminal_id": "t9", "agent": "", "cwd": apiDir,
+	})
+	hd.mu.Unlock()
+
+	// Replay with same idempotency key while plain shell pane (Agent == "") is still alive in herdr
+	r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  apiDir,
+		"kind": "terminal",
+		"key":  idemKey,
+	})
+	mustStatus(t, r2, http.StatusOK, "idempotent replay of live herdr terminal must return 200 not 410 gone")
+	j2 := r2.json()
+	if j2["terminal"] != true || j2["pane"] != j1["pane"] {
+		t.Fatalf("replay payload mismatch: got %+v, want pane=%v", j2, j1["pane"])
+	}
+
+	// /agents/check with the same key must also report status="found"
+	rc := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{"key": idemKey})
+	mustStatus(t, rc, http.StatusOK, "agents/check live herdr terminal")
+	if rc.json()["status"] != "found" {
+		t.Fatalf("expected status=found, got %+v", rc.json())
+	}
+
+	// Once the shell pane actually exits, replay must return 410 gone
+	hd.mu.Lock()
+	hd.panes = nil
+	hd.mu.Unlock()
+	r3 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  apiDir,
+		"kind": "terminal",
+		"key":  idemKey,
+	})
+	mustStatus(t, r3, http.StatusGone, "idempotent replay after terminal pane exits must return 410 gone")
+}
+
+func TestReview4Finding13LoginShellClaudeEnvOverride(t *testing.T) {
+	home := t.TempDir()
+	fakeBin := t.TempDir()
+	projDir := filepath.Join(home, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-5-5","effortLevel":"medium"}`)
+
+	// Fake login shell simulating ~/.bash_profile exporting ANTHROPIC_MODEL & CLAUDE_CODE_EFFORT_LEVEL
+	// when invoked with -lc (which non-login SSH exec does NOT inherit in its parent environment).
+	fakeBash := filepath.Join(fakeBin, "bash")
+	fakeBashScript := `#!/bin/sh
+export ANTHROPIC_MODEL="claude-sonnet-4-6"
+export CLAUDE_CODE_EFFORT_LEVEL="max"
+shift
+exec /bin/sh -c "$1"
+`
+	if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const nonce = "envlogin1234"
+	cmdStr := agentLaunchInfoCommand(projDir, "herdr", "", "", false, nonce)
+	c := exec.Command("/bin/sh", "-c", cmdStr)
+	// Parent SSH environment intentionally does NOT contain ANTHROPIC_MODEL or CLAUDE_CODE_EFFORT_LEVEL.
+	c.Env = []string{
+		"HOME=" + home,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"SHELL=" + fakeBash,
+	}
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cmd failed: %v\nout=%s", err, string(out))
+	}
+	info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000200)
+	if !ok {
+		t.Fatalf("parse failed, out=%s", string(out))
+	}
+	got := info.Models["claude"]
+	if got.Model != "claude-sonnet-4-6" || got.Effort != "max" || got.Source != "env" {
+		t.Fatalf("expected login-shell Claude env override (claude-sonnet-4-6 / max / env), got %+v\nout=%s", got, string(out))
+	}
+}
