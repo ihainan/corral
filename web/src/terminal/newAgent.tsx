@@ -164,6 +164,8 @@ const newSessionKindOf = (v: string): 'herdr_new' | 'tmux_new' | null =>
 const agentModelFlights = new AgentModelFlightTracker<AgentModelsResponse>()
 const agentModelAutoRefreshed = new Map<string, number>()
 const AGENT_MODEL_AUTO_COOLDOWN_MS = 10 * 60 * 1000
+// How long a search through the text of past conversations goes on by itself while it finds nothing.
+const BODY_SEARCH_AUTO_MS = 25_000
 const wasModelAutoRefreshed = (key: string): boolean => {
   const at = agentModelAutoRefreshed.get(key)
   return at !== undefined && Date.now() - at < AGENT_MODEL_AUTO_COOLDOWN_MS
@@ -1616,28 +1618,35 @@ export function NewAgentDialog({
     setBodyStatus('running')
     setBodyError('')
     try {
-      const qs = buildHistoryParams({ cursor: append ? bodyNext : undefined }).toString()
-      const r = await api<HistoryBodyResponse>(
-        'GET',
-        `/api/sessions/${reqSid}/agent-sessions/search?${qs}`,
-        undefined,
-        ctl ? { signal: ctl.signal } : {},
-      )
-      if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
-      setBodyHits((prev) => {
-        const base = append ? prev : []
-        const seen = new Set(base.map(historyRowKey))
-        const added = (r.hits ?? []).filter((h) => !seen.has(historyRowKey(h)))
-        return [...base, ...added]
-      })
-      setBodyNext(r.next ?? '')
-      setBodyMore(!!r.more)
-      setBodyChecked(r.checked ?? 0)
-      setBodyOldest(r.oldest ?? 0)
-      if (r.skipped_long) setBodySkippedLong(true)
-      setBodySearchSig(reqSig)
+      // A host searches a few seconds at a time. As long as that finds nothing, go on to
+      // earlier conversations by itself; after BODY_SEARCH_AUTO_MS it is up to the user.
+      const startedAt = Date.now()
+      let cursor = append ? bodyNext : undefined
+      for (;;) {
+        const qs = buildHistoryParams({ cursor }).toString()
+        const r = await api<HistoryBodyResponse>(
+          'GET',
+          `/api/sessions/${reqSid}/agent-sessions/search?${qs}`,
+          undefined,
+          ctl ? { signal: ctl.signal } : {},
+        )
+        if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
+        setBodyHits((prev) => {
+          const seen = new Set(prev.map(historyRowKey))
+          return [...prev, ...(r.hits ?? []).filter((h) => !seen.has(historyRowKey(h)))]
+        })
+        setBodyNext(r.next ?? '')
+        setBodyMore(!!r.more)
+        setBodyChecked(r.checked ?? 0)
+        setBodyOldest(r.oldest ?? 0)
+        if (r.skipped_long) setBodySkippedLong(true)
+        setBodySearchSig(reqSig)
+        setBodyWarnings(Array.isArray(r.warnings) ? r.warnings : [])
+        const goOn = !r.hits?.length && r.more && r.next && r.next !== cursor
+        if (!goOn || Date.now() - startedAt > BODY_SEARCH_AUTO_MS) break
+        cursor = r.next
+      }
       setBodyStatus('done')
-      setBodyWarnings(Array.isArray(r.warnings) ? r.warnings : [])
     } catch (e) {
       if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
       if (e instanceof ApiError && e.code === 'aborted') return
@@ -3710,11 +3719,19 @@ export function NewAgentDialog({
       ? selectedNewHost.name
       : t('newAgent.selectSession')
 
-  const activeSearchChecked = bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyChecked > 0 ? Math.max(listChecked, bodyChecked) : listChecked
-  const activeSearchOldest = (() => {
-    const cands = [listOldest, bodySearchSig === historyFilterSig && bodyStatus === 'done' ? bodyOldest : 0].filter((x) => x > 0)
-    return cands.length > 0 ? Math.min(...cands) : 0
-  })()
+  // How far the search has come. The titles and the text are searched separately, so the
+  // date and the number must come from the same one: the one that is not finished.
+  const bodySearched = bodySearchSig === historyFilterSig && (bodyStatus === 'done' || bodyBusy) && bodyChecked > 0
+  const activeSearchChecked = !bodySearched ? listChecked : bodyMore ? bodyChecked : listMore ? listChecked : Math.max(listChecked, bodyChecked)
+  const activeSearchOldest = !bodySearched
+    ? listOldest
+    : bodyMore
+      ? bodyOldest
+      : listMore || bodyOldest <= 0
+        ? listOldest
+        : listOldest > 0
+          ? Math.min(listOldest, bodyOldest)
+          : bodyOldest
   const activeSearchMore = listMore || (bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyMore)
 
   const handleContinueSearch = () => {
@@ -4532,7 +4549,14 @@ export function NewAgentDialog({
                     )}
                     <div className="hist-foot-info" role="status">
                       {poolBusy || loadingMore || bodyBusy ? (
-                        <span>{t(bodyBusy ? 'newAgent.history.searchingBody' : 'newAgent.history.loadingMore')}</span>
+                        <>
+                          <span>{t(bodyBusy ? 'newAgent.history.searchingBody' : 'newAgent.history.loadingMore')}</span>
+                          {bodyBusy && bodySearched && bodyMore && activeSearchOldest > 0 && (
+                            <span>
+                              {t('newAgent.history.checkedMore', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })}
+                            </span>
+                          )}
+                        </>
                       ) : activeSearchMore ? (
                         <>
                           {(activeSearchChecked > 0 || activeSearchOldest > 0) && (
