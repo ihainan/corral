@@ -982,22 +982,9 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 			end -= 2
 			continue
 		}
-		if end >= 2 && !strings.Contains(l, "❯") && !waitMenuLine.MatchString(l) &&
-			!strings.Contains(lines[end-2], "❯") && !waitMenuLine.MatchString(lines[end-2]) {
-			a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-			if a != "" && b != "" && (convo.IsAskKeyHintLine(a+" "+b) || convo.IsAskKeyHintLine(a+b)) {
-				end -= 2
-				continue
-			}
-		}
-		if end >= 3 && !strings.Contains(l, "❯") && !waitMenuLine.MatchString(l) &&
-			!strings.Contains(lines[end-2], "❯") && !waitMenuLine.MatchString(lines[end-2]) &&
-			!strings.Contains(lines[end-3], "❯") && !waitMenuLine.MatchString(lines[end-3]) {
-			a, b, c := strings.TrimSpace(lines[end-3]), strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-			if a != "" && b != "" && c != "" && (convo.IsAskKeyHintLine(a+" "+b+" "+c) || convo.IsAskKeyHintLine(a+b+c) || convo.IsAskKeyHintLine(a+" "+b+c) || convo.IsAskKeyHintLine(a+b+" "+c)) {
-				end -= 3
-				continue
-			}
+		if st, _, ok := convo.JoinWrappedAskKeyHint(lines, end-1); ok {
+			end = st
+			continue
 		}
 		if isHintOrStatus(agent, l) || convo.IsStatusFooterLine(l) {
 			end--
@@ -1009,9 +996,21 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	hasAskDescCue := false
 	for i := end; i < len(lines); i++ {
 		low := strings.ToLower(lines[i])
-		if strings.Contains(low, "to navigate") || strings.Contains(low, "space to toggle") {
+		if strings.Contains(low, "to navigate") || strings.Contains(low, "space to toggle") ||
+			strings.Contains(low, "enter to select") || strings.Contains(low, "enter to submit") {
 			hasAskDescCue = true
 			break
+		}
+	}
+	if !hasAskDescCue {
+		joinedFoot := strings.ToLower(strings.Join(lines[end:], " "))
+		if strings.Contains(joinedFoot, "to navigate") || strings.Contains(joinedFoot, "space to toggle") ||
+			strings.Contains(joinedFoot, "enter to select") || strings.Contains(joinedFoot, "enter to submit") {
+			hasAskDescCue = true
+		} else if strings.Contains(joinedFoot, "enter to confirm") {
+			if _, _, ok := convo.AskDialogBounds(lines); ok {
+				hasAskDescCue = true
+			}
 		}
 	}
 	var menu []waitChoice
