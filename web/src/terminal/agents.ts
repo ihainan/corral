@@ -677,7 +677,8 @@ export function unifiedAgentTitle(
 export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
 
 // Resolve the unified display title for an /agents?s=...&pane=... alert URL
-// when the corresponding agent is in the latest session snapshot.
+// when the corresponding agent is in the latest session snapshot. Falls back
+// to stable session identity (host, mux, mux_session) when s does not match.
 export function resolveAlertAgentTitle(url?: string): string | undefined {
   if (!url || !lastList) return undefined
   try {
@@ -687,8 +688,25 @@ export function resolveAlertAgentTitle(url?: string): string | undefined {
     const pane = u.searchParams.get('pane')
     if (!sid) return undefined
     const { rows } = listAgents(lastList)
-    const hit = rows.find((r) => r.s.id === sid && (!pane || r.a.pane_id === pane))
-    return hit ? rowTitle(hit) : undefined
+    const direct = rows.find((r) => r.s.id === sid && (!pane || r.a.pane_id === pane))
+    if (direct) return rowTitle(direct)
+    const rawHost = u.searchParams.get('host')?.trim() ?? ''
+    const mux = u.searchParams.get('mux')?.trim() ?? ''
+    const hostId = /^\d+$/.test(rawHost) ? Number(rawHost) : NaN
+    if (Number.isSafeInteger(hostId) && hostId > 0 && (mux === 'herdr' || mux === 'tmux')) {
+      const norm = (name?: string | null) => {
+        const t = (name ?? '').trim()
+        return mux === 'herdr' && (t === '' || t === 'default') ? 'default' : t
+      }
+      const wantMux = norm(u.searchParams.get('mux_session'))
+      if (mux !== 'tmux' || wantMux) {
+        const hit = rows.find(
+          (r) => r.s.host_id === hostId && r.s.persistence === mux && norm(r.s.mux_session) === wantMux && (!pane || r.a.pane_id === pane),
+        )
+        if (hit) return rowTitle(hit)
+      }
+    }
+    return undefined
   } catch {
     return undefined
   }

@@ -143,3 +143,81 @@ export function agentKey(s: SessionInfo, pane: string): string {
   const name = !s.mux_session || s.mux_session === 'default' ? '' : s.mux_session
   return `${s.host_id}|${name}|${pane}`
 }
+
+export interface StableSessionIdentity {
+  host: number
+  mux: MuxKind
+  muxSession: string
+}
+
+export function normalizeMuxSessionName(mux: MuxKind, name?: string | null): string {
+  const trimmed = (name ?? '').trim()
+  if (mux === 'herdr') {
+    return trimmed === '' || trimmed === 'default' ? 'default' : trimmed
+  }
+  return trimmed
+}
+
+export function agentAddressParams(opts: {
+  s: string
+  pane?: string
+  inst?: string
+  session?: Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session'> | null
+  host?: number
+  mux?: MuxKind
+  muxSession?: string
+}): URLSearchParams {
+  const q = new URLSearchParams({ s: opts.s })
+  if (opts.pane) q.set('pane', opts.pane)
+  const host = opts.host ?? opts.session?.host_id
+  const mux = opts.mux ?? sessionMuxKind(opts.session)
+  const rawMuxSession = opts.muxSession ?? opts.session?.mux_session
+  if (typeof host === 'number' && Number.isInteger(host) && host > 0 && (mux === 'herdr' || mux === 'tmux')) {
+    const norm = normalizeMuxSessionName(mux, rawMuxSession)
+    if (mux === 'herdr' || norm) {
+      q.set('host', String(host))
+      q.set('mux', mux)
+      if (norm) q.set('mux_session', norm)
+    }
+  }
+  if (opts.inst) q.set('inst', opts.inst)
+  return q
+}
+
+export function buildAgentAddress(opts: Parameters<typeof agentAddressParams>[0]): string {
+  return '/agents?' + agentAddressParams(opts).toString()
+}
+
+export function parseStableSessionIdentity(q: URLSearchParams): StableSessionIdentity | undefined {
+  const rawHost = q.get('host')?.trim() ?? ''
+  const rawMux = q.get('mux')?.trim() ?? ''
+  const rawMuxSession = q.get('mux_session')
+  const hostNum = /^\d+$/.test(rawHost) ? Number(rawHost) : NaN
+  const host = Number.isSafeInteger(hostNum) && hostNum > 0 ? hostNum : undefined
+  const mux: MuxKind | undefined = rawMux === 'herdr' || rawMux === 'tmux' ? rawMux : undefined
+  if (!host || !mux) return undefined
+  const muxSession = normalizeMuxSessionName(mux, rawMuxSession)
+  if (mux === 'tmux' && !muxSession) return undefined
+  return { host, mux, muxSession }
+}
+
+export function sessionMatchesStableIdentity(
+  s: Pick<SessionInfo, 'host_id' | 'persistence' | 'mux_session'>,
+  id: Partial<StableSessionIdentity> | undefined,
+): boolean {
+  if (!id || !id.host || !id.mux) return false
+  if (s.host_id !== id.host) return false
+  if (s.persistence !== id.mux) return false
+  const want = normalizeMuxSessionName(id.mux, id.muxSession)
+  const got = normalizeMuxSessionName(id.mux, s.mux_session)
+  if (id.mux === 'tmux' && !want) return false
+  return got === want
+}
+
+export function sameStableSessionIdentity(
+  a: StableSessionIdentity | undefined,
+  b: StableSessionIdentity | undefined,
+): boolean {
+  if (!a || !b) return false
+  return a.host === b.host && a.mux === b.mux && a.muxSession === b.muxSession
+}

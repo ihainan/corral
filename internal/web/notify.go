@@ -653,6 +653,9 @@ type waitAlert struct {
 	user               int64
 	session            string
 	pane               string
+	hostID             int64
+	mux                string
+	muxSession         string
 	agent              string
 	digest             string            // of the screen the alert was made from
 	keys               map[string]bool   // the choices its buttons press
@@ -1187,7 +1190,7 @@ func (s *Server) onInstanceMarkedSeen(sess *term.Session, pane, agentInstanceID 
 	if al == nil || (s.notifier == nil && getSendAlertHook() == nil) {
 		return
 	}
-	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+	s.sendHandledReplacement(al, agentAddressForSession(sess, pane))
 }
 
 func (s *Server) currentPaneInstanceID(sess *term.Session, pane string) string {
@@ -1849,7 +1852,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
 				note := notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					URL: agentAddress(sess.ID, tr.Pane.ID), Tag: tag, Replace: true, Quiet: true, Kind: "handled",
+					URL: agentAddressForSession(sess, tr.Pane.ID), Tag: tag, Replace: true, Quiet: true, Kind: "handled",
 				}
 				s.replaceAlert(al.user, al, note, false)
 			}
@@ -1949,7 +1952,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		x, ok := rs.current(tr.Pane.ID)
 		return !ok || x.n != round
 	}
-	addr := agentAddress(sess.ID, tr.Pane.ID)
+	addr := agentAddressForSession(sess, tr.Pane.ID)
 	// Waiting no more: the alert on the devices is replaced, also while the
 	// session is looked at (that is often where it was answered).
 	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
@@ -2136,11 +2139,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				if !sent && upgraded {
 					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 				} else if sent && upgraded && doneCountN > 0 {
+					muxKind, muxName := sess.MuxSnapshot()
 					s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
 						tag:             tag,
 						user:            sess.OwnerID,
 						session:         sess.ID,
 						pane:            tr.Pane.ID,
+						hostID:          sess.HostID,
+						mux:             muxKind,
+						muxSession:      muxName,
 						subagent:        note.Subagent,
 						agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
 						taskEn:          who.taskEn,
@@ -2396,11 +2403,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true); out == notify.SendDropped {
 				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 			} else if doneCountN > 0 {
+				muxKind, muxName := sess.MuxSnapshot()
 				s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
 					tag:             tag,
 					user:            sess.OwnerID,
 					session:         sess.ID,
 					pane:            tr.Pane.ID,
+					hostID:          sess.HostID,
+					mux:             muxKind,
+					muxSession:      muxName,
 					subagent:        isSub,
 					agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
 					taskEn:          who.taskEn,
@@ -2816,10 +2827,43 @@ func (s *Server) endSessionAlerts(sess *term.Session) {
 	}
 }
 
-// agentAddress: where an alert about a herdr agent opens (the agents page,
-// at it).
+// agentAddress: where an alert about an agent opens (the agents page,
+// at it). Prefer agentAddressForSession when a live session is available so
+// the link also carries stable session identity (host, mux, mux_session).
 func agentAddress(session, pane string) string {
-	return "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
+	return agentAddressWithIdentity(session, pane, 0, "", "")
+}
+
+func agentAddressForSession(sess *term.Session, pane string) string {
+	if sess == nil {
+		return "/agents"
+	}
+	mux, muxSession := sess.MuxSnapshot()
+	return agentAddressWithIdentity(sess.ID, pane, sess.HostID, mux, muxSession)
+}
+
+func agentAddressForAlert(al *waitAlert) string {
+	if al == nil || al.session == "" {
+		return "/agents"
+	}
+	return agentAddressWithIdentity(al.session, al.pane, al.hostID, al.mux, al.muxSession)
+}
+
+func agentAddressWithIdentity(session, pane string, hostID int64, mux, muxSession string) string {
+	out := "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
+	if hostID > 0 && (mux == store.PersistHerdr || mux == store.PersistTmux) {
+		name := strings.TrimSpace(muxSession)
+		if mux == store.PersistHerdr && name == "" {
+			name = "default"
+		}
+		if mux == store.PersistHerdr || name != "" {
+			out += "&host=" + strconv.FormatInt(hostID, 10) + "&mux=" + url.QueryEscape(mux)
+			if name != "" {
+				out += "&mux_session=" + url.QueryEscape(name)
+			}
+		}
+	}
+	return out
 }
 
 // alertWaiting sends an actionable wait notification after reading the pane's
@@ -3006,12 +3050,16 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			stateSeq = hp.StateSeq
 		}
 	}
+	muxKind, muxName := sess.MuxSnapshot()
 	al := &waitAlert{
 		tag:        tag,
 		wait:       wait,
 		user:       sess.OwnerID,
 		session:    sess.ID,
 		pane:       tr.Pane.ID,
+		hostID:     sess.HostID,
+		mux:        muxKind,
+		muxSession: muxName,
 		agent:      tr.Pane.Agent,
 		taskEn:     who.taskEn,
 		taskZh:     who.taskZh,
@@ -3103,7 +3151,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		DetailZh:    inPageDetailLine(rawZh),
 		SummaryKind: notify.SummaryNeeds,
 		Subagent:    isSub,
-		URL:         agentAddress(sess.ID, tr.Pane.ID),
+		URL:         agentAddressForSession(sess, tr.Pane.ID),
 		Tag:         tag,
 		Distinct:    true, // (another wait than the last alert of this pane)
 		Quiet:       false,

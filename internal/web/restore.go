@@ -364,7 +364,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	}()
 
 	// Still there?
-	opts := term.StartOptions{Cols: t.Cols, Rows: t.Rows, Persistence: t.Kind, HostConfig: t.HostConfig, AttachOnly: true, IdleSince: idle}
+	opts := term.StartOptions{SessionID: t.SessionID, Cols: t.Cols, Rows: t.Rows, Persistence: t.Kind, HostConfig: t.HostConfig, AttachOnly: true, IdleSince: idle}
 	there, tmuxID, err := muxRunning(ctx, client, tabSock, t)
 	switch {
 	case ctx.Err() != nil:

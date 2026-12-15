@@ -1164,7 +1164,7 @@ func TestPermissionLaunchTokenSelfVerifyingAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testing.T) {
+func TestPermissionHerdrTokenSurvivesGatewayRestore(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	const herdrSock = "/tmp/herdr-restore-default.sock"
@@ -1181,7 +1181,7 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 	oldSessID := openResp.json()["id"].(string)
 	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
 
-	// Mint the signed Herdr launch token before gateway restart (bound to herdr socket + workspace + pane, NOT oldSessID).
+	// Mint the signed Herdr launch token before gateway restart (bound to herdr socket + workspace + pane).
 	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
 		OwnerID:        adminID,
 		HostID:         hostID,
@@ -1193,7 +1193,7 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		t.Fatalf("mintLaunchToken: %v", err)
 	}
 
-	// Simulate full gateway restart + tab restoration: restored Herdr tab gets a brand-new Corral web session ID.
+	// Simulate full gateway restart + tab restoration: restored Herdr tab keeps its pre-restart Corral web session ID.
 	h.restart()
 	h.restoreNow(h.kept())
 	if got := h.restored()["default"]; got != "restored" {
@@ -1203,25 +1203,25 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 	if len(tabs) != 1 {
 		t.Fatalf("expected 1 restored tab, got %+v", tabs)
 	}
-	newSessID := tabs[0].SessionID
-	if newSessID == "" || newSessID == oldSessID {
-		t.Fatalf("expected restored herdr tab to get a new web session id, old=%q new=%q", oldSessID, newSessID)
+	restoredID := tabs[0].SessionID
+	if restoredID != oldSessID {
+		t.Fatalf("expected restored herdr tab to keep web session id, old=%q restored=%q", oldSessID, restoredID)
 	}
-	restoredSess, err := h.srv.terms.Get(adminID, newSessID)
+	restoredSess, err := h.srv.terms.Get(adminID, restoredID)
 	if err != nil {
-		t.Fatalf("terms.Get restored session %q: %v", newSessID, err)
+		t.Fatalf("terms.Get restored session %q: %v", restoredID, err)
 	}
 	// Wait for watchHerdr to bind the restored session's herdr identity (socket_path) from discovery.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		sock, _ := restoredSess.CurrentHerdrIdentity()
-		if sock == herdrSock || h.srv.herdrSocks.get(newSessID) == herdrSock {
+		if sock == herdrSock || h.srv.herdrSocks.get(restoredID) == herdrSock {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if sock, _ := restoredSess.CurrentHerdrIdentity(); sock != herdrSock && h.srv.herdrSocks.get(newSessID) != herdrSock {
-		t.Fatalf("restored herdr session did not bind socket %q (identity=%q, herdrSocks=%q)", herdrSock, sock, h.srv.herdrSocks.get(newSessID))
+	if sock, _ := restoredSess.CurrentHerdrIdentity(); sock != herdrSock && h.srv.herdrSocks.get(restoredID) != herdrSock {
+		t.Fatalf("restored herdr session did not bind socket %q (identity=%q, herdrSocks=%q)", herdrSock, sock, h.srv.herdrSocks.get(restoredID))
 	}
 
 	// Deliver a PermissionRequest carrying the pre-restart token on the NEW gateway instance (empty launches cache).
@@ -1237,11 +1237,11 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 	}
 	h.srv.onCorraldPermissionRequest(refs, req)
 
-	// Card MUST route to the restored tab (under newSessID) for pane w1:p2, and NOT for wrong pane w1:p3.
+	// Card MUST route to the restored tab (under restoredID == oldSessID) for pane w1:p2, and NOT for wrong pane w1:p3.
 	var ans convoAnswer
 	h.srv.attachConversationPermission(restoredSess, "w1:p2", &convoState{agent: "claude"}, &ans)
 	if ans.PermissionRequest == nil || ans.PermissionRequest.ID != "req-herdr-restored-1" {
-		t.Fatalf("restored herdr tab (%s) did not receive card: %+v", newSessID, ans.PermissionRequest)
+		t.Fatalf("restored herdr tab (%s) did not receive card: %+v", restoredID, ans.PermissionRequest)
 	}
 	var ansWrongPane convoAnswer
 	h.srv.attachConversationPermission(restoredSess, "w1:p3", &convoState{agent: "claude"}, &ansWrongPane)
@@ -1249,9 +1249,9 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		t.Fatalf("restored herdr tab leaked card to wrong pane w1:p3: %+v", ansWrongPane.PermissionRequest)
 	}
 
-	// Authorization check via HTTP endpoint on newSessID passes (returns 409 hook_unavailable since test harness
+	// Authorization check via HTTP endpoint on restoredID passes (returns 409 hook_unavailable since test harness
 	// has no corrald attached, proving authorization succeeded instead of 404 not_found).
-	resp := admin.do("POST", "/api/sessions/"+newSessID+"/conversation/permission", map[string]any{
+	resp := admin.do("POST", "/api/sessions/"+restoredID+"/conversation/permission", map[string]any{
 		"request_id": "req-herdr-restored-1",
 		"pane":       "w1:p2",
 		"behavior":   "allow",
@@ -1261,12 +1261,106 @@ func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testin
 		t.Fatalf("expected hook_unavailable after authorization on restored tab, got %v", resp.json())
 	}
 	// Wrong pane on the restored tab still fails closed with 404.
-	respWrong := admin.do("POST", "/api/sessions/"+newSessID+"/conversation/permission", map[string]any{
+	respWrong := admin.do("POST", "/api/sessions/"+restoredID+"/conversation/permission", map[string]any{
 		"request_id": "req-herdr-restored-1",
 		"pane":       "w1:p3",
 		"behavior":   "allow",
 	})
 	mustStatus(t, respWrong, http.StatusNotFound, "wrong pane on restored herdr tab refused")
+}
+
+// Covers the path where the Corral web session ID genuinely must change across
+// a gateway restart (e.g. a browser reopens the Herdr session before restore
+// runs, taking over the persisted open_tabs record and receiving a new random
+// web session ID): pre-restart Herdr permission launch tokens still route and
+// authorize against the new session ID.
+func TestPermissionHerdrTokenSurvivesGatewayRestoreWithNewWebSessionID(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	const herdrSock = "/tmp/herdr-restore-takeover.sock"
+	const herdrDir = "/tmp/herdr-restore-takeover"
+	list := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + herdrSock + `","session_dir":"` + herdrDir + `"}]}`
+	_, rawHostID := pickerHost(t, h, admin, false, "password", list)
+	hostID := int64(rawHostID)
+
+	openResp := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "herdr", "name": ""},
+	})
+	mustStatus(t, openResp, 201, "open herdr session")
+	oldSessID := openResp.json()["id"].(string)
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	launchTok, err := h.srv.permHooks.mintLaunchToken(permLaunchTarget{
+		OwnerID:        adminID,
+		HostID:         hostID,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p2",
+	})
+	if err != nil {
+		t.Fatalf("mintLaunchToken: %v", err)
+	}
+
+	// Simulate gateway restart, then a browser takes over the Herdr session
+	// before StartRestore runs, minting a brand-new web session ID.
+	h.restart()
+	kept := h.kept()
+	reopenResp := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "herdr", "name": ""},
+	})
+	mustStatus(t, reopenResp, 201, "browser takeover herdr session")
+	newSessID := reopenResp.json()["id"].(string)
+	if newSessID == "" || newSessID == oldSessID {
+		t.Fatalf("expected browser takeover to mint a new web session id, old=%q new=%q", oldSessID, newSessID)
+	}
+	h.restoreNow(kept)
+	if got := h.restored()["default"]; got != "" {
+		t.Fatalf("taken-over herdr restore outcome = %q, want empty (gone)", got)
+	}
+	reopenedSess, err := h.srv.terms.Get(adminID, newSessID)
+	if err != nil {
+		t.Fatalf("terms.Get reopened session %q: %v", newSessID, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sock, _ := reopenedSess.CurrentHerdrIdentity()
+		if sock == herdrSock || h.srv.herdrSocks.get(newSessID) == herdrSock {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sock, _ := reopenedSess.CurrentHerdrIdentity(); sock != herdrSock && h.srv.herdrSocks.get(newSessID) != herdrSock {
+		t.Fatalf("reopened herdr session did not bind socket %q (identity=%q, herdrSocks=%q)", herdrSock, sock, h.srv.herdrSocks.get(newSessID))
+	}
+
+	refs := []gw.HostUserRef{{UserID: adminID, HostID: hostID}}
+	req := proto.PermissionRequestInfo{
+		ID:          "req-herdr-takeover-1",
+		LaunchToken: launchTok,
+		SessionID:   "77777777-7777-7777-7777-777777777777",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"echo takeover"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+		ExpiresAtMs: time.Now().Add(10 * time.Minute).UnixMilli(),
+	}
+	h.srv.onCorraldPermissionRequest(refs, req)
+
+	var ans convoAnswer
+	h.srv.attachConversationPermission(reopenedSess, "w1:p2", &convoState{agent: "claude"}, &ans)
+	if ans.PermissionRequest == nil || ans.PermissionRequest.ID != "req-herdr-takeover-1" {
+		t.Fatalf("reopened herdr tab (%s) did not receive card: %+v", newSessID, ans.PermissionRequest)
+	}
+	resp := admin.do("POST", "/api/sessions/"+newSessID+"/conversation/permission", map[string]any{
+		"request_id": "req-herdr-takeover-1",
+		"pane":       "w1:p2",
+		"behavior":   "allow",
+	})
+	mustStatus(t, resp, http.StatusConflict, "reopened herdr tab authorized to answer")
+	if gotErr := resp.json()["error"]; gotErr != "hook_unavailable" {
+		t.Fatalf("expected hook_unavailable after authorization on reopened tab, got %v", resp.json())
+	}
 }
 
 func TestPermissionHookSubagentSettingsAndLaunchFlag(t *testing.T) {

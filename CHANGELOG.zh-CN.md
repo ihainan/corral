@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:afcee5756d48 -->
+<!-- i18n-source: CHANGELOG.md sha256:6a653e962ed7 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -72,6 +72,10 @@
 
 ### 修复
 
+- 修复网关重启或部署后点击通知（或打开智能体深链接）「无反应」并静默落回上次打开智能体的问题：
+  - **重启恢复保留原会话编号**：`term.Manager.Start` 现支持在启动恢复阶段沿用 `store.OpenTab` 中已持久化的 32 位十六进制随机 `SessionID`，使重启后恢复的 `herdr` 与 `tmux` 会话编号保持不变（通知链接、`/t/<id>` 终端链接、通知撤回/替换 tag 以及持久化审批回执均可跨重启继续有效）；遇到编号冲突、记录被浏览器抢先接管或重建会话时仍分配新的随机编号。
+  - **智能体深链接附带稳定身份**：智能体通知链接（`agentAddressForSession` / `agentAddressForAlert`）、审批回执撤回链接、Peer 消息跳转链接、标签页/命令面板复制链接、状态栏跳转与终端「打开对话」链接在原有 `s` 与 `pane` 之外统一附带 `&host=<id>&mux=<herdr|tmux>&mux_session=<name>`。当 `s` 对不上当前会话时，智能体页仅在当前登录用户自己可访问的会话中按稳定身份找回目标智能体并刷新地址栏为当前编号。
+  - **目标不存在时明确提示**：当显式携带 `/agents?s=…` 的深链接（无论是直接打开 URL 还是经由 Service Worker `notificationclick` → `open` 消息触发）确实找不到对应会话时，页面现明确展示「这个智能体所在的会话已不存在。」及**返回列表**按钮（同时取消无关标签页的选中高亮），不再静默打开别的智能体；未携带 `s` 正常进入 `/agents` 时仍保持恢复上次打开或手机端列表的既有行为。
 - 被升级为 CLI 子智能体（Antigravity、Codex、Claude Code、Devin、OpenCode）的后台命令不再在对话顶栏后台胶囊与输入框上方运行条之间重复显示，也不再在顶栏状态后缀、侧边栏行计数与子项、会话卡片、手机后台面板、详情面板步进器及命令面板中被重复计数：`resolveHeaderBgBadge`、`countUncoveredLiveBgItems`、`isBgBadgeCoveredByRunningStrip`、`reconcileBgSummaryWithRunning`、`summarizeBgTasks`、`splitRowTasks`、`countBgWork` 与 `buildWorkItems` 现统一按同一套已升级任务标识规则比对（原命令 task ID 与升级后的子智能体 ID 任一匹配均视为同一项）。对话顶栏胶囊现仅反映运行条尚未覆盖的后台项：运行中数字仅计未被运行条覆盖的部分（运行条隐藏时全部计入，且不将已结束项计入运行中数字）；当运行中项已全部由运行条覆盖且仅剩已结束待查看项时，胶囊切换为无运行圆点的中性样式「已结束 N」（点击仍打开现有后台列表）；两者均无时不显示胶囊。
 - 下拉菜单、右键菜单与对话图片悬停预览（`ListboxSelect`、`Menu`/`MenuLayer` 弹出层及对话 `PicChip` 悬停卡片）不再被无关元素的滚动事件立即关闭——例如在「新智能体」对话框中聚焦含长路径的目录输入框后点击「在哪个会话里」下拉框时输入框失焦复位 `scrollLeft`，或后台侧栏列表与对话区自动滚动：捕获阶段滚动关闭现仅在文档滚动元素或触发器的严格祖先发生滚动时触发，弹出层自身内部滚动及与触发器无祖先关系的滚动容器不再误关菜单。
 - 运行状态条的计时前不再多出一个孤立的「·」。

@@ -107,6 +107,7 @@ export function buildPeerTitles<S extends { id: string; persistence?: string }>(
 export interface ConvoPeerInfo {
   session_id?: string
   pane?: string
+  host_id?: number
   title?: string
   host_name?: string
   persistence?: string
@@ -144,12 +145,31 @@ export function peerRefKey(pid?: number, start?: number): string {
 
 // Build a safe internal Corral /agents?... URL from validated Corral session
 // and pane ids (never from untrusted log strings).
-export function peerHref(sessionId: string, pane?: string): string {
+export function peerHref(
+  sessionId: string,
+  pane?: string,
+  identity?: { hostId?: number; persistence?: string; muxSession?: string },
+): string {
   const sid = sanitizePeerText(sessionId)
   if (!sid) return ''
   const q = new URLSearchParams({ s: sid })
   const p = sanitizePeerText(pane)
   if (p) q.set('pane', p)
+  if (
+    identity &&
+    typeof identity.hostId === 'number' &&
+    Number.isInteger(identity.hostId) &&
+    identity.hostId > 0 &&
+    (identity.persistence === 'herdr' || identity.persistence === 'tmux')
+  ) {
+    const raw = sanitizePeerText(identity.muxSession)
+    const norm = identity.persistence === 'herdr' && (!raw || raw === 'default') ? 'default' : raw
+    if (identity.persistence === 'herdr' || norm) {
+      q.set('host', String(identity.hostId))
+      q.set('mux', identity.persistence)
+      if (norm) q.set('mux_session', norm)
+    }
+  }
   return '/agents?' + q.toString()
 }
 
@@ -199,7 +219,13 @@ export function resolvePeerSender(input: {
   const pane = sanitizePeerText(info.pane) || undefined
   const sidebarName = sessionId && input.peerTitles ? sanitizePeerText(input.peerTitles.get(peerTargetKey(sessionId, pane))) : ''
   const name = sidebarName || sanitizePeerText(info.title)
-  const href = sessionId ? peerHref(sessionId, pane) : ''
+  const href = sessionId
+    ? peerHref(sessionId, pane, {
+        hostId: info.host_id,
+        persistence: info.persistence,
+        muxSession: info.mux_session,
+      })
+    : ''
   if (!name || !sessionId || !href) {
     return { kind: 'unknown', name: rawFrom || '?' }
   }

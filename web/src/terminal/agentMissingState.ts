@@ -10,6 +10,7 @@ export type MissingAgentViewKind =
   | 'holding'
   | 'not_back_yet'
   | 'ended'
+  | 'session_gone'
   | 'empty_tabs'
   | 'empty_sessions'
 
@@ -31,6 +32,7 @@ export interface MissingAgentViewInput {
   gaveUp: boolean
   closedLocally: boolean
   nonFocusedEnded: boolean
+  explicitMissing?: boolean
 }
 
 export function classifyMissingAgentView(opts: MissingAgentViewInput): MissingAgentViewKind | null {
@@ -51,6 +53,7 @@ export function classifyMissingAgentView(opts: MissingAgentViewInput): MissingAg
   }
   if (opts.waiting) return 'waiting'
   if (opts.holding) return 'holding'
+  if (opts.explicitMissing) return 'session_gone'
   const viewingMissingAgent = opts.hasPick && (opts.stack ? opts.screen === 'chat' : opts.hasFrontTab)
   if (viewingMissingAgent) {
     const confirmedEnded =

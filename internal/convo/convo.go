@@ -153,6 +153,7 @@ type PeerRef struct {
 type PeerInfo struct {
 	SessionID   string `json:"session_id"`
 	Pane        string `json:"pane,omitempty"`
+	HostID      int64  `json:"host_id,omitempty"`
 	Title       string `json:"title"`
 	HostName    string `json:"host_name,omitempty"`
 	Persistence string `json:"persistence,omitempty"`

@@ -211,8 +211,8 @@ func TestRestoreAfterRestart(t *testing.T) {
 	for _, tb := range all {
 		names[tb.Name] = tb.SessionID
 	}
-	if len(all) != 2 || names["work"] != work || work == byName["work"].SessionID || names["other"] != otherID || names["nothere"] != "" {
-		t.Fatalf("records %+v (work running as %s)", all, work)
+	if len(all) != 2 || names["work"] != work || work != byName["work"].SessionID || names["other"] != otherID || otherID == byName["other"].SessionID || names["nothere"] != "" {
+		t.Fatalf("records %+v (work running as %s, want %s; other running as %s, old %s)", all, work, byName["work"].SessionID, otherID, byName["other"].SessionID)
 	}
 	for _, tb := range all {
 		if tb.Name == "work" && (tb.IdleSince == 0 || tb.IdleSince != byName["work"].IdleSince) {
@@ -280,6 +280,10 @@ func TestRestoreHerdr(t *testing.T) {
 	if all := h.tabs(); len(all) != 3 {
 		t.Fatalf("records %+v", all)
 	}
+	beforeByName := map[string]string{}
+	for _, tb := range h.tabs() {
+		beforeByName[tb.Name] = tb.SessionID
+	}
 	h.restart()
 	before := len(srv.Commands())
 	h.restoreNow(h.kept())
@@ -304,6 +308,9 @@ func TestRestoreHerdr(t *testing.T) {
 	for _, tb := range all {
 		if tb.HerdrDefault != (tb.Name == "default") {
 			t.Errorf("default as recorded? %+v", tb)
+		}
+		if tb.SessionID != beforeByName[tb.Name] {
+			t.Errorf("herdr %q session id changed on restore: got %q, want %q", tb.Name, tb.SessionID, beforeByName[tb.Name])
 		}
 	}
 }
@@ -424,5 +431,69 @@ func TestRestoreBusyKeepsRecordAndMinCapRestores(t *testing.T) {
 	}
 	if after := h.tabs(); len(after) != 1 || after[0].SessionID != running[0].ID {
 		t.Fatalf("records after restore at min cap: %+v (running %s)", after, running[0].ID)
+	}
+}
+
+// Restoring a record whose persisted session_id is malformed (not a 32-hex
+// random ID) or already occupied in term.Manager allocates a fresh random ID
+// instead of reusing the colliding/invalid one.
+func TestRestoreRegeneratesSessionIDOnInvalidOrConflict(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	_, id := pickerHost(t, h, admin, true, "password")
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": id,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "tmux work")
+	origTab := h.tabs()[0]
+	h.restart()
+
+	// Replace stored session_id with a non-random/short value: restore must mint a fresh 32-hex ID.
+	badTab := *origTab
+	badTab.SessionID = "short-non-random"
+	if err := h.store.ReplaceTab(context.Background(), origTab.SessionID, &badTab, h.srv.auth.LoginRule(), func(*store.Host) bool { return true }); err != nil {
+		t.Fatalf("ReplaceTab bad id: %v", err)
+	}
+	h.restoreNow(h.kept())
+	if got := h.restored()["work"]; got != "restored" {
+		t.Fatalf("restore bad id outcome = %q, want restored", got)
+	}
+	afterBad := h.tabs()
+	if len(afterBad) != 1 || afterBad[0].SessionID == badTab.SessionID || len(afterBad[0].SessionID) != 32 {
+		t.Fatalf("expected fresh 32-hex ID on invalid stored ID, got %+v", afterBad)
+	}
+
+	// Simulate an ID conflict: another user's open session already holds the
+	// same ID in term.Manager, so restore must NOT reuse or overwrite it.
+	validID := afterBad[0].SessionID
+	h.restart()
+	bob := h.member(admin, "bob")
+	_, bobHostID := pickerHost(t, h, bob, true, "password")
+	bobOpen := bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": bobHostID,
+		"open":    map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, bobOpen, 201, "bob shell")
+	bobSessID := bobOpen.json()["id"].(string)
+
+	// Point admin's persisted open_tab to bob's live session ID to force a manager collision.
+	conflictTab := *afterBad[0]
+	conflictTab.SessionID = bobSessID
+	if err := h.store.ReplaceTab(context.Background(), validID, &conflictTab, h.srv.auth.LoginRule(), func(*store.Host) bool { return true }); err != nil {
+		t.Fatalf("ReplaceTab conflict id: %v", err)
+	}
+	h.restoreNow(h.kept())
+	adminRunning := h.terms.List(origTab.OwnerID)
+	if len(adminRunning) != 1 {
+		t.Fatalf("expected 1 restored admin session, got %+v", adminRunning)
+	}
+	if adminRunning[0].ID == bobSessID || len(adminRunning[0].ID) != 32 {
+		t.Fatalf("expected fresh 32-hex ID on conflict with %q, got %q", bobSessID, adminRunning[0].ID)
+	}
+	// Bob's session must remain untouched under bobSessID.
+	bobUID := int64(bob.do("GET", "/api/me", nil).json()["id"].(float64))
+	if _, err := h.terms.Get(bobUID, bobSessID); err != nil {
+		t.Fatalf("bob session %q clobbered by conflict restore: %v", bobSessID, err)
 	}
 }

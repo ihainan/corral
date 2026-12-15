@@ -58,7 +58,7 @@ import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenReque
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
-import { agentKey, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
+import { agentKey, buildAgentAddress, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
@@ -298,9 +298,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   useEffect(() => {
     const q = new URLSearchParams(location.search)
     if (watch || q.get('convo') !== '1') return
-    const to = new URLSearchParams({ s: id })
-    if (q.get('pane')) to.set('pane', q.get('pane')!)
-    navigate('/agents?' + to, true)
+    navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
   }, [id, watch])
   useEffect(() => {
     if (!watch) adoptComposer(id, composerWasOpen(id))
@@ -567,9 +565,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (location.pathname !== '/t/' + id) return
       if (q.get('convo') === '1') {
         // (From before the agents page: there, at that agent.)
-        const to = new URLSearchParams({ s: id })
-        if (q.get('pane')) to.set('pane', q.get('pane')!)
-        return navigate('/agents?' + to, true)
+        return navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
       }
       if (q.get('pane')) {
         paneTries.current = { pane: '', n: 0, busy: false }
@@ -1938,9 +1934,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (q.get('reply')) setWantReply(q.get('reply'))
       if (q.get('convo') === '1') {
         // (From before the agents page: there, at that agent.)
-        const to = new URLSearchParams({ s: id })
-        if (q.get('pane')) to.set('pane', q.get('pane')!)
-        navigate('/agents?' + to, true)
+        navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3084,7 +3078,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const moreItems = (): (MenuItem | null)[] => watch ? watchItems() : [
     // Conversation view for any recognized agent in this session (herdr or tmux).
     chatTarget
-      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane })) }
+      ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate(buildAgentAddress({ s: chatTarget.s, pane: chatTarget.pane, session: info })) }
       : null,
     { label: t('term.upload'), icon: <ImagePlus size={16} />, onSelect: () => fileRef.current?.click() },
     ended ? null : { label: t('files.menu'), icon: <FolderOpen size={16} />, onSelect: openFiles },
@@ -3630,7 +3624,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           <button
             type="button"
             className="icon-btn term-chat-btn"
-            onClick={() => navigate('/agents?' + new URLSearchParams({ s: chatTarget.s, pane: chatTarget.pane }))}
+            onClick={() => navigate(buildAgentAddress({ s: chatTarget.s, pane: chatTarget.pane, session: info }))}
             aria-label={t('convo.view.chat')}
             title={t('convo.view.chat')}
           >

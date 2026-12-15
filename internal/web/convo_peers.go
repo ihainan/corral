@@ -538,6 +538,7 @@ func (s *Server) buildHerdrPaneSlot(rs *term.Session, sock, pane string, procs [
 			info: convo.PeerInfo{
 				SessionID:   rs.ID,
 				Pane:        pane,
+				HostID:      rs.HostID,
 				Title:       title,
 				HostName:    sanitizePeerLabel(info.HostName, 120),
 				Persistence: "herdr",
@@ -649,6 +650,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 						entry: livePeerEntry{
 							info: convo.PeerInfo{
 								SessionID:   sess.ID,
+								HostID:      sess.HostID,
 								Title:       title,
 								HostName:    sanitizePeerLabel(info.HostName, 120),
 								Persistence: "tmux",

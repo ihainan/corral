@@ -2751,10 +2751,7 @@ func (s *Server) clearSubagentPermAlert(reqID string) {
 		return
 	}
 	tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, al.taskEn, al.taskZh, "", "", al.ctxEn, al.ctxZh)
-	targetURL := "/agents"
-	if al.session != "" {
-		targetURL = agentAddress(al.session, al.pane)
-	}
+	targetURL := agentAddressForAlert(al)
 	note := notify.Note{
 		Title:   tEn,
 		TitleZh: tZh,
@@ -3091,7 +3088,7 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 	approvalCountKey := ""
 	approvalCountN := 0
 	if parentSess != nil {
-		targetURL = agentAddress(parentSess.ID, parentPane)
+		targetURL = agentAddressForSession(parentSess, parentPane)
 		parentSessID = parentSess.ID
 	}
 	if kind == alertApprove && !isPlanConfirm {
@@ -3154,8 +3151,12 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		return
 	}
 	sessID := ""
+	var parentHostID int64
+	parentMux, parentMuxSession := "", ""
 	if parentSess != nil {
 		sessID = parentSess.ID
+		parentHostID = parentSess.HostID
+		parentMux, parentMuxSession = parentSess.MuxSnapshot()
 	}
 	al := &waitAlert{
 		tag:             tag,
@@ -3163,6 +3164,9 @@ func (s *Server) notifySubagentPermissionRequest(tgt permLaunchTarget, req proto
 		user:            tgt.OwnerID,
 		session:         sessID,
 		pane:            parentPane,
+		hostID:          parentHostID,
+		mux:             parentMux,
+		muxSession:      parentMuxSession,
 		taskEn:          who.taskEn,
 		taskZh:          who.taskZh,
 		ctxEn:           who.ctxEn,
