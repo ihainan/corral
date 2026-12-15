@@ -177,7 +177,7 @@ function createMockServerState() {
         name: '101',
         address: '10.0.0.101',
         port: 22,
-        username: 'ihainan',
+        username: 'dev',
         auth: 'key',
         credential_id: 1,
         host_key_trusted: true,
@@ -831,7 +831,7 @@ function createMockServerState() {
       }
 
       if (rest === 'files') {
-        const reqPath = url.searchParams.get('path') || '/home/ihainan'
+        const reqPath = url.searchParams.get('path') || '/home/dev'
         return sendJson(res, {
           path: reqPath,
           entries: [
@@ -1358,7 +1358,7 @@ try {
   })`)
   assert.ok(preLaunch.sessionText.includes('Work'), `default session must match current conversation sess-a2 (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirInputVal, CUR_CONVO_DIR, `real input must keep full absolute path (${JSON.stringify(preLaunch)})`)
-  assert.equal(preLaunch.dirDisplayText, '~/shared/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
+  assert.equal(preLaunch.dirDisplayText, '~/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirTitle, CUR_CONVO_DIR, 'dir title must contain full path')
   assert.equal(preLaunch.activeRole, 'radio', `initial focus must be on selected agent radio card (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.activeLabel, 'Codex', `last-used agent on host 1 (Codex) must be focused (${JSON.stringify(preLaunch)})`)
@@ -1453,7 +1453,7 @@ try {
     mobile: false,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
-        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', '~/shared/projects/corral-api'],
+        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', '~/projects/corral-api'],
       }),
     },
   })
@@ -1501,14 +1501,14 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
-  //     AND Item 7: ~/shared/projects/corral-api and /home/dev/projects/corral-api stay separate!
+  //     AND Item 7: ~/projects/corral-api and /home/dev/projects/corral-api stay separate!
   await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
   await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'recent dirs menu opened')
   const recentLabels = await evalJson(
     `[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim())`,
   )
   assert.ok(
-    recentLabels.includes('/home/dev/projects/corral-api') && recentLabels.includes('~/shared/projects/corral-api'),
+    recentLabels.includes('/home/dev/projects/corral-api') && recentLabels.includes('~/projects/corral-api'),
     `Item 7: ~/x and /home/<user>/x must NOT be merged in recent menu (${JSON.stringify(recentLabels)})`,
   )
   await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
@@ -1549,7 +1549,7 @@ try {
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-dir-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, '/home/ihainan/my   spaced   dir');
+    setter.call(inp, '/home/dev/my   spaced   dir');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     inp.blur();
   })()`)
