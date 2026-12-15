@@ -549,10 +549,10 @@ def main():
     # Each entry: (ms, kind, sid, meta_dict)
     cands = []
 
-    # 1. Claude files
+    # 1. Claude files (newest mtime wins across config dirs, tie-break by dir priority)
     if want_kind('claude'):
-        seen_cl = set()
-        for cfg_dir in claude_config_dirs():
+        best_cl = {}
+        for prio, cfg_dir in enumerate(claude_config_dirs()):
             base = os.path.join(cfg_dir, 'projects')
             if not os.path.isdir(base):
                 continue
@@ -565,30 +565,55 @@ def main():
                             if not ent.is_file() or not ent.name.endswith('.jsonl'):
                                 continue
                             sid = ent.name[:-6]
-                            if not UUID_RE.match(sid) or sid in seen_cl:
+                            if not UUID_RE.match(sid):
                                 continue
                             try:
                                 st = ent.stat()
                                 if st.st_size > 0:
+                                    mt_sec = int(st.st_mtime)
                                     ms = int(st.st_mtime * 1000)
-                                    if time_ok(ms):
-                                        seen_cl.add(sid)
-                                        cands.append((ms, 'claude', sid, {'path': ent.path, 'size': st.st_size}))
+                                    prev = best_cl.get(sid)
+                                    if prev is None or mt_sec > prev[0]:
+                                        best_cl[sid] = (mt_sec, prio, ms, ent.path, st.st_size)
                             except OSError:
                                 pass
                     except OSError:
                         pass
             except OSError:
                 pass
+        for sid, (_, _, ms, fpath, sz) in best_cl.items():
+            if time_ok(ms):
+                cands.append((ms, 'claude', sid, {'path': fpath, 'size': sz}))
 
-    # 2. Codex threads
+    # 2. Codex threads (newest mtime wins across homes; stream without fetching first_user_message)
     if want_kind('codex'):
-        seen_cx = set()
-        for home in codex_homes():
+        cx_homes = codex_homes()
+        best_cx_rollout = {}
+        if len(cx_homes) > 1:
+            for prio, home in enumerate(cx_homes):
+                sroot = os.path.join(home, 'sessions')
+                if not os.path.isdir(sroot):
+                    continue
+                for root, _, fnames in os.walk(sroot):
+                    for fn in fnames:
+                        if fn.startswith('rollout-') and fn.endswith('.jsonl'):
+                            m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', fn, re.I)
+                            if not m:
+                                continue
+                            fp = os.path.join(root, fn)
+                            try:
+                                mt = int(os.stat(fp).st_mtime)
+                            except OSError:
+                                continue
+                            k = m.group(1).lower()
+                            prev = best_cx_rollout.get(k)
+                            if prev is None or mt > prev[0]:
+                                best_cx_rollout[k] = (mt, prio, fp)
+        cx_best = {}
+        for prio, home in enumerate(cx_homes):
             db_path = find_codex_db(home)
             if not check_sqlite_db('codex', db_path):
                 continue
-            # Build rollout map lazily if needed
             rollout_by_sid = {}
             sess_root = os.path.join(home, 'sessions')
             con = None
@@ -600,11 +625,10 @@ def main():
                     add_warning('codex', 'db_error')
                     continue
                 sel_cols = ['id', 'cwd']
-                for cname in ('name', 'title', 'first_user_message', 'preview', 'source', 'thread_source', 'updated_at', 'updated_at_ms', 'recency_at', 'rollout_path'):
+                for cname in ('source', 'thread_source', 'updated_at', 'updated_at_ms', 'recency_at', 'rollout_path'):
                     sel_cols.append(cname if cname in cols else 'NULL')
                 where_arch = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
                 need_glob = 'rollout_path' not in cols
-                rows = list(con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch))
                 if need_glob and os.path.isdir(sess_root):
                     for root, _, fnames in os.walk(sess_root):
                         for fn in fnames:
@@ -612,44 +636,50 @@ def main():
                                 m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', fn, re.I)
                                 if m:
                                     rollout_by_sid[m.group(1).lower()] = os.path.join(root, fn)
-                for r in rows:
+                for r in con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch):
                     sid = str(r[0] or '')
-                    if not sid or sid in seen_cx or not UUID_RE.match(sid):
+                    if not sid or not UUID_RE.match(sid):
                         continue
-                    seen_cx.add(sid)
                     d = norm_dir(r[1])
                     if not d:
                         continue
-                    ms = to_ms(r[9]) or to_ms(r[10]) or to_ms(r[8])
-                    if not time_ok(ms):
-                        continue
-                    src = (r[6] or '').strip() if isinstance(r[6], str) else ''
-                    tsrc = (r[7] or '').strip() if isinstance(r[7], str) else ''
+                    ms = to_ms(r[5]) or to_ms(r[6]) or to_ms(r[4])
+                    src = (r[2] or '').strip() if isinstance(r[2], str) else ''
+                    tsrc = (r[3] or '').strip() if isinstance(r[3], str) else ''
                     is_auto = (src in ('exec', 'subagent') or src.startswith('{') or tsrc in ('subagent', 'guardian_review'))
                     if is_auto != want_auto:
                         continue
                     repo, wt = resolve_repo(d)
                     if not dir_proj_ok(d, repo):
                         continue
-                    rp = r[11] if isinstance(r[11], str) and os.path.isfile(r[11]) else rollout_by_sid.get(sid.lower(), '')
+                    rp = r[7] if isinstance(r[7], str) and os.path.isfile(r[7]) else rollout_by_sid.get(sid.lower(), '')
                     if not rp and os.path.isdir(sess_root):
                         for cand_p in glob.glob(os.path.join(sess_root, '*', '*', '*', 'rollout-*-' + sid + '.jsonl')):
                             if os.path.isfile(cand_p):
                                 rp = cand_p
                                 break
+                    cmp_sec = int(ms // 1000)
+                    if rp:
+                        try:
+                            cmp_sec = int(os.stat(rp).st_mtime)
+                        except OSError:
+                            pass
+                    if not rp and len(cx_homes) > 1:
+                        br = best_cx_rollout.get(sid.lower())
+                        if br is not None:
+                            rp = br[2]
+                            cmp_sec = br[0]
+                            if br[0] * 1000 > ms:
+                                ms = br[0] * 1000
                     if not rp:
                         continue
-                    name = clean(r[2], 120)
-                    title_col = clean(r[3], 120)
-                    first_col = clean(r[4], 200)
-                    prev_col = clean(r[5], 200)
-                    first = first_col or prev_col
-                    title = name or title_col or first
-                    last = prev_col if (prev_col and prev_col != first) else ''
-                    cands.append((ms, 'codex', sid, {
-                        'path': rp, 'dir': d, 'repo': repo, 'worktree': wt,
-                        'title': title, 'first': first, 'last': last, 'auto': is_auto,
-                    }))
+                    prev_cx = cx_best.get(sid)
+                    if prev_cx is not None and cmp_sec <= prev_cx[0]:
+                        continue
+                    cx_best[sid] = (cmp_sec, prio, ms, {
+                        'path': rp, 'db': db_path, 'dir': d, 'repo': repo, 'worktree': wt,
+                        'title': '', 'first': '', 'last': '', 'auto': is_auto,
+                    })
             except sqlite3.Error:
                 add_warning('codex', 'db_error')
             finally:
@@ -659,6 +689,15 @@ def main():
                         con.close()
                     except Exception:
                         pass
+        for sid, (cmp_sec, prio, ms, meta) in cx_best.items():
+            if len(cx_homes) > 1:
+                br = best_cx_rollout.get(sid.lower())
+                if br is not None and br[0] > cmp_sec:
+                    meta['path'] = br[2]
+                    if br[0] * 1000 > ms:
+                        ms = br[0] * 1000
+            if time_ok(ms):
+                cands.append((ms, 'codex', sid, meta))
 
     # 3. Antigravity
     if want_kind('agy') and not want_auto:
@@ -669,7 +708,7 @@ def main():
                 con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
                 active_con[0] = con
                 for sid, title_raw, preview_raw, mod, uris_raw in con.execute(
-                    """SELECT conversation_id, title, preview, last_modified_time, workspace_uris
+                    """SELECT conversation_id, substr(title, 1, 256), substr(preview, 1, 300), last_modified_time, workspace_uris
                        FROM conversation_summaries
                        WHERE COALESCE(parent_conversation_id, '') = ''
                          AND COALESCE(nesting_depth, 0) = 0
@@ -726,12 +765,12 @@ def main():
                 active_con[0] = con
                 has_ph = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_history'").fetchone() is not None
                 if has_ph:
-                    q_sql = """SELECT id, working_directory, title, last_activity_at,
-                                      (SELECT content FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id ASC LIMIT 1),
-                                      (SELECT content FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id DESC LIMIT 1)
+                    q_sql = """SELECT id, working_directory, substr(title, 1, 256), last_activity_at,
+                                      (SELECT substr(content, 1, 300) FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id ASC LIMIT 1),
+                                      (SELECT substr(content, 1, 300) FROM prompt_history p WHERE p.session_id = s.id AND COALESCE(p.is_shell, 0) = 0 ORDER BY p.id DESC LIMIT 1)
                                FROM sessions s WHERE COALESCE(hidden, 0) = 0"""
                 else:
-                    q_sql = "SELECT id, working_directory, title, last_activity_at, '', '' FROM sessions WHERE COALESCE(hidden, 0) = 0"
+                    q_sql = "SELECT id, working_directory, substr(title, 1, 256), last_activity_at, '', '' FROM sessions WHERE COALESCE(hidden, 0) = 0"
                 for sid, cwd, title_raw, act, first_raw, last_raw in con.execute(q_sql):
                     if not sid or not DEVIN_ID_RE.match(str(sid)):
                         continue
@@ -857,10 +896,42 @@ def main():
 
     dv_con = None
     oc_con = None
+    cx_cons = {}
+    cx_cols_by_db = {}
     oc_has_p2 = False
     last_done = (cur_ms, cur_k, cur_id) if cursor else None
     CHUNK = 262144
     MAX_LINE = min(4 << 20, max(CHUNK, max_bytes // 2))
+
+    def fill_codex_hit_meta(meta, sid):
+        dbp = meta.get('db')
+        if not dbp or meta.get('title') or meta.get('first'):
+            return
+        try:
+            con = cx_cons.get(dbp)
+            if con is None:
+                con = sqlite3.connect('file:' + urllib.parse.quote(dbp) + '?mode=ro', uri=True, timeout=2)
+                cx_cons[dbp] = con
+                cx_cols_by_db[dbp] = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
+            cols = cx_cols_by_db.get(dbp, set())
+            sel = [
+                'substr(name, 1, 256)' if 'name' in cols else 'NULL',
+                'substr(title, 1, 256)' if 'title' in cols else 'NULL',
+                'substr(first_user_message, 1, 300)' if 'first_user_message' in cols else 'NULL',
+                'substr(preview, 1, 300)' if 'preview' in cols else 'NULL',
+            ]
+            row = con.execute('SELECT ' + ', '.join(sel) + ' FROM threads WHERE id = ?', (sid,)).fetchone()
+            if row:
+                nm = clean(row[0], 120)
+                tc = clean(row[1], 120)
+                fc = clean(row[2], 200)
+                pc = clean(row[3], 200)
+                first = fc or pc
+                meta['first'] = first
+                meta['title'] = nm or tc or first
+                meta['last'] = pc if (pc and pc != first) else ''
+        except sqlite3.Error:
+            pass
     try:
         for ms, wm_ms, kind, sid, meta, start_off, start_skip, is_resumed in worklist:
             if probed_count > 0:
@@ -919,21 +990,11 @@ def main():
                         while True:
                             made_progress = (probed_count > 1) or (body_off > start_off)
                             over_budget = (bytes_read >= max_bytes) or ((time.monotonic() - t0) >= soft_sec)
-                            if over_budget:
-                                if made_progress:
-                                    paused = True
-                                    paused_off = body_off
-                                    paused_skip = in_skip
-                                    break
-                                if carry:
-                                    # First line of the batch exhausted budget without newline: skip & advance.
-                                    skipped_long = True
-                                    body_off += len(carry)
-                                    carry = b''
-                                    paused = True
-                                    paused_off = body_off
-                                    paused_skip = True
-                                    break
+                            if over_budget and made_progress:
+                                paused = True
+                                paused_off = body_off
+                                paused_skip = in_skip
+                                break
                             rem = max_bytes - bytes_read
                             read_sz = min(CHUNK, max(65536, rem)) if rem > 0 else CHUNK
                             raw = f.read(read_sz)
@@ -1005,6 +1066,8 @@ def main():
                     continue
 
                 if found_hit is not None:
+                    if kind == 'codex':
+                        fill_codex_hit_meta(meta, sid)
                     hits.append({
                         'id': sid, 'kind': kind, 'dir': meta['dir'], 'repo': meta['repo'], 'worktree': meta['worktree'],
                         'ms': ms, 'title': meta['title'], 'first': meta['first'], 'last': meta['last'], 'auto': meta['auto'],
@@ -1030,40 +1093,39 @@ def main():
                     paused = False
                     paused_seq = start_off
                     msgs_done = 0
-                    i = start_off
-                    while i < len(chain):
+                    for i in range(start_off, len(chain)):
                         if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
                             paused = True
                             paused_seq = i
                             break
-                        part = chain[i:i + 50]
-                        q = 'SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND node_id IN (' + ','.join('?' * len(part)) + ')'
-                        by_id = dict(dv_con.execute(q, [sid] + part))
-                        for offset_j, nid in enumerate(part):
-                            cur_idx = i + offset_j
-                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
-                                paused = True
-                                paused_seq = cur_idx
-                                break
-                            msgs_done += 1
-                            raw_msg = by_id.get(nid)
-                            if not isinstance(raw_msg, str):
-                                continue
-                            raw_b = raw_msg.encode('utf-8', 'ignore')
-                            add_read(len(raw_b))
-                            if not all(rx.search(raw_b) for rx in byte_rxs):
-                                continue
-                            try:
-                                m = json.loads(raw_msg)
-                            except Exception:
-                                continue
-                            ext = extract_devin_msg(m)
-                            if ext and match_tokens_text(ext[1], tokens):
-                                found_hit = (ext[0], make_snippet(ext[1], tokens, 200), 'node:' + str(nid))
-                                break
-                        if found_hit is not None or paused:
+                        msgs_done += 1
+                        nid = chain[i]
+                        r = dv_con.execute(
+                            'SELECT CASE WHEN length(CAST(chat_message AS BLOB)) <= 1048576 THEN chat_message ELSE NULL END, '
+                            'CASE WHEN length(CAST(chat_message AS BLOB)) > 1048576 THEN 1 ELSE 0 END '
+                            'FROM message_nodes WHERE session_id = ? AND node_id = ?',
+                            (sid, nid),
+                        ).fetchone()
+                        if not r:
+                            continue
+                        raw_msg, too_big = r[0], r[1]
+                        if too_big:
+                            skipped_long = True
+                            continue
+                        if not isinstance(raw_msg, str):
+                            continue
+                        raw_b = raw_msg.encode('utf-8', 'ignore')
+                        add_read(len(raw_b))
+                        if not all(rx.search(raw_b) for rx in byte_rxs):
+                            continue
+                        try:
+                            m = json.loads(raw_msg)
+                        except Exception:
+                            continue
+                        ext = extract_devin_msg(m)
+                        if ext and match_tokens_text(ext[1], tokens):
+                            found_hit = (ext[0], make_snippet(ext[1], tokens, 200), 'node:' + str(nid))
                             break
-                        i += len(part)
                     if found_hit is not None:
                         hits.append({
                             'id': sid, 'kind': 'devin', 'dir': meta['dir'], 'repo': meta['repo'], 'worktree': meta['worktree'],
@@ -1092,75 +1154,170 @@ def main():
                     msgs_done = 0
                     is_v2 = bool(meta.get('v2'))
                     if is_v2:
-                        sql = "SELECT id, type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq ASC, time_created ASC LIMIT -1 OFFSET ?"
-                        for offset_j, (mid, mtype, mdata) in enumerate(oc_con.execute(sql, (sid, start_off))):
-                            cur_idx = start_off + offset_j
-                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
-                                paused = True
-                                paused_seq = cur_idx
-                                break
-                            msgs_done += 1
-                            if not isinstance(mdata, str):
-                                continue
-                            add_read(len(mdata.encode('utf-8', 'ignore')))
-                            try:
-                                dobj = json.loads(mdata)
-                            except Exception:
-                                continue
-                            if not isinstance(dobj, dict):
-                                continue
-                            texts = []
-                            if mtype == 'user':
-                                if isinstance(dobj.get('text'), str) and dobj['text'].strip():
-                                    texts.append(dobj['text'].strip())
-                            else:
-                                items = dobj.get('content') or []
-                                if oc_has_p2 and not items:
-                                    for (pdata,) in oc_con.execute('SELECT data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal', (sid, mid)):
-                                        if isinstance(pdata, str):
-                                            add_read(len(pdata.encode('utf-8', 'ignore')))
-                                            try:
-                                                items.append(json.loads(pdata))
-                                            except Exception:
-                                                pass
-                                for it in items:
-                                    if isinstance(it, dict) and it.get('type') == 'text' and isinstance(it.get('text'), str) and it['text'].strip():
-                                        texts.append(it['text'].strip())
-                            joined = '\n'.join(texts)
-                            if joined and match_tokens_text(joined, tokens):
-                                found_hit = (mtype, make_snippet(joined, tokens, 200), 'msg:' + str(mid))
-                                break
-                    else:
-                        sql = 'SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT -1 OFFSET ?'
-                        for offset_j, (mid, mdata) in enumerate(oc_con.execute(sql, (sid, start_off))):
-                            cur_idx = start_off + offset_j
-                            if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
-                                paused = True
-                                paused_seq = cur_idx
-                                break
-                            msgs_done += 1
-                            try:
-                                mo = json.loads(mdata) if isinstance(mdata, str) else {}
-                            except Exception:
-                                continue
-                            role = mo.get('role') if isinstance(mo, dict) else ''
-                            if role not in ('user', 'assistant'):
-                                continue
-                            texts = []
-                            for (pdata,) in oc_con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC', (sid, mid)):
-                                if not isinstance(pdata, str):
+                        sql = (
+                            "SELECT id, type, "
+                            "CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, "
+                            "CASE WHEN length(CAST(data AS BLOB)) > 1048576 THEN 1 ELSE 0 END "
+                            "FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') "
+                            "ORDER BY seq ASC, time_created ASC LIMIT -1 OFFSET ?"
+                        )
+                        msg_cur = oc_con.execute(sql, (sid, start_off))
+                        offset_j = 0
+                        try:
+                            while True:
+                                cur_idx = start_off + offset_j
+                                if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                                    paused = True
+                                    paused_seq = cur_idx
+                                    break
+                                mrow = msg_cur.fetchone()
+                                if mrow is None:
+                                    break
+                                offset_j += 1
+                                msgs_done += 1
+                                mid, mtype, mdata, m_big = mrow
+                                if m_big:
+                                    skipped_long = True
                                     continue
-                                add_read(len(pdata.encode('utf-8', 'ignore')))
+                                if not isinstance(mdata, str):
+                                    continue
+                                add_read(len(mdata.encode('utf-8', 'ignore')))
                                 try:
-                                    po = json.loads(pdata)
+                                    dobj = json.loads(mdata)
                                 except Exception:
                                     continue
-                                if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
-                                    texts.append(po['text'].strip())
-                            joined = '\n'.join(texts)
-                            if joined and match_tokens_text(joined, tokens):
-                                found_hit = (role, make_snippet(joined, tokens, 200), 'msg:' + str(mid))
-                                break
+                                if not isinstance(dobj, dict):
+                                    continue
+                                texts = []
+                                part_paused = False
+                                if mtype == 'user':
+                                    if isinstance(dobj.get('text'), str) and dobj['text'].strip():
+                                        texts.append(dobj['text'].strip())
+                                else:
+                                    items = dobj.get('content') or []
+                                    if oc_has_p2 and not items:
+                                        pcur = oc_con.execute(
+                                            'SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, '
+                                            'CASE WHEN length(CAST(data AS BLOB)) > 1048576 THEN 1 ELSE 0 END '
+                                            'FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal',
+                                            (sid, mid),
+                                        )
+                                        try:
+                                            while True:
+                                                if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                                                    part_paused = True
+                                                    break
+                                                prow = pcur.fetchone()
+                                                if prow is None:
+                                                    break
+                                                pdata, p_big = prow
+                                                if p_big:
+                                                    skipped_long = True
+                                                    continue
+                                                if isinstance(pdata, str):
+                                                    add_read(len(pdata.encode('utf-8', 'ignore')))
+                                                    try:
+                                                        items.append(json.loads(pdata))
+                                                    except Exception:
+                                                        pass
+                                        finally:
+                                            pcur.close()
+                                    for it in items:
+                                        if isinstance(it, dict) and it.get('type') == 'text' and isinstance(it.get('text'), str) and it['text'].strip():
+                                            texts.append(it['text'].strip())
+                                joined = '\n'.join(texts)
+                                if joined and match_tokens_text(joined, tokens):
+                                    found_hit = (mtype, make_snippet(joined, tokens, 200), 'msg:' + str(mid))
+                                    break
+                                if part_paused:
+                                    paused = True
+                                    if probed_count == 1 and msgs_done == 1:
+                                        skipped_long = True
+                                        paused_seq = cur_idx + 1
+                                    else:
+                                        paused_seq = cur_idx
+                                    break
+                        finally:
+                            msg_cur.close()
+                    else:
+                        sql = (
+                            'SELECT id, '
+                            'CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, '
+                            'CASE WHEN length(CAST(data AS BLOB)) > 1048576 THEN 1 ELSE 0 END '
+                            'FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT -1 OFFSET ?'
+                        )
+                        msg_cur = oc_con.execute(sql, (sid, start_off))
+                        offset_j = 0
+                        try:
+                            while True:
+                                cur_idx = start_off + offset_j
+                                if not (probed_count == 1 and msgs_done == 0) and (bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec):
+                                    paused = True
+                                    paused_seq = cur_idx
+                                    break
+                                mrow = msg_cur.fetchone()
+                                if mrow is None:
+                                    break
+                                offset_j += 1
+                                msgs_done += 1
+                                mid, mdata, m_big = mrow
+                                if m_big:
+                                    skipped_long = True
+                                    continue
+                                if isinstance(mdata, str):
+                                    add_read(len(mdata.encode('utf-8', 'ignore')))
+                                try:
+                                    mo = json.loads(mdata) if isinstance(mdata, str) else {}
+                                except Exception:
+                                    continue
+                                role = mo.get('role') if isinstance(mo, dict) else ''
+                                if role not in ('user', 'assistant'):
+                                    continue
+                                texts = []
+                                part_paused = False
+                                pcur = oc_con.execute(
+                                    'SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, '
+                                    'CASE WHEN length(CAST(data AS BLOB)) > 1048576 THEN 1 ELSE 0 END '
+                                    'FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC',
+                                    (sid, mid),
+                                )
+                                try:
+                                    while True:
+                                        if bytes_read >= max_bytes or (time.monotonic() - t0) >= soft_sec:
+                                            part_paused = True
+                                            break
+                                        prow = pcur.fetchone()
+                                        if prow is None:
+                                            break
+                                        pdata, p_big = prow
+                                        if p_big:
+                                            skipped_long = True
+                                            continue
+                                        if not isinstance(pdata, str):
+                                            continue
+                                        add_read(len(pdata.encode('utf-8', 'ignore')))
+                                        try:
+                                            po = json.loads(pdata)
+                                        except Exception:
+                                            continue
+                                        if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
+                                            texts.append(po['text'].strip())
+                                finally:
+                                    pcur.close()
+                                joined = '\n'.join(texts)
+                                if joined and match_tokens_text(joined, tokens):
+                                    found_hit = (role, make_snippet(joined, tokens, 200), 'msg:' + str(mid))
+                                    break
+                                if part_paused:
+                                    paused = True
+                                    if probed_count == 1 and msgs_done == 1:
+                                        skipped_long = True
+                                        paused_seq = cur_idx + 1
+                                    else:
+                                        paused_seq = cur_idx
+                                    break
+                        finally:
+                            msg_cur.close()
                     if found_hit is not None:
                         hits.append({
                             'id': sid, 'kind': 'opencode', 'dir': meta['dir'], 'repo': meta['repo'], 'worktree': meta['worktree'],
@@ -1179,7 +1336,7 @@ def main():
             last_done = (wm_ms, kind, sid)
     finally:
         active_con[0] = None
-        for c_obj in (dv_con, oc_con):
+        for c_obj in [dv_con, oc_con] + list(cx_cons.values()):
             if c_obj is not None:
                 try:
                     c_obj.close()

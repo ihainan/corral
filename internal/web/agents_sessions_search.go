@@ -990,9 +990,8 @@ claude_oldest = 0
 claude_auto_count = 0
 
 if want_kind('claude'):
-    files = []
-    seen_sid = set()
-    for cfg_dir in claude_config_dirs():
+    best_cl = {}
+    for prio, cfg_dir in enumerate(claude_config_dirs()):
         base = os.path.join(cfg_dir, 'projects')
         if not os.path.isdir(base):
             continue
@@ -1010,15 +1009,19 @@ if want_kind('claude'):
                         try:
                             st = ent.stat()
                             if st.st_size > 0:
+                                mtime_sec = int(st.st_mtime)
                                 mtime_ms = int(st.st_mtime * 1000)
                                 mtime_ns = getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9))
-                                files.append((mtime_ms, sid, ent.path, st.st_size, mtime_ns))
+                                prev = best_cl.get(sid)
+                                if prev is None or mtime_sec > prev[0]:
+                                    best_cl[sid] = (mtime_sec, prio, mtime_ms, ent.path, st.st_size, mtime_ns)
                         except OSError:
                             pass
                 except OSError:
                     pass
         except OSError:
             pass
+    files = [(v[2], sid, v[3], v[4], v[5]) for sid, v in best_cl.items()]
     files.sort(key=lambda x: (-x[0], x[1], x[2]))
     seen_known_idxs = set()
     out_bytes = 0
@@ -1028,9 +1031,6 @@ if want_kind('claude'):
 
     claude_soft_out = max(32768, max_out - (73728 if (not want_kinds or len(want_kinds) > 1) else 16384))
     for mtime_ms, sid, fpath, sz, mtime_ns in files:
-        if sid in seen_sid:
-            continue
-        seen_sid.add(sid)
         kinfo = known.get(fpath)
         if use_cache and kinfo is not None and kinfo[1] == sz and kinfo[2] == mtime_ns:
             seen_known_idxs.add(kinfo[0])
@@ -1118,9 +1118,30 @@ def note_oldest(ms):
 
 # 2. Codex (~/.codex/state_<n>.sqlite)
 if want_kind('codex'):
-    seen_cx = set()
-    cx_items = []
-    for home in codex_homes():
+    cx_homes = codex_homes()
+    best_cx_rollout = {}
+    if len(cx_homes) > 1:
+        for prio, home in enumerate(cx_homes):
+            sroot = os.path.join(home, 'sessions')
+            if not os.path.isdir(sroot):
+                continue
+            for root, _, fnames in os.walk(sroot):
+                for fn in fnames:
+                    if fn.startswith('rollout-') and fn.endswith('.jsonl'):
+                        m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', fn, re.I)
+                        if not m:
+                            continue
+                        fp = os.path.join(root, fn)
+                        try:
+                            mt = int(os.stat(fp).st_mtime)
+                        except OSError:
+                            continue
+                        k = m.group(1).lower()
+                        prev = best_cx_rollout.get(k)
+                        if prev is None or mt > prev[0]:
+                            best_cx_rollout[k] = (mt, prio, fp)
+    cx_best = {}
+    for prio, home in enumerate(cx_homes):
         db_path = find_codex_db(home)
         if not check_sqlite_db('codex', db_path):
             continue
@@ -1132,18 +1153,54 @@ if want_kind('codex'):
                 add_warning('codex', 'db_error')
                 continue
             sel_cols = ['id', 'cwd']
-            for cname in ('name', 'title', 'first_user_message', 'preview', 'source', 'thread_source', 'updated_at', 'updated_at_ms', 'recency_at'):
-                sel_cols.append(cname if cname in cols else 'NULL')
+            col_exprs = (
+                ('name', 'substr(name, 1, 256)'),
+                ('title', 'substr(title, 1, 256)'),
+                ('first_user_message', 'substr(first_user_message, 1, 300)'),
+                ('preview', 'substr(preview, 1, 300)'),
+                ('source', 'source'),
+                ('thread_source', 'thread_source'),
+                ('updated_at', 'updated_at'),
+                ('updated_at_ms', 'updated_at_ms'),
+                ('recency_at', 'recency_at'),
+                ('rollout_path', 'rollout_path'),
+            )
+            for cname, expr in col_exprs:
+                sel_cols.append(expr if cname in cols else 'NULL')
+            sql_params = []
+            tok_sql_count = 0
+            if tokens and ('first_user_message' in cols or 'preview' in cols):
+                full_parts = []
+                if 'first_user_message' in cols:
+                    full_parts.append("COALESCE(first_user_message, '')")
+                if 'preview' in cols:
+                    full_parts.append("COALESCE(preview, '')")
+                full_expr = " || ' ' || ".join(full_parts) if len(full_parts) > 1 else full_parts[0]
+                for tok in tokens:
+                    sel_cols.append('(instr(lower(' + full_expr + '), ?) > 0)')
+                    sql_params.append(tok)
+                    tok_sql_count += 1
             where_arch = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
-            for r in con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch):
+            for r in con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch, sql_params):
                 sid = r[0]
-                if not sid or sid in seen_cx or not UUID_RE.match(str(sid)):
+                if not sid or not UUID_RE.match(str(sid)):
                     continue
-                seen_cx.add(sid)
+                sid_s = str(sid)
                 d = norm_dir(r[1])
                 if not d:
                     continue
                 ms = to_ms(r[9]) or to_ms(r[10]) or to_ms(r[8])
+                cmp_sec = int(ms // 1000)
+                if len(cx_homes) > 1:
+                    rp = r[11] if isinstance(r[11], str) else ''
+                    if rp and os.path.isfile(rp):
+                        try:
+                            cmp_sec = int(os.stat(rp).st_mtime)
+                        except OSError:
+                            pass
+                prev_cx = cx_best.get(sid_s)
+                if prev_cx is not None and cmp_sec <= prev_cx[0]:
+                    continue
                 repo, wt = resolve_repo(d)
                 note_project(repo, ms)
                 src = (r[6] or '').strip() if isinstance(r[6], str) else ''
@@ -1156,7 +1213,8 @@ if want_kind('codex'):
                 first = first_col or prev_col
                 title = name or title_col or first
                 last = prev_col if (prev_col and prev_col != first) else ''
-                cx_items.append((ms, str(sid), d, repo, wt, title, first, last, is_auto))
+                sql_hits = tuple(bool(r[12 + idx]) for idx in range(tok_sql_count))
+                cx_best[sid_s] = (cmp_sec, prio, (ms, sid_s, d, repo, wt, title, first, last, is_auto, sql_hits))
         except sqlite3.Error:
             add_warning('codex', 'db_error')
         finally:
@@ -1165,10 +1223,27 @@ if want_kind('codex'):
                     con.close()
                 except Exception:
                     pass
+    if len(cx_homes) > 1 and best_cx_rollout:
+        for sid_s, (cmp_sec, prio, item) in list(cx_best.items()):
+            br = best_cx_rollout.get(sid_s.lower())
+            if br is not None and br[0] > cmp_sec and br[0] * 1000 > item[0]:
+                cx_best[sid_s] = (br[0], prio, (br[0] * 1000,) + item[1:])
+    cx_items = [v[2] for v in cx_best.values()]
     cx_items.sort(key=lambda x: (-x[0], x[1]))
+    def cx_match_query(d, repo, wt, title, first, last, sid, sql_hits):
+        if not tokens:
+            return True
+        hay = ' '.join(('codex', d or '', repo or '', wt or '', title or '', first or '', last or '', sid or '')).lower()
+        for idx, tok in enumerate(tokens):
+            if tok in hay:
+                continue
+            if idx < len(sql_hits) and sql_hits[idx]:
+                continue
+            return False
+        return True
     cx_added = 0
-    for ms, sid, d, repo, wt, title, first, last, is_auto in cx_items:
-        if is_auto and dir_proj_ok(d, repo) and time_ok(ms) and match_query('codex', d, repo, wt, title, first, last, sid):
+    for ms, sid, d, repo, wt, title, first, last, is_auto, sql_hits in cx_items:
+        if is_auto and dir_proj_ok(d, repo) and time_ok(ms) and cx_match_query(d, repo, wt, title, first, last, sid, sql_hits):
             sqlite_auto_count += 1
         if not after_cur(ms, 'codex', sid):
             continue
@@ -1176,7 +1251,7 @@ if want_kind('codex'):
             note_oldest(ms)
         if is_auto != want_auto or not dir_proj_ok(d, repo) or not time_ok(ms):
             continue
-        if not match_query('codex', d, repo, wt, title, first, last, sid):
+        if not cx_match_query(d, repo, wt, title, first, last, sid, sql_hits):
             continue
         if cx_added >= limit + 1:
             sqlite_more = True
@@ -1361,8 +1436,8 @@ if want_kind('opencode'):
                     first_t, last_t = '', ''
                     try:
                         if is_v2 and has_sm:
-                            r1 = con.execute("SELECT data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 1", (sid,)).fetchone()
-                            r2 = con.execute("SELECT data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq DESC, time_created DESC LIMIT 1", (sid,)).fetchone()
+                            r1 = con.execute("SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 1", (sid,)).fetchone()
+                            r2 = con.execute("SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq DESC, time_created DESC LIMIT 1", (sid,)).fetchone()
                             for idx_r, row_r in enumerate((r1, r2)):
                                 if row_r and isinstance(row_r[0], str):
                                     obj = json.loads(row_r[0])
@@ -1374,13 +1449,13 @@ if want_kind('opencode'):
                                             last_t = tx
                         elif (not is_v2) and has_msg:
                             def v1_user_text(order_dir):
-                                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ' + order_dir + ' LIMIT 12', (sid,)):
+                                for mid, mdata in con.execute('SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM message WHERE session_id = ? ORDER BY time_created ' + order_dir + ' LIMIT 12', (sid,)):
                                     try:
-                                        mo = json.loads(mdata)
+                                        mo = json.loads(mdata) if isinstance(mdata, str) else None
                                     except Exception:
                                         continue
                                     if isinstance(mo, dict) and mo.get('role') == 'user':
-                                        for (pdata,) in con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC LIMIT 8', (sid, mid)):
+                                        for (pdata,) in con.execute('SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC LIMIT 8', (sid, mid)):
                                             try:
                                                 po = json.loads(pdata)
                                             except Exception:

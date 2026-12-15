@@ -93,6 +93,7 @@ function createMockServer() {
   let holdBody = false
   let holdPreviewId = ''
   let tailOnlyToolsId = ''
+  let bodyWarnEmpty = false
   const heldResolvers = { auto: [], more: [], body: [], preview: [] }
 
   const requests = []
@@ -350,6 +351,7 @@ function createMockServer() {
         if (b.holdBody !== undefined) holdBody = b.holdBody
         if (b.holdPreviewId !== undefined) holdPreviewId = b.holdPreviewId
         if (b.tailOnlyToolsId !== undefined) tailOnlyToolsId = b.tailOnlyToolsId
+        if (b.bodyWarnEmpty !== undefined) bodyWarnEmpty = b.bodyWarnEmpty
         if (b.release) {
           const list = heldResolvers[b.release] || []
           heldResolvers[b.release] = []
@@ -498,6 +500,16 @@ function createMockServer() {
         if (failNextBody) {
           failNextBody = false
           return sendJson(res, { error: 'host_error', message: 'simulated host body search failure' }, 502)
+        }
+        if (bodyWarnEmpty) {
+          return sendJson(res, {
+            hits: [],
+            checked: 12,
+            oldest: nowMs - 2 * 86400_000,
+            more: false,
+            next: '',
+            warnings: [{ kind: 'codex', code: 'db_error' }],
+          })
         }
         const hits = cursor === 'body2' ? [] : BODY_HITS_BATCH1
         const replyBody = () => {
@@ -1138,6 +1150,56 @@ try {
     false,
     'Round 3 New #11 failed: bodyBusy remained stuck after list retry',
   )
+
+  // Round 4 #9: Filter change + list failure must NOT keep previous filter's items/cursor,
+  // and valid body hits for the new filter must remain selectable and launchable!
+  await setInputValue('.hist-search input', 'OpenCode')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row')?.textContent?.includes('OpenCode')`, 'filter A (OpenCode) loaded (#9)')
+  await setState({ clearRequests: true, failNextList: true })
+  await setInputValue('.hist-search input', 'PRAGMA_R4_9')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`Boolean(document.querySelector('.new-agent-search-err')) && document.querySelector('.hist-day-body')?.textContent?.includes('2') && document.querySelectorAll('.hist-row').length >= 2`, 'filter B list failed while body hits succeeded (#9)')
+  const r4n9State = await evalJson(`({
+    metaHdr: document.querySelector('.hist-day:not(.hist-day-body)')?.textContent || '',
+    rows: [...document.querySelectorAll('.hist-row')].map((r) => r.textContent || ''),
+    submitDisabled: Boolean(document.querySelector('.hist-foot-acts button[type="submit"]')?.disabled),
+    hasContinue: Boolean(document.querySelector('.hist-foot-info .hist-lnk')),
+  })`)
+  assert.ok(r4n9State.metaHdr.includes('0'), `Round 4 #9 failed: summary count must be 0 after failed filter-B list, got ${r4n9State.metaHdr}`)
+  assert.ok(!r4n9State.rows.some((t) => t.includes('OpenCode')), `Round 4 #9 failed: stale filter-A row leaked into failed filter-B: ${JSON.stringify(r4n9State.rows)}`)
+  assert.equal(r4n9State.submitDisabled, false, 'Round 4 #9 failed: valid body hit must be launchable even when list failed')
+  if (r4n9State.hasContinue) {
+    await setState({ clearRequests: true })
+    await evalJson(`document.querySelector('.hist-foot-info .hist-lnk').click()`)
+    await pollDelay(120)
+    const badListCursor = (await getRequests()).some((r) => r.kind === 'list' && r.cursor === 'page2')
+    assert.equal(badListCursor, false, 'Round 4 #9 failed: Continue sent stale filter-A list cursor under filter-B')
+  }
+
+  // Round 4 #10: Body source warning -> clicking Reload in search mode must reload BOTH list AND body search!
+  await setState({ clearRequests: true, bodyWarnEmpty: true })
+  await setInputValue('.hist-search input', 'PRAGMA_R4_10')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`Boolean(document.querySelector('.hist-warn-reload'))`, 'body warning banner rendered (#10)')
+  await setState({ clearRequests: true, bodyWarnEmpty: false })
+  await evalJson(`document.querySelector('.hist-warn-reload').click()`)
+  await waitFor(`!document.querySelector('.hist-warn') && document.querySelector('.hist-day-body')?.textContent?.includes('2') && document.querySelectorAll('.hist-row').length >= 2`, 'Reload in search mode re-ran body search and showed real hits (#10)')
+  const r4n10Reqs = await getRequests()
+  assert.ok(r4n10Reqs.some((r) => r.kind === 'list' && !r.cursor), 'Round 4 #10 failed: Reload did not reload list')
+  assert.ok(r4n10Reqs.some((r) => r.kind === 'body-search' && !r.cursor), 'Round 4 #10 failed: Reload did not reload body search')
+
+  // Round 4 #11: Filter change aborts in-flight preview, same item remains selected -> preview MUST re-fetch!
+  await openHistory({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false })
+  await setState({ clearRequests: true, holdPreviewId: 'agy-hist-005' })
+  await setInputValue('.hist-search input', 'Antigravity')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-pv-title')?.textContent?.includes('Antigravity')`, 'agy-hist-005 selected with preview held (#11)')
+  await pollDelay(80)
+  // Change search filter while preview #1 is still in flight; new result still has only agy-hist-005!
+  await setInputValue('.hist-search input', '13 GB')
+  await setState({ release: 'preview' })
+  await waitFor(`document.querySelectorAll('.hist-pv-msgs .hist-pv-u, .hist-pv-msgs .hist-pv-a').length >= 3 && document.querySelector('.hist-pv-msgs')?.textContent?.includes('桌面端双栏')`, 'Round 4 #11 failed: preview stayed blank after filter change aborted in-flight preview')
+  const r4n11PrevReqs = (await getRequests()).filter((r) => r.kind === 'preview' && r.id === 'agy-hist-005')
+  assert.ok(r4n11PrevReqs.length >= 2, `Round 4 #11 failed: expected >= 2 preview requests for agy-hist-005, got ${r4n11PrevReqs.length}`)
 
   // Restore PRAGMA query for remaining #8 / #1 checks
   await setInputValue('.hist-search input', 'PRAGMA')

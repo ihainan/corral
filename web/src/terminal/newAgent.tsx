@@ -1166,8 +1166,10 @@ export function NewAgentDialog({
   const [autoCount, setAutoCount] = useState(0)
   const [projects, setProjects] = useState<HistoryProjectOption[]>([])
   const [poolWarnings, setPoolWarnings] = useState<{ kind: string; code: string }[]>([])
+  const [bodyWarnings, setBodyWarnings] = useState<{ kind: string; code: string }[]>([])
   const [poolError, setPoolError] = useState<{ kind: 'no_python3' | 'failed'; text: string } | null>(null)
   const [poolRetryTick, setPoolRetryTick] = useState(0)
+  const lastRetryTickRef = useRef(0)
   const [poolBusy, setPoolBusy] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
 
@@ -1378,12 +1380,17 @@ export function NewAgentDialog({
   // Stop any in-flight host requests when filters or session change.
   useEffect(() => {
     invalidateHistoryEpoch(true)
+    setListNext('')
+    setListMore(false)
+    setListChecked(0)
+    setListOldest(0)
     setBodyHits([])
     setBodyNext('')
     setBodyMore(false)
     setBodyChecked(0)
     setBodyOldest(0)
     setBodyError('')
+    setBodyWarnings([])
     setBodySkippedLong(false)
     setBodyStatus('idle')
     setBodySearchSig('')
@@ -1463,6 +1470,14 @@ export function NewAgentDialog({
       } catch (e) {
         if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
         if (e instanceof ApiError && e.code === 'aborted') return
+        if (poolSyncedSig !== reqSig || poolSyncedSid !== reqSid) {
+          setPool([])
+          setListNext('')
+          setListMore(false)
+          setListChecked(0)
+          setListOldest(0)
+          setAutoCount(0)
+        }
         if (e instanceof ApiError && e.code === 'no_python3') {
           setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
         } else if (e instanceof ApiError && e.code === 'bad_folder') {
@@ -1479,7 +1494,9 @@ export function NewAgentDialog({
         }
       }
     }
-    const delay = searchQ.trim() ? 220 : 0
+    const isManualRetry = poolRetryTick !== lastRetryTickRef.current
+    lastRetryTickRef.current = poolRetryTick
+    const delay = searchQ.trim() && !isManualRetry ? 220 : 0
     const timer = window.setTimeout(() => {
       flushListTimerRef.current = null
       void runFetch()
@@ -1496,7 +1513,7 @@ export function NewAgentDialog({
   }, [tab, sessId, historyFilterSig, poolRetryTick])
 
   const loadMoreList = async () => {
-    if (tab !== 'resume' || !sessId || !listMore || !listNext || loadingMore || poolBusy) return
+    if (tab !== 'resume' || !sessId || !historyListSynced || !listMore || !listNext || loadingMore || poolBusy) return
     const gen = historyGenRef.current
     const listSeq = listReqSeqRef.current
     const reqSid = sessId
@@ -1589,6 +1606,7 @@ export function NewAgentDialog({
       setBodyChecked(0)
       setBodyOldest(0)
       setBodyError('')
+      setBodyWarnings([])
       setBodySkippedLong(false)
     }
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
@@ -1619,7 +1637,7 @@ export function NewAgentDialog({
       if (r.skipped_long) setBodySkippedLong(true)
       setBodySearchSig(reqSig)
       setBodyStatus('done')
-      if (Array.isArray(r.warnings) && r.warnings.length > 0) setPoolWarnings(r.warnings)
+      setBodyWarnings(Array.isArray(r.warnings) ? r.warnings : [])
     } catch (e) {
       if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
       if (e instanceof ApiError && e.code === 'aborted') return
@@ -1688,6 +1706,15 @@ export function NewAgentDialog({
   const isSearchMode = searchQ.trim().length > 0
   const bodySearchDirty = isSearchMode && (bodyStatus !== 'done' || bodySearchSig !== historyFilterSig)
   const historyListSynced = tab !== 'resume' || (poolSyncedSid === sessId && poolSyncedSig === historyFilterSig && !poolBusy)
+  const activeWarnings = useMemo(() => {
+    if (bodyWarnings.length === 0) return poolWarnings
+    if (poolWarnings.length === 0) return bodyWarnings
+    const out = [...poolWarnings]
+    for (const w of bodyWarnings) {
+      if (!out.some((x) => x.kind === w.kind && x.code === w.code)) out.push(w)
+    }
+    return out
+  }, [poolWarnings, bodyWarnings])
   const visibleOlds = useMemo(() => pool ?? [], [pool])
   const dayGroups = useMemo(() => {
     if (isSearchMode) return []
@@ -1786,7 +1813,7 @@ export function NewAgentDialog({
         setPreviewBusy(false)
         setPreviewErr(true)
       })
-  }, [tab, sessId, picked?.kind, picked?.id, picked?.dir, picked?.modified, pickedHitLoc, isNarrow, historyView])
+  }, [tab, sessId, picked?.kind, picked?.id, picked?.dir, picked?.modified, pickedHitLoc, isNarrow, historyView, historyFilterSig, poolRetryTick])
 
   const selectHistoryItem = (item: OldSession & { hit_loc?: string }, openPreviewOnNarrow = false) => {
     const k = historyRowKey(item)
@@ -2253,14 +2280,19 @@ export function NewAgentDialog({
     if (terminalPending || terminalHostUnavailable) return
     if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
+    const isFreshBodyHit = (item: OldSession | null): boolean =>
+      !!item &&
+      isSearchMode &&
+      bodySearchSig === historyFilterSig &&
+      dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(item))
     if (tab === 'resume') {
       if (!target) return
-      // Only launch a conversation that is visibly in the current host's fresh list
-      // (no pending debounce, no in-flight list reload, matches current session & filters) (#1/#2/#9).
-      if (!historyListSynced || flushListTimerRef.current !== null) return
       const targetKey = historyRowKey(target)
       const stillVisible = selectableHistoryItems.some((item) => historyRowKey(item) === targetKey)
       if (!stillVisible) return
+      // Only launch a conversation that is visibly in the current host's fresh list or
+      // fresh body-search results for the active filter (#1/#2/#9).
+      if (!isFreshBodyHit(target) && (!historyListSynced || flushListTimerRef.current !== null)) return
     }
     if (tab === 'new' && (noneInstalled || preflightBlocksSubmit)) return
     const wantFork = opts?.forceFork !== undefined ? opts.forceFork : fork
@@ -2688,6 +2720,12 @@ export function NewAgentDialog({
   )
   const pickedExactRunning = pickedRunning?.match === 'exact'
   const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
+  const pickedIsFreshBody =
+    !!picked &&
+    isSearchMode &&
+    bodySearchSig === historyFilterSig &&
+    dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(picked))
+  const pickedCanLaunch = !!picked && (historyListSynced || pickedIsFreshBody)
   const submitDisabled =
     busy ||
     waitingPreflight ||
@@ -2696,7 +2734,7 @@ export function NewAgentDialog({
     (!sess && (!createKind || !selectedNewHost)) ||
     (!!createKind && !!effectiveNewNameErr) ||
     (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
-    (tab === 'resume' && (!picked || !activeDir || !historyListSynced || (pickedDirMissing && !pickedExactRunning)))
+    (tab === 'resume' && (!picked || !activeDir || !pickedCanLaunch || (pickedDirMissing && !pickedExactRunning)))
 
   const hasOpenFormPopup = (): boolean => {
     const form = formRef.current
@@ -4402,10 +4440,10 @@ export function NewAgentDialog({
                   }
                 }}
               >
-                {poolWarnings.length > 0 && (
+                {activeWarnings.length > 0 && (
                   <div className="new-agent-warn-box hist-warn" role="status">
                     <div className="hist-warn-body">
-                      {poolWarnings.map((w) => (
+                      {activeWarnings.map((w) => (
                         <p key={`${w.kind}:${w.code}`}>
                           {t(w.code === 'sqlite3_missing' ? 'newAgent.searchWarnSqlite3' : 'newAgent.searchWarnDb', {
                             agent: t(`newAgent.kind.${w.kind}` as 'newAgent.kind.codex'),
@@ -4416,11 +4454,14 @@ export function NewAgentDialog({
                     <button
                       type="button"
                       className="btn btn-sm hist-warn-reload"
-                      disabled={poolBusy}
+                      disabled={poolBusy || bodyBusy}
                       onClick={() => {
                         setListNext('')
                         setListMore(false)
                         setPoolRetryTick((x) => x + 1)
+                        if (isSearchMode) {
+                          void runBodySearch(false)
+                        }
                       }}
                     >
                       {t('newAgent.history.reloadWarn')}
@@ -4522,7 +4563,7 @@ export function NewAgentDialog({
                   </>
                 ) : visibleOlds.length === 0 && autoCount === 0 && !poolBusy && !listMore ? (
                   <p className="hint hist-empty">
-                    {t(poolWarnings.length > 0 ? 'newAgent.searchNoClosedWithWarn' : 'newAgent.noClosed')}
+                    {t(activeWarnings.length > 0 ? 'newAgent.searchNoClosedWithWarn' : 'newAgent.noClosed')}
                   </p>
                 ) : (
                   <>

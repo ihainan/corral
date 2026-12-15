@@ -459,13 +459,17 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
 def main():
     if kind == 'claude':
         fpath = ''
+        best_mt = -1
         for cfg_dir in claude_config_dirs():
             for cand in glob.glob(os.path.join(cfg_dir, 'projects', '*', sid + '.jsonl')):
                 if os.path.isfile(cand):
-                    fpath = cand
-                    break
-            if fpath:
-                break
+                    try:
+                        mt = int(os.stat(cand).st_mtime)
+                    except OSError:
+                        mt = 0
+                    if fpath == '' or mt > best_mt:
+                        fpath = cand
+                        best_mt = mt
         if not fpath:
             return {'found': False, 'id': sid, 'kind': kind, 'dir': hint_dir, 'dir_exists': bool(hint_dir and os.path.isdir(hint_dir))}
         res = preview_jsonl(fpath, extract_claude_line, '', hint_dir, 0)
@@ -473,7 +477,9 @@ def main():
 
     if kind == 'codex':
         title, cwd, modified, fpath = '', hint_dir, 0, ''
+        best_key = None
         for home in codex_homes():
+            h_title, h_cwd, h_mod, h_path = '', hint_dir, 0, ''
             db_path = find_codex_db(home)
             if sqlite3 is not None and os.path.isfile(db_path):
                 con = None
@@ -481,15 +487,23 @@ def main():
                     con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
                     cols = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
                     sel = ['id', 'cwd']
-                    for c in ('name', 'title', 'first_user_message', 'updated_at', 'updated_at_ms', 'recency_at', 'rollout_path'):
-                        sel.append(c if c in cols else 'NULL')
+                    for cname, expr in (
+                        ('name', 'substr(name, 1, 256)'),
+                        ('title', 'substr(title, 1, 256)'),
+                        ('first_user_message', 'substr(first_user_message, 1, 300)'),
+                        ('updated_at', 'updated_at'),
+                        ('updated_at_ms', 'updated_at_ms'),
+                        ('recency_at', 'recency_at'),
+                        ('rollout_path', 'rollout_path'),
+                    ):
+                        sel.append(expr if cname in cols else 'NULL')
                     row = con.execute('SELECT ' + ', '.join(sel) + ' FROM threads WHERE id = ?', (sid,)).fetchone()
                     if row:
-                        cwd = norm_dir(row[1]) or cwd
-                        title = clean(row[2], 120) or clean(row[3], 120) or clean(row[4], 120)
-                        modified = to_ms(row[6]) or to_ms(row[7]) or to_ms(row[5])
+                        h_cwd = norm_dir(row[1]) or h_cwd
+                        h_title = clean(row[2], 120) or clean(row[3], 120) or clean(row[4], 120)
+                        h_mod = to_ms(row[6]) or to_ms(row[7]) or to_ms(row[5])
                         if isinstance(row[8], str) and os.path.isfile(row[8]):
-                            fpath = row[8]
+                            h_path = row[8]
                 except sqlite3.Error:
                     pass
                 finally:
@@ -498,13 +512,23 @@ def main():
                             con.close()
                         except Exception:
                             pass
-            if not fpath:
+            if not h_path:
                 for cand in glob.glob(os.path.join(home, 'sessions', '*', '*', '*', 'rollout-*-' + sid + '.jsonl')):
                     if os.path.isfile(cand):
-                        fpath = cand
+                        h_path = cand
                         break
-            if fpath:
-                break
+            if not h_path and not h_title and h_mod == 0:
+                continue
+            f_mt = -1
+            if h_path:
+                try:
+                    f_mt = int(os.stat(h_path).st_mtime)
+                except OSError:
+                    f_mt = 0
+            cand_key = (1 if h_path else 0, f_mt, h_mod)
+            if best_key is None or cand_key > best_key:
+                best_key = cand_key
+                title, cwd, modified, fpath = h_title, h_cwd, h_mod, h_path
         if not fpath:
             repo, wt = resolve_repo(cwd) if cwd else ('', '')
             return {
@@ -567,12 +591,19 @@ def main():
             title = clean(row[1], 120)
             modified = to_ms(row[2])
             chain = devin_chain_nodes(con, sid)
+            PREVIEW_MAX_BYTES = 2 << 20
+            total_bytes = [0]
             def load_devin_node(nid):
-                r = con.execute('SELECT chat_message FROM message_nodes WHERE session_id = ? AND node_id = ?', (sid, nid)).fetchone()
+                r = con.execute(
+                    'SELECT CASE WHEN length(CAST(chat_message AS BLOB)) <= 1048576 THEN chat_message ELSE NULL END '
+                    'FROM message_nodes WHERE session_id = ? AND node_id = ?',
+                    (sid, nid),
+                ).fetchone()
                 if not r or not isinstance(r[0], str):
                     return (None, 0)
                 raw = r[0]
                 blen = len(raw.encode('utf-8', 'ignore'))
+                total_bytes[0] += blen
                 try:
                     m = json.loads(raw)
                 except Exception:
@@ -582,12 +613,10 @@ def main():
             # Read first user message from head of chain (bounded).
             first_msg = None
             first_nid = None
-            read_bytes = 0
             for nid in chain[:200]:
-                if read_bytes >= (512 << 10):
+                if total_bytes[0] >= (512 << 10):
                     break
-                ext, blen = load_devin_node(nid)
-                read_bytes += blen
+                ext, _ = load_devin_node(nid)
                 if ext and ext[0] == 'user':
                     first_msg = {'role': 'user', 'text': clean_multiline(ext[1], 800)}
                     first_nid = nid
@@ -596,7 +625,7 @@ def main():
             # Read true tail from END of chain backwards with hard message & byte caps
             # regardless of whether visible text has been seen yet.
             TAIL_MAX_MSGS = 120
-            TAIL_MAX_BYTES = 1536 << 10
+            TAIL_MAX_BYTES = (1024 << 10) if hit_loc.startswith('node:') else (1536 << 10)
             tail_rev = []
             tail_nids = set()
             tail_users = 0
@@ -604,7 +633,7 @@ def main():
             tail_scanned = 0
             scanned_all = True
             for nid in reversed(chain):
-                if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
+                if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES or total_bytes[0] >= PREVIEW_MAX_BYTES:
                     scanned_all = False
                     break
                 tail_scanned += 1
@@ -624,7 +653,7 @@ def main():
             t_slice, t_turns = take_last_turns(tail_merged, 3)
 
             hit_ctx = []
-            if hit_loc.startswith('node:'):
+            if hit_loc.startswith('node:') and total_bytes[0] < PREVIEW_MAX_BYTES:
                 try:
                     want_nid = int(hit_loc[5:])
                 except ValueError:
@@ -639,12 +668,16 @@ def main():
                         if hit_ext:
                             prev_ext = None
                             for pi in range(ci - 1, max(-1, ci - 60), -1):
+                                if total_bytes[0] >= PREVIEW_MAX_BYTES:
+                                    break
                                 pe, _ = load_devin_node(chain[pi])
                                 if pe:
                                     prev_ext = pe
                                     break
                             next_ext = None
                             for ni in range(ci + 1, min(len(chain), ci + 60)):
+                                if total_bytes[0] >= PREVIEW_MAX_BYTES:
+                                    break
                                 ne, _ = load_devin_node(chain[ni])
                                 if ne:
                                     next_ext = ne
@@ -707,11 +740,14 @@ def main():
             modified = to_ms(row[2])
             rev_info = opencode_revert_info(con, sid, is_v2)
             has_p2 = is_v2 and ('session_part' in tbls)
+            PREVIEW_MAX_BYTES = 2 << 20
+            total_bytes = [0]
 
-            def extract_oc_v2(mid, mtype, mdata):
+            def extract_oc_v2(mid, mtype, mdata, byte_cap):
                 if not isinstance(mdata, str):
                     return ('', 0)
                 blen = len(mdata.encode('utf-8', 'ignore'))
+                total_bytes[0] += blen
                 try:
                     dobj = json.loads(mdata)
                 except Exception:
@@ -725,38 +761,67 @@ def main():
                 else:
                     items = dobj.get('content') or []
                     if has_p2 and not items:
-                        for (pdata,) in con.execute('SELECT data FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal', (sid, mid)):
-                            if isinstance(pdata, str):
-                                blen += len(pdata.encode('utf-8', 'ignore'))
-                                try:
-                                    items.append(json.loads(pdata))
-                                except Exception:
-                                    pass
+                        pcur = con.execute(
+                            'SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                            'FROM session_part WHERE session_id = ? AND message_id = ? ORDER BY ordinal',
+                            (sid, mid),
+                        )
+                        try:
+                            while total_bytes[0] < byte_cap:
+                                prow = pcur.fetchone()
+                                if prow is None:
+                                    break
+                                pdata = prow[0]
+                                if isinstance(pdata, str):
+                                    plen = len(pdata.encode('utf-8', 'ignore'))
+                                    blen += plen
+                                    total_bytes[0] += plen
+                                    try:
+                                        items.append(json.loads(pdata))
+                                    except Exception:
+                                        pass
+                        finally:
+                            pcur.close()
                     for it in items:
                         if isinstance(it, dict) and it.get('type') == 'text' and isinstance(it.get('text'), str) and it['text'].strip():
                             texts.append(it['text'].strip())
                 return ('\n'.join(texts), blen)
 
-            def extract_oc_v1(mid, mdata):
+            def extract_oc_v1(mid, mdata, byte_cap):
+                blen = len(mdata.encode('utf-8', 'ignore')) if isinstance(mdata, str) else 0
+                total_bytes[0] += blen
                 try:
                     mo = json.loads(mdata) if isinstance(mdata, str) else {}
                 except Exception:
-                    return ('', '', 0)
+                    return ('', '', blen)
                 role = mo.get('role') if isinstance(mo, dict) else ''
                 if role not in ('user', 'assistant'):
-                    return ('', '', 0)
-                blen = len(mdata.encode('utf-8', 'ignore')) if isinstance(mdata, str) else 0
+                    return ('', '', blen)
                 texts = []
-                for (pdata,) in con.execute('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC', (sid, mid)):
-                    if not isinstance(pdata, str):
-                        continue
-                    blen += len(pdata.encode('utf-8', 'ignore'))
-                    try:
-                        po = json.loads(pdata)
-                    except Exception:
-                        continue
-                    if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
-                        texts.append(po['text'].strip())
+                pcur = con.execute(
+                    'SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                    'FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created ASC, id ASC',
+                    (sid, mid),
+                )
+                try:
+                    while total_bytes[0] < byte_cap:
+                        prow = pcur.fetchone()
+                        if prow is None:
+                            break
+                        pdata = prow[0]
+                        if not isinstance(pdata, str):
+                            continue
+                        plen = len(pdata.encode('utf-8', 'ignore'))
+                        blen += plen
+                        total_bytes[0] += plen
+                        try:
+                            po = json.loads(pdata)
+                        except Exception:
+                            continue
+                        if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str) and po['text'].strip():
+                            texts.append(po['text'].strip())
+                finally:
+                    pcur.close()
                 return (role, '\n'.join(texts), blen)
 
             first_msg = None
@@ -768,7 +833,7 @@ def main():
             scanned_all = True
             tail_scanned = 0
             TAIL_MAX_MSGS = 120
-            TAIL_MAX_BYTES = 1536 << 10
+            TAIL_MAX_BYTES = (1024 << 10) if hit_loc.startswith('msg:') else (1536 << 10)
 
             if is_v2 and 'session_message' in tbls:
                 # 1. Exact non-reverted user turn count (cheap SQL query, no data payload read).
@@ -782,76 +847,121 @@ def main():
                 except sqlite3.Error:
                     turns = 0
 
-                # 2. First visible user message (ASC).
-                for mid, mtype, mdata, mseq in con.execute(
-                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 20",
+                # 2. First visible user message (ASC). If > 1 MiB, read only 4 KiB prefix in SQL.
+                fcur = con.execute(
+                    "SELECT id, type, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE substr(data, 1, 4096) END, seq "
+                    "FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 20",
                     (sid,),
-                ):
-                    if opencode_is_reverted(mid, mseq, rev_info):
-                        continue
-                    tx, _ = extract_oc_v2(mid, mtype, mdata)
-                    if tx:
-                        first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
-                        first_mid = str(mid)
-                        break
+                )
+                try:
+                    while total_bytes[0] < (512 << 10):
+                        frow = fcur.fetchone()
+                        if frow is None:
+                            break
+                        mid, mtype, mdata, mseq = frow
+                        if opencode_is_reverted(mid, mseq, rev_info):
+                            continue
+                        tx, _ = extract_oc_v2(mid, mtype, mdata, 512 << 10)
+                        if not tx and isinstance(mdata, str) and '"text"' in mdata:
+                            tm = re.search(r'"text"\s*:\s*"((?:\\.|[^"\\]){1,2000})', mdata)
+                            if tm:
+                                try:
+                                    tx = json.loads('"' + tm.group(1) + '"').strip()
+                                except Exception:
+                                    tx = tm.group(1).strip()
+                        if tx:
+                            first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                            first_mid = str(mid)
+                            break
+                finally:
+                    fcur.close()
 
                 # 3. True tail in DESC order with hard message & byte caps regardless of text found.
                 tail_bytes = 0
                 tail_users = 0
-                for mid, mtype, mdata, mseq in con.execute(
-                    "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC, time_created DESC LIMIT ?",
+                tail_cap = min(PREVIEW_MAX_BYTES, total_bytes[0] + TAIL_MAX_BYTES)
+                tcur = con.execute(
+                    "SELECT id, type, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, seq "
+                    "FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC, time_created DESC LIMIT ?",
                     (sid, TAIL_MAX_MSGS + 1),
-                ):
-                    if opencode_is_reverted(mid, mseq, rev_info):
-                        continue
-                    if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
-                        scanned_all = False
-                        break
-                    tail_scanned += 1
-                    tx, blen = extract_oc_v2(mid, mtype, mdata)
-                    tail_bytes += blen
-                    if tx:
-                        tail_rev.append((str(mid), mtype, tx))
-                        tail_mids.add(str(mid))
-                        if mtype == 'user':
-                            tail_users += 1
-                            if tail_users >= 3 and turns > 3:
-                                scanned_all = False
-                                break
+                )
+                try:
+                    while True:
+                        if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES or total_bytes[0] >= tail_cap:
+                            scanned_all = False
+                            break
+                        trow = tcur.fetchone()
+                        if trow is None:
+                            break
+                        mid, mtype, mdata, mseq = trow
+                        if opencode_is_reverted(mid, mseq, rev_info):
+                            continue
+                        tail_scanned += 1
+                        tx, blen = extract_oc_v2(mid, mtype, mdata, tail_cap)
+                        tail_bytes += blen
+                        if tx:
+                            tail_rev.append((str(mid), mtype, tx))
+                            tail_mids.add(str(mid))
+                            if mtype == 'user':
+                                tail_users += 1
+                                if tail_users >= 3 and turns > 3:
+                                    scanned_all = False
+                                    break
+                finally:
+                    tcur.close()
 
-                # 4. Targeted hit_context by msg id (#12).
-                if hit_loc.startswith('msg:'):
+                # 4. Targeted hit_context by msg id (#12), bounded by shared PREVIEW_MAX_BYTES.
+                if hit_loc.startswith('msg:') and total_bytes[0] < PREVIEW_MAX_BYTES:
                     want_mid = hit_loc[4:]
                     hr = con.execute(
-                        "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND id = ?",
+                        "SELECT id, type, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, seq "
+                        "FROM session_message WHERE session_id = ? AND id = ?",
                         (sid, want_mid),
                     ).fetchone()
                     if hr and not opencode_is_reverted(hr[0], hr[3], rev_info):
-                        htx, _ = extract_oc_v2(hr[0], hr[1], hr[2])
+                        htx, _ = extract_oc_v2(hr[0], hr[1], hr[2], PREVIEW_MAX_BYTES)
                         if htx:
                             hseq = hr[3]
                             prev_msg = None
-                            for pm_id, pm_t, pm_d, pm_s in con.execute(
-                                "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq < ? ORDER BY seq DESC LIMIT 20",
+                            pcur = con.execute(
+                                "SELECT id, type, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, seq "
+                                "FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq < ? ORDER BY seq DESC LIMIT 20",
                                 (sid, hseq),
-                            ):
-                                if opencode_is_reverted(pm_id, pm_s, rev_info):
-                                    continue
-                                ptx, _ = extract_oc_v2(pm_id, pm_t, pm_d)
-                                if ptx:
-                                    prev_msg = {'role': pm_t, 'text': clean_multiline(ptx, 800), 'is_hit': False}
-                                    break
+                            )
+                            try:
+                                while total_bytes[0] < PREVIEW_MAX_BYTES:
+                                    prow = pcur.fetchone()
+                                    if prow is None:
+                                        break
+                                    pm_id, pm_t, pm_d, pm_s = prow
+                                    if opencode_is_reverted(pm_id, pm_s, rev_info):
+                                        continue
+                                    ptx, _ = extract_oc_v2(pm_id, pm_t, pm_d, PREVIEW_MAX_BYTES)
+                                    if ptx:
+                                        prev_msg = {'role': pm_t, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                        break
+                            finally:
+                                pcur.close()
                             next_msg = None
-                            for nm_id, nm_t, nm_d, nm_s in con.execute(
-                                "SELECT id, type, data, seq FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq > ? ORDER BY seq ASC LIMIT 20",
+                            ncur = con.execute(
+                                "SELECT id, type, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END, seq "
+                                "FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') AND seq > ? ORDER BY seq ASC LIMIT 20",
                                 (sid, hseq),
-                            ):
-                                if opencode_is_reverted(nm_id, nm_s, rev_info):
-                                    continue
-                                ntx, _ = extract_oc_v2(nm_id, nm_t, nm_d)
-                                if ntx:
-                                    next_msg = {'role': nm_t, 'text': clean_multiline(ntx, 800), 'is_hit': False}
-                                    break
+                            )
+                            try:
+                                while total_bytes[0] < PREVIEW_MAX_BYTES:
+                                    nrow = ncur.fetchone()
+                                    if nrow is None:
+                                        break
+                                    nm_id, nm_t, nm_d, nm_s = nrow
+                                    if opencode_is_reverted(nm_id, nm_s, rev_info):
+                                        continue
+                                    ntx, _ = extract_oc_v2(nm_id, nm_t, nm_d, PREVIEW_MAX_BYTES)
+                                    if ntx:
+                                        next_msg = {'role': nm_t, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                        break
+                            finally:
+                                ncur.close()
                             if prev_msg:
                                 hit_ctx.append(prev_msg)
                             hit_ctx.append({'role': hr[1], 'text': clean_multiline(htx, 800), 'is_hit': True})
@@ -860,64 +970,111 @@ def main():
 
             elif (not is_v2) and 'message' in tbls and 'part' in tbls:
                 # v1 schema: head ASC for first user message, tail DESC for true end, targeted hit_context.
-                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 40', (sid,)):
-                    if opencode_is_reverted(mid, 0, rev_info):
-                        continue
-                    role, tx, _ = extract_oc_v1(mid, mdata)
-                    if role == 'user' and tx:
-                        first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
-                        first_mid = str(mid)
-                        break
+                fcur = con.execute(
+                    'SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                    'FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 40',
+                    (sid,),
+                )
+                try:
+                    while total_bytes[0] < (512 << 10):
+                        frow = fcur.fetchone()
+                        if frow is None:
+                            break
+                        mid, mdata = frow
+                        if opencode_is_reverted(mid, 0, rev_info):
+                            continue
+                        role, tx, _ = extract_oc_v1(mid, mdata, 512 << 10)
+                        if role == 'user' and tx:
+                            first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                            first_mid = str(mid)
+                            break
+                finally:
+                    fcur.close()
 
                 tail_bytes = 0
                 tail_users = 0
-                for mid, mdata in con.execute('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?', (sid, TAIL_MAX_MSGS + 1)):
-                    if opencode_is_reverted(mid, 0, rev_info):
-                        continue
-                    if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES:
-                        scanned_all = False
-                        break
-                    tail_scanned += 1
-                    role, tx, blen = extract_oc_v1(mid, mdata)
-                    tail_bytes += blen
-                    if role and tx:
-                        tail_rev.append((str(mid), role, tx))
-                        tail_mids.add(str(mid))
-                        if role == 'user':
-                            tail_users += 1
-                            if tail_users >= 3 and first_mid and first_mid not in tail_mids:
-                                scanned_all = False
-                                break
+                tail_cap = min(PREVIEW_MAX_BYTES, total_bytes[0] + TAIL_MAX_BYTES)
+                tcur = con.execute(
+                    'SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                    'FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?',
+                    (sid, TAIL_MAX_MSGS + 1),
+                )
+                try:
+                    while True:
+                        if tail_scanned >= TAIL_MAX_MSGS or tail_bytes >= TAIL_MAX_BYTES or total_bytes[0] >= tail_cap:
+                            scanned_all = False
+                            break
+                        trow = tcur.fetchone()
+                        if trow is None:
+                            break
+                        mid, mdata = trow
+                        if opencode_is_reverted(mid, 0, rev_info):
+                            continue
+                        tail_scanned += 1
+                        role, tx, blen = extract_oc_v1(mid, mdata, tail_cap)
+                        tail_bytes += blen
+                        if role and tx:
+                            tail_rev.append((str(mid), role, tx))
+                            tail_mids.add(str(mid))
+                            if role == 'user':
+                                tail_users += 1
+                                if tail_users >= 3 and first_mid and first_mid not in tail_mids:
+                                    scanned_all = False
+                                    break
+                finally:
+                    tcur.close()
 
-                if hit_loc.startswith('msg:'):
+                if hit_loc.startswith('msg:') and total_bytes[0] < PREVIEW_MAX_BYTES:
                     want_mid = hit_loc[4:]
-                    hr = con.execute('SELECT id, time_created, data FROM message WHERE session_id = ? AND id = ?', (sid, want_mid)).fetchone()
+                    hr = con.execute(
+                        'SELECT id, time_created, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                        'FROM message WHERE session_id = ? AND id = ?',
+                        (sid, want_mid),
+                    ).fetchone()
                     if hr and not opencode_is_reverted(hr[0], 0, rev_info):
-                        hrole, htx, _ = extract_oc_v1(hr[0], hr[2])
+                        hrole, htx, _ = extract_oc_v1(hr[0], hr[2], PREVIEW_MAX_BYTES)
                         if hrole and htx:
                             htc = hr[1]
                             prev_msg = None
-                            for pm_id, pm_d in con.execute(
-                                'SELECT id, data FROM message WHERE session_id = ? AND (time_created < ? OR (time_created = ? AND id < ?)) ORDER BY time_created DESC, id DESC LIMIT 20',
+                            pcur = con.execute(
+                                'SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                                'FROM message WHERE session_id = ? AND (time_created < ? OR (time_created = ? AND id < ?)) ORDER BY time_created DESC, id DESC LIMIT 20',
                                 (sid, htc, htc, want_mid),
-                            ):
-                                if opencode_is_reverted(pm_id, 0, rev_info):
-                                    continue
-                                pr, ptx, _ = extract_oc_v1(pm_id, pm_d)
-                                if pr and ptx:
-                                    prev_msg = {'role': pr, 'text': clean_multiline(ptx, 800), 'is_hit': False}
-                                    break
+                            )
+                            try:
+                                while total_bytes[0] < PREVIEW_MAX_BYTES:
+                                    prow = pcur.fetchone()
+                                    if prow is None:
+                                        break
+                                    pm_id, pm_d = prow
+                                    if opencode_is_reverted(pm_id, 0, rev_info):
+                                        continue
+                                    pr, ptx, _ = extract_oc_v1(pm_id, pm_d, PREVIEW_MAX_BYTES)
+                                    if pr and ptx:
+                                        prev_msg = {'role': pr, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                        break
+                            finally:
+                                pcur.close()
                             next_msg = None
-                            for nm_id, nm_d in con.execute(
-                                'SELECT id, data FROM message WHERE session_id = ? AND (time_created > ? OR (time_created = ? AND id > ?)) ORDER BY time_created ASC, id ASC LIMIT 20',
+                            ncur = con.execute(
+                                'SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END '
+                                'FROM message WHERE session_id = ? AND (time_created > ? OR (time_created = ? AND id > ?)) ORDER BY time_created ASC, id ASC LIMIT 20',
                                 (sid, htc, htc, want_mid),
-                            ):
-                                if opencode_is_reverted(nm_id, 0, rev_info):
-                                    continue
-                                nr, ntx, _ = extract_oc_v1(nm_id, nm_d)
-                                if nr and ntx:
-                                    next_msg = {'role': nr, 'text': clean_multiline(ntx, 800), 'is_hit': False}
-                                    break
+                            )
+                            try:
+                                while total_bytes[0] < PREVIEW_MAX_BYTES:
+                                    nrow = ncur.fetchone()
+                                    if nrow is None:
+                                        break
+                                    nm_id, nm_d = nrow
+                                    if opencode_is_reverted(nm_id, 0, rev_info):
+                                        continue
+                                    nr, ntx, _ = extract_oc_v1(nm_id, nm_d, PREVIEW_MAX_BYTES)
+                                    if nr and ntx:
+                                        next_msg = {'role': nr, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                        break
+                            finally:
+                                ncur.close()
                             if prev_msg:
                                 hit_ctx.append(prev_msg)
                             hit_ctx.append({'role': hrole, 'text': clean_multiline(htx, 800), 'is_hit': True})

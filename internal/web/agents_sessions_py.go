@@ -596,6 +596,7 @@ def parse_claude_summary(path, read_cb=None, max_head=524288):
                     scan_lines(head[:nl + 1] if nl >= 0 else head, False)
             head_end = f.tell()
             tail = b''
+            t_off = sz
             if sz > head_end:
                 t_off = max(head_end, sz - tail_win)
                 unseen_middle = (t_off > head_end)
@@ -604,8 +605,46 @@ def parse_claude_summary(path, read_cb=None, max_head=524288):
                 nl = tail.find(b'\n')
                 if nl >= 0 and t_off > head_end:
                     tail = tail[nl + 1:]
-        if tail:
-            scan_lines(tail, True)
+            if tail:
+                scan_lines(tail, True)
+            # If neither head (512 KiB) nor tail (64 KiB) had cwd (e.g. >512 KiB
+            # file-history-snapshot line 1 + >64 KiB tail line), scan forward from
+            # head_end chunk-by-chunk up to +4 MiB for the first complete record with cwd.
+            if not cwd and sz > head_end:
+                extra_lim = min(sz, head_end + (4 << 20))
+                f.seek(head_end)
+                need_sync = (not head) or (head[-1:] != b'\n')
+                carry = b''
+                pos_cur = head_end
+                while not cwd and pos_cur < extra_lim:
+                    raw = _read(f, min(65536, extra_lim - pos_cur))
+                    if not raw:
+                        break
+                    pos_cur += len(raw)
+                    if need_sync:
+                        nl = raw.find(b'\n')
+                        if nl < 0:
+                            continue
+                        raw = raw[nl + 1:]
+                        need_sync = False
+                    buf = carry + raw
+                    nl = buf.rfind(b'\n')
+                    if nl >= 0:
+                        scan_lines(buf[:nl + 1], False)
+                        carry = buf[nl + 1:]
+                        if len(carry) > 524288:
+                            carry = b''
+                            need_sync = True
+                    else:
+                        if len(buf) > 524288:
+                            carry = b''
+                            need_sync = True
+                        else:
+                            carry = buf
+                if not cwd and carry and pos_cur >= sz:
+                    scan_lines(carry, False)
+                if pos_cur >= t_off:
+                    unseen_middle = False
     except OSError:
         return None
     title = custom_title or ai_title or summary_title or first
@@ -652,7 +691,7 @@ def devin_chain_nodes(con, sid):
         return []
     tip = r[0]
     nodes = {}
-    for n, p, md in con.execute('SELECT node_id, parent_node_id, metadata FROM message_nodes WHERE session_id = ?', (sid,)):
+    for n, p, md in con.execute('SELECT node_id, parent_node_id, CASE WHEN length(CAST(metadata AS BLOB)) <= 65536 THEN metadata ELSE NULL END FROM message_nodes WHERE session_id = ?', (sid,)):
         sf = None
         if isinstance(md, str) and 'summarized_from' in md:
             try:

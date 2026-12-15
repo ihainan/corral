@@ -960,8 +960,8 @@ func TestClaudeConfigDirsPhysicalDedupAndFork(t *testing.T) {
 			t.Fatalf("%s forkFindCommand failed: %v", bin, err)
 		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) != 1 || lines[0] != logFile {
-			t.Fatalf("%s forkFindCommand with symlinked .claude = %q, want single line %q", bin, string(out), logFile)
+		if len(lines) != 1 || pickForkSourcePath(out) != logFile {
+			t.Fatalf("%s forkFindCommand with symlinked .claude = %q, want single line for %q", bin, string(out), logFile)
 		}
 	}
 
@@ -1962,8 +1962,8 @@ func TestConvoLocatePidsAndCustomConfigDirHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("forkFindCommand failed: %v", err)
 	}
-	if got := strings.TrimSpace(string(outFork)); got != logAbs {
-		t.Fatalf("forkFindCommand custom dir = %q, want %q", got, logAbs)
+	if got := pickForkSourcePath(outFork); got != logAbs {
+		t.Fatalf("forkFindCommand custom dir = %q (raw=%q), want %q", got, string(outFork), logAbs)
 	}
 
 	cWrote := exec.Command(sh, "-c", isolateClaudeCfgProc(t, logsWroteCommand([]string{"claude:" + sid1}), fakeProc))

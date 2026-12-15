@@ -422,6 +422,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			writeFileError(w, err)
 			return
 		}
+	} else if src == "" && kind == "claude" && how.resume != "" {
+		// Best-effort source lookup for plain Claude resume so both herdr and tmux
+		// pass the log's CLAUDE_CONFIG_DIR; if not found, keep existing behavior.
+		if foundSrc, ferr := s.findForkSourcePath(ctx, sess, "claude", how.resume); ferr == nil {
+			src = foundSrc
+		}
 	}
 	// Resolve config home from the source log path (CLAUDE_CONFIG_DIR / CODEX_HOME)
 	// so both herdr and tmux launch against the exact home that holds the log.
