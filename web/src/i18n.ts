@@ -3693,14 +3693,23 @@ const zh = {
   'newAgent.recheck': '重新检测',
   'newAgent.model': '模型',
   'newAgent.modelDefault': '跟随主机配置',
+  'newAgent.fromHostConfig': '来自主机配置',
   'newAgent.modelFromConfig': '配置文件：{model}',
+  'newAgent.effort': '思考级别',
+  'newAgent.effortModelDefault': '模型默认',
+  'newAgent.effortUnsupported': '不支持',
+  'newAgent.effortNeedsModel': '选择具体模型后可设置思考级别',
+  'newAgent.effortUnmatchedHost': '主机配置的模型未在列表中找到，请先选择具体模型再设置思考级别',
+  'newAgent.invalidEffort': '思考级别不受当前智能体支持或格式无效。',
+  'newAgent.modelNoMatch': '没有匹配的模型',
+  'newAgent.modelAutoSelect': '自动选择模型',
   'newAgent.preflightDirNotFound': '目录 {dir} 不存在。',
   'newAgent.preflightDirNotDir': '路径 {dir} 不是目录。',
   'newAgent.preflightDirNotAccessible': '目录 {dir} 无法进入，请检查目录权限。',
   'newAgent.preflightHerdrUnavailable': '这台主机上的 herdr 当前不可用，请检查 herdr 是否正在运行，或改用 tmux 会话。',
   'newAgent.preflightTmuxUnavailable': '这台主机上的 tmux 当前不可用，请检查 tmux 是否已安装并正常运行。',
   'newAgent.preflightNoMux': '这台主机尚未安装 herdr 或 tmux，无法启动智能体。',
-  'newAgent.modelCustom': '手动输入…',
+  'newAgent.modelCustom': '输入其他模型…',
   'newAgent.modelInputPlaceholder': '输入模型名，例如 opus、gpt-5.3-codex',
   'newAgent.modelSourceDetected': '本机已检测到',
   'newAgent.modelSourceFallback': '常用选项',
@@ -3744,7 +3753,6 @@ const zh = {
   'newAgent.discardConfirm': '放弃并关闭',
   'newAgent.start': '启动',
   'newAgent.resume': '继续这个对话',
-  'newAgent.piReadOnly': 'pi 目前只能查看，无法在这里恢复已关闭的对话，请在终端里运行 pi -r。',
   'newAgent.starting': '正在启动…',
   'newAgent.badFolder': '主机上没有这个目录。',
   'newAgent.sftpUnavailable': '这台主机禁用了 SFTP，无法检查工作目录并启动智能体。请在 sshd 配置中启用 SFTP 子系统。',
@@ -9600,14 +9608,23 @@ const en: Record<Key, string> = {
   'newAgent.recheck': 'Re-check',
   'newAgent.model': 'Model',
   'newAgent.modelDefault': 'Follow host config',
+  'newAgent.fromHostConfig': 'From host config',
   'newAgent.modelFromConfig': 'From config: {model}',
+  'newAgent.effort': 'Thinking level',
+  'newAgent.effortModelDefault': 'Model default',
+  'newAgent.effortUnsupported': 'Not supported',
+  'newAgent.effortNeedsModel': 'Select a specific model to set thinking level',
+  'newAgent.effortUnmatchedHost': 'Host config model was not found in the list; select a specific model to set thinking level',
+  'newAgent.invalidEffort': 'Thinking level is invalid or not supported for this agent.',
+  'newAgent.modelNoMatch': 'No matching models',
+  'newAgent.modelAutoSelect': 'Auto-select model',
   'newAgent.preflightDirNotFound': 'Directory {dir} does not exist.',
   'newAgent.preflightDirNotDir': 'Path {dir} is not a directory.',
   'newAgent.preflightDirNotAccessible': 'Directory {dir} cannot be entered; check permissions.',
   'newAgent.preflightHerdrUnavailable': 'herdr is not available on this host. Check that herdr is running or switch to tmux.',
   'newAgent.preflightTmuxUnavailable': 'tmux is not available on this host. Check that tmux is installed and running.',
   'newAgent.preflightNoMux': 'Neither herdr nor tmux is available on this host to start agents.',
-  'newAgent.modelCustom': 'Enter custom model…',
+  'newAgent.modelCustom': 'Other model…',
   'newAgent.modelInputPlaceholder': 'Enter model name, e.g. opus, gpt-5.3-codex',
   'newAgent.modelSourceDetected': 'Detected on host',
   'newAgent.modelSourceFallback': 'Common options',
@@ -9651,7 +9668,6 @@ const en: Record<Key, string> = {
   'newAgent.discardConfirm': 'Discard and close',
   'newAgent.start': 'Start',
   'newAgent.resume': 'Resume conversation',
-  'newAgent.piReadOnly': 'pi is read-only here; closed conversations cannot be resumed from this dialog. Run pi -r in the terminal.',
   'newAgent.starting': 'Starting…',
   'newAgent.badFolder': 'No such folder on the host.',
   'newAgent.sftpUnavailable': 'SFTP is disabled on this host, so Corral cannot check the folder or launch an agent. Enable the SFTP subsystem in sshd_config.',
@@ -11937,6 +11953,18 @@ export function t(key: Key, params?: Record<string, string | number>): string {
 
 export function hasKey(key: string): key is Key {
   return key in zh
+}
+
+// Shared localized display label for thinking / reasoning effort levels
+// (used by both Conversation model/effort switcher and NewAgentDialog).
+// Unknown levels (e.g. "ultra", "persistent") are capitalized verbatim.
+export function effortName(e: string): string {
+  const raw = e.trim()
+  if (!raw) return ''
+  const norm = raw.toLowerCase()
+  const key = `convo.effort.${norm}`
+  if (hasKey(key)) return t(key)
+  return raw.charAt(0).toUpperCase() + raw.slice(1)
 }
 
 export function formatList(items: readonly string[], lang: Lang = getLang()): string {

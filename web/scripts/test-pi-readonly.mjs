@@ -106,8 +106,8 @@ assert.ok(coarseBtn, 'expected @media (pointer: coarse) rule for .composer-reado
 assert.ok(Number(/min-height:\s*(\d+)px/.exec(coarseBtn)?.[1]) >= 44, 'touch button min-height must be >= 44px')
 assert.ok(Number(/min-width:\s*(\d+)px/.exec(coarseBtn)?.[1]) >= 44, 'touch button min-width must be >= 44px')
 
-// 7. New Agent dialog must NOT offer creating a new pi session, and closed pi search
-// results must NOT show a Resume button (only running pi sessions can be jumped to).
+// 7. New Agent dialog must NOT offer creating a new pi session and must NOT include
+// pi in the Resume History filter chips or dead resume-readonly hints.
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 const kindFieldIdx = newAgentSrc.indexOf('const kindField =')
 const resumeIdx = newAgentSrc.indexOf('className="new-agent-resume"')
@@ -117,23 +117,13 @@ assert.doesNotMatch(
   /'claude',\s*'codex',\s*'opencode',\s*'agy',\s*'devin',\s*'pi'/,
   'newAgent create-agent tabs must not include pi',
 )
-assert.match(newAgentSrc, /pickedPiReadOnly\s*=\s*tab === 'resume' && !!picked && !canResumeOldSession\(picked\.kind, !!pickedRunning\)/)
-assert.match(newAgentSrc, /\{!pickedPiReadOnly && \(/, 'resume/submit button must be hidden for closed pi sessions')
-assert.match(newAgentSrc, /\{pickedPiReadOnly && <p className="hint">\{t\('newAgent\.piReadOnly'\)\}<\/p>\}/)
-assert.match(newAgentSrc, /if \(target\.kind === 'pi'\) return/, 'startSession must refuse resuming closed pi')
-assert.match(i18nSrc, /'newAgent\.piReadOnly':\s*'pi 目前只能查看/)
-assert.match(i18nSrc, /'newAgent\.piReadOnly':\s*'pi is read-only here/)
-
-// Verify canResumeOldSession logic directly.
-const helperSrc = newAgentSrc.match(/export function canResumeOldSession[\s\S]*?\n\}/)?.[0]
-assert.ok(helperSrc, 'expected exported canResumeOldSession in newAgent.tsx')
-const { outputText: helperJS } = ts.transpileModule(helperSrc, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-})
-const { canResumeOldSession } = await import(`data:text/javascript;base64,${Buffer.from(helperJS).toString('base64')}`)
-assert.equal(canResumeOldSession('pi', false), false, 'closed pi session must not be resumable')
-assert.equal(canResumeOldSession('pi', true), true, 'running pi session can be opened for viewing')
-assert.equal(canResumeOldSession('claude', false), true, 'closed claude session remains resumable')
+assert.doesNotMatch(
+  newAgentSrc.slice(resumeIdx),
+  /'all',\s*'claude',\s*'codex',\s*'devin',\s*'opencode',\s*'agy',\s*'pi'/,
+  'newAgent resume filter chips must not include pi',
+)
+assert.doesNotMatch(newAgentSrc, /pickedPiReadOnly|canResumeOldSession|newAgent\.piReadOnly/)
+assert.doesNotMatch(i18nSrc, /'newAgent\.piReadOnly':/)
 
 // 8. Touch target for message "More" button (.convo-meta-more) under @media (hover: none)
 // must be >= 44x44 around the 16x16 icon without shifting its visual position.
